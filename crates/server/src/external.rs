@@ -790,14 +790,37 @@ async fn materialise_graph(
         let mut result = download_checked(state, &place.graph, &item, &url, &mut stale).await;
         if stale && result.is_err() {
             // The pre-authenticated address was refused (it may have expired): one fresh one.
-            let fresh = place.graph.item(&place.drive, &remote_id).await;
-            if let Ok((again, Some(url))) = fresh
-                && !again.flagged
-                && !(again.own_permissions && !place.state.show_restricted)
-                && graph_tag(&again) == item.tag
-            {
-                let mut ignored = false;
-                result = download_checked(state, &place.graph, &item, &url, &mut ignored).await;
+            // The item may have changed since it was looked at a moment ago: it is judged
+            // again as at the first look, and a refusal answers as that refusal does.
+            match place.graph.item(&place.drive, &remote_id).await {
+                Ok((again, _)) if again.deleted || again.kind != GraphKind::File => {
+                    mark_gone_and_wake(state, &item).await?;
+                    return Err(ExternalError::Gone);
+                }
+                Ok((again, _)) if again.flagged => {
+                    state
+                        .db()
+                        .set_external_unavailable(node, &item.tag, Some(Unavailable::Flagged))
+                        .await
+                        .map_err(database_failed)?;
+                    state.sources().wake(item.library);
+                    return Err(ExternalError::Flagged);
+                }
+                Ok((again, _)) if again.own_permissions && !place.state.show_restricted => {
+                    state.sources().wake(item.library);
+                    return Err(ExternalError::Denied);
+                }
+                Ok((again, Some(url))) if graph_tag(&again) == item.tag => {
+                    let mut ignored = false;
+                    result = download_checked(state, &place.graph, &item, &url, &mut ignored).await;
+                }
+                Ok(_) => {}
+                Err(GraphError::NotFound) => {
+                    mark_gone_and_wake(state, &item).await?;
+                    return Err(ExternalError::Gone);
+                }
+                // Any other trouble keeps the first answer.
+                Err(_) => {}
             }
         }
         let held = match result {

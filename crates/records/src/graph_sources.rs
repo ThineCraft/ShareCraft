@@ -173,6 +173,8 @@ pub struct GraphItem {
     pub flagged: bool,
     pub checked_out_by: Option<String>,
     pub modified_by: Option<String>,
+    /// The item's address in SharePoint (a page in the browser), when Graph gave one.
+    pub web_url: Option<String>,
 }
 
 /// The change tag of a SharePoint file: `q{size}-{quickXorHash}`, or `m{size}-{mtime_ns}` when
@@ -273,6 +275,7 @@ fn item_from_row(row: &PgRow) -> Result<GraphItem, sqlx::Error> {
         flagged: row.try_get("flagged")?,
         checked_out_by: row.try_get("checked_out_by")?,
         modified_by: row.try_get("modified_by")?,
+        web_url: row.try_get("web_url")?,
     })
 }
 
@@ -608,7 +611,7 @@ impl Db {
                 "insert into source_graph_items \
                      (library_id, id, parent_id, name, kind, size, etag, quick_xor, mtime_ns, \
                       is_root, deleted, own_permissions, flagged, checked_out_by, modified_by, \
-                      seen) ",
+                      web_url, seen) ",
             );
             query.push_values(&rows, |mut row, (item, size)| {
                 row.push_bind(library.0)
@@ -626,6 +629,7 @@ impl Db {
                     .push_bind(item.flagged)
                     .push_bind(&item.checked_out_by)
                     .push_bind(&item.modified_by)
+                    .push_bind(&item.web_url)
                     .push_bind(generation);
             });
             // A deleted item is reported with little more than its id: what is known of it
@@ -649,6 +653,7 @@ impl Db {
                 "flagged",
                 "checked_out_by",
                 "modified_by",
+                "web_url",
             ]
             .map(keep)
             .join(", ");
@@ -709,7 +714,7 @@ impl Db {
     pub async fn graph_items(&self, library: NodeId) -> Result<Vec<GraphItem>, DbError> {
         let rows = sqlx::query(
             "select id, parent_id, name, kind, size, etag, quick_xor, mtime_ns, is_root, \
-                    deleted, own_permissions, flagged, checked_out_by, modified_by \
+                    deleted, own_permissions, flagged, checked_out_by, modified_by, web_url \
              from source_graph_items where library_id = $1 and not deleted order by id",
         )
         .bind(library.0)
@@ -721,6 +726,24 @@ impl Db {
             .map_err(DbError::from)
     }
 
+    /// The item `id` of `library` as the last walk saw it, if it is there and not deleted.
+    pub async fn graph_item(
+        &self,
+        library: NodeId,
+        id: &str,
+    ) -> Result<Option<GraphItem>, DbError> {
+        let row = sqlx::query(
+            "select id, parent_id, name, kind, size, etag, quick_xor, mtime_ns, is_root, \
+                    deleted, own_permissions, flagged, checked_out_by, modified_by, web_url \
+             from source_graph_items where library_id = $1 and id = $2 and not deleted",
+        )
+        .bind(library.0)
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.as_ref().map(item_from_row).transpose()?)
+    }
+
     /// The item `id` of `library` and every item above it, nearest first, up to the library's top
     /// folder: what a read needs to be sure the item is still one the library shows. Deleted
     /// items are not in it, so an item with a deleted parent ends the chain; nothing is
@@ -729,17 +752,18 @@ impl Db {
         let rows = sqlx::query(
             "with recursive up as ( \
                  select id, parent_id, name, kind, size, etag, quick_xor, mtime_ns, is_root, \
-                        deleted, own_permissions, flagged, checked_out_by, modified_by, 0 as depth \
+                        deleted, own_permissions, flagged, checked_out_by, modified_by, web_url, \
+                        0 as depth \
                  from source_graph_items where library_id = $1 and id = $2 and not deleted \
                union all \
                  select p.id, p.parent_id, p.name, p.kind, p.size, p.etag, p.quick_xor, \
                         p.mtime_ns, p.is_root, p.deleted, p.own_permissions, p.flagged, \
-                        p.checked_out_by, p.modified_by, up.depth + 1 \
+                        p.checked_out_by, p.modified_by, p.web_url, up.depth + 1 \
                  from up join source_graph_items p \
                       on p.library_id = $1 and p.id = up.parent_id and not p.deleted \
                  where up.depth < 500 \
              ) select id, parent_id, name, kind, size, etag, quick_xor, mtime_ns, is_root, \
-                      deleted, own_permissions, flagged, checked_out_by, modified_by \
+                      deleted, own_permissions, flagged, checked_out_by, modified_by, web_url \
                from up order by depth",
         )
         .bind(library.0)
@@ -857,6 +881,7 @@ mod tests {
             flagged: false,
             checked_out_by: None,
             modified_by: None,
+            web_url: None,
         }
     }
 

@@ -219,8 +219,13 @@ pub fn read_address(input: &str) -> Result<String, GraphError> {
     if !host.contains('.') {
         host = format!("{host}.sharepoint.com");
     }
-    if host.ends_with(".sharepoint.com") && host != ".sharepoint.com" {
-        return Ok(host);
+    // The organisation's own host is one label below sharepoint.com: what the tables accept.
+    if let Some(name) = host.strip_suffix(".sharepoint.com") {
+        return if name.is_empty() || name.contains('.') {
+            Err(GraphError::Failed(BAD_ADDRESS))
+        } else {
+            Ok(host)
+        };
     }
     if host.contains(".sharepoint.") {
         return Err(GraphError::Failed(NATIONAL_CLOUD));
@@ -358,9 +363,15 @@ mod tests {
             "not an address",
             "contoso..sharepoint.com",
             ".sharepoint.com",
+            // More than the one label the stored host allows.
+            "a.b.sharepoint.com",
         ] {
             assert!(read_address(bad).is_err(), "{bad}");
         }
+        assert_eq!(
+            read_address("a.b.sharepoint.com"),
+            Err(GraphError::Failed(BAD_ADDRESS))
+        );
         let gov = read_address("contoso.sharepoint.us")
             .unwrap_err()
             .to_string();

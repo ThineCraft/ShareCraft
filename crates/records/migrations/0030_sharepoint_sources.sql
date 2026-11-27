@@ -39,8 +39,8 @@ create table source_graph (
   approval uuid not null references graph_libraries(id),
   folder_id text check (char_length(folder_id) <= 300),     -- null: the whole library
   show_restricted boolean not null default false,
-  delta_link text check (char_length(delta_link) <= 4000),
-  cursor text check (char_length(cursor) <= 4000),
+  delta_link text check (char_length(delta_link) <= 8000),
+  cursor text check (char_length(cursor) <= 8000),
   resyncing boolean not null default false,
   generation bigint not null default 1,
   quiet_polls integer not null default 0 check (quiet_polls >= 0)
@@ -62,6 +62,7 @@ create table source_graph_items (
   flagged boolean not null default false,
   checked_out_by text check (char_length(checked_out_by) <= 256),
   modified_by text check (char_length(modified_by) <= 256),
+  web_url text check (char_length(web_url) <= 2000),
   seen bigint not null,
   primary key (library_id, id)
 );

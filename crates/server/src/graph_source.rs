@@ -284,7 +284,23 @@ async fn pull(
             )));
         }
         // Graph may name an item more than once in a round: the last word about it stands.
-        let page_items = last_of_each(page.items);
+        let mut page_items = last_of_each(page.items);
+        // An item whose permissions changed says nothing of them in the change feed that can
+        // be trusted: its permissions are read again, one item at a time.
+        for item in &mut page_items {
+            if item.deleted || !page.shared_changed.contains(&item.id) {
+                continue;
+            }
+            match graph.item(drive, &item.id).await {
+                Ok((fresh, _)) => {
+                    item.own_permissions = fresh.own_permissions;
+                    item.flagged = item.flagged || fresh.flagged;
+                }
+                // Gone since: the next change list says so.
+                Err(GraphError::NotFound) => {}
+                Err(error) => return Err(graph_failed(error)),
+            }
+        }
         items = items.saturating_add(page_items.len());
         let applied = db
             .apply_graph_page(
@@ -689,6 +705,7 @@ mod tests {
             flagged: false,
             checked_out_by: None,
             modified_by: None,
+            web_url: None,
         }
     }
 

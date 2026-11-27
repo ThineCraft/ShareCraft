@@ -14,8 +14,10 @@ import {
   microsoftErrorText,
   needsGrant,
   secretLine,
+  sharePointFileNote,
   sharePointHiddenLines,
   sharePointSummary,
+  siteNameOf,
   tenantRows,
   validClientId,
   withdrawQuestion,
@@ -85,6 +87,14 @@ test('approved library rows carry the name, site and connected libraries', () =>
   assert.equal(connectedText(rows[0].connected), 'Policies, Forms');
   assert.equal(connectedText(rows[1].connected), 'None');
   assert.deepEqual(libraryRows(undefined), []);
+  // The site is shown by name, never by Graph's key (host, site guid, web guid).
+  const named = libraryRows([{ id: 'l3', name: 'Docs', site_id: SITE, address: 'https://contoso.sharepoint.com/sites/Finance%20Team/Shared%20Documents' }]);
+  assert.equal(named[0].site, 'Finance Team');
+  assert.ok(!named[0].site.includes(','));
+  assert.equal(named[0].siteKey, SITE);
+  assert.equal(siteNameOf('https://contoso.sharepoint.com/Shared%20Documents'), 'contoso.sharepoint.com');
+  assert.equal(siteNameOf('nonsense'), '');
+  assert.equal(rows[1].site, 'A SharePoint site');
 });
 
 test('withdrawing says how many libraries stop', () => {
@@ -131,6 +141,41 @@ test('the source summary follows the state', () => {
   assert.match(sharePointSummary({ state: 'ok', approved: false }).headline, /no longer approved/);
 });
 
+test('a stopped library says the server\'s own reason', () => {
+  const stopped = (last_error) => sharePointSummary({ state: 'not_connected', last_error });
+  const reasons = [
+    'ShareCraft could not sign in to Microsoft 365. An administrator can check the app\'s secret.',
+    'ShareCraft is no longer allowed to read this SharePoint site.',
+    'The SharePoint folder this library shows is gone. A library owner can connect it again.',
+    'This SharePoint library is no longer approved for ShareCraft.',
+  ];
+  for (const reason of reasons) {
+    const summary = stopped(reason);
+    assert.equal(summary.headline, reason);
+    assert.equal(summary.tone, 'attention');
+    assert.doesNotMatch(summary.headline, /^This library is no longer approved, so/);
+  }
+  // No sentence from the server: a plain one of ours, not a claim about approval.
+  assert.doesNotMatch(stopped('').headline, /approved/);
+  assert.doesNotMatch(stopped(null).headline, /approved/);
+  // A source marked as not approved keeps the approval sentence.
+  assert.match(sharePointSummary({ state: 'not_connected', approved: false, last_error: reasons[0] }).headline, /no longer approved/);
+  assert.equal(microsoftErrorText('library_already_approved', { message: 'Approved already.' }), 'Approved already.');
+});
+
+test('the file details name who checked a file out and link to SharePoint where known', () => {
+  const full = sharePointFileNote({ checked_out_by: 'Ada Lovelace', sharepoint_url: 'https://contoso.sharepoint.com/sites/x/Docs/a.docx' });
+  assert.equal(full.checkedOut, 'Checked out in SharePoint by Ada Lovelace.');
+  assert.equal(full.url, 'https://contoso.sharepoint.com/sites/x/Docs/a.docx');
+  assert.equal(full.linkText, 'Open in SharePoint');
+  // Not known (a viewer is not given the address): nothing is said.
+  assert.deepEqual(sharePointFileNote({ bytes: 3 }), { checkedOut: '', url: '', linkText: 'Open in SharePoint' });
+  assert.equal(sharePointFileNote(null).url, '');
+  // Only a secure web address is ever linked.
+  assert.equal(sharePointFileNote({ sharepoint_url: 'javascript:alert(1)' }).url, '');
+  assert.equal(sharePointFileNote({ sharepoint_url: 'http://contoso.sharepoint.com/a' }).url, '');
+});
+
 test('source-panel knows a SharePoint source', () => {
   const source = { kind: 'sharepoint', state: 'ok', library_name: 'Documents', site: 'team', last_checked_at: null };
   assert.equal(sourceAccess({ ok: true, status: 200, data: source }), 'connected');
@@ -163,4 +208,5 @@ test('the settings tables are banded and the pages use the existing styles', () 
   assert.match(html, /Copy<\/button>/);
   assert.match(read('site.html'), /name="library-source" value="sharepoint"/);
   assert.match(read('library-settings.html'), /Update now/);
+  assert.match(read('file.html'), /id="sharepoint-note"/);
 });

@@ -153,6 +153,9 @@ fn item(id: &str, name: &str) -> GraphItem {
         flagged: false,
         checked_out_by: None,
         modified_by: Some("Ann".into()),
+        web_url: Some(format!(
+            "https://contoso.sharepoint.com/sites/x/Docs/{name}"
+        )),
     }
 }
 

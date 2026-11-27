@@ -770,6 +770,45 @@ async fn a_folder_above_restricted_after_connecting_hides_at_the_next_sync() {
 }
 
 #[tokio::test]
+async fn a_folder_restricted_after_the_first_sync_is_hidden_at_the_next() {
+    let env = Env::new().await;
+    let payroll = env.folder(&env.root, "Payroll");
+    env.file(&payroll, "march.txt", b"march");
+    env.file(&env.root, "public.txt", b"public");
+    env.synced(0).await;
+    assert_eq!(
+        env.paths().await,
+        ["Payroll", "Payroll/march.txt", "public.txt"]
+    );
+    let march = env.item("Payroll/march.txt").await.node;
+
+    // Only its permissions change: the folder's and the file's content tags stay as they were,
+    // so the change list names the folder only because the request asked for sharing changes.
+    env.fake.set_own_permissions(&env.drive, &payroll, true);
+    env.synced(1).await;
+    assert_eq!(env.paths().await, ["public.txt"]);
+    assert!(env.in_bin(march).await, "restricted: no grace");
+    assert_eq!(env.status().await.hidden_detail["restricted"], 1);
+    // The sync read the folder's permissions again.
+    let again = format!("/items/{payroll}");
+    assert!(
+        env.fake
+            .log()
+            .iter()
+            .any(|entry| entry.method == "GET" && entry.path.ends_with(&again)),
+        "the folder's permissions were read again"
+    );
+
+    // And back: the restriction lifted shows it again.
+    env.fake.set_own_permissions(&env.drive, &payroll, false);
+    env.synced(2).await;
+    assert_eq!(
+        env.paths().await,
+        ["Payroll", "Payroll/march.txt", "public.txt"]
+    );
+}
+
+#[tokio::test]
 async fn restricted_and_flagged_items_leave_the_listing_at_once() {
     let env = Env::new().await;
     let team = env.folder(&env.root, "Team");
@@ -885,6 +924,56 @@ async fn revoked_grant_is_not_connected() {
     assert_eq!(env.status().await.state, SourceState::NotConnected);
     assert_eq!(env.items().await, before);
     assert_no_links(&env.recorded_text().await);
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_says_so_and_the_library_stays() {
+    let env = Env::new().await;
+    env.file(&env.root, "a.txt", b"a");
+    env.synced(0).await;
+    let before = env.items().await;
+
+    // The application's secret ran out or was replaced: Microsoft refuses the one held here.
+    env.fake.set_secret("a-new-secret-ShareCraft-does-not-hold");
+    env.fake.expire_tokens();
+    env.forget_client();
+    let answer = env.sync(1).await;
+    assert_eq!(
+        answer,
+        Err(SyncError::NotConnected(
+            "ShareCraft could not sign in to Microsoft 365. An administrator can check the app's \
+             secret."
+                .to_owned()
+        ))
+    );
+    assert_eq!(env.status().await.state, SourceState::NotConnected);
+    assert_eq!(env.items().await, before);
+    let recorded = env.recorded_text().await;
+    assert_no_links(&recorded);
+    assert!(!recorded.contains("a-new-secret"), "{recorded}");
+}
+
+#[tokio::test]
+async fn a_deleted_connected_folder_says_so_and_the_library_stays() {
+    let env = Env::open().await;
+    let team = env.folder(&env.root, "Team");
+    env.file(&team, "notes.txt", b"notes");
+    env.connect(Some(&team), false).await;
+    env.synced(0).await;
+    let before = env.items().await;
+
+    env.fake.delete(&env.drive, &team);
+    let answer = env.sync(1).await;
+    assert_eq!(
+        answer,
+        Err(SyncError::NotConnected(
+            "The SharePoint folder this library shows is gone. A library owner can connect it \
+             again."
+                .to_owned()
+        ))
+    );
+    assert_eq!(env.status().await.state, SourceState::NotConnected);
+    assert_eq!(env.items().await, before);
 }
 
 #[tokio::test]

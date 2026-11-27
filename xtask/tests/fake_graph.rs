@@ -363,6 +363,46 @@ fn delta_facets_follow_the_request() {
 }
 
 #[test]
+fn a_permission_change_alone_is_reported_only_when_asked_for() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = library(&fake);
+    let folder = fake.add_folder(&drive, &root, "Payroll").unwrap();
+    let token = get_token(&fake);
+    let (_, link, _) = run_delta(&fake, &token, &format!("/v1.0/drives/{drive}/root/delta"));
+
+    fake.set_own_permissions(&drive, &folder, true);
+    let with = |prefer: &str| {
+        call(
+            fake.graph_addr(),
+            "GET",
+            &link,
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("Prefer", prefer),
+            ],
+            b"",
+        )
+        .json()
+    };
+    // Without the preference, nothing: the content tags did not change.
+    let plain = with("deltashowremovedasdeleted, hierarchicalsharing");
+    assert!(plain["value"].as_array().unwrap().is_empty());
+    // With it, the folder, its facet and the annotation.
+    let asked = with("deltashowremovedasdeleted, hierarchicalsharing, deltashowsharingchanges");
+    let items = asked["value"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], folder.as_str());
+    assert!(items[0]["shared"].is_object());
+    assert_eq!(items[0]["@microsoft.graph.sharedChanged"], "True");
+    assert!(
+        items[0]["webUrl"]
+            .as_str()
+            .unwrap()
+            .ends_with("/Documents/Payroll")
+    );
+}
+
+#[test]
 fn repeated_items_come_twice() {
     let fake = FakeGraph::start(Config::default()).unwrap();
     let (drive, root) = library(&fake);

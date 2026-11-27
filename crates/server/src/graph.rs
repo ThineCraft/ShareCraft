@@ -15,7 +15,7 @@
 //! download address is fetched without a token and only from the tenant's own SharePoint hosts
 //! ([`Graph::open_download`]). The HTTP client follows no redirects and uses no proxy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,8 +34,14 @@ use crate::secrets::Secret;
 
 /// How the change feed is asked for. Deletions come as items marked deleted, and sharing
 /// information comes only on items that have permissions of their own, which is how ShareCraft
-/// learns which parts of a library not everyone can open.
-pub const DELTA_PREFER: &str = "deltashowremovedasdeleted, hierarchicalsharing";
+/// learns which parts of a library not everyone can open. A change of permissions alone does not
+/// touch an item's content tags, so `deltashowsharingchanges` also asks for the items whose
+/// permissions changed, each marked [`SHARED_CHANGED`].
+pub const DELTA_PREFER: &str =
+    "deltashowremovedasdeleted, hierarchicalsharing, deltashowsharingchanges";
+
+/// The annotation Graph puts on a change-feed item whose permissions changed.
+const SHARED_CHANGED: &str = "@microsoft.graph.sharedChanged";
 
 /// Microsoft asks applications to identify themselves like this; identified traffic is
 /// prioritised over anonymous traffic when a tenant is under load.
@@ -217,6 +223,9 @@ pub struct DriveInfo {
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeltaPage {
     pub items: Vec<GraphItem>,
+    /// Ids of the items Graph marked as having had their permissions changed: the sync reads
+    /// their permissions again.
+    pub shared_changed: HashSet<String>,
     /// Where the walk goes on; never logged.
     pub next_link: Option<String>,
     /// Where the next walk starts, on the last page; never logged.
@@ -657,13 +666,24 @@ impl Graph {
             })
             .await?;
         let value = read_json(response).await?;
-        let items = value
+        let raw: &[Value] = value
             .get("value")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(parse_item).collect())
+            .map(Vec::as_slice)
             .unwrap_or_default();
+        let items: Vec<GraphItem> = raw.iter().filter_map(parse_item).collect();
+        let shared_changed = raw
+            .iter()
+            .filter(|v| match v.get(SHARED_CHANGED) {
+                Some(Value::Bool(flag)) => *flag,
+                Some(Value::String(word)) => word.eq_ignore_ascii_case("true"),
+                _ => false,
+            })
+            .filter_map(|v| text(v, "/id"))
+            .collect();
         Ok(DeltaPage {
             items,
+            shared_changed,
             next_link: text(&value, "/@odata.nextLink"),
             delta_link: text(&value, "/@odata.deltaLink"),
         })
@@ -887,6 +907,7 @@ pub fn parse_item(v: &Value) -> Option<GraphItem> {
         flagged: v.get("malware").is_some_and(|m| !m.is_null()),
         checked_out_by: text(v, "/publication/checkedOutBy/user/displayName"),
         modified_by: text(v, "/lastModifiedBy/user/displayName"),
+        web_url: text(v, "/webUrl"),
     })
 }
 

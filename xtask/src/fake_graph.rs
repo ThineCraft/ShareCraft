@@ -114,6 +114,17 @@ pub enum ItemFault {
     Locked,
 }
 
+/// What happens to an item as its first download address is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// It gets permissions of its own.
+    Restricted,
+    /// SharePoint flags it as malware.
+    Flagged,
+    /// It is deleted.
+    Deleted,
+}
+
 /// What goes wrong when an item's bytes are downloaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadFault {
@@ -123,6 +134,9 @@ pub enum DownloadFault {
     CutOnce(usize),
     /// The first download is refused (403), as an address that has expired is; the next are whole.
     StaleOnce,
+    /// As `StaleOnce`, and the moment the address is refused the item changes: a client that asks
+    /// for a fresh address finds the item as it is then.
+    StaleThen(Then),
     /// Sends the right number of bytes, but not the item's: the hash will not match.
     WrongBytes,
 }
@@ -170,6 +184,10 @@ struct Item {
     mtime: i64,
     deleted: bool,
     own_permissions: bool,
+    /// The number of the last change of its permissions, in its drive (0: never).
+    share_seq: u64,
+    /// Who has the file checked out, if anyone (the `publication` facet).
+    checked_out_by: Option<String>,
     malware: bool,
     fault: Option<ItemFault>,
     download_fault: Option<DownloadFault>,
@@ -177,6 +195,8 @@ struct Item {
 
 struct Drive {
     id: String,
+    /// The SharePoint host its addresses are on.
+    host: String,
     site: String,
     name: String,
     root: String,
@@ -441,15 +461,19 @@ impl FakeGraph {
                 mtime: BASE_MTIME + 1,
                 deleted: false,
                 own_permissions: false,
+                share_seq: 0,
+                checked_out_by: None,
                 malware: false,
                 fault: None,
                 download_fault: None,
             },
         );
+        let host = st.config.host.clone();
         st.drives.insert(
             id.clone(),
             Drive {
                 id: id.clone(),
+                host,
                 site,
                 name: name.to_owned(),
                 root,
@@ -515,6 +539,8 @@ impl FakeGraph {
                 mtime: BASE_MTIME + i64::try_from(drive.seq).unwrap_or(0),
                 deleted: false,
                 own_permissions: false,
+                share_seq: 0,
+                checked_out_by: None,
                 malware: false,
                 fault: None,
                 download_fault: None,
@@ -608,8 +634,32 @@ impl FakeGraph {
     }
 
     /// Marks an item as having permissions of its own (the `shared` facet, when asked for).
+    ///
+    /// As in Graph, a change of permissions alone touches nothing else of the item: the change
+    /// list reports it only to a request that sent `Prefer: deltashowsharingchanges`, with the
+    /// `@microsoft.graph.sharedChanged` annotation.
     pub fn set_own_permissions(&self, drive: &str, id: &str, own: bool) -> bool {
-        self.change(drive, id, |item| item.own_permissions = own)
+        let mut st = self.state();
+        let Some(d) = st.drives.get_mut(drive) else {
+            return false;
+        };
+        let next = d.seq + 1;
+        match d.items.get_mut(id) {
+            Some(item) if !item.deleted && id != d.root => {
+                item.own_permissions = own;
+                item.share_seq = next;
+                d.seq = next;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Checks a file out to the person named (the `publication` facet), or back in with `None`.
+    pub fn set_checked_out_by(&self, drive: &str, id: &str, who: Option<&str>) -> bool {
+        self.change(drive, id, |item| {
+            item.checked_out_by = who.map(str::to_owned)
+        })
     }
 
     /// Marks a file as flagged by the malware scan (the `malware` facet).
@@ -689,6 +739,12 @@ impl FakeGraph {
     /// Makes every token issued so far stop working.
     pub fn expire_tokens(&self) {
         self.state().tokens.clear();
+    }
+
+    /// Changes the client secret the token endpoint accepts, as an expired or replaced secret
+    /// does: the one ShareCraft holds is refused from then on.
+    pub fn set_secret(&self, secret: &str) {
+        self.state().config.secret = secret.to_owned();
     }
 
     /// The next delta request that carries a link answers 410 (`resyncChangesApplyDifferences`)
@@ -1301,7 +1357,10 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str]) -> Response
             None => Response::error(404, "itemNotFound", "The drive was not found."),
         },
         ["drives", drive, "root", "delta" | "delta()"] => {
-            delta(st, cx, drive, req.query(), hierarchical)
+            let sharing = req
+                .header("prefer")
+                .is_some_and(|p| p.to_ascii_lowercase().contains("deltashowsharingchanges"));
+            delta(st, cx, drive, req.query(), hierarchical, sharing)
         }
         ["drives", drive, "root:", names @ ..] if !names.is_empty() => {
             let found = st.drives.get(*drive).and_then(|d| {
@@ -1519,7 +1578,14 @@ fn item_answer(
     Response::json(200, &value)
 }
 
-fn delta(st: &mut State, cx: &Context, drive: &str, query: &str, hierarchical: bool) -> Response {
+fn delta(
+    st: &mut State,
+    cx: &Context,
+    drive: &str,
+    query: &str,
+    hierarchical: bool,
+    sharing: bool,
+) -> Response {
     if let Err(response) = drive_access(st, drive) {
         return response;
     }
@@ -1559,10 +1625,14 @@ fn delta(st: &mut State, cx: &Context, drive: &str, query: &str, hierarchical: b
         )
         .with("Location", &again);
     }
+    // A change of permissions alone is reported only to a request that asks for it.
+    let in_range = |n: u64| n > from && n <= upto;
     let mut changed: Vec<&Item> = d
         .items
         .values()
-        .filter(|i| i.seq > from && i.seq <= upto && (from > 0 || !i.deleted))
+        .filter(|i| {
+            (in_range(i.seq) || (sharing && in_range(i.share_seq))) && (from > 0 || !i.deleted)
+        })
         .collect();
     changed.sort_by_key(|i| i.seq);
     let total = changed.len();
@@ -1571,7 +1641,13 @@ fn delta(st: &mut State, cx: &Context, drive: &str, query: &str, hierarchical: b
         .iter()
         .skip(offset)
         .take(page_size)
-        .map(|i| item_json(d, i, hierarchical))
+        .map(|i| {
+            let mut json = item_json(d, i, hierarchical);
+            if sharing && in_range(i.share_seq) {
+                put(&mut json, "@microsoft.graph.sharedChanged", json!("True"));
+            }
+            json
+        })
         .collect();
     let mut page = Map::new();
     page.insert(
@@ -1652,6 +1728,15 @@ fn download(st: &mut State, req: &Request, segments: &[&str]) -> Response {
             item.download_fault = None;
             return Response::error(403, "accessDenied", "The address has expired.");
         }
+        Some(DownloadFault::StaleThen(then)) => {
+            item.download_fault = None;
+            match then {
+                Then::Restricted => item.own_permissions = true,
+                Then::Flagged => item.malware = true,
+                Then::Deleted => item.deleted = true,
+            }
+            return Response::error(403, "accessDenied", "The address has expired.");
+        }
         Some(DownloadFault::WrongBytes) => {
             for byte in &mut body {
                 *byte ^= 0x55;
@@ -1689,6 +1774,30 @@ fn item_json(drive: &Drive, item: &Item, hierarchical: bool) -> Value {
         "fileSystemInfo": { "lastModifiedDateTime": stamp },
         "lastModifiedBy": { "user": { "displayName": "Fake Editor" } },
     });
+    // The item's page in the browser: the library's address and the names down to the item.
+    let mut names = Vec::new();
+    let mut at = Some(item);
+    while let Some(current) = at.filter(|i| i.id != drive.root) {
+        names.push(current.name.replace(' ', "%20"));
+        at = current
+            .parent
+            .as_deref()
+            .and_then(|parent| drive.items.get(parent));
+    }
+    names.reverse();
+    let mut address = web_url(&drive.host, drive);
+    for name in &names {
+        address.push('/');
+        address.push_str(name);
+    }
+    put(&mut value, "webUrl", Value::String(address));
+    if let Some(who) = &item.checked_out_by {
+        put(
+            &mut value,
+            "publication",
+            json!({ "level": "checkout", "checkedOutBy": { "user": { "displayName": who } } }),
+        );
+    }
     let mut parent = json!({ "driveId": drive.id });
     if let Some(parent_id) = &item.parent {
         put(&mut parent, "id", Value::String(parent_id.clone()));

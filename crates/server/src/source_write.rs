@@ -2791,7 +2791,8 @@ struct AcrossPlan {
 }
 
 /// Where `node` of a connected library is read from for a copy out of it: `409
-/// source_copy_unavailable` for a file share, whose files are not copied yet.
+/// source_copy_unavailable` for a file share or a SharePoint library, whose files are not copied
+/// yet (they have no stored revision to copy from).
 async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let Some(library) = db.source_library_of(node).await.map_err(unavailable)? else {
@@ -2799,7 +2800,7 @@ async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     };
     match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _)) if config.kind == SourceKind::S3 => Ok(AcrossFrom::Bucket(library)),
-        Some((config, _)) if config.kind == SourceKind::Share => {
+        Some((config, _)) if matches!(config.kind, SourceKind::Share | SourceKind::SharePoint) => {
             Err(ApiError::SourceCopyUnavailable)
         }
         _ => Ok(AcrossFrom::Tree),

@@ -81,12 +81,26 @@ export function secretLine(tenant, when = (text) => String(text ?? '')) {
   return tenant.secret_expires ? `Set. Expires ${when(tenant.secret_expires)}` : 'Set. No end date recorded';
 }
 
-/** The rows of the approved libraries table. */
+/** The site's name in a library's address (`team` for .../sites/team/Documents); the host when it names none. */
+export function siteNameOf(address) {
+  try {
+    const url = new URL(address);
+    const parts = url.pathname.split('/').filter(Boolean);
+    const at = parts.findIndex((part) => part.toLowerCase() === 'sites' || part.toLowerCase() === 'teams');
+    const name = at >= 0 ? parts[at + 1] : '';
+    return name ? decodeURIComponent(name) : url.host;
+  } catch {
+    return '';
+  }
+}
+
+/** The rows of the approved libraries table. The site key Graph uses stays out of sight. */
 export function libraryRows(libraries) {
   return (Array.isArray(libraries) ? libraries : []).map((library) => ({
     id: library.id,
     name: library.name,
-    site: library.site_id,
+    site: siteNameOf(library.address) || 'A SharePoint site',
+    siteKey: library.site_id,
     address: library.address,
     tenant: library.tenant_name ?? '',
     connected: (Array.isArray(library.connected) ? library.connected : []).map((entry) => ({ id: entry.id, name: entry.name })),
@@ -123,7 +137,7 @@ export function microsoftErrorText(code, data) {
       return 'The secret store could not be reached. Nothing was saved. Try again in a moment.';
     case 'tenant_in_use':
     case 'tenant_exists':
-    case 'library_approved':
+    case 'library_already_approved':
     case 'tenant_sign_in_failed':
     case 'library_not_found':
     case 'microsoft365_unreachable':
@@ -172,13 +186,21 @@ export function sharePointHiddenLines(hiddenBy) {
 const READ_ONLY = 'This library cannot be changed here.';
 const LAST_UPDATE = `Files shown are from the last update. ${READ_ONLY}`;
 const UNREACHABLE = 'SharePoint could not be reached. Files already opened still open; others will not until it is back.';
-const WITHDRAWN = 'This library is no longer approved, so its files cannot be opened. Ask an administrator.';
+const NOT_CONNECTED = 'This library has stopped reading from SharePoint. Ask an administrator.';
+const WITHDRAWN ='This library is no longer approved, so its files cannot be opened. Ask an administrator.';
 
 /** The headline, supporting sentence and tone of a SharePoint library; `age` is the check's age text. */
 export function sharePointSummary(source, age = '') {
   const state = source?.state;
-  if (source?.approved === false || state === 'not_connected') {
+  const why = typeof source?.last_error === 'string' ? source.last_error.trim() : '';
+  const sentence = why !== '' && /[.!?]$/.test(why);
+  if (source?.approved === false) {
     return { headline: WITHDRAWN, detail: LAST_UPDATE, tone: 'attention' };
+  }
+  // Stopped for a reason of the server's: a refused sign-in, a refusal from SharePoint, a
+  // connected folder that is gone, or an approval withdrawn. Its own sentence says which.
+  if (state === 'not_connected') {
+    return { headline: sentence ? why : NOT_CONNECTED, detail: LAST_UPDATE, tone: 'attention' };
   }
   if (state === 'ok') {
     return {
@@ -194,8 +216,24 @@ export function sharePointSummary(source, age = '') {
   if (state === 'rate_limited') {
     return { headline: 'Waiting for SharePoint. It asked ShareCraft to slow down.', detail: LAST_UPDATE, tone: 'attention' };
   }
-  const why = typeof source?.last_error === 'string' ? source.last_error.trim() : '';
-  return { headline: why !== '' && /[.!?]$/.test(why) ? why : UNREACHABLE, detail: LAST_UPDATE, tone: 'attention' };
+  return { headline: sentence ? why : UNREACHABLE, detail: LAST_UPDATE, tone: 'attention' };
+}
+
+/**
+ * What the file details say of a SharePoint file: who has it checked out, in a plain sentence,
+ * and the file's page in SharePoint (only an https address; the server gives it to the library's
+ * owners only). Each is empty when not known.
+ */
+export function sharePointFileNote(external) {
+  const who = typeof external?.checked_out_by === 'string' ? external.checked_out_by.trim() : '';
+  let url = '';
+  try {
+    const parsed = new URL(typeof external?.sharepoint_url === 'string' ? external.sharepoint_url : '');
+    if (parsed.protocol === 'https:') url = parsed.href;
+  } catch {
+    url = '';
+  }
+  return { checkedOut: who ? `Checked out in SharePoint by ${who}.` : '', url, linkText: 'Open in SharePoint' };
 }
 
 /** The mark of an unavailable SharePoint file, never colour alone. */

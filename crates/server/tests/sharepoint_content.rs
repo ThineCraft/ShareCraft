@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use collab_core::ids::NodeId;
 use common::{TIMEOUT, TestServer, TestUser, spawn_server_config_without_workers};
-use fake_graph::{Config, DownloadFault, FakeGraph, ItemFault};
+use fake_graph::{Config, DownloadFault, FakeGraph, ItemFault, Then};
 use fake_icap::{Behaviour, FakeIcap, eicar};
 use records::{
     ExternalItem, NewGraphState, NewSource, SCANNER_URL, ScanState, SourceKind, SourceMode,
@@ -789,6 +789,51 @@ async fn an_expired_download_address_is_asked_for_again_once() {
     assert_eq!(env.bytes(&ready), b"quarterly");
     assert_eq!(env.item_requests(), 2);
     assert_eq!(env.downloads(), 1);
+}
+
+/// The first download address is refused and, as it is, the item changes: the fresh address is
+/// asked for, the item is judged again, and nothing is downloaded or cached.
+async fn retry_finds_it_changed(then: Then) -> (Env, ExternalError) {
+    let env = Env::new().await;
+    let id = env.file("report.txt", b"quarterly");
+    env.sync(1).await;
+    env.fake
+        .download_fault(&env.drive, &id, Some(DownloadFault::StaleThen(then)));
+
+    let refused = env.refused("report.txt").await;
+
+    assert_eq!(env.item_requests(), 2, "the fresh address was asked for");
+    assert_eq!(env.downloads(), 0);
+    assert_eq!(env.cached_bytes().await, 0);
+    (env, refused)
+}
+
+#[tokio::test]
+async fn the_retry_refuses_an_item_that_gained_permissions_of_its_own() {
+    let (env, refused) = retry_finds_it_changed(Then::Restricted).await;
+    assert_eq!(refused, ExternalError::Denied);
+    // Not noted on the item: it shows again when the administrator allows it.
+    assert_eq!(env.item("report.txt").await.unavailable, None);
+}
+
+#[tokio::test]
+async fn the_retry_refuses_an_item_that_became_flagged() {
+    let (env, refused) = retry_finds_it_changed(Then::Flagged).await;
+    assert_eq!(refused, ExternalError::Flagged);
+    assert_eq!(
+        env.item("report.txt").await.unavailable,
+        Some(Unavailable::Flagged)
+    );
+}
+
+#[tokio::test]
+async fn the_retry_answers_gone_for_a_deleted_item() {
+    let (env, refused) = retry_finds_it_changed(Then::Deleted).await;
+    assert_eq!(refused, ExternalError::Gone);
+    assert_eq!(
+        env.item("report.txt").await.unavailable,
+        Some(Unavailable::Gone)
+    );
 }
 
 #[tokio::test]

@@ -450,6 +450,68 @@ async fn web_url_hidden_from_viewers() {
 }
 
 #[tokio::test]
+async fn the_file_details_say_who_checked_it_out_and_only_owners_get_the_address() {
+    let env = Env::new().await;
+    let id = env.file(&env.root, "a.txt", b"a");
+    env.file(&env.root, "b.txt", b"b");
+    let library = env.connected("Team files", None).await;
+    env.sync(library, 0).await.unwrap();
+    env.server
+        .records_db()
+        .set_node_access(
+            env.admin.id,
+            library,
+            Principal::User(env.viewer.id),
+            Some("viewer"),
+        )
+        .await
+        .unwrap();
+    let node = env.item_node(library, "a.txt").await;
+    let other = env.item_node(library, "b.txt").await;
+    let detail = |user: &TestUser, node: NodeId| {
+        let route = format!("/api/docs/{}", node.0);
+        let user = user.clone();
+        let env = &env;
+        async move {
+            let (status, answer) = env.call(&user, Method::GET, &route, None).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            answer["external"].clone()
+        }
+    };
+
+    // Nobody has it checked out yet; the owners are given the address, the viewer is not.
+    let address = format!("{WEB_URL}/a.txt");
+    for user in [&env.admin, &env.manager] {
+        let external = detail(user, node).await;
+        assert_eq!(external["sharepoint_url"], address.as_str());
+        assert!(external.get("checked_out_by").is_none(), "{external}");
+    }
+    let external = detail(&env.viewer, node).await;
+    assert!(external.get("sharepoint_url").is_none(), "{external}");
+
+    // Checked out in SharePoint: everyone who can read the file is told by whom.
+    env.fake
+        .set_checked_out_by(&env.drive, &id, Some("Grace Hopper"));
+    env.sync(library, 1).await.unwrap();
+    for user in [&env.admin, &env.manager, &env.viewer] {
+        let external = detail(user, node).await;
+        assert_eq!(external["checked_out_by"], "Grace Hopper", "{external}");
+    }
+    let viewer_sees = detail(&env.viewer, node).await;
+    assert!(
+        !viewer_sees.to_string().contains("sharepoint.com"),
+        "{viewer_sees}"
+    );
+    // Another file is not the one checked out.
+    let external = detail(&env.manager, other).await;
+    assert!(external.get("checked_out_by").is_none(), "{external}");
+    assert_eq!(
+        external["sharepoint_url"],
+        format!("{WEB_URL}/b.txt").as_str()
+    );
+}
+
+#[tokio::test]
 async fn show_restricted_is_admin_only() {
     let env = Env::new().await;
     let secret = env.folder(&env.root, "Secret");

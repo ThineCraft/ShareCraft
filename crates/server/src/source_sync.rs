@@ -1662,6 +1662,17 @@ enum Outcome {
     },
 }
 
+/// How long until `at`, from `now`, in plain words: "in about 5 minutes", never a raw time.
+fn wait_words(at: OffsetDateTime, now: OffsetDateTime) -> String {
+    let seconds = u64::try_from((at - now).whole_seconds()).unwrap_or(0);
+    let minutes = seconds.div_ceil(60).max(1);
+    match minutes {
+        1 => "in about a minute".to_owned(),
+        2..=119 => format!("in about {minutes} minutes"),
+        _ => format!("in about {} hours", minutes.div_ceil(60)),
+    }
+}
+
 /// Records how the sync of `config` went, as of `now`, in its status and the event log. The
 /// status is written only if the connection is still at `generation`: a change made meanwhile
 /// (another branch or folder, a token, "Sync now") must not be undone by this sync's bookmark.
@@ -1840,8 +1851,8 @@ async fn finish(
             };
             let reason = match (&e, config.kind) {
                 (SyncError::RateLimited(at), SourceKind::SharePoint) => format!(
-                    "SharePoint asked ShareCraft to slow down; the library is synced again \
-                     after {at}"
+                    "SharePoint asked ShareCraft to slow down; the library is synced again {}.",
+                    wait_words(*at, now)
                 ),
                 _ => e.to_string(),
             };
@@ -3827,6 +3838,18 @@ mod tests {
             dir: false,
             remote_id: None,
         }
+    }
+
+    #[test]
+    fn a_wait_is_said_in_minutes_never_as_a_raw_time() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let after = |seconds: i64| wait_words(now + time::Duration::seconds(seconds), now);
+        assert_eq!(after(-5), "in about a minute");
+        assert_eq!(after(30), "in about a minute");
+        assert_eq!(after(300), "in about 5 minutes");
+        assert_eq!(after(301), "in about 6 minutes");
+        assert_eq!(after(3 * 3600), "in about 3 hours");
+        assert!(!after(300).contains("+00"));
     }
 
     fn known(path: &str, sha: &str) -> SourceItem {
