@@ -818,3 +818,33 @@ async fn a_locked_file_with_a_verified_copy_is_still_read() {
     assert_eq!(env.downloads(), 1);
     assert_eq!(env.item("report.txt").await.unavailable, None);
 }
+
+#[tokio::test]
+async fn a_flagged_note_blocks_a_locked_file_and_lifts_when_graph_says_clean() {
+    let mut env = Env::new().await;
+    let a = env.file("a.txt", b"a");
+    let b = env.file("b.txt", b"b");
+    env.sync(1).await;
+    drop(env.ready("a.txt").await);
+    drop(env.ready("b.txt").await);
+
+    // Noted flagged, then SharePoint answers 423: the cached copy is still not served.
+    env.fake.set_malware(&env.drive, &a, true);
+    assert_eq!(env.refused("a.txt").await, ExternalError::Flagged);
+    env.fake.set_malware(&env.drive, &a, false);
+    env.fake.set_malware(&env.drive, &b, true);
+    assert_eq!(env.refused("b.txt").await, ExternalError::Flagged);
+    env.fake.fail_item(&env.drive, &b, Some(ItemFault::Locked));
+    assert_eq!(env.refused("b.txt").await, ExternalError::Flagged);
+    env.fake.fail_item(&env.drive, &b, None);
+
+    // Cleared in SharePoint: an online read serves it and lifts the note, so it is then served
+    // from the cache with SharePoint out of reach too.
+    let ready = env.ready("a.txt").await;
+    assert_eq!(env.bytes(&ready), b"a");
+    drop(ready);
+    assert_eq!(env.item("a.txt").await.unavailable, None);
+    env.fake.stop();
+    let ready = env.ready("a.txt").await;
+    assert_eq!(env.bytes(&ready), b"a");
+}

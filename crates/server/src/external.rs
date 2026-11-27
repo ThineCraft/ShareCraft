@@ -710,6 +710,15 @@ async fn materialise_graph(
             state.sources().wake(item.library);
             return Err(ExternalError::Denied);
         }
+        if item.unavailable == Some(Unavailable::Flagged) {
+            // SharePoint now says the file is clean: the note is lifted.
+            state
+                .db()
+                .set_external_unavailable(node, &item.tag, None)
+                .await
+                .map_err(database_failed)?;
+            item.unavailable = None;
+        }
         let tag = graph_tag(&seen);
         if tag != item.tag {
             // The file is not what the listing says: the library is looked at again, and this
@@ -784,6 +793,7 @@ async fn materialise_graph(
             let fresh = place.graph.item(&place.drive, &remote_id).await;
             if let Ok((again, Some(url))) = fresh
                 && !again.flagged
+                && !(again.own_permissions && !place.state.show_restricted)
                 && graph_tag(&again) == item.tag
             {
                 let mut ignored = false;
@@ -1065,7 +1075,11 @@ async fn graph_refusal(
             Err(ExternalError::Denied)
         }
         GraphError::Locked => {
-            // Reading a locked file is allowed: a verified copy is still served.
+            // Reading a locked file is allowed: a verified copy is still served, unless
+            // SharePoint has called it malware.
+            if item.unavailable == Some(Unavailable::Flagged) {
+                return Err(ExternalError::Flagged);
+            }
             if let Some(ready) = serve_cached(state, item).await? {
                 return Ok(ready);
             }
