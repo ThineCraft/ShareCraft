@@ -717,11 +717,13 @@ impl DownloadUrl {
         Url::parse(text).ok().map(Self)
     }
 
-    /// The whole address, token included. For tests that prove it is never printed; no caller
-    /// may log or show it.
+    /// Whether `text` shows this address: all of it, its path or its query. The address itself
+    /// is never given out; this is for tests that prove it is not printed.
     #[must_use]
-    pub fn reveal(&self) -> &str {
-        self.0.as_str()
+    pub fn appears_in(&self, text: &str) -> bool {
+        text.contains(self.0.as_str())
+            || text.contains(self.0.path())
+            || self.0.query().is_some_and(|query| text.contains(query))
     }
 }
 

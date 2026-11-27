@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use fake_graph::{Config, FakeGraph, Spell};
 use records::GraphKind;
-use reqwest::Url;
 use serde_json::json;
 use server::graph::{
     DeltaPage, DownloadUrl, Graph, GraphBases, GraphError, http_client, parse_item,
@@ -667,14 +666,16 @@ async fn no_secret_or_token_in_errors_or_debug() {
                 secret.as_str(),
                 "wrong-secret-xyz",
                 token.as_str(),
-                url.reveal(),
-                Url::parse(url.reveal()).unwrap().path(),
                 "AADSTS",
                 "itemNotFound",
                 "evil",
             ] {
                 assert!(!text.contains(hidden), "{text:?} contains {hidden:?}");
             }
+            assert!(
+                !url.appears_in(&text),
+                "the download address shows in {text:?}"
+            );
         }
     }
 }

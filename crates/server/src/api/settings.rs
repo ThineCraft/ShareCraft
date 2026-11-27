@@ -1,7 +1,8 @@
 //! The organisation's settings: sharing (whether anyone links may be made and used, and how
 //! long one may last), the regional defaults of sites (language and time zone), the file
 //! types blocked everywhere, the malware scanner, the approved file shares and the approved
-//! S3 endpoints with their default budgets, and the Microsoft 365 tenants with the SharePoint\n//! libraries approved for connection.
+//! S3 endpoints with their default budgets, and the Microsoft 365 tenants with the SharePoint
+//! libraries approved for connection.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -1265,7 +1266,7 @@ fn graph_bases(state: &AppState) -> Result<GraphBases, ApiError> {
     }
 }
 
-/// The context a tenant's secret is sealed under: see [`crate::graph::secret_context`].
+/// An event of a change to the Microsoft 365 settings, with the person who made it.
 fn tenant_event(kind: &'static str, actor: UserId, detail: Value) -> NewEvent {
     NewEvent {
         kind,
@@ -1746,10 +1747,10 @@ pub(crate) async fn withdraw_library(
         .find(|l| l.id == id)
         .ok_or(ApiError::NotFound)?;
     // A connection racing the withdrawal can make it fail; trying again works.
-    let stopped = db
-        .withdraw_graph_library(id)
-        .await
-        .map_err(|_| ApiError::Busy)?;
+    let stopped = db.withdraw_graph_library(id).await.map_err(|e| {
+        eprintln!("sharecraft-server: an approval could not be withdrawn: {e}");
+        ApiError::Busy
+    })?;
     for library in &stopped {
         state.sources().forget_failures(*library);
     }
