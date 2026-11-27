@@ -360,6 +360,7 @@ const ROUTES: &[(&str, Decision)] = &[
     ),
     ("GET /api/settings/s3", Read),
     ("GET /api/s3/endpoints", Read),
+    ("GET /api/sharepoint/libraries", Read),
     ("PUT /api/settings/s3", Allowed("organisation settings")),
     (
         "PUT /api/settings/shares/logins/{server}",
@@ -691,7 +692,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 172, "the number of registered routes changed");
+    assert_eq!(routes.len(), 173, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();
