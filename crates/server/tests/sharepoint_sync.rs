@@ -707,8 +707,6 @@ async fn restricted_folder_hidden_by_default_and_shown_when_allowed() {
 async fn subfolder_connection_shows_only_its_subtree() {
     let env = Env::open().await;
     let team = env.folder(&env.root, "Team");
-    // A folder connected on its own: its own permissions never hide it.
-    env.fake.set_own_permissions(&env.drive, &team, true);
     let plans = env.folder(&team, "Plans");
     env.file(&plans, "2027.txt", b"next year");
     env.file(&team, "notes.txt", b"notes");
@@ -719,6 +717,98 @@ async fn subfolder_connection_shows_only_its_subtree() {
     assert_eq!(env.paths().await, ["Plans", "Plans/2027.txt", "notes.txt"]);
     assert_eq!(env.status().await.hidden, 0);
     assert_eq!(env.children(env.library).await, ["Plans", "notes.txt"]);
+}
+
+#[tokio::test]
+async fn a_restricted_connected_folder_stays_hidden() {
+    let env = Env::open().await;
+    let secret = env.folder(&env.root, "Secret");
+    env.fake.set_own_permissions(&env.drive, &secret, true);
+    env.folder(&secret, "Plans");
+    env.file(&secret, "a.txt", b"a");
+    env.connect(Some(&secret), false).await;
+
+    env.sync(0).await.unwrap();
+    assert!(env.items().await.is_empty());
+    assert!(env.children(env.library).await.is_empty());
+    let status = env.status().await;
+    assert_eq!(status.state, SourceState::Ok);
+    assert_eq!(status.hidden, 1);
+    assert_eq!(status.hidden_detail["restricted"], 1);
+}
+
+#[tokio::test]
+async fn a_folder_inside_a_restricted_folder_stays_hidden() {
+    let env = Env::open().await;
+    let secret = env.folder(&env.root, "Secret");
+    env.fake.set_own_permissions(&env.drive, &secret, true);
+    let plans = env.folder(&secret, "Plans");
+    env.file(&plans, "2027.txt", b"next year");
+    env.file(&plans, "2028.txt", b"the year after");
+    env.connect(Some(&plans), false).await;
+
+    env.sync(0).await.unwrap();
+    assert!(env.items().await.is_empty());
+    assert_eq!(env.status().await.hidden_detail["restricted"], 2);
+}
+
+#[tokio::test]
+async fn a_folder_above_restricted_after_connecting_hides_at_the_next_sync() {
+    let env = Env::open().await;
+    let secret = env.folder(&env.root, "Secret");
+    let plans = env.folder(&secret, "Plans");
+    env.file(&plans, "2027.txt", b"next year");
+    env.connect(Some(&plans), false).await;
+    env.synced(0).await;
+    let node = env.item("2027.txt").await.node;
+
+    env.fake.set_own_permissions(&env.drive, &secret, true);
+    env.sync(1).await.unwrap();
+    assert_eq!(env.status().await.hidden_detail["restricted"], 1);
+    assert!(!env.in_bin(node).await, "one poll of grace");
+    env.sync(1 + POLL).await.unwrap();
+    assert!(env.in_bin(node).await);
+    assert!(env.items().await.is_empty());
+}
+
+#[tokio::test]
+async fn only_empty_restricted_folders_left_is_a_true_empty_answer() {
+    let env = Env::new().await;
+    let a = env.file(&env.root, "a.txt", b"a");
+    let private = env.folder(&env.root, "Private");
+    env.synced(0).await;
+    let node = env.item("a.txt").await.node;
+
+    env.fake.delete(&env.drive, &a);
+    env.fake.set_own_permissions(&env.drive, &private, true);
+    env.sync(1).await.unwrap();
+    assert_eq!(env.status().await.state, SourceState::Ok);
+    env.sync(1 + POLL).await.unwrap();
+    assert!(env.in_bin(node).await);
+    assert!(env.items().await.is_empty());
+}
+
+#[tokio::test]
+async fn moves_into_and_out_of_a_connected_folder() {
+    let env = Env::open().await;
+    let team = env.folder(&env.root, "Team");
+    let inside = env.file(&team, "inside.txt", b"inside");
+    env.file(&team, "stays.txt", b"stays");
+    let outside = env.file(&env.root, "outside.txt", b"outside");
+    env.connect(Some(&team), false).await;
+    env.synced(0).await;
+    let leaving = env.item("inside.txt").await.node;
+
+    env.fake.move_to(&env.drive, &outside, &team);
+    env.fake.move_to(&env.drive, &inside, &env.root);
+    let report = env.synced(1).await;
+    assert_eq!(report.added, 1);
+    let arrived = env.item("outside.txt").await;
+    assert_eq!(arrived.remote_id.as_deref(), Some(outside.as_str()));
+    assert!(!env.in_bin(leaving).await, "one poll of grace");
+    env.sync(1 + POLL).await.unwrap();
+    assert!(env.in_bin(leaving).await);
+    assert_eq!(env.paths().await, ["outside.txt", "stays.txt"]);
 }
 
 #[tokio::test]

@@ -182,9 +182,11 @@ impl StorageSource for GraphSource {
             )));
         }
         // A library that shows nothing at all while ShareCraft holds items is not believed:
-        // nothing is removed on its word.
+        // nothing is removed on its word. One whose items are all hidden (empty restricted
+        // folders, say) is a true answer.
         if built.entries.is_empty()
             && built.hidden.total() == 0
+            && built.unshown == 0
             && !db
                 .source_items(seen.library)
                 .await
@@ -354,6 +356,9 @@ pub struct Built {
     pub entries: Vec<TreeEntry>,
     pub hidden: Hidden,
     pub modified: HashMap<String, i64>,
+    /// Items below the connected folder (and the folder itself) not shown, folders included:
+    /// a listing that hides everything is not an empty answer.
+    pub unshown: usize,
 }
 
 /// Why an item below the connected folder is hidden, with everything below it.
@@ -391,9 +396,11 @@ enum Place {
 /// packages; a folder is not a file): packages (`packages`; only the package itself is
 /// counted), items SharePoint flagged (`flagged`), unless `show_restricted` items with
 /// permissions of their own (`restricted`), and `~$` lock files (`system`). Paths over 400
-/// characters and items over [`MAX_DEPTH`] levels down are hidden as long. The connected
-/// folder's own permissions never count. Names ShareCraft refuses, file policies and sizes are
-/// left to the engine.
+/// characters and items over [`MAX_DEPTH`] levels down are hidden as long. Unless
+/// `show_restricted`, a connected folder that has permissions of its own, or is inside a folder
+/// that has, is restricted with everything in it: only the library's top folder's own
+/// permissions never count. Names ShareCraft refuses, file policies and sizes are left to the
+/// engine.
 ///
 /// # Errors
 /// `Root` when the table has no top folder, `Folder` when `base` is not in it.
@@ -415,23 +422,37 @@ pub fn entries_of(
             .map(|item| item.id.as_str())
             .ok_or(NoBase::Root)?,
     };
+    let base_restricted = !show_restricted && restricted_from_above(base_id, &by_id);
     let mut places: HashMap<&str, Place> = HashMap::new();
     places.insert(
         base_id,
         Place::Below {
             path: String::new(),
             depth: 0,
-            reason: None,
+            reason: base_restricted.then_some(Reason::Restricted),
             inherited: false,
         },
     );
-    let mut built = Built::default();
+    let mut built = Built {
+        unshown: usize::from(base_restricted),
+        ..Built::default()
+    };
     for item in items {
         if item.id == base_id {
             continue;
         }
         let place = place_of(item.id.as_str(), &by_id, &mut places, show_restricted);
         let counted = item.kind != GraphKind::Folder;
+        if matches!(
+            place,
+            Place::TooDeep
+                | Place::Below {
+                    reason: Some(_),
+                    ..
+                }
+        ) {
+            built.unshown = built.unshown.saturating_add(1);
+        }
         match place {
             Place::Outside => {}
             Place::TooDeep => {
@@ -459,6 +480,7 @@ pub fn entries_of(
                 path, reason: None, ..
             } => {
                 if path.chars().count() > MAX_RELATIVE_CHARS {
+                    built.unshown = built.unshown.saturating_add(1);
                     if counted {
                         built.hidden.too_long = built.hidden.too_long.saturating_add(1);
                     }
@@ -494,6 +516,26 @@ pub fn entries_of(
         .entries
         .sort_by(|left, right| left.path.cmp(&right.path));
     Ok(built)
+}
+
+/// Whether the folder `base`, or a folder above it, has permissions of its own. The library's
+/// top folder never counts. A chain that loops or breaks is followed no further.
+fn restricted_from_above(base: &str, by_id: &HashMap<&str, &GraphItem>) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut at = Some(base);
+    while let Some(id) = at {
+        let Some(item) = by_id.get(id) else {
+            return false;
+        };
+        if item.is_root || !seen.insert(id) {
+            return false;
+        }
+        if item.own_permissions {
+            return true;
+        }
+        at = item.parent_id.as_deref();
+    }
+    false
 }
 
 /// The reason `item` itself is hidden, if any.
@@ -758,12 +800,10 @@ mod tests {
     }
 
     #[test]
-    fn a_connected_folder_shows_its_subtree_and_its_own_permissions_never_count() {
-        let mut team = folder("T", "R", "Team");
-        team.own_permissions = true;
+    fn a_connected_folder_shows_its_subtree_only() {
         let items = [
             root(),
-            team,
+            folder("T", "R", "Team"),
             file("A", "T", "a.txt"),
             file("O", "R", "outside.txt"),
         ];
@@ -778,6 +818,48 @@ mod tests {
             entries_of(&[file("A", "T", "a.txt")], None, false).unwrap_err(),
             NoBase::Root
         );
+    }
+
+    #[test]
+    fn a_restricted_connected_folder_or_one_inside_a_restricted_folder_hides_everything() {
+        let mut secret = folder("S", "R", "Secret");
+        secret.own_permissions = true;
+        let items = [
+            root(),
+            secret,
+            file("A", "S", "a.txt"),
+            folder("P", "S", "Plans"),
+            file("B", "P", "b.txt"),
+            folder("E", "P", "empty"),
+        ];
+        // The restricted folder connected itself, then a folder inside it.
+        for (base, files) in [("S", 2), ("P", 1)] {
+            let built = entries_of(&items, Some(base), false).unwrap();
+            assert!(built.entries.is_empty(), "{base}: {:?}", paths(&built));
+            assert_eq!(built.hidden.restricted, files, "{base}");
+            assert!(built.unshown > 0);
+            let shown = entries_of(&items, Some(base), true).unwrap();
+            assert_eq!(shown.hidden.total(), 0, "{base}");
+            assert!(!shown.entries.is_empty());
+        }
+        // The top folder's own sharing never counts.
+        let built = entries_of(
+            &[root(), folder("T", "R", "Team"), file("A", "T", "a.txt")],
+            Some("T"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(paths(&built), [("a.txt", EntryKind::File)]);
+    }
+
+    #[test]
+    fn only_empty_restricted_folders_are_hidden_not_nothing() {
+        let mut secret = folder("S", "R", "Secret");
+        secret.own_permissions = true;
+        let built = entries_of(&[root(), secret], None, false).unwrap();
+        assert!(built.entries.is_empty());
+        assert_eq!(built.hidden.total(), 0);
+        assert_eq!(built.unshown, 1);
     }
 
     #[test]
