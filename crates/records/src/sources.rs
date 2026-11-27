@@ -449,7 +449,7 @@ pub fn object_tag(size: u64, modified_s: i64, etag: &str, archived: bool) -> Str
     tag
 }
 
-/// Reads a change tag of either form (`x5-1700â€¦` and `x5-1700â€¦~ab12â€¦!a`) for an item of `size`
+/// Reads a change tag of either form (`x5-1700…` and `x5-1700…~ab12…!a`) for an item of `size`
 /// bytes. `None` when it is neither.
 #[must_use]
 pub fn external_tag_parts(tag: &str, size: u64) -> Option<TagParts> {
@@ -641,7 +641,7 @@ const SOURCE_COLUMNS: &str = "library_id, kind, owner, repo, branch, folder, loc
     last_checked_at, last_synced_at, last_error, retry_at, files, bytes, hidden, hidden_detail, \
     next_check_at";
 
-/// `from â€¦ where â€¦` for the connections whose library is live in a live site that is not
+/// `from … where …` for the connections whose library is live in a live site that is not
 /// archived and whose retry time (`$1` is now) has passed or is unset; the caller adds more
 /// conditions with `and`.
 const SYNCABLE: &str = "from library_sources s \
