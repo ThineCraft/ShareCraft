@@ -765,6 +765,22 @@ fn usage_from_row(row: &PgRow) -> Result<Usage, sqlx::Error> {
     })
 }
 
+/// `sql` (an upsert into `source_items`) keeping what was learned about a row's content
+/// (revision, read time, hash, refusal, version) only when the row still holds the same item:
+/// the same tag and, for an item its store names (SharePoint), the same node and identity. A
+/// row another named item takes over starts afresh; rows without identities (GitHub, shares,
+/// S3) keep the rule of the tag alone. Only fixed text is put in: the result is as safe as
+/// `sql`.
+fn same_content(sql: &'static str) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(sql.replace(
+        "source_items.blob_sha is not distinct from excluded.blob_sha",
+        "(source_items.blob_sha is not distinct from excluded.blob_sha \
+         and (coalesce(source_items.remote_id, excluded.remote_id) is null \
+              or (source_items.node_id = excluded.node_id \
+                  and source_items.remote_id is not distinct from excluded.remote_id)))",
+    ))
+}
+
 /// The tag stored for `entry`: its own, else the one built from its size and time.
 fn entry_tag(entry: &ExternalEntry) -> String {
     entry
@@ -1813,7 +1829,7 @@ impl Db {
         .bind(&e.repository_path)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
+        sqlx::query(same_content(
             "insert into source_items \
                  (library_id, path, repository_path, node_id, blob_sha, size, revision, \
                   modified_at, unavailable, remote_id) \
@@ -1834,7 +1850,7 @@ impl Db {
                                    then source_items.version_id else null end, \
                  blob_sha = excluded.blob_sha, missing_since = null, \
                  remote_id = excluded.remote_id",
-        )
+        ))
         .bind(library.0)
         .bind(&e.path)
         .bind(&e.repository_path)
@@ -2174,7 +2190,7 @@ impl Db {
     ) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
         for item in items {
-            sqlx::query(
+            sqlx::query(same_content(
                 "insert into source_items \
                      (library_id, path, repository_path, node_id, blob_sha, size, remote_id) \
                  values ($1, $2, $3, $4, $5, $6, $7) \
@@ -2194,7 +2210,7 @@ impl Db {
                                          then source_items.missing_since else null end, \
                      blob_sha = excluded.blob_sha, size = excluded.size, \
                      remote_id = excluded.remote_id",
-            )
+            ))
             .bind(library.0)
             .bind(&item.path)
             .bind(&item.repository_path)
@@ -2226,7 +2242,7 @@ impl Db {
         .bind(&item.repository_path)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
+        sqlx::query(same_content(
             "insert into source_items \
                  (library_id, path, repository_path, node_id, blob_sha, size, remote_id) \
              values ($1, $2, $3, $4, $5, $6, $7) \
@@ -2246,7 +2262,7 @@ impl Db {
                                      then source_items.missing_since else null end, \
                  blob_sha = excluded.blob_sha, size = excluded.size, \
                      remote_id = excluded.remote_id",
-        )
+        ))
         .bind(library.0)
         .bind(&item.path)
         .bind(&item.repository_path)

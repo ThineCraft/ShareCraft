@@ -857,6 +857,68 @@ async fn external_records_carry_the_identity_and_two_items_can_swap_places() {
 }
 
 #[tokio::test]
+async fn a_row_another_named_item_takes_over_forgets_what_was_learned_about_the_first() {
+    let f = fixture().await;
+    connected(&f).await;
+    let db = &f.test.db;
+    let one: NodeId = document_in(&f.test, f.user, f.library, f.site, "a.txt")
+        .await
+        .into();
+    let two: NodeId = document_in(&f.test, f.user, f.library, f.site, "b.txt")
+        .await
+        .into();
+    let entry = |node: NodeId, path: &str, id: &str| ExternalEntry {
+        node,
+        path: path.into(),
+        repository_path: path.into(),
+        size: 1,
+        mtime_ns: 1_000,
+        tag: None,
+        remote_id: Some(id.into()),
+    };
+    db.record_external_item(f.library, &entry(one, "a.txt", "01A"))
+        .await
+        .unwrap();
+    let tag = db.source_items(f.library).await.unwrap()[0]
+        .blob_sha
+        .clone()
+        .unwrap();
+    assert!(
+        db.set_external_unavailable(one, &tag, Some(Unavailable::Flagged))
+            .await
+            .unwrap()
+    );
+    // Another item with the same content takes the path (the first is gone).
+    db.record_external_item(f.library, &entry(two, "a.txt", "01B"))
+        .await
+        .unwrap();
+    let word: Option<String> =
+        sqlx::query_scalar("select unavailable from source_items where node_id = $1")
+            .bind(two.0)
+            .fetch_one(db.test_pool())
+            .await
+            .unwrap();
+    assert_eq!(word, None, "the second item is not refused for the first");
+
+    // The same item recorded again keeps what was learned.
+    assert!(
+        db.set_external_unavailable(two, &tag, Some(Unavailable::Flagged))
+            .await
+            .unwrap()
+    );
+    db.record_external_item(f.library, &entry(two, "a.txt", "01B"))
+        .await
+        .unwrap();
+    let word: Option<String> =
+        sqlx::query_scalar("select unavailable from source_items where node_id = $1")
+            .bind(two.0)
+            .fetch_one(db.test_pool())
+            .await
+            .unwrap();
+    assert_eq!(word.as_deref(), Some("flagged"));
+}
+
+#[tokio::test]
 async fn flagged_is_an_accepted_refusal() {
     let f = fixture().await;
     connected(&f).await;

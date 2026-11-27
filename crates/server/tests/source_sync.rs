@@ -18,14 +18,19 @@ use std::time::Duration;
 
 use collab_core::ids::{DocId, NodeId};
 use common::fake_github::{AUTHOR_NAME, FakeGithub};
-use common::{FileClient, TIMEOUT, TestServer, TestUser, spawn_server_config, start_fake_github};
+use common::{
+    FileClient, TIMEOUT, TestServer, TestUser, spawn_server_config,
+    spawn_server_config_without_workers, start_fake_github,
+};
 use records::{
     LinkKind, NewSource, NodeKind, Principal, SourceKind, SourceMode, SourceState, SourceStatus,
+    external_tag,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use server::AppState;
 use server::github::git_blob_id;
+use server::source::{EntryKind, TreeEntry};
 use server::source_sync::{SyncError, SyncReport, recover_stale_syncs, sync_once, token_context};
 use server::tree::{self, TreeOp};
 use sqlx::Connection;
@@ -1312,4 +1317,320 @@ async fn hidden_files_do_not_push_their_siblings_to_a_suffix() {
         .map(|(n, _, _)| n)
         .collect();
     assert_eq!(names, ["a.md"]);
+}
+
+// Items the store names by an identity of its own (SharePoint's driveItem id), through a
+// scripted listing: no connected store gives identities yet.
+
+#[cfg(windows)]
+const NAMED_ROOT: &str = r"C:\approved";
+#[cfg(not(windows))]
+const NAMED_ROOT: &str = "/approved";
+
+struct Named {
+    server: TestServer,
+    admin: TestUser,
+    library: NodeId,
+    state: AppState,
+}
+
+impl Named {
+    async fn new() -> Self {
+        let server = spawn_server_config_without_workers(|_| {}).await;
+        let admin = server.admin("Ada Admin").await;
+        let library = common::Site::library(&server).await;
+        let state = server.app_state().await;
+        let db = server.records_db();
+        db.set_setting(admin.id, records::SHARE_ROOTS, json!([NAMED_ROOT]))
+            .await
+            .unwrap();
+        db.connect_source(&NewSource {
+            library,
+            kind: SourceKind::Share,
+            owner: String::new(),
+            repo: String::new(),
+            branch: String::new(),
+            folder: String::new(),
+            location: Some(NAMED_ROOT.to_owned()),
+            mode: SourceMode::ReadOnly,
+            token: None,
+            poll_seconds: 60,
+            connected_by: admin.id,
+        })
+        .await
+        .unwrap();
+        Self {
+            server,
+            admin,
+            library,
+            state,
+        }
+    }
+
+    async fn sync(&self, entries: Vec<TreeEntry>) -> Result<Option<SyncReport>, SyncError> {
+        self.state
+            .sources()
+            .script_listing_for_tests(self.library, entries);
+        sync_once(&self.state, self.library, OffsetDateTime::now_utc()).await
+    }
+
+    async fn synced(&self, entries: Vec<TreeEntry>) -> SyncReport {
+        self.sync(entries)
+            .await
+            .unwrap()
+            .expect("the listing changed")
+    }
+
+    /// The node recorded at `path`.
+    async fn at(&self, path: &str) -> NodeId {
+        self.server
+            .records_db()
+            .source_items(self.library)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| item.path == path)
+            .unwrap_or_else(|| panic!("nothing recorded at {path}"))
+            .node
+    }
+
+    async fn node(&self, id: NodeId) -> records::Node {
+        self.server.records_db().node(id).await.unwrap().unwrap()
+    }
+
+    async fn live_children(&self, parent: NodeId) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .server
+            .records_db()
+            .live_children(parent)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|node| node.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn admin_user(&self) -> records::User {
+        self.server
+            .records_db()
+            .user(self.admin.id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+fn named_file(path: &str, id: &str, size: u64) -> TreeEntry {
+    TreeEntry {
+        path: path.to_owned(),
+        kind: EntryKind::File,
+        sha: external_tag(size, 1_000),
+        size,
+        remote_id: Some(id.to_owned()),
+    }
+}
+
+fn named_dir(path: &str, id: &str) -> TreeEntry {
+    TreeEntry {
+        path: path.to_owned(),
+        kind: EntryKind::Dir,
+        sha: String::new(),
+        size: 0,
+        remote_id: Some(id.to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn a_renamed_folder_keeps_its_node_and_everything_in_it() {
+    let env = Named::new().await;
+    env.synced(vec![
+        named_dir("docs", "D"),
+        named_file("docs/a.txt", "A", 1),
+        named_dir("docs/sub", "S"),
+        named_file("docs/sub/b.txt", "B", 2),
+    ])
+    .await;
+    let (d, a, s, b) = (
+        env.at("docs").await,
+        env.at("docs/a.txt").await,
+        env.at("docs/sub").await,
+        env.at("docs/sub/b.txt").await,
+    );
+    let report = env
+        .synced(vec![
+            named_dir("guide", "D"),
+            named_file("guide/a.txt", "A", 1),
+            named_dir("guide/sub", "S"),
+            named_file("guide/sub/b.txt", "B", 2),
+        ])
+        .await;
+    assert_eq!((report.added, report.removed, report.moved), (0, 0, 1));
+    assert_eq!(env.at("guide").await, d);
+    assert_eq!(env.at("guide/a.txt").await, a);
+    assert_eq!(env.at("guide/sub").await, s);
+    assert_eq!(env.at("guide/sub/b.txt").await, b);
+    assert_eq!(env.node(d).await.name, "guide");
+    assert_eq!(env.node(a).await.parent, Some(d));
+    assert_eq!(env.node(b).await.parent, Some(s));
+    assert_eq!(env.live_children(env.library).await, ["guide"]);
+    // Nothing is left to do.
+    assert!(
+        env.sync(vec![
+            named_dir("guide", "D"),
+            named_file("guide/a.txt", "A", 1),
+            named_dir("guide/sub", "S"),
+            named_file("guide/sub/b.txt", "B", 2),
+        ])
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn two_files_that_swap_names_keep_their_nodes() {
+    let env = Named::new().await;
+    env.synced(vec![
+        named_file("a.txt", "1", 1),
+        named_file("b.txt", "2", 2),
+    ])
+    .await;
+    let (one, two) = (env.at("a.txt").await, env.at("b.txt").await);
+    env.synced(vec![
+        named_file("a.txt", "2", 2),
+        named_file("b.txt", "1", 1),
+    ])
+    .await;
+    assert_eq!(env.at("a.txt").await, two);
+    assert_eq!(env.at("b.txt").await, one);
+    assert_eq!(env.node(one).await.name, "b.txt");
+    assert_eq!(env.node(two).await.name, "a.txt");
+}
+
+#[tokio::test]
+async fn a_file_and_a_folder_moved_into_a_new_folder_keep_their_nodes() {
+    let env = Named::new().await;
+    env.synced(vec![
+        named_file("x.txt", "X", 1),
+        named_dir("f", "F"),
+        named_file("f/y.txt", "Y", 2),
+    ])
+    .await;
+    let (x, f, y) = (
+        env.at("x.txt").await,
+        env.at("f").await,
+        env.at("f/y.txt").await,
+    );
+    // A new folder takes the moved folder's old name too.
+    env.synced(vec![
+        named_dir("f", "G"),
+        named_file("f/z.txt", "Z", 3),
+        named_dir("n", "N"),
+        named_file("n/x.txt", "X", 1),
+        named_dir("n/f", "F"),
+        named_file("n/f/y.txt", "Y", 2),
+    ])
+    .await;
+    let n = env.at("n").await;
+    assert_eq!(env.at("n/x.txt").await, x);
+    assert_eq!(env.at("n/f").await, f);
+    assert_eq!(env.at("n/f/y.txt").await, y);
+    assert_eq!(env.node(x).await.parent, Some(n));
+    assert_eq!(env.node(f).await.parent, Some(n));
+    assert_eq!(env.node(f).await.name, "f");
+    assert_eq!(env.node(y).await.parent, Some(f));
+    assert_ne!(env.at("f").await, f);
+    assert_eq!(env.live_children(env.library).await, ["f", "n"]);
+}
+
+#[tokio::test]
+async fn a_rename_onto_the_name_of_a_deleted_file_takes_it_at_once() {
+    let env = Named::new().await;
+    env.synced(vec![
+        named_file("a.txt", "1", 1),
+        named_file("b.txt", "2", 2),
+    ])
+    .await;
+    let (one, two) = (env.at("a.txt").await, env.at("b.txt").await);
+    // a.txt deleted, then b.txt renamed a.txt.
+    let listing = vec![named_file("a.txt", "2", 2)];
+    env.synced(listing.clone()).await;
+    assert!(env.node(one).await.deleted);
+    assert_eq!(env.at("a.txt").await, two);
+    assert_eq!(env.node(two).await.name, "a.txt");
+    // And the next syncs have nothing left to do.
+    assert!(env.sync(listing.clone()).await.unwrap().is_none());
+    assert!(env.sync(listing).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn folders_moved_around_each_other_make_no_cycle() {
+    let env = Named::new().await;
+    env.synced(vec![
+        named_dir("y", "Y"),
+        named_dir("y/x", "X"),
+        named_file("y/x/f.txt", "F", 1),
+    ])
+    .await;
+    let (y, x, f) = (
+        env.at("y").await,
+        env.at("y/x").await,
+        env.at("y/x/f.txt").await,
+    );
+    // A new folder n; x moved into it, then y into x.
+    env.synced(vec![
+        named_dir("n", "N"),
+        named_dir("n/x", "X"),
+        named_dir("n/x/y", "Y"),
+        named_file("n/x/y/f.txt", "F", 1),
+    ])
+    .await;
+    let n = env.at("n").await;
+    assert_eq!(env.node(x).await.parent, Some(n));
+    assert_eq!(env.node(y).await.parent, Some(x));
+    assert_eq!(env.node(f).await.parent, Some(y));
+    assert_eq!(env.live_children(env.library).await, ["n"]);
+}
+
+#[tokio::test]
+async fn a_folder_recorded_but_not_moved_is_moved_later_and_never_remade() {
+    let env = Named::new().await;
+    env.synced(vec![named_dir("a", "A"), named_file("a/x.txt", "X", 1)])
+        .await;
+    let (a, x) = (env.at("a").await, env.at("a/x.txt").await);
+    // The folder has its own permissions.
+    let db = env.server.records_db();
+    assert!(db.break_inheritance(env.admin.id, a).await.unwrap());
+    // Something else holds the name the folder is renamed to, so the sync stops part way.
+    let admin = env.admin_user().await;
+    let blocker = NodeId(uuid::Uuid::new_v4());
+    tree::apply(
+        &env.state,
+        &admin,
+        TreeOp::Create {
+            parent: Some(env.library),
+            kind: NodeKind::Folder,
+            name: "b".to_owned(),
+            id: blocker,
+        },
+    )
+    .await
+    .unwrap();
+    let renamed = vec![named_dir("b", "A"), named_file("b/x.txt", "X", 1)];
+    assert!(env.sync(renamed.clone()).await.is_err());
+    tree::apply(&env.state, &admin, TreeOp::Delete { id: blocker })
+        .await
+        .unwrap();
+    // The next sync finishes the same move: the folder is never lost and made again.
+    env.synced(renamed).await;
+    assert_eq!(env.at("b").await, a);
+    assert_eq!(env.at("b/x.txt").await, x);
+    let folder = env.node(a).await;
+    assert_eq!(folder.name, "b");
+    assert!(!folder.deleted);
+    assert!(folder.unique_scope, "the folder keeps its own permissions");
+    assert_eq!(env.node(x).await.parent, Some(a));
+    assert_eq!(env.live_children(env.library).await, ["b"]);
 }
