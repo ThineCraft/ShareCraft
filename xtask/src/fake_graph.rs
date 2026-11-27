@@ -121,6 +121,8 @@ pub enum DownloadFault {
     CutAfter(usize),
     /// As `CutAfter`, for the first download only: the next ones are whole.
     CutOnce(usize),
+    /// The first download is refused (403), as an address that has expired is; the next are whole.
+    StaleOnce,
     /// Sends the right number of bytes, but not the item's: the hash will not match.
     WrongBytes,
 }
@@ -1645,6 +1647,10 @@ fn download(st: &mut State, req: &Request, segments: &[&str]) -> Response {
         Some(DownloadFault::CutOnce(n)) => {
             cut_after = Some(n);
             item.download_fault = None;
+        }
+        Some(DownloadFault::StaleOnce) => {
+            item.download_fault = None;
+            return Response::error(403, "accessDenied", "The address has expired.");
         }
         Some(DownloadFault::WrongBytes) => {
             for byte in &mut body {

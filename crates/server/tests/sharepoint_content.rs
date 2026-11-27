@@ -733,3 +733,88 @@ async fn a_withdrawn_approval_refuses_even_cached_content() {
 
     assert_eq!(env.refused("report.txt").await, ExternalError::NotApproved);
 }
+
+#[tokio::test]
+async fn a_flagged_file_is_never_served_from_cache_even_offline() {
+    let env = Env::new().await;
+    let names = ["a.txt", "b.txt", "c.txt"];
+    let ids: Vec<String> = names
+        .iter()
+        .map(|name| env.file(name, name.as_bytes()))
+        .collect();
+    env.sync(1).await;
+    for name in names {
+        drop(env.ready(name).await);
+    }
+    // SharePoint calls them malware; one read of each notes it, before any listing does.
+    for (name, id) in names.iter().zip(&ids) {
+        env.fake.set_malware(&env.drive, id, true);
+        assert_eq!(env.refused(name).await, ExternalError::Flagged);
+    }
+    // One is cleared again: asking SharePoint again is how it recovers.
+    env.fake.set_malware(&env.drive, &ids[2], false);
+    let ready = env.ready("c.txt").await;
+    assert_eq!(env.bytes(&ready), b"c.txt");
+    drop(ready);
+
+    // Throttled: the cached copy of a flagged file is still not served.
+    env.fake.throttle(429, 3600, fake_graph::Spell::Next(1000));
+    assert_eq!(env.refused("a.txt").await, ExternalError::Flagged);
+    // And the library is now known to be offline: the same.
+    assert_eq!(env.refused("b.txt").await, ExternalError::Flagged);
+}
+
+#[tokio::test]
+async fn a_flagged_file_is_not_served_when_graph_is_unreachable() {
+    let mut env = Env::new().await;
+    let id = env.file("a.txt", b"a");
+    env.sync(1).await;
+    drop(env.ready("a.txt").await);
+    env.fake.set_malware(&env.drive, &id, true);
+    assert_eq!(env.refused("a.txt").await, ExternalError::Flagged);
+    env.fake.stop();
+    assert_eq!(env.refused("a.txt").await, ExternalError::Flagged);
+}
+
+#[tokio::test]
+async fn an_expired_download_address_is_asked_for_again_once() {
+    let env = Env::new().await;
+    let id = env.file("report.txt", b"quarterly");
+    env.sync(1).await;
+    env.fake
+        .download_fault(&env.drive, &id, Some(DownloadFault::StaleOnce));
+
+    let ready = env.ready("report.txt").await;
+
+    assert_eq!(env.bytes(&ready), b"quarterly");
+    assert_eq!(env.item_requests(), 2);
+    assert_eq!(env.downloads(), 1);
+}
+
+#[tokio::test]
+async fn a_file_restricted_in_sharepoint_since_the_listing_is_refused() {
+    let env = Env::new().await;
+    let id = env.file("report.txt", b"quarterly");
+    env.sync(1).await;
+    env.fake.set_own_permissions(&env.drive, &id, true);
+
+    assert_eq!(env.refused("report.txt").await, ExternalError::Denied);
+
+    assert_eq!(env.downloads(), 0);
+    assert_eq!(env.cached_bytes().await, 0);
+}
+
+#[tokio::test]
+async fn a_locked_file_with_a_verified_copy_is_still_read() {
+    let env = Env::new().await;
+    let id = env.file("report.txt", b"quarterly");
+    env.sync(1).await;
+    drop(env.ready("report.txt").await);
+    env.fake.fail_item(&env.drive, &id, Some(ItemFault::Locked));
+
+    let ready = env.ready("report.txt").await;
+
+    assert_eq!(env.bytes(&ready), b"quarterly");
+    assert_eq!(env.downloads(), 1);
+    assert_eq!(env.item("report.txt").await.unavailable, None);
+}

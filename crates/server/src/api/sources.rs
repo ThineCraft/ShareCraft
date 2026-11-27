@@ -957,8 +957,8 @@ async fn folder_chain(
     Ok(chain)
 }
 
-/// One lock for each approval, kept for as long as the process lives (an approval is a few
-/// bytes; there are at most 50).
+/// One lock for each approval, kept for as long as the process lives (an entry is a few
+/// bytes, and approvals come and go rarely, so the map is not trimmed).
 fn connect_lock(approval: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<
         std::sync::Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>>,

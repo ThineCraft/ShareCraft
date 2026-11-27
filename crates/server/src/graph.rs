@@ -678,9 +678,14 @@ impl Graph {
         drive_id: &str,
         id: &str,
     ) -> Result<(GraphItem, Option<DownloadUrl>), GraphError> {
-        let value = self
-            .get_json(self.api(&["drives", drive_id, "items", id])?)
+        let url = self.api(&["drives", drive_id, "items", id])?;
+        // Sharing information, as in the change feed: a file with permissions of its own says so.
+        let response = self
+            .send(Auth::Token, |c| {
+                c.get(url.clone()).header("Prefer", "hierarchicalsharing")
+            })
             .await?;
+        let value = read_json(response).await?;
         let item = parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
         let download = value
             .get("@microsoft.graph.downloadUrl")

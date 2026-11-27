@@ -684,7 +684,7 @@ async fn materialise_graph(
         // library no longer lists (flagged, restricted) is not opened through a stale node.
         graph_row_refusal(state, &item, &place.state).await?;
         if state.shares().offline(item.library) {
-            return cached_while_offline(state, &item).await;
+            return cached_unless_flagged(state, &item).await;
         }
         let remote_id = item.remote_id.clone().ok_or(ExternalError::Failed)?;
         let (seen, url) = match place.graph.item(&place.drive, &remote_id).await {
@@ -703,6 +703,12 @@ async fn materialise_graph(
                 .map_err(database_failed)?;
             state.sources().wake(item.library);
             return Err(ExternalError::Flagged);
+        }
+        if seen.own_permissions && !place.state.show_restricted {
+            // Restricted in SharePoint since the listing: not noted on the item, which shows
+            // again as soon as the administrator allows it.
+            state.sources().wake(item.library);
+            return Err(ExternalError::Denied);
         }
         let tag = graph_tag(&seen);
         if tag != item.tag {
@@ -771,7 +777,20 @@ async fn materialise_graph(
         }
 
         let old_hash = item.sha256;
-        let held = match download_checked(state, &place.graph, &item, &url).await {
+        let mut stale = false;
+        let mut result = download_checked(state, &place.graph, &item, &url, &mut stale).await;
+        if stale && result.is_err() {
+            // The pre-authenticated address was refused (it may have expired): one fresh one.
+            let fresh = place.graph.item(&place.drive, &remote_id).await;
+            if let Ok((again, Some(url))) = fresh
+                && !again.flagged
+                && graph_tag(&again) == item.tag
+            {
+                let mut ignored = false;
+                result = download_checked(state, &place.graph, &item, &url, &mut ignored).await;
+            }
+        }
+        let held = match result {
             Ok(held) => held,
             Err(error) => {
                 drop(permit);
@@ -803,6 +822,7 @@ async fn download_checked(
     graph: &Graph,
     item: &ExternalItem,
     url: &crate::graph::DownloadUrl,
+    stale: &mut bool,
 ) -> Result<Held, ExternalError> {
     let expected = match graph_tag_parts(&item.tag, item.size) {
         Some(GraphTag::Quick(hash)) => Some(hash),
@@ -815,7 +835,13 @@ async fn download_checked(
         tries += 1;
         let download = match graph.open_download(url).await {
             Ok(download) => download,
-            Err(error) => return download_refusal(state, item, error).await,
+            Err(error) => {
+                *stale = matches!(
+                    error,
+                    GraphError::NotFound | GraphError::Forbidden | GraphError::Unauthorized
+                );
+                return download_refusal(state, item, error).await;
+            }
         };
         let quick = Arc::new(Mutex::new(QuickXor::new()));
         match store_download(state.blobs(), download, item.size, Arc::clone(&quick)).await {
@@ -1039,6 +1065,10 @@ async fn graph_refusal(
             Err(ExternalError::Denied)
         }
         GraphError::Locked => {
+            // Reading a locked file is allowed: a verified copy is still served.
+            if let Some(ready) = serve_cached(state, item).await? {
+                return Ok(ready);
+            }
             state
                 .db()
                 .set_external_unavailable(item.node, &item.tag, Some(Unavailable::Locked))
@@ -1050,17 +1080,29 @@ async fn graph_refusal(
         // connected.
         GraphError::Unauthorized => {
             state.sources().wake(item.library);
-            cached_while_offline(state, item).await
+            cached_unless_flagged(state, item).await
         }
         GraphError::Throttled { .. } | GraphError::Offline => {
             state.shares().mark_offline(item.library, OFFLINE_FOR);
-            cached_while_offline(state, item).await
+            cached_unless_flagged(state, item).await
         }
         GraphError::Resync | GraphError::Conflict | GraphError::Failed(_) => {
             eprintln!("sharecraft-server: a SharePoint read failed: {error}");
             Err(ExternalError::Failed)
         }
     }
+}
+
+/// The cached copy for a read that cannot ask SharePoint, unless SharePoint has said the file
+/// is malware: that is not forgotten until SharePoint has been asked again.
+async fn cached_unless_flagged(
+    state: &AppState,
+    item: &ExternalItem,
+) -> Result<Ready, ExternalError> {
+    if item.unavailable == Some(Unavailable::Flagged) {
+        return Err(ExternalError::Flagged);
+    }
+    cached_while_offline(state, item).await
 }
 
 /// What a failed start of a download means for the read.
