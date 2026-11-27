@@ -1634,3 +1634,89 @@ async fn a_folder_recorded_but_not_moved_is_moved_later_and_never_remade() {
     assert_eq!(env.node(x).await.parent, Some(a));
     assert_eq!(env.live_children(env.library).await, ["b"]);
 }
+
+#[tokio::test]
+async fn a_folder_replaced_by_another_at_its_path_gets_a_new_node() {
+    let env = Named::new().await;
+    env.synced(vec![
+        named_dir("docs", "A"),
+        named_file("docs/a.txt", "X", 1),
+    ])
+    .await;
+    let a = env.at("docs").await;
+    let db = env.server.records_db();
+    assert!(db.break_inheritance(env.admin.id, a).await.unwrap());
+    // The store's docs was deleted and another docs made in its place.
+    env.synced(vec![
+        named_dir("docs", "B"),
+        named_file("docs/b.txt", "Y", 2),
+    ])
+    .await;
+    let b = env.at("docs").await;
+    assert_ne!(b, a, "the new folder is another node");
+    let folder = env.node(b).await;
+    assert!(
+        !folder.unique_scope,
+        "the old folder's permissions do not cover it"
+    );
+    assert!(env.node(a).await.deleted);
+    assert_eq!(env.live_children(b).await, ["b.txt"]);
+    assert_eq!(env.live_children(env.library).await, ["docs"]);
+}
+
+#[tokio::test]
+async fn an_item_recorded_without_identity_keeps_its_node_and_gains_it() {
+    let env = Named::new().await;
+    let unnamed = |entry: TreeEntry| TreeEntry {
+        remote_id: None,
+        ..entry
+    };
+    env.synced(vec![
+        unnamed(named_dir("docs", "D")),
+        unnamed(named_file("docs/a.txt", "A", 1)),
+    ])
+    .await;
+    let (d, a) = (env.at("docs").await, env.at("docs/a.txt").await);
+    let named = vec![named_dir("docs", "D"), named_file("docs/a.txt", "A", 1)];
+    env.synced(named.clone()).await;
+    assert_eq!(env.at("docs").await, d);
+    assert_eq!(env.at("docs/a.txt").await, a);
+    let ids: Vec<Option<String>> = env
+        .server
+        .records_db()
+        .source_items(env.library)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.remote_id)
+        .collect();
+    assert!(ids.iter().all(Option::is_some), "{ids:?}");
+    // Nothing is left to do, and nothing fails.
+    assert!(env.sync(named.clone()).await.unwrap().is_none());
+    assert!(env.sync(named).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn what_moves_out_of_a_folder_a_file_replaces_is_not_binned_with_it() {
+    let env = Named::new().await;
+    env.synced(vec![
+        named_dir("f.md", "F"),
+        named_file("f.md/x.txt", "X", 1),
+    ])
+    .await;
+    let (f, x) = (env.at("f.md").await, env.at("f.md/x.txt").await);
+    // The folder is deleted, a file takes its name, and x.txt moves into a new folder.
+    env.synced(vec![
+        named_file("f.md", "Z", 3),
+        named_dir("n", "N"),
+        named_file("n/x.txt", "X", 1),
+    ])
+    .await;
+    let n = env.at("n").await;
+    assert_eq!(env.at("n/x.txt").await, x);
+    let moved = env.node(x).await;
+    assert!(!moved.deleted);
+    assert_eq!(moved.parent, Some(n));
+    assert!(env.node(f).await.deleted);
+    assert_eq!(env.live_children(env.library).await, ["f.md", "n"]);
+}

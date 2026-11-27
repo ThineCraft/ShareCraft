@@ -346,8 +346,9 @@ fn final_place(path: &str, moved: &HashMap<&str, &str>, kept: &HashSet<&str>) ->
 }
 
 /// The path rules of [`plan`] for `wanted` and `known` (what identity did not match), into
-/// `plan`. Only items `usable` are matched by path, and only to an entry with the same identity
-/// (none, for GitHub, shares and S3): another identity at a path is another item. The
+/// `plan`. Only items `usable` are matched by path, and not to an entry with another identity
+/// than recorded: two identities at a path are two items. An item recorded with no identity
+/// is the entry at its path that has one, and is recorded again under it (`follow`). The
 /// single-blob move rule is for items and entries without an identity.
 fn by_path(
     wanted: &[&Entry],
@@ -366,20 +367,29 @@ fn by_path(
     for &entry in wanted {
         let found = known_at
             .get(entry.repository_path.as_str())
-            .filter(|item| item.remote_id == entry.remote_id);
+            .filter(|item| item.remote_id.is_none() || item.remote_id == entry.remote_id);
         if let Some(item) = found {
             handled.insert(item.node);
         }
+        // Recorded with no identity, now listed with one: recorded again under it.
+        let gains_id = found.is_some_and(|item| item.remote_id != entry.remote_id);
         match found {
             None => new.push(entry),
             Some(item) => match (&item.blob_sha, entry.dir) {
-                (None, true) if item.path == entry.path && !repairs.contains(&item.node) => {}
+                (None, true) if item.path == entry.path && !repairs.contains(&item.node) => {
+                    if gains_id {
+                        plan.follow.push(((*item).clone(), entry.clone()));
+                    }
+                }
                 (Some(sha), false)
                     if *sha == entry.sha
                         && item.path == entry.path
                         && !repairs.contains(&item.node) =>
                 {
                     plan.unchanged += 1;
+                    if gains_id {
+                        plan.follow.push(((*item).clone(), entry.clone()));
+                    }
                 }
                 (Some(sha), false) if *sha == entry.sha => {
                     plan.moves.push(((*item).clone(), entry.clone()));
@@ -1493,8 +1503,7 @@ pub async fn sync_once(
     .await
 }
 
-/// The sync of a SharePoint library, until its source is written.
-/// Runs a sync of the library config connects, with the source of its kind.
+/// Runs a sync of the library `config` connects, with the source of its kind.
 async fn run_kind(
     state: &AppState,
     config: &SourceConfig,
@@ -1566,6 +1575,7 @@ impl StorageSource for Scripted {
     }
 }
 
+/// The sync of a SharePoint library, until its source is written.
 fn not_read_yet() -> Failure {
     Failure::from(failed("SharePoint libraries are not read yet."))
 }
@@ -2619,6 +2629,13 @@ fn parent_path(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
+/// Whether the gone folder `node` may be taken over by the new folder `entry` of its name:
+/// never when the store names them as two items (another folder, another node).
+fn same_folder(gone: &HashMap<NodeId, SourceItem>, node: NodeId, entry: &Entry) -> bool {
+    gone.get(&node)
+        .is_some_and(|item| item.remote_id.is_none() || item.remote_id == entry.remote_id)
+}
+
 /// Whether `entry` is `item` by the store's own identity (never for GitHub, shares or S3).
 fn same_item(item: &SourceItem, entry: &Entry) -> bool {
     item.remote_id.is_some() && item.remote_id == entry.remote_id
@@ -2874,6 +2891,35 @@ async fn apply(
             check_generation(state, library, generation, applied_operations).await?;
         }
     }
+    // A folder the store names that is gone while something new takes its name gives the name
+    // up now (a temporary one) and goes to the bin with the other gone folders after the moves,
+    // so what moves out of it is never binned with it, and its node is never another folder's.
+    let add_names: HashSet<String> = plan
+        .add
+        .iter()
+        .map(|entry| entry.path.to_lowercase())
+        .collect();
+    for item in gone_folders
+        .values()
+        .filter(|item| item.remote_id.is_some() && add_names.contains(&item.path.to_lowercase()))
+    {
+        let name = work.vacate(item).await?;
+        // Recorded under the name it has now, so its record no longer holds the path either.
+        let parked = join(parent_path(&item.path), &name);
+        let parked = SourceItem {
+            path: parked.clone(),
+            repository_path: parked,
+            ..item.clone()
+        };
+        state
+            .db()
+            .replace_source_item(library, &parked)
+            .await
+            .map_err(db_failed)?;
+        work.folders.remove(&item.path);
+        applied_operations = applied_operations.saturating_add(1);
+        check_generation(state, library, generation, applied_operations).await?;
+    }
     if matches!(mode, ContentMode::External) {
         // A file replacing a folder needs that folder's name freed before the combined batch is
         // created. Other gone folders stay until after moves, preserving the existing ordering.
@@ -2885,7 +2931,9 @@ async fn apply(
             .collect();
         let replaced_folders: Vec<NodeId> = gone_folders
             .iter()
-            .filter(|(_, item)| file_add_paths.contains(item.path.as_str()))
+            .filter(|(_, item)| {
+                item.remote_id.is_none() && file_add_paths.contains(item.path.as_str())
+            })
             .map(|(node, _)| *node)
             .collect();
         for node in replaced_folders {
@@ -3060,7 +3108,9 @@ impl Applying<'_> {
                         continue;
                     }
                     Some(node)
-                        if node.kind == NodeKind::Folder && gone.remove(&node.id).is_some() =>
+                        if node.kind == NodeKind::Folder
+                            && same_folder(gone, node.id, entry)
+                            && gone.remove(&node.id).is_some() =>
                     {
                         if node.name != name {
                             self.change(
@@ -3273,8 +3323,9 @@ impl Applying<'_> {
             .map_err(db_failed)
     }
 
-    /// Makes the folder `entry`, or adopts one of its name there: one the sync made but did not
-    /// record, or a recorded one about to go whose name differs only in case.
+    /// Makes the folder `entry`, or adopts one of its name there (ignoring case): one the sync
+    /// made but did not record, or a recorded one about to go that is not another item the store
+    /// names (see [`same_folder`]).
     async fn add_folder(
         &mut self,
         entry: &Entry,
@@ -3288,7 +3339,11 @@ impl Applying<'_> {
             Some(node) if node.kind == NodeKind::Folder && !self.tracked.contains(&node.id) => {
                 node.id
             }
-            Some(node) if node.kind == NodeKind::Folder && gone.remove(&node.id).is_some() => {
+            Some(node)
+                if node.kind == NodeKind::Folder
+                    && same_folder(gone, node.id, entry)
+                    && gone.remove(&node.id).is_some() =>
+            {
                 if node.name != name {
                     self.change(
                         TreeOp::Rename {
@@ -3350,8 +3405,9 @@ impl Applying<'_> {
     }
 
     /// Gives the node of `item` a temporary name where it is, so the name it leaves is free
-    /// for an addition before it moves into a folder that is not made yet.
-    async fn vacate(&self, item: &SourceItem) -> Result<(), SyncError> {
+    /// for an addition (before it moves into a folder not made yet, or goes to the bin), and
+    /// answers that name.
+    async fn vacate(&self, item: &SourceItem) -> Result<String, SyncError> {
         let node = self
             .state
             .db()
@@ -3359,8 +3415,9 @@ impl Applying<'_> {
             .await
             .map_err(db_failed)?
             .ok_or_else(|| failed(&format!("{} is gone, so the sync stopped.", item.path)))?;
-        self.rename(node.id, &temporary_name(&node.name), &item.path)
-            .await
+        let name = temporary_name(&node.name);
+        self.rename(node.id, &name, &item.path).await?;
+        Ok(name)
     }
 
     /// Moves the node of `item` to where `entry` is, as a move by hand is made: through
@@ -3934,6 +3991,28 @@ mod tests {
         assert_eq!(plan.add, vec![entry]);
         assert_eq!(plan.unchanged, 0);
         assert!(plan.moves.is_empty() && plan.follow.is_empty() && plan.change.is_empty());
+    }
+
+    #[test]
+    fn an_item_recorded_without_identity_is_the_listed_one_at_its_path() {
+        let old = known("a.md", "s1");
+        let folder = SourceItem {
+            blob_sha: None,
+            ..known("docs", "")
+        };
+        let wanted = [dir_id("docs", "01D"), file_id("a.md", "s1", "01")];
+        let plan = plan(&wanted, &[old.clone(), folder.clone()]);
+        assert_eq!(plan.unchanged, 1);
+        let mut follow = plan.follow.clone();
+        follow.sort_by(|l, r| l.1.path.cmp(&r.1.path));
+        assert_eq!(
+            follow,
+            vec![
+                (old, file_id("a.md", "s1", "01")),
+                (folder, dir_id("docs", "01D"))
+            ]
+        );
+        assert!(plan.add.is_empty() && plan.remove.is_empty() && plan.moves.is_empty());
     }
 
     #[test]

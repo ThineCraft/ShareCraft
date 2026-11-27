@@ -765,20 +765,18 @@ fn usage_from_row(row: &PgRow) -> Result<Usage, sqlx::Error> {
     })
 }
 
-/// `sql` (an upsert into `source_items`) keeping what was learned about a row's content
-/// (revision, read time, hash, refusal, version) only when the row still holds the same item:
-/// the same tag and, for an item its store names (SharePoint), the same node and identity. A
-/// row another named item takes over starts afresh; rows without identities (GitHub, shares,
-/// S3) keep the rule of the tag alone. Only fixed text is put in: the result is as safe as
-/// `sql`.
-fn same_content(sql: &'static str) -> sqlx::AssertSqlSafe<String> {
-    sqlx::AssertSqlSafe(sql.replace(
-        "source_items.blob_sha is not distinct from excluded.blob_sha",
+/// The condition under which an upsert into `source_items` keeps what was learned about a
+/// row's content (revision, read time, hash, refusal, version): the row still holds the same
+/// item. The same tag and, for an item its store names (SharePoint), the same node and
+/// identity. A row another named item takes over starts afresh; rows without identities
+/// (GitHub, shares, S3) keep the rule of the tag alone. A literal, for `concat!`.
+macro_rules! same_content {
+    () => {
         "(source_items.blob_sha is not distinct from excluded.blob_sha \
          and (coalesce(source_items.remote_id, excluded.remote_id) is null \
               or (source_items.node_id = excluded.node_id \
-                  and source_items.remote_id is not distinct from excluded.remote_id)))",
-    ))
+                  and source_items.remote_id is not distinct from excluded.remote_id)))"
+    };
 }
 
 /// The tag stored for `entry`: its own, else the one built from its size and time.
@@ -1829,7 +1827,7 @@ impl Db {
         .bind(&e.repository_path)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(same_content(
+        sqlx::query(concat!(
             "insert into source_items \
                  (library_id, path, repository_path, node_id, blob_sha, size, revision, \
                   modified_at, unavailable, remote_id) \
@@ -1837,16 +1835,26 @@ impl Db {
              on conflict (library_id, repository_path) do update set \
                  path = excluded.path, node_id = excluded.node_id, size = excluded.size, \
                  modified_at = excluded.modified_at, \
-                 revision = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 revision = case when ",
+            same_content!(),
+            " \
                                  then source_items.revision else excluded.revision end, \
-                 content_sha256 = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 content_sha256 = case when ",
+            same_content!(),
+            " \
                                        then source_items.content_sha256 else null end, \
-                 read_at = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 read_at = case when ",
+            same_content!(),
+            " \
                                 then source_items.read_at else null end, \
                  unavailable = coalesce(excluded.unavailable, \
-                     case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                     case when ",
+            same_content!(),
+            " \
                           then source_items.unavailable else null end), \
-                 version_id = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 version_id = case when ",
+            same_content!(),
+            " \
                                    then source_items.version_id else null end, \
                  blob_sha = excluded.blob_sha, missing_since = null, \
                  remote_id = excluded.remote_id",
@@ -2190,23 +2198,35 @@ impl Db {
     ) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
         for item in items {
-            sqlx::query(same_content(
+            sqlx::query(concat!(
                 "insert into source_items \
                      (library_id, path, repository_path, node_id, blob_sha, size, remote_id) \
                  values ($1, $2, $3, $4, $5, $6, $7) \
                  on conflict (library_id, repository_path) do update set \
                      path = excluded.path, node_id = excluded.node_id, \
-                     revision = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                     revision = case when ",
+                same_content!(),
+                " \
                                      then source_items.revision else null end, \
-                     modified_at = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                     modified_at = case when ",
+                same_content!(),
+                " \
                                         then source_items.modified_at else null end, \
-                     content_sha256 = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                     content_sha256 = case when ",
+                same_content!(),
+                " \
                                            then source_items.content_sha256 else null end, \
-                     read_at = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                     read_at = case when ",
+                same_content!(),
+                " \
                                     then source_items.read_at else null end, \
-                     unavailable = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                     unavailable = case when ",
+                same_content!(),
+                " \
                                         then source_items.unavailable else null end, \
-                     missing_since = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                     missing_since = case when ",
+                same_content!(),
+                " \
                                          then source_items.missing_since else null end, \
                      blob_sha = excluded.blob_sha, size = excluded.size, \
                      remote_id = excluded.remote_id",
@@ -2242,23 +2262,35 @@ impl Db {
         .bind(&item.repository_path)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(same_content(
+        sqlx::query(concat!(
             "insert into source_items \
                  (library_id, path, repository_path, node_id, blob_sha, size, remote_id) \
              values ($1, $2, $3, $4, $5, $6, $7) \
              on conflict (library_id, repository_path) do update set \
                  path = excluded.path, node_id = excluded.node_id, \
-                 revision = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 revision = case when ",
+            same_content!(),
+            " \
                                  then source_items.revision else null end, \
-                 modified_at = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 modified_at = case when ",
+            same_content!(),
+            " \
                                     then source_items.modified_at else null end, \
-                 content_sha256 = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 content_sha256 = case when ",
+            same_content!(),
+            " \
                                        then source_items.content_sha256 else null end, \
-                 read_at = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 read_at = case when ",
+            same_content!(),
+            " \
                                 then source_items.read_at else null end, \
-                 unavailable = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 unavailable = case when ",
+            same_content!(),
+            " \
                                     then source_items.unavailable else null end, \
-                 missing_since = case when source_items.blob_sha is not distinct from excluded.blob_sha \
+                 missing_since = case when ",
+            same_content!(),
+            " \
                                      then source_items.missing_since else null end, \
                  blob_sha = excluded.blob_sha, size = excluded.size, \
                      remote_id = excluded.remote_id",
