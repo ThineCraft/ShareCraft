@@ -6,8 +6,6 @@
 //! XORed into the last 8 bytes at the end.
 
 use base64::Engine as _;
-use std::io::Read;
-use std::path::Path;
 
 const WIDTH_BITS: usize = 160;
 const SHIFT: usize = 11;
@@ -64,21 +62,6 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
     let mut h = QuickXor::new();
     h.update(bytes);
     h.finalize_base64()
-}
-
-/// Hash a file on disk. Returns its size and base64 hash.
-pub fn hash_file(path: &Path) -> std::io::Result<(u64, String)> {
-    let mut f = std::fs::File::open(path)?;
-    let mut h = QuickXor::new();
-    let mut buf = vec![0u8; 1 << 16];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(buf.get(..n).unwrap_or_default());
-    }
-    Ok((h.len, h.finalize_base64()))
 }
 
 #[cfg(test)]

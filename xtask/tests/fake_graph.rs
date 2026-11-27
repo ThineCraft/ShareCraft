@@ -557,3 +557,77 @@ fn log_has_no_query_strings() {
             .any(|e| e.path == format!("/v1.0/drives/{drive}/root/delta") && e.status == 200)
     );
 }
+
+#[test]
+fn drive_gives_sharepoint_ids_when_selected_and_its_root() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = library(&fake);
+    let token = get_token(&fake);
+
+    let plain = get(&fake, &token, &format!("/v1.0/drives/{drive}")).json();
+    assert!(plain.get("sharePointIds").is_none(), "only when selected");
+
+    let selected = get(
+        &fake,
+        &token,
+        &format!("/v1.0/drives/{drive}?$select=id,name,webUrl,driveType,sharePointIds"),
+    )
+    .json();
+    let ids = &selected["sharePointIds"];
+    assert_eq!(ids["siteUrl"], "https://fake.sharepoint.com/sites/team");
+    // The site's own id, as the site address answers it, is host,siteId,webId.
+    let site = get(
+        &fake,
+        &token,
+        "/v1.0/sites/fake.sharepoint.com:/sites/team:",
+    )
+    .json();
+    let key = format!(
+        "fake.sharepoint.com,{},{}",
+        ids["siteId"].as_str().unwrap(),
+        ids["webId"].as_str().unwrap()
+    );
+    assert_eq!(site["id"], key.as_str());
+
+    let top = get(&fake, &token, &format!("/v1.0/drives/{drive}/root"));
+    assert_eq!(top.status, 200);
+    let top = top.json();
+    assert_eq!(top["id"], root.as_str());
+    assert!(top.get("root").is_some());
+    assert!(top.get("@microsoft.graph.downloadUrl").is_none());
+    assert_eq!(
+        get(&fake, &token, "/v1.0/drives/b!nosuchdrive/root").status,
+        404
+    );
+}
+
+#[test]
+fn openid_configuration_names_the_tenant_and_the_realm_can_be_hidden() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let tenant = fake.config().tenant_id;
+    let reply = call(
+        fake.graph_addr(),
+        "GET",
+        "/fake.onmicrosoft.com/v2.0/.well-known/openid-configuration",
+        &[],
+        b"",
+    );
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        reply.json()["issuer"],
+        format!("https://login.microsoftonline.com/{tenant}/v2.0").as_str()
+    );
+    let other = call(
+        fake.graph_addr(),
+        "GET",
+        "/other.onmicrosoft.com/v2.0/.well-known/openid-configuration",
+        &[],
+        b"",
+    );
+    assert_eq!(other.status, 400);
+
+    fake.set_realm(false);
+    let reply = call(fake.graph_addr(), "GET", "/_vti_bin/client.svc", &[], b"");
+    assert_eq!(reply.status, 401);
+    assert_eq!(reply.header("www-authenticate"), None);
+}

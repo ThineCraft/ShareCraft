@@ -8,6 +8,7 @@ use std::time::Duration;
 use records::Editor;
 
 use crate::deployment::Deployment;
+use crate::graph::GraphBases;
 use crate::secret_provider::SecretProviderSettings;
 
 /// Address used when `SHARECRAFT_ADDR` is not set.
@@ -98,6 +99,10 @@ pub struct Config {
     /// The outside secret provider, when `SHARECRAFT_SECRET_PROVIDER` and
     /// `SHARECRAFT_SECRET_PROVIDER_TOKEN_FILE` set one up; secrets are sealed here when `None`.
     pub secret_provider: Option<SecretProviderSettings>,
+    /// Loopback test bases for Microsoft Graph and its sign-in service, from
+    /// `SHARECRAFT_GRAPH_BASE` and `SHARECRAFT_GRAPH_LOGIN` (both `http://127.0.0.1:<port>`);
+    /// Microsoft's own addresses when `None`. People using ShareCraft never choose them.
+    pub graph_test_bases: Option<GraphBases>,
 }
 
 /// A database URL. It usually holds a password, so `Debug` never shows it.
@@ -187,6 +192,13 @@ pub enum ConfigError {
          yet: {0}. Leave SHARECRAFT_LIVE_EDITORS unset in production mode"
     )]
     LiveNotReadyForProduction(&'static str),
+    /// The Graph test bases are not both loopback addresses, or only one is set. The values are
+    /// not repeated.
+    #[error(
+        "SHARECRAFT_GRAPH_BASE and SHARECRAFT_GRAPH_LOGIN are for tests: set both to an address \
+         like http://127.0.0.1:8210, or leave both unset"
+    )]
+    BadGraphBases,
     /// The secret provider settings cannot be used; the sentence says why.
     #[error("{0}")]
     SecretProvider(String),
@@ -270,6 +282,10 @@ impl Config {
         let hsts_seconds = read_var("SHARECRAFT_HSTS_SECONDS")?;
         let github_api = github_api_from(read_var("SHARECRAFT_GITHUB_API")?.as_deref())?;
         let live_editors = live_editors_from(read_var("SHARECRAFT_LIVE_EDITORS")?.as_deref())?;
+        let graph_test_bases = graph_test_bases_from(
+            read_var("SHARECRAFT_GRAPH_BASE")?.as_deref(),
+            read_var("SHARECRAFT_GRAPH_LOGIN")?.as_deref(),
+        )?;
         let mut config = Self::from_values_in(
             DeploymentValues {
                 public_url: public_url.as_deref(),
@@ -290,6 +306,7 @@ impl Config {
         )?;
         config.github_api = github_api;
         config.live_editors = live_editors;
+        config.graph_test_bases = graph_test_bases;
         config.secret_provider =
             SecretProviderSettings::from_env().map_err(ConfigError::SecretProvider)?;
         Ok(config)
@@ -377,6 +394,7 @@ impl Config {
             source_create_batch_size: DEFAULT_SOURCE_CREATE_BATCH_SIZE,
             s3_plain_loopback: false,
             secret_provider: None,
+            graph_test_bases: None,
         })
     }
 }
@@ -422,6 +440,24 @@ pub fn github_api_from(value: Option<&str>) -> Result<String, ConfigError> {
         return Err(bad());
     }
     Ok(trimmed.to_owned())
+}
+
+/// The Graph test bases from `SHARECRAFT_GRAPH_BASE` and `SHARECRAFT_GRAPH_LOGIN`: `None` when
+/// both are unset, the bases when both are `http://127.0.0.1:<port>`.
+///
+/// # Errors
+/// `BadGraphBases` for any other value, or when only one is set.
+pub fn graph_test_bases_from(
+    base: Option<&str>,
+    login: Option<&str>,
+) -> Result<Option<GraphBases>, ConfigError> {
+    match (base, login) {
+        (None, None) => Ok(None),
+        (Some(base), Some(login)) => GraphBases::loopback(base, login)
+            .map(Some)
+            .ok_or(ConfigError::BadGraphBases),
+        _ => Err(ConfigError::BadGraphBases),
+    }
 }
 
 /// Parses a listening address, any IP address and port, for production mode.
@@ -581,6 +617,41 @@ mod tests {
         ] {
             assert_eq!(github_api_from(Some(bad)), Err(ConfigError::BadGithubApi));
         }
+    }
+
+    #[test]
+    fn graph_test_bases_are_loopback_or_unset() {
+        assert_eq!(graph_test_bases_from(None, None), Ok(None));
+        let bases = graph_test_bases_from(
+            Some("http://127.0.0.1:8210"),
+            Some("http://127.0.0.1:8210/"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(bases.is_loopback());
+        assert_eq!(bases.graph.as_str(), "http://127.0.0.1:8210/");
+        for (base, login) in [
+            (Some("http://127.0.0.1:8210"), None),
+            (None, Some("http://127.0.0.1:8210")),
+            (
+                Some("https://graph.microsoft.com"),
+                Some("http://127.0.0.1:8210"),
+            ),
+            (
+                Some("http://127.0.0.1:8210"),
+                Some("http://evil.example.com:8210"),
+            ),
+            (Some("http://0.0.0.0:8210"), Some("http://127.0.0.1:8210")),
+        ] {
+            assert_eq!(
+                graph_test_bases_from(base, login),
+                Err(ConfigError::BadGraphBases),
+                "{base:?} {login:?}"
+            );
+        }
+        let defaults =
+            Config::from_values(None, None, None, Some("postgres://local"), None, None).unwrap();
+        assert_eq!(defaults.graph_test_bases, None);
     }
 
     #[test]

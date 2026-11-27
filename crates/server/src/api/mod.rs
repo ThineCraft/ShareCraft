@@ -1384,6 +1384,7 @@ mod tests {
             source_create_batch_size: crate::config::DEFAULT_SOURCE_CREATE_BATCH_SIZE,
             s3_plain_loopback: false,
             secret_provider: None,
+            graph_test_bases: None,
         };
         let store = RevisionStore::open(&crate::library_path(dir)).unwrap();
         let blobs = revisions::BlobStore::open(&crate::blobs_path(dir)).unwrap();

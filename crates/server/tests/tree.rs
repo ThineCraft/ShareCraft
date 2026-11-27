@@ -344,6 +344,7 @@ fn config(data_dir: &Path, db: &TestDb) -> Config {
         source_create_batch_size: server::config::DEFAULT_SOURCE_CREATE_BATCH_SIZE,
         s3_plain_loopback: false,
         secret_provider: None,
+        graph_test_bases: None,
     }
 }
 

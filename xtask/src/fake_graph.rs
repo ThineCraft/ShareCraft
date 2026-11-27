@@ -7,9 +7,12 @@
 //! ```text
 //! graph port
 //!   POST /{tenant}/oauth2/v2.0/token        client credentials -> a token for a set time
+//!   GET  /{name}.onmicrosoft.com/v2.0/.well-known/openid-configuration   the tenant's issuer
 //!   GET  /_vti_bin/client.svc               401, WWW-Authenticate: Bearer realm="<tenant>"
 //!   GET  /v1.0/sites/{host}:/sites/{name}[:/drives]   and   /v1.0/sites/{id}/drives
-//!   GET  /v1.0/drives/{id}                  403 while the site is not granted
+//!   GET  /v1.0/drives/{id}                  403 while the site is not granted; sharePointIds
+//!                                           when $select names them
+//!   GET  /v1.0/drives/{id}/root             the root folder
 //!   GET  /v1.0/shares/u!{base64url}/driveItem
 //!   GET  /v1.0/drives/{id}/root/delta       pages, nextLink, deltaLink, 410
 //!   GET  /v1.0/drives/{d}/items/{i}         with @microsoft.graph.downloadUrl
@@ -204,6 +207,8 @@ struct State {
     downloads: HashMap<String, (String, String)>,
     throttle: Option<Throttle>,
     repeat_items: bool,
+    /// Whether `/_vti_bin/client.svc` names the tenant in its `WWW-Authenticate` answer.
+    realm: bool,
     log: Vec<LogEntry>,
     seen: Seen,
     counter: u64,
@@ -281,6 +286,7 @@ impl FakeGraph {
                 downloads: HashMap::new(),
                 throttle: None,
                 repeat_items: false,
+                realm: true,
                 log: Vec::new(),
                 seen: Seen::default(),
                 counter: 0,
@@ -703,6 +709,12 @@ impl FakeGraph {
         self.state().repeat_items = repeat;
     }
 
+    /// With `false`, `/_vti_bin/client.svc` answers 401 without naming the tenant, so a client
+    /// has to find it through the OpenID configuration instead.
+    pub fn set_realm(&self, named: bool) {
+        self.state().realm = named;
+    }
+
     /// Fills a drive with a sample library for browser checks: `files` text files in folders
     /// of twenty, a notebook, a flagged file and a folder with permissions of its own.
     pub fn add_sample_library(&self, files: usize) -> Option<String> {
@@ -1067,11 +1079,20 @@ fn answer(st: &mut State, cx: &Context, req: &Request, port: Port) -> Response {
         Port::Download => download(st, req, &segments),
         Port::Graph => match (req.method.as_str(), segments.as_slice()) {
             ("POST", [tenant, "oauth2", "v2.0", "token"]) => token_endpoint(st, req, tenant),
-            ("GET", ["_vti_bin", "client.svc"]) => Response::new(401, "text/plain", Vec::new())
-                .with(
-                    "WWW-Authenticate",
-                    &format!("Bearer realm=\"{}\"", st.config.tenant_id),
-                ),
+            ("GET", [domain, "v2.0", ".well-known", "openid-configuration"]) => {
+                openid_configuration(st, domain)
+            }
+            ("GET", ["_vti_bin", "client.svc"]) => {
+                let refused = Response::new(401, "text/plain", Vec::new());
+                if st.realm {
+                    refused.with(
+                        "WWW-Authenticate",
+                        &format!("Bearer realm=\"{}\"", st.config.tenant_id),
+                    )
+                } else {
+                    refused
+                }
+            }
             (_, ["v1.0", rest @ ..]) => {
                 if !authorised(st, req) {
                     return Response::error(
@@ -1193,6 +1214,42 @@ fn token_endpoint(st: &mut State, req: &Request, tenant: &str) -> Response {
     )
 }
 
+/// The tenant's OpenID configuration, asked for by its original domain
+/// (`{name}.onmicrosoft.com`, `name` from `contoso.sharepoint.com`); 400 for any other.
+fn openid_configuration(st: &State, domain: &str) -> Response {
+    let name = st
+        .config
+        .host
+        .strip_suffix(".sharepoint.com")
+        .unwrap_or(&st.config.host);
+    if !domain.eq_ignore_ascii_case(&format!("{name}.onmicrosoft.com")) {
+        return Response::json(
+            400,
+            &json!({"error": "invalid_tenant", "error_description": "AADSTS90002: Tenant not found."}),
+        );
+    }
+    let tenant = &st.config.tenant_id;
+    Response::json(
+        200,
+        &json!({
+            "issuer": format!("https://login.microsoftonline.com/{tenant}/v2.0"),
+            "token_endpoint": format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"),
+        }),
+    )
+}
+
+/// Whether the query's `$select` names `field`.
+fn selects(query: &str, field: &str) -> bool {
+    parse_form(query)
+        .iter()
+        .filter(|(name, _)| name == "$select")
+        .any(|(_, value)| {
+            value
+                .split(',')
+                .any(|f| f.trim().eq_ignore_ascii_case(field))
+        })
+}
+
 fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str]) -> Response {
     let hierarchical = req
         .header("prefer")
@@ -1208,8 +1265,19 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str]) -> Response
             }
         }
         ["drives", drive] => match drive_access(st, drive) {
-            Ok(d) => Response::json(200, &drive_json(&st.config.host, d)),
+            Ok(d) => {
+                let mut value = drive_json(&st.config.host, d);
+                // As Graph: only when asked for with $select.
+                if selects(req.query(), "sharePointIds") {
+                    put(&mut value, "sharePointIds", sharepoint_ids(st, d));
+                }
+                Response::json(200, &value)
+            }
             Err(response) => response,
+        },
+        ["drives", drive, "root"] => match st.drives.get(*drive).map(|d| d.root.clone()) {
+            Some(root) => item_answer(st, cx, drive, &root, hierarchical),
+            None => Response::error(404, "itemNotFound", "The drive was not found."),
         },
         ["drives", drive, "root", "delta" | "delta()"] => {
             delta(st, cx, drive, req.query(), hierarchical)
@@ -1298,6 +1366,23 @@ fn drive_json(host: &str, drive: &Drive) -> Value {
         "name": drive.name,
         "driveType": "documentLibrary",
         "webUrl": web_url(host, drive),
+    })
+}
+
+/// A drive's `sharePointIds`: its site's address and the two GUIDs of its site id
+/// (`host,<siteId>,<webId>`).
+fn sharepoint_ids(st: &State, drive: &Drive) -> Value {
+    let host = &st.config.host;
+    let id = st
+        .sites
+        .iter()
+        .find(|s| s.name == drive.site)
+        .map_or_else(|| site_id(host, &drive.site), |s| s.id.clone());
+    let mut parts = id.split(',').skip(1);
+    json!({
+        "siteId": parts.next().unwrap_or_default(),
+        "webId": parts.next().unwrap_or_default(),
+        "siteUrl": format!("https://{host}/sites/{}", drive.site),
     })
 }
 
