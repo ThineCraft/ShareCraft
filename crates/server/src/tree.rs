@@ -1249,6 +1249,7 @@ pub(crate) async fn create_external_nodes(
                 repository_path: create.repository_path.clone(),
                 blob_sha: None,
                 size: i64::try_from(create.size).unwrap_or(i64::MAX),
+                remote_id: None,
             });
         }
         made.insert(create.id, record.clone());

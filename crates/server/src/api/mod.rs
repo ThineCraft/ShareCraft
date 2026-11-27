@@ -386,6 +386,8 @@ pub(crate) enum ApiError {
     BuiltinRole,
     /// 409: the group is still assigned somewhere.
     GroupInUse,
+    /// An organisation-wide record (a Microsoft 365 tenant) is still used by another.
+    InUse,
     /// 400: a site's groups cannot be deleted.
     SiteGroup,
     /// 409: another item in the same place already has that name (ignoring case).
@@ -652,6 +654,7 @@ impl ApiError {
             ApiError::RoleInUse => (StatusCode::CONFLICT, "role_in_use"),
             ApiError::BuiltinRole => (StatusCode::BAD_REQUEST, "builtin_role"),
             ApiError::GroupInUse => (StatusCode::CONFLICT, "group_in_use"),
+            ApiError::InUse => (StatusCode::CONFLICT, "in_use"),
             ApiError::SiteGroup => (StatusCode::BAD_REQUEST, "site_group"),
             ApiError::NameTaken => (StatusCode::CONFLICT, "name_taken"),
             ApiError::ParentInBin => (StatusCode::CONFLICT, "parent_in_bin"),
@@ -794,6 +797,8 @@ impl From<AccessError> for ApiError {
             AccessError::RoleInUse => ApiError::RoleInUse,
             AccessError::BuiltinRole => ApiError::BuiltinRole,
             AccessError::GroupInUse => ApiError::GroupInUse,
+            AccessError::InUse => ApiError::InUse,
+            AccessError::TooMany(limit) => ApiError::TooMany(limit),
             AccessError::SiteGroup => ApiError::SiteGroup,
             AccessError::LinkGroup => ApiError::LinkGroup,
             AccessError::LinkRoleTooHigh => ApiError::LinkRoleTooHigh,

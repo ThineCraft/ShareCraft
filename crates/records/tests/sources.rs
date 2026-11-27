@@ -298,6 +298,7 @@ async fn items_round_trip_and_path_is_unique() {
                 repository_path: "docs".into(),
                 blob_sha: None,
                 size: 0,
+                remote_id: None,
             },
             SourceItem {
                 node: file.into(),
@@ -305,6 +306,7 @@ async fn items_round_trip_and_path_is_unique() {
                 repository_path: "docs/a.txt".into(),
                 blob_sha: Some("sha1".into()),
                 size: 5,
+                remote_id: None,
             },
         ],
     )
@@ -327,6 +329,7 @@ async fn items_round_trip_and_path_is_unique() {
             repository_path: "docs/a.txt".into(),
             blob_sha: Some("sha2".into()),
             size: 9,
+            remote_id: None,
         }],
     )
     .await
@@ -346,6 +349,7 @@ async fn items_round_trip_and_path_is_unique() {
                 repository_path: "docs/elsewhere.txt".into(),
                 blob_sha: Some("sha3".into()),
                 size: 1,
+                remote_id: None,
             }],
         )
         .await;
@@ -361,6 +365,7 @@ async fn items_round_trip_and_path_is_unique() {
             repository_path: "docs/b.txt".into(),
             blob_sha: Some("sha4".into()),
             size: 2,
+            remote_id: None,
         }],
     )
     .await
@@ -606,6 +611,7 @@ async fn disconnect_returns_the_secret_ids_and_removes_the_rows_but_not_the_node
             repository_path: "a.txt".into(),
             blob_sha: Some("sha".into()),
             size: 1,
+            remote_id: None,
         }],
     )
     .await
@@ -960,10 +966,16 @@ async fn populated_schema_migrates_from_live_log_to_github_sources() {
     assert_eq!(migrated.get::<Option<String>, _>("location"), None);
     assert_eq!(migrated.get::<String, _>("mode"), "read_only");
     assert_eq!(migrated.get::<i64, _>("generation"), 7);
-    let migrated_items = test.db.source_items(library).await.unwrap();
+    // Read as the schema of this version holds it: remote_id arrives in 0030.
+    let migrated_items: Vec<(String, Option<String>)> =
+        sqlx::query_as("select repository_path, blob_sha from source_items where library_id = $1")
+            .bind(library.0)
+            .fetch_all(test.db.test_pool())
+            .await
+            .unwrap();
     assert_eq!(migrated_items.len(), 1);
-    assert_eq!(migrated_items[0].repository_path, "docs/A.md");
-    assert_eq!(migrated_items[0].blob_sha.as_deref(), Some("blob-one"));
+    assert_eq!(migrated_items[0].0, "docs/A.md");
+    assert_eq!(migrated_items[0].1.as_deref(), Some("blob-one"));
 
     let current_library = put(
         &test,
@@ -1026,5 +1038,10 @@ async fn populated_schema_migrates_from_live_log_to_github_sources() {
             .poll_seconds,
         600
     );
-    assert_eq!(test.db.source_items(library).await.unwrap().len(), 1);
+    let kept: i64 = sqlx::query_scalar("select count(*) from source_items where library_id = $1")
+        .bind(library.0)
+        .fetch_one(test.db.test_pool())
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
 }

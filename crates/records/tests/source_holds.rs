@@ -850,6 +850,7 @@ async fn a_new_file_takes_the_folder_of_its_tracked_parent() {
             repository_path: "docs/".into(),
             blob_sha: None,
             size: 0,
+            remote_id: None,
         }],
     )
     .await

@@ -1127,6 +1127,7 @@ async fn sync_one(state: &AppState, library: NodeId, now: OffsetDateTime) -> boo
                     run(&ShareSource, state, &config, &status, now, generation).await
                 }
                 SourceKind::S3 => run(&S3Source, state, &config, &status, now, generation).await,
+                SourceKind::SharePoint => Err(not_read_yet()),
             };
             let finished = finish(state, &config, status, now, queued, outcome, generation).await;
             drop(source_lock);
@@ -1270,6 +1271,7 @@ pub async fn sync_once(
         SourceKind::Github => run(&GithubSource, state, &config, &status, now, generation).await,
         SourceKind::Share => run(&ShareSource, state, &config, &status, now, generation).await,
         SourceKind::S3 => run(&S3Source, state, &config, &status, now, generation).await,
+        SourceKind::SharePoint => Err(not_read_yet()),
     };
     finish(
         state,
@@ -1281,6 +1283,11 @@ pub async fn sync_once(
         generation,
     )
     .await
+}
+
+/// The sync of a SharePoint library, until its source is written.
+fn not_read_yet() -> Failure {
+    Failure::from(failed("SharePoint libraries are not read yet."))
 }
 
 /// What a sync that did not fail found.
@@ -2758,6 +2765,7 @@ impl Applying<'_> {
             repository_path: entry.repository_path.clone(),
             blob_sha: (!entry.dir).then(|| entry.sha.clone()),
             size: i64::try_from(entry.size).unwrap_or(i64::MAX),
+            remote_id: None,
         };
         db.replace_source_item(self.library, &item)
             .await
@@ -3113,6 +3121,7 @@ mod tests {
             repository_path: path.to_owned(),
             blob_sha: Some(sha.to_owned()),
             size: 1,
+            remote_id: None,
         }
     }
 
@@ -3263,6 +3272,7 @@ mod tests {
             repository_path: "docs".to_owned(),
             blob_sha: None,
             size: 0,
+            remote_id: None,
         };
         let wanted = [Entry {
             path: "docs".to_owned(),
@@ -3420,6 +3430,7 @@ mod tests {
             repository_path: "a".to_owned(),
             blob_sha: Some("s1".to_owned()),
             size: 1,
+            remote_id: None,
         }];
         let (shown, _) = shown_names_with_allocations(
             vec![

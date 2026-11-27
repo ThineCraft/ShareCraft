@@ -12,6 +12,7 @@ mod db;
 mod documents;
 mod events;
 mod explorer;
+mod graph_sources;
 mod groups;
 mod libraries;
 mod links;
@@ -53,6 +54,10 @@ pub use events::{Event, NewEvent};
 pub use explorer::{
     AssignmentView, Break, ExplorerFilter, PrincipalView, RestorePreview, UserRef, breaks_csv,
     is_explorer_cursor,
+};
+pub use graph_sources::{
+    GRAPH_WITHDRAWN, GraphItem, GraphKind, GraphLibrary, GraphState, GraphTenant,
+    MAX_GRAPH_LIBRARIES, MAX_GRAPH_TENANTS, NewGraphLibrary, NewGraphState, NewGraphTenant,
 };
 pub use groups::{Group, SiteGroup};
 pub use libraries::{

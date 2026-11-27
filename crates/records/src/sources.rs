@@ -13,6 +13,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::events::{NewEvent, record};
+use crate::graph_sources::NewGraphState;
 use crate::libraries::ensure_library_row;
 use crate::quotas::recompute_site_usage;
 use crate::s3_endpoints::{clean_prefix, prefixes_overlap, s3_location, valid_bucket};
@@ -20,6 +21,8 @@ use crate::{AccessError, Db, DbError, Editor, SharePath};
 
 /// PostgreSQL's code for a row a check constraint refuses.
 const CHECK_VIOLATION: &str = "23514";
+/// PostgreSQL's code for a row that names a row which is not there.
+const FOREIGN_KEY_VIOLATION: &str = "23503";
 /// The shortest and longest time between two polls of a source, in seconds.
 pub const MIN_POLL_SECONDS: u32 = 60;
 pub const MAX_POLL_SECONDS: u32 = 86_400;
@@ -76,6 +79,8 @@ pub enum SourceKind {
     Github,
     Share,
     S3,
+    /// A document library of SharePoint Online, read through Microsoft Graph.
+    SharePoint,
 }
 
 impl SourceKind {
@@ -86,6 +91,7 @@ impl SourceKind {
             SourceKind::Github => "github",
             SourceKind::Share => "share",
             SourceKind::S3 => "s3",
+            SourceKind::SharePoint => "sharepoint",
         }
     }
 
@@ -96,6 +102,7 @@ impl SourceKind {
             "github" => Some(SourceKind::Github),
             "share" => Some(SourceKind::Share),
             "s3" => Some(SourceKind::S3),
+            "sharepoint" => Some(SourceKind::SharePoint),
             _ => None,
         }
     }
@@ -279,6 +286,9 @@ pub struct SourceItem {
     /// The Git blob of a file; `None` for a folder.
     pub blob_sha: Option<String>,
     pub size: i64,
+    /// The identity the source gives the item (a SharePoint driveItem id); `None` for sources
+    /// that identify an item by its path. Unique within a library.
+    pub remote_id: Option<String>,
 }
 
 /// Where a tracked source item's node actually is. A missing node has no name.
@@ -311,6 +321,8 @@ pub enum Unavailable {
     Locked,
     /// The object is archived (offline) in the store and must be restored first.
     Archived,
+    /// SharePoint marked the item as malware; it is never downloaded.
+    Flagged,
 }
 
 /// Whether versioning is on in an S3 bucket, as probed.
@@ -437,7 +449,7 @@ pub fn object_tag(size: u64, modified_s: i64, etag: &str, archived: bool) -> Str
     tag
 }
 
-/// Reads a change tag of either form (`x5-1700…` and `x5-1700…~ab12…!a`) for an item of `size`
+/// Reads a change tag of either form (`x5-1700â€¦` and `x5-1700â€¦~ab12â€¦!a`) for an item of `size`
 /// bytes. `None` when it is neither.
 #[must_use]
 pub fn external_tag_parts(tag: &str, size: u64) -> Option<TagParts> {
@@ -484,7 +496,7 @@ pub(crate) async fn record_source_items_with(
     if !items.is_empty() {
         let mut query = QueryBuilder::<Postgres>::new(
             "insert into source_items \
-             (library_id, path, repository_path, node_id, blob_sha, size) ",
+             (library_id, path, repository_path, node_id, blob_sha, size, remote_id) ",
         );
         query.push_values(items, |mut values, item| {
             values
@@ -493,7 +505,8 @@ pub(crate) async fn record_source_items_with(
                 .push_bind(&item.repository_path)
                 .push_bind(item.node.0)
                 .push_bind(&item.blob_sha)
-                .push_bind(item.size);
+                .push_bind(item.size)
+                .push_bind(&item.remote_id);
         });
         query.build().execute(&mut *conn).await?;
     }
@@ -549,6 +562,7 @@ impl Unavailable {
             Unavailable::TooLarge => "too_large",
             Unavailable::Locked => "locked",
             Unavailable::Archived => "archived",
+            Unavailable::Flagged => "flagged",
         }
     }
 
@@ -559,6 +573,7 @@ impl Unavailable {
             "too_large" => Some(Unavailable::TooLarge),
             "locked" => Some(Unavailable::Locked),
             "archived" => Some(Unavailable::Archived),
+            "flagged" => Some(Unavailable::Flagged),
             _ => None,
         }
     }
@@ -626,7 +641,7 @@ const SOURCE_COLUMNS: &str = "library_id, kind, owner, repo, branch, folder, loc
     last_checked_at, last_synced_at, last_error, retry_at, files, bytes, hidden, hidden_detail, \
     next_check_at";
 
-/// `from … where …` for the connections whose library is live in a live site that is not
+/// `from â€¦ where â€¦` for the connections whose library is live in a live site that is not
 /// archived and whose retry time (`$1` is now) has passed or is unset; the caller adds more
 /// conditions with `and`.
 const SYNCABLE: &str = "from library_sources s \
@@ -682,7 +697,7 @@ fn poll_ok(seconds: u32) -> bool {
     (MIN_POLL_SECONDS..=MAX_POLL_SECONDS).contains(&seconds)
 }
 
-/// A [`SourceItem`] from a row of `node_id, path, repository_path, blob_sha, size`.
+/// A [`SourceItem`] from a row of `node_id, path, repository_path, blob_sha, size, remote_id`.
 pub(crate) fn item_from_row(row: &PgRow) -> Result<SourceItem, sqlx::Error> {
     Ok(SourceItem {
         node: NodeId(row.try_get("node_id")?),
@@ -690,6 +705,7 @@ pub(crate) fn item_from_row(row: &PgRow) -> Result<SourceItem, sqlx::Error> {
         repository_path: row.try_get("repository_path")?,
         blob_sha: row.try_get("blob_sha")?,
         size: row.try_get("size")?,
+        remote_id: row.try_get("remote_id")?,
     })
 }
 
@@ -970,7 +986,7 @@ impl Db {
     /// `LibraryNotEmpty` if anything not in the bin is in it; `SourceExists` if it is connected
     /// already.
     pub async fn connect_source(&self, s: &NewSource) -> Result<(), AccessError> {
-        self.connect_source_inner(s, true, None).await
+        self.connect_source_inner(s, true, None, None).await
     }
 
     /// Connects a library to a bucket as [`Db::connect_source`] connects the other kinds, in
@@ -987,7 +1003,7 @@ impl Db {
         if s.kind != SourceKind::S3 {
             return Err(AccessError::InvalidSetting);
         }
-        self.connect_source_inner(s, true, Some(place)).await
+        self.connect_source_inner(s, true, Some(place), None).await
     }
 
     /// Connects while the caller holds [`ShareConnectionLock`]. The caller has already checked
@@ -997,20 +1013,21 @@ impl Db {
         _lock: &mut ShareConnectionLock,
         s: &NewSource,
     ) -> Result<(), AccessError> {
-        self.connect_source_inner(s, false, None).await
+        self.connect_source_inner(s, false, None, None).await
     }
 
-    async fn connect_source_inner(
+    pub(crate) async fn connect_source_inner(
         &self,
         s: &NewSource,
         take_share_lock: bool,
         s3: Option<&S3Place>,
+        graph: Option<&NewGraphState>,
     ) -> Result<(), AccessError> {
         if !poll_ok(s.poll_seconds) {
             return Err(AccessError::InvalidSetting);
         }
         let share_location = match s.kind {
-            SourceKind::Github | SourceKind::S3 => None,
+            SourceKind::Github | SourceKind::S3 | SourceKind::SharePoint => None,
             SourceKind::Share => Some(
                 SharePath::parse(s.location.as_deref().ok_or(AccessError::InvalidSetting)?)
                     .map_err(|_| AccessError::InvalidSetting)?,
@@ -1031,6 +1048,20 @@ impl Db {
                 }
             }
             (SourceKind::S3, None) | (_, Some(_)) => return Err(AccessError::InvalidSetting),
+            _ => {}
+        }
+        // A SharePoint connection is made only through `connect_graph_source`, with the
+        // approved library it reads; it is read-only, has no location and holds no secret of
+        // its own (the tenant does). No other kind has Graph state.
+        match (s.kind, graph) {
+            (SourceKind::SharePoint, Some(_)) => {
+                if s.mode != SourceMode::ReadOnly || s.location.is_some() || s.token.is_some() {
+                    return Err(AccessError::InvalidSetting);
+                }
+            }
+            (SourceKind::SharePoint, None) | (_, Some(_)) => {
+                return Err(AccessError::InvalidSetting);
+            }
             _ => {}
         }
         let mut tx = self.pool().begin().await?;
@@ -1135,7 +1166,7 @@ impl Db {
                 s.branch.as_str(),
                 s.folder.as_str(),
             ),
-            SourceKind::Share | SourceKind::S3 => ("", "", "", ""),
+            SourceKind::Share | SourceKind::S3 | SourceKind::SharePoint => ("", "", "", ""),
         };
         sqlx::query(
             "insert into library_sources (library_id, kind, owner, repo, branch, folder, \
@@ -1173,6 +1204,24 @@ impl Db {
             .execute(&mut *tx)
             .await
             .map_err(refused)?;
+        }
+        if let Some(graph) = graph {
+            sqlx::query(
+                "insert into source_graph (library_id, approval, folder_id, show_restricted) \
+                 values ($1, $2, $3, $4)",
+            )
+            .bind(s.library.0)
+            .bind(graph.approval)
+            .bind(&graph.folder_id)
+            .bind(graph.show_restricted)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| match e {
+                sqlx::Error::Database(d) if d.code().as_deref() == Some(FOREIGN_KEY_VIOLATION) => {
+                    AccessError::NotFound
+                }
+                other => refused(other),
+            })?;
         }
         recompute_site_usage(&mut tx, site).await?;
         tx.commit().await?;
@@ -2059,7 +2108,7 @@ impl Db {
     /// The items of `library`, by path.
     pub async fn source_items(&self, library: NodeId) -> Result<Vec<SourceItem>, DbError> {
         let rows = sqlx::query(
-            "select node_id, path, repository_path, blob_sha, size from source_items \
+            "select node_id, path, repository_path, blob_sha, size, remote_id from source_items \
              where library_id = $1 order by repository_path",
         )
         .bind(library.0)
@@ -2122,8 +2171,8 @@ impl Db {
         for item in items {
             sqlx::query(
                 "insert into source_items \
-                     (library_id, path, repository_path, node_id, blob_sha, size) \
-                 values ($1, $2, $3, $4, $5, $6) \
+                     (library_id, path, repository_path, node_id, blob_sha, size, remote_id) \
+                 values ($1, $2, $3, $4, $5, $6, $7) \
                  on conflict (library_id, repository_path) do update set \
                      path = excluded.path, node_id = excluded.node_id, \
                      revision = case when source_items.blob_sha is not distinct from excluded.blob_sha \
@@ -2138,7 +2187,8 @@ impl Db {
                                         then source_items.unavailable else null end, \
                      missing_since = case when source_items.blob_sha is not distinct from excluded.blob_sha \
                                          then source_items.missing_since else null end, \
-                     blob_sha = excluded.blob_sha, size = excluded.size",
+                     blob_sha = excluded.blob_sha, size = excluded.size, \
+                     remote_id = excluded.remote_id",
             )
             .bind(library.0)
             .bind(&item.path)
@@ -2146,6 +2196,7 @@ impl Db {
             .bind(item.node.0)
             .bind(&item.blob_sha)
             .bind(item.size)
+            .bind(&item.remote_id)
             .execute(&mut *tx)
             .await?;
         }
@@ -2172,8 +2223,8 @@ impl Db {
         .await?;
         sqlx::query(
             "insert into source_items \
-                 (library_id, path, repository_path, node_id, blob_sha, size) \
-             values ($1, $2, $3, $4, $5, $6) \
+                 (library_id, path, repository_path, node_id, blob_sha, size, remote_id) \
+             values ($1, $2, $3, $4, $5, $6, $7) \
              on conflict (library_id, repository_path) do update set \
                  path = excluded.path, node_id = excluded.node_id, \
                  revision = case when source_items.blob_sha is not distinct from excluded.blob_sha \
@@ -2188,7 +2239,8 @@ impl Db {
                                     then source_items.unavailable else null end, \
                  missing_since = case when source_items.blob_sha is not distinct from excluded.blob_sha \
                                      then source_items.missing_since else null end, \
-                 blob_sha = excluded.blob_sha, size = excluded.size",
+                 blob_sha = excluded.blob_sha, size = excluded.size, \
+                     remote_id = excluded.remote_id",
         )
         .bind(library.0)
         .bind(&item.path)
@@ -2196,6 +2248,7 @@ impl Db {
         .bind(item.node.0)
         .bind(&item.blob_sha)
         .bind(item.size)
+        .bind(&item.remote_id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

@@ -1174,6 +1174,7 @@ impl Env {
                         self.s3.put(S3_BUCKET, path, bytes);
                     }
                 }
+                SourceKind::SharePoint => unreachable!("no SharePoint fake yet"),
             }
             self.sync(&library).await;
             let top = self.children(&library).await;
@@ -1193,6 +1194,7 @@ impl Env {
                     self.fake.commit("main", &kept);
                     self.sync(&library).await;
                 }
+                SourceKind::SharePoint => unreachable!("no SharePoint fake yet"),
                 SourceKind::Share | SourceKind::S3 => {
                     for name in BINNED {
                         let path = format!("docs/{name}");

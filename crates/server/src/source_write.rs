@@ -1930,6 +1930,7 @@ pub(crate) async fn create_folder(
         repository_path: format!("{path}/"),
         blob_sha: None,
         size: 0,
+        remote_id: None,
     };
     if let Err(e) = db.upsert_source_items(library, &[item]).await {
         // The folder exists without its tracking: the next listing tracks it by its path.
@@ -2428,6 +2429,7 @@ async fn record_moved(state: &AppState, plan: &Restructure, moved: &Moved) {
                 repository_path: plan.rebased(&item.repository_path),
                 blob_sha: item.blob_sha.clone(),
                 size: item.size,
+                remote_id: None,
             })
         })
         .collect();
@@ -2708,6 +2710,7 @@ async fn record_copied(
                 repository_path,
                 blob_sha: None,
                 size: item.size,
+                remote_id: None,
             });
             continue;
         }

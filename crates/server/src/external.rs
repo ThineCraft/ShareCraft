@@ -196,6 +196,8 @@ pub async fn materialise(state: &AppState, node: NodeId) -> Result<Option<Ready>
             };
             materialise_share(state, node, Arc::new(flight)).await
         }
+        // SharePoint content is read by a later step; no item of that kind is served yet.
+        SourceKind::SharePoint => Err(ExternalError::Failed),
         SourceKind::S3 => {
             let flight = Arc::new(state.shares().flight(node).await);
             materialise_s3(state, node, flight).await.map(Some)
@@ -858,6 +860,8 @@ fn remembered_refusal(item: &ExternalItem) -> Result<(), ExternalError> {
         Some(Unavailable::TooLarge) => Err(ExternalError::TooLarge),
         // Only an S3 item can be archived; the S3 arm checks it again with a `HEAD`.
         Some(Unavailable::Archived) => Err(ExternalError::Archived),
+        // SharePoint marked it as malware: it is never requested.
+        Some(Unavailable::Flagged) => Err(ExternalError::Denied),
         Some(Unavailable::Locked) | None => Ok(()),
     }
 }
