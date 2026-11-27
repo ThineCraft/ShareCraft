@@ -310,6 +310,8 @@ pub struct ExternalEntry {
     pub mtime_ns: i64,
     /// The entry's own change tag; `None` stores [`external_tag`] of `size` and `mtime_ns`.
     pub tag: Option<String>,
+    /// The identity the store gives the item (see [`SourceItem::remote_id`]).
+    pub remote_id: Option<String>,
 }
 
 /// Why the bytes of an external item cannot currently be read.
@@ -533,7 +535,7 @@ pub(crate) async fn record_source_items_with(
         let mut query = QueryBuilder::<Postgres>::new(
             "insert into source_items \
              (library_id, path, repository_path, node_id, blob_sha, size, revision, modified_at, \
-              unavailable) ",
+              unavailable, remote_id) ",
         );
         query.push_values(
             &values,
@@ -546,7 +548,8 @@ pub(crate) async fn record_source_items_with(
                     .push_bind(*size)
                     .push_bind(revision)
                     .push_bind(*modified)
-                    .push_bind(*unavailable);
+                    .push_bind(*unavailable)
+                    .push_bind(&entry.remote_id);
             },
         );
         query.build().execute(&mut *conn).await?;
@@ -1813,8 +1816,8 @@ impl Db {
         sqlx::query(
             "insert into source_items \
                  (library_id, path, repository_path, node_id, blob_sha, size, revision, \
-                  modified_at, unavailable) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                  modified_at, unavailable, remote_id) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              on conflict (library_id, repository_path) do update set \
                  path = excluded.path, node_id = excluded.node_id, size = excluded.size, \
                  modified_at = excluded.modified_at, \
@@ -1829,7 +1832,8 @@ impl Db {
                           then source_items.unavailable else null end), \
                  version_id = case when source_items.blob_sha is not distinct from excluded.blob_sha \
                                    then source_items.version_id else null end, \
-                 blob_sha = excluded.blob_sha, missing_since = null",
+                 blob_sha = excluded.blob_sha, missing_since = null, \
+                 remote_id = excluded.remote_id",
         )
         .bind(library.0)
         .bind(&e.path)
@@ -1840,6 +1844,7 @@ impl Db {
         .bind(revision)
         .bind(modified)
         .bind(archived)
+        .bind(&e.remote_id)
         .execute(&mut *tx)
         .await?;
         let restored: Option<(String, Option<Uuid>)> = sqlx::query_as(

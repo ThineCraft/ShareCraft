@@ -148,6 +148,7 @@ fn entry(node: NodeId, path: &str, size: u64, mtime_ns: i64, tag: Option<String>
         size,
         mtime_ns,
         tag,
+        remote_id: None,
     }
 }
 

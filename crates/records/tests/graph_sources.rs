@@ -11,9 +11,9 @@ use collab_core::ids::{NodeId, UserId};
 use common::{document_in, new_id, put, site, user};
 use records::test_support::TestDb;
 use records::{
-    AccessError, GraphItem, GraphKind, NewGraphLibrary, NewGraphState, NewGraphTenant, NewSource,
-    NodeChange, NodeKind, NodeRow, SealedRow, SecretId, SourceItem, SourceKind, SourceMode,
-    SourceState, Unavailable,
+    AccessError, ExternalEntry, GraphItem, GraphKind, NewGraphLibrary, NewGraphState,
+    NewGraphTenant, NewSource, NodeChange, NodeKind, NodeRow, SealedRow, SecretId, SourceItem,
+    SourceKind, SourceMode, SourceState, Unavailable,
 };
 use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
@@ -804,6 +804,56 @@ async fn remote_id_is_unique_per_library_and_null_for_other_kinds() {
         .await
         .unwrap();
     assert_eq!(db.source_items(github).await.unwrap()[0].remote_id, None);
+}
+
+#[tokio::test]
+async fn external_records_carry_the_identity_and_two_items_can_swap_places() {
+    let f = fixture().await;
+    connected(&f).await;
+    let db = &f.test.db;
+    let one: NodeId = document_in(&f.test, f.user, f.library, f.site, "a.txt")
+        .await
+        .into();
+    let two: NodeId = document_in(&f.test, f.user, f.library, f.site, "b.txt")
+        .await
+        .into();
+    let entry = |node: NodeId, path: &str, id: &str| ExternalEntry {
+        node,
+        path: path.into(),
+        repository_path: path.into(),
+        size: 1,
+        mtime_ns: 1_000,
+        tag: None,
+        remote_id: Some(id.into()),
+    };
+    db.record_external_item(f.library, &entry(one, "a.txt", "01A"))
+        .await
+        .unwrap();
+    db.record_external_item(f.library, &entry(two, "b.txt", "01B"))
+        .await
+        .unwrap();
+    // The two swap names in the store: each recorded at the other's path, one at a time.
+    db.record_external_item(f.library, &entry(one, "b.txt", "01A"))
+        .await
+        .unwrap();
+    db.record_external_item(f.library, &entry(two, "a.txt", "01B"))
+        .await
+        .unwrap();
+    let mut items: Vec<(String, NodeId, Option<String>)> = db
+        .source_items(f.library)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| (item.path, item.node, item.remote_id))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        items,
+        [
+            ("a.txt".to_owned(), two, Some("01B".to_owned())),
+            ("b.txt".to_owned(), one, Some("01A".to_owned())),
+        ]
+    );
 }
 
 #[tokio::test]

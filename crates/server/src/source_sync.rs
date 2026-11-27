@@ -30,6 +30,7 @@
 //! No token, response body or other secret reaches an event, a log line, `last_error` or an
 //! error: every message here is a plain sentence of ours.
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry as HashEntry;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -88,6 +89,9 @@ pub struct Entry {
     pub sha: String,
     pub size: u64,
     pub dir: bool,
+    /// The identity the store gives the item across renames and moves (a SharePoint driveItem
+    /// id); `None` where the path is the identity.
+    pub remote_id: Option<String>,
 }
 
 /// What a sync changes.
@@ -97,6 +101,10 @@ pub struct Plan {
     pub change: Vec<(SourceItem, Entry)>,
     pub remove: Vec<SourceItem>,
     pub moves: Vec<(SourceItem, Entry)>,
+    /// Items that stay where they are in the tree but are recorded again: what is inside a
+    /// moved folder (its path changed with the folder's), or an item the store now names by
+    /// another identity. Nothing in the library changes for them.
+    pub follow: Vec<(SourceItem, Entry)>,
     pub unchanged: usize,
 }
 
@@ -150,13 +158,28 @@ impl Hidden {
     }
 }
 
-/// The difference between what the library holds (`known`) and what it should show (`wanted`):
+/// The difference between what the library holds (`known`) and what it should show (`wanted`).
+///
+/// First by identity, for items the store names by one (`remote_id`, a SharePoint driveItem
+/// id; GitHub, shares and S3 have none):
+///
+/// - an entry and the known item with its identity are the same node wherever either is. Still
+///   in place once the folders it is in have moved, it is unchanged (same tag) or a change;
+///   elsewhere it is a move, and a change too when the tag differs. A folder moves with all it
+///   holds, which stays unchanged and is only recorded again (`follow`);
+/// - an identity that is now a folder where it was a file, or the other way round, is a removal
+///   and an addition;
+/// - an identity given more than once on either side identifies nothing and is not recorded.
+///
+/// Then by path, for everything identity did not match:
 ///
 /// - a file at the same path with the same blob is unchanged; with another blob it is a change
 ///   (a new version of the same document);
 /// - a file whose path vanished and a new file with the same blob, exactly one of each and opened
 ///   by the same editor, is a move (the same node renamed or re-parented);
-/// - folders are matched by path alone (a folder is never moved: its files are);
+/// - folders are matched by path alone (a folder without an identity is never moved: its files
+///   are); an item inside a folder that moved by identity matches no path;
+/// - a match under another identity than recorded is recorded again (`follow`);
 /// - everything else is added or removed.
 ///
 /// `unchanged` counts files. `add` and `remove` come in path order, so a folder comes before
@@ -167,24 +190,196 @@ pub fn plan(wanted: &[Entry], known: &[SourceItem]) -> Plan {
 }
 
 fn plan_with_repairs(wanted: &[Entry], known: &[SourceItem], repairs: &HashSet<NodeId>) -> Plan {
+    let mut plan = Plan::default();
+
+    // An identity given more than once on either side identifies nothing: it is matched by
+    // path, and an entry does not carry it to be recorded.
+    let mut given: HashMap<&str, (usize, usize)> = HashMap::new();
+    for id in wanted.iter().filter_map(|e| e.remote_id.as_deref()) {
+        given.entry(id).or_default().0 += 1;
+    }
+    for id in known.iter().filter_map(|i| i.remote_id.as_deref()) {
+        given.entry(id).or_default().1 += 1;
+    }
+    let ambiguous: HashSet<String> = given
+        .iter()
+        .filter(|(_, (w, k))| *w > 1 || *k > 1)
+        .map(|(id, _)| (*id).to_owned())
+        .collect();
+    let wanted: Cow<'_, [Entry]> = if ambiguous.is_empty() {
+        Cow::Borrowed(wanted)
+    } else {
+        Cow::Owned(
+            wanted
+                .iter()
+                .cloned()
+                .map(|mut entry| {
+                    if entry
+                        .remote_id
+                        .as_ref()
+                        .is_some_and(|id| ambiguous.contains(id))
+                    {
+                        entry.remote_id = None;
+                    }
+                    entry
+                })
+                .collect(),
+        )
+    };
+    let known_by_id: HashMap<&str, &SourceItem> = known
+        .iter()
+        .filter_map(|item| {
+            let id = item.remote_id.as_deref()?;
+            (!ambiguous.contains(id)).then_some((id, item))
+        })
+        .collect();
+
+    // Identity first: each entry with a known identity is that item, wherever either is.
+    let mut pairs: Vec<(&SourceItem, &Entry)> = Vec::new();
+    let mut by_identity: HashSet<NodeId> = HashSet::new();
+    let mut rest: Vec<&Entry> = Vec::new();
+    let mut remade: Vec<Entry> = Vec::new();
+    for entry in wanted.iter() {
+        let Some(item) = entry
+            .remote_id
+            .as_deref()
+            .and_then(|id| known_by_id.get(id))
+        else {
+            rest.push(entry);
+            continue;
+        };
+        by_identity.insert(item.node);
+        if entry.dir == item.blob_sha.is_none() {
+            pairs.push((item, entry));
+        } else {
+            // A file that became a folder, or the other way round.
+            plan.remove.push((*item).clone());
+            remade.push(entry.clone());
+        }
+    }
+
+    // Where each folder matched by identity ends: a folder that moves takes what it holds.
+    let moved: HashMap<&str, &str> = pairs
+        .iter()
+        .filter(|(_, entry)| entry.dir)
+        .map(|(item, entry)| (item.path.as_str(), entry.path.as_str()))
+        .collect();
+    let any_moved = moved.iter().any(|(from, to)| from != to);
+    let kept: HashSet<&str> = rest
+        .iter()
+        .filter(|entry| entry.dir)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    // Whether `item` is still where it was once its folders have moved, under the same name
+    // and in the folder `entry` is in.
+    let in_place = |item: &SourceItem, entry: &Entry| {
+        if !any_moved {
+            return item.path == entry.path;
+        }
+        last_name(&item.path) == last_name(&entry.path)
+            && final_place(parent_path(&item.path), &moved, &kept).as_deref()
+                == Some(parent_path(&entry.path))
+    };
+    for (item, entry) in pairs {
+        let stays = in_place(item, entry) && !repairs.contains(&item.node);
+        let recorded_again =
+            item.path != entry.path || item.repository_path != entry.repository_path;
+        let pair = || (item.clone(), entry.clone());
+        if entry.dir {
+            if !stays {
+                plan.moves.push(pair());
+            } else if recorded_again {
+                plan.follow.push(pair());
+            }
+            continue;
+        }
+        let same = item.blob_sha.as_deref() == Some(entry.sha.as_str());
+        match (stays, same) {
+            (true, true) => {
+                plan.unchanged += 1;
+                if recorded_again {
+                    plan.follow.push(pair());
+                }
+            }
+            (true, false) => plan.change.push(pair()),
+            (false, same) => {
+                plan.moves.push(pair());
+                if !same {
+                    plan.change.push(pair());
+                }
+            }
+        }
+    }
+
+    // Then paths, for everything else. An item inside a folder that moved is not where its
+    // path says, so its path matches nothing.
+    let unmatched: Vec<&SourceItem> = known
+        .iter()
+        .filter(|item| !by_identity.contains(&item.node))
+        .collect();
+    let usable = |item: &SourceItem| {
+        !any_moved
+            || final_place(parent_path(&item.path), &moved, &kept).as_deref()
+                == Some(parent_path(&item.path))
+    };
+    by_path(&rest, &unmatched, repairs, &usable, &mut plan);
+    plan.add.extend(remade);
+    plan.add.sort_by(|a, b| a.path.cmp(&b.path));
+    plan.remove.sort_by(|a, b| a.path.cmp(&b.path));
+    plan
+}
+
+/// Where the known folder at `path` ends after a sync, if it stays: a folder matched by
+/// identity ends where its entry is (`moved`); another stays only where a shown folder still is
+/// (`kept`), inside a folder that stays.
+fn final_place(path: &str, moved: &HashMap<&str, &str>, kept: &HashSet<&str>) -> Option<String> {
+    if path.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(to) = moved.get(path) {
+        return Some((*to).to_owned());
+    }
+    let parent = parent_path(path);
+    (kept.contains(path) && final_place(parent, moved, kept).as_deref() == Some(parent))
+        .then(|| path.to_owned())
+}
+
+/// The path rules of [`plan`] for `wanted` and `known` (what identity did not match), into
+/// `plan`. Only items `usable` are matched by path; the others can still be found moved by
+/// their blob.
+fn by_path(
+    wanted: &[&Entry],
+    known: &[&SourceItem],
+    repairs: &HashSet<NodeId>,
+    usable: &dyn Fn(&SourceItem) -> bool,
+    plan: &mut Plan,
+) {
     let known_at: HashMap<&str, &SourceItem> = known
         .iter()
-        .map(|item| (item.repository_path.as_str(), item))
+        .filter(|item| usable(item))
+        .map(|item| (item.repository_path.as_str(), *item))
         .collect();
     let wanted_paths: HashSet<&str> = wanted.iter().map(|e| e.repository_path.as_str()).collect();
-    let mut plan = Plan::default();
     let mut new = Vec::new();
-    for entry in wanted {
+    for &entry in wanted {
         match known_at.get(entry.repository_path.as_str()) {
             None => new.push(entry),
             Some(item) => match (&item.blob_sha, entry.dir) {
-                (None, true) if item.path == entry.path && !repairs.contains(&item.node) => {}
+                (None, true) if item.path == entry.path && !repairs.contains(&item.node) => {
+                    // Under another identity than recorded: recorded again.
+                    if item.remote_id != entry.remote_id {
+                        plan.follow.push(((*item).clone(), entry.clone()));
+                    }
+                }
                 (Some(sha), false)
                     if *sha == entry.sha
                         && item.path == entry.path
                         && !repairs.contains(&item.node) =>
                 {
                     plan.unchanged += 1;
+                    if item.remote_id != entry.remote_id {
+                        plan.follow.push(((*item).clone(), entry.clone()));
+                    }
                 }
                 (Some(sha), false) if *sha == entry.sha => {
                     plan.moves.push(((*item).clone(), entry.clone()));
@@ -206,7 +401,8 @@ fn plan_with_repairs(wanted: &[Entry], known: &[SourceItem], repairs: &HashSet<N
     }
     let vanished: Vec<&SourceItem> = known
         .iter()
-        .filter(|item| !wanted_paths.contains(item.repository_path.as_str()))
+        .filter(|item| !usable(item) || !wanted_paths.contains(item.repository_path.as_str()))
+        .copied()
         .collect();
 
     let mut new_by_blob: HashMap<&str, usize> = HashMap::new();
@@ -239,11 +435,11 @@ fn plan_with_repairs(wanted: &[Entry], known: &[SourceItem], repairs: &HashSet<N
         plan.moves.push(((*item).clone(), (*entry).clone()));
         moved_blobs.insert(sha.to_owned());
     }
-    plan.add = new
-        .into_iter()
-        .filter(|e| e.dir || !moved_blobs.contains(&e.sha))
-        .cloned()
-        .collect();
+    plan.add.extend(
+        new.into_iter()
+            .filter(|e| e.dir || !moved_blobs.contains(&e.sha))
+            .cloned(),
+    );
     plan.remove.extend(
         vanished
             .into_iter()
@@ -254,9 +450,6 @@ fn plan_with_repairs(wanted: &[Entry], known: &[SourceItem], repairs: &HashSet<N
             })
             .cloned(),
     );
-    plan.add.sort_by(|a, b| a.path.cmp(&b.path));
-    plan.remove.sort_by(|a, b| a.path.cmp(&b.path));
-    plan
 }
 
 /// The last name of a `/`-separated path.
@@ -362,6 +555,8 @@ fn shown_names_with_allocations(
     let mut hidden = Hidden::default();
     let mut files: Vec<(String, String, u64)> = Vec::new();
     let mut listed_folders: Vec<String> = Vec::new();
+    // The store's identity of each item that has one, by path below `folder`.
+    let mut ids: HashMap<String, String> = HashMap::new();
     for entry in entries {
         let relative = if folder.is_empty() {
             Some(entry.path.as_str())
@@ -374,6 +569,9 @@ fn shown_names_with_allocations(
         let Some(relative) = relative.filter(|r| !r.is_empty()) else {
             continue;
         };
+        if let Some(id) = &entry.remote_id {
+            ids.insert(relative.trim_end_matches('/').to_owned(), id.clone());
+        }
         match entry.kind {
             EntryKind::Symlink => hidden.symlinks += 1,
             EntryKind::Submodule => hidden.submodules += 1,
@@ -530,6 +728,7 @@ fn shown_names_with_allocations(
                 sha: String::new(),
                 size: 0,
                 dir: true,
+                remote_id: ids.get(&original).cloned(),
             });
             parent = at;
         }
@@ -558,12 +757,14 @@ fn shown_names_with_allocations(
             hidden.renamed += 1;
         }
         names.insert(given.to_lowercase());
+        let remote_id = ids.get(&path).cloned();
         shown.push(Entry {
             path: join(&parent, &given),
             repository_path: path,
             sha,
             size,
             dir: false,
+            remote_id,
         });
     }
     shown.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1802,6 +2003,7 @@ async fn run<S: StorageSource>(
                 sha: item.blob_sha.clone().unwrap_or_default(),
                 size: u64::try_from(item.size).unwrap_or(0),
                 dir: item.blob_sha.is_none(),
+                remote_id: item.remote_id.clone(),
             }),
     );
     shown.sort_by(|left, right| left.path.cmp(&right.path));
@@ -1900,13 +2102,13 @@ async fn run<S: StorageSource>(
         .collect();
     let mut plan = plan_with_repairs(&plannable_shown, &plannable_known, &repairs);
     if matches!(source.content(), ContentMode::External) {
-        let zero_moves: Vec<(SourceItem, Entry)> = plan
-            .moves
-            .iter()
-            .filter(|(_, entry)| entry.size == 0)
-            .cloned()
-            .collect();
-        plan.moves.retain(|(_, entry)| entry.size != 0);
+        // An empty file found moved by its tag alone is not trusted to be the same file; one
+        // the store names by the same identity is.
+        let doubtful =
+            |(item, entry): &(SourceItem, Entry)| entry.size == 0 && !same_item(item, entry);
+        let zero_moves: Vec<(SourceItem, Entry)> =
+            plan.moves.iter().filter(|m| doubtful(m)).cloned().collect();
+        plan.moves.retain(|m| !doubtful(m));
         for (item, entry) in zero_moves {
             plan.remove.push(item);
             plan.add.push(entry);
@@ -1923,6 +2125,7 @@ async fn run<S: StorageSource>(
         && plan.change.is_empty()
         && plan.remove.is_empty()
         && plan.moves.is_empty()
+        && plan.follow.is_empty()
         && status.files == i64::try_from(files).unwrap_or(i64::MAX)
         && status.bytes == i64::try_from(bytes).unwrap_or(i64::MAX)
         && status.hidden == i64::try_from(hidden.total()).unwrap_or(i64::MAX)
@@ -2335,6 +2538,24 @@ fn parent_path(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
+/// Whether `entry` is `item` by the store's own identity (never for GitHub, shares or S3).
+fn same_item(item: &SourceItem, entry: &Entry) -> bool {
+    item.remote_id.is_some() && item.remote_id == entry.remote_id
+}
+
+/// `entry` as `item` is recorded before it moves: at its new place, with its old content tag
+/// (a change is recorded when its content is).
+fn at_new_place(item: &SourceItem, entry: &Entry) -> Entry {
+    if entry.dir {
+        return entry.clone();
+    }
+    Entry {
+        sha: item.blob_sha.clone().unwrap_or_default(),
+        size: u64::try_from(item.size).unwrap_or(0),
+        ..entry.clone()
+    }
+}
+
 /// The plan's changes being made in one library.
 struct Applying<'a> {
     state: &'a AppState,
@@ -2355,6 +2576,12 @@ struct Applying<'a> {
 /// of the folders that go; under a temporary name where the final one is still taken), the
 /// folders gone binned, deepest first, the moved files given their final names, and last the
 /// files changed and added. Each item is recorded as it is done.
+///
+/// Items the store names by identity (SharePoint) that move, folders included, and what they
+/// carry along are first recorded where they end, and moved before anything is added (shallowest
+/// folders first, then files), so the names they leave are free for the additions. One going
+/// into a folder not made yet takes a temporary name where it is and moves once the folder is
+/// made. A plan without such items (GitHub, shares, S3) is applied as before.
 #[allow(clippy::too_many_arguments)]
 async fn apply(
     state: &AppState,
@@ -2374,6 +2601,28 @@ async fn apply(
         state
             .db()
             .remove_source_items(library, lost)
+            .await
+            .map_err(db_failed)?;
+    }
+    // An identity that an addition takes from an item that goes (it changed from file to
+    // folder or back) is taken from the item's record first: an identity is held once.
+    let added_ids: HashSet<&str> = plan
+        .add
+        .iter()
+        .filter_map(|entry| entry.remote_id.as_deref())
+        .collect();
+    for item in plan.remove.iter().filter(|item| {
+        item.remote_id
+            .as_deref()
+            .is_some_and(|id| added_ids.contains(id))
+    }) {
+        let freed = SourceItem {
+            remote_id: None,
+            ..item.clone()
+        };
+        state
+            .db()
+            .replace_source_item(library, &freed)
             .await
             .map_err(db_failed)?;
     }
@@ -2419,6 +2668,57 @@ async fn apply(
         counts.removed += 1;
         applied_operations = applied_operations.saturating_add(1);
         check_generation(state, library, generation, applied_operations).await?;
+    }
+    let (by_identity, moves): (Vec<_>, Vec<_>) = std::mem::take(&mut plan.moves)
+        .into_iter()
+        .partition(|(item, entry)| same_item(item, entry));
+    let mut waiting = Vec::new();
+    let mut later: Vec<&(SourceItem, Entry)> = Vec::new();
+    if !by_identity.is_empty() || !plan.follow.is_empty() {
+        let relocated = |(item, entry): &&(SourceItem, Entry)| {
+            same_item(item, entry)
+                && (item.path != entry.path || item.repository_path != entry.repository_path)
+        };
+        for (item, entry) in by_identity
+            .iter()
+            .chain(plan.follow.iter())
+            .chain(plan.change.iter().filter(relocated))
+        {
+            work.record(item.node, &at_new_place(item, entry)).await?;
+        }
+        let folders: Vec<&(SourceItem, Entry)> = by_identity
+            .iter()
+            .chain(plan.follow.iter())
+            .filter(|(_, entry)| entry.dir)
+            .collect();
+        for pair in &folders {
+            work.folders.remove(&pair.0.path);
+        }
+        for pair in &folders {
+            work.folders.insert(pair.1.path.clone(), pair.0.node);
+        }
+        let new_folders: HashSet<&str> = plan
+            .add
+            .iter()
+            .filter(|entry| entry.dir)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let mut ordered: Vec<&(SourceItem, Entry)> = by_identity.iter().collect();
+        ordered.sort_by_key(|pair| (!pair.1.dir, pair.1.path.matches('/').count()));
+        for pair in ordered {
+            let (item, entry) = pair;
+            if new_folders.contains(parent_path(&entry.path)) {
+                work.vacate(item).await?;
+                later.push(pair);
+                continue;
+            }
+            if let Some(last) = work.move_file(item, entry).await? {
+                waiting.push(last);
+            }
+            counts.moved += 1;
+            applied_operations = applied_operations.saturating_add(1);
+            check_generation(state, library, generation, applied_operations).await?;
+        }
     }
     if matches!(mode, ContentMode::External) {
         // A file replacing a folder needs that folder's name freed before the combined batch is
@@ -2466,10 +2766,9 @@ async fn apply(
             check_generation(state, library, generation, applied_operations).await?;
         }
     }
-    let mut waiting = Vec::new();
-    for (item, entry) in &plan.moves {
-        if let Some(later) = work.move_file(item, entry).await? {
-            waiting.push(later);
+    for (item, entry) in later.into_iter().chain(moves.iter()) {
+        if let Some(last) = work.move_file(item, entry).await? {
+            waiting.push(last);
         }
         counts.moved += 1;
         applied_operations = applied_operations.saturating_add(1);
@@ -2673,6 +2972,7 @@ impl Applying<'_> {
                 mtime_ns,
                 tag: (!entry.dir).then(|| entry.sha.clone()),
                 editor: (!entry.dir).then(|| Editor::for_file_name(name)),
+                remote_id: entry.remote_id.clone(),
             });
             if batch.len() == batch_size {
                 self.commit_external_batch(&batch, generation, &git_ids)
@@ -2754,6 +3054,7 @@ impl Applying<'_> {
                         size: entry.size,
                         mtime_ns,
                         tag: Some(entry.sha.clone()),
+                        remote_id: entry.remote_id.clone(),
                     },
                 )
                 .await
@@ -2765,7 +3066,7 @@ impl Applying<'_> {
             repository_path: entry.repository_path.clone(),
             blob_sha: (!entry.dir).then(|| entry.sha.clone()),
             size: i64::try_from(entry.size).unwrap_or(i64::MAX),
-            remote_id: None,
+            remote_id: entry.remote_id.clone(),
         };
         db.replace_source_item(self.library, &item)
             .await
@@ -2892,6 +3193,20 @@ impl Applying<'_> {
         .await?;
         after_rename(self.state, DocId(node.0)).await;
         Ok(())
+    }
+
+    /// Gives the node of `item` a temporary name where it is, so the name it leaves is free
+    /// for an addition before it moves into a folder that is not made yet.
+    async fn vacate(&self, item: &SourceItem) -> Result<(), SyncError> {
+        let node = self
+            .state
+            .db()
+            .node(item.node)
+            .await
+            .map_err(db_failed)?
+            .ok_or_else(|| failed(&format!("{} is gone, so the sync stopped.", item.path)))?;
+        self.rename(node.id, &temporary_name(&node.name), &item.path)
+            .await
     }
 
     /// Moves the node of `item` to where `entry` is, as a move by hand is made: through
@@ -3111,6 +3426,7 @@ mod tests {
             sha: sha.to_owned(),
             size: 1,
             dir: false,
+            remote_id: None,
         }
     }
 
@@ -3131,6 +3447,7 @@ mod tests {
             kind,
             sha: sha.to_owned(),
             size: 3,
+            remote_id: None,
         }
     }
 
@@ -3155,6 +3472,7 @@ mod tests {
             kind: EntryKind::File,
             sha: "s".to_owned(),
             size: u64::MAX / 2 + 1,
+            remote_id: None,
         };
         assert!(Whole::of(&[huge("a"), huge("b")]).is_none());
         assert!(Whole::of(&[huge("a")]).is_some());
@@ -3280,11 +3598,248 @@ mod tests {
             sha: String::new(),
             size: 0,
             dir: true,
+            remote_id: None,
         }];
         let plan = plan(&wanted, std::slice::from_ref(&folder));
         assert!(plan.add.is_empty() && plan.remove.is_empty() && plan.change.is_empty());
         let gone = super::plan(&[], std::slice::from_ref(&folder));
         assert_eq!(gone.remove, vec![folder]);
+    }
+
+    fn file_id(path: &str, sha: &str, id: &str) -> Entry {
+        Entry {
+            remote_id: Some(id.to_owned()),
+            ..file(path, sha)
+        }
+    }
+
+    fn dir_id(path: &str, id: &str) -> Entry {
+        Entry {
+            path: path.to_owned(),
+            repository_path: path.to_owned(),
+            sha: String::new(),
+            size: 0,
+            dir: true,
+            remote_id: Some(id.to_owned()),
+        }
+    }
+
+    fn known_id(path: &str, sha: &str, id: &str) -> SourceItem {
+        SourceItem {
+            remote_id: Some(id.to_owned()),
+            ..known(path, sha)
+        }
+    }
+
+    fn known_dir(path: &str, id: &str) -> SourceItem {
+        SourceItem {
+            node: NodeId(Uuid::new_v4()),
+            path: path.to_owned(),
+            repository_path: path.to_owned(),
+            blob_sha: None,
+            size: 0,
+            remote_id: Some(id.to_owned()),
+        }
+    }
+
+    #[test]
+    fn same_remote_id_renamed_is_a_move() {
+        // Two files with one tag, both renamed: by tag alone neither could be told apart.
+        let (x, y) = (known_id("x.md", "s1", "01X"), known_id("y.md", "s1", "01Y"));
+        let wanted = [file_id("x2.md", "s1", "01X"), file_id("y2.md", "s1", "01Y")];
+        let plan = plan(&wanted, &[x.clone(), y.clone()]);
+        assert_eq!(
+            plan.moves,
+            vec![
+                (x, file_id("x2.md", "s1", "01X")),
+                (y, file_id("y2.md", "s1", "01Y"))
+            ]
+        );
+        assert!(plan.add.is_empty() && plan.remove.is_empty() && plan.change.is_empty());
+        assert_eq!(plan.unchanged, 0);
+    }
+
+    #[test]
+    fn same_remote_id_moved_and_changed() {
+        let old = known_id("docs/a.md", "s1", "01A");
+        let entry = file_id("guide/a.md", "s2", "01A");
+        let plan = plan(std::slice::from_ref(&entry), std::slice::from_ref(&old));
+        assert_eq!(plan.moves, vec![(old.clone(), entry.clone())]);
+        assert_eq!(plan.change, vec![(old, entry)]);
+        assert!(plan.add.is_empty() && plan.remove.is_empty());
+    }
+
+    #[test]
+    fn folder_rename_keeps_folder_and_children() {
+        let docs = known_dir("docs", "01D");
+        let a = known_id("docs/a.md", "s1", "01A");
+        let sub = known_dir("docs/sub", "01S");
+        let b = known_id("docs/sub/b.md", "s2", "01B");
+        let wanted = [
+            dir_id("guide", "01D"),
+            file_id("guide/a.md", "s1", "01A"),
+            dir_id("guide/sub", "01S"),
+            file_id("guide/sub/b.md", "s2", "01B"),
+        ];
+        let plan = plan(&wanted, &[docs.clone(), a.clone(), sub.clone(), b.clone()]);
+        assert_eq!(plan.moves, vec![(docs, dir_id("guide", "01D"))]);
+        assert_eq!(plan.unchanged, 2);
+        let mut follow: Vec<(NodeId, &str)> = plan
+            .follow
+            .iter()
+            .map(|(item, entry)| (item.node, entry.path.as_str()))
+            .collect();
+        follow.sort_by_key(|(_, path)| *path);
+        assert_eq!(
+            follow,
+            [
+                (a.node, "guide/a.md"),
+                (sub.node, "guide/sub"),
+                (b.node, "guide/sub/b.md")
+            ]
+        );
+        assert!(plan.add.is_empty() && plan.remove.is_empty() && plan.change.is_empty());
+    }
+
+    #[test]
+    fn folder_moved_into_sibling() {
+        let a = known_dir("a", "01A");
+        let b = known_dir("b", "01B");
+        let x = known_id("b/x.md", "s1", "01X");
+        let wanted = [
+            dir_id("a", "01A"),
+            dir_id("a/b", "01B"),
+            file_id("a/b/x.md", "s1", "01X"),
+        ];
+        let plan = plan(&wanted, &[a, b.clone(), x.clone()]);
+        assert_eq!(plan.moves, vec![(b, dir_id("a/b", "01B"))]);
+        assert_eq!(plan.follow, vec![(x, file_id("a/b/x.md", "s1", "01X"))]);
+        assert_eq!(plan.unchanged, 1);
+        assert!(plan.add.is_empty() && plan.remove.is_empty() && plan.change.is_empty());
+    }
+
+    #[test]
+    fn swap_two_names_by_id() {
+        let one = known_id("a.md", "s1", "01");
+        let two = known_id("b.md", "s2", "02");
+        let wanted = [file_id("a.md", "s2", "02"), file_id("b.md", "s1", "01")];
+        let plan = plan(&wanted, &[one.clone(), two.clone()]);
+        let mut moves = plan.moves.clone();
+        moves.sort_by(|l, r| l.1.path.cmp(&r.1.path));
+        assert_eq!(
+            moves,
+            vec![
+                (two, file_id("a.md", "s2", "02")),
+                (one, file_id("b.md", "s1", "01"))
+            ]
+        );
+        assert!(plan.change.is_empty() && plan.add.is_empty() && plan.remove.is_empty());
+        assert_eq!(plan.unchanged, 0);
+    }
+
+    #[test]
+    fn remote_id_kind_change_is_remove_and_add() {
+        // A file became a folder under the same identity.
+        let x = known_id("x", "s1", "01K");
+        let wanted = [dir_id("x", "01K"), file_id("x/y.md", "s2", "01Y")];
+        let plan = plan(&wanted, std::slice::from_ref(&x));
+        assert_eq!(plan.remove, vec![x]);
+        assert_eq!(paths(&plan.add), ["x", "x/y.md"]);
+        assert!(plan.moves.is_empty() && plan.change.is_empty() && plan.follow.is_empty());
+
+        // And a folder became a file somewhere else.
+        let folder = known_dir("f", "01F");
+        let plan = super::plan(
+            &[file_id("g.md", "s1", "01F")],
+            std::slice::from_ref(&folder),
+        );
+        assert_eq!(plan.remove, vec![folder]);
+        assert_eq!(plan.add, vec![file_id("g.md", "s1", "01F")]);
+        assert!(plan.moves.is_empty());
+    }
+
+    #[test]
+    fn an_identity_is_matched_before_a_path() {
+        // 01 moved to c.md; a new item 02 now has its old path and tag.
+        let one = known_id("a.md", "s1", "01");
+        let wanted = [file_id("a.md", "s1", "02"), file_id("c.md", "s1", "01")];
+        let plan = plan(&wanted, std::slice::from_ref(&one));
+        assert_eq!(plan.moves, vec![(one, file_id("c.md", "s1", "01"))]);
+        assert_eq!(plan.add, vec![file_id("a.md", "s1", "02")]);
+        assert_eq!(plan.unchanged, 0);
+        assert!(plan.remove.is_empty() && plan.change.is_empty());
+    }
+
+    #[test]
+    fn a_new_identity_at_the_same_path_keeps_the_node_and_is_recorded() {
+        // Deleted and made again under the same name: path rules keep the node.
+        let old = known_id("a.md", "s1", "01");
+        let entry = file_id("a.md", "s1", "02");
+        let plan = plan(std::slice::from_ref(&entry), std::slice::from_ref(&old));
+        assert_eq!(plan.unchanged, 1);
+        assert_eq!(plan.follow, vec![(old, entry)]);
+        assert!(plan.moves.is_empty() && plan.add.is_empty() && plan.remove.is_empty());
+    }
+
+    #[test]
+    fn what_moved_with_its_folder_is_not_matched_by_path() {
+        // Folder a was renamed b and its x.md deleted; a new folder a holds a new a/x.md.
+        let a = known_dir("a", "01A");
+        let x = known_id("a/x.md", "s1", "01X");
+        let wanted = [
+            dir_id("a", "01N"),
+            file_id("a/x.md", "s2", "02X"),
+            dir_id("b", "01A"),
+        ];
+        let plan = plan(&wanted, &[a.clone(), x.clone()]);
+        assert_eq!(plan.moves, vec![(a, dir_id("b", "01A"))]);
+        assert_eq!(plan.remove, vec![x]);
+        assert_eq!(
+            plan.add,
+            vec![dir_id("a", "01N"), file_id("a/x.md", "s2", "02X")]
+        );
+        assert!(plan.follow.is_empty() && plan.change.is_empty());
+        assert_eq!(plan.unchanged, 0);
+    }
+
+    #[test]
+    fn duplicate_remote_ids_fall_back_to_paths_and_are_not_recorded() {
+        let a = known_id("a.md", "s1", "01");
+        let wanted = [file_id("a.md", "s1", "01"), file_id("b.md", "s2", "01")];
+        let plan = plan(&wanted, std::slice::from_ref(&a));
+        assert_eq!(plan.unchanged, 1);
+        assert_eq!(plan.add, vec![file("b.md", "s2")]);
+        // a.md is recorded again without the identity no one can rely on.
+        assert_eq!(plan.follow, vec![(a, file("a.md", "s1"))]);
+        assert!(plan.moves.is_empty() && plan.remove.is_empty());
+    }
+
+    #[test]
+    fn identities_reach_entries_from_the_listing() {
+        let with_id = |path: &str, kind: EntryKind, id: &str| TreeEntry {
+            remote_id: Some(id.to_owned()),
+            ..tree(path, kind, if kind == EntryKind::Dir { "" } else { "s" })
+        };
+        let (shown, _) = shown_names(
+            vec![
+                with_id("docs", EntryKind::Dir, "01D"),
+                with_id("docs/a.md", EntryKind::File, "01A"),
+                tree("plain.md", EntryKind::File, "s"),
+            ],
+            "",
+        );
+        let ids: Vec<(&str, Option<&str>)> = shown
+            .iter()
+            .map(|e| (e.path.as_str(), e.remote_id.as_deref()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("docs", Some("01D")),
+                ("docs/a.md", Some("01A")),
+                ("plain.md", None)
+            ]
+        );
     }
 
     #[test]

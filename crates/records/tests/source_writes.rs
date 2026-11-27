@@ -155,6 +155,7 @@ async fn tracked_file(f: &Fixture, name: &str) -> (NodeId, String) {
                 size: 4,
                 mtime_ns: 1_700_000_000_000_000_000,
                 tag: Some(tag.clone()),
+                remote_id: None,
             },
         )
         .await

@@ -116,6 +116,7 @@ fn entry(node: NodeId, path: &str, size: u64, mtime_ns: i64) -> ExternalEntry {
         size,
         mtime_ns,
         tag: None,
+        remote_id: None,
     }
 }
 

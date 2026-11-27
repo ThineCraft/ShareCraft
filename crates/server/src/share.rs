@@ -693,6 +693,7 @@ impl StorageSource for ShareSource {
                     },
                     sha: item.blob_sha.unwrap_or_default(),
                     size: u64::try_from(item.size).unwrap_or(0),
+                    remote_id: item.remote_id,
                 });
             }
             listed
@@ -1037,6 +1038,7 @@ async fn list_share_progress(
                             kind: EntryKind::File,
                             sha: external_tag(child.size, child.mtime_ns),
                             size: child.size,
+                            remote_id: None,
                         });
                         if let Some(progress) = progress {
                             progress.fetch_add(1, Ordering::SeqCst);
@@ -1048,6 +1050,7 @@ async fn list_share_progress(
                             kind: EntryKind::Dir,
                             sha: String::new(),
                             size: 0,
+                            remote_id: None,
                         });
                         queue.push_back((folder.path.join(name), relative, depth, false));
                     }

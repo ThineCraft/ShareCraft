@@ -2725,6 +2725,8 @@ async fn record_copied(
             size: seen.size,
             mtime_ns: i64::try_from(seen.modified.unix_timestamp_nanos()).unwrap_or(0),
             tag: Some(seen.tag.clone()),
+            // A copy is a new item: SharePoint gives it an id when it is listed.
+            remote_id: None,
         });
     }
     if let Err(e) = db.upsert_source_items(plan.library, &folders).await {

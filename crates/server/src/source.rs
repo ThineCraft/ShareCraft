@@ -32,6 +32,9 @@ pub struct TreeEntry {
     pub sha: String,
     /// Its size in bytes for a file or symbolic link; 0 otherwise.
     pub size: u64,
+    /// The identity the store gives the item across renames and moves (a SharePoint driveItem
+    /// id); `None` where the path is the identity (GitHub, file shares, S3).
+    pub remote_id: Option<String>,
 }
 
 /// Whether source content is copied into the content store during a sync or read on demand.
