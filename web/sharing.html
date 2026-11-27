@@ -233,6 +233,102 @@
   </form>
   <p id="shares-msg" role="alert" class="msg" tabindex="-1"></p>
  </section>
+ <section id="m365" aria-labelledby="m365-heading" hidden>
+  <h2 id="m365-heading">Microsoft 365</h2>
+  <p class="meta">ShareCraft reads SharePoint libraries as its own app, with read access only. ShareCraft's own permissions decide who sees a file; SharePoint's permissions are not read.</p>
+  <h3 id="m365-setup-heading">Set up the app</h3>
+  <ol id="m365-setup" class="list" aria-labelledby="m365-setup-heading"></ol>
+  <p class="note" id="m365-warning"></p>
+  <h3 id="m365-tenants-heading">Connections</h3>
+  <div class="scroll">
+   <table class="banded" id="m365-tenants-table" hidden>
+    <caption class="visually-hidden">Microsoft 365 connections</caption>
+    <thead>
+     <tr>
+      <th scope="col">Name</th>
+      <th scope="col">SharePoint address</th>
+      <th scope="col">Application (client) id</th>
+      <th scope="col">Client secret</th>
+      <th scope="col"><span class="visually-hidden">Actions</span></th>
+     </tr>
+    </thead>
+    <tbody id="m365-tenants"></tbody>
+   </table>
+  </div>
+  <p id="m365-tenants-none" class="meta" hidden>No connection is set up yet. Add one to approve SharePoint libraries.</p>
+  <form id="m365-form" class="stack" aria-labelledby="m365-form-heading" autocomplete="off">
+   <h4 id="m365-form-heading">Add a connection</h4>
+   <div class="field">
+    <label for="m365-name">Name</label>
+    <input type="text" id="m365-name" autocomplete="off" maxlength="80">
+   </div>
+   <div class="field">
+    <label for="m365-address">SharePoint address</label>
+    <input type="text" id="m365-address" autocomplete="off" spellcheck="false" placeholder="contoso.sharepoint.com" aria-describedby="m365-address-note">
+    <small id="m365-address-note" class="meta">The address of any page on your SharePoint, or just the organisation's name.</small>
+   </div>
+   <div class="field">
+    <label for="m365-client">Application (client) id</label>
+    <input type="text" id="m365-client" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000">
+   </div>
+   <div class="field">
+    <label for="m365-secret">Client secret</label>
+    <input type="password" id="m365-secret" autocomplete="new-password" maxlength="512" aria-describedby="m365-secret-note">
+    <small id="m365-secret-note" class="meta"></small>
+   </div>
+   <div class="field">
+    <label for="m365-expires">Secret ends on</label>
+    <input type="date" id="m365-expires" aria-describedby="m365-expires-note">
+    <small id="m365-expires-note" class="meta">So that ShareCraft can warn you before it stops working. Optional.</small>
+   </div>
+   <div class="row">
+    <button type="submit" id="m365-save">Save connection</button>
+    <button type="button" id="m365-cancel" class="plain" hidden>Cancel</button>
+   </div>
+  </form>
+  <p id="m365-msg" role="alert" class="msg" tabindex="-1"></p>
+  <h3 id="m365-libraries-heading">Approved libraries</h3>
+  <p class="meta" id="m365-approve-again"></p>
+  <div class="scroll">
+   <table class="banded" id="m365-libraries-table" hidden>
+    <caption class="visually-hidden">Approved SharePoint libraries</caption>
+    <thead>
+     <tr>
+      <th scope="col">Library</th>
+      <th scope="col">Site</th>
+      <th scope="col">Connected libraries</th>
+      <th scope="col"><span class="visually-hidden">Actions</span></th>
+     </tr>
+    </thead>
+    <tbody id="m365-libraries"></tbody>
+   </table>
+  </div>
+  <p id="m365-libraries-none" class="meta" hidden>No library is approved yet. People cannot connect a SharePoint library until one is.</p>
+  <form id="m365-approve" class="stack" aria-labelledby="m365-approve-heading">
+   <h4 id="m365-approve-heading">Approve a library</h4>
+   <div class="field">
+    <label for="m365-approve-tenant">Connection</label>
+    <select id="m365-approve-tenant"></select>
+   </div>
+   <div class="field">
+    <label for="m365-approve-address">Library address</label>
+    <input type="text" id="m365-approve-address" autocomplete="off" spellcheck="false" placeholder="https://contoso.sharepoint.com/sites/team/Shared Documents" aria-describedby="m365-approve-note">
+    <small id="m365-approve-note" class="meta">The address of the library, as you see it in your browser.</small>
+   </div>
+   <div><button type="submit">Approve library</button></div>
+  </form>
+  <p id="m365-approve-msg" role="alert" class="msg" tabindex="-1"></p>
+  <section id="m365-grant" aria-labelledby="m365-grant-heading" hidden>
+   <h4 id="m365-grant-heading">Grant ShareCraft access to the site</h4>
+   <p class="meta" id="m365-grant-help"></p>
+   <pre class="text" id="m365-grant-request" tabindex="0" aria-label="The request to send in Graph Explorer"></pre>
+   <div class="row">
+    <button type="button" id="m365-grant-copy" class="plain">Copy</button>
+    <button type="button" id="m365-grant-check" class="plain" hidden>Check</button>
+   </div>
+   <p id="m365-grant-msg" role="status" class="msg ok"></p>
+  </section>
+ </section>
  <section id="global" aria-labelledby="global-heading" hidden>
   <h2 id="global-heading">Global navigation</h2>
   <p class="meta">The bar at the top of every page. A link to a place is shown only to people who can open it.</p>

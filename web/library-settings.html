@@ -146,6 +146,37 @@
     <p id="share-error" role="alert" class="msg" tabindex="-1"></p>
    </form>
   </section>
+  <section id="sharepoint-source" aria-label="SharePoint library" hidden>
+   <p id="sharepoint-library-line"><strong>Library</strong><br><span id="sharepoint-library-text"></span></p>
+   <p id="sharepoint-address-line"><strong>Address</strong><br><span id="sharepoint-address-text"></span></p>
+   <p><strong>Files</strong><br><span id="sharepoint-counts"></span></p>
+   <div id="sharepoint-hidden" hidden>
+    <p><strong>Not shown</strong></p>
+    <ul id="sharepoint-hidden-lines" class="list"></ul>
+   </div>
+   <p><strong>State</strong><br><span id="sharepoint-state"></span></p>
+   <p><strong>Last check</strong><br><span id="sharepoint-last"></span></p>
+   <p><strong>Next check</strong><br><span id="sharepoint-next"></span></p>
+   <form id="sharepoint-settings" class="stack">
+    <div class="field">
+     <label for="sharepoint-poll">Check every (seconds)</label>
+     <input type="number" id="sharepoint-poll" min="60" max="86400" step="1" required aria-describedby="sharepoint-poll-note">
+     <small id="sharepoint-poll-note" class="meta">From 60 seconds to 86,400 seconds. ShareCraft checks less often while nothing changes.</small>
+    </div>
+    <div class="row">
+     <button type="submit">Save check interval</button>
+     <button type="button" id="sharepoint-update" class="plain">Update now</button>
+    </div>
+    <p id="sharepoint-saved" role="status" class="msg ok"></p>
+    <p id="sharepoint-error" role="alert" class="msg" tabindex="-1"></p>
+   </form>
+   <div id="sharepoint-restricted-box" class="source-box" hidden>
+    <h3 id="sharepoint-restricted-heading">Folders with their own permissions</h3>
+    <label class="check"><input type="checkbox" id="sharepoint-restricted" aria-describedby="sharepoint-restricted-note"> Show folders that have their own SharePoint permissions</label>
+    <p id="sharepoint-restricted-note" class="meta"></p>
+    <p id="sharepoint-restricted-msg" role="alert" class="msg" tabindex="-1"></p>
+   </div>
+  </section>
   <p id="github-repo-line"><strong>Repository</strong><br><span id="source-repository"></span></p>
   <form id="source-settings" class="stack">
    <div class="field">

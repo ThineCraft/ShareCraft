@@ -24,6 +24,24 @@ import { mountAdminShell } from './admin-shell.js';
 import { navigationBody, navigationEditor, placePicker } from './navigation.js';
 import { validSharePath } from './source-panel.js';
 import { LOGIN_HELP, loginErrorText, loginRows, loginServers, removeLoginQuestion, runsAsLoginLine } from './share-logins.js';
+import {
+  APPROVE_AGAIN_NOTE,
+  GRANT_HELP,
+  SECRET_NOTE,
+  SETUP_STEPS,
+  SETUP_WARNING,
+  checkText,
+  connectedText,
+  expiryOf,
+  graphExplorerRequest,
+  libraryRows,
+  microsoftErrorText,
+  needsGrant,
+  removeTenantQuestion,
+  tenantRows,
+  validClientId,
+  withdrawQuestion,
+} from './sharepoint.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -48,6 +66,9 @@ let scanner = null; // the scanner settings as the server last answered them
 
 let s3Answer = null; // the S3 settings as the server last answered them: endpoints and in_use
 let sharesAnswer = null; // the file-share settings as the server last answered them
+let m365Answer = null; // the Microsoft 365 tenants and approved libraries as the server last answered them
+let m365Editing = null; // the tenant whose secret is being replaced, or null when adding
+let m365Grant = null; // what "Check" under the grant request asks again
 const MIB = 1024 * 1024;
 
 /** The sentence for each reason the server gives for an endpoint, in plain words. */
@@ -104,6 +125,7 @@ if (!me.is_admin) {
   await showScanner();
   await showS3Storage();
   await showShares();
+  await showMicrosoft365();
   await showGlobal();
 }
 
@@ -620,6 +642,255 @@ $('shares-limits').addEventListener('submit', async (event) => {
   }
   showShareSettings(result.data);
   noteIn('shares-msg', 'Saved. The new limits apply to the next listing and the next file opened.', true);
+});
+
+// ---- Microsoft 365: connections and approved SharePoint libraries ----
+
+$('m365-setup').replaceChildren(...SETUP_STEPS.map((step) => h('li', {}, step)));
+$('m365-warning').textContent = SETUP_WARNING;
+$('m365-approve-again').textContent = APPROVE_AGAIN_NOTE;
+
+async function showMicrosoft365() {
+  const result = await api('GET', '/settings/microsoft365');
+  if (!result.ok) return noteIn('m365-msg', messageFor(result.error));
+  m365Answer = result.data;
+  showTenants();
+  showApproved();
+  $('m365').hidden = false;
+}
+
+/** Puts the form back to adding a connection; the secret field is always emptied. */
+function resetTenantForm() {
+  m365Editing = null;
+  for (const id of ['m365-name', 'm365-address', 'm365-client', 'm365-secret', 'm365-expires']) $(id).value = '';
+  $('m365-form-heading').textContent = 'Add a connection';
+  $('m365-save').textContent = 'Save connection';
+  $('m365-secret').required = false;
+  $('m365-secret-note').textContent = '';
+  $('m365-cancel').hidden = true;
+}
+
+function showTenants() {
+  // The end of a secret is a day, shown as the server gives it (2027-01-31), not moved by a time zone.
+  const rows = tenantRows(m365Answer.tenants);
+  $('m365-tenants').replaceChildren(
+    ...rows.map((row) =>
+      h(
+        'tr',
+        {},
+        h('th', { scope: 'row' }, row.name),
+        h('td', {}, row.address),
+        h('td', {}, row.clientId),
+        h('td', {}, row.secret, row.warning ? h('small', { class: 'meta' }, ' ', row.warning) : null),
+        h(
+          'td',
+          {},
+          h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'replace', 'aria-label': `Replace the client secret of ${row.name}` }, 'Replace'),
+          ' ',
+          h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'remove', 'aria-label': `Remove ${row.name}` }, 'Remove'),
+        ),
+      ),
+    ),
+  );
+  $('m365-tenants-table').hidden = rows.length === 0;
+  $('m365-tenants-none').hidden = rows.length > 0;
+  $('m365-approve-tenant').replaceChildren(...rows.map((row) => h('option', { value: row.id }, `${row.name} (${row.address})`)));
+  $('m365-secret-note').textContent = m365Editing ? SECRET_NOTE : '';
+}
+
+function showApproved() {
+  const rows = libraryRows(m365Answer.libraries);
+  $('m365-libraries').replaceChildren(
+    ...rows.map((row) =>
+      h(
+        'tr',
+        {},
+        h('th', { scope: 'row' }, row.name),
+        h('td', {}, row.site),
+        h('td', {}, connectedText(row.connected)),
+        h(
+          'td',
+          {},
+          h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'check', 'aria-label': `Check ${row.name}` }, 'Check'),
+          ' ',
+          h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'withdraw', 'aria-label': `Stop approving ${row.name}` }, 'Remove'),
+        ),
+      ),
+    ),
+  );
+  $('m365-libraries-table').hidden = rows.length === 0;
+  $('m365-libraries-none').hidden = rows.length > 0;
+}
+
+/** Shows the Graph Explorer request for a site the app may not read yet, or hides it. */
+function showGrant(answer, again) {
+  m365Grant = needsGrant(answer) ? again : null;
+  $('m365-grant').hidden = m365Grant === null;
+  $('m365-grant-help').textContent = GRANT_HELP;
+  $('m365-grant-request').textContent = m365Grant ? graphExplorerRequest(answer.site_id, answer.client_id) : '';
+  $('m365-grant-check').hidden = m365Grant === null;
+  noteIn('m365-grant-msg', '', true);
+}
+
+$('m365-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  noteIn('m365-msg', '');
+  const fail = (text, field) => {
+    noteIn('m365-msg', text);
+    field.focus();
+  };
+  const name = $('m365-name').value.trim();
+  const address = $('m365-address').value.trim();
+  const clientId = $('m365-client').value.trim();
+  const secret = $('m365-secret').value;
+  const expires = expiryOf($('m365-expires').value);
+  if (!name) return fail(microsoftErrorText('invalid_name'), $('m365-name'));
+  if (!address) return fail('Enter the SharePoint address.', $('m365-address'));
+  if (!validClientId(clientId)) return fail(microsoftErrorText('invalid_request'), $('m365-client'));
+  if (!m365Editing && secret === '') return fail('Enter the client secret.', $('m365-secret'));
+  if (expires === null) return fail('Enter the day the secret ends as a date.', $('m365-expires'));
+  const body = { name, address, client_id: clientId };
+  if (secret !== '') body.client_secret = secret;
+  if (expires !== '') body.secret_expires = expires;
+  $('m365-secret').value = ''; // the secret is read once and never put back
+  noteIn('m365-msg', 'Signing in to Microsoft 365…', true);
+  const id = m365Editing ?? crypto.randomUUID();
+  const result = await api('PUT', `/settings/microsoft365/tenants/${encodeURIComponent(id)}`, body);
+  delete body.client_secret;
+  if (!result.ok) {
+    const text = microsoftErrorText(result.error, result.data) || messageFor(result.error);
+    noteIn('m365-msg', `${text}${secret !== '' ? ' Retype the client secret before trying again.' : ''}`);
+    return $('m365-msg').focus();
+  }
+  resetTenantForm();
+  await showMicrosoft365();
+  noteIn('m365-msg', 'Saved. ShareCraft signed in with the client secret.', true);
+  $('m365-msg').focus();
+});
+
+$('m365-cancel').addEventListener('click', () => {
+  resetTenantForm();
+  noteIn('m365-msg', '');
+});
+
+$('m365-tenants').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-id]');
+  if (!button || !m365Answer) return;
+  const tenant = m365Answer.tenants.find((entry) => entry.id === button.dataset.id);
+  if (!tenant) return;
+  noteIn('m365-msg', '');
+  if (button.dataset.action === 'replace') {
+    // The address, name and id are put back; the secret field is left empty and takes the focus.
+    m365Editing = tenant.id;
+    $('m365-name').value = tenant.name;
+    $('m365-address').value = tenant.host;
+    $('m365-client').value = tenant.client_id;
+    $('m365-expires').value = '';
+    $('m365-secret').value = '';
+    $('m365-form-heading').textContent = `Replace the client secret of ${tenant.name}`;
+    $('m365-save').textContent = 'Save connection';
+    $('m365-secret-note').textContent = SECRET_NOTE;
+    $('m365-cancel').hidden = false;
+    return $('m365-secret').focus();
+  }
+  const sure = await confirmDialog(removeTenantQuestion(tenant.name), 'Remove connection');
+  if (!sure) return button.focus();
+  const result = await api('DELETE', `/settings/microsoft365/tenants/${encodeURIComponent(tenant.id)}`);
+  if (!result.ok) {
+    noteIn('m365-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    return $('m365-msg').focus();
+  }
+  if (m365Editing === tenant.id) resetTenantForm();
+  await showMicrosoft365();
+  noteIn('m365-msg', `Removed ${tenant.name}.`, true);
+  $('m365-msg').focus(); // the button is gone: the confirmation takes the focus
+});
+
+/** Approves the library at `address` through `tenant`, and shows the grant request when needed. */
+async function approveLibrary(tenant, address) {
+  noteIn('m365-approve-msg', 'Asking SharePoint…', true);
+  const result = await api('POST', '/settings/microsoft365/libraries', { tenant, address });
+  if (result.ok) {
+    $('m365-approve-address').value = '';
+    showGrant(null, null);
+    await showMicrosoft365();
+    noteIn('m365-approve-msg', `Approved ${result.data.name}. Site owners can connect it now.`, true);
+    return $('m365-approve-msg').focus();
+  }
+  if (result.error === 'library_not_granted') {
+    showGrant(result.data, { tenant, address });
+    noteIn('m365-approve-msg', result.data?.message ?? '');
+    return $('m365-approve-msg').focus();
+  }
+  showGrant(null, null);
+  noteIn('m365-approve-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+  $('m365-approve-msg').focus();
+}
+
+$('m365-approve').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const tenant = $('m365-approve-tenant').value;
+  const address = $('m365-approve-address').value.trim();
+  if (!tenant) return noteIn('m365-approve-msg', 'Add a connection first.');
+  if (!address) {
+    noteIn('m365-approve-msg', 'Enter the address of the library.');
+    return $('m365-approve-address').focus();
+  }
+  await approveLibrary(tenant, address);
+});
+
+$('m365-libraries').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-id]');
+  if (!button || !m365Answer) return;
+  const library = m365Answer.libraries.find((entry) => entry.id === button.dataset.id);
+  if (!library) return;
+  noteIn('m365-approve-msg', '');
+  if (button.dataset.action === 'check') {
+    const result = await api('POST', `/settings/microsoft365/libraries/${encodeURIComponent(library.id)}/check`);
+    if (!result.ok) return noteIn('m365-approve-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    showGrant(result.data, { check: library.id });
+    noteIn('m365-approve-msg', `${library.name}: ${checkText(result.data)}`, result.data.ok === true);
+    return $('m365-approve-msg').focus();
+  }
+  const sure = await confirmDialog(withdrawQuestion(library.name, library.connected), 'Remove approval');
+  if (!sure) return button.focus();
+  const result = await api('DELETE', `/settings/microsoft365/libraries/${encodeURIComponent(library.id)}`);
+  if (!result.ok) {
+    noteIn('m365-approve-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    return $('m365-approve-msg').focus();
+  }
+  showGrant(null, null);
+  await showMicrosoft365();
+  noteIn('m365-approve-msg', `Stopped approving ${library.name}.`, true);
+  $('m365-approve-msg').focus();
+});
+
+$('m365-grant-copy').addEventListener('click', async () => {
+  const text = $('m365-grant-request').textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    noteIn('m365-grant-msg', 'Copied.', true);
+  } catch {
+    // No clipboard: the request is selected so that it can be copied by hand.
+    const range = document.createRange();
+    range.selectNodeContents($('m365-grant-request'));
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    noteIn('m365-grant-msg', 'Press Ctrl+C to copy the selected request.', true);
+  }
+});
+
+$('m365-grant-check').addEventListener('click', async () => {
+  if (!m365Grant) return;
+  if (m365Grant.check) {
+    const result = await api('POST', `/settings/microsoft365/libraries/${encodeURIComponent(m365Grant.check)}/check`);
+    if (!result.ok) return noteIn('m365-grant-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    if (result.data.ok) showGrant(null, null);
+    else showGrant(result.data, m365Grant);
+    return noteIn('m365-approve-msg', checkText(result.data), result.data.ok === true);
+  }
+  await approveLibrary(m365Grant.tenant, m365Grant.address);
 });
 
 $('scan-existing').addEventListener('click', async () => {

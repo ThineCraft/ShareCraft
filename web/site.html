@@ -87,7 +87,22 @@
    <label class="check"><input type="radio" name="library-source" value="github"> From a GitHub repository</label>
    <label class="check"><input type="radio" name="library-source" value="s3"> From S3 storage</label>
    <label class="check"><input type="radio" name="library-source" value="share"> From a file share</label>
+   <label class="check"><input type="radio" name="library-source" value="sharepoint"> SharePoint library</label>
   </fieldset>
+  <div id="sharepoint-library-fields" hidden>
+   <div class="field">
+    <label for="sharepoint-approval">SharePoint library</label>
+    <select id="sharepoint-approval" aria-describedby="sharepoint-none"></select>
+    <small id="sharepoint-none" class="msg" hidden></small>
+   </div>
+   <div class="field">
+    <label for="sharepoint-folder">Folder</label>
+    <input type="text" id="sharepoint-folder" autocomplete="off" spellcheck="false" aria-describedby="sharepoint-folder-note">
+    <small id="sharepoint-folder-note" class="meta">Leave empty to use the whole library. Write a folder like Reports/2026.</small>
+   </div>
+   <p class="meta" id="sharepoint-hint"></p>
+   <p class="note" id="sharepoint-sentence"></p>
+  </div>
   <div id="share-library-fields" hidden>
    <div class="field">
     <label for="share-path">Folder</label>

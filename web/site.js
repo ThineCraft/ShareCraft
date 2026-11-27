@@ -42,6 +42,7 @@ import {
   validRepository,
   validSharePath,
 } from './source-panel.js';
+import { CONNECT_HINT, CONNECT_SENTENCE } from './sharepoint.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -285,6 +286,9 @@ function showGithubLibraryFields() {
 // The approved S3 storage names, as the server gives them: null until they are read.
 let s3Storage = null;
 let s3StorageFailed = false;
+// The approved SharePoint libraries, as the server gives them (id, name, site): null until read.
+let sharePointLibraries = null;
+let sharePointFailed = false;
 
 function s3LibraryChosen() {
   return document.querySelector('input[name="library-source"]:checked')?.value === 's3';
@@ -293,7 +297,8 @@ function s3LibraryChosen() {
 /** The submit button is off while S3 storage is chosen but none can be used. */
 function updateSubmitState() {
   const blocked = s3LibraryChosen() && (s3StorageFailed || s3Storage === null || s3Storage.length === 0);
-  $('new-library-submit').disabled = blocked;
+  const noSharePoint = sharePointLibraryChosen() && (sharePointFailed || sharePointLibraries === null || sharePointLibraries.length === 0);
+  $('new-library-submit').disabled = blocked || noSharePoint;
 }
 
 async function showS3LibraryFields() {
@@ -360,12 +365,70 @@ function showShareLibraryFields() {
   $('share-path').required = chosen;
 }
 
+function sharePointLibraryChosen() {
+  return document.querySelector('input[name="library-source"]:checked')?.value === 'sharepoint';
+}
+
+$('sharepoint-hint').textContent = CONNECT_HINT;
+$('sharepoint-sentence').textContent = CONNECT_SENTENCE;
+
+async function showSharePointLibraryFields() {
+  const chosen = sharePointLibraryChosen();
+  $('sharepoint-library-fields').hidden = !chosen;
+  $('sharepoint-approval').required = chosen;
+  if (chosen && sharePointLibraries === null) {
+    const result = await api('GET', '/sharepoint/libraries');
+    sharePointFailed = !result.ok || !Array.isArray(result.data);
+    sharePointLibraries = sharePointFailed ? null : result.data;
+    $('sharepoint-approval').replaceChildren(
+      ...(sharePointLibraries ?? []).map((entry) => h('option', { value: entry.id }, `${entry.name} (${entry.site})`)),
+    );
+  }
+  const none = chosen && !sharePointFailed && (sharePointLibraries ?? []).length === 0;
+  const failed = chosen && sharePointFailed;
+  showMessage(
+    $('sharepoint-none'),
+    none
+      ? 'An administrator must approve a SharePoint library under Sharing settings first.'
+      : failed ? 'The approved libraries could not be loaded. Choose SharePoint library again to retry.' : '',
+  );
+  $('sharepoint-none').hidden = !(none || failed);
+  $('sharepoint-approval').hidden = none || failed;
+  updateSubmitState();
+}
+
+/** The sentence for a refused SharePoint library: the server's own words where it gives them. */
+function sharePointErrorText(result) {
+  if (typeof result.data?.message === 'string' && result.data.message !== '') return result.data.message;
+  if (result.error === 'invalid_request') return 'Check the folder. Write it like Reports/2026, without . or .. in it.';
+  return messageFor(result.error);
+}
+
+/** Makes a library that shows an approved SharePoint library or a folder of it (read-only). */
+async function createSharePointLibrary(name, say) {
+  const approval = $('sharepoint-approval').value;
+  if (!approval) return say('Choose the SharePoint library.', $('sharepoint-approval'));
+  say('');
+  $('new-library-submit').disabled = true;
+  const body = { name, approval, kind: $('library-kind').value, mode: 'read_only' };
+  const folder = $('sharepoint-folder').value.trim();
+  if (folder) body.folder = folder;
+  const result = await api('POST', `/sites/${seg(siteId)}/libraries/sharepoint`, body);
+  updateSubmitState();
+  if (result.ok) {
+    location.assign(pageFor('library', result.data.id));
+    return;
+  }
+  say(sharePointErrorText(result), result.error === 'sharepoint_folder_not_found' ? $('sharepoint-folder') : null);
+}
+
 for (const choice of document.querySelectorAll('input[name="library-source"]')) {
   choice.addEventListener('change', () => {
     showGithubLibraryFields();
     showS3LibraryFields();
     showS3ModeChoice();
     showShareLibraryFields();
+    showSharePointLibraryFields();
   });
 }
 
@@ -390,6 +453,7 @@ $('new-library').addEventListener('submit', async (event) => {
   }
   if (s3LibraryChosen()) return createS3Library(name, say);
   if (shareLibraryChosen()) return createShareLibrary(name, say);
+  if (sharePointLibraryChosen()) return createSharePointLibrary(name, say);
   const fromGithub = githubLibraryChosen();
   const repository = $('github-repository').value.trim();
   if (fromGithub && !validRepository(repository)) {
@@ -542,7 +606,9 @@ function newLibraryCard() {
     for (const id of ['s3-bucket', 's3-prefix', 's3-key-id']) $(id).value = '';
     clearS3Secret();
     $('share-path').value = '';
+    $('sharepoint-folder').value = '';
     showShareLibraryFields();
+    showSharePointLibraryFields();
     showGithubLibraryFields();
     showS3LibraryFields();
     document.querySelector('input[name="s3-mode"][value="read_only"]').checked = true;

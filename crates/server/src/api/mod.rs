@@ -136,6 +136,7 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/settings/s3", get(settings::s3).put(settings::change_s3))
         .route("/s3/endpoints", get(settings::s3_names))
+        .route("/sharepoint/libraries", get(sources::approved_names))
         .route("/settings/microsoft365", get(settings::microsoft365))
         .route(
             "/settings/microsoft365/tenants/{id}",

@@ -608,6 +608,26 @@ async fn ungranted_library_is_explained() {
     assert_eq!(found["ok"], true, "{found}");
 }
 
+#[tokio::test]
+async fn approved_names_are_open_to_members_and_say_no_more() {
+    let env = Env::new().await;
+    let tenant = env.good_tenant().await;
+    let (address, _) = env.library();
+    let (status, answer) = env.approve(tenant, &address).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, names) = env
+        .call(&env.someone, Method::GET, "/api/sharepoint/libraries", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{names}");
+    let list = names.as_array().expect("a list");
+    assert_eq!(list.len(), 1, "{names}");
+    assert_eq!(list[0]["name"], "Documents");
+    assert_eq!(list[0]["site"], "team");
+    assert!(list[0]["id"].is_string());
+    // Only the id, name and site: no address, host, tenant or client id.
+    assert_eq!(list[0].as_object().map(serde_json::Map::len), Some(3));
+}
+
 async fn answer_id(env: &Env, at: usize) -> String {
     let (_, listing) = env
         .call(&env.admin, Method::GET, "/api/settings/microsoft365", None)

@@ -81,6 +81,7 @@ import {
   sourceSummary,
   unavailableMarkFor,
 } from './source-panel.js';
+import { sharePointHiddenLines } from './sharepoint.js';
 
 const BULK_MAX = 500;
 const GRID_PAGE = 200; // the grid's page, the most the server answers at once
@@ -279,14 +280,16 @@ if (location.hash === '#upload') {
 function showAccepts() {
   const hidden = Number(source?.hidden) > 0 ? Number(source.hidden) : 0;
   $('source-hidden').hidden = hidden === 0;
-  const share = source?.kind === 'share';
+  const sharePoint = source?.kind === 'sharepoint';
+  const share = source?.kind === 'share' || sharePoint;
   $('source-hidden-summary').textContent = share
     ? hidden === 1 ? '1 file not shown' : `${hidden.toLocaleString('en-GB')} files not shown`
     : hidden === 1 ? '1 file hidden by file rules' : `${hidden} files hidden by file rules`;
-  // A file share says what each kind of hidden item is, from the server's counts.
+  // A file share or a SharePoint library says what each kind of hidden item is, from the server's counts.
   $('source-hidden-rules').hidden = share;
   $('source-hidden-share').hidden = !share;
-  $('source-hidden-lines').replaceChildren(...(share ? hiddenLines(source.hidden_by).map((line) => h('li', {}, line)) : []));
+  const lines = sharePoint ? sharePointHiddenLines(source.hidden_by) : share ? hiddenLines(source.hidden_by) : [];
+  $('source-hidden-lines').replaceChildren(...lines.map((line) => h('li', {}, line)));
   $('accepts-text').textContent = canAdd ? accepts.join(' ') : '';
   $('accepts').hidden = !(canAdd && accepts.length > 0) && hidden === 0;
 }
@@ -316,7 +319,11 @@ function renderSource() {
   const summary = sourceSummary(source);
   banner.dataset.tone = summary.tone;
   const blocked = source.kind === 's3' && source.mode === 'read_write' && source.write_state === 'blocked';
-  $('source-state').textContent = blocked ? 'Read only' : sourceStateText(source.state);
+  $('source-state').textContent = blocked
+    ? 'Read only'
+    : source.kind === 'sharepoint' && source.state === 'rate_limited'
+      ? 'Waiting for SharePoint'
+      : sourceStateText(source.state);
   $('source-headline').textContent = summary.headline;
   // "Saving 3 files…" and "2 files could not be saved." follow the banner's own sentence.
   const counts = source.kind === 's3' && source.mode === 'read_write' ? writeCountsText(source.writes) : '';

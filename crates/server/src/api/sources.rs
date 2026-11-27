@@ -1216,6 +1216,26 @@ fn site_of(web_url: &str) -> String {
     }
 }
 
+/// `GET /api/sharepoint/libraries`: the approved SharePoint libraries as `[{id, name, site}]`,
+/// and nothing else (no address, host or tenant), for anyone signed in (`401` otherwise). The
+/// new-library dialog lists them for the owners of a site, who are not administrators.
+pub(crate) async fn approved_names(
+    State(state): State<AppState>,
+    _signed: Signed,
+) -> Result<Json<Value>, ApiError> {
+    let libraries = state
+        .db()
+        .graph_libraries()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    Ok(Json(Value::Array(
+        libraries
+            .iter()
+            .map(|l| json!({ "id": l.id, "name": l.name, "site": site_of(&l.web_url) }))
+            .collect(),
+    )))
+}
+
 /// A SharePoint connection as the routes answer it. The address is shown only when
 /// `reveal_path`, as a share's path is. A library whose approval was withdrawn has no Graph
 /// state: it answers its status, with no names.
