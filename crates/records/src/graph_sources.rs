@@ -720,6 +720,84 @@ impl Db {
             .collect::<Result<_, sqlx::Error>>()
             .map_err(DbError::from)
     }
+
+    /// The libraries connected through the approval `approval` and the folder each shows (its
+    /// driveItem id; `None` for the whole library), by library.
+    pub async fn graph_folders(
+        &self,
+        approval: Uuid,
+    ) -> Result<Vec<(NodeId, Option<String>)>, DbError> {
+        let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+            "select library_id, folder_id from source_graph where approval = $1 \
+             order by library_id",
+        )
+        .bind(approval)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, folder)| (NodeId(id), folder))
+            .collect())
+    }
+
+    /// Counts a finished read of `library` for its schedule and answers the quiet reads in a
+    /// row: a read that found `quiet` (nothing changed) adds one (to at most 32, where the
+    /// interval is at its cap whatever the count); any other starts the count over. Kept in the
+    /// table, so a restart keeps it. Zero when the library has no Graph state.
+    pub async fn graph_quiet_step(&self, library: NodeId, quiet: bool) -> Result<u32, DbError> {
+        let count: Option<i32> = sqlx::query_scalar(
+            "update source_graph set quiet_polls = case when $2 then least(quiet_polls + 1, 32) \
+                                                        else 0 end \
+             where library_id = $1 returning quiet_polls",
+        )
+        .bind(library.0)
+        .bind(quiet)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(count
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(0))
+    }
+
+    /// Starts the count of quiet reads of `library` over ("Update now", a settings change).
+    pub async fn reset_graph_quiet(&self, library: NodeId) -> Result<(), DbError> {
+        sqlx::query("update source_graph set quiet_polls = 0 where library_id = $1")
+            .bind(library.0)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// Sets whether `library` shows the items that have SharePoint permissions of their own. The
+    /// connection's generation moves on (a sync under way records nothing of its result) and the
+    /// count of quiet reads starts over. `false` when the library has no Graph state (it is not
+    /// a SharePoint library, or its approval was withdrawn).
+    pub async fn set_graph_show_restricted(
+        &self,
+        library: NodeId,
+        show: bool,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool().begin().await?;
+        let done = sqlx::query(
+            "update source_graph set show_restricted = $2, quiet_polls = 0 where library_id = $1",
+        )
+        .bind(library.0)
+        .bind(show)
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "update library_sources set generation = generation + 1, last_checked_at = null, \
+                 next_check_at = null where library_id = $1",
+        )
+        .bind(library.0)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

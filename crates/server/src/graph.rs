@@ -689,6 +689,18 @@ impl Graph {
         Ok((item, download))
     }
 
+    /// The item at `path` (names joined by `/`, below the library's top folder).
+    ///
+    /// # Errors
+    /// `NotFound` when nothing is there; as any request; `Failed` for an answer that is not an
+    /// item.
+    pub async fn item_at(&self, drive_id: &str, path: &str) -> Result<GraphItem, GraphError> {
+        let mut segments = vec!["drives", drive_id, "root:"];
+        segments.extend(path.split('/').filter(|name| !name.is_empty()));
+        let value = self.get_json(self.api(&segments)?).await?;
+        parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))
+    }
+
     /// Starts a download from `url`, an address [`Graph::item`] gave: sent with no token, and
     /// only when [`Graph::download_allowed`] passes it. The answer's body is the file.
     ///

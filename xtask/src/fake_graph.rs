@@ -1299,6 +1299,28 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str]) -> Response
         ["drives", drive, "root", "delta" | "delta()"] => {
             delta(st, cx, drive, req.query(), hierarchical)
         }
+        ["drives", drive, "root:", names @ ..] if !names.is_empty() => {
+            let found = st.drives.get(*drive).and_then(|d| {
+                let mut at = d.root.clone();
+                for name in names {
+                    at = d
+                        .items
+                        .values()
+                        .find(|i| {
+                            !i.deleted
+                                && i.parent.as_deref() == Some(at.as_str())
+                                && i.name.eq_ignore_ascii_case(name)
+                        })?
+                        .id
+                        .clone();
+                }
+                Some(at)
+            });
+            match found {
+                Some(id) => item_answer(st, cx, drive, &id, hierarchical),
+                None => Response::error(404, "itemNotFound", "The item was not found."),
+            }
+        }
         ["drives", drive, "items", item] => item_answer(st, cx, drive, item, hierarchical),
         ["shares", share, "driveItem"] => share_answer(st, share, hierarchical),
         _ => Response::error(404, "itemNotFound", "No such route."),

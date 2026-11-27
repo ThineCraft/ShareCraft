@@ -132,6 +132,10 @@ const ROUTES: &[(&str, Decision)] = &[
         "POST /api/sites/{id}/libraries/s3",
         Allowed("makes a new library and connects it; no existing library's files change"),
     ),
+    (
+        "POST /api/sites/{id}/libraries/sharepoint",
+        Allowed("makes a new library and connects it; no existing library's files change"),
+    ),
     ("GET /api/libraries/{id}", Read),
     ("GET /api/libraries/{id}/source", Read),
     (
@@ -687,7 +691,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 171, "the number of registered routes changed");
+    assert_eq!(routes.len(), 172, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

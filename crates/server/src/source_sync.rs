@@ -983,6 +983,31 @@ pub fn next_share_check(
         .unwrap_or(now)
 }
 
+/// The longest a quiet SharePoint library waits for its next read, in seconds, unless its own
+/// poll time is longer (see [`next_graph_check`]).
+pub const MAX_GRAPH_INTERVAL: u64 = 30 * 60;
+
+/// When a SharePoint library read at `now` is read again: `poll_seconds × 2^quiet_polls` (the
+/// reads in a row that found nothing changed), at most 1 800 seconds or `poll_seconds` if that is
+/// longer. Pure; saturates rather than overflows.
+#[must_use]
+pub fn next_graph_check(
+    now: OffsetDateTime,
+    poll_seconds: u32,
+    quiet_polls: u32,
+) -> OffsetDateTime {
+    let poll = u64::from(poll_seconds.max(1));
+    let cap = MAX_GRAPH_INTERVAL.max(poll);
+    let seconds = 1_u64
+        .checked_shl(quiet_polls)
+        .and_then(|factor| poll.checked_mul(factor))
+        .map_or(cap, |seconds| seconds.min(cap));
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| now.checked_add(time::Duration::seconds(seconds)))
+        .unwrap_or(now)
+}
+
 /// The sync worker's shared state: the libraries woken (a set, so wakes coalesce), the ones
 /// being synced, the failures in a row of each, and the turns.
 pub struct Sources {
@@ -1623,6 +1648,9 @@ enum Outcome {
         listing_detail: Option<serde_json::Value>,
         /// How long the listing took (zero when nothing was listed).
         took: std::time::Duration,
+        /// The source said so before anything was listed: nothing changed there since the last
+        /// read (a SharePoint library's schedule backs off on these reads only).
+        quiet: bool,
     },
     /// The library now mirrors `report.commit`.
     Synced {
@@ -1684,13 +1712,40 @@ async fn finish(
             next_share_check(listed, config.poll_seconds, quiet, took)
         })
     };
+    // A SharePoint library is read again after an interval that grows while its reads find
+    // nothing changed; the count is kept in its table (see [`next_graph_check`]).
+    let graph = matches!(config.kind, SourceKind::SharePoint);
+    let graph_next = async |quiet: bool, took: std::time::Duration| {
+        let quiet_polls = match state.db().graph_quiet_step(library, quiet).await {
+            Ok(count) => count,
+            Err(e) => {
+                eprintln!(
+                    "sharecraft-server: cannot count the quiet reads of library {}: {e}",
+                    library.0
+                );
+                0
+            }
+        };
+        let listed = time::Duration::try_from(std::time::Duration::from_secs(
+            queued.saturating_add(took).as_secs(),
+        ))
+        .ok()
+        .and_then(|elapsed| now.checked_add(elapsed))
+        .unwrap_or(now);
+        next_graph_check(listed, config.poll_seconds, quiet_polls)
+    };
     let answer = match outcome {
         Ok(Outcome::Unchanged {
             etag,
             listing_detail: detail,
             took,
+            quiet,
         }) => {
-            status.next_check_at = next_check(false, took);
+            status.next_check_at = if graph {
+                Some(graph_next(quiet, took).await)
+            } else {
+                next_check(false, took)
+            };
             status.state = SourceState::Ok;
             status.etag = etag;
             status.last_error = None;
@@ -1706,7 +1761,11 @@ async fn finish(
             content,
             took,
         }) => {
-            status.next_check_at = next_check(true, took);
+            status.next_check_at = if graph {
+                Some(graph_next(false, took).await)
+            } else {
+                next_check(true, took)
+            };
             status.state = SourceState::Ok;
             status.etag = etag;
             status.last_commit = (!report.commit.is_empty()).then(|| report.commit.clone());
@@ -1759,6 +1818,12 @@ async fn finish(
             status.next_check_at = None;
             if share {
                 sources.forget_quiet(library);
+            }
+            if graph && let Err(e) = state.db().reset_graph_quiet(library).await {
+                eprintln!(
+                    "sharecraft-server: cannot reset the quiet reads of library {}: {e}",
+                    library.0
+                );
             }
             if applying {
                 // Half applied: never answered as unchanged, even at the last commit.
@@ -2030,6 +2095,7 @@ async fn run<S: StorageSource>(
                 etag,
                 listing_detail: None,
                 took: std::time::Duration::ZERO,
+                quiet: true,
             });
         }
         Look::Listing(listing) => *listing,
@@ -2042,6 +2108,7 @@ async fn run<S: StorageSource>(
             etag: listing.etag.or_else(|| status.etag.clone()),
             listing_detail: None,
             took: listing.took,
+            quiet: false,
         });
     }
     let user = connector(state, config, &listing.bookmark, listing.credit.as_deref()).await?;
@@ -2260,6 +2327,7 @@ async fn run<S: StorageSource>(
             etag: None,
             listing_detail: Some(hidden.detail()),
             took: listing.took,
+            quiet: false,
         });
     }
 

@@ -107,6 +107,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/sites/{id}/libraries/share", post(sources::connect_share))
         .route("/sites/{id}/libraries/s3", post(sources::connect_s3))
         .route(
+            "/sites/{id}/libraries/sharepoint",
+            post(sources::connect_sharepoint),
+        )
+        .route(
             "/libraries/{id}/source",
             get(sources::show)
                 .patch(sources::change)
@@ -636,6 +640,10 @@ pub(crate) enum ApiError {
     LibraryNotFound(&'static str),
     /// 409: that library is approved already.
     LibraryApproved,
+    /// 422: the SharePoint library is not (or no longer) approved by an administrator.
+    SharePointNotApproved,
+    /// 422: the folder is not in the SharePoint library, or is not a folder.
+    SharePointFolderNotFound,
     /// 503: Microsoft 365 could not be reached, or asked ShareCraft to wait.
     Microsoft365Unreachable,
     /// 503: the database failed.
@@ -814,6 +822,13 @@ impl ApiError {
             ApiError::TenantExists => (StatusCode::CONFLICT, "tenant_exists"),
             ApiError::LibraryNotFound(_) => (StatusCode::UNPROCESSABLE_ENTITY, "library_not_found"),
             ApiError::LibraryApproved => (StatusCode::CONFLICT, "library_already_approved"),
+            ApiError::SharePointNotApproved => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "sharepoint_not_approved")
+            }
+            ApiError::SharePointFolderNotFound => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "sharepoint_folder_not_found",
+            ),
             ApiError::Microsoft365Unreachable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "microsoft365_unreachable")
             }
@@ -1178,6 +1193,14 @@ impl IntoResponse for ApiError {
             ApiError::LibraryApproved => json!({
                 "error": code,
                 "message": "That library is approved already.",
+            }),
+            ApiError::SharePointNotApproved => json!({
+                "error": code,
+                "message": "An administrator has not approved this SharePoint library. Ask one to approve it in the settings.",
+            }),
+            ApiError::SharePointFolderNotFound => json!({
+                "error": code,
+                "message": "That folder is not in the SharePoint library.",
             }),
             ApiError::Microsoft365Unreachable => json!({
                 "error": code,

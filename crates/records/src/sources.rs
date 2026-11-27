@@ -1225,6 +1225,24 @@ impl Db {
             .map_err(refused)?;
         }
         if let Some(graph) = graph {
+            // One library shows a folder of an approved SharePoint library, in or around no
+            // other: judged under a lock, so two connections made at once do not both pass.
+            sqlx::query("select pg_advisory_xact_lock(hashtextextended('graph-connection', 0))")
+                .execute(&mut *tx)
+                .await?;
+            let taken: Vec<Option<String>> = sqlx::query_scalar(
+                "select folder_id from source_graph where approval = $1 and library_id <> $2",
+            )
+            .bind(graph.approval)
+            .bind(s.library.0)
+            .fetch_all(&mut *tx)
+            .await?;
+            if taken.iter().any(|other| match (&graph.folder_id, other) {
+                (Some(this), Some(other)) => this == other,
+                _ => true,
+            }) {
+                return Err(AccessError::SourceExists);
+            }
             sqlx::query(
                 "insert into source_graph (library_id, approval, folder_id, show_restricted) \
                  values ($1, $2, $3, $4)",
