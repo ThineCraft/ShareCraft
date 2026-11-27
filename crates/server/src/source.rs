@@ -65,6 +65,10 @@ pub(crate) struct Listing<S> {
     /// The modified time, in nanoseconds, of each file whose tag does not carry one, by the
     /// identity the store gives it (a SharePoint file's tag names its content only).
     pub modified: HashMap<String, i64>,
+    /// The identities (as `TreeEntry::remote_id`) of items the store named that are left out of
+    /// this listing for a cause known now (SharePoint permissions, a malware flag): they leave
+    /// the library at once, not after the grace polls.
+    pub gone: HashSet<String>,
     pub seen: S,
 }
 

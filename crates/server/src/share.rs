@@ -710,6 +710,7 @@ impl StorageSource for ShareSource {
             hidden: listed.hidden,
             took: state.shares().listing_took(listed.took),
             modified: HashMap::new(),
+            gone: HashSet::new(),
             seen: (),
         })))
     }

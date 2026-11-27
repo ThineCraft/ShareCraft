@@ -1587,6 +1587,7 @@ impl StorageSource for Scripted {
             hidden: Hidden::default(),
             took: std::time::Duration::ZERO,
             modified: HashMap::new(),
+            gone: HashSet::new(),
             seen: (),
         })))
     }
@@ -1925,6 +1926,7 @@ impl StorageSource for GithubSource {
             hidden: Hidden::default(),
             took: started.elapsed(),
             modified: HashMap::new(),
+            gone: HashSet::new(),
             seen: GithubSeen {
                 repo,
                 token,
@@ -2289,6 +2291,7 @@ async fn run<S: StorageSource>(
         plan,
         &fetched,
         &listing.modified,
+        &listing.gone,
         source.content(),
         config.kind,
         now,
@@ -2786,6 +2789,7 @@ async fn apply(
     mut plan: Plan,
     fetched: &HashMap<String, Held>,
     modified: &HashMap<String, i64>,
+    gone: &HashSet<String>,
     mode: ContentMode,
     kind: SourceKind,
     now: OffsetDateTime,
@@ -2824,7 +2828,18 @@ async fn apply(
     // An item the store names that is gone while another takes its place (its name, or the
     // name it has once its folder moved) is removed now, not after the grace polls: its
     // identity proves it gone, and a name or record still held would stop the other.
-    let at_once = taken_places(&plan);
+    // So is one the listing leaves out for a cause known now (permissions, a malware flag).
+    let mut at_once = taken_places(&plan);
+    at_once.extend(
+        plan.remove
+            .iter()
+            .filter(|item| {
+                item.remote_id
+                    .as_deref()
+                    .is_some_and(|id| gone.contains(id))
+            })
+            .map(|item| item.node),
+    );
     if matches!(mode, ContentMode::External) && !plan.remove.is_empty() {
         let nodes: Vec<NodeId> = plan
             .remove

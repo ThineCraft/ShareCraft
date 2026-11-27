@@ -765,10 +765,40 @@ async fn a_folder_above_restricted_after_connecting_hides_at_the_next_sync() {
     env.fake.set_own_permissions(&env.drive, &secret, true);
     env.sync(1).await.unwrap();
     assert_eq!(env.status().await.hidden_detail["restricted"], 1);
-    assert!(!env.in_bin(node).await, "one poll of grace");
-    env.sync(1 + POLL).await.unwrap();
-    assert!(env.in_bin(node).await);
+    assert!(env.in_bin(node).await, "restricted: no grace");
     assert!(env.items().await.is_empty());
+}
+
+#[tokio::test]
+async fn restricted_and_flagged_items_leave_the_listing_at_once() {
+    let env = Env::new().await;
+    let team = env.folder(&env.root, "Team");
+    let inner = env.folder(&team, "Inner");
+    env.file(&inner, "plans.txt", b"plans");
+    env.file(&team, "budget.txt", b"budget");
+    let scan = env.file(&env.root, "scan.pdf", b"scan");
+    let gone = env.file(&env.root, "gone.txt", b"gone");
+    env.file(&env.root, "stays.txt", b"stays");
+    env.synced(0).await;
+    let plans = env.item("Team/Inner/plans.txt").await.node;
+    let budget = env.item("Team/budget.txt").await.node;
+    let scan_node = env.item("scan.pdf").await.node;
+    let gone_node = env.item("gone.txt").await.node;
+
+    env.fake.set_own_permissions(&env.drive, &team, true);
+    env.fake.set_malware(&env.drive, &scan, true);
+    env.fake.delete(&env.drive, &gone);
+    env.sync(1).await.unwrap();
+    // Gone for a known cause: not in the listing on the very next sync.
+    for node in [plans, budget, scan_node] {
+        assert!(env.in_bin(node).await);
+    }
+    assert_eq!(env.paths().await, ["gone.txt", "stays.txt"]);
+    assert_eq!(env.children(env.library).await, ["gone.txt", "stays.txt"]);
+    // Any other disappearance keeps its grace poll.
+    assert!(!env.in_bin(gone_node).await);
+    env.sync(1 + POLL).await.unwrap();
+    assert!(env.in_bin(gone_node).await);
 }
 
 #[tokio::test]

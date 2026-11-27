@@ -129,6 +129,7 @@ impl StorageSource for GraphSource {
             hidden: Hidden::default(),
             took: started.elapsed(),
             modified: HashMap::new(),
+            gone: HashSet::new(),
             seen: GraphSeen {
                 generation: pulled.generation,
                 library,
@@ -198,6 +199,7 @@ impl StorageSource for GraphSource {
         listing.entries = built.entries;
         listing.hidden = built.hidden;
         listing.modified = built.modified;
+        listing.gone = built.gone;
         Ok(())
     }
 
@@ -359,6 +361,9 @@ pub struct Built {
     /// Items below the connected folder (and the folder itself) not shown, folders included:
     /// a listing that hides everything is not an empty answer.
     pub unshown: usize,
+    /// Ids of items hidden because they are restricted or flagged as malware (folders and what
+    /// is inside them included): they leave the library at once, not after the grace polls.
+    pub gone: HashSet<String>,
 }
 
 /// Why an item below the connected folder is hidden, with everything below it.
@@ -465,6 +470,10 @@ pub fn entries_of(
                 inherited,
                 ..
             } => {
+                // The cause is known (permissions, a malware flag): no grace for these.
+                if matches!(reason, Reason::Restricted | Reason::Flagged) {
+                    built.gone.insert(item.id.clone());
+                }
                 // What is inside a package is the package's own business: it counts once.
                 if counted && !(inherited && reason == Reason::Package) {
                     let count = match reason {
@@ -519,23 +528,27 @@ pub fn entries_of(
 }
 
 /// Whether the folder `base`, or a folder above it, has permissions of its own. The library's
-/// top folder never counts. A chain that loops or breaks is followed no further.
+/// top folder never counts. A chain that cannot be followed to the top folder (an item or a
+/// parent not seen, a loop, an end that is not the top folder) counts as restricted: what
+/// cannot be shown to be open is hidden.
 fn restricted_from_above(base: &str, by_id: &HashMap<&str, &GraphItem>) -> bool {
     let mut seen: HashSet<&str> = HashSet::new();
-    let mut at = Some(base);
-    while let Some(id) = at {
+    let mut id = base;
+    loop {
         let Some(item) = by_id.get(id) else {
-            return false;
+            return true;
         };
-        if item.is_root || !seen.insert(id) {
+        if item.is_root {
             return false;
         }
-        if item.own_permissions {
+        if !seen.insert(id) || item.own_permissions {
             return true;
         }
-        at = item.parent_id.as_deref();
+        match item.parent_id.as_deref() {
+            Some(parent) => id = parent,
+            None => return true,
+        }
     }
-    false
 }
 
 /// The reason `item` itself is hidden, if any.
@@ -850,6 +863,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(paths(&built), [("a.txt", EntryKind::File)]);
+    }
+
+    #[test]
+    fn a_connected_folder_whose_chain_cannot_be_followed_is_hidden() {
+        // A parent not seen, an item not seen, a chain that ends below the top folder and a loop.
+        let orphan_chain = [
+            root(),
+            folder("T", "missing", "Team"),
+            file("A", "T", "a.txt"),
+        ];
+        let no_parent = [
+            root(),
+            item("T", None, "Team", GraphKind::Folder),
+            file("A", "T", "a.txt"),
+        ];
+        let looped = [
+            root(),
+            folder("T", "U", "Team"),
+            folder("U", "T", "Up"),
+            file("A", "T", "a.txt"),
+        ];
+        for (what, items) in [
+            ("parent not seen", &orphan_chain[..]),
+            ("no parent", &no_parent[..]),
+            ("loop", &looped[..]),
+        ] {
+            let built = entries_of(items, Some("T"), false).unwrap();
+            assert!(built.entries.is_empty(), "{what}: {:?}", paths(&built));
+            assert_eq!(built.hidden.restricted, 1, "{what}");
+            assert!(built.gone.contains("A"), "{what}");
+            let shown = entries_of(items, Some("T"), true).unwrap();
+            assert!(
+                paths(&shown).contains(&("a.txt", EntryKind::File)),
+                "{what}: {:?}",
+                paths(&shown)
+            );
+        }
+        // The connected folder itself missing from the table is the folder-gone answer.
+        assert_eq!(
+            entries_of(&[root()], Some("T"), false).unwrap_err(),
+            NoBase::Folder
+        );
     }
 
     #[test]
