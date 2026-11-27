@@ -1720,3 +1720,58 @@ async fn what_moves_out_of_a_folder_a_file_replaces_is_not_binned_with_it() {
     assert!(env.node(f).await.deleted);
     assert_eq!(env.live_children(env.library).await, ["f.md", "n"]);
 }
+
+#[tokio::test]
+async fn a_folder_replaced_inside_a_renamed_folder_never_stalls() {
+    let env = Named::new().await;
+    env.synced(vec![
+        named_dir("p", "P"),
+        named_dir("p/docs", "A"),
+        named_file("p/docs/a.txt", "X", 1),
+    ])
+    .await;
+    let (p, a) = (env.at("p").await, env.at("p/docs").await);
+    let db = env.server.records_db();
+    assert!(db.break_inheritance(env.admin.id, a).await.unwrap());
+    // p renamed q, and its docs deleted and made again, between two polls.
+    let listing = vec![
+        named_dir("q", "P"),
+        named_dir("q/docs", "B"),
+        named_file("q/docs/b.txt", "Y", 2),
+    ];
+    env.synced(listing.clone()).await;
+    assert_eq!(env.at("q").await, p);
+    let b = env.at("q/docs").await;
+    assert_ne!(b, a, "the new folder is another node");
+    assert!(!env.node(b).await.unique_scope);
+    assert_eq!(env.node(b).await.parent, Some(p));
+    assert!(env.node(a).await.deleted);
+    assert_eq!(env.live_children(p).await, ["docs"]);
+    assert_eq!(env.live_children(b).await, ["b.txt"]);
+    // The next poll forgets the record of a.txt, binned with the old folder; none fails.
+    env.sync(listing.clone()).await.unwrap();
+    assert!(env.sync(listing).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_file_replacing_a_folder_inside_a_renamed_folder_never_stalls() {
+    let env = Named::new().await;
+    env.synced(vec![
+        named_dir("p", "P"),
+        named_dir("p/d.md", "A"),
+        named_file("p/d.md/a.txt", "X", 1),
+    ])
+    .await;
+    let (p, a) = (env.at("p").await, env.at("p/d.md").await);
+    let listing = vec![named_dir("q", "P"), named_file("q/d.md", "Z", 3)];
+    env.synced(listing.clone()).await;
+    assert_eq!(env.at("q").await, p);
+    let z = env.at("q/d.md").await;
+    assert_ne!(z, a);
+    assert_eq!(env.node(z).await.parent, Some(p));
+    assert!(env.node(a).await.deleted);
+    assert_eq!(env.live_children(p).await, ["d.md"]);
+    // The next poll forgets the record of a.txt, binned with the old folder; none fails.
+    env.sync(listing.clone()).await.unwrap();
+    assert!(env.sync(listing).await.unwrap().is_none());
+}

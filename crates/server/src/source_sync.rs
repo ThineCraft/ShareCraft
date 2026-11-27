@@ -2636,6 +2636,15 @@ fn same_folder(gone: &HashMap<NodeId, SourceItem>, node: NodeId, entry: &Entry) 
         .is_some_and(|item| item.remote_id.is_none() || item.remote_id == entry.remote_id)
 }
 
+/// Whether the live node of a name `entry` takes is the gone folder `node` the store names as
+/// another item (a file, or a folder of another identity): it gives the name up (see
+/// [`Applying::park`]) rather than stopping the sync.
+fn displaced(gone: &HashMap<NodeId, SourceItem>, node: NodeId, entry: &Entry) -> bool {
+    gone.get(&node).is_some_and(|item| {
+        item.remote_id.is_some() && (!entry.dir || item.remote_id != entry.remote_id)
+    })
+}
+
 /// Whether `entry` is `item` by the store's own identity (never for GitHub, shares or S3).
 fn same_item(item: &SourceItem, entry: &Entry) -> bool {
     item.remote_id.is_some() && item.remote_id == entry.remote_id
@@ -2894,28 +2903,26 @@ async fn apply(
     // A folder the store names that is gone while something new takes its name gives the name
     // up now (a temporary one) and goes to the bin with the other gone folders after the moves,
     // so what moves out of it is never binned with it, and its node is never another folder's.
+    // Where it is now counts: inside a folder moved by identity, it went along.
     let add_names: HashSet<String> = plan
         .add
         .iter()
         .map(|entry| entry.path.to_lowercase())
         .collect();
+    let moved_folders: HashMap<&str, &str> = by_identity
+        .iter()
+        .filter(|(_, entry)| entry.dir)
+        .map(|(item, entry)| (item.path.as_str(), entry.path.as_str()))
+        .collect();
     for item in gone_folders
         .values()
-        .filter(|item| item.remote_id.is_some() && add_names.contains(&item.path.to_lowercase()))
+        .filter(|item| item.remote_id.is_some())
     {
-        let name = work.vacate(item).await?;
-        // Recorded under the name it has now, so its record no longer holds the path either.
-        let parked = join(parent_path(&item.path), &name);
-        let parked = SourceItem {
-            path: parked.clone(),
-            repository_path: parked,
-            ..item.clone()
-        };
-        state
-            .db()
-            .replace_source_item(library, &parked)
-            .await
-            .map_err(db_failed)?;
+        let now_at = carried(&item.path, &moved_folders);
+        if !add_names.contains(&now_at.to_lowercase()) {
+            continue;
+        }
+        work.park(item, &now_at).await?;
         work.folders.remove(&item.path);
         applied_operations = applied_operations.saturating_add(1);
         check_generation(state, library, generation, applied_operations).await?;
@@ -3131,6 +3138,11 @@ impl Applying<'_> {
                         }
                         continue;
                     }
+                    Some(node) if displaced(gone, node.id, entry) => {
+                        if let Some(item) = gone.get(&node.id) {
+                            self.park(item, &entry.path).await?;
+                        }
+                    }
                     Some(_) => return Err(taken(&entry.path)),
                     None => {}
                 }
@@ -3147,6 +3159,11 @@ impl Applying<'_> {
                             adopted_since_check = 0;
                         }
                         continue;
+                    }
+                    Some(node) if displaced(gone, node.id, entry) => {
+                        if let Some(item) = gone.get(&node.id) {
+                            self.park(item, &entry.path).await?;
+                        }
                     }
                     Some(_) => return Err(taken(&entry.path)),
                     None => {}
@@ -3334,7 +3351,15 @@ impl Applying<'_> {
         let parent = self.folder(parent_path(&entry.path))?;
         let name = last_name(&entry.path);
         let db = self.state.db();
-        let existing = db.live_child_named(parent, name).await.map_err(db_failed)?;
+        let mut existing = db.live_child_named(parent, name).await.map_err(db_failed)?;
+        if let Some(item) = existing
+            .as_ref()
+            .filter(|node| displaced(gone, node.id, entry))
+            .and_then(|node| gone.get(&node.id))
+        {
+            self.park(item, &entry.path).await?;
+            existing = None;
+        }
         let node = match existing {
             Some(node) if node.kind == NodeKind::Folder && !self.tracked.contains(&node.id) => {
                 node.id
@@ -3418,6 +3443,24 @@ impl Applying<'_> {
         let name = temporary_name(&node.name);
         self.rename(node.id, &name, &item.path).await?;
         Ok(name)
+    }
+
+    /// Frees the name of the gone folder `item`, which is now at `now_at`, for something new:
+    /// a temporary name, and its record under that name so the record does not hold the path
+    /// either. It goes to the bin with the other gone folders after the moves.
+    async fn park(&self, item: &SourceItem, now_at: &str) -> Result<(), SyncError> {
+        let name = self.vacate(item).await?;
+        let parked = join(parent_path(now_at), &name);
+        let parked = SourceItem {
+            path: parked.clone(),
+            repository_path: parked,
+            ..item.clone()
+        };
+        self.state
+            .db()
+            .replace_source_item(self.library, &parked)
+            .await
+            .map_err(db_failed)
     }
 
     /// Moves the node of `item` to where `entry` is, as a move by hand is made: through
