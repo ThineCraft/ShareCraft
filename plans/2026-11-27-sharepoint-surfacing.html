@@ -33,7 +33,7 @@ pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
 <body>
 <main>
 <h1>SharePoint surfacing, Phase 1: task cards</h1>
-<p class="sub">Implementation plan, 27 November 2026. Branch <code>sharepoint-surfacing</code> in <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, cut from main 2472d85. The design is <a href="2026-11-27-sharepoint-surfacing-design.html">2026-11-27-sharepoint-surfacing-design.html</a>; its recommendations are binding here unless the owner answers an open question otherwise. Nothing below is built.</p>
+<p class="sub">Implementation plan, 27 November 2026. Branch <code>sharepoint-surfacing</code> in <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, cut from main 2472d85. The design is <a href="2026-11-27-sharepoint-surfacing-design.html">2026-11-27-sharepoint-surfacing-design.html</a>; its decisions D78 to D86 and the nine answers in its section 3 were accepted by the owner on 27 November 2026 ("Accept all nine") and are binding here. Nothing below is built.</p>
 
 <div class="note">
 <p><b>Blocked until the SecretStore is on main.</b> Task 1 starts only after share-logins Tasks 1 and 2 (<code>plans/2026-11-27-share-logins.html</code>, branch <code>share-logins</code>) are merged to main, and this branch is rebased onto that main. Every SharePoint secret goes through <code>AppState::secret_store()</code>. No task here calls <code>seal</code>, <code>unseal</code>, <code>put_secret</code> or <code>get_secret</code> directly.</p>
@@ -56,11 +56,11 @@ pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
 <tr><td>10</td><td>Whole-branch review and one fix wave</td><td>1 to 9</td></tr>
 <tr><td>11 (controller)</td><td>Real check on the owner's tenant</td><td>10, the owner</td></tr>
 <tr><td>12</td><td>The records: BUILDING.html, scope.html, sequencing.html</td><td>11</td></tr>
-<tr><td>Phase 1b (not in this plan)</td><td>Change notifications, custom columns, certificate credentials</td><td>open questions 2, 5, 6</td></tr>
+<tr><td>Phase 1b (not in this plan)</td><td>Change notifications, custom columns, certificate credentials</td><td>decided for Phase 1b (owner, 27 November 2026)</td></tr>
 </tbody>
 </table></div>
 
-<h2>Rulings already made (by the design's recommendations)</h2>
+<h2>Rulings already made (owner decisions, 27 November 2026)</h2>
 <ul class="band">
 <li><b>Read-only.</b> A SharePoint library stores only <code>mode = 'read_only'</code>. Every content-changing route answers <code>409 source_read_only</code>, as for a share.</li>
 <li><b>App-only, client secret, <code>Sites.Selected</code> with <code>read</code>.</b> No delegated sign-in, no refresh token, no certificate in Phase 1.</li>

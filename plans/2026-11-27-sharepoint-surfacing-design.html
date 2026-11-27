@@ -33,7 +33,7 @@ pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
 <body>
 <main>
 <h1>SharePoint surfacing: design and scope</h1>
-<p class="sub">Design proposal, 27 November 2026. Branch <code>sharepoint-surfacing</code> in <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, cut from main 2472d85. Companion plan: <a href="2026-11-27-sharepoint-surfacing.html">2026-11-27-sharepoint-surfacing.html</a>. Nothing here is built. Nothing was tried against Microsoft 365; no live call was made.</p>
+<p class="sub">Design, 27 November 2026; decisions accepted by the owner the same day. Branch <code>sharepoint-surfacing</code> in <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, cut from main 2472d85. Companion plan: <a href="2026-11-27-sharepoint-surfacing.html">2026-11-27-sharepoint-surfacing.html</a>. The owner accepted D78 to D86 and all nine answers in section 3 on 27 November 2026. Work starts only after the share-logins SecretStore (Tasks 1 and 2) reaches main. Nothing here is built. Nothing was tried against Microsoft 365; no live call was made.</p>
 
 <div class="note">
 <p><b>In one paragraph.</b> A ShareCraft library can be connected to a document library in SharePoint Online. Its folders and files then appear in ShareCraft as ordinary items, as GitHub repositories, file shares and S3 buckets already do (SC-27). Phase 1 is read-only. ShareCraft signs in to Microsoft Graph as an application of the customer's own (app-only), with access only to the sites an administrator granted (<code>Sites.Selected</code>). It learns about changes with delta queries, reads a file's bytes only when someone opens it, scans them and keeps them in the size-bounded cache, and uses no site quota. ShareCraft's permissions decide who sees what. The credential goes through the <code>SecretStore</code> from the share-logins plan, so several front ends can share it from a vault. Most of the Graph code already works in DriveCraft and is ported, not invented.</p>
@@ -44,8 +44,8 @@ pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
 <thead><tr><th>#</th><th>Section</th></tr></thead>
 <tbody>
 <tr><td>1</td><td>Intent, goals and non-goals</td></tr>
-<tr><td>2</td><td>Recommendations at a glance, and proposed decisions D78 to D86</td></tr>
-<tr><td>3</td><td>Open questions for the owner</td></tr>
+<tr><td>2</td><td>Decisions at a glance, D78 to D86 (accepted)</td></tr>
+<tr><td>3</td><td>Decided by the owner (the nine former open questions)</td></tr>
 <tr><td>4</td><td>What DriveCraft has proven, and what ShareCraft takes from it</td></tr>
 <tr><td>5</td><td>Authentication: the app registration and least privilege</td></tr>
 <tr><td>6</td><td>Secrets through the SecretStore</td></tr>
@@ -90,38 +90,38 @@ pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
 <li>A change to the customer's SharePoint permissions made as a side effect of connecting.</li>
 </ul>
 
-<h2>2. Recommendations at a glance</h2>
-<p>Each row is a recommendation. Rows marked "D" are proposed scope decisions, numbered from D78 (D74 is last on main; the share-logins plan reserves D75 to D77). They become decisions only when the owner accepts them.</p>
+<h2>2. Decisions at a glance</h2>
+<p>Rows marked "D" are scope decisions, numbered from D78 (D74 is last on main; the share-logins plan reserves D75 to D77). The owner accepted all of them, with the nine answers in section 3, on 27 November 2026 ("Accept all nine"). They go into scope.html in Task 12.</p>
 <div class="scroll"><table>
-<thead><tr><th>#</th><th>Point</th><th>Recommendation</th></tr></thead>
+<thead><tr><th>#</th><th>Point</th><th>Decision (owner, 27 November 2026)</th></tr></thead>
 <tbody>
 <tr><td>D78</td><td>Phase 1 scope</td><td>Read-only surfacing of one SharePoint document library (or a folder in it) per ShareCraft library. Browse, open, preview, download, search names, share links, scan. Content routes answer <code>409 source_read_only</code>. Writes come later on the D65 write path.</td></tr>
 <tr><td>D79</td><td>Sign-in</td><td>App-only (client credentials) with a single-tenant Entra ID app registration that the customer creates in their own tenant. Permission: Microsoft Graph application permission <code>Sites.Selected</code>, with role <code>read</code> granted per site. Not delegated.</td></tr>
-<tr><td>D80</td><td>Credential type</td><td>A client secret in Phase 1. A certificate follows when ShareCraft has a way to sign that needs no new crypto crate (open question 2). A managed identity or workload federation is for a later cloud-hosted ShareCraft.</td></tr>
+<tr><td>D80</td><td>Credential type</td><td>A client secret in Phase 1. A certificate follows when ShareCraft has a way to sign that needs no new crypto crate (decision 2 in section 3). A managed identity or workload federation is for a later cloud-hosted ShareCraft.</td></tr>
 <tr><td>D81</td><td>Secrets</td><td>The client secret and the webhook <code>clientState</code> are stored only through <code>SecretStore</code>. Access tokens live only in memory, per process. This depends on share-logins Tasks 1 and 2 being merged first.</td></tr>
 <tr><td>D82</td><td>Approval</td><td>An administrator adds a Microsoft 365 tenant (its app registration and secret), then approves document libraries by address. Site managers can connect only approved libraries. ShareCraft talks only to <code>login.microsoftonline.com</code>, <code>graph.microsoft.com</code> and the tenant's own <code>*.sharepoint.com</code> download hosts.</td></tr>
 <tr><td>D83</td><td>Identity</td><td>Each item is known by its Graph <code>driveItem</code> id. <code>source_items</code> gains <code>remote_id</code>, and the sync plan matches by it before path, so renames and moves made in SharePoint keep the ShareCraft item, folders included.</td></tr>
 <tr><td>D84</td><td>Change detection</td><td>Delta queries on the library root, polled (every 2 minutes by default, doubling when quiet, at most 30 minutes). Graph change notifications are an optional hint in Phase 1b, on production only.</td></tr>
 <tr><td>D85</td><td>Content</td><td>External content, as D72: bytes read on first open, SHA-256 computed then, the listed QuickXorHash checked, scanned, kept in the shared cache. No quota is used.</td></tr>
-<tr><td>D86</td><td>Visibility</td><td>ShareCraft permissions decide. SharePoint permissions are not read. Folders and files that have permissions of their own in SharePoint are left out by default, and counted, so that connecting never widens who can see them (open question 4).</td></tr>
+<tr><td>D86</td><td>Visibility</td><td>ShareCraft permissions decide. SharePoint permissions are not read. Folders and files that have permissions of their own in SharePoint are left out by default, and counted, so that connecting never widens who can see them (decision 4 in section 3).</td></tr>
 <tr><td>-</td><td>Odd items</td><td>OneNote notebooks and other packages, items SharePoint flags as malware, and files over the size limits are hidden and counted by reason. Checked-out files show their last published version and say who has them out.</td></tr>
 <tr><td>-</td><td>Testing</td><td>A fake Graph in <code>xtask/src/fake_graph.rs</code> (token endpoint, drives, sites, delta with paging and 410, item and content with redirects, 429 and 503, subscriptions), started by the server's tests and by <code>cargo xtask fake-graph</code>. One real check on the owner's tenant at the end.</td></tr>
 <tr><td>-</td><td>Code reuse</td><td>Port DriveCraft's Graph code into <code>crates/server</code> (copied with provenance, changed to native TLS and app-only). Do not make a shared crate yet (section 4).</td></tr>
 </tbody>
 </table></div>
 
-<h2>3. Open questions for the owner</h2>
-<p>Each has a recommendation. The plan is written on the recommended answer.</p>
+<h2>3. Decided by the owner</h2>
+<p>These were nine open questions, each with a recommendation. The owner accepted all nine recommendations on 27 November 2026 ("Accept all nine"). Each item below is now an owner decision of that date; the question and reasoning are kept for the record.</p>
 <ol class="band">
-<li><b>Where SharePoint goes in the source order.</b> D62 says GitHub, file share, S3, then Azure Blob. <i>Recommendation:</i> SharePoint next, before Azure Blob. Microsoft 365 is where most customers' documents already are, and DriveCraft has already proven the Graph side.</li>
-<li><b>Client secret or certificate in Phase 1.</b> Microsoft prefers certificates. A certificate needs ShareCraft to sign a JWT with RSA. The server has no RSA signer today, and D64 keeps <code>ring</code> and <code>rustls</code> out. Options: the <code>rsa</code> crate (it has an open timing advisory, RUSTSEC-2023-0071), or the operating system (CNG through <code>windows-sys</code> on Windows, OpenSSL on Linux), which is two code paths. <i>Recommendation:</i> client secret in Phase 1, with its expiry date recorded and warned about 30 days ahead; certificate through the operating system as a follow-up.</li>
-<li><b>Site-level or library-level grant.</b> <code>Sites.Selected</code> grants the app one whole site. <code>Lists.SelectedOperations.Selected</code> grants one library only. Microsoft's documentation says that granting an app on a list <b>breaks permission inheritance on that list</b>. That changes the customer's SharePoint, which is an anti-goal. <i>Recommendation:</i> <code>Sites.Selected</code> with the <code>read</code> role by default; allow the list-level permission as an option the administrator chooses knowingly, with that warning shown.</li>
-<li><b>Items with their own SharePoint permissions.</b> The app can read everything in a granted site, including folders that only a few people can open in SharePoint. <i>Recommendation:</i> leave such folders and files out by default and count them ("12 folders have their own SharePoint permissions and are not shown"). An administrator can choose to show them for one library. Whether Graph marks them reliably with <code>Sites.Selected</code> must be checked on the owner's tenant (DriveCraft's own scope lists this as unconfirmed).</li>
-<li><b>Change notifications in Phase 1.</b> They need a public HTTPS address. Production has one (share.shawnklewis.com behind Cloudflare); a development PC does not. Delta polling is cheap: an unchanged library costs one small request. <i>Recommendation:</i> Phase 1 polls only. Notifications come in Phase 1b, switched on only where a public address is configured, after checking that Cloudflare lets Microsoft's POSTs through.</li>
-<li><b>Custom SharePoint columns.</b> <i>Recommendation:</i> Phase 1 shows built-in properties only (modified, modified by, created by, size, a link to open in SharePoint, checked out by). Custom columns as read-only properties in Phase 1b, using DriveCraft's column code.</li>
-<li><b>Who owns the app registration.</b> One registration per customer tenant, made by that customer's administrator (as DriveCraft does), or one ThineCraft multi-tenant app. <i>Recommendation:</i> the customer's own single-tenant registration. No publisher verification, no ThineCraft secret in anyone's tenant, and the customer can revoke it alone.</li>
-<li><b>The owner's real check.</b> It needs, from the owner: a test site and library in his tenant; an app registration with <code>Sites.Selected</code> (application) and admin consent; a client secret typed by the owner into ShareCraft's settings page, never into chat; and the site grant made by the owner in Graph Explorer. <i>Recommendation:</i> a small dedicated test site, with a few hundred files including a OneNote notebook, a checked-out file, a restricted folder and a file over the cache's per-file limit.</li>
-<li><b>Writes.</b> <i>Recommendation:</i> do not start Phase 2 until Phase 1 has run on the owner's tenant for a while. Phase 2 then follows the S3 write path, but with SharePoint's own recycle bin and versions (section 13).</li>
+<li><b>Where SharePoint goes in the source order.</b> D62 says GitHub, file share, S3, then Azure Blob. <i>Decided (owner, 27 November 2026):</i> SharePoint next, before Azure Blob. Microsoft 365 is where most customers' documents already are, and DriveCraft has already proven the Graph side.</li>
+<li><b>Client secret or certificate in Phase 1.</b> Microsoft prefers certificates. A certificate needs ShareCraft to sign a JWT with RSA. The server has no RSA signer today, and D64 keeps <code>ring</code> and <code>rustls</code> out. Options: the <code>rsa</code> crate (it has an open timing advisory, RUSTSEC-2023-0071), or the operating system (CNG through <code>windows-sys</code> on Windows, OpenSSL on Linux), which is two code paths. <i>Decided (owner, 27 November 2026):</i> client secret in Phase 1, with its expiry date recorded and warned about 30 days ahead; certificate through the operating system as a follow-up.</li>
+<li><b>Site-level or library-level grant.</b> <code>Sites.Selected</code> grants the app one whole site. <code>Lists.SelectedOperations.Selected</code> grants one library only. Microsoft's documentation says that granting an app on a list <b>breaks permission inheritance on that list</b>. That changes the customer's SharePoint, which is an anti-goal. <i>Decided (owner, 27 November 2026):</i> <code>Sites.Selected</code> with the <code>read</code> role by default; allow the list-level permission as an option the administrator chooses knowingly, with that warning shown.</li>
+<li><b>Items with their own SharePoint permissions.</b> The app can read everything in a granted site, including folders that only a few people can open in SharePoint. <i>Decided (owner, 27 November 2026):</i> leave such folders and files out by default and count them ("12 folders have their own SharePoint permissions and are not shown"). An administrator can choose to show them for one library. Whether Graph marks them reliably with <code>Sites.Selected</code> must be checked on the owner's tenant (DriveCraft's own scope lists this as unconfirmed).</li>
+<li><b>Change notifications in Phase 1.</b> They need a public HTTPS address. Production has one (share.shawnklewis.com behind Cloudflare); a development PC does not. Delta polling is cheap: an unchanged library costs one small request. <i>Decided (owner, 27 November 2026):</i> Phase 1 polls only. Notifications come in Phase 1b, switched on only where a public address is configured, after checking that Cloudflare lets Microsoft's POSTs through.</li>
+<li><b>Custom SharePoint columns.</b> <i>Decided (owner, 27 November 2026):</i> Phase 1 shows built-in properties only (modified, modified by, created by, size, a link to open in SharePoint, checked out by). Custom columns as read-only properties in Phase 1b, using DriveCraft's column code.</li>
+<li><b>Who owns the app registration.</b> One registration per customer tenant, made by that customer's administrator (as DriveCraft does), or one ThineCraft multi-tenant app. <i>Decided (owner, 27 November 2026):</i> the customer's own single-tenant registration. No publisher verification, no ThineCraft secret in anyone's tenant, and the customer can revoke it alone.</li>
+<li><b>The owner's real check.</b> It needs, from the owner: a test site and library in his tenant; an app registration with <code>Sites.Selected</code> (application) and admin consent; a client secret typed by the owner into ShareCraft's settings page, never into chat; and the site grant made by the owner in Graph Explorer. <i>Decided (owner, 27 November 2026):</i> a small dedicated test site, with a few hundred files including a OneNote notebook, a checked-out file, a restricted folder and a file over the cache's per-file limit.</li>
+<li><b>Writes.</b> <i>Decided (owner, 27 November 2026):</i> do not start Phase 2 until Phase 1 has run on the owner's tenant for a while. Phase 2 then follows the S3 write path, but with SharePoint's own recycle bin and versions (section 13).</li>
 </ol>
 
 <h2>4. What DriveCraft has proven, and what ShareCraft takes from it</h2>
@@ -164,11 +164,11 @@ pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
 <tr><td>Seeds, the sync engine, local files, problems view</td><td>Not used.</td><td>Client-side concerns.</td></tr>
 </tbody>
 </table></div>
-<p><b>Shared crate or copy.</b> A copy with provenance is recommended for now. DriveCraft is MIT; ShareCraft is MIT OR Apache-2.0; both are ThineCraft's own code, so the copy is allowed. The two differ in TLS stack, error type, logging and sign-in. A shared <code>graph-core</code> crate (parsing, QuickXor, the pacer, error mapping) is worth extracting once both sides have settled; it would live in its own repository and be versioned, which is more process than one port justifies today.</p>
+<p><b>Shared crate or copy.</b> A copy with provenance, for now. DriveCraft is MIT; ShareCraft is MIT OR Apache-2.0; both are ThineCraft's own code, so the copy is allowed. The two differ in TLS stack, error type, logging and sign-in. A shared <code>graph-core</code> crate (parsing, QuickXor, the pacer, error mapping) is worth extracting once both sides have settled; it would live in its own repository and be versioned, which is more process than one port justifies today.</p>
 <p><b>Where ShareCraft must differ from DriveCraft.</b> It runs as a server, not as a person; it signs in as an application; it serves many people from one connection, so it must apply its own permissions; it keeps secrets for several front ends; and it cannot download whole libraries, so it reads on first open.</p>
 
 <h2>5. Authentication: the app registration and least privilege</h2>
-<h4>Recommended: app-only with Sites.Selected</h4>
+<h4>Decided: app-only with Sites.Selected</h4>
 <ul class="band">
 <li>The customer's administrator creates one app registration in the Microsoft Entra admin center: single tenant, no redirect address, a client secret.</li>
 <li>Under API permissions: Microsoft Graph, <b>application</b> permission <code>Sites.Selected</code>, then "Grant admin consent". With only this, the app can reach nothing yet.</li>
@@ -186,8 +186,8 @@ ShareCraft's settings page shows this request with the site id and client id fil
 <tbody>
 <tr><td>Delegated, as DriveCraft (a person signs in, ShareCraft keeps the refresh token)</td><td>Never exceeds that person's access. Already written.</td><td>The library breaks when that person leaves, changes password, or is caught by a conditional-access rule. Refresh tokens lapse after inactivity. ShareCraft would act as one person for everyone, which hides who really read what.</td></tr>
 <tr><td>App-only with <code>Sites.Read.All</code> or <code>Files.Read.All</code></td><td>One consent, nothing to grant per site.</td><td>Reads every site in the tenant. Far beyond least privilege.</td></tr>
-<tr><td>App-only with <code>Lists.SelectedOperations.Selected</code></td><td>One library, not a whole site.</td><td>The grant breaks permission inheritance on that library (Microsoft's own note). Offered only as a knowing choice (open question 3).</td></tr>
-<tr><td>App-only with <code>Sites.Selected</code> (recommended)</td><td>Only granted sites. The tenant can revoke a site or the whole consent at any time. Site-level grants do not break inheritance.</td><td>An administrator step per site. The app sees the whole site, so ShareCraft's own approval narrows it to libraries (section 7).</td></tr>
+<tr><td>App-only with <code>Lists.SelectedOperations.Selected</code></td><td>One library, not a whole site.</td><td>The grant breaks permission inheritance on that library (Microsoft's own note). Offered only as a knowing choice (decision 3 in section 3).</td></tr>
+<tr><td>App-only with <code>Sites.Selected</code> (decided)</td><td>Only granted sites. The tenant can revoke a site or the whole consent at any time. Site-level grants do not break inheritance.</td><td>An administrator step per site. The app sees the whole site, so ShareCraft's own approval narrows it to libraries (section 7).</td></tr>
 </tbody>
 </table></div>
 <p class="small">Delta's documented least permission for applications is <code>Files.Read.All</code>. That Selected scopes are honoured for delta, item reads and subscriptions is stated in Microsoft's Selected-permissions overview but must still be confirmed on the owner's tenant (section 14).</p>
@@ -322,12 +322,12 @@ ShareCraft's settings page shows this request with the site id and client id fil
 </ol>
 
 <h2>15. Where it sits in the order</h2>
-<p>SC-27 phase A5 (after GitHub A1, file share A2, S3 A3 and S3 writes; Azure Blob moves after it if the owner agrees, open question 1). It runs on the platform track beside the editor track and does not change the stages (D15). It starts after share-logins Tasks 1 and 2 are merged, because it stores a secret.</p>
+<p>SC-27 phase A5 (after GitHub A1, file share A2, S3 A3 and S3 writes; Azure Blob follows it, owner decision of 27 November 2026). It runs on the platform track beside the editor track and does not change the stages (D15). It starts after share-logins Tasks 1 and 2 are merged, because it stores a secret.</p>
 <div class="scroll"><table>
 <thead><tr><th>Part</th><th>Delivers</th><th>Needs</th></tr></thead>
 <tbody>
 <tr><td>Phase 1</td><td>Read-only surfacing (plan Tasks 1 to 9), real check (Task 11)</td><td>SecretStore merged</td></tr>
-<tr><td>Phase 1b</td><td>Change notifications on production; custom columns read-only; certificate credentials</td><td>Phase 1; open questions 2, 5, 6</td></tr>
+<tr><td>Phase 1b</td><td>Change notifications on production; custom columns read-only; certificate credentials</td><td>Phase 1; decisions 2, 5, 6 in section 3</td></tr>
 <tr><td>Phase 2</td><td>Writes on the D65 path (section 13)</td><td>Phase 1 in use; the owner's go-ahead</td></tr>
 <tr><td>DriveCraft sync</td><td>A surfaced SharePoint library through SC-23 like any library. (DriveCraft users can also sync the SharePoint library directly.)</td><td>Stage 4</td></tr>
 </tbody>
