@@ -119,6 +119,8 @@ pub enum ItemFault {
 pub enum DownloadFault {
     /// Sends the head and this many bytes, then closes the connection.
     CutAfter(usize),
+    /// As `CutAfter`, for the first download only: the next ones are whole.
+    CutOnce(usize),
     /// Sends the right number of bytes, but not the item's: the hash will not match.
     WrongBytes,
 }
@@ -1628,10 +1630,10 @@ fn download(st: &mut State, req: &Request, segments: &[&str]) -> Response {
     if req.header("authorization").is_some() {
         st.seen.download_token_faults += 1;
     }
-    let found = st
-        .downloads
-        .get(*opaque)
-        .and_then(|(drive, id)| st.drives.get(drive)?.items.get(id))
+    let key = st.downloads.get(*opaque).cloned();
+    let found = key
+        .as_ref()
+        .and_then(|(drive, id)| st.drives.get_mut(drive)?.items.get_mut(id))
         .filter(|i| !i.deleted && i.kind == Kind::File);
     let Some(item) = found else {
         return Response::error(404, "itemNotFound", "The download is gone.");
@@ -1640,6 +1642,10 @@ fn download(st: &mut State, req: &Request, segments: &[&str]) -> Response {
     let mut cut_after = None;
     match item.download_fault {
         Some(DownloadFault::CutAfter(n)) => cut_after = Some(n),
+        Some(DownloadFault::CutOnce(n)) => {
+            cut_after = Some(n);
+            item.download_fault = None;
+        }
         Some(DownloadFault::WrongBytes) => {
             for byte in &mut body {
                 *byte ^= 0x55;

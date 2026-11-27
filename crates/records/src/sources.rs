@@ -2072,6 +2072,45 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Moves a SharePoint item to what a read saw last (`new_tag`, a [`graph_tag`] of a file of
+    /// `size` bytes last modified at `mtime_ns`) only if `old_tag` is still current, in one
+    /// statement: a new revision, the content learned for the old tag forgotten, and whatever
+    /// was remembered about the old content (locked, denied, flagged) cleared. Whether it moved.
+    ///
+    /// [`graph_tag`]: crate::graph_sources::graph_tag
+    pub async fn set_graph_seen(
+        &self,
+        node: NodeId,
+        old_tag: &str,
+        new_tag: &str,
+        size: u64,
+        mtime_ns: i64,
+    ) -> Result<bool, DbError> {
+        if crate::graph_sources::graph_tag_parts(new_tag, size).is_none() {
+            return Err(DbError::new(
+                "a SharePoint item was seen with an invalid change tag",
+            ));
+        }
+        let stored_size = i64::try_from(size).map_err(DbError::new)?;
+        let modified = OffsetDateTime::from_unix_timestamp_nanos(i128::from(mtime_ns))
+            .map_err(DbError::new)?;
+        let done = sqlx::query(
+            "update source_items set blob_sha = $3, size = $4, modified_at = $5, revision = $6, \
+                 content_sha256 = null, read_at = null, unavailable = null, \
+                 missing_since = null, version_id = null \
+             where node_id = $1 and blob_sha = $2",
+        )
+        .bind(node.0)
+        .bind(old_tag)
+        .bind(new_tag)
+        .bind(stored_size)
+        .bind(modified)
+        .bind(new_external_revision())
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Records the object version an item was read at, only if `tag` is still current.
     pub async fn set_external_version(
         &self,

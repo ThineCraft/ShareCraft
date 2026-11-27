@@ -1308,6 +1308,25 @@ fn source_unavailable_message(reason: &str, kind: SourceKind) -> &'static str {
             _ => "This file cannot be read from S3 storage right now.",
         };
     }
+    if kind == SourceKind::SharePoint {
+        return match reason {
+            "gone" => "This file is no longer in the SharePoint library.",
+            "denied" => "ShareCraft is not allowed to open this file in SharePoint.",
+            "offline" => {
+                "SharePoint cannot be reached. Files opened before still open; others will open when it is back."
+            }
+            "changing" => {
+                "This file changed in SharePoint while it was being read. Try again in a moment."
+            }
+            "too_large" => {
+                "This file is too large to open from SharePoint with the current cache size."
+            }
+            "not_approved" => "This SharePoint library is no longer approved for ShareCraft.",
+            "locked" => "This file is locked in SharePoint. Try again when it is free.",
+            "flagged" => "SharePoint marked this file as unsafe, so ShareCraft will not open it.",
+            _ => "This file cannot be read from SharePoint right now.",
+        };
+    }
     match reason {
         "gone" => "The file is no longer available on the file share.",
         "denied" => "The server is not allowed to read this file from the file share.",

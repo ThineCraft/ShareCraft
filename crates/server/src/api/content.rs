@@ -183,6 +183,8 @@ pub(crate) fn external_error(error: ExternalError, kind: SourceKind) -> ApiError
         ExternalError::Failed => ApiError::Unavailable,
         ExternalError::Archived => ApiError::SourceUnavailable("archived", kind),
         ExternalError::OverBudget => ApiError::SourceUnavailable("budget", kind),
+        ExternalError::Locked => ApiError::SourceUnavailable("locked", kind),
+        ExternalError::Flagged => ApiError::SourceUnavailable("flagged", kind),
     }
 }
 

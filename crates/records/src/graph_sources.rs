@@ -721,6 +721,37 @@ impl Db {
             .map_err(DbError::from)
     }
 
+    /// The item `id` of `library` and every item above it, nearest first, up to the library's top
+    /// folder: what a read needs to be sure the item is still one the library shows. Deleted
+    /// items are not in it, so an item with a deleted parent ends the chain; nothing is
+    /// answered for an item that is not there or is deleted. At most 500 levels.
+    pub async fn graph_chain(&self, library: NodeId, id: &str) -> Result<Vec<GraphItem>, DbError> {
+        let rows = sqlx::query(
+            "with recursive up as ( \
+                 select id, parent_id, name, kind, size, etag, quick_xor, mtime_ns, is_root, \
+                        deleted, own_permissions, flagged, checked_out_by, modified_by, 0 as depth \
+                 from source_graph_items where library_id = $1 and id = $2 and not deleted \
+               union all \
+                 select p.id, p.parent_id, p.name, p.kind, p.size, p.etag, p.quick_xor, \
+                        p.mtime_ns, p.is_root, p.deleted, p.own_permissions, p.flagged, \
+                        p.checked_out_by, p.modified_by, up.depth + 1 \
+                 from up join source_graph_items p \
+                      on p.library_id = $1 and p.id = up.parent_id and not p.deleted \
+                 where up.depth < 500 \
+             ) select id, parent_id, name, kind, size, etag, quick_xor, mtime_ns, is_root, \
+                      deleted, own_permissions, flagged, checked_out_by, modified_by \
+               from up order by depth",
+        )
+        .bind(library.0)
+        .bind(id)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(item_from_row)
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(DbError::from)
+    }
+
     /// The libraries connected through the approval `approval` and the folder each shows (its
     /// driveItem id; `None` for the whole library), by library.
     pub async fn graph_folders(

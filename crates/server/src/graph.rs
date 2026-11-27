@@ -969,6 +969,9 @@ pub fn secret_context(tenant: Uuid) -> Vec<u8> {
 pub struct Graphs {
     client: reqwest::Client,
     graphs: Mutex<HashMap<Uuid, Arc<Graph>>>,
+    /// Attempts and back-off base for clients built from now on, so a test need not wait a
+    /// minute for a request to give up.
+    retries: Mutex<Option<(u32, Duration)>>,
 }
 
 impl fmt::Debug for Graphs {
@@ -988,6 +991,7 @@ impl Graphs {
         Ok(Graphs {
             client: http_client()?,
             graphs: Mutex::new(HashMap::new()),
+            retries: Mutex::new(None),
         })
     }
 
@@ -1041,14 +1045,20 @@ impl Graphs {
             &record.client_id,
             Secret::new(secret),
         );
-        let graph = Arc::new(Graph::new(
-            self.client.clone(),
-            bases,
-            &record.host,
-            tokens,
-        )?);
+        let mut graph = Graph::new(self.client.clone(), bases, &record.host, tokens)?;
+        let retries = *self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((attempts, base)) = retries {
+            graph = graph.with_retries(attempts, base);
+        }
+        let graph = Arc::new(graph);
         // Another caller may have built one meanwhile: the first one kept wins.
         Ok(Arc::clone(self.lock().entry(tenant).or_insert(graph)))
+    }
+
+    /// Makes the clients built from now on give a request up after `attempts` tries, waiting
+    /// from `base` between them. For tests; clients already built are not changed.
+    pub fn set_retries_for_tests(&self, attempts: u32, base: Duration) {
+        *self.retries.lock().unwrap_or_else(PoisonError::into_inner) = Some((attempts, base));
     }
 
     /// Drops the client of `tenant`, after its secret changed or it was removed; the next use

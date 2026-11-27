@@ -1,22 +1,24 @@
 //! First-use reads of share-backed files, their scan gate, and the bounded content cache.
 
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read as _};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use collab_core::ids::{DocId, NodeId};
 use records::{
-    ExternalItem, NewEvent, ScanState, SharePath, SourceKind, Unavailable, approved_root,
-    external_tag, object_tag,
+    ExternalItem, GraphKind, GraphState, GraphTag, NewEvent, ScanState, SharePath, SourceKind,
+    Unavailable, approved_root, external_tag, graph_tag, graph_tag_parts, object_tag,
 };
 use revisions::{BlobError, BlobRef};
 use serde_json::json;
 use time::OffsetDateTime;
 
 use crate::AppState;
-use crate::blobs::{CacheEviction, Held};
+use crate::blobs::{Blobs, CacheEviction, ChannelReader, Held};
+use crate::graph::{Download, Graph, GraphError};
+use crate::quickxor::QuickXor;
 use crate::s3::{S3Error, S3Target, StoreFailure};
 use crate::share::{Flight, FsKind, FsStat, ShareFs};
 
@@ -42,6 +44,10 @@ pub enum ExternalError {
     Archived,
     /// The library's monthly read budget is used up and the content is not in the cache.
     OverBudget,
+    /// SharePoint says the file is locked or checked out; it is asked again at the next read.
+    Locked,
+    /// SharePoint marked the file as malware; it is never downloaded.
+    Flagged,
 }
 
 pub struct Ready {
@@ -196,8 +202,12 @@ pub async fn materialise(state: &AppState, node: NodeId) -> Result<Option<Ready>
             };
             materialise_share(state, node, Arc::new(flight)).await
         }
-        // SharePoint content is read by a later step; no item of that kind is served yet.
-        SourceKind::SharePoint => Err(ExternalError::Failed),
+        // Never through the share path: a SharePoint item has no share location, and
+        // `approved_item` refuses an empty one.
+        SourceKind::SharePoint => {
+            let flight = Arc::new(state.shares().flight(node).await);
+            materialise_graph(state, node, flight).await.map(Some)
+        }
         SourceKind::S3 => {
             let flight = Arc::new(state.shares().flight(node).await);
             materialise_s3(state, node, flight).await.map(Some)
@@ -640,6 +650,437 @@ async fn materialise_s3(
     }
 }
 
+/// How many times in all a SharePoint download is tried when its stream breaks.
+const DOWNLOAD_TRIES: u32 = 3;
+/// Pieces of a download waiting for the store, at most.
+const DOWNLOAD_QUEUE: usize = 2;
+
+/// Where the library of a SharePoint item is read from.
+struct GraphPlace {
+    graph: Arc<Graph>,
+    drive: String,
+    state: GraphState,
+}
+
+/// The SharePoint arm of `materialise`: the item is asked of Graph (which also says whether it
+/// changed, is gone, locked or flagged), then its bytes are downloaded from the address Graph
+/// gave, streamed into the content store while SHA-256 and QuickXorHash are worked out
+/// together. Bytes that are not the size and the QuickXorHash SharePoint reported are never
+/// kept. The download address lives in a local variable of this read: it is never stored,
+/// logged or sent anywhere but to its own host without a token.
+async fn materialise_graph(
+    state: &AppState,
+    node: NodeId,
+    flight: Arc<Flight>,
+) -> Result<Ready, ExternalError> {
+    let _flight = flight;
+    let mut item = current_item(state, node).await?;
+    let mut changed_retried = false;
+    let mut cas_retried = false;
+    loop {
+        remembered_refusal(&item)?;
+        let place = graph_place(state, &item).await?;
+        // The table's row is looked at on every read, with the cache or without: what the
+        // library no longer lists (flagged, restricted) is not opened through a stale node.
+        graph_row_refusal(state, &item, &place.state).await?;
+        if state.shares().offline(item.library) {
+            return cached_while_offline(state, &item).await;
+        }
+        let remote_id = item.remote_id.clone().ok_or(ExternalError::Failed)?;
+        let (seen, url) = match place.graph.item(&place.drive, &remote_id).await {
+            Ok(found) => found,
+            Err(error) => return graph_refusal(state, &item, error).await,
+        };
+        if seen.deleted || seen.kind != GraphKind::File {
+            mark_gone_and_wake(state, &item).await?;
+            return Err(ExternalError::Gone);
+        }
+        if seen.flagged {
+            state
+                .db()
+                .set_external_unavailable(node, &item.tag, Some(Unavailable::Flagged))
+                .await
+                .map_err(database_failed)?;
+            state.sources().wake(item.library);
+            return Err(ExternalError::Flagged);
+        }
+        let tag = graph_tag(&seen);
+        if tag != item.tag {
+            // The file is not what the listing says: the library is looked at again, and this
+            // read goes on with the file as it is now.
+            let _moved = state
+                .db()
+                .set_graph_seen(
+                    node,
+                    &item.tag,
+                    &tag,
+                    seen.size,
+                    seen.mtime_ns.unwrap_or_default(),
+                )
+                .await
+                .map_err(database_failed)?;
+            state.sources().wake(item.library);
+            item = current_item(state, node).await?;
+            if item.tag != tag {
+                if changed_retried {
+                    return Err(ExternalError::Changing);
+                }
+                changed_retried = true;
+                continue;
+            }
+        }
+        remembered_refusal(&item)?;
+        if let Some(ready) = serve_cached(state, &item).await? {
+            return Ok(ready);
+        }
+
+        let cache_max = cache_max_bytes(state).await?;
+        if item.size > state.config().max_file_bytes || item.size > cache_max / 2 {
+            state
+                .db()
+                .set_external_unavailable(node, &item.tag, Some(Unavailable::TooLarge))
+                .await
+                .map_err(database_failed)?;
+            return Err(ExternalError::TooLarge);
+        }
+        let Some(url) = url else {
+            eprintln!(
+                "sharecraft-server: SharePoint gave no download address for node {}",
+                node.0
+            );
+            return Err(ExternalError::Failed);
+        };
+
+        let permit = state
+            .shares()
+            .read_turn()
+            .await
+            .ok_or(ExternalError::Busy)?;
+        // The wait may have been long: the approval and the item are read again.
+        let place = graph_place(state, &item).await?;
+        item = current_item(state, node).await?;
+        remembered_refusal(&item)?;
+        graph_row_refusal(state, &item, &place.state).await?;
+        if item.tag != tag {
+            drop(permit);
+            if changed_retried {
+                return Err(ExternalError::Changing);
+            }
+            changed_retried = true;
+            continue;
+        }
+
+        let old_hash = item.sha256;
+        let held = match download_checked(state, &place.graph, &item, &url).await {
+            Ok(held) => held,
+            Err(error) => {
+                drop(permit);
+                return Err(error);
+            }
+        };
+        if let Some(revision) = pin_and_record(state, &item, &held).await? {
+            item.revision = revision;
+            drop(permit);
+            return finish_read(state, &item, held, old_hash).await;
+        }
+        // The listing moved the tag while the bytes were coming: they are not this item's.
+        discard(state, held).await;
+        drop(permit);
+        state.sources().wake(item.library);
+        if cas_retried {
+            return Err(ExternalError::Changing);
+        }
+        cas_retried = true;
+        item = current_item(state, node).await?;
+    }
+}
+
+/// Downloads `item` from `url` into the content store, checked against the size and the
+/// QuickXorHash its tag names. A stream that breaks is started again, three tries in all.
+/// Bytes that do not check out are removed again and the answer is `Failed`.
+async fn download_checked(
+    state: &AppState,
+    graph: &Graph,
+    item: &ExternalItem,
+    url: &crate::graph::DownloadUrl,
+) -> Result<Held, ExternalError> {
+    let expected = match graph_tag_parts(&item.tag, item.size) {
+        Some(GraphTag::Quick(hash)) => Some(hash),
+        // No hash yet: SharePoint will have one later; only the size can be checked now.
+        Some(GraphTag::Modified(_)) => None,
+        None => return Err(ExternalError::Failed),
+    };
+    let mut tries = 0;
+    let (held, quick) = loop {
+        tries += 1;
+        let download = match graph.open_download(url).await {
+            Ok(download) => download,
+            Err(error) => return download_refusal(state, item, error).await,
+        };
+        let quick = Arc::new(Mutex::new(QuickXor::new()));
+        match store_download(state.blobs(), download, item.size, Arc::clone(&quick)).await {
+            Ok(held) => break (held, quick),
+            Err(DownloadFailure::Broken) if tries < DOWNLOAD_TRIES => {}
+            Err(DownloadFailure::Broken) => {
+                state.shares().mark_offline(item.library, OFFLINE_FOR);
+                return Err(ExternalError::Offline);
+            }
+            Err(DownloadFailure::Torn) => {
+                // The file changed (or was not what SharePoint said) while it was read.
+                state.sources().wake(item.library);
+                return Err(ExternalError::Failed);
+            }
+            Err(DownloadFailure::Store(error)) => return Err(blob_failed(error)),
+        }
+    };
+    let got = quick
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .finalize_base64();
+    let matches = held.blob().size == item.size && expected.is_none_or(|hash| hash == got);
+    if !matches {
+        eprintln!(
+            "sharecraft-server: a SharePoint download for node {} did not match its size and hash",
+            item.node.0
+        );
+        discard(state, held).await;
+        state.sources().wake(item.library);
+        return Err(ExternalError::Failed);
+    }
+    Ok(held)
+}
+
+/// What can go wrong between a download's body and the content store.
+enum DownloadFailure {
+    /// The body stopped coming or the connection failed part way.
+    Broken,
+    /// The body was shorter or longer than the item's size.
+    Torn,
+    /// The content store refused it.
+    Store(BlobError),
+}
+
+/// Streams `download` into the content store through a bounded channel, exactly `size` bytes,
+/// working out the QuickXorHash of what goes through. The store reads on a blocking worker; the
+/// body is read here. When the store stops early its end of the channel closes and the next
+/// send fails, so neither side waits on the other for ever.
+async fn store_download(
+    blobs: &Arc<Blobs>,
+    mut download: Download,
+    size: u64,
+    quick: Arc<Mutex<QuickXor>>,
+) -> Result<Held, DownloadFailure> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<axum::body::Bytes>>(DOWNLOAD_QUEUE);
+    let reader = HashingReader {
+        inner: ChannelReader::new(rx),
+        remaining: size,
+        quick,
+    };
+    let write = blobs.write_reader(Box::new(reader), size);
+    let pump = async move {
+        loop {
+            match download.chunk().await {
+                Ok(Some(piece)) => {
+                    if tx.send(Ok(axum::body::Bytes::from(piece))).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(io::Error::other("the SharePoint download broke")))
+                        .await;
+                    return Err(error);
+                }
+            }
+        }
+    };
+    let (written, pumped) = tokio::join!(write, pump);
+    match (pumped, written) {
+        (Ok(()), Ok(held)) => Ok(held),
+        (Err(_), _) => Err(DownloadFailure::Broken),
+        (Ok(()), Err(BlobError::TooLarge { .. })) => Err(DownloadFailure::Torn),
+        (Ok(()), Err(BlobError::Io(error))) if error.kind() == ErrorKind::UnexpectedEof => {
+            Err(DownloadFailure::Torn)
+        }
+        (Ok(()), Err(error)) => Err(DownloadFailure::Store(error)),
+    }
+}
+
+/// Reads from the body channel and fails rather than ending before `remaining` bytes, so a
+/// body cut short is never placed in the store; every byte read goes through the QuickXorHash.
+struct HashingReader {
+    inner: ChannelReader,
+    remaining: u64,
+    quick: Arc<Mutex<QuickXor>>,
+}
+
+impl io::Read for HashingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 && self.remaining > 0 && !buf.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "the SharePoint body ended early",
+            ));
+        }
+        if let Some(read) = buf.get(..n) {
+            self.quick
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .update(read);
+        }
+        self.remaining = self
+            .remaining
+            .saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+        Ok(n)
+    }
+}
+
+/// Where `item`'s library reads from, and how it is connected now. `NotApproved` when its
+/// approval has been withdrawn.
+async fn graph_place(state: &AppState, item: &ExternalItem) -> Result<GraphPlace, ExternalError> {
+    let db = state.db();
+    let connected = db
+        .graph_state(item.library)
+        .await
+        .map_err(database_failed)?
+        .ok_or(ExternalError::NotApproved)?;
+    let approved = db
+        .graph_libraries()
+        .await
+        .map_err(database_failed)?
+        .into_iter()
+        .find(|approved| approved.id == connected.approval)
+        .ok_or(ExternalError::NotApproved)?;
+    let graph = match state.graphs().for_tenant(state, approved.tenant).await {
+        Ok(graph) => graph,
+        Err(GraphError::NotFound) => return Err(ExternalError::NotApproved),
+        Err(error) => {
+            eprintln!("sharecraft-server: cannot reach a Microsoft 365 tenant: {error}");
+            return Err(ExternalError::Failed);
+        }
+    };
+    Ok(GraphPlace {
+        graph,
+        drive: approved.drive_id,
+        state: connected,
+    })
+}
+
+/// Refuses an item the library's table no longer lets through: marked as malware, hidden as
+/// restricted while that is not shown, or no longer there. The listing hides these at once, but
+/// the node can outlive that for a moment, and its cached content must not be served meanwhile.
+async fn graph_row_refusal(
+    state: &AppState,
+    item: &ExternalItem,
+    connected: &GraphState,
+) -> Result<(), ExternalError> {
+    let id = item.remote_id.as_deref().ok_or(ExternalError::Failed)?;
+    let chain = state
+        .db()
+        .graph_chain(item.library, id)
+        .await
+        .map_err(database_failed)?;
+    let Some(row) = chain.first() else {
+        state.sources().wake(item.library);
+        return Err(ExternalError::Gone);
+    };
+    if row.flagged {
+        state
+            .db()
+            .set_external_unavailable(item.node, &item.tag, Some(Unavailable::Flagged))
+            .await
+            .map_err(database_failed)?;
+        state.sources().wake(item.library);
+        return Err(ExternalError::Flagged);
+    }
+    let shown = crate::graph_source::entries_of(
+        &chain,
+        connected.folder_id.as_deref(),
+        connected.show_restricted,
+    );
+    match shown {
+        Ok(built)
+            if built
+                .entries
+                .iter()
+                .any(|e| e.remote_id.as_deref() == Some(id)) =>
+        {
+            Ok(())
+        }
+        // Restricted, here or above: not noted on the item, which shows again as soon as the
+        // administrator allows it.
+        Ok(built) if built.gone.contains(id) => Err(ExternalError::Denied),
+        _ => {
+            state.sources().wake(item.library);
+            Err(ExternalError::Gone)
+        }
+    }
+}
+
+/// What a failed Graph request for an item means for the read of it.
+async fn graph_refusal(
+    state: &AppState,
+    item: &ExternalItem,
+    error: GraphError,
+) -> Result<Ready, ExternalError> {
+    match error {
+        GraphError::NotFound => {
+            mark_gone_and_wake(state, item).await?;
+            Err(ExternalError::Gone)
+        }
+        GraphError::Forbidden => {
+            state
+                .db()
+                .set_external_unavailable(item.node, &item.tag, Some(Unavailable::Denied))
+                .await
+                .map_err(database_failed)?;
+            Err(ExternalError::Denied)
+        }
+        GraphError::Locked => {
+            state
+                .db()
+                .set_external_unavailable(item.node, &item.tag, Some(Unavailable::Locked))
+                .await
+                .map_err(database_failed)?;
+            Err(ExternalError::Locked)
+        }
+        // The sign-in is refused: the listing finds that too and marks the library not
+        // connected.
+        GraphError::Unauthorized => {
+            state.sources().wake(item.library);
+            cached_while_offline(state, item).await
+        }
+        GraphError::Throttled { .. } | GraphError::Offline => {
+            state.shares().mark_offline(item.library, OFFLINE_FOR);
+            cached_while_offline(state, item).await
+        }
+        GraphError::Resync | GraphError::Conflict | GraphError::Failed(_) => {
+            eprintln!("sharecraft-server: a SharePoint read failed: {error}");
+            Err(ExternalError::Failed)
+        }
+    }
+}
+
+/// What a failed start of a download means for the read.
+async fn download_refusal(
+    state: &AppState,
+    item: &ExternalItem,
+    error: GraphError,
+) -> Result<Held, ExternalError> {
+    match error {
+        GraphError::Throttled { .. } | GraphError::Offline => {
+            state.shares().mark_offline(item.library, OFFLINE_FOR);
+            Err(ExternalError::Offline)
+        }
+        other => {
+            eprintln!("sharecraft-server: a SharePoint download failed: {other}");
+            Err(ExternalError::Failed)
+        }
+    }
+}
+
 /// Whether an object in `class` must be restored before it can be read.
 fn archived_class(class: Option<&str>) -> bool {
     matches!(class, Some("GLACIER" | "DEEP_ARCHIVE"))
@@ -792,7 +1233,7 @@ async fn finish_read(
 ) -> Result<Ready, ExternalError> {
     let blob = held.blob();
     if old_hash.is_some_and(|old| old != blob.sha256) {
-        if item.kind == SourceKind::S3 {
+        if matches!(item.kind, SourceKind::S3 | SourceKind::SharePoint) {
             eprintln!(
                 "sharecraft-server: content changed without a new listing tag for node {}",
                 item.node.0
@@ -860,9 +1301,9 @@ fn remembered_refusal(item: &ExternalItem) -> Result<(), ExternalError> {
         Some(Unavailable::TooLarge) => Err(ExternalError::TooLarge),
         // Only an S3 item can be archived; the S3 arm checks it again with a `HEAD`.
         Some(Unavailable::Archived) => Err(ExternalError::Archived),
-        // SharePoint marked it as malware: it is never requested.
-        Some(Unavailable::Flagged) => Err(ExternalError::Denied),
-        Some(Unavailable::Locked) | None => Ok(()),
+        // Locked and flagged are only noted: SharePoint is asked again at every read, which
+        // finds the file open again, or still marked, and never downloads a marked file.
+        Some(Unavailable::Locked | Unavailable::Flagged) | None => Ok(()),
     }
 }
 
