@@ -19,7 +19,9 @@ use fake_graph::{Config, FakeGraph, Spell};
 use records::GraphKind;
 use reqwest::Url;
 use serde_json::json;
-use server::graph::{DeltaPage, Graph, GraphBases, GraphError, http_client, parse_item};
+use server::graph::{
+    DeltaPage, DownloadUrl, Graph, GraphBases, GraphError, http_client, parse_item,
+};
 use server::graph_auth::{AppTokens, sharepoint_tenant};
 use server::secrets::Secret;
 
@@ -278,7 +280,7 @@ async fn download_url_on_another_host_is_refused() {
         "http://127.0.0.2:80/download/x",
         "ftp://fake.sharepoint.com/download/x",
     ] {
-        let url = Url::parse(address).unwrap();
+        let url = DownloadUrl::parse(address).unwrap();
         let err = g.open_download(&url).await.unwrap_err();
         assert!(matches!(err, GraphError::Failed(_)), "{address}: {err:?}");
         assert!(!err.to_string().contains("download/x"), "{err}");
@@ -292,7 +294,7 @@ async fn download_url_on_another_host_is_refused() {
         &format!("{}/download/x", fake.download_base()),
     ] {
         assert!(
-            g.download_allowed(&Url::parse(address).unwrap()),
+            g.download_allowed(&DownloadUrl::parse(address).unwrap()),
             "{address}"
         );
     }
@@ -304,9 +306,11 @@ async fn download_url_on_another_host_is_refused() {
         tokens(&fake),
     )
     .unwrap();
-    let loopback = Url::parse(&format!("{}/download/x", fake.download_base())).unwrap();
+    let loopback = DownloadUrl::parse(&format!("{}/download/x", fake.download_base())).unwrap();
     assert!(!production.download_allowed(&loopback));
-    assert!(production.download_allowed(&Url::parse("https://fake.sharepoint.com/x").unwrap()));
+    assert!(
+        production.download_allowed(&DownloadUrl::parse("https://fake.sharepoint.com/x").unwrap())
+    );
     let _ = (drive, root);
 }
 
@@ -635,6 +639,7 @@ async fn no_secret_or_token_in_errors_or_debug() {
     let g = graph(&fake);
     let (_, url) = g.item(&drive, &file).await.unwrap();
     let url = url.unwrap();
+    assert!(!format!("{url:?}").contains("sig"), "no address in Debug");
     let page = g.delta(&drive, None).await.unwrap();
     let delta_link = page.delta_link.clone().unwrap();
     let shown = format!("{g:?} {page:?}");
@@ -649,8 +654,7 @@ async fn no_secret_or_token_in_errors_or_debug() {
     let wrong = graph_with(&fake, tokens_with(&fake, "wrong-secret-xyz"));
     let mut errors = vec![wrong.drive(&drive).await.unwrap_err()];
     errors.push(g.item(&drive, "01NOSUCHITEM").await.unwrap_err());
-    let mut evil = url.clone();
-    evil.set_host(Some("evil.example.com")).unwrap();
+    let evil = DownloadUrl::parse("https://evil.example.com/x?sig=abc123").unwrap();
     errors.push(g.open_download(&evil).await.unwrap_err());
     errors.push(
         g.delta(&drive, Some("https://evil.example.com/x?token=t1"))
@@ -663,8 +667,8 @@ async fn no_secret_or_token_in_errors_or_debug() {
                 secret.as_str(),
                 "wrong-secret-xyz",
                 token.as_str(),
-                url.as_str(),
-                url.path(),
+                url.reveal(),
+                Url::parse(url.reveal()).unwrap().path(),
                 "AADSTS",
                 "itemNotFound",
                 "evil",
@@ -673,4 +677,30 @@ async fn no_secret_or_token_in_errors_or_debug() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn download_address_and_response_never_print_their_token() {
+    let url = DownloadUrl::parse("https://fake.sharepoint.com/dl/f.bin?tempauth=SECRETTOKEN&x=1")
+        .unwrap();
+    let shown = format!("{url:?}");
+    assert!(
+        !shown.contains("SECRETTOKEN") && !shown.contains("tempauth"),
+        "{shown}"
+    );
+    assert!(!shown.contains("dl/f.bin"), "{shown}");
+
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = library(&fake);
+    let file = fake.add_file(&drive, &root, "a.txt", b"hello").unwrap();
+    let g = graph(&fake);
+    let (_, url) = g.item(&drive, &file).await.unwrap();
+    let url = url.unwrap();
+    let response = g.open_download(&url).await.unwrap();
+    let shown = format!("{response:?}");
+    assert!(
+        !shown.contains("127.0.0.1") && !shown.contains("download/"),
+        "{shown}"
+    );
+    assert_eq!(&response.bytes().await.unwrap()[..], b"hello");
 }

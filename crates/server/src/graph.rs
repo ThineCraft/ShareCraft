@@ -496,7 +496,8 @@ impl Graph {
     /// or `{name}-my.sharepoint.com` (default port, no user name), or, with loopback test bases
     /// only, plain `http` on 127.0.0.1 (the fake Graph serves downloads on a port of its own).
     #[must_use]
-    pub fn download_allowed(&self, url: &Url) -> bool {
+    pub fn download_allowed(&self, url: &DownloadUrl) -> bool {
+        let url = &url.0;
         if !url.username().is_empty() || url.password().is_some() {
             return false;
         }
@@ -675,7 +676,7 @@ impl Graph {
         &self,
         drive_id: &str,
         id: &str,
-    ) -> Result<(GraphItem, Option<Url>), GraphError> {
+    ) -> Result<(GraphItem, Option<DownloadUrl>), GraphError> {
         let value = self
             .get_json(self.api(&["drives", drive_id, "items", id])?)
             .await?;
@@ -683,7 +684,7 @@ impl Graph {
         let download = value
             .get("@microsoft.graph.downloadUrl")
             .and_then(Value::as_str)
-            .and_then(|address| Url::parse(address).ok());
+            .and_then(DownloadUrl::parse);
         Ok((item, download))
     }
 
@@ -693,11 +694,74 @@ impl Graph {
     /// # Errors
     /// `Failed` for an address on any other host, before anything is sent; as any request
     /// otherwise.
-    pub async fn open_download(&self, url: &Url) -> Result<reqwest::Response, GraphError> {
+    pub async fn open_download(&self, url: &DownloadUrl) -> Result<Download, GraphError> {
         if !self.download_allowed(url) {
             return Err(GraphError::Failed(FOREIGN_DOWNLOAD));
         }
-        self.send(Auth::Download, |c| c.get(url.clone())).await
+        self.send(Auth::Download, |c| c.get(url.0.clone()))
+            .await
+            .map(Download)
+    }
+}
+
+/// A pre-authenticated download address. Its query is a credential, so it has no `Display` and
+/// its `Debug` shows nothing of it; it reaches the network only through [`Graph::open_download`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct DownloadUrl(Url);
+
+impl DownloadUrl {
+    /// The address in `text`, or `None` when it is not a URL.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Url::parse(text).ok().map(Self)
+    }
+
+    /// The whole address, token included. For tests that prove it is never printed; no caller
+    /// may log or show it.
+    #[must_use]
+    pub fn reveal(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Debug for DownloadUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DownloadUrl([hidden])")
+    }
+}
+
+/// A started download. Its `Debug` hides the address a `reqwest::Response` would print.
+pub struct Download(reqwest::Response);
+
+impl Download {
+    /// The advertised length of the body, when there is one.
+    #[must_use]
+    pub fn content_length(&self) -> Option<u64> {
+        self.0.content_length()
+    }
+
+    /// The next piece of the body, or `None` at its end.
+    ///
+    /// # Errors
+    /// `Offline` when the connection fails part-way.
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, GraphError> {
+        let chunk = self.0.chunk().await.map_err(|_| GraphError::Offline)?;
+        Ok(chunk.map(|piece| piece.to_vec()))
+    }
+
+    /// The whole body.
+    ///
+    /// # Errors
+    /// `Offline` when the connection fails part-way.
+    pub async fn bytes(self) -> Result<Vec<u8>, GraphError> {
+        let bytes = self.0.bytes().await.map_err(|_| GraphError::Offline)?;
+        Ok(bytes.to_vec())
+    }
+}
+
+impl std::fmt::Debug for Download {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Download({})", self.0.status().as_u16())
     }
 }
 

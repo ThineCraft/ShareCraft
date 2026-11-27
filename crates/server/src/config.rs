@@ -199,6 +199,13 @@ pub enum ConfigError {
          like http://127.0.0.1:8210, or leave both unset"
     )]
     BadGraphBases,
+    /// The Graph test bases are set in production mode, where Microsoft's own addresses are the
+    /// only ones allowed.
+    #[error(
+        "SHARECRAFT_GRAPH_BASE and SHARECRAFT_GRAPH_LOGIN are for tests and are not accepted in \
+         production mode. Leave both unset in production mode"
+    )]
+    GraphBasesInProduction,
     /// The secret provider settings cannot be used; the sentence says why.
     #[error("{0}")]
     SecretProvider(String),
@@ -222,6 +229,18 @@ fn refuse_live_in_production(
             Err(ConfigError::LiveNotReadyForProduction(blocker))
         }
         _ => Ok(()),
+    }
+}
+
+/// Refuses the Graph test bases in production mode.
+fn refuse_graph_bases_in_production(
+    production: bool,
+    bases: Option<&GraphBases>,
+) -> Result<(), ConfigError> {
+    if production && bases.is_some() {
+        Err(ConfigError::GraphBasesInProduction)
+    } else {
+        Ok(())
     }
 }
 
@@ -303,6 +322,10 @@ impl Config {
             config.deployment.is_production(),
             &live_editors,
             LIVE_PRODUCTION_BLOCKERS,
+        )?;
+        refuse_graph_bases_in_production(
+            config.deployment.is_production(),
+            graph_test_bases.as_ref(),
         )?;
         config.github_api = github_api;
         config.live_editors = live_editors;
@@ -652,6 +675,19 @@ mod tests {
         let defaults =
             Config::from_values(None, None, None, Some("postgres://local"), None, None).unwrap();
         assert_eq!(defaults.graph_test_bases, None);
+    }
+
+    #[test]
+    fn production_refuses_the_graph_test_bases() {
+        let bases =
+            graph_test_bases_from(Some("http://127.0.0.1:8210"), Some("http://127.0.0.1:8210"))
+                .unwrap();
+        assert_eq!(
+            refuse_graph_bases_in_production(true, bases.as_ref()),
+            Err(ConfigError::GraphBasesInProduction)
+        );
+        assert!(refuse_graph_bases_in_production(false, bases.as_ref()).is_ok());
+        assert!(refuse_graph_bases_in_production(true, None).is_ok());
     }
 
     #[test]
