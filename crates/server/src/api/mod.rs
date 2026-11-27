@@ -132,6 +132,23 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/settings/s3", get(settings::s3).put(settings::change_s3))
         .route("/s3/endpoints", get(settings::s3_names))
+        .route("/settings/microsoft365", get(settings::microsoft365))
+        .route(
+            "/settings/microsoft365/tenants/{id}",
+            put(settings::put_tenant).delete(settings::remove_tenant),
+        )
+        .route(
+            "/settings/microsoft365/libraries",
+            post(settings::approve_library),
+        )
+        .route(
+            "/settings/microsoft365/libraries/{id}",
+            delete(settings::withdraw_library),
+        )
+        .route(
+            "/settings/microsoft365/libraries/{id}/check",
+            post(settings::check_library),
+        )
         .route(
             "/libraries/{id}",
             get(libraries::show).patch(libraries::change),
@@ -607,6 +624,20 @@ pub(crate) enum ApiError {
     /// 422: the image cannot be a tab icon: a png or svg, square within 10 %, a png at least
     /// 32 pixels a side, at most 256 KiB; or a brand image that is not of kind `icon`.
     NotAnIcon,
+    /// 422: Microsoft 365 did not accept the app's sign-in, or the address is not one it can use;
+    /// the sentence says what to check.
+    TenantSignInFailed(&'static str),
+    /// 409: an approved library uses the tenant.
+    TenantInUse,
+    /// 409: a tenant for that SharePoint address is recorded already.
+    TenantExists,
+    /// 422: the address is not a SharePoint document library the app can use; the sentence
+    /// says why. (library_not_granted, which carries the site, is answered by the route.)
+    LibraryNotFound(&'static str),
+    /// 409: that library is approved already.
+    LibraryApproved,
+    /// 503: Microsoft 365 could not be reached, or asked ShareCraft to wait.
+    Microsoft365Unreachable,
     /// 503: the database failed.
     Unavailable,
 }
@@ -776,6 +807,16 @@ impl ApiError {
                 (StatusCode::UNPROCESSABLE_ENTITY, "licence_not_confirmed")
             }
             ApiError::NotAnIcon => (StatusCode::UNPROCESSABLE_ENTITY, "not_an_icon"),
+            ApiError::TenantSignInFailed(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "tenant_sign_in_failed")
+            }
+            ApiError::TenantInUse => (StatusCode::CONFLICT, "tenant_in_use"),
+            ApiError::TenantExists => (StatusCode::CONFLICT, "tenant_exists"),
+            ApiError::LibraryNotFound(_) => (StatusCode::UNPROCESSABLE_ENTITY, "library_not_found"),
+            ApiError::LibraryApproved => (StatusCode::CONFLICT, "library_already_approved"),
+            ApiError::Microsoft365Unreachable => {
+                (StatusCode::SERVICE_UNAVAILABLE, "microsoft365_unreachable")
+            }
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }
@@ -1122,6 +1163,25 @@ impl IntoResponse for ApiError {
             ApiError::SecretLost => json!({
                 "error": code,
                 "message": crate::secrets::SecretError::Lost.to_string(),
+            }),
+            ApiError::TenantSignInFailed(message) | ApiError::LibraryNotFound(message) => {
+                json!({ "error": code, "message": message })
+            }
+            ApiError::TenantInUse => json!({
+                "error": code,
+                "message": "An approved SharePoint library uses this Microsoft 365 connection. Withdraw its approval first.",
+            }),
+            ApiError::TenantExists => json!({
+                "error": code,
+                "message": "A Microsoft 365 connection for that SharePoint address exists already.",
+            }),
+            ApiError::LibraryApproved => json!({
+                "error": code,
+                "message": "That library is approved already.",
+            }),
+            ApiError::Microsoft365Unreachable => json!({
+                "error": code,
+                "message": "ShareCraft could not reach Microsoft 365. Try again in a moment.",
             }),
             _ => json!({ "error": code }),
         };

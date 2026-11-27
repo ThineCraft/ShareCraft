@@ -1,26 +1,38 @@
 //! The organisation's settings: sharing (whether anyone links may be made and used, and how
 //! long one may last), the regional defaults of sites (language and time zone), the file
 //! types blocked everywhere, the malware scanner, the approved file shares and the approved
-//! S3 endpoints with their default budgets.
+//! S3 endpoints with their default budgets, and the Microsoft 365 tenants with the SharePoint\n//! libraries approved for connection.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use collab_core::ids::{NodeId, UserId};
 use records::{
-    ANYONE_LINK_MAX_DAYS, ANYONE_LINKS, DEFAULT_LANGUAGE, DEFAULT_TIME_ZONE, EndpointRefusal,
-    IpRange, PathRefusal, RegionalDefaults, S3_BYTES_DOWN, S3_ENDPOINTS, S3_LIST_REQUESTS,
-    S3_READ_REQUESTS, S3Endpoint, SCANNER_MAX_BYTES, SCANNER_TIMEOUT_SECONDS, SCANNER_TOO_LARGE,
-    SCANNER_UNAVAILABLE, SCANNER_URL, SHARE_CACHE_MAX_BYTES, SHARE_LIST_SECONDS, SHARE_ROOTS,
-    SOURCE_MAX_FILES, ScannerSettings, SharePath, SharingSettings, usable_here, valid_root,
-    valid_scanner_setting, validate_language, validate_time_zone,
+    ANYONE_LINK_MAX_DAYS, ANYONE_LINKS, AccessError, DEFAULT_LANGUAGE, DEFAULT_TIME_ZONE,
+    EndpointRefusal, GraphLibrary, GraphTenant, IpRange, NewEvent, NewGraphLibrary, NewGraphTenant,
+    PathRefusal, RegionalDefaults, S3_BYTES_DOWN, S3_ENDPOINTS, S3_LIST_REQUESTS, S3_READ_REQUESTS,
+    S3Endpoint, SCANNER_MAX_BYTES, SCANNER_TIMEOUT_SECONDS, SCANNER_TOO_LARGE, SCANNER_UNAVAILABLE,
+    SCANNER_URL, SHARE_CACHE_MAX_BYTES, SHARE_LIST_SECONDS, SHARE_ROOTS, SOURCE_MAX_FILES,
+    ScannerSettings, SharePath, SharingSettings, usable_here, valid_root, valid_scanner_setting,
+    validate_language, validate_time_zone,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
 
 use super::{ApiError, JsonBody};
 use crate::AppState;
 use crate::auth::Signed;
+use crate::graph::{
+    Graph, GraphBases, GraphError, NO_SECRET, http_client, normalize_library_url, percent_decode,
+    secret_context,
+};
+use crate::graph_auth::{AppTokens, is_guid, read_address, sharepoint_tenant};
 use crate::icap::Client;
 use crate::secrets::Secret;
 use crate::share::canonical_share_path;
@@ -1188,4 +1200,639 @@ pub(crate) async fn change_scanner(
         );
     }
     Ok(Json(answer))
+}
+
+// ---- Microsoft 365: tenants and approved SharePoint libraries --------------------------------------
+
+/// A client secret this close to its end (or past it) is shown with a warning.
+const SECRET_WARNING_DAYS: i64 = 30;
+/// The longest a tenant's name may be.
+const MAX_TENANT_NAME: usize = 80;
+/// The longest a client secret may be.
+const MAX_CLIENT_SECRET: usize = 512;
+
+const SIGN_IN_REFUSED: &str = "Microsoft 365 did not accept the app's sign-in. \
+     Check the application (client) id and the client secret.";
+const SECRET_UNREADABLE: &str =
+    "The saved client secret could not be read. Type the client secret again.";
+const NOT_GRANTED: &str = "ShareCraft has not been given access to this SharePoint site. \
+     Ask a SharePoint administrator to grant the app read access to the site, then try again.";
+const ADDRESS_CHANGED: &str = "This connection has approved libraries. \
+     Withdraw them before you change its SharePoint address.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TenantChange {
+    name: String,
+    address: String,
+    client_id: String,
+    client_secret: Option<String>,
+    secret_expires: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LibraryApproval {
+    tenant: Uuid,
+    address: String,
+}
+
+fn admin_only(signed: &Signed) -> Result<(), ApiError> {
+    if signed.session.user.is_admin {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden)
+    }
+}
+
+/// Why a sign-in or a tenant lookup failed, as the answer to the person.
+fn sign_in_failed(error: GraphError) -> ApiError {
+    match error {
+        GraphError::Unauthorized | GraphError::Forbidden => {
+            ApiError::TenantSignInFailed(SIGN_IN_REFUSED)
+        }
+        GraphError::Failed(sentence) => ApiError::TenantSignInFailed(sentence),
+        GraphError::Offline | GraphError::Throttled { .. } => ApiError::Microsoft365Unreachable,
+        _ => ApiError::TenantSignInFailed(SIGN_IN_REFUSED),
+    }
+}
+
+/// The Graph and sign-in addresses: the loopback test ones, or Microsoft's.
+fn graph_bases(state: &AppState) -> Result<GraphBases, ApiError> {
+    match &state.config().graph_test_bases {
+        Some(bases) => Ok(bases.clone()),
+        None => GraphBases::production().map_err(|_| ApiError::Unavailable),
+    }
+}
+
+/// The context a tenant's secret is sealed under: see [`crate::graph::secret_context`].
+fn tenant_event(kind: &'static str, actor: UserId, detail: Value) -> NewEvent {
+    NewEvent {
+        kind,
+        actor: Some(actor),
+        subject: None,
+        document: None,
+        node: None,
+        detail,
+    }
+}
+
+/// Records a change as an event. The change is made already: a failure here is logged and does
+/// not undo it. Never given a value that is a secret.
+async fn record(state: &AppState, event: NewEvent) {
+    if let Err(e) = state.db().append_event(&event).await {
+        eprintln!("sharecraft-server: a Microsoft 365 settings event could not be written: {e}");
+    }
+}
+
+fn iso(date: Date) -> String {
+    date.to_string()
+}
+
+fn rfc3339(at: OffsetDateTime) -> Option<String> {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
+/// How a tenant's client secret stands today, and the sentence to show when it needs a look.
+fn secret_standing(expires: Option<Date>, today: Date) -> (&'static str, Option<String>) {
+    let Some(date) = expires else {
+        return ("unknown", None);
+    };
+    if date < today {
+        return (
+            "expired",
+            Some(format!(
+                "The client secret ran out on {}. Make a new one in Microsoft Entra and set it here.",
+                iso(date)
+            )),
+        );
+    }
+    if (date - today).whole_days() <= SECRET_WARNING_DAYS {
+        return (
+            "expires_soon",
+            Some(format!(
+                "The client secret stops working on {}. Make a new one in Microsoft Entra and set it here before then.",
+                iso(date)
+            )),
+        );
+    }
+    ("ok", None)
+}
+
+fn tenant_out(tenant: &GraphTenant, libraries_using: usize, today: Date) -> Value {
+    let (status, warning) = secret_standing(tenant.secret_expires, today);
+    json!({
+        "id": tenant.id,
+        "name": tenant.name,
+        "host": tenant.host,
+        "tenant_id": tenant.tenant_id,
+        "client_id": tenant.client_id,
+        "secret_set": true,
+        "secret_expires": tenant.secret_expires.map(iso),
+        "secret_status": status,
+        "secret_warning": warning,
+        "libraries_using": libraries_using,
+    })
+}
+
+fn library_out(
+    library: &GraphLibrary,
+    tenant_name: Option<&str>,
+    connected: &[(Uuid, NodeId, String)],
+) -> Value {
+    let connected: Vec<Value> = connected
+        .iter()
+        .filter(|(approval, _, _)| *approval == library.id)
+        .map(|(_, id, name)| json!({ "id": id, "name": name }))
+        .collect();
+    json!({
+        "id": library.id,
+        "name": library.name,
+        "site_id": library.site_id,
+        "address": library.web_url,
+        "tenant": library.tenant,
+        "tenant_name": tenant_name,
+        "approved_at": rfc3339(library.approved_at),
+        "connected": connected,
+    })
+}
+
+/// The tenants and approved libraries as answered. Never a secret.
+async fn microsoft365_out(state: &AppState) -> Result<Value, ApiError> {
+    let db = state.db();
+    let tenants = db
+        .graph_tenants()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let libraries = db
+        .graph_libraries()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let connected = db
+        .graph_connections()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let today = OffsetDateTime::now_utc().date();
+    Ok(json!({
+        "tenants": tenants
+            .iter()
+            .map(|t| {
+                let using = libraries.iter().filter(|l| l.tenant == t.id).count();
+                tenant_out(t, using, today)
+            })
+            .collect::<Vec<_>>(),
+        "libraries": libraries
+            .iter()
+            .map(|l| {
+                let name = tenants.iter().find(|t| t.id == l.tenant).map(|t| t.name.as_str());
+                library_out(l, name, &connected)
+            })
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// `GET /api/settings/microsoft365`: the Microsoft 365 tenants (name, SharePoint host, directory
+/// id, app id, whether a client secret is set, when it ends, how many approved libraries use it)
+/// and the approved libraries (name, site, address, tenant, the ShareCraft libraries connected
+/// through each), for administrators. Never a secret.
+pub(crate) async fn microsoft365(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<Json<Value>, ApiError> {
+    admin_only(&signed)?;
+    Ok(Json(microsoft365_out(&state).await?))
+}
+
+fn parse_expiry(text: Option<&str>) -> Result<Option<Date>, ApiError> {
+    match text.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => Date::parse(text, &time::format_description::well_known::Iso8601::DATE)
+            .map(Some)
+            .map_err(|_| ApiError::InvalidRequest),
+    }
+}
+
+/// `PUT /api/settings/microsoft365/tenants/{id} {name, address, client_id, client_secret?,
+/// secret_expires?}`: records the tenant `id`, or changes it, for administrators (`403`
+/// otherwise). The directory id is found from the address and the app is signed in with the
+/// secret first; only then is anything kept. A failed sign-in changes nothing and answers `422
+/// tenant_sign_in_failed`. The secret is kept by the secret store (`503
+/// secret_store_unavailable` when it cannot be reached); without a new one, the tenant keeps its
+/// secret. A replaced secret is forgotten once the new row has committed. Recorded as
+/// `graph_tenant.saved`, with the name and no value.
+pub(crate) async fn put_tenant(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    JsonBody(change): JsonBody<TenantChange>,
+) -> Result<Json<Value>, ApiError> {
+    admin_only(&signed)?;
+    let name = change.name.trim().to_owned();
+    if name.is_empty()
+        || name.chars().count() > MAX_TENANT_NAME
+        || name.chars().any(char::is_control)
+    {
+        return Err(ApiError::InvalidName);
+    }
+    let client_id = change.client_id.trim().to_ascii_lowercase();
+    if !is_guid(&client_id) {
+        return Err(ApiError::InvalidRequest);
+    }
+    let expires = parse_expiry(change.secret_expires.as_deref())?;
+    let new_secret = match change.client_secret.as_deref() {
+        None => None,
+        Some(secret) if secret.is_empty() || secret.len() > MAX_CLIENT_SECRET => {
+            return Err(ApiError::InvalidRequest);
+        }
+        Some(secret) => Some(secret.to_owned()),
+    };
+    let host = read_address(&change.address).map_err(sign_in_failed)?;
+    let db = state.db();
+    let existing = db
+        .graph_tenant(id)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+
+    // The secret to sign in with: the new one, or the one the tenant keeps.
+    let secret = match (&new_secret, &existing) {
+        (Some(secret), _) => secret.clone(),
+        (None, Some(existing)) => state
+            .secret_store()
+            .get(db, existing.secret, &secret_context(id))
+            .await
+            .map_err(|e| ApiError::secret(&e))?
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or(ApiError::TenantSignInFailed(SECRET_UNREADABLE))?,
+        (None, None) => return Err(ApiError::InvalidRequest),
+    };
+
+    let bases = graph_bases(&state)?;
+    let client = http_client().map_err(|_| ApiError::Unavailable)?;
+    let tenant_id = sharepoint_tenant(&client, &bases, &host)
+        .await
+        .map_err(sign_in_failed)?;
+    AppTokens::new(&bases, &tenant_id, &client_id, Secret::new(secret))
+        .token(&client, true)
+        .await
+        .map_err(sign_in_failed)?;
+
+    // Another address under approved libraries would leave them on the wrong tenant.
+    if let Some(existing) = &existing
+        && (existing.host != host || existing.tenant_id != tenant_id)
+    {
+        let libraries = db
+            .graph_libraries()
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        if libraries.iter().any(|l| l.tenant == id) {
+            return Err(ApiError::TenantSignInFailed(ADDRESS_CHANGED));
+        }
+    }
+
+    // Signed in: now the secret is kept, and the row that names it.
+    let stored = match &new_secret {
+        Some(secret) => Some(
+            state
+                .secret_store()
+                .put(db, secret.as_bytes(), &secret_context(id))
+                .await
+                .map_err(|e| ApiError::secret(&e))?,
+        ),
+        None => None,
+    };
+    let Some(secret_id) = stored.or(existing.as_ref().map(|t| t.secret)) else {
+        return Err(ApiError::InvalidRequest);
+    };
+    let recorded = db
+        .put_graph_tenant(&NewGraphTenant {
+            id,
+            name: name.clone(),
+            host: host.clone(),
+            tenant_id,
+            client_id,
+            secret: secret_id,
+            secret_expires: expires,
+            set_by: signed.session.user.id,
+        })
+        .await;
+    let replaced = match recorded {
+        Ok(replaced) => replaced,
+        Err(e) => {
+            // The row did not commit: the secret just kept is not wanted.
+            if let Some(stored) = stored {
+                state.secret_store().forget(db, stored).await;
+            }
+            return Err(match e {
+                AccessError::Exists => ApiError::TenantExists,
+                other => other.into(),
+            });
+        }
+    };
+    if let Some(old) = replaced {
+        state.secret_store().forget(db, old).await;
+    }
+    state.graphs().forget(id);
+    record(
+        &state,
+        tenant_event(
+            "graph_tenant.saved",
+            signed.session.user.id,
+            json!({ "tenant": name, "host": host }),
+        ),
+    )
+    .await;
+    let saved = db
+        .graph_tenant(id)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::Unavailable)?;
+    let using = db
+        .graph_libraries()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .iter()
+        .filter(|l| l.tenant == id)
+        .count();
+    Ok(Json(tenant_out(
+        &saved,
+        using,
+        OffsetDateTime::now_utc().date(),
+    )))
+}
+
+/// `DELETE /api/settings/microsoft365/tenants/{id}`: removes the tenant and forgets its secret,
+/// for administrators; `409 tenant_in_use` while an approved library uses it, `404` when there
+/// is no such tenant. Recorded as `graph_tenant.removed`.
+pub(crate) async fn remove_tenant(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    admin_only(&signed)?;
+    let db = state.db();
+    let name = db
+        .graph_tenant(id)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .map(|t| t.name);
+    let secret = db.remove_graph_tenant(id).await.map_err(|e| match e {
+        AccessError::InUse => ApiError::TenantInUse,
+        other => other.into(),
+    })?;
+    state.secret_store().forget(db, secret).await;
+    state.graphs().forget(id);
+    record(
+        &state,
+        tenant_event(
+            "graph_tenant.removed",
+            signed.session.user.id,
+            json!({ "tenant": name }),
+        ),
+    )
+    .await;
+    Ok(Json(json!({ "removed": true })))
+}
+
+/// The client of the tenant `tenant`, or why it cannot be had.
+async fn graph_of(state: &AppState, tenant: Uuid) -> Result<Arc<Graph>, ApiError> {
+    state
+        .graphs()
+        .for_tenant(state, tenant)
+        .await
+        .map_err(|e| match e {
+            GraphError::NotFound => ApiError::NotFound,
+            GraphError::Failed(NO_SECRET) => ApiError::SecretStoreUnavailable,
+            _ => ApiError::Unavailable,
+        })
+}
+
+/// The site as Graph names it from an address: `host:/sites/name`, as far as the address says.
+fn site_of_address(address: &str) -> String {
+    let Ok(url) = normalize_library_url(address) else {
+        return String::new();
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|s| {
+            s.filter(|p| !p.is_empty())
+                .map(percent_decode)
+                .take(2)
+                .collect()
+        })
+        .unwrap_or_default();
+    match segments.as_slice() {
+        [kind, name]
+            if ["sites", "teams", "personal"].contains(&kind.to_ascii_lowercase().as_str()) =>
+        {
+            format!("{host}:/{kind}/{name}")
+        }
+        _ => host,
+    }
+}
+
+/// `422 library_not_granted`: the app is not allowed to read the site. The site and the app's
+/// client id are what the SharePoint administrator needs to grant it.
+fn not_granted(site_id: &str, client_id: &str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "error": "library_not_granted",
+            "site_id": site_id,
+            "client_id": client_id,
+            "message": NOT_GRANTED,
+        })),
+    )
+        .into_response()
+}
+
+/// What a library lookup that failed means to the person.
+fn library_failed(error: GraphError) -> ApiError {
+    match error {
+        GraphError::Unauthorized => ApiError::TenantSignInFailed(SIGN_IN_REFUSED),
+        GraphError::Failed(sentence) => ApiError::LibraryNotFound(sentence),
+        GraphError::NotFound => ApiError::LibraryNotFound(LIBRARY_NOT_FOUND),
+        GraphError::Offline | GraphError::Throttled { .. } => ApiError::Microsoft365Unreachable,
+        _ => ApiError::Unavailable,
+    }
+}
+
+const LIBRARY_NOT_FOUND: &str = "SharePoint could not find that library.";
+
+/// `POST /api/settings/microsoft365/libraries {tenant, address}`: approves the SharePoint
+/// library at `address` for connection, for administrators. The address is resolved and the
+/// library's top folder read, to prove the app can see it. When SharePoint refuses, `422
+/// library_not_granted` names the site and the app's client id, for the grant request.
+/// Recorded as `graph_library.approved`.
+pub(crate) async fn approve_library(
+    State(state): State<AppState>,
+    signed: Signed,
+    JsonBody(approval): JsonBody<LibraryApproval>,
+) -> Result<Response, ApiError> {
+    admin_only(&signed)?;
+    let db = state.db();
+    let tenant = db
+        .graph_tenant(approval.tenant)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    let graph = graph_of(&state, tenant.id).await?;
+    let (drive, site_id) = match graph.resolve_library(&approval.address).await {
+        Ok(found) => found,
+        Err(GraphError::Forbidden) => {
+            return Ok(not_granted(
+                &site_of_address(&approval.address),
+                &tenant.client_id,
+            ));
+        }
+        Err(e) => return Err(library_failed(e)),
+    };
+    match graph.root(&drive.id).await {
+        Ok(_) => {}
+        Err(GraphError::Forbidden) => return Ok(not_granted(&site_id, &tenant.client_id)),
+        Err(e) => return Err(library_failed(e)),
+    }
+    let id = db
+        .approve_graph_library(&NewGraphLibrary {
+            tenant: tenant.id,
+            site_id,
+            drive_id: drive.id,
+            name: drive.name,
+            web_url: drive.web_url,
+            approved_by: signed.session.user.id,
+        })
+        .await
+        .map_err(|e| match e {
+            AccessError::Exists => ApiError::LibraryApproved,
+            other => other.into(),
+        })?;
+    let libraries = db
+        .graph_libraries()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let library = libraries
+        .iter()
+        .find(|l| l.id == id)
+        .ok_or(ApiError::Unavailable)?;
+    record(
+        &state,
+        tenant_event(
+            "graph_library.approved",
+            signed.session.user.id,
+            json!({ "library": library.name, "tenant": tenant.name }),
+        ),
+    )
+    .await;
+    Ok(Json(library_out(library, Some(&tenant.name), &[])).into_response())
+}
+
+/// `DELETE /api/settings/microsoft365/libraries/{id}`: withdraws the approval, for
+/// administrators; `404` when there is none. The ShareCraft libraries connected through it stop
+/// as `not_connected` and keep what they show; they are not connected again by approving the
+/// library again. Answers `{stopped}`. Recorded as `graph_library.withdrawn`.
+pub(crate) async fn withdraw_library(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    admin_only(&signed)?;
+    let db = state.db();
+    let library = db
+        .graph_libraries()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .into_iter()
+        .find(|l| l.id == id)
+        .ok_or(ApiError::NotFound)?;
+    // A connection racing the withdrawal can make it fail; trying again works.
+    let stopped = db
+        .withdraw_graph_library(id)
+        .await
+        .map_err(|_| ApiError::Busy)?;
+    for library in &stopped {
+        state.sources().forget_failures(*library);
+    }
+    let tenant = db
+        .graph_tenant(library.tenant)
+        .await
+        .ok()
+        .flatten()
+        .map(|t| t.name);
+    record(
+        &state,
+        tenant_event(
+            "graph_library.withdrawn",
+            signed.session.user.id,
+            json!({ "library": library.name, "tenant": tenant, "stopped": stopped.len() }),
+        ),
+    )
+    .await;
+    Ok(Json(json!({ "stopped": stopped.len() })))
+}
+
+/// `POST /api/settings/microsoft365/libraries/{id}/check`: reads the approved library's top
+/// folder again and answers what it found, in plain words: `{ok, reason, message}`, with the
+/// site and client id when the grant is missing. For administrators; `404` when there is no
+/// such approval.
+pub(crate) async fn check_library(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    admin_only(&signed)?;
+    let db = state.db();
+    let library = db
+        .graph_libraries()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .into_iter()
+        .find(|l| l.id == id)
+        .ok_or(ApiError::NotFound)?;
+    let tenant = db
+        .graph_tenant(library.tenant)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    let graph = graph_of(&state, tenant.id).await?;
+    let found = match graph.root(&library.drive_id).await {
+        Ok(_) => json!({
+            "ok": true,
+            "reason": "ok",
+            "message": "ShareCraft can read this library.",
+        }),
+        Err(GraphError::Forbidden) => json!({
+            "ok": false,
+            "reason": "not_granted",
+            "message": NOT_GRANTED,
+            "site_id": library.site_id,
+            "client_id": tenant.client_id,
+        }),
+        Err(GraphError::Unauthorized) => json!({
+            "ok": false,
+            "reason": "sign_in_failed",
+            "message": SIGN_IN_REFUSED,
+        }),
+        Err(GraphError::NotFound) => json!({
+            "ok": false,
+            "reason": "gone",
+            "message": "SharePoint cannot find this library any more. It may have been deleted or moved.",
+        }),
+        Err(GraphError::Offline | GraphError::Throttled { .. }) => json!({
+            "ok": false,
+            "reason": "offline",
+            "message": "ShareCraft could not reach Microsoft 365. Try again in a moment.",
+        }),
+        Err(GraphError::Failed(sentence)) => json!({
+            "ok": false,
+            "reason": "failed",
+            "message": sentence,
+        }),
+        Err(_) => json!({
+            "ok": false,
+            "reason": "failed",
+            "message": "SharePoint gave an answer ShareCraft could not use. Try again later.",
+        }),
+    };
+    Ok(Json(found))
 }

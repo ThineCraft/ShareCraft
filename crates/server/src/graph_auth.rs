@@ -318,7 +318,8 @@ fn tenant_in_issuer(issuer: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-fn is_guid(s: &str) -> bool {
+/// Whether `s` is a GUID such as a directory or application id.
+pub(crate) fn is_guid(s: &str) -> bool {
     let parts: Vec<&str> = s.split('-').collect();
     parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12])
         && parts

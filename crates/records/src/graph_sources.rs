@@ -377,6 +377,28 @@ impl Db {
             .map_err(DbError::from)
     }
 
+    /// The ShareCraft libraries connected through each approval: the approval, the library and
+    /// its name, by approval and name.
+    pub async fn graph_connections(&self) -> Result<Vec<(Uuid, NodeId, String)>, DbError> {
+        let rows = sqlx::query(
+            "select g.approval, g.library_id, n.name \
+             from source_graph g join nodes n on n.id = g.library_id \
+             order by g.approval, n.name, g.library_id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("approval")?,
+                    NodeId(row.try_get("library_id")?),
+                    row.try_get("name")?,
+                ))
+            })
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(DbError::from)
+    }
+
     /// Approves the library `l` and answers the approval's id. `NotFound` for an unknown
     /// tenant, `Exists` when that drive is approved already, `TooMany` beyond
     /// [`MAX_GRAPH_LIBRARIES`], `InvalidSetting` for a value the table refuses.

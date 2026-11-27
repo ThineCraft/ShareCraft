@@ -72,7 +72,8 @@ const NO_SITE: &str = "No SharePoint site was found at that address.";
 const NOT_A_LIBRARY: &str = "That address is not a document library on the site.";
 const NO_SITE_IDS: &str = "The library does not say which site it belongs to.";
 const DATABASE: &str = "The Microsoft 365 settings could not be read.";
-const NO_SECRET: &str = "The app's client secret could not be read.";
+/// What `Graphs::for_tenant` says when the client secret cannot be read.
+pub const NO_SECRET: &str = "The app's client secret could not be read.";
 
 /// Why a Graph request did not give what was asked. The sentences are ShareCraft's own and
 /// never carry a secret, a token, an address or a word of Graph's answer.
