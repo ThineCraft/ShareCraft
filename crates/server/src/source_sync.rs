@@ -39,10 +39,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use collab_core::ids::{DocId, NodeId};
 use futures_util::{StreamExt, TryStreamExt};
 use records::{
-    DEFAULT_SOURCE_MAX_BYTES, DEFAULT_SOURCE_MAX_FILES, Editor, ExternalEntry, NewEvent, Node,
-    NodeKind, SOURCE_MAX_BYTES, SOURCE_MAX_FILES, SourceConfig, SourceItem, SourceKind, SourceLock,
-    SourceState, SourceStatus, SourceSyncTransition, UploadTarget, User, check_name, check_size,
-    external_tag_parts, is_format_char, validate_document_name, validate_node_name,
+    DEFAULT_SOURCE_MAX_BYTES, DEFAULT_SOURCE_MAX_FILES, Editor, ExternalEntry, GraphTag, NewEvent,
+    Node, NodeKind, SOURCE_MAX_BYTES, SOURCE_MAX_FILES, SourceConfig, SourceItem, SourceKind,
+    SourceLock, SourceState, SourceStatus, SourceSyncTransition, UploadTarget, User, check_name,
+    check_size, external_tag_parts, graph_tag_parts, is_format_char, validate_document_name,
+    validate_node_name,
 };
 use revisions::RevisionId;
 use serde_json::json;
@@ -58,6 +59,7 @@ use crate::api::uploads::{store_version, uploads_path};
 use crate::blobs::Held;
 use crate::file_room::SaveReply;
 use crate::github::{GithubError, Head, RepoRef, TarLimits, for_each_in_tarball, git_blob_id};
+use crate::graph_source::GraphSource;
 use crate::s3_source::S3Source;
 use crate::secrets::{Secret, SecretError};
 use crate::share::ShareSource;
@@ -123,6 +125,12 @@ pub struct Hidden {
     pub unreadable: usize,
     /// Archived objects: shown (so not in [`Hidden::total`]) but not readable until restored.
     pub archived: usize,
+    /// OneNote notebooks and other SharePoint packages.
+    pub packages: usize,
+    /// Items SharePoint flagged as malware.
+    pub flagged: usize,
+    /// Files below an item with SharePoint permissions of its own.
+    pub restricted: usize,
 }
 
 impl Hidden {
@@ -138,6 +146,27 @@ impl Hidden {
             .saturating_add(self.offline)
             .saturating_add(self.too_long)
             .saturating_add(self.unreadable)
+            .saturating_add(self.packages)
+            .saturating_add(self.flagged)
+            .saturating_add(self.restricted)
+    }
+
+    /// Adds the counts of `other` to these.
+    pub fn add(&mut self, other: &Hidden) {
+        self.symlinks = self.symlinks.saturating_add(other.symlinks);
+        self.submodules = self.submodules.saturating_add(other.submodules);
+        self.policy = self.policy.saturating_add(other.policy);
+        self.too_big = self.too_big.saturating_add(other.too_big);
+        self.unnameable = self.unnameable.saturating_add(other.unnameable);
+        self.renamed = self.renamed.saturating_add(other.renamed);
+        self.system = self.system.saturating_add(other.system);
+        self.offline = self.offline.saturating_add(other.offline);
+        self.too_long = self.too_long.saturating_add(other.too_long);
+        self.unreadable = self.unreadable.saturating_add(other.unreadable);
+        self.archived = self.archived.saturating_add(other.archived);
+        self.packages = self.packages.saturating_add(other.packages);
+        self.flagged = self.flagged.saturating_add(other.flagged);
+        self.restricted = self.restricted.saturating_add(other.restricted);
     }
 
     /// Counts grouped for the source details shown by the API and pages.
@@ -154,6 +183,9 @@ impl Hidden {
             "long": self.too_long,
             "unreadable": self.unreadable,
             "archived": self.archived,
+            "packages": self.packages,
+            "flagged": self.flagged,
+            "restricted": self.restricted,
         })
     }
 }
@@ -546,7 +578,7 @@ fn nameable(name: &str, file: bool) -> bool {
 /// The result is in path order, each folder before what is in it.
 #[must_use]
 pub fn shown_names(entries: Vec<TreeEntry>, folder: &str) -> (Vec<Entry>, Hidden) {
-    shown_names_with_allocations(entries, folder, &[], false)
+    shown_names_with_allocations(entries, folder, &[], false, false)
 }
 
 /// As [`shown_names`], preserving displayed folder allocations. File allocations are recomputed
@@ -559,11 +591,15 @@ pub fn shown_names(entries: Vec<TreeEntry>, folder: &str) -> (Vec<Entry>, Hidden
 /// shown even when it holds no shown file. A file whose exact path is also a folder's (only a
 /// bucket can hold both) is numbered and the folder keeps the name, unless the file already
 /// shows under its own name, which it then keeps.
+///
+/// `listed_folders` is true where a folder listed on its own is a real item of the store and
+/// shown even when it holds no shown file (a bucket's zero-byte marker; a SharePoint folder).
 fn shown_names_with_allocations(
     entries: Vec<TreeEntry>,
     folder: &str,
     allocated: &[SourceItem],
     bucket: bool,
+    listed_folders_shown: bool,
 ) -> (Vec<Entry>, Hidden) {
     let folder = folder.trim_matches('/');
     let mut hidden = Hidden::default();
@@ -590,7 +626,9 @@ fn shown_names_with_allocations(
             EntryKind::Symlink => hidden.symlinks += 1,
             EntryKind::Submodule => hidden.submodules += 1,
             EntryKind::Dir => {
-                if bucket && relative.split('/').all(|name| nameable(name, false)) {
+                if (bucket || listed_folders_shown)
+                    && relative.split('/').all(|name| nameable(name, false))
+                {
                     listed_folders.push(relative.to_owned());
                 }
             }
@@ -1518,7 +1556,7 @@ async fn run_kind(
         SourceKind::Github => run(&GithubSource, state, config, status, now, generation).await,
         SourceKind::Share => run(&ShareSource, state, config, status, now, generation).await,
         SourceKind::S3 => run(&S3Source, state, config, status, now, generation).await,
-        SourceKind::SharePoint => Err(not_read_yet()),
+        SourceKind::SharePoint => run(&GraphSource, state, config, status, now, generation).await,
     }
 }
 
@@ -1548,6 +1586,7 @@ impl StorageSource for Scripted {
             credit: None,
             hidden: Hidden::default(),
             took: std::time::Duration::ZERO,
+            modified: HashMap::new(),
             seen: (),
         })))
     }
@@ -1573,11 +1612,6 @@ impl StorageSource for Scripted {
     ) -> Result<HashMap<String, Held>, SyncError> {
         Ok(HashMap::new())
     }
-}
-
-/// The sync of a SharePoint library, until its source is written.
-fn not_read_yet() -> Failure {
-    Failure::from(failed("SharePoint libraries are not read yet."))
 }
 
 /// What a sync that did not fail found.
@@ -1738,7 +1772,13 @@ async fn finish(
                 SyncError::RateLimited(at) => Some(at),
                 _ => None,
             };
-            let reason = e.to_string();
+            let reason = match (&e, config.kind) {
+                (SyncError::RateLimited(at), SourceKind::SharePoint) => format!(
+                    "SharePoint asked ShareCraft to slow down; the library is synced again \
+                     after {at}"
+                ),
+                _ => e.to_string(),
+            };
             status.last_error = Some(reason.clone());
             event = Some(NewEvent {
                 kind: "source.failed",
@@ -1884,6 +1924,7 @@ impl StorageSource for GithubSource {
             credit: author,
             hidden: Hidden::default(),
             took: started.elapsed(),
+            modified: HashMap::new(),
             seen: GithubSeen {
                 repo,
                 token,
@@ -2081,7 +2122,9 @@ async fn run<S: StorageSource>(
         })
         .collect();
     let bucket = matches!(config.kind, SourceKind::S3);
-    let (mut shown, mut hidden) = shown_names_with_allocations(tree, folder, &recorded, bucket);
+    let sharepoint = matches!(config.kind, SourceKind::SharePoint);
+    let (mut shown, mut hidden) =
+        shown_names_with_allocations(tree, folder, &recorded, bucket, sharepoint);
     shown.extend(
         recorded
             .iter()
@@ -2096,17 +2139,7 @@ async fn run<S: StorageSource>(
             }),
     );
     shown.sort_by(|left, right| left.path.cmp(&right.path));
-    hidden.symlinks = hidden.symlinks.saturating_add(refused.symlinks);
-    hidden.submodules = hidden.submodules.saturating_add(refused.submodules);
-    hidden.policy = hidden.policy.saturating_add(refused.policy);
-    hidden.too_big = hidden.too_big.saturating_add(refused.too_big);
-    hidden.unnameable = hidden.unnameable.saturating_add(refused.unnameable);
-    hidden.renamed = hidden.renamed.saturating_add(refused.renamed);
-    hidden.system = hidden.system.saturating_add(refused.system);
-    hidden.offline = hidden.offline.saturating_add(refused.offline);
-    hidden.too_long = hidden.too_long.saturating_add(refused.too_long);
-    hidden.unreadable = hidden.unreadable.saturating_add(refused.unreadable);
-    hidden.archived = hidden.archived.saturating_add(refused.archived);
+    hidden.add(&refused);
 
     let files = shown.iter().filter(|e| !e.dir).count();
     let bytes =
@@ -2255,6 +2288,7 @@ async fn run<S: StorageSource>(
         &lost,
         plan,
         &fetched,
+        &listing.modified,
         source.content(),
         config.kind,
         now,
@@ -2726,6 +2760,8 @@ struct Applying<'a> {
     /// Every node recorded as an item when the sync started.
     tracked: HashSet<NodeId>,
     fetched: &'a HashMap<String, Held>,
+    /// The modified time of each file whose tag carries none, by its identity in the store.
+    modified: &'a HashMap<String, i64>,
 }
 
 /// Applies `plan` in `library` for `user`, with the bytes `fetched` (blob id to stored
@@ -2749,6 +2785,7 @@ async fn apply(
     lost: &[NodeId],
     mut plan: Plan,
     fetched: &HashMap<String, Held>,
+    modified: &HashMap<String, i64>,
     mode: ContentMode,
     kind: SourceKind,
     now: OffsetDateTime,
@@ -2818,6 +2855,7 @@ async fn apply(
             .collect(),
         tracked: known.iter().map(|item| item.node).collect(),
         fetched,
+        modified,
     };
     let mut counts = Counts::default();
     let mut applied_operations = 0_usize;
@@ -3050,7 +3088,24 @@ fn temporary_name(name: &str) -> String {
     tree::fit(stem, extension, &suffix)
 }
 
-fn external_mtime(entry: &Entry, kind: SourceKind) -> Result<i64, SyncError> {
+/// The modified time of the external file `entry`: from its tag, or for a SharePoint file
+/// whose tag names its content, from `modified` by its identity.
+fn external_mtime(
+    entry: &Entry,
+    kind: SourceKind,
+    modified: &HashMap<String, i64>,
+) -> Result<i64, SyncError> {
+    if kind == SourceKind::SharePoint {
+        let known = entry
+            .remote_id
+            .as_deref()
+            .and_then(|id| modified.get(id))
+            .copied();
+        return match (graph_tag_parts(&entry.sha, entry.size), known) {
+            (Some(_), Some(ns)) | (Some(GraphTag::Modified(ns)), None) => Ok(ns),
+            _ => Err(failed("A SharePoint file had an invalid change tag.")),
+        };
+    }
     external_tag_parts(&entry.sha, entry.size)
         .map(|parts| parts.mtime_ns)
         .ok_or_else(|| {
@@ -3181,7 +3236,7 @@ impl Applying<'_> {
             let mtime_ns = if entry.dir {
                 0
             } else {
-                external_mtime(entry, self.kind)?
+                external_mtime(entry, self.kind, self.modified)?
             };
             batch.push(tree::ExternalNodeCreate {
                 id,
@@ -3224,6 +3279,11 @@ impl Applying<'_> {
                 if self.kind == SourceKind::S3 {
                     eprintln!("sharecraft-server: sync could not add a batch of S3 items: {e:?}");
                     failed("A batch of S3 items could not be added, so the sync stopped.")
+                } else if self.kind == SourceKind::SharePoint {
+                    eprintln!(
+                        "sharecraft-server: sync could not add a batch of SharePoint items: {e:?}"
+                    );
+                    failed("A batch of SharePoint items could not be added, so the sync stopped.")
                 } else {
                     eprintln!("sharecraft-server: sync could not add a file-share batch: {e:?}");
                     failed("A batch of file-share items could not be added, so the sync stopped.")
@@ -3264,7 +3324,7 @@ impl Applying<'_> {
     async fn record(&self, node: NodeId, entry: &Entry) -> Result<(), SyncError> {
         let db = self.state.db();
         if matches!(self.mode, ContentMode::External) && !entry.dir {
-            let mtime_ns = external_mtime(entry, self.kind)?;
+            let mtime_ns = external_mtime(entry, self.kind, self.modified)?;
             return db
                 .record_external_item(
                     self.library,
@@ -3447,13 +3507,15 @@ impl Applying<'_> {
 
     /// Frees the name of the gone folder `item`, which is now at `now_at`, for something new:
     /// a temporary name, and its record under that name so the record does not hold the path
-    /// either. It goes to the bin with the other gone folders after the moves.
+    /// either; nor its identity, which an addition may hold now. It goes to the bin with the
+    /// other gone folders after the moves.
     async fn park(&self, item: &SourceItem, now_at: &str) -> Result<(), SyncError> {
         let name = self.vacate(item).await?;
         let parked = join(parent_path(now_at), &name);
         let parked = SourceItem {
             path: parked.clone(),
             repository_path: parked,
+            remote_id: None,
             ..item.clone()
         };
         self.state
@@ -4213,6 +4275,7 @@ mod tests {
             "",
             &[],
             true,
+            false,
         );
         assert_eq!(paths(&shown), ["a", "a (1)", "a/b.md"]);
         let folder = shown.iter().find(|e| e.path == "a").unwrap();
@@ -4235,6 +4298,7 @@ mod tests {
                 "",
                 &[],
                 bucket,
+                false,
             );
             assert_eq!(
                 paths(&shown),
@@ -4258,11 +4322,30 @@ mod tests {
                 tree("kept.md", EntryKind::File, "s1"),
             ]
         };
-        let (shown, _) = shown_names_with_allocations(entries(), "", &[], true);
+        let (shown, _) = shown_names_with_allocations(entries(), "", &[], true, false);
         assert_eq!(paths(&shown), ["empty", "empty/inner", "kept.md"]);
         assert!(shown.iter().filter(|e| e.path != "kept.md").all(|e| e.dir));
         let (shown, _) = shown_names(entries(), "");
         assert_eq!(paths(&shown), ["kept.md"]);
+    }
+
+    #[test]
+    fn a_sharepoint_folder_listed_alone_is_shown_without_a_bucket_slash() {
+        let mut entries = vec![
+            tree("empty", EntryKind::Dir, ""),
+            tree("empty/inner", EntryKind::Dir, ""),
+            tree("bad./x", EntryKind::Dir, ""),
+            tree("kept.md", EntryKind::File, "s1"),
+        ];
+        for (at, entry) in entries.iter_mut().enumerate() {
+            entry.remote_id = Some(format!("id{at}"));
+        }
+        let (shown, _) = shown_names_with_allocations(entries, "", &[], false, true);
+        assert_eq!(paths(&shown), ["empty", "empty/inner", "kept.md"]);
+        let inner = shown.iter().find(|e| e.path == "empty/inner").unwrap();
+        assert!(inner.dir);
+        assert_eq!(inner.repository_path, "empty/inner");
+        assert_eq!(inner.remote_id.as_deref(), Some("id1"));
     }
 
     #[test]
@@ -4283,6 +4366,7 @@ mod tests {
             "",
             &recorded,
             true,
+            false,
         );
         assert_eq!(paths(&shown), ["a", "a (2)", "a (2)/b.md"]);
         let file = shown.iter().find(|e| e.path == "a").unwrap();

@@ -56,8 +56,9 @@ pub use explorer::{
     is_explorer_cursor,
 };
 pub use graph_sources::{
-    GRAPH_WITHDRAWN, GraphItem, GraphKind, GraphLibrary, GraphState, GraphTenant,
+    GRAPH_WITHDRAWN, GraphItem, GraphKind, GraphLibrary, GraphState, GraphTag, GraphTenant,
     MAX_GRAPH_LIBRARIES, MAX_GRAPH_TENANTS, NewGraphLibrary, NewGraphState, NewGraphTenant,
+    graph_tag, graph_tag_parts,
 };
 pub use groups::{Group, SiteGroup};
 pub use libraries::{

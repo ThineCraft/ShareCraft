@@ -325,6 +325,7 @@ impl StorageSource for S3Source {
             credit: None,
             hidden: listed.hidden,
             took: listed.took,
+            modified: HashMap::new(),
             seen: (),
         })))
     }

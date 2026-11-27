@@ -62,6 +62,9 @@ pub(crate) struct Listing<S> {
     pub hidden: Hidden,
     #[allow(dead_code)]
     pub took: Duration,
+    /// The modified time, in nanoseconds, of each file whose tag does not carry one, by the
+    /// identity the store gives it (a SharePoint file's tag names its content only).
+    pub modified: HashMap<String, i64>,
     pub seen: S,
 }
 

@@ -175,6 +175,44 @@ pub struct GraphItem {
     pub modified_by: Option<String>,
 }
 
+/// The change tag of a SharePoint file: `q{size}-{quickXorHash}`, or `m{size}-{mtime_ns}` when
+/// SharePoint has no hash for it yet. Never the eTag (which changes on a rename) or the cTag.
+#[must_use]
+pub fn graph_tag(item: &GraphItem) -> String {
+    match &item.quick_xor {
+        Some(hash) => format!("q{}-{hash}", item.size),
+        None => format!("m{}-{}", item.size, item.mtime_ns.unwrap_or(0)),
+    }
+}
+
+/// What a SharePoint change tag says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphTag {
+    /// The content's QuickXorHash.
+    Quick(String),
+    /// The modified time, in nanoseconds, of a file with no hash yet.
+    Modified(i64),
+}
+
+/// Reads a SharePoint change tag (see [`graph_tag`]) for a file of `size` bytes; `None` when it
+/// is not one.
+#[must_use]
+pub fn graph_tag_parts(tag: &str, size: u64) -> Option<GraphTag> {
+    let size = size.to_string();
+    if let Some(hash) = tag
+        .strip_prefix('q')
+        .and_then(|rest| rest.strip_prefix(size.as_str()))
+        .and_then(|rest| rest.strip_prefix('-'))
+    {
+        return (!hash.is_empty()).then(|| GraphTag::Quick(hash.to_owned()));
+    }
+    tag.strip_prefix('m')
+        .and_then(|rest| rest.strip_prefix(size.as_str()))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|ns| ns.parse().ok())
+        .map(GraphTag::Modified)
+}
+
 /// Maps a refused write to the answer for its constraint.
 fn refused(error: sqlx::Error) -> AccessError {
     let code = match &error {
@@ -681,5 +719,57 @@ impl Db {
             .map(item_from_row)
             .collect::<Result<_, sqlx::Error>>()
             .map_err(DbError::from)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::*;
+
+    fn file(quick_xor: Option<&str>, mtime_ns: Option<i64>) -> GraphItem {
+        GraphItem {
+            id: "01A".into(),
+            parent_id: Some("01R".into()),
+            name: "a.txt".into(),
+            kind: GraphKind::File,
+            size: 12,
+            etag: Some("\"{01A},3\"".into()),
+            quick_xor: quick_xor.map(str::to_owned),
+            mtime_ns,
+            is_root: false,
+            deleted: false,
+            own_permissions: false,
+            flagged: false,
+            checked_out_by: None,
+            modified_by: None,
+        }
+    }
+
+    #[test]
+    fn a_tag_names_the_content_or_else_the_time_never_the_etag() {
+        let hashed = graph_tag(&file(Some("aGFzaA+/=="), Some(5)));
+        assert_eq!(hashed, "q12-aGFzaA+/==");
+        assert_eq!(
+            graph_tag_parts(&hashed, 12),
+            Some(GraphTag::Quick("aGFzaA+/==".into()))
+        );
+        let timed = graph_tag(&file(None, Some(1_700_000_000_000_000_000)));
+        assert_eq!(timed, "m12-1700000000000000000");
+        assert_eq!(
+            graph_tag_parts(&timed, 12),
+            Some(GraphTag::Modified(1_700_000_000_000_000_000))
+        );
+        assert_eq!(graph_tag(&file(None, None)), "m12-0");
+        // Another size, another kind of tag, or nothing after the size: not a SharePoint tag.
+        assert_eq!(graph_tag_parts(&hashed, 13), None);
+        assert_eq!(graph_tag_parts("x12-5", 12), None);
+        assert_eq!(graph_tag_parts("q12-", 12), None);
+        assert_eq!(graph_tag_parts("m12-soon", 12), None);
     }
 }

@@ -587,9 +587,9 @@ impl Unavailable {
 pub struct ExternalItem {
     pub library: NodeId,
     pub node: NodeId,
-    /// The kind of source that holds it: a file share or S3.
+    /// The kind of source that holds it: a file share, S3 or SharePoint.
     pub kind: SourceKind,
-    /// The stored location text of the source.
+    /// The stored location text of the source; empty for SharePoint, which has none.
     pub location: String,
     pub repository_path: String,
     pub size: u64,
@@ -600,6 +600,8 @@ pub struct ExternalItem {
     pub unavailable: Option<Unavailable>,
     /// The object version the item was last read at, where the store keeps versions.
     pub version: Option<String>,
+    /// The identity the store gives the item (a SharePoint driveItem id).
+    pub remote_id: Option<String>,
 }
 
 /// The compact change-detection tag stored in `source_items.blob_sha`.
@@ -1914,14 +1916,16 @@ impl Db {
         Ok(())
     }
 
-    /// The external metadata for a live share-backed document.
+    /// The external metadata for a live document of a file share, a bucket or a SharePoint
+    /// library.
     pub async fn external_item(&self, node: NodeId) -> Result<Option<ExternalItem>, DbError> {
         let row = sqlx::query(
-            "select i.library_id, i.node_id, s.kind, s.location, i.repository_path, i.size, \
-                    i.blob_sha, i.revision, i.content_sha256, i.unavailable, i.version_id \
+            "select i.library_id, i.node_id, s.kind, coalesce(s.location, '') as location, \
+                    i.repository_path, i.size, i.blob_sha, i.revision, i.content_sha256, \
+                    i.unavailable, i.version_id, i.remote_id, i.modified_at \
              from source_items i \
              join library_sources s on s.library_id = i.library_id \
-                  and s.kind in ('share', 's3') \
+                  and s.kind in ('share', 's3', 'sharepoint') \
              join nodes n on n.id = i.node_id \
              where i.node_id = $1 and n.kind = 'document' and n.deleted_at is null",
         )
@@ -1933,18 +1937,33 @@ impl Db {
             let size = u64::try_from(size).map_err(|error| sqlx::Error::Decode(error.into()))?;
             let tag: String = row.try_get("blob_sha")?;
             let kind: String = row.try_get("kind")?;
+            let kind = SourceKind::parse(&kind).ok_or_else(|| decode("source kind", &kind))?;
             let sha: Option<String> = row.try_get("content_sha256")?;
             let unavailable: Option<String> = row.try_get("unavailable")?;
-            let parts =
-                external_tag_parts(&tag, size).ok_or_else(|| decode("external tag", &tag))?;
+            let mtime_ns = if kind == SourceKind::SharePoint {
+                // A SharePoint tag names the content, not the time: the time is the item's
+                // own, as recorded with it.
+                let modified: Option<OffsetDateTime> = row.try_get("modified_at")?;
+                match crate::graph_sources::graph_tag_parts(&tag, size) {
+                    Some(crate::graph_sources::GraphTag::Modified(ns)) => ns,
+                    Some(crate::graph_sources::GraphTag::Quick(_)) => modified
+                        .map(|at| i64::try_from(at.unix_timestamp_nanos()).unwrap_or(0))
+                        .unwrap_or(0),
+                    None => return Err(decode("SharePoint tag", &tag)),
+                }
+            } else {
+                external_tag_parts(&tag, size)
+                    .ok_or_else(|| decode("external tag", &tag))?
+                    .mtime_ns
+            };
             Ok::<_, sqlx::Error>(ExternalItem {
                 library: NodeId(row.try_get("library_id")?),
                 node: NodeId(row.try_get("node_id")?),
-                kind: SourceKind::parse(&kind).ok_or_else(|| decode("source kind", &kind))?,
+                kind,
                 location: row.try_get("location")?,
                 repository_path: row.try_get("repository_path")?,
                 size,
-                mtime_ns: parts.mtime_ns,
+                mtime_ns,
                 tag,
                 version: row.try_get("version_id")?,
                 revision: row.try_get("revision")?,
@@ -1956,6 +1975,7 @@ impl Db {
                             .ok_or_else(|| decode("external unavailability", word))
                     })
                     .transpose()?,
+                remote_id: row.try_get("remote_id")?,
             })
         })
         .transpose()
@@ -2093,6 +2113,18 @@ impl Db {
         .fetch_all(self.pool())
         .await?;
         Ok(missing.into_iter().map(NodeId).collect())
+    }
+
+    /// Whether an item of `library` is noted missing and waits out its grace: the library
+    /// still shows something its store no longer holds.
+    pub async fn source_missing_any(&self, library: NodeId) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            "select exists (select 1 from source_items \
+                            where library_id = $1 and missing_since is not null)",
+        )
+        .bind(library.0)
+        .fetch_one(self.pool())
+        .await?)
     }
 
     /// Clears the missing marker from every tracked item except `still_missing`.

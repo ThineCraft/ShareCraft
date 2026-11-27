@@ -102,6 +102,8 @@ pub enum Spell {
     Next(u32),
     /// For this long.
     For(Duration),
+    /// For `then` requests, once `pass` more have been answered as usual.
+    After { pass: u32, then: u32 },
 }
 
 /// What an item's own request (`GET /drives/{d}/items/{i}`) answers instead of the item.
@@ -190,6 +192,8 @@ struct Site {
 enum Remaining {
     Requests(u32),
     Until(Instant),
+    /// Requests still let through, then requests throttled.
+    After(u32, u32),
 }
 
 struct Throttle {
@@ -668,6 +672,7 @@ impl FakeGraph {
             remaining: match spell {
                 Spell::Next(n) => Remaining::Requests(n),
                 Spell::For(time) => Remaining::Until(Instant::now() + time),
+                Spell::After { pass, then } => Remaining::After(pass, then),
             },
         });
     }
@@ -1128,6 +1133,18 @@ fn throttled(st: &mut State) -> Option<Response> {
             }
         }
         Remaining::Until(end) => Instant::now() < *end,
+        Remaining::After(pass, left) => {
+            if *pass > 0 {
+                *pass -= 1;
+                return None;
+            }
+            if *left == 0 {
+                false
+            } else {
+                *left -= 1;
+                true
+            }
+        }
     };
     if !active {
         st.throttle = None;
