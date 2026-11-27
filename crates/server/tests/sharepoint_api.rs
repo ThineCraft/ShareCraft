@@ -831,3 +831,120 @@ async fn disconnect_keeps_items() {
     let again = env.connected("Team files again", None).await;
     assert_ne!(again, library);
 }
+
+#[tokio::test]
+async fn connecting_overlapping_folders_at_once_lets_only_one_in() {
+    let env = Env::new().await;
+    // Pairs of a folder and a folder inside it, each pair asked for at the same moment.
+    let mut names = Vec::new();
+    for pair in 0..6 {
+        let parent = env.folder(&env.root, &format!("Parent{pair}"));
+        env.folder(&parent, &format!("Child{pair}"));
+        names.push((format!("Parent {pair}"), format!("Parent{pair}")));
+        names.push((format!("Child {pair}"), format!("Parent{pair}/Child{pair}")));
+    }
+    let asks: Vec<_> = names
+        .iter()
+        .map(|(name, folder)| env.connect(name, Some(folder)))
+        .collect();
+    let answers = futures_util::future::join_all(asks).await;
+    for pair in answers.chunks(2) {
+        let made = pair
+            .iter()
+            .filter(|(status, _)| *status == StatusCode::CREATED)
+            .count();
+        let refused = pair
+            .iter()
+            .filter(|(status, answer)| {
+                *status == StatusCode::CONFLICT && answer["error"] == "source_exists"
+            })
+            .count();
+        assert_eq!((made, refused), (1, 1), "{pair:?}");
+    }
+    assert_eq!(sharepoint_libraries(&env).await, 6);
+}
+
+#[tokio::test]
+async fn changing_show_restricted_keeps_a_rate_limit() {
+    let env = Env::new().await;
+    env.file(&env.root, "a.txt", b"a");
+    let library = env.connected("Team files", None).await;
+    env.sync(library, 0).await.unwrap();
+    let until = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    env.server
+        .records_db()
+        .rate_limit_source(library, until, "SharePoint asked ShareCraft to wait.", None)
+        .await
+        .unwrap();
+
+    let (status, answer) = env
+        .call(
+            &env.admin,
+            Method::PATCH,
+            &source_route(library),
+            Some(json!({ "show_restricted": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    // The wait SharePoint asked for stands; the generation moved, so what is read next is read
+    // afresh.
+    let status = env.status(library).await;
+    assert_eq!(status.state, SourceState::RateLimited);
+    assert_eq!(
+        status.retry_at.map(|at| at.unix_timestamp()),
+        Some(until.unix_timestamp())
+    );
+    assert!(status.last_error.is_some());
+    // The change itself is made, and the library is read afresh when the wait is over.
+    let graph = env
+        .server
+        .records_db()
+        .graph_state(library)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(graph.show_restricted);
+    assert!(status.next_check_at.is_none());
+}
+
+#[tokio::test]
+async fn a_library_on_the_home_site_does_not_show_the_host_name() {
+    let env = Env::new().await;
+    env.file(&env.root, "a.txt", b"a");
+    let library = env.connected("Team files", None).await;
+    env.sync(library, 0).await.unwrap();
+    sqlx::query("update graph_libraries set web_url = $1 where id = $2")
+        .bind("https://fake.sharepoint.com/Shared%20Documents")
+        .bind(env.approval)
+        .execute(env.server.records_db().test_pool())
+        .await
+        .unwrap();
+    env.server
+        .records_db()
+        .set_node_access(
+            env.admin.id,
+            library,
+            Principal::User(env.viewer.id),
+            Some("viewer"),
+        )
+        .await
+        .unwrap();
+
+    let (status, answer) = env
+        .call(&env.viewer, Method::GET, &source_route(library), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["web_url"], Value::Null);
+    assert_eq!(answer["site"], "Home site");
+    assert!(!answer.to_string().contains("sharepoint.com"), "{answer}");
+    // The people who may see the address see the same plain name.
+    let (_, answer) = env
+        .call(&env.admin, Method::GET, &source_route(library), None)
+        .await;
+    assert_eq!(answer["site"], "Home site");
+    assert_eq!(
+        answer["web_url"],
+        "https://fake.sharepoint.com/Shared%20Documents"
+    );
+}

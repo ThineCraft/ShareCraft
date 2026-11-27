@@ -957,6 +957,19 @@ async fn folder_chain(
     Ok(chain)
 }
 
+/// One lock for each approval, kept for as long as the process lives (an approval is a few
+/// bytes; there are at most 50).
+fn connect_lock(approval: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(locks.entry(approval).or_default())
+}
+
 /// Whether the new connection to `folder` (the folder's chain of ids, or `None` for the whole
 /// library) is in, around or the same as a connection already made through `approval`.
 async fn overlaps_connection(
@@ -1095,6 +1108,9 @@ pub(crate) async fn connect_sharepoint(
         ),
         None => None,
     };
+    // Two connections of folders in or around each other, asked for at the same moment, must
+    // not both pass: the one that checks second waits until the first has connected.
+    let connecting = connect_lock(approved.id).lock_owned().await;
     if overlaps_connection(
         &state,
         &graph,
@@ -1113,6 +1129,8 @@ pub(crate) async fn connect_sharepoint(
         let state = state.clone();
         let actor = actor.clone();
         to_completion(async move {
+            // Held until the connection is recorded (or has failed).
+            let _connecting = connecting;
             tree::create_library(&state, &actor, site, library, &name, kind).await?;
             if let Err(error) = state
                 .db()
@@ -1168,8 +1186,11 @@ pub(crate) async fn connect_sharepoint(
         .into_response())
 }
 
+/// What a library on the home site (an address with no `/sites/{name}`) is said to be in.
+const HOME_SITE: &str = "Home site";
+
 /// The name of the site a SharePoint address is in: `team` for
-/// `https://contoso.sharepoint.com/sites/team/Documents`, else the host.
+/// `https://contoso.sharepoint.com/sites/team/Documents`, else a plain name: never the host.
 fn site_of(web_url: &str) -> String {
     let Ok(url) = reqwest::Url::parse(web_url) else {
         return String::new();
@@ -1189,7 +1210,9 @@ fn site_of(web_url: &str) -> String {
         {
             name.clone()
         }
-        _ => url.host_str().unwrap_or_default().to_owned(),
+        // The host would show viewers the organisation's name, which hiding the address is
+        // meant to keep from them.
+        _ => HOME_SITE.to_owned(),
     }
 }
 
@@ -1312,18 +1335,11 @@ async fn change_sharepoint(
                 .map_err(|e| ApiError::unavailable(&e))?;
             // The change moved the generation on, so a sync under way records nothing of its
             // result. Shown items change with `show_restricted`, so the library is due again
-            // as a whole (a read that found nothing new would answer unchanged).
-            if show.is_some() {
-                db.requeue_source(library, None).await
-            } else {
-                db.requeue_source_preserving_rate_limit(
-                    library,
-                    None,
-                    time::OffsetDateTime::now_utc(),
-                )
+            // as a whole (a read that found nothing new would answer unchanged). A wait
+            // SharePoint asked for stands: asking sooner would only be refused again.
+            db.requeue_source_preserving_rate_limit(library, None, time::OffsetDateTime::now_utc())
                 .await
-            }
-            .map_err(|e| ApiError::unavailable(&e))?;
+                .map_err(|e| ApiError::unavailable(&e))?;
             emit(
                 &state,
                 "source.changed",
