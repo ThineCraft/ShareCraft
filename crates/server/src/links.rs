@@ -388,6 +388,8 @@ pub async fn sweep_once(state: &AppState, now: OffsetDateTime) -> usize {
     {
         eprintln!("sharecraft-server: old Microsoft sign-in runs could not be forgotten: {e}");
     }
+    // Client secrets that a sign-in run made and stopped before anything held them.
+    crate::api::graph_signin::forget_stray_secrets(state, now).await;
     crate::blobs::settle_stale_claims(state, now).await;
     crate::api::uploads::sweep_uploads(state, now).await;
     crate::tree::purge_due(state, now).await;

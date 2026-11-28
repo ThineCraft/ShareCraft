@@ -418,6 +418,8 @@ async fn setup_end_to_end() {
         "Connected to Fake Org. ShareCraft signed in as its own app. Approve a library next."
     );
     assert_eq!(run["can_continue"], false);
+    assert_eq!(run["outcome"], "complete");
+    assert_eq!(run["library_approved"], false);
     assert!(
         run["steps"]
             .as_array()
@@ -744,11 +746,9 @@ async fn connection_saved_meanwhile_removes_the_new_secret() {
     assert_eq!(run["state"], "failed", "{run}");
     assert_eq!(run["reason"], "connection_not_saved");
     assert_eq!(run["can_continue"], true);
+    // Continue is refused for this, so the sentence does not offer it.
     assert!(
-        run["message"]
-            .as_str()
-            .unwrap()
-            .contains("Choose Continue setup"),
+        !run["message"].as_str().unwrap().contains("Continue setup"),
         "{run}"
     );
     let apps = env.made_apps();
@@ -793,6 +793,8 @@ async fn setup_with_first_library_grants_and_approves() {
         run["message"],
         "Connected to Fake Org. ShareCraft signed in as its own app. The library is approved."
     );
+    assert_eq!(run["library_approved"], true);
+    assert_eq!(run["outcome"], "complete");
     let asked = env.fake.scopes_asked();
     assert_eq!(asked.len(), 1);
     for scope in [
@@ -847,6 +849,8 @@ async fn first_library_waits_for_the_grant_to_take_effect() {
             .unwrap()
             .contains("The library is approved.")
     );
+    assert_eq!(run["library_approved"], true);
+    assert_eq!(run["outcome"], "complete");
     assert_eq!(env.count("select count(*) from graph_libraries").await, 1);
 
     // Beyond it: granted, not approved.
@@ -861,31 +865,67 @@ async fn first_library_waits_for_the_grant_to_take_effect() {
         ),
         "{run}"
     );
+    assert_eq!(run["library_approved"], false);
+    assert_eq!(run["outcome"], "partial");
     assert_eq!(env.count("select count(*) from graph_libraries").await, 0);
 }
 
 #[tokio::test]
-async fn site_not_found_and_not_a_member_end_the_run() {
+async fn a_library_that_cannot_be_granted_does_not_fail_the_setup() {
     let env = Env::new().await;
     let mut body = env.body();
     body["library"] = json!("https://fake.sharepoint.com/sites/nowhere/Documents");
     let run = env.run(body).await;
-    assert_eq!(run["state"], "failed", "{run}");
-    assert_eq!(run["reason"], "site_not_found");
-    assert_eq!(run["message"], "SharePoint could not find that site.");
-    assert_eq!(run["can_continue"], true);
+    assert_eq!(run["state"], "done", "{run}");
+    assert_eq!(run["outcome"], "partial");
+    assert_eq!(run["library_approved"], false);
+    assert_eq!(run["can_continue"], false);
+    assert_eq!(
+        run["message"],
+        "Connected to Fake Org. ShareCraft signed in as its own app. ShareCraft could not approve \
+         the library. SharePoint could not find that site. Choose Approve library below. If \
+         SharePoint says ShareCraft has no access yet, choose Grant access."
+    );
+    // The connection is saved and proved, and step 8 ran.
+    let tenant = env
+        .tenant(run["connection"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert!(!tenant.check_pending);
+    assert_eq!(run["check_pending"], false);
+    assert_eq!(env.count("select count(*) from graph_libraries").await, 0);
+    assert!(
+        run["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|step| step["state"] == "done"),
+        "{run}"
+    );
 
+    // Not a member of the site: the same.
     let env = Env::new().await;
     env.fake.add_drive("team", "Documents").unwrap();
     env.fake.fail_directory(DirStep::GrantSite, 403, 1);
     let mut body = env.body();
     body["library"] = json!(LIBRARY);
     let run = env.run(body).await;
-    assert_eq!(run["state"], "failed", "{run}");
+    assert_eq!(run["state"], "done", "{run}");
+    assert_eq!(run["outcome"], "partial");
+    assert_eq!(run["library_approved"], false);
     assert_eq!(
         run["message"],
-        "Microsoft 365 did not let this account grant access to the site. That needs a SharePoint Administrator who is also a member of the site."
+        "Connected to Fake Org. ShareCraft signed in as its own app. ShareCraft could not approve \
+         the library. Microsoft 365 did not let this account grant access to the site. That \
+         needs a SharePoint Administrator who is also a member of the site. Choose Approve \
+         library below. If SharePoint says ShareCraft has no access yet, choose Grant access."
     );
+    let tenant = env
+        .tenant(run["connection"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert!(!tenant.check_pending);
+    assert_eq!(env.count("select count(*) from graph_libraries").await, 0);
 }
 
 #[tokio::test]
@@ -1244,11 +1284,84 @@ async fn cancel_works_without_its_task() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Begins a run in the database with no task behind it, as a restart leaves one.
+async fn orphan_run(env: &Env, purpose: SigninPurpose) -> String {
+    let run = Uuid::new_v4();
+    env.server
+        .records_db()
+        .begin_signin_run(
+            &NewSigninRun {
+                id: run,
+                purpose,
+                started_by: env.admin.id,
+                host: ADDRESS.to_owned(),
+                connection: Uuid::new_v4(),
+                name: "Orphan".to_owned(),
+                library_address: None,
+                continued_from: None,
+            },
+            OffsetDateTime::now_utc() - time::Duration::minutes(30),
+        )
+        .await
+        .unwrap();
+    run.to_string()
+}
+
+#[tokio::test]
+async fn a_run_that_keeps_recording_is_not_stale_however_old_it_is() {
+    let env = Env::new().await;
+    // A live run: its task records the wait every poll, so its heartbeat is recent.
+    let (_, first) = env.start(env.body()).await;
+    let first_run = first["run"].as_str().unwrap().to_owned();
+    sqlx::query("update graph_signin_runs set started_at = now() - interval '40 minutes'")
+        .execute(env.server.records_db().test_pool())
+        .await
+        .unwrap();
+    let (_, shown) = env.status(&first_run).await;
+    assert_eq!(shown["state"], "waiting", "{shown}");
+    let (_, summary) = env
+        .call(Method::GET, "/api/settings/microsoft365", None)
+        .await;
+    assert_eq!(
+        summary["active_run"]["run"],
+        first_run.as_str(),
+        "{summary}"
+    );
+    let (status, answer) = env.start(env.body()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"], "signin_busy");
+    assert_eq!(
+        env.count("select count(*) from graph_signin_runs where reason = 'stopped'")
+            .await,
+        0
+    );
+
+    // A run with no task goes quiet and is stale after the stale time; a grant says to start
+    // again, because only a setup can be continued.
+    let (_, answer) = env.cancel(&first_run).await;
+    assert_eq!(answer["cancelled"], true);
+    let grant = orphan_run(&env, SigninPurpose::Grant).await;
+    env.set_timing(SigninTiming {
+        stale_after: Duration::from_millis(100),
+        ..quick()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, old) = env.status(&grant).await;
+    assert_eq!(old["state"], "failed", "{old}");
+    assert_eq!(old["reason"], "stopped");
+    assert_eq!(
+        old["message"],
+        "The sign-in stopped part way, perhaps because ShareCraft restarted. Start again."
+    );
+    assert_eq!(old["can_continue"], false);
+}
+
 #[tokio::test]
 async fn stale_run_does_not_block_a_new_one() {
     let env = Env::new().await;
-    let (_, first) = env.start(env.body()).await;
-    let first_run = first["run"].as_str().unwrap().to_owned();
+    // A run whose task is gone: nothing records for it any more.
+    let first_run = orphan_run(&env, SigninPurpose::Setup).await;
     // Busy at first.
     let (status, answer) = env.start(env.body()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
@@ -1561,8 +1674,39 @@ async fn settings_answer_has_the_new_fields() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["set_up_by"], "manual");
     assert_eq!(answer["check_pending"], false);
+    // Renew secret is for connections ShareCraft set up, so a hand-made one is not told to use it.
+    let by_hand = format!(
+        "The client secret stops working on {soon}. Make a new one in Microsoft Entra and set it here before then."
+    );
+    assert_eq!(answer["secret_warning"], by_hand.as_str());
+    let (_, shown) = env
+        .call(Method::GET, "/api/settings/microsoft365", None)
+        .await;
+    let hand_made = shown["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "By hand")
+        .unwrap();
+    assert_eq!(hand_made["secret_warning"], by_hand.as_str());
+
+    // A connection the sign-in made is.
+    sqlx::query("update graph_tenants set secret_expires = $1 where set_up_by = 'signin'")
+        .bind(soon)
+        .execute(env.server.records_db().test_pool())
+        .await
+        .unwrap();
+    let (_, shown) = env
+        .call(Method::GET, "/api/settings/microsoft365", None)
+        .await;
+    let made = shown["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["set_up_by"] == "signin")
+        .unwrap();
     assert_eq!(
-        answer["secret_warning"],
+        made["secret_warning"],
         format!(
             "The client secret stops working on {soon}. Choose Renew secret, or make a new one in Microsoft Entra and set it here."
         )
@@ -1597,6 +1741,117 @@ async fn old_runs_are_swept() {
     assert_eq!(env.count("select count(*) from graph_signin_runs").await, 1);
     server::sweep_once(&state, now + time::Duration::days(31)).await;
     assert_eq!(env.count("select count(*) from graph_signin_runs").await, 0);
+}
+
+#[tokio::test]
+async fn a_stopped_runs_secret_is_forgotten_and_named() {
+    const KEY: &str = "12345678-1234-4234-8234-123456789abc";
+    const VALUE: &[u8] = b"stray-client-secret-value-9931";
+    let env = Env::new().await;
+    let state = env.server.app_state().await;
+    let db = env.server.records_db();
+    let run: Uuid = orphan_run(&env, SigninPurpose::Renew)
+        .await
+        .parse()
+        .unwrap();
+    let connection = db.signin_run(run).await.unwrap().unwrap().connection;
+    let secret = state
+        .secret_store()
+        .put(state.db(), VALUE, &secret_context(connection))
+        .await
+        .unwrap();
+    db.set_signin_ids(
+        run,
+        &records::SigninIds {
+            new_key_id: Some(KEY.to_owned()),
+            new_secret: Some(secret),
+            ..records::SigninIds::default()
+        },
+    )
+    .await
+    .unwrap();
+    const LEFT: &str = "select count(*) from events where kind = 'graph_setup.secret_left'";
+
+    // The run is live as far as anyone can tell, so nothing is touched.
+    let now = OffsetDateTime::now_utc();
+    server::sweep_once(&state, now).await;
+    assert_eq!(env.count("select count(*) from secrets").await, 1);
+    assert_eq!(env.count(LEFT).await, 0);
+
+    // Once it has been quiet for the stale time, the sealed secret is forgotten and the key named.
+    server::sweep_once(&state, now + time::Duration::hours(1)).await;
+    assert_eq!(env.count("select count(*) from secrets").await, 0);
+    assert_eq!(env.count(LEFT).await, 1);
+    let events = env.events().await;
+    let (_, detail) = events
+        .iter()
+        .find(|(kind, _)| kind == "graph_setup.secret_left")
+        .unwrap();
+    assert_eq!(detail["key_id"], KEY);
+    assert!(!detail.to_string().contains("stray-client-secret"));
+    // Once only.
+    server::sweep_once(&state, now + time::Duration::hours(2)).await;
+    assert_eq!(env.count(LEFT).await, 1);
+    assert!(
+        db.signin_run(run)
+            .await
+            .unwrap()
+            .unwrap()
+            .new_secret
+            .is_none(),
+        "the run no longer points at the secret"
+    );
+}
+
+#[tokio::test]
+async fn starting_a_run_forgets_the_secret_of_one_that_stopped() {
+    const KEY: &str = "12345678-1234-4234-8234-123456789abd";
+    let env = Env::new().await;
+    let state = env.server.app_state().await;
+    let db = env.server.records_db();
+    // A setup that stopped after its secret was made, before the connection was saved.
+    let run: Uuid = orphan_run(&env, SigninPurpose::Setup)
+        .await
+        .parse()
+        .unwrap();
+    let connection = db.signin_run(run).await.unwrap().unwrap().connection;
+    let secret = state
+        .secret_store()
+        .put(
+            state.db(),
+            b"made-then-stopped",
+            &secret_context(connection),
+        )
+        .await
+        .unwrap();
+    db.set_signin_ids(
+        run,
+        &records::SigninIds {
+            signed_in_as: Some("admin@fake.onmicrosoft.com".to_owned()),
+            new_key_id: Some(KEY.to_owned()),
+            new_secret: Some(secret),
+            ..records::SigninIds::default()
+        },
+    )
+    .await
+    .unwrap();
+    env.set_timing(SigninTiming {
+        stale_after: Duration::from_millis(100),
+        ..quick()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, started) = env
+        .start(json!({ "purpose": "setup", "continue": run }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    assert_eq!(env.count("select count(*) from secrets").await, 0);
+    let events = env.events().await;
+    let (_, detail) = events
+        .iter()
+        .find(|(kind, _)| kind == "graph_setup.secret_left")
+        .unwrap();
+    assert_eq!(detail["key_id"], KEY);
 }
 
 /// Runs [`signin_leak_scenario`] in a child process of this test binary, so the server's log

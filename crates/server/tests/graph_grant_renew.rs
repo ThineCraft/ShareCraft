@@ -296,6 +296,9 @@ async fn grant_makes_the_grant_and_approves() {
     let run = env.grant(tenant, env.sharepoint_admin()).await;
     assert_eq!(run["state"], "done", "{run}");
     assert_eq!(run["message"], GRANTED);
+    // The page reads these, never the sentence: the flag and the sentence are pinned together.
+    assert_eq!(run["library_approved"], true);
+    assert_eq!(run["outcome"], "complete");
     assert_eq!(run["purpose"], "grant");
     let keys: Vec<&str> = run["steps"]
         .as_array()
@@ -395,6 +398,8 @@ async fn grant_lag_within_and_beyond_bound() {
     let run = env.grant(tenant, env.sharepoint_admin()).await;
     assert_eq!(run["state"], "done", "{run}");
     assert_eq!(run["message"], NOT_LET_IN);
+    assert_eq!(run["library_approved"], false);
+    assert_eq!(run["outcome"], "partial");
     assert_eq!(env.count("select count(*) from graph_libraries").await, 0);
 
     // After the lag ends, approving the library as before works.
@@ -486,6 +491,7 @@ async fn renew_uses_new_and_removes_old() {
         run["message"].as_str().unwrap().starts_with("Renewed."),
         "{run}"
     );
+    assert_eq!(run["outcome"], "complete");
     let keys: Vec<&str> = run["steps"]
         .as_array()
         .unwrap()
@@ -1133,6 +1139,8 @@ async fn renew_without_a_recorded_old_key_leaves_the_old_secret() {
         "The new secret is in use. The old secret you made by hand is still in Microsoft \
          Entra. Delete it there when you are ready."
     );
+    assert_eq!(run["outcome"], "partial");
+    assert_eq!(run["library_approved"], false);
     assert_eq!(
         env.made_apps()[0].passwords.len(),
         2,
@@ -1162,6 +1170,7 @@ async fn a_failed_old_key_removal_names_the_key_in_an_event() {
             .contains("could not remove the old one"),
         "{run}"
     );
+    assert_eq!(run["outcome"], "partial");
     let events: Vec<(Value,)> =
         sqlx::query_as("select detail from events where kind = 'graph_setup.secret_left'")
             .fetch_all(env.server.records_db().test_pool())

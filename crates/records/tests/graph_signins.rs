@@ -11,8 +11,8 @@ use collab_core::ids::UserId;
 use common::user;
 use records::test_support::TestDb;
 use records::{
-    AccessError, NewGraphTenant, NewSigninRun, STOPPED_PART_WAY, SealedRow, SecretId, SetUpBy,
-    SetupIds, SigninIds, SigninPurpose, SigninState,
+    AccessError, NewGraphTenant, NewSigninRun, STOPPED_PART_WAY, STOPPED_START_AGAIN, SealedRow,
+    SecretId, SetUpBy, SetupIds, SigninIds, SigninOutcome, SigninPurpose, SigninState,
 };
 use time::{Date, Duration, Month, OffsetDateTime};
 use uuid::Uuid;
@@ -198,6 +198,190 @@ async fn stale_run_does_not_block_a_new_one() {
     assert_eq!(old.message.as_deref(), Some(STOPPED_PART_WAY));
     assert!(old.finished_at.is_some());
     assert_eq!(db.active_signin_run().await.unwrap().unwrap().id, second.id);
+}
+
+#[tokio::test]
+async fn a_run_that_keeps_recording_is_not_stale_however_old_it_is() {
+    let f = fixture().await;
+    let db = &f.test.db;
+    let first = new_run(&f);
+    db.begin_signin_run(&first, long_ago()).await.unwrap();
+    // Started long ago, but the last step is recent.
+    sqlx::query("update graph_signin_runs set started_at = now() - interval '40 minutes'")
+        .execute(db.test_pool())
+        .await
+        .unwrap();
+    let second = new_run(&f);
+    assert_eq!(
+        db.begin_signin_run(&second, long_ago()).await,
+        Err(AccessError::Exists)
+    );
+    assert_eq!(
+        db.signin_run(first.id).await.unwrap().unwrap().state,
+        SigninState::Waiting
+    );
+    // Silent for 40 minutes: stopped, and a grant says to start again.
+    sqlx::query("update graph_signin_runs set last_step_at = now() - interval '40 minutes'")
+        .execute(db.test_pool())
+        .await
+        .unwrap();
+    db.begin_signin_run(&second, long_ago()).await.unwrap();
+    let old = db.signin_run(first.id).await.unwrap().unwrap();
+    assert_eq!(old.state, SigninState::Failed);
+    assert_eq!(old.message.as_deref(), Some(STOPPED_PART_WAY));
+
+    // Every recorded step and every recorded id is a heartbeat.
+    sqlx::query("update graph_signin_runs set last_step_at = now() - interval '40 minutes'")
+        .execute(db.test_pool())
+        .await
+        .unwrap();
+    let before = db
+        .signin_run(second.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_step_at;
+    db.set_signin_step(second.id, SigninState::Working, "app", None)
+        .await
+        .unwrap();
+    let after_step = db
+        .signin_run(second.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_step_at;
+    assert!(after_step > before + Duration::minutes(30));
+    sqlx::query("update graph_signin_runs set last_step_at = now() - interval '40 minutes'")
+        .execute(db.test_pool())
+        .await
+        .unwrap();
+    db.set_signin_ids(second.id, &SigninIds::default())
+        .await
+        .unwrap();
+    let after_ids = db
+        .signin_run(second.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_step_at;
+    assert!(after_ids > before + Duration::minutes(30));
+}
+
+#[tokio::test]
+async fn a_grant_or_renewal_that_stopped_says_to_start_again() {
+    let f = fixture().await;
+    let db = &f.test.db;
+    let mut grant = new_run(&f);
+    grant.purpose = SigninPurpose::Grant;
+    db.begin_signin_run(&grant, long_ago()).await.unwrap();
+    let next = new_run(&f);
+    db.begin_signin_run(&next, OffsetDateTime::now_utc() + Duration::minutes(1))
+        .await
+        .unwrap();
+    let old = db.signin_run(grant.id).await.unwrap().unwrap();
+    assert_eq!(old.reason.as_deref(), Some("stopped"));
+    assert_eq!(old.message.as_deref(), Some(STOPPED_START_AGAIN));
+    assert!(!STOPPED_START_AGAIN.contains("Continue"));
+}
+
+#[tokio::test]
+async fn secrets_nothing_holds_are_found_once() {
+    let f = fixture().await;
+    let db = &f.test.db;
+    let soon = OffsetDateTime::now_utc() + Duration::minutes(1);
+    async fn made(db: &records::Db, run: Uuid, s: SecretId, key: &str) {
+        db.set_signin_ids(
+            run,
+            &SigninIds {
+                new_key_id: Some(key.into()),
+                new_secret: Some(s),
+                ..SigninIds::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // Failed, and no connection holds the secret: a stray.
+    let failed = new_run(&f);
+    db.begin_signin_run(&failed, long_ago()).await.unwrap();
+    let s1 = secret(&f, b"one").await;
+    made(db, failed.id, s1, KEY_GUID).await;
+    // Active and fresh: not yet.
+    assert!(
+        db.stray_signin_secrets(long_ago())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.finish_signin_run(failed.id, SigninState::Failed, Some("stopped"), "Stopped.")
+        .await
+        .unwrap();
+    let strays = db.stray_signin_secrets(long_ago()).await.unwrap();
+    assert_eq!(strays.len(), 1);
+    assert_eq!(strays[0].run, failed.id);
+    assert_eq!(strays[0].secret, s1);
+    assert_eq!(strays[0].key_id.as_deref(), Some(KEY_GUID));
+
+    // A connection that holds the secret keeps it.
+    let held = new_run(&f);
+    db.begin_signin_run(&held, long_ago()).await.unwrap();
+    let s2 = secret(&f, b"two").await;
+    made(db, held.id, s2, NEW_KEY_GUID).await;
+    db.put_graph_tenant(&new_tenant(&f, held.connection, s2))
+        .await
+        .unwrap();
+    db.finish_signin_run(held.id, SigninState::Failed, Some("other"), "Failed.")
+        .await
+        .unwrap();
+    let strays = db.stray_signin_secrets(long_ago()).await.unwrap();
+    assert_eq!(strays.len(), 1);
+    assert_eq!(strays[0].run, failed.id);
+
+    // An active run that went quiet is a stray too; a cancelled one only after the quiet time.
+    let quiet = new_run(&f);
+    db.begin_signin_run(&quiet, long_ago()).await.unwrap();
+    let s3 = secret(&f, b"three").await;
+    made(db, quiet.id, s3, "eeeeeeee-bbbb-cccc-dddd-eeeeeeeeeeee").await;
+    assert_eq!(db.stray_signin_secrets(long_ago()).await.unwrap().len(), 1);
+    assert_eq!(db.stray_signin_secrets(soon).await.unwrap().len(), 2);
+    db.cancel_signin_run(quiet.id).await.unwrap();
+    assert_eq!(db.stray_signin_secrets(long_ago()).await.unwrap().len(), 1);
+    assert_eq!(db.stray_signin_secrets(soon).await.unwrap().len(), 2);
+
+    // Forgotten secrets are not found again.
+    db.delete_secret(s1).await.unwrap();
+    db.delete_secret(s3).await.unwrap();
+    assert!(db.stray_signin_secrets(soon).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_finished_run_keeps_its_outcome_and_library_flag() {
+    let f = fixture().await;
+    let db = &f.test.db;
+    let run = new_run(&f);
+    db.begin_signin_run(&run, long_ago()).await.unwrap();
+    db.finish_signin_run_with(
+        run.id,
+        SigninState::Done,
+        None,
+        "Done.",
+        true,
+        Some(SigninOutcome::Complete),
+    )
+    .await
+    .unwrap();
+    let row = db.signin_run(run.id).await.unwrap().unwrap();
+    assert!(row.library_approved);
+    assert_eq!(row.outcome, Some(SigninOutcome::Complete));
+    let plain = new_run(&f);
+    db.begin_signin_run(&plain, long_ago()).await.unwrap();
+    db.finish_signin_run(plain.id, SigninState::Failed, Some("other"), "No.")
+        .await
+        .unwrap();
+    let row = db.signin_run(plain.id).await.unwrap().unwrap();
+    assert!(!row.library_approved);
+    assert_eq!(row.outcome, None);
 }
 
 #[tokio::test]

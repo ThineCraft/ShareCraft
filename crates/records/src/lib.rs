@@ -57,8 +57,8 @@ pub use explorer::{
     is_explorer_cursor,
 };
 pub use graph_signins::{
-    NewSigninRun, RUN_KEEP_DAYS, RUN_STALE_AFTER_MINUTES, STOPPED_PART_WAY, SigninIds,
-    SigninPurpose, SigninRun, SigninState,
+    NewSigninRun, RUN_KEEP_DAYS, RUN_STALE_AFTER_MINUTES, STOPPED_PART_WAY, STOPPED_START_AGAIN,
+    SigninIds, SigninOutcome, SigninPurpose, SigninRun, SigninState, StraySecret,
 };
 pub use graph_sources::{
     GRAPH_WITHDRAWN, GraphItem, GraphKind, GraphLibrary, GraphState, GraphTag, GraphTenant,

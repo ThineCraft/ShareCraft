@@ -18,7 +18,10 @@ use crate::{AccessError, Db, DbError};
 /// What a run that stopped part way says. The saved ids make it resumable.
 pub const STOPPED_PART_WAY: &str = "The sign-in stopped part way, perhaps because ShareCraft \
 restarted. Choose Continue setup.";
-/// A run still `waiting` or `working` after this long has stopped.
+/// What a grant or a renewal that stopped part way says: only a setup can be continued.
+pub const STOPPED_START_AGAIN: &str = "The sign-in stopped part way, perhaps because ShareCraft \
+restarted. Start again.";
+/// A run still `waiting` or `working` that has recorded nothing for this long has stopped.
 pub const RUN_STALE_AFTER_MINUTES: i64 = 30;
 /// Finished runs are kept this long, for the page's last result.
 pub const RUN_KEEP_DAYS: i64 = 30;
@@ -106,6 +109,50 @@ impl SigninState {
     }
 }
 
+/// How a run that is done ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigninOutcome {
+    /// Everything the run was for is in place.
+    Complete,
+    /// Done, but something is left for the administrator to do.
+    Partial,
+}
+
+impl SigninOutcome {
+    /// The word for it, as stored and answered.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SigninOutcome::Complete => "complete",
+            SigninOutcome::Partial => "partial",
+        }
+    }
+
+    /// The outcome named `word`.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<SigninOutcome> {
+        match word {
+            "complete" => Some(SigninOutcome::Complete),
+            "partial" => Some(SigninOutcome::Partial),
+            _ => None,
+        }
+    }
+}
+
+/// A client secret a run made that no connection holds and nothing will remove.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StraySecret {
+    pub run: Uuid,
+    pub started_by: UserId,
+    pub purpose: SigninPurpose,
+    /// The run's connection name.
+    pub name: String,
+    /// The sealed secret.
+    pub secret: SecretId,
+    /// The secret's id in Microsoft, so that it can be named.
+    pub key_id: Option<String>,
+}
+
 /// A run to begin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewSigninRun {
@@ -152,6 +199,12 @@ pub struct SigninRun {
     /// The sealed client secret this run made.
     pub new_secret: Option<SecretId>,
     pub finished_at: Option<OffsetDateTime>,
+    /// When the run last recorded a step, an id or a wait try. Staleness counts from here.
+    pub last_step_at: OffsetDateTime,
+    /// Whether the run approved a library.
+    pub library_approved: bool,
+    /// How a run that is done ended.
+    pub outcome: Option<SigninOutcome>,
 }
 
 /// What a run learned, to record. `None` leaves a column as it is.
@@ -176,11 +229,13 @@ type CarriedIds = (
 
 const RUN_COLUMNS: &str = "id, purpose, started_by, started_at, host, connection, name, \
      library_address, state, step, message, reason, signed_in_as, app_object_id, app_id, \
-     app_sp_id, role_assignment_id, new_key_id, new_secret, finished_at";
+     app_sp_id, role_assignment_id, new_key_id, new_secret, finished_at, last_step_at, \
+     library_approved, outcome";
 
 fn run_from_row(row: &PgRow) -> Result<SigninRun, sqlx::Error> {
     let purpose: String = row.try_get("purpose")?;
     let state: String = row.try_get("state")?;
+    let outcome: Option<String> = row.try_get("outcome")?;
     let new_secret: Option<Uuid> = row.try_get("new_secret")?;
     Ok(SigninRun {
         id: row.try_get("id")?,
@@ -205,14 +260,17 @@ fn run_from_row(row: &PgRow) -> Result<SigninRun, sqlx::Error> {
         new_key_id: row.try_get("new_key_id")?,
         new_secret: new_secret.map(SecretId),
         finished_at: row.try_get("finished_at")?,
+        last_step_at: row.try_get("last_step_at")?,
+        library_approved: row.try_get("library_approved")?,
+        outcome: outcome.as_deref().and_then(SigninOutcome::parse),
     })
 }
 
 impl Db {
     /// Begins the run `run`, in state `waiting`. In one transaction, runs still active that
-    /// began before `stale_before` become `failed` (reason `stopped`, message
-    /// [`STOPPED_PART_WAY`]) so a run left behind by a restart never blocks a new one; then the
-    /// run is inserted. With `continued_from`, the app ids of that run are copied. `Exists`
+    /// recorded nothing since `stale_before` become `failed` (reason `stopped`, message
+    /// [`STOPPED_PART_WAY`], or [`STOPPED_START_AGAIN`] for a grant or a renewal) so a run left
+    /// behind by a restart never blocks a new one; then the run is inserted. With `continued_from`, the app ids of that run are copied. `Exists`
     /// when another run is active, `NotFound` when `continued_from` is not a run or the
     /// administrator is unknown, `InvalidSetting` for a value the table refuses.
     pub async fn begin_signin_run(
@@ -223,11 +281,13 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         sqlx::query(
             "update graph_signin_runs \
-             set state = 'failed', reason = 'stopped', message = $2, finished_at = now() \
-             where state in ('waiting', 'working') and started_at < $1",
+             set state = 'failed', reason = 'stopped', finished_at = now(), \
+                 message = case when purpose = 'setup' then $2 else $3 end \
+             where state in ('waiting', 'working') and last_step_at < $1",
         )
         .bind(stale_before)
         .bind(STOPPED_PART_WAY)
+        .bind(STOPPED_START_AGAIN)
         .execute(&mut *tx)
         .await?;
         let carried: Option<CarriedIds> = match run.continued_from {
@@ -314,7 +374,8 @@ impl Db {
         message: Option<&str>,
     ) -> Result<bool, DbError> {
         let done = sqlx::query(
-            "update graph_signin_runs set state = $2, step = $3, message = $4 \
+            "update graph_signin_runs set state = $2, step = $3, message = $4, \
+                 last_step_at = now() \
              where id = $1 and state in ('waiting', 'working')",
         )
         .bind(id)
@@ -336,7 +397,8 @@ impl Db {
                  app_sp_id = coalesce($5, app_sp_id), \
                  role_assignment_id = coalesce($6, role_assignment_id), \
                  new_key_id = coalesce($7, new_key_id), \
-                 new_secret = coalesce($8, new_secret) \
+                 new_secret = coalesce($8, new_secret), \
+                 last_step_at = now() \
              where id = $1",
         )
         .bind(id)
@@ -361,18 +423,75 @@ impl Db {
         reason: Option<&str>,
         message: &str,
     ) -> Result<bool, DbError> {
+        self.finish_signin_run_with(id, state, reason, message, false, None)
+            .await
+    }
+
+    /// As [`Db::finish_signin_run`], also recording whether the run approved a library and, for
+    /// a run that is done, how it ended.
+    pub async fn finish_signin_run_with(
+        &self,
+        id: Uuid,
+        state: SigninState,
+        reason: Option<&str>,
+        message: &str,
+        library_approved: bool,
+        outcome: Option<SigninOutcome>,
+    ) -> Result<bool, DbError> {
         let done = sqlx::query(
             "update graph_signin_runs \
-             set state = $2, reason = $3, message = $4, finished_at = now() \
+             set state = $2, reason = $3, message = $4, finished_at = now(), \
+                 library_approved = $5, outcome = $6 \
              where id = $1 and state in ('waiting', 'working')",
         )
         .bind(id)
         .bind(state.as_str())
         .bind(reason)
         .bind(message)
+        .bind(library_approved)
+        .bind(outcome.map(SigninOutcome::as_str))
         .execute(self.pool())
         .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// The client secrets that runs made and nothing holds: runs that failed or expired, runs
+    /// cancelled or active that recorded nothing since `quiet_since`, whose sealed new secret no
+    /// connection points at and which has not been forgotten. The caller forgets each and says
+    /// so.
+    pub async fn stray_signin_secrets(
+        &self,
+        quiet_since: OffsetDateTime,
+    ) -> Result<Vec<StraySecret>, DbError> {
+        let rows = sqlx::query(
+            "select r.id, r.started_by, r.purpose, r.name, r.new_secret, r.new_key_id \
+             from graph_signin_runs r \
+             join secrets s on s.id = r.new_secret and s.forgotten_at is null \
+             where not exists (select 1 from graph_tenants t where t.secret = r.new_secret) \
+               and (r.state in ('failed', 'expired') \
+                    or (r.state = 'cancelled' and r.finished_at < $1) \
+                    or (r.state in ('waiting', 'working') and r.last_step_at < $1)) \
+             order by r.started_at, r.id",
+        )
+        .bind(quiet_since)
+        .fetch_all(self.pool())
+        .await?;
+        let mut strays = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let purpose: String = row.try_get("purpose")?;
+            let secret: Uuid = row.try_get("new_secret")?;
+            strays.push(StraySecret {
+                run: row.try_get("id")?,
+                started_by: UserId(row.try_get("started_by")?),
+                purpose: SigninPurpose::parse(&purpose).ok_or_else(|| {
+                    sqlx::Error::Decode(format!("unknown purpose {purpose:?}").into())
+                })?,
+                name: row.try_get("name")?,
+                secret: SecretId(secret),
+                key_id: row.try_get("new_key_id")?,
+            });
+        }
+        Ok(strays)
     }
 
     /// Cancels the run `id`. `true` if it was active; a run that is finished or not there

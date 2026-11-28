@@ -10,7 +10,7 @@ mod bulk;
 pub(crate) mod content;
 mod docs;
 mod explorer;
-mod graph_signin;
+pub(crate) mod graph_signin;
 mod groups;
 mod libraries;
 mod links;

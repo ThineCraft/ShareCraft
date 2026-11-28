@@ -35,7 +35,13 @@ create table graph_signin_runs (
   role_assignment_id text,
   new_key_id text,
   new_secret uuid references secrets(id) on delete set null,
-  finished_at timestamptz
+  finished_at timestamptz,
+  -- Written by every recorded step and every wait try: a run whose task is gone stops writing.
+  last_step_at timestamptz not null default now(),
+  -- Whether this run approved a library.
+  library_approved boolean not null default false,
+  -- How a run that is done ended: everything in place, or done with something left to do.
+  outcome text check (outcome in ('complete', 'partial'))
 );
 
 create unique index graph_signin_runs_one_active on graph_signin_runs ((true))

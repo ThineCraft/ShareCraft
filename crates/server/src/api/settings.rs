@@ -1333,7 +1333,9 @@ fn secret_standing(
 }
 
 fn tenant_out(tenant: &GraphTenant, libraries_using: usize, today: Date, signin: bool) -> Value {
-    let (status, warning) = secret_standing(tenant.secret_expires, today, signin);
+    // Renew secret is only for a connection ShareCraft set up; the page offers it for no other.
+    let renewable = signin && tenant.set_up_by == records::SetUpBy::Signin;
+    let (status, warning) = secret_standing(tenant.secret_expires, today, renewable);
     json!({
         "set_up_by": tenant.set_up_by.as_str(),
         "check_pending": tenant.check_pending,

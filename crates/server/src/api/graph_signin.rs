@@ -22,8 +22,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use collab_core::ids::UserId;
 use records::{
-    AccessError, MAX_GRAPH_TENANTS, NewGraphTenant, NewSigninRun, STOPPED_PART_WAY, SetUpBy,
-    SetupIds, SigninIds, SigninPurpose, SigninRun, SigninState,
+    AccessError, MAX_GRAPH_TENANTS, NewGraphTenant, NewSigninRun, STOPPED_PART_WAY,
+    STOPPED_START_AGAIN, SetUpBy, SetupIds, SigninIds, SigninOutcome, SigninPurpose, SigninRun,
+    SigninState,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,6 +83,7 @@ const ANOTHER_APP: &str = "Your organisation already has another app called Shar
      ShareCraft did not change it.";
 const PROGRESS_LOST: &str =
     "ShareCraft could not save its progress. Choose Continue setup to try again.";
+const PROGRESS_LOST_AGAIN: &str = "ShareCraft could not save its progress. Start again.";
 const CANCELLED_NOTHING: &str = "Cancelled. Nothing more was changed.";
 const CANCELLED_WORKING: &str = "Cancelled. What ShareCraft already made in Microsoft 365 stays. \
      Choose Continue setup to finish.";
@@ -95,6 +97,15 @@ const RENEW_UNREADABLE: &str = "The new secret could not be read, so the secret 
      The old secret still works.";
 const RENEW_UNSURE: &str = "ShareCraft could not tell whether the new secret was saved, so it \
      kept both secrets. Choose Check on the connection to see which one works.";
+const STOPPED_RENEWED: &str = "The sign-in stopped part way, perhaps because ShareCraft \
+     restarted. The new secret is in use.";
+const STOPPED_NOT_RENEWED: &str = "The sign-in stopped part way, perhaps because ShareCraft \
+     restarted. The secret was not renewed. Start again.";
+const NOT_SAVED_REMOVED: &str =
+    "ShareCraft could not save the new secret. It removed the new secret and kept the old one.";
+/// What a first library that could not be approved ends with, after what went wrong.
+const GRANT_ADVICE: &str = "Choose Approve library below. If SharePoint says ShareCraft has no \
+     access yet, choose Grant access.";
 
 /// What `wait_for_app_token` says when Microsoft's sign-in service cannot be used.
 struct WaitWords {
@@ -102,11 +113,13 @@ struct WaitWords {
     unexpected: &'static str,
 }
 
+/// Step 8 comes after the connection is saved, so a check of the connection does the same as
+/// another sign-in, without one.
 const SETUP_WAIT: WaitWords = WaitWords {
-    offline: "Microsoft's sign-in service could not be reached. Choose Continue setup to check \
-              again.",
-    unexpected: "Microsoft's sign-in service gave an answer ShareCraft could not use. Choose \
-                 Continue setup to check again.",
+    offline: "Microsoft's sign-in service could not be reached. The connection is saved. Choose \
+              Check again on the connection in a few minutes.",
+    unexpected: "Microsoft's sign-in service gave an answer ShareCraft could not use. The \
+                 connection is saved. Choose Check again on the connection in a few minutes.",
 };
 const RENEW_WAIT: WaitWords = WaitWords {
     offline: "Microsoft's sign-in service could not be reached, so the secret was not renewed. \
@@ -133,6 +146,7 @@ const APP_NOT_FOUND: &str = "ShareCraft could not find its app in Microsoft Entr
 const WRONG_APP: &str = "The app in Microsoft Entra is not the one this connection uses. Nothing \
      was changed.";
 const GONE_BEFORE: &str = "The connection was removed. Nothing was changed.";
+const REMOVED_WORKING: &str = "The connection was removed while this sign-in was working on it.";
 const GRANTED_AND_APPROVED: &str = "Access is granted and the library is approved.";
 const RENEW_SIGNED_OUT: &str = "Microsoft 365 did not accept the administrator's sign-in any \
      more. Start again to sign in again.";
@@ -334,6 +348,33 @@ enum Stop {
     Cancelled,
 }
 
+/// How a run's task ended when it finished: the sentence, whether it approved a library, and
+/// whether everything it was for is in place. The page reads the last two, never the sentence.
+struct Finished {
+    message: String,
+    library_approved: bool,
+    outcome: SigninOutcome,
+}
+
+impl Finished {
+    fn complete(message: impl Into<String>) -> Finished {
+        Finished {
+            message: message.into(),
+            library_approved: false,
+            outcome: SigninOutcome::Complete,
+        }
+    }
+
+    /// Done, with something left for the administrator to do.
+    fn partial(message: impl Into<String>) -> Finished {
+        Finished {
+            message: message.into(),
+            library_approved: false,
+            outcome: SigninOutcome::Partial,
+        }
+    }
+}
+
 impl Stop {
     fn failed(step: &'static str, reason: Reason, message: impl Into<String>) -> Stop {
         Stop::Failed {
@@ -489,12 +530,25 @@ fn can_continue(run: &SigninRun, stale: bool) -> bool {
         && (stale || run.signed_in_as.is_some())
 }
 
-/// Whether an active run is older than `stale_after`.
+/// Whether an active run has recorded nothing for longer than `stale_after`. Every recorded
+/// step, id and wait try is a heartbeat, so a run whose task is alive never goes stale however
+/// long it has been going.
 fn is_stale(run: &SigninRun, stale_after: Duration) -> bool {
     let Ok(limit) = time::Duration::try_from(stale_after) else {
         return false;
     };
-    run.state.is_active() && OffsetDateTime::now_utc() - run.started_at > limit
+    run.state.is_active() && OffsetDateTime::now_utc() - run.last_step_at > limit
+}
+
+/// What a run that stopped part way says. Only a setup can be continued; a renewal says which
+/// secret the connection holds.
+fn stopped_message(purpose: SigninPurpose, renewed: bool) -> &'static str {
+    match purpose {
+        SigninPurpose::Setup => STOPPED_PART_WAY,
+        SigninPurpose::Grant => STOPPED_START_AGAIN,
+        SigninPurpose::Renew if renewed => STOPPED_RENEWED,
+        SigninPurpose::Renew => STOPPED_NOT_RENEWED,
+    }
 }
 
 /// A name that is 1 to 80 characters with no control character.
@@ -744,6 +798,8 @@ async fn launch(state: AppState, launch: Launch, client_id: &str) -> Result<Resp
             AccessError::Exists => ApiError::SigninBusy,
             other => other.into(),
         })?;
+    // Runs that stopped part way, this one's predecessor among them, leave no secret behind.
+    forget_stray_secrets(&state, OffsetDateTime::now_utc()).await;
     let job = Job {
         state: state.clone(),
         run,
@@ -989,7 +1045,7 @@ struct AppIds {
 
 /// Setup, design steps 1 to 8. Takes the administrator's token; it is dropped before the app is
 /// asked to sign in as itself.
-async fn setup_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
+async fn setup_steps(job: &Job, tokens: AdminTokens) -> Result<Finished, Stop> {
     let state = &job.state;
     let db = state.db();
     let bases = graph_bases(state).map_err(|_| Stop::progress_lost("signed_in"))?;
@@ -1141,8 +1197,13 @@ async fn setup_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
     // Step 7: the first library's site, while the administrator's token is held.
     let mut library = Library::None;
     if let Some(address) = &job.library {
-        grant_site(job, dir, &ids.app_id, address).await?;
-        library = Library::Waiting;
+        // The connection is saved, so a library that cannot be granted does not fail the setup:
+        // it is left unapproved, and step 8 still proves the connection.
+        library = match grant_site(job, dir, &ids.app_id, address).await {
+            Ok(()) => Library::Waiting,
+            Err(Stop::Cancelled) => return Err(Stop::Cancelled),
+            Err(Stop::Failed { message, .. }) => Library::Refused(message),
+        };
     } else {
         drop(dir);
     }
@@ -1165,11 +1226,20 @@ async fn setup_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
             let _ = e;
             job.log("check", "the pending check was not cleared");
         }
-        if let Some(address) = &job.library {
+        if let (Some(address), Library::Waiting) = (&job.library, &library) {
             library = approve_first_library(job, "check", address).await?;
         }
     }
-    Ok(done_message(&job.name, works, &library, another))
+    let complete = works && matches!(library, Library::None | Library::Approved);
+    Ok(Finished {
+        message: done_message(&job.name, works, &library, another),
+        library_approved: matches!(library, Library::Approved),
+        outcome: if complete {
+            SigninOutcome::Complete
+        } else {
+            SigninOutcome::Partial
+        },
+    })
 }
 
 /// A client secret left on the app, in words.
@@ -1195,7 +1265,8 @@ async fn abandon_secret(
         job.state.secret_store().forget(job.state.db(), id).await;
     }
     match dir.remove_password(object_id, key_id).await {
-        Ok(()) => true,
+        // A secret that is not there any more is as good as removed.
+        Ok(()) | Err(DirError::BadRequest) => true,
         Err(_) => {
             job.event(
                 "graph_setup.secret_left",
@@ -1204,6 +1275,37 @@ async fn abandon_secret(
             .await;
             false
         }
+    }
+}
+
+/// Housekeeping, and the start of every run: forgets the sealed client secrets of runs that
+/// stopped part way (failed, expired, cancelled or gone quiet) when no connection holds them, and
+/// says so with `graph_setup.secret_left` naming the key, so the administrator can delete it in
+/// Microsoft Entra. A secret a connection points at is never touched. The key itself stays in
+/// Microsoft until the next continued setup or renewal removes secrets that ShareCraft made.
+pub(crate) async fn forget_stray_secrets(state: &AppState, now: OffsetDateTime) {
+    let stale_after = state.graphs().signin_timing().stale_after;
+    let quiet_since = time::Duration::try_from(stale_after)
+        .ok()
+        .map_or(now, |limit| now - limit);
+    let strays = match state.db().stray_signin_secrets(quiet_since).await {
+        Ok(strays) => strays,
+        Err(e) => {
+            eprintln!("sharecraft-server: sign-in secrets could not be looked for: {e}");
+            return;
+        }
+    };
+    for stray in strays {
+        state.secret_store().forget(state.db(), stray.secret).await;
+        record(
+            state,
+            tenant_event(
+                "graph_setup.secret_left",
+                stray.started_by,
+                json!({ "tenant": stray.name, "key_id": stray.key_id }),
+            ),
+        )
+        .await;
     }
 }
 
@@ -1355,34 +1457,40 @@ async fn make_secret(job: &Job, dir: &Directory, app: &AppIds) -> Result<records
             Ok(secret_id)
         }
         Err(e) => {
-            let why = match e {
-                AccessError::Exists => format!(
-                    "{} was connected while this sign-in was running, so ShareCraft did not \
-                     save this connection.",
-                    job.host
+            // Continue is refused for a host that is connected or a full list, so only a save
+            // that failed for another reason offers it.
+            let (why, retry) = match e {
+                AccessError::Exists => (
+                    format!(
+                        "{} was connected while this sign-in was running, so ShareCraft did not \
+                         save this connection.",
+                        job.host
+                    ),
+                    false,
                 ),
-                AccessError::TooMany(_) => {
+                AccessError::TooMany(_) => (
                     "ShareCraft already has as many connections as it keeps, so it did not save \
                      this one."
-                        .to_owned()
-                }
+                        .to_owned(),
+                    false,
+                ),
                 other => {
                     let _ = other;
                     job.log("connection", "the connection was not saved");
-                    "ShareCraft could not save the connection.".to_owned()
+                    ("ShareCraft could not save the connection.".to_owned(), true)
                 }
             };
             let removed =
                 abandon_secret(job, dir, &app.object_id, &key_id, &name, Some(secret_id)).await;
             Err(if removed {
+                let mut parts = vec![why.as_str(), "The secret it had made was removed"];
+                if retry {
+                    parts.push("Choose Continue setup to try again");
+                }
                 Stop::failed(
                     "connection",
                     Reason::ConnectionNotSaved,
-                    join_sentences(&[
-                        &why,
-                        "The secret it had made was removed",
-                        "Choose Continue setup to try again",
-                    ]),
+                    join_sentences(&parts),
                 )
             } else {
                 Stop::failed(
@@ -1406,6 +1514,10 @@ fn site_label(address: &str) -> String {
 
 /// Step 7: finds the site of the first library and gives the app `read` on it, unless it has a
 /// grant already. The administrator's token ends with this step.
+///
+/// The connection is saved by now, so a failure here does not fail the setup: the caller leaves
+/// the library unapproved and says why. The sentences of a failure therefore never offer
+/// Continue setup.
 async fn grant_site(job: &Job, dir: Directory, app_id: &str, address: &str) -> Result<(), Stop> {
     begin_step(job, "library", None).await?;
     let site_id = match dir.site_id(address).await {
@@ -1417,16 +1529,16 @@ async fn grant_site(job: &Job, dir: Directory, app_id: &str, address: &str) -> R
                 SITE_NOT_FOUND,
             ));
         }
-        Err(e) => return Err(stop_for("library", &FIND_SITE, &e)),
+        Err(e) => return Err(library_stop(&FIND_SITE, &e)),
     };
     let granted = dir
         .site_granted(&site_id, app_id)
         .await
-        .map_err(|e| stop_for("library", &FIND_SITE, &e))?;
+        .map_err(|e| library_stop(&FIND_SITE, &e))?;
     if !granted {
         dir.grant_site(&site_id, app_id)
             .await
-            .map_err(|e| stop_for("library", &GRANT_SITE, &e))?;
+            .map_err(|e| library_stop(&GRANT_SITE, &e))?;
         job.event(
             "graph_site.granted",
             json!({ "tenant": job.name, "site": site_label(address), "role": "read" }),
@@ -1434,6 +1546,37 @@ async fn grant_site(job: &Job, dir: Directory, app_id: &str, address: &str) -> R
         .await;
     }
     Ok(())
+}
+
+/// What a directory call's failure means at step 7: a sentence that offers no Continue.
+fn library_stop(words: &Words, error: &DirError) -> Stop {
+    let (reason, message) = match error {
+        DirError::Forbidden => (
+            Reason::NotAdministrator,
+            join_sentences(&[
+                &format!("Microsoft 365 did not let this account {}", words.what),
+                words.roles,
+            ]),
+        ),
+        DirError::Throttled { .. } => (
+            Reason::Throttled,
+            "Microsoft asked ShareCraft to slow down.".to_owned(),
+        ),
+        DirError::Offline => (
+            Reason::Offline,
+            "Microsoft 365 could not be reached.".to_owned(),
+        ),
+        DirError::Unauthorized => (
+            Reason::SignInLost,
+            "Microsoft 365 did not accept the administrator's sign-in any more.".to_owned(),
+        ),
+        DirError::Failed(sentence) => (Reason::Unexpected, (*sentence).to_owned()),
+        DirError::NotFound | DirError::BadRequest | DirError::Conflict => (
+            Reason::Refused,
+            "Microsoft 365 did not accept a request ShareCraft made.".to_owned(),
+        ),
+    };
+    Stop::failed("library", reason, message)
 }
 
 /// What an approval that failed says to the administrator.
@@ -1456,7 +1599,14 @@ async fn approve_first_library(
     let state = &job.state;
     let tenant = match state.db().graph_tenant(job.connection).await {
         Ok(Some(tenant)) => tenant,
-        _ => return Err(Stop::progress_lost(key)),
+        Ok(None) => {
+            return Err(Stop::failed(
+                key,
+                Reason::ConnectionRemoved,
+                REMOVED_WORKING,
+            ));
+        }
+        Err(_) => return Err(Stop::progress_lost(key)),
     };
     let (tenant, actor) = (&tenant, job.actor);
     let found = wait_within(
@@ -1482,7 +1632,7 @@ async fn approve_first_library(
 /// Grant access, design section 10. Takes the administrator's token; it is dropped before the
 /// app is asked to read the library. The run ends with the library approved, or with the grant
 /// made and SharePoint not yet letting the app in.
-async fn grant_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
+async fn grant_steps(job: &Job, tokens: AdminTokens) -> Result<Finished, Stop> {
     let state = &job.state;
     let bases = graph_bases(state).map_err(|_| Stop::progress_lost("signed_in"))?;
     let client = http_client().map_err(|_| Stop::progress_lost("signed_in"))?;
@@ -1526,11 +1676,15 @@ async fn grant_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
     begin_step(job, "approve", Some(WAIT_GRANT)).await?;
     Ok(
         match approve_first_library(job, "approve", &address).await? {
-            Library::Refused(sentence) => {
-                format!("Access is granted. ShareCraft could not approve the library. {sentence}")
-            }
-            Library::Approved => GRANTED_AND_APPROVED.to_owned(),
-            Library::NotLetIn | Library::Waiting | Library::None => NOT_LET_IN.to_owned(),
+            Library::Refused(sentence) => Finished::partial(format!(
+                "Access is granted. ShareCraft could not approve the library. {sentence}"
+            )),
+            Library::Approved => Finished {
+                message: GRANTED_AND_APPROVED.to_owned(),
+                library_approved: true,
+                outcome: SigninOutcome::Complete,
+            },
+            Library::NotLetIn | Library::Waiting | Library::None => Finished::partial(NOT_LET_IN),
         },
     )
 }
@@ -1575,11 +1729,38 @@ async fn prove_secret(
     wait_for_app_token(job, "prove", &tokens, client, &RENEW_WAIT).await
 }
 
+/// What the connection's row says after the commit answered with an error: the answer may have
+/// been lost after the update was made.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterCommitError {
+    /// The row holds the new secret: the commit was made.
+    Held,
+    /// The row holds another secret: it was not.
+    NotHeld,
+    /// There is no row any more.
+    Removed,
+    /// The row could not be read.
+    Unreadable,
+}
+
+/// `held` is the secret the connection holds now, or an error when it could not be read.
+fn after_commit_error(
+    held: Result<Option<records::SecretId>, ()>,
+    new: records::SecretId,
+) -> AfterCommitError {
+    match held {
+        Ok(Some(secret)) if secret == new => AfterCommitError::Held,
+        Ok(Some(_)) => AfterCommitError::NotHeld,
+        Ok(None) => AfterCommitError::Removed,
+        Err(()) => AfterCommitError::Unreadable,
+    }
+}
+
 /// Renew the secret, design section 11 and D97: a new secret is added and stored, proved to sign
 /// in as the app, and only then committed to the connection; the old secret is removed last, and
 /// only when ShareCraft made it. Whatever goes wrong before the commit removes the new secret and
 /// keeps the old one.
-async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
+async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<Finished, Stop> {
     let state = &job.state;
     let db = state.db();
     let bases = graph_bases(state).map_err(|_| Stop::progress_lost("signed_in"))?;
@@ -1666,15 +1847,28 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
                     job.log("commit", "the new secret was not saved");
                     // The answer may have been lost after the update was made: the row says
                     // which secret it holds. A secret the row points at is never forgotten.
-                    match db.graph_tenant(job.connection).await {
-                        Ok(Some(row)) if row.secret == stored.secret_id => {
+                    let held = db
+                        .graph_tenant(job.connection)
+                        .await
+                        .map(|row| row.map(|row| row.secret))
+                        .map_err(|_| ());
+                    match after_commit_error(held, stored.secret_id) {
+                        AfterCommitError::Held => {
                             recovered = Some(records::RenewedSecret {
                                 old_secret: tenant.secret,
                                 old_key_id: tenant.secret_key_id.clone(),
                             });
+                            (Reason::ConnectionNotSaved, NOT_SAVED_REMOVED)
                         }
-                        Ok(Some(_)) => {}
-                        _ => {
+                        AfterCommitError::NotHeld => {
+                            (Reason::ConnectionNotSaved, NOT_SAVED_REMOVED)
+                        }
+                        // The connection is gone: the new secret is not wanted, and it is
+                        // removed in Microsoft (naming the key if that fails).
+                        AfterCommitError::Removed => (Reason::ConnectionRemoved, REMOVED_WHILE),
+                        // Unreadable: the sealed secret stays, and the next housekeeping
+                        // forgets it if no connection holds it.
+                        AfterCommitError::Unreadable => {
                             return Err(Stop::failed(
                                 "commit",
                                 Reason::ConnectionNotSaved,
@@ -1682,11 +1876,6 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
                             ));
                         }
                     }
-                    (
-                        Reason::ConnectionNotSaved,
-                        "ShareCraft could not save the new secret. It removed the new secret and \
-                         kept the old one.",
-                    )
                 }
             };
             if let Some(renewed) = recovered {
@@ -1736,7 +1925,7 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
     // is only noted while the run is still active).
     let _ = begin_step(job, "remove_old", None).await;
     let Some(old_key) = renewed.old_key_id else {
-        return Ok(HAND_OLD_LEFT.to_owned());
+        return Ok(Finished::partial(HAND_OLD_LEFT));
     };
     match dir.remove_password(&app.object_id, &old_key).await {
         // A secret that is not there any more is as good as removed.
@@ -1746,11 +1935,11 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
                 json!({ "tenant": job.name, "key_id": old_key }),
             )
             .await;
-            Ok(format!(
+            Ok(Finished::complete(format!(
                 "Renewed. ShareCraft is using a new client secret that lasts until {}. The old \
                  one was removed from Microsoft Entra.",
                 stored.end
-            ))
+            )))
         }
         Err(_) => {
             let name = app
@@ -1763,7 +1952,7 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
                 json!({ "name": name, "key_id": old_key }),
             )
             .await;
-            Ok(OLD_NOT_REMOVED.to_owned())
+            Ok(Finished::partial(OLD_NOT_REMOVED))
         }
     }
 }
@@ -1785,7 +1974,8 @@ fn done_message(name: &str, works: bool, library: &Library, another: bool) -> St
         Library::NotLetIn => parts.push(NOT_LET_IN.to_owned()),
         Library::Waiting => parts.push("Then approve the library.".to_owned()),
         Library::Refused(sentence) => parts.push(format!(
-            "ShareCraft could not approve the library. {sentence}"
+            "ShareCraft could not approve the library. {} {GRANT_ADVICE}",
+            join_sentences(&[sentence])
         )),
     }
     if another {
@@ -1808,11 +1998,18 @@ fn add_months(date: Date, months: u8) -> Date {
 
 /// Ends the run: done, or failed with its reason (or expired), or nothing more for a run that
 /// was cancelled (the route has written it).
-async fn finish(job: &Job, outcome: Result<String, Stop>) {
+async fn finish(job: &Job, outcome: Result<Finished, Stop>) {
     let db = job.state.db();
     match outcome {
-        Ok(message) => match db
-            .finish_signin_run(job.run, SigninState::Done, None, &fit(&message))
+        Ok(finished) => match db
+            .finish_signin_run_with(
+                job.run,
+                SigninState::Done,
+                None,
+                &fit(&finished.message),
+                finished.library_approved,
+                Some(finished.outcome),
+            )
             .await
         {
             Ok(true) => {
@@ -1834,6 +2031,12 @@ async fn finish(job: &Job, outcome: Result<String, Stop>) {
             reason,
             message,
         }) => {
+            // Only a setup can be continued.
+            let message = if job.purpose != SigninPurpose::Setup && message == PROGRESS_LOST {
+                PROGRESS_LOST_AGAIN.to_owned()
+            } else {
+                message
+            };
             let state = if reason == Reason::Expired {
                 SigninState::Expired
             } else {
@@ -1942,8 +2145,8 @@ fn run_out(run: &SigninRun, stale_after: Duration, check_pending: bool, renewed:
     } else {
         run.reason.clone()
     };
-    let message = if stale {
-        Some(STOPPED_PART_WAY.to_owned())
+    let message = if stale || reason.as_deref() == Some(Reason::Stopped.as_str()) {
+        Some(stopped_message(run.purpose, renewed).to_owned())
     } else {
         match run.state {
             SigninState::Waiting => Some(WAITING_AFTER_RELOAD.to_owned()),
@@ -1951,6 +2154,9 @@ fn run_out(run: &SigninRun, stale_after: Duration, check_pending: bool, renewed:
             _ => run.message.clone(),
         }
     };
+    // How a run that is done ended, for the page: never read from the sentence.
+    let outcome = (state == SigninState::Done)
+        .then(|| run.outcome.unwrap_or(SigninOutcome::Complete).as_str());
     let can_continue = can_continue(run, stale);
     let keys = step_keys(run.purpose, run.library_address.is_some());
     json!({
@@ -1966,6 +2172,8 @@ fn run_out(run: &SigninRun, stale_after: Duration, check_pending: bool, renewed:
         "connection": run.connection,
         "library": run.library_address,
         "check_pending": check_pending,
+        "library_approved": run.library_approved && state == SigninState::Done,
+        "outcome": outcome,
     })
 }
 
@@ -1992,8 +2200,10 @@ async fn status_of(state: &AppState, run: &SigninRun) -> Result<Value, ApiError>
 
 /// `GET /api/settings/microsoft365/signins/{run}`: where the run stands, for administrators:
 /// `{run, purpose, state, step, steps: [{key, state}], message, reason, can_continue,
-/// signed_in_as, connection, library, check_pending}`. A run that is waiting or working and
-/// older than the stale time reads as failed (`stopped`). Never the code.
+/// signed_in_as, connection, library, check_pending, library_approved, outcome}`. `outcome` is
+/// `complete` or `partial` for a run that is done, else null; the page reads it and
+/// `library_approved`, never the sentence. A run that is waiting or working and has recorded
+/// nothing for longer than the stale time reads as failed (`stopped`). Never the code.
 pub(crate) async fn signin_status(
     State(state): State<AppState>,
     signed: Signed,
@@ -2202,6 +2412,40 @@ mod tests {
         assert!(!message.contains(".."), "{message}");
         assert!(message.contains(LOOK_UP.roles), "{message}");
         assert!(message.ends_with("Nothing more was changed."), "{message}");
+    }
+
+    #[test]
+    fn a_lost_commit_answer_is_read_from_the_row() {
+        let new = records::SecretId(Uuid::new_v4());
+        let other = records::SecretId(Uuid::new_v4());
+        assert_eq!(
+            after_commit_error(Ok(Some(new)), new),
+            AfterCommitError::Held
+        );
+        assert_eq!(
+            after_commit_error(Ok(Some(other)), new),
+            AfterCommitError::NotHeld
+        );
+        // A connection that is gone: the new secret goes, and the run says so.
+        assert_eq!(after_commit_error(Ok(None), new), AfterCommitError::Removed);
+        assert_eq!(
+            after_commit_error(Err(()), new),
+            AfterCommitError::Unreadable
+        );
+    }
+
+    #[test]
+    fn only_a_setup_that_stopped_offers_continue() {
+        assert!(stopped_message(SigninPurpose::Setup, false).contains("Continue setup"));
+        for purpose in [SigninPurpose::Grant, SigninPurpose::Renew] {
+            for renewed in [false, true] {
+                assert!(
+                    !stopped_message(purpose, renewed).contains("Continue"),
+                    "{purpose:?}"
+                );
+            }
+        }
+        assert!(stopped_message(SigninPurpose::Renew, true).contains("new secret is in use"));
     }
 
     #[test]
