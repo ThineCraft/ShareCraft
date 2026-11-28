@@ -541,12 +541,12 @@ async fn secret_lag_refuses_then_accepts() {
 
     fake.lag(
         LagOf::NewSecret,
-        Lag::For(std::time::Duration::from_millis(400)),
+        Lag::For(std::time::Duration::from_millis(150)),
     );
     let (_, again) = add_password(&fake, &token, &made).await;
     let text = again["secretText"].as_str().unwrap();
     assert_eq!(app_token(&fake, &made.app_id, text).await.0, 401);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     assert_eq!(app_token(&fake, &made.app_id, text).await.0, 200);
 
     fake.lag(LagOf::NewSecret, Lag::Forever);
@@ -984,4 +984,106 @@ async fn approve_after_approves_on_the_nth_poll() {
         fake.site_grants("team")
             .contains(&(made.app_id.clone(), "read".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn reads_need_the_scope_only_and_writes_keep_their_roles() {
+    let fake = fake();
+    let token = sign_in(
+        &fake,
+        ALL_SCOPES,
+        admin(&fake, &[Role::PrivilegedRoleAdmin], &[]),
+    )
+    .await;
+    let graph_sp = format!("/v1.0/servicePrincipals(appId='{GRAPH_APP}')");
+    assert_eq!(call(&fake, "GET", &graph_sp, &token, None).await.0, 200);
+    assert_eq!(
+        call(&fake, "GET", "/v1.0/applications", &token, None)
+            .await
+            .0,
+        200
+    );
+    // Creating is refused, by role.
+    let (status, _) = call(
+        &fake,
+        "POST",
+        "/v1.0/servicePrincipals",
+        &token,
+        Some(json!({"appId": "x"})),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(upsert(&fake, &token, "sharecraft-pra").await.0, 403);
+}
+
+#[tokio::test]
+async fn a_device_code_works_once() {
+    let fake = fake();
+    let code = device_code(&fake, "openid").await;
+    assert!(fake.approve_device(
+        code["user_code"].as_str().unwrap(),
+        admin(&fake, &[Role::GlobalAdmin], &[])
+    ));
+    let device = code["device_code"].as_str().unwrap();
+    assert_eq!(poll(&fake, device).await.0, 200);
+    let (status, body) = poll(&fake, device).await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"], "bad_verification_code");
+}
+
+#[tokio::test]
+async fn site_grant_roles_must_be_known() {
+    let fake = fake();
+    let token = sign_in(
+        &fake,
+        ALL_SCOPES,
+        admin(&fake, &[Role::GlobalAdmin], &["team"]),
+    )
+    .await;
+    let (_, site) = call(
+        &fake,
+        "GET",
+        "/v1.0/sites/fake.sharepoint.com:/sites/team",
+        &token,
+        None,
+    )
+    .await;
+    let target = format!("/v1.0/sites/{}/permissions", site["id"].as_str().unwrap());
+    let grant = |roles: Value| {
+        json!({
+            "roles": roles,
+            "grantedToIdentities": [{"application": {"id": "app-1", "displayName": "ShareCraft"}}],
+        })
+    };
+    for bad in [json!(["reader"]), json!(["read", "admin"]), json!([7])] {
+        let (status, _) = call(&fake, "POST", &target, &token, Some(grant(bad))).await;
+        assert_eq!(status, 400);
+    }
+    for good in ["read", "write", "owner", "fullcontrol"] {
+        let (status, _) = call(&fake, "POST", &target, &token, Some(grant(json!([good])))).await;
+        assert_eq!(status, 201, "{good}");
+    }
+}
+
+#[tokio::test]
+async fn an_admin_of_another_tenant_has_its_own_tid() {
+    let fake = fake();
+    let mut other = admin(&fake, &[Role::GlobalAdmin], &[]);
+    other.tid = "0b9d4c71-2e6a-4f13-8a55-c3d7e1f90a24".to_owned();
+    assert_ne!(other.tid, fake.config().tenant_id);
+    let code = device_code(&fake, "openid").await;
+    assert!(fake.approve_device(code["user_code"].as_str().unwrap(), other.clone()));
+    let (_, body) = poll(&fake, code["device_code"].as_str().unwrap()).await;
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(
+            body["id_token"]
+                .as_str()
+                .unwrap()
+                .split('.')
+                .nth(1)
+                .unwrap(),
+        )
+        .unwrap();
+    let claims: Value = serde_json::from_slice(&claims).unwrap();
+    assert_eq!(claims["tid"], other.tid);
 }

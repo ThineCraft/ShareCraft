@@ -245,6 +245,8 @@ enum DeviceState {
     Declined,
     Expired,
     Refused(Vec<u64>),
+    /// A token was issued; a code works once.
+    Used,
 }
 
 struct Device {
@@ -754,8 +756,16 @@ pub(super) fn device_token(st: &mut State, form: &[(String, String)]) -> Respons
                 }),
             );
         }
+        DeviceState::Used => {
+            return oauth_error(
+                400,
+                "bad_verification_code",
+                "AADSTS70000: The device code was already used.",
+            );
+        }
         DeviceState::Approved(admin) => admin.clone(),
     };
+    device.state = DeviceState::Used;
     let scope = device.scope.clone();
     let scopes: Vec<String> = scope
         .split_whitespace()
@@ -906,7 +916,8 @@ fn allowed(who: &Delegated, scopes: &[&str], roles: &[Role]) -> bool {
 // ---- service principals ---------------------------------------------------------------------------
 
 fn sp_by_app_id(st: &mut State, who: &Delegated, app_id: &str) -> Response {
-    if !allowed(who, APP_SCOPE, APP_ADMINS) {
+    // Reading needs the scope only, as in Graph; creating a service principal checks roles.
+    if !allowed(who, APP_SCOPE, &[]) {
         return denied();
     }
     let graph = app_id == GRAPH_APP_ID;
@@ -1000,13 +1011,14 @@ fn sp_create(st: &mut State, req: &Request, who: &Delegated) -> Response {
 }
 
 fn assignments(st: &mut State, who: &Delegated, sp_id: &str) -> Response {
+    // Reads need the scope only, as in Graph; the writes check roles.
     if !allowed(
         who,
         &[
             "Application.ReadWrite.All",
             "AppRoleAssignment.ReadWrite.All",
         ],
-        APP_ADMINS,
+        &[],
     ) {
         return denied();
     }
@@ -1194,7 +1206,7 @@ fn upsert(st: &mut State, req: &Request, who: &Delegated, unique: &str) -> Respo
 }
 
 fn app_get(st: &mut State, who: &Delegated, wanted: impl Fn(&FakeApp) -> bool) -> Response {
-    if !allowed(who, APP_SCOPE, APP_ADMINS) {
+    if !allowed(who, APP_SCOPE, &[]) {
         return denied();
     }
     if let Some(response) = fault(st, DirStep::GetApp) {
@@ -1212,7 +1224,7 @@ fn app_get(st: &mut State, who: &Delegated, wanted: impl Fn(&FakeApp) -> bool) -
 }
 
 fn app_list(st: &mut State, req: &Request, who: &Delegated) -> Response {
-    if !allowed(who, APP_SCOPE, APP_ADMINS) {
+    if !allowed(who, APP_SCOPE, &[]) {
         return denied();
     }
     if let Some(response) = fault(st, DirStep::GetApp) {
@@ -1433,12 +1445,26 @@ fn permissions_post(st: &mut State, req: &Request, who: &Delegated, site_id: &st
     let display = get(&identity, &["application", "displayName"])
         .as_str()
         .unwrap_or_default();
-    let role = get(&body, &["roles"])
+    // Every role must be one Graph knows for a site permission.
+    let roles: Vec<&str> = get(&body, &["roles"])
         .as_array()
-        .and_then(|r| r.first())
-        .and_then(Value::as_str)
-        .unwrap_or("read")
-        .to_owned();
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let all_known = get(&body, &["roles"])
+        .as_array()
+        .is_none_or(|r| r.len() == roles.len());
+    if !all_known
+        || roles
+            .iter()
+            .any(|r| !["read", "write", "owner", "fullcontrol"].contains(r))
+    {
+        return Response::error(
+            400,
+            "invalidRequest",
+            "A role must be read, write, owner or fullcontrol.",
+        );
+    }
+    let role = roles.first().copied().unwrap_or("read").to_owned();
     let lag = st.dir.lag_grant;
     let Some(site) = st
         .sites
