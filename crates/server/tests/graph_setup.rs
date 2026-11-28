@@ -634,6 +634,48 @@ async fn left_secret_is_named_when_removal_fails() {
 }
 
 #[tokio::test]
+async fn left_secret_is_named_when_removal_answers_500() {
+    let provider = Provider::start().await;
+    let env = Env::build(Some(provider.settings()), true).await;
+    provider.set_down(true);
+    env.fake.fail_directory(DirStep::RemovePassword, 500, 9);
+    let run = env.setup().await;
+    assert_eq!(run["state"], "failed", "{run}");
+    assert_eq!(run["reason"], "secret_left");
+    assert!(
+        run["message"]
+            .as_str()
+            .unwrap()
+            .contains("A client secret named 'ShareCraft "),
+        "{run}"
+    );
+    assert!(
+        env.kinds()
+            .await
+            .contains(&"graph_setup.secret_left".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_declined_sign_in_cannot_be_continued() {
+    let env = Env::new().await;
+    let (_, started) = env.start(env.body()).await;
+    assert!(
+        env.fake
+            .decline_device(started["user_code"].as_str().unwrap())
+    );
+    let run = env
+        .wait_until_finished(started["run"].as_str().unwrap())
+        .await;
+    assert_eq!(run["can_continue"], false);
+    let (status, answer) = env
+        .start(json!({ "purpose": "setup", "continue": run["run"] }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"], "invalid_request");
+}
+
+#[tokio::test]
 async fn hand_made_sharecraft_app_is_untouched() {
     let env = Env::new().await;
     let (by_hand, _) = env.fake.add_app_by_hand("ShareCraft");
@@ -1126,6 +1168,48 @@ async fn cancel_while_working() {
     let again = env.continue_run(&answer).await;
     assert_eq!(again["state"], "done", "{again}");
     assert_eq!(env.made_apps().len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_during_the_object_wait_stops_before_consent() {
+    let env = Env::new().await;
+    env.fake
+        .lag(LagOf::NewObjects, Lag::For(Duration::from_millis(1200)));
+    env.set_timing(SigninTiming {
+        object_bound: Duration::from_secs(10),
+        ..quick()
+    })
+    .await;
+    let (_, started) = env.start(env.body()).await;
+    let run = started["run"].as_str().unwrap().to_owned();
+    env.approve(&started);
+    let started_at = Instant::now();
+    loop {
+        let (_, answer) = env.status(&run).await;
+        if answer["step"] == "permission" {
+            break;
+        }
+        assert!(started_at.elapsed() < Duration::from_secs(20), "{answer}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (status, _) = env.cancel(&run).await;
+    assert_eq!(status, StatusCode::OK);
+    // Let the object wait end and the task notice.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(
+        !env.fake
+            .log()
+            .iter()
+            .any(|entry| entry.method == "POST" && entry.path.contains("appRoleAssignedTo")),
+        "consent was given after the cancel"
+    );
+    assert!(
+        !env.kinds()
+            .await
+            .contains(&"graph_setup.consented".to_owned())
+    );
+    let (_, answer) = env.status(&run).await;
+    assert_eq!(answer["state"], "cancelled");
 }
 
 #[tokio::test]

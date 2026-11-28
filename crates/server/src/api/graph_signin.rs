@@ -389,15 +389,26 @@ fn rfc3339(at: OffsetDateTime) -> Option<String> {
 /// A setup run that may be carried on: failed, cancelled, or still active but stale (the
 /// status shows that as failed).
 fn continuable(run: &SigninRun, stale: bool) -> Result<(), ApiError> {
-    if run.purpose != SigninPurpose::Setup {
-        return Err(ApiError::InvalidRequest);
+    if run.state.is_active() && !stale && run.purpose == SigninPurpose::Setup {
+        return Err(ApiError::SigninBusy);
     }
-    match run.state {
-        SigninState::Failed | SigninState::Cancelled => Ok(()),
-        SigninState::Waiting | SigninState::Working if stale => Ok(()),
-        SigninState::Waiting | SigninState::Working => Err(ApiError::SigninBusy),
-        SigninState::Done | SigninState::Expired => Err(ApiError::InvalidRequest),
+    if can_continue(run, stale) {
+        Ok(())
+    } else {
+        Err(ApiError::InvalidRequest)
     }
+}
+
+/// Whether a run can be carried on: the same rule the status answers as `can_continue`.
+fn can_continue(run: &SigninRun, stale: bool) -> bool {
+    let state = if stale {
+        SigninState::Failed
+    } else {
+        run.state
+    };
+    run.purpose == SigninPurpose::Setup
+        && matches!(state, SigninState::Failed | SigninState::Cancelled)
+        && (stale || run.signed_in_as.is_some())
 }
 
 /// Whether an active run is older than `stale_after`.
@@ -633,7 +644,8 @@ async fn await_sign_in(job: &Job, mut code: DeviceCode) -> Result<AdminTokens, S
             Ok(true) => {}
             Ok(false) => return Err(Stop::Cancelled),
             Err(e) => {
-                job.log("signed_in", &format!("the run could not be recorded: {e}"));
+                let _ = e;
+                job.log("signed_in", "the run could not be recorded");
                 return Err(Stop::progress_lost("signed_in"));
             }
         }
@@ -661,10 +673,8 @@ async fn await_sign_in(job: &Job, mut code: DeviceCode) -> Result<AdminTokens, S
                     ..SigninIds::default()
                 };
                 if let Err(e) = state.db().set_signin_ids(job.run, &ids).await {
-                    job.log(
-                        "signed_in",
-                        &format!("the account could not be recorded: {e}"),
-                    );
+                    let _ = e;
+                    job.log("signed_in", "the account could not be recorded");
                 }
                 return Ok(tokens);
             }
@@ -684,7 +694,8 @@ async fn begin_step(job: &Job, key: &'static str, message: Option<&str>) -> Resu
         Ok(true) => Ok(()),
         Ok(false) => Err(Stop::Cancelled),
         Err(e) => {
-            job.log(key, &format!("the step could not be recorded: {e}"));
+            let _ = e;
+            job.log(key, "the step could not be recorded");
             Err(Stop::progress_lost(key))
         }
     }
@@ -693,7 +704,8 @@ async fn begin_step(job: &Job, key: &'static str, message: Option<&str>) -> Resu
 /// Records ids the run learned. A failure is logged: the run goes on with what it holds.
 async fn learned(job: &Job, step: &str, ids: SigninIds) {
     if let Err(e) = job.state.db().set_signin_ids(job.run, &ids).await {
-        job.log(step, &format!("ids could not be recorded: {e}"));
+        let _ = e;
+        job.log(step, "ids could not be recorded");
     }
 }
 
@@ -899,10 +911,19 @@ async fn setup_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
         },
     )
     .await;
-    let assignment = dir
-        .ensure_sites_selected(&sp_id, &graph_sp)
+    let given = dir
+        .sites_selected_given(&sp_id, &graph_sp)
         .await
         .map_err(|e| stop_for("permission", &CONSENT, &e))?;
+    // A cancel during the waits above must stop before consent is given.
+    begin_step(job, "permission", Some(WAIT_OBJECTS)).await?;
+    let assignment = match given {
+        Some(id) => id,
+        None => dir
+            .give_sites_selected(&sp_id, &graph_sp)
+            .await
+            .map_err(|e| stop_for("permission", &CONSENT, &e))?,
+    };
     learned(
         job,
         "permission",
@@ -960,7 +981,8 @@ async fn setup_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
     drop(app_tokens);
     if works {
         if let Err(e) = db.set_graph_check_pending(job.connection, false).await {
-            job.log("check", &format!("the pending check was not cleared: {e}"));
+            let _ = e;
+            job.log("check", "the pending check was not cleared");
         }
         if let Some(address) = &job.library {
             library = approve_first_library(job, address).await?;
@@ -1045,7 +1067,10 @@ async fn make_secret(job: &Job, dir: &Directory, app: &AppIds) -> Result<records
     let secret_id = match stored {
         Ok(id) => id,
         Err(e) => {
-            job.log("secret", &format!("the secret store failed: {e}"));
+            // The store's error is logged by `ApiError::secret`-style callers elsewhere; here
+            // only the step is named.
+            let _ = e;
+            job.log("secret", "the secret store failed");
             let removed =
                 abandon_secret(job, dir, &app.object_id, &created.key_id, &name, None).await;
             return Err(if removed {
@@ -1132,10 +1157,8 @@ async fn make_secret(job: &Job, dir: &Directory, app: &AppIds) -> Result<records
                         .to_owned()
                 }
                 other => {
-                    job.log(
-                        "connection",
-                        &format!("the connection was not saved: {other}"),
-                    );
+                    let _ = other;
+                    job.log("connection", "the connection was not saved");
                     "ShareCraft could not save the connection.".to_owned()
                 }
             };
@@ -1307,7 +1330,7 @@ async fn finish(job: &Job, outcome: Result<String, Stop>) {
             }
             // Cancelled meanwhile: the route's word stands.
             Ok(false) => {}
-            Err(e) => job.log("end", &format!("the end could not be recorded: {e}")),
+            Err(_) => job.log("end", "the end could not be recorded"),
         },
         Err(Stop::Cancelled) => {}
         Err(Stop::Failed {
@@ -1336,7 +1359,7 @@ async fn finish(job: &Job, outcome: Result<String, Stop>) {
                     .await;
                 }
                 Ok(false) => {}
-                Err(e) => job.log("end", &format!("the end could not be recorded: {e}")),
+                Err(_) => job.log("end", "the end could not be recorded"),
             }
         }
     }
@@ -1419,9 +1442,7 @@ fn run_out(run: &SigninRun, stale_after: Duration, check_pending: bool) -> Value
             _ => run.message.clone(),
         }
     };
-    let can_continue = run.purpose == SigninPurpose::Setup
-        && matches!(state, SigninState::Failed | SigninState::Cancelled)
-        && (stale || run.signed_in_as.is_some());
+    let can_continue = can_continue(run, stale);
     let keys = step_keys(run.purpose, run.library_address.is_some());
     json!({
         "run": run.id,

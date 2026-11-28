@@ -399,6 +399,37 @@ impl Directory {
         app_sp: &str,
         graph_sp: &str,
     ) -> Result<String, DirError> {
+        match self.sites_selected_given(app_sp, graph_sp).await? {
+            Some(id) => Ok(id),
+            None => self.give_sites_selected(app_sp, graph_sp).await,
+        }
+    }
+
+    /// Step 4, the read half: the id of the assignment that already gives the app's service
+    /// principal `Sites.Selected`, if there is one. A `404` or `400` is retried on the object
+    /// wait. A caller that may be cancelled checks between this and [`Self::give_sites_selected`].
+    ///
+    /// # Errors
+    /// As any call.
+    pub async fn sites_selected_given(
+        &self,
+        app_sp: &str,
+        graph_sp: &str,
+    ) -> Result<Option<String>, DirError> {
+        self.waiting(|| async { self.assignment_of(app_sp, graph_sp).await })
+            .await
+    }
+
+    /// Step 4, the write half: gives the app's service principal `Sites.Selected` (admin
+    /// consent). Returns the assignment's id.
+    ///
+    /// # Errors
+    /// `Forbidden` for an account that may not give consent; as any call.
+    pub async fn give_sites_selected(
+        &self,
+        app_sp: &str,
+        graph_sp: &str,
+    ) -> Result<String, DirError> {
         self.waiting(|| async {
             if let Some(id) = self.assignment_of(app_sp, graph_sp).await? {
                 return Ok(id);
