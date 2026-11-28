@@ -236,9 +236,46 @@
  <section id="m365" aria-labelledby="m365-heading" hidden>
   <h2 id="m365-heading">Microsoft 365</h2>
   <p class="meta">ShareCraft reads SharePoint libraries as its own app, with read access only. ShareCraft's own permissions decide who sees a file; SharePoint's permissions are not read.</p>
-  <h3 id="m365-setup-heading">Set up the app</h3>
-  <ol id="m365-setup" class="list" aria-labelledby="m365-setup-heading"></ol>
-  <p class="note" id="m365-warning"></p>
+  <section id="m365-signin-card" aria-labelledby="m365-signin-heading" hidden>
+   <h3 id="m365-signin-heading">Set up with Microsoft</h3>
+   <p class="meta" id="m365-signin-who"></p>
+   <p class="meta" id="m365-signin-unverified"></p>
+   <form id="m365-signin-form" class="stack" aria-labelledby="m365-signin-heading" autocomplete="off">
+    <div class="field">
+     <label for="m365-signin-address">SharePoint address</label>
+     <input type="text" id="m365-signin-address" autocomplete="off" spellcheck="false" placeholder="contoso.sharepoint.com" aria-describedby="m365-signin-address-note">
+     <small id="m365-signin-address-note" class="meta">The address of any page on your SharePoint, or just the organisation's name.</small>
+    </div>
+    <div class="field">
+     <label for="m365-signin-name">Name</label>
+     <input type="text" id="m365-signin-name" autocomplete="off" maxlength="80" aria-describedby="m365-signin-name-note">
+     <small id="m365-signin-name-note" class="meta">Optional. The organisation's name is used when this is empty.</small>
+    </div>
+    <div class="field">
+     <label for="m365-signin-library">Also approve this library</label>
+     <input type="text" id="m365-signin-library" autocomplete="off" spellcheck="false" placeholder="https://contoso.sharepoint.com/sites/team/Shared Documents" aria-describedby="m365-signin-library-note">
+     <small id="m365-signin-library-note" class="meta">Optional. The address of the library, as you see it in your browser.</small>
+    </div>
+    <div class="row">
+     <button type="submit" id="m365-signin-start">Set up with Microsoft</button>
+    </div>
+   </form>
+  </section>
+  <div id="m365-setup-panel-host">
+   <section id="m365-signin-panel" aria-labelledby="m365-signin-title" hidden>
+    <h4 id="m365-signin-title"></h4>
+    <p id="m365-signin-status" role="status" class="msg ok" tabindex="-1"></p>
+    <div id="m365-signin-codebox" hidden>
+     <p class="signin-code" id="m365-signin-code" tabindex="-1" aria-label="Your sign-in code"></p>
+     <div class="row">
+      <button type="button" id="m365-signin-copy" class="plain">Copy code</button>
+      <a class="button plain" id="m365-signin-open" href="https://microsoft.com/devicelogin" target="_blank" rel="noopener">Open microsoft.com/devicelogin</a>
+     </div>
+    </div>
+    <ol id="m365-signin-steps" class="list" hidden></ol>
+    <div class="row" id="m365-signin-actions"></div>
+   </section>
+  </div>
   <h3 id="m365-tenants-heading">Connections</h3>
   <div class="scroll">
    <table class="banded" id="m365-tenants-table" hidden>
@@ -249,6 +286,7 @@
       <th scope="col">SharePoint address</th>
       <th scope="col">Application (client) id</th>
       <th scope="col">Client secret</th>
+      <th scope="col">Set up</th>
       <th scope="col"><span class="visually-hidden">Actions</span></th>
      </tr>
     </thead>
@@ -256,37 +294,44 @@
    </table>
   </div>
   <p id="m365-tenants-none" class="meta" hidden>No connection is set up yet. Add one to approve SharePoint libraries.</p>
-  <form id="m365-form" class="stack" aria-labelledby="m365-form-heading" autocomplete="off">
-   <h4 id="m365-form-heading">Add a connection</h4>
-   <div class="field">
-    <label for="m365-name">Name</label>
-    <input type="text" id="m365-name" autocomplete="off" maxlength="80">
-   </div>
-   <div class="field">
-    <label for="m365-address">SharePoint address</label>
-    <input type="text" id="m365-address" autocomplete="off" spellcheck="false" placeholder="contoso.sharepoint.com" aria-describedby="m365-address-note">
-    <small id="m365-address-note" class="meta">The address of any page on your SharePoint, or just the organisation's name.</small>
-   </div>
-   <div class="field">
-    <label for="m365-client">Application (client) id</label>
-    <input type="text" id="m365-client" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000">
-   </div>
-   <div class="field">
-    <label for="m365-secret">Client secret</label>
-    <input type="password" id="m365-secret" autocomplete="new-password" maxlength="512" aria-describedby="m365-secret-note">
-    <small id="m365-secret-note" class="meta"></small>
-   </div>
-   <div class="field">
-    <label for="m365-expires">Secret ends on</label>
-    <input type="date" id="m365-expires" aria-describedby="m365-expires-note">
-    <small id="m365-expires-note" class="meta">So that ShareCraft can warn you before it stops working. Optional.</small>
-   </div>
-   <div class="row">
-    <button type="submit" id="m365-save">Save connection</button>
-    <button type="button" id="m365-cancel" class="plain" hidden>Cancel</button>
-   </div>
-  </form>
+  <div id="m365-renew-panel-host"></div>
   <p id="m365-msg" role="alert" class="msg" tabindex="-1"></p>
+  <details id="m365-manual">
+   <summary>Set it up by hand</summary>
+   <h3 id="m365-setup-heading">Set up the app</h3>
+   <ol id="m365-setup" class="list" aria-labelledby="m365-setup-heading"></ol>
+   <p class="note" id="m365-warning"></p>
+   <form id="m365-form" class="stack" aria-labelledby="m365-form-heading" autocomplete="off">
+    <h4 id="m365-form-heading">Add a connection</h4>
+    <div class="field">
+     <label for="m365-name">Name</label>
+     <input type="text" id="m365-name" autocomplete="off" maxlength="80">
+    </div>
+    <div class="field">
+     <label for="m365-address">SharePoint address</label>
+     <input type="text" id="m365-address" autocomplete="off" spellcheck="false" placeholder="contoso.sharepoint.com" aria-describedby="m365-address-note">
+     <small id="m365-address-note" class="meta">The address of any page on your SharePoint, or just the organisation's name.</small>
+    </div>
+    <div class="field">
+     <label for="m365-client">Application (client) id</label>
+     <input type="text" id="m365-client" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000">
+    </div>
+    <div class="field">
+     <label for="m365-secret">Client secret</label>
+     <input type="password" id="m365-secret" autocomplete="new-password" maxlength="512" aria-describedby="m365-secret-note">
+     <small id="m365-secret-note" class="meta"></small>
+    </div>
+    <div class="field">
+     <label for="m365-expires">Secret ends on</label>
+     <input type="date" id="m365-expires" aria-describedby="m365-expires-note">
+     <small id="m365-expires-note" class="meta">So that ShareCraft can warn you before it stops working. Optional.</small>
+    </div>
+    <div class="row">
+     <button type="submit" id="m365-save">Save connection</button>
+     <button type="button" id="m365-cancel" class="plain" hidden>Cancel</button>
+    </div>
+   </form>
+  </details>
   <h3 id="m365-libraries-heading">Approved libraries</h3>
   <p class="meta" id="m365-approve-again"></p>
   <div class="scroll">
@@ -318,15 +363,25 @@
    <div><button type="submit">Approve library</button></div>
   </form>
   <p id="m365-approve-msg" role="alert" class="msg" tabindex="-1"></p>
+  <div id="m365-grant-panel-host"></div>
   <section id="m365-grant" aria-labelledby="m365-grant-heading" hidden>
    <h4 id="m365-grant-heading">Grant ShareCraft access to the site</h4>
-   <p class="meta" id="m365-grant-help"></p>
-   <pre class="text" id="m365-grant-request" tabindex="0" aria-label="The request to send in Graph Explorer"></pre>
-   <div class="row">
-    <button type="button" id="m365-grant-copy" class="plain">Copy</button>
-    <button type="button" id="m365-grant-check" class="plain" hidden>Check</button>
+   <div id="m365-grant-signin" hidden>
+    <p class="meta" id="m365-grant-who"></p>
+    <div class="row">
+     <button type="button" id="m365-grant-start">Grant access</button>
+    </div>
    </div>
-   <p id="m365-grant-msg" role="status" class="msg ok"></p>
+   <details id="m365-grant-manual">
+    <summary>Or grant it by hand in Graph Explorer</summary>
+    <p class="meta" id="m365-grant-help"></p>
+    <pre class="text" id="m365-grant-request" tabindex="0" aria-label="The request to send in Graph Explorer"></pre>
+    <div class="row">
+     <button type="button" id="m365-grant-copy" class="plain">Copy</button>
+     <button type="button" id="m365-grant-check" class="plain" hidden>Check</button>
+    </div>
+    <p id="m365-grant-msg" role="status" class="msg ok"></p>
+   </details>
   </section>
  </section>
  <section id="global" aria-labelledby="global-heading" hidden>

@@ -4,20 +4,34 @@ import { readFileSync } from 'node:fs';
 import {
   APPROVE_AGAIN_NOTE,
   CONNECT_SENTENCE,
+  GRANT_WHO,
+  grantApproved,
   SETUP_STEPS,
   SETUP_WARNING,
+  SIGNIN_UNVERIFIED,
+  SIGNIN_WHO,
+  WAITING_AFTER_RELOAD,
   checkText,
+  codeLine,
   connectedText,
   expiryOf,
   graphExplorerRequest,
   libraryRows,
   microsoftErrorText,
+  minutesLeft,
   needsGrant,
+  opensManual,
+  organisationOf,
+  removeTenantQuestion,
   secretLine,
+  setUpByText,
   sharePointFileNote,
   sharePointHiddenLines,
   sharePointSummary,
+  signinPanel,
+  signinView,
   siteNameOf,
+  stepRows,
   tenantRows,
   validClientId,
   withdrawQuestion,
@@ -209,4 +223,216 @@ test('the settings tables are banded and the pages use the existing styles', () 
   assert.match(read('site.html'), /name="library-source" value="sharepoint"/);
   assert.match(read('library-settings.html'), /Update now/);
   assert.match(read('file.html'), /id="sharepoint-note"/);
+});
+
+// ---- setting up by one administrator sign-in ----
+
+const T0 = Date.parse('2026-11-28T10:00:00Z');
+const setupSteps = (...states) =>
+  ['signed_in', 'app', 'permission', 'secret', 'connection', 'library', 'check'].map((key, at) => ({ key, state: states[at] ?? 'waiting' }));
+
+/** Everything a view shows, as one string: what a person reads and the buttons they can press. */
+const shown = (view) =>
+  [view.title, view.status, view.code?.text, view.code?.linkText, view.code?.copyText, ...view.steps.map((s) => `${s.label}: ${s.mark}`), ...view.buttons.map((b) => `[${b.label}]`)]
+    .filter(Boolean)
+    .join('\n');
+
+test('minutes_left_rounds_down_and_stops_at_zero', () => {
+  assert.equal(minutesLeft(T0 + 14 * 60000 + 59000, T0), 14);
+  assert.equal(minutesLeft(new Date(T0 + 60000).toISOString(), new Date(T0).toISOString()), 1);
+  assert.equal(minutesLeft(T0 + 59000, T0), 0);
+  assert.equal(minutesLeft(T0 - 5000, T0), 0);
+  assert.equal(minutesLeft('nonsense', T0), 0);
+});
+
+test('code_line_names_code_organisation_and_minutes', () => {
+  assert.equal(
+    codeLine('ABCD-EFGH', 'contoso', 14),
+    'Open microsoft.com/devicelogin, enter the code ABCD-EFGH and sign in as an administrator of contoso. The code works for 14 more minutes.',
+  );
+  assert.match(codeLine('ABCD-EFGH', 'contoso', 1), /works for 1 more minute\.$/);
+  assert.match(codeLine('ABCD-EFGH', 'contoso', 0), /works for less than a minute\.$/);
+  assert.equal(organisationOf('https://contoso.sharepoint.com/sites/team'), 'contoso');
+  assert.equal(organisationOf('Contoso.SharePoint.com'), 'contoso');
+  assert.equal(organisationOf('contoso'), 'contoso');
+  assert.equal(organisationOf(''), '');
+});
+
+test('step_rows_mark_done_now_and_not_yet', () => {
+  const rows = stepRows('setup', setupSteps('done', 'done', 'current'), 'ana@contoso.com');
+  assert.equal(rows.length, 7);
+  assert.deepEqual(rows[0], { label: 'Signed in as ana@contoso.com', state: 'done', mark: 'Done' });
+  assert.deepEqual(rows[1], { label: 'Made the app ShareCraft', state: 'done', mark: 'Done' });
+  assert.deepEqual(rows[2], { label: 'Gave it permission to read chosen sites', state: 'current', mark: 'Now' });
+  assert.deepEqual(rows[3], { label: 'Added a client secret', state: 'waiting', mark: 'Not yet' });
+  assert.equal(rows[4].label, 'Saved the connection');
+  assert.equal(rows[5].label, 'Approve the library');
+  assert.equal(rows[6].label, 'Checking the app can sign in');
+  const stopped = stepRows('setup', setupSteps('done', 'failed'), null);
+  assert.equal(stopped[0].label, 'Signed in');
+  assert.equal(stopped[1].mark, 'Stopped');
+  // The mark is a word, so colour is never the only sign.
+  for (const row of rows) assert.match(row.mark, /^[A-Za-z ]+$/);
+  assert.deepEqual(stepRows('setup', undefined, null), []);
+});
+
+test('step_rows_for_grant_and_renew', () => {
+  const grant = stepRows('grant', [{ key: 'signed_in', state: 'done' }, { key: 'site', state: 'done' }, { key: 'grant', state: 'current' }, { key: 'approve', state: 'waiting' }], 'ana@contoso.com');
+  assert.deepEqual(grant.map((r) => r.label), ['Signed in as ana@contoso.com', 'Found the site', 'Gave ShareCraft read access', 'Approved the library']);
+  const renew = stepRows('renew', ['signed_in', 'app', 'secret', 'prove', 'commit', 'remove_old'].map((key) => ({ key, state: 'waiting' })), null);
+  assert.deepEqual(renew.slice(1).map((r) => r.label), [
+    'Found the app',
+    'Added a new client secret',
+    'Checked the new secret signs in',
+    'Switched to the new secret',
+    'Removed the old secret',
+  ]);
+});
+
+test('panel_for_each_answer', () => {
+  assert.equal(signinPanel(null), 'none');
+  assert.equal(signinPanel(undefined), 'none');
+  assert.equal(signinPanel({ state: 'waiting' }), 'waiting');
+  assert.equal(signinPanel({ state: 'working' }), 'working');
+  assert.equal(signinPanel({ state: 'done', check_pending: false }), 'done');
+  assert.equal(signinPanel({ state: 'done', check_pending: true }), 'done_pending');
+  assert.equal(signinPanel({ state: 'failed' }), 'failed');
+  assert.equal(signinPanel({ state: 'cancelled' }), 'failed');
+  assert.equal(signinPanel({ state: 'expired' }), 'failed');
+  assert.equal(signinView(null), null);
+});
+
+test('conditional_access_opens_manual', () => {
+  assert.ok(opensManual({ state: 'failed', reason: 'conditional_access' }));
+  assert.ok(opensManual({ state: 'failed', reason: 'unverified' }));
+  assert.ok(!opensManual({ state: 'failed', reason: 'declined' }));
+  assert.ok(!opensManual(null));
+  const failed = signinView({ purpose: 'setup', state: 'failed', reason: 'conditional_access', message: 'Set ShareCraft up by hand.', steps: setupSteps('done'), can_continue: false });
+  assert.ok(failed.openManual);
+  assert.ok(!signinView({ purpose: 'setup', state: 'failed', reason: 'declined', message: 'Declined.', steps: [] }).openManual);
+});
+
+test('a_connection_row_knows_how_it_was_set_up_and_whether_it_waits', () => {
+  const [by, hand] = tenantRows([
+    { id: 'a', name: 'A', host: 'a.sharepoint.com', client_id: CLIENT, secret_set: true, set_up_by: 'signin', check_pending: true },
+    { id: 'b', name: 'B', host: 'b.sharepoint.com', client_id: CLIENT, secret_set: true },
+  ]);
+  assert.equal(by.setUpBy, 'signin');
+  assert.equal(by.checkPending, true);
+  assert.equal(hand.setUpBy, 'manual');
+  assert.equal(hand.checkPending, false);
+  assert.ok(grantApproved({ purpose: 'grant', state: 'done', message: 'Access is granted and the library is approved.' }));
+  assert.ok(!grantApproved({ purpose: 'grant', state: 'done', message: 'Access is granted, but SharePoint has not let ShareCraft in yet.' }));
+  assert.ok(!grantApproved({ purpose: 'setup', state: 'done', message: 'Access is granted and the library is approved.' }));
+});
+
+test('set_up_by_text', () => {
+  assert.equal(setUpByText('signin'), 'By sign-in');
+  assert.equal(setUpByText('manual'), 'By hand');
+  assert.equal(setUpByText(undefined), 'By hand');
+});
+
+test('remove_question_names_the_entra_app', () => {
+  const entra = 'The app ShareCraft in Microsoft Entra stays. Delete it there if you no longer need it.';
+  assert.ok(removeTenantQuestion('Contoso', 'signin').endsWith(entra));
+  assert.ok(!removeTenantQuestion('Contoso', 'manual').includes('Entra'));
+  assert.ok(!removeTenantQuestion('Contoso').includes('Entra'));
+});
+
+test('signin_errors_have_sentences', () => {
+  assert.equal(microsoftErrorText('signin_busy'), 'Another Microsoft sign-in is in progress. Wait for it, or cancel it.');
+  assert.match(microsoftErrorText('signin_unavailable'), /Set it up by hand\.$/);
+  assert.equal(microsoftErrorText('signin_finished'), 'That sign-in has finished already.');
+});
+
+test('the_who_and_unverified_sentences_are_the_design_text', () => {
+  assert.equal(
+    SIGNIN_WHO,
+    'Sign in as a Global Administrator, or as a Privileged Role Administrator who is also a Cloud Application Administrator. To approve a library in the same step, also be a SharePoint Administrator and a member of its site.',
+  );
+  assert.equal(SIGNIN_UNVERIFIED, "You will see that ShareCraft Setup is unverified. That is expected until ThineCraft finishes Microsoft's publisher check.");
+  assert.equal(GRANT_WHO, 'You sign in as a SharePoint Administrator who is a member of the site.');
+});
+
+test('a_waiting_run_with_the_code_shows_code_link_copy_and_cancel', () => {
+  const code = { userCode: 'ABCD-EFGH', verificationUri: 'https://login.microsoftonline.com/common/oauth2/deviceauth', expiresAt: T0 + 14 * 60000 + 30000 };
+  const view = signinView({ purpose: 'setup', state: 'waiting', steps: setupSteps('current') }, { code, now: T0, organisation: 'contoso' });
+  assert.equal(view.kind, 'waiting');
+  assert.equal(view.focus, 'code');
+  assert.equal(view.code.text, 'ABCD-EFGH');
+  assert.equal(view.code.uri, code.verificationUri);
+  const text = shown(view);
+  assert.ok(text.includes('The code works for 14 more minutes.'));
+  assert.ok(text.includes('Open microsoft.com/devicelogin'));
+  assert.ok(text.includes('Copy code'));
+  assert.ok(text.includes('[Cancel]'));
+});
+
+test('waiting_after_reload_says_cancel_and_start_again', () => {
+  // A reloaded page has the run's answer and no code: the server never sends the code twice.
+  const run = { purpose: 'setup', state: 'waiting', step: 'signed_in', steps: setupSteps('current'), message: WAITING_AFTER_RELOAD, check_pending: false };
+  const view = signinView(run, { code: null, now: T0, organisation: 'contoso' });
+  const text = shown(view);
+  assert.ok(text.includes('A sign-in is waiting. Cancel it and start again to see a new code.'));
+  assert.deepEqual(view.buttons, [{ action: 'cancel', label: 'Cancel' }]);
+  assert.equal(view.code, null);
+  assert.ok(!/[A-Z]{4}-[A-Z]{4}/.test(text), 'no code is shown');
+  // The same when the server's own wording is missing.
+  assert.ok(shown(signinView({ purpose: 'setup', state: 'waiting' }, {})).includes('Cancel it and start again'));
+});
+
+test('working_shows_the_steps_the_server_sentence_and_cancel', () => {
+  const run = { purpose: 'setup', state: 'working', signed_in_as: 'ana@contoso.com', steps: setupSteps('done', 'current'), message: 'Microsoft is still setting up the app. This usually takes a few seconds.' };
+  const text = shown(signinView(run, { organisation: 'contoso' }));
+  assert.ok(text.includes('Signed in as ana@contoso.com: Done'));
+  assert.ok(text.includes('Made the app ShareCraft: Now'));
+  assert.ok(text.includes('Saved the connection: Not yet'));
+  assert.ok(text.includes('Microsoft is still setting up the app.'));
+  assert.ok(text.includes('[Cancel]'));
+});
+
+test('done_and_done_pending_say_what_the_server_says', () => {
+  const done = signinView({ purpose: 'setup', state: 'done', message: '' }, { organisation: 'contoso' });
+  assert.equal(done.status, 'Connected to contoso. ShareCraft signed in as its own app. Approve a library next.');
+  assert.deepEqual(done.buttons, [{ action: 'dismiss', label: 'Close' }]);
+  const pending = signinView({ purpose: 'setup', state: 'done', check_pending: true, message: 'Set up. Microsoft has not yet accepted the new secret. Choose Check again in a few minutes.' });
+  assert.equal(pending.kind, 'done_pending');
+  assert.match(pending.status, /Choose Check again/);
+});
+
+test('failed_offers_continue_only_for_setup_that_can_continue', () => {
+  const base = { state: 'failed', reason: 'not_administrator', message: 'Microsoft 365 did not let this account give the app its permission.', steps: setupSteps('done', 'done', 'failed') };
+  const setup = signinView({ ...base, purpose: 'setup', can_continue: true });
+  assert.deepEqual(setup.buttons.map((b) => b.label), ['Continue setup', 'Start again']);
+  assert.ok(shown(setup).includes('Gave it permission to read chosen sites: Stopped'));
+  assert.deepEqual(signinView({ ...base, purpose: 'setup', can_continue: false }).buttons.map((b) => b.label), ['Start again']);
+  // Grant and renew never show "Continue setup", even if the server says they can continue.
+  for (const purpose of ['grant', 'renew']) {
+    const labels = signinView({ ...base, purpose, can_continue: true }).buttons.map((b) => b.label);
+    assert.ok(!labels.includes('Continue setup'), purpose);
+  }
+  // A cancelled run reads as stopped, with the server's sentence.
+  assert.equal(signinView({ purpose: 'setup', state: 'cancelled', message: 'Cancelled. Nothing more was changed.', steps: [] }).status, 'Cancelled. Nothing more was changed.');
+});
+
+test('no_view_shows_a_token_secret_or_key_id', () => {
+  const run = { purpose: 'renew', state: 'working', steps: [], message: 'Waiting for Microsoft to accept the new secret.', access_token: 'tok', client_secret: 'hunter2', key_id: 'kkkk' };
+  const text = shown(signinView(run, {}));
+  assert.ok(!/tok\b|hunter2|kkkk/.test(text));
+});
+
+test('sharing_page_has_the_signin_parts', () => {
+  const html = read('sharing.html');
+  assert.match(html, /id="m365-signin-card"/);
+  assert.match(html, /Set up with Microsoft<\/button>/);
+  assert.match(html, /id="m365-signin-status"[^>]*role="status"|role="status"[^>]*id="m365-signin-status"/);
+  assert.match(html, /<details id="m365-manual">\s*<summary>Set it up by hand<\/summary>/);
+  assert.doesNotMatch(html, /<details id="m365-manual"[^>]*\bopen\b/);
+  assert.match(html, /<details id="m365-grant-manual">\s*<summary>Or grant it by hand in Graph Explorer<\/summary>/);
+  assert.match(html, /target="_blank" rel="noopener"/);
+  assert.match(html, /Copy code<\/button>/);
+  const js = read('sharing.js');
+  // The code is held in memory only.
+  assert.doesNotMatch(js, /(localStorage|sessionStorage|indexedDB)[^\n]*(code|signin)/i);
+  assert.match(js, /\/settings\/microsoft365\/signins/);
 });

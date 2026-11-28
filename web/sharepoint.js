@@ -72,6 +72,8 @@ export function tenantRows(tenants, when = (text) => String(text ?? '')) {
     secret: secretLine(tenant, when),
     warning: typeof tenant.secret_warning === 'string' ? tenant.secret_warning : '',
     libraries: Number(tenant.libraries_using) || 0,
+    setUpBy: tenant.set_up_by === 'signin' ? 'signin' : 'manual',
+    checkPending: tenant.check_pending === true,
   }));
 }
 
@@ -121,9 +123,11 @@ export function withdrawQuestion(name, connected) {
     : `Stop approving ${name}? Nothing in SharePoint is changed.`;
 }
 
-/** The question before a tenant is removed. */
-export const removeTenantQuestion = (name) =>
-  `Remove the Microsoft 365 connection ${name}? Its client secret is deleted here. Nothing in Microsoft 365 is changed.`;
+/** The question before a tenant is removed. A connection made by sign-in also leaves its app in Entra. */
+export const removeTenantQuestion = (name, setUpBy = 'manual') =>
+  `Remove the Microsoft 365 connection ${name}? Its client secret is deleted here. Nothing in Microsoft 365 is changed.${
+    setUpBy === 'signin' ? ' The app ShareCraft in Microsoft Entra stays. Delete it there if you no longer need it.' : ''
+  }`;
 
 /** The sentence for an answer to a settings change; the server's own sentence where it gives one. */
 export function microsoftErrorText(code, data) {
@@ -133,6 +137,12 @@ export function microsoftErrorText(code, data) {
       return 'Give the connection a name of 1 to 80 characters.';
     case 'invalid_request':
       return 'Check the address, the application (client) id and the client secret. The id looks like 00000000-0000-0000-0000-000000000000.';
+    case 'signin_busy':
+      return 'Another Microsoft sign-in is in progress. Wait for it, or cancel it.';
+    case 'signin_unavailable':
+      return 'Signing in to Microsoft to set things up is not available here. Set it up by hand.';
+    case 'signin_finished':
+      return 'That sign-in has finished already.';
     case 'secret_store_unavailable':
       return 'The secret store could not be reached. Nothing was saved. Try again in a moment.';
     case 'tenant_in_use':
@@ -156,6 +166,201 @@ export function checkText(answer) {
 /** Whether a check or an approval says the grant is missing, and so the request should be shown. */
 export function needsGrant(answer) {
   return (answer?.reason === 'not_granted' || answer?.error === 'library_not_granted') && Boolean(answer?.site_id) && Boolean(answer?.client_id);
+}
+
+// ---- setting up by one administrator sign-in ----
+// The page shows the user code and the verification address and nothing else of the sign-in:
+// never a token, a secret or a key id. The server's answers carry none.
+
+/** Who may sign in to set up (design section 16, "Ready"). */
+export const SIGNIN_WHO =
+  'Sign in as a Global Administrator, or as a Privileged Role Administrator who is also a Cloud Application Administrator. To approve a library in the same step, also be a SharePoint Administrator and a member of its site.';
+
+export const SIGNIN_UNVERIFIED =
+  "You will see that ShareCraft Setup is unverified. That is expected until ThineCraft finishes Microsoft's publisher check.";
+
+/** Who may sign in to grant access to a site. */
+export const GRANT_WHO = 'You sign in as a SharePoint Administrator who is a member of the site.';
+
+/** What a waiting run says when the page has no code to show (after a reload). The server says the same. */
+export const WAITING_AFTER_RELOAD = 'A sign-in is waiting. Cancel it and start again to see a new code.';
+
+/** The sentence a hand-made connection gets for Renew; the server answers the same. */
+export const RENEW_BY_HAND = 'This connection was set up by hand. Renew its secret in Microsoft Entra.';
+
+/** Whole minutes from `now` to `expiresAt` (a date, a time in milliseconds or text), never below 0. */
+export function minutesLeft(expiresAt, now = Date.now()) {
+  const end = new Date(expiresAt).getTime();
+  const from = new Date(now).getTime();
+  if (Number.isNaN(end) || Number.isNaN(from)) return 0;
+  return Math.max(0, Math.floor((end - from) / 60000));
+}
+
+/** The sentence beside the code (design section 6, "Waiting"). */
+export function codeLine(userCode, organisation, minutes) {
+  const left = minutes === 1 ? '1 more minute' : minutes <= 0 ? 'less than a minute' : `${minutes} more minutes`;
+  return `Open microsoft.com/devicelogin, enter the code ${userCode} and sign in as an administrator of ${organisation}. The code works for ${left}.`;
+}
+
+/** The organisation's name from an address (`contoso.sharepoint.com`, a page of it, or `contoso`). */
+export function organisationOf(text) {
+  const typed = typeof text === 'string' ? text.trim() : '';
+  if (typed === '') return '';
+  let host = typed;
+  try {
+    host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(typed) ? typed : `https://${typed}`).hostname;
+  } catch {
+    host = typed.split('/')[0];
+  }
+  return host.toLowerCase().replace(/\.sharepoint\.com$/, '').replace(/-admin$/, '');
+}
+
+const STEP_LABELS = {
+  setup: {
+    app: 'Made the app ShareCraft',
+    permission: 'Gave it permission to read chosen sites',
+    secret: 'Added a client secret',
+    connection: 'Saved the connection',
+    library: 'Approve the library',
+    check: 'Checking the app can sign in',
+  },
+  grant: {
+    site: 'Found the site',
+    grant: 'Gave ShareCraft read access',
+    approve: 'Approved the library',
+  },
+  renew: {
+    app: 'Found the app',
+    secret: 'Added a new client secret',
+    prove: 'Checked the new secret signs in',
+    commit: 'Switched to the new secret',
+    remove_old: 'Removed the old secret',
+  },
+};
+
+const STEP_MARKS = { done: 'Done', current: 'Now', waiting: 'Not yet', failed: 'Stopped' };
+
+/** The steps of a run as rows: a label, the server's state and a word for it (never colour alone). */
+export function stepRows(purpose, steps, signedInAs) {
+  const labels = STEP_LABELS[purpose] ?? {};
+  return (Array.isArray(steps) ? steps : []).map((step) => {
+    const label =
+      step.key === 'signed_in'
+        ? typeof signedInAs === 'string' && signedInAs !== ''
+          ? `Signed in as ${signedInAs}`
+          : 'Signed in'
+        : (labels[step.key] ?? String(step.key ?? '').replaceAll('_', ' '));
+    return { label, state: step.state, mark: STEP_MARKS[step.state] ?? 'Not yet' };
+  });
+}
+
+/** Which panel a run's answer needs. */
+export function signinPanel(run) {
+  if (run === null || typeof run !== 'object') return 'none';
+  switch (run.state) {
+    case 'waiting':
+      return 'waiting';
+    case 'working':
+      return 'working';
+    case 'done':
+      return run.check_pending ? 'done_pending' : 'done';
+    case 'failed':
+    case 'cancelled':
+    case 'expired':
+      return 'failed';
+    default:
+      return 'none';
+  }
+}
+
+/** Whether a stopped run is a reason to open "Set it up by hand". */
+export function opensManual(run) {
+  return run?.reason === 'conditional_access' || run?.reason === 'unverified';
+}
+
+/** Whether a grant run ended with the library approved, so the request for the site is no longer needed. */
+export const grantApproved = (run) =>
+  run?.purpose === 'grant' && run?.state === 'done' && String(run.message ?? '').startsWith('Access is granted and the library is approved.');
+
+/** "By sign-in" or "By hand": how a connection was set up. */
+export const setUpByText = (setUpBy) => (setUpBy === 'signin' ? 'By sign-in' : 'By hand');
+
+const PANEL_TITLES = {
+  setup: 'Setting up with Microsoft',
+  grant: 'Granting access with Microsoft',
+  renew: 'Renewing the secret with Microsoft',
+};
+
+const DONE_DEFAULT = {
+  setup: (organisation) => `Connected to ${organisation}. ShareCraft signed in as its own app. Approve a library next.`,
+  grant: () => 'Access is granted and the library is approved.',
+  renew: () => 'The secret is renewed.',
+};
+
+/**
+ * What the panel for a run shows, as plain data the page draws and the tests read.
+ * `ctx.code` is `{userCode, verificationUri, expiresAt}` while this page holds the code from the start
+ * answer (kept in memory only), else null. A reloaded page never has one.
+ */
+export function signinView(run, ctx = {}) {
+  const kind = signinPanel(run);
+  if (kind === 'none') return null;
+  const purpose = run.purpose ?? 'setup';
+  const organisation = ctx.organisation || 'your organisation';
+  const view = {
+    kind,
+    title: PANEL_TITLES[purpose] ?? PANEL_TITLES.setup,
+    status: '',
+    ok: true,
+    code: null,
+    steps: [],
+    buttons: [],
+    openManual: false,
+    focus: 'status',
+  };
+  const message = typeof run.message === 'string' ? run.message.trim() : '';
+  const cancel = { action: 'cancel', label: 'Cancel' };
+  if (kind === 'waiting') {
+    if (ctx.code?.userCode) {
+      const minutes = minutesLeft(ctx.code.expiresAt, ctx.now ?? Date.now());
+      view.status = codeLine(ctx.code.userCode, organisation, minutes);
+      view.code = {
+        text: ctx.code.userCode,
+        uri: ctx.code.verificationUri,
+        linkText: 'Open microsoft.com/devicelogin',
+        copyText: 'Copy code',
+      };
+      view.focus = 'code';
+    } else {
+      view.status = WAITING_AFTER_RELOAD;
+    }
+    view.buttons = [cancel];
+    return view;
+  }
+  view.steps = stepRows(purpose, run.steps, run.signed_in_as);
+  if (kind === 'working') {
+    view.status = message;
+    view.buttons = [cancel];
+    view.focus = null;
+    return view;
+  }
+  if (kind === 'done' || kind === 'done_pending') {
+    view.status = message || DONE_DEFAULT[purpose]?.(organisation) || '';
+    view.steps = [];
+    view.buttons = [{ action: 'dismiss', label: 'Close' }];
+    return view;
+  }
+  // Stopped, cancelled or ran out.
+  view.ok = false;
+  view.status = message || 'The sign-in did not finish. Nothing more was changed.';
+  view.openManual = opensManual(run);
+  if (purpose === 'setup') {
+    if (run.can_continue === true) view.buttons.push({ action: 'continue', label: 'Continue setup' });
+    view.buttons.push({ action: 'dismiss', label: 'Start again' });
+  } else {
+    view.buttons.push({ action: 'dismiss', label: 'Close' });
+  }
+  return view;
 }
 
 // ---- the source of a connected library ----
