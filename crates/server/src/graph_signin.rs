@@ -11,6 +11,18 @@
 //! [`DeviceCode::user_code`], once, in the start answer), or a word of an answer's text. Only
 //! the `error` word and the numeric `error_codes` of a failed answer are read; the
 //! `error_description` never is. Nothing here logs.
+//!
+//! Secret strings (the access token, the ID token, the device code, the user code) are moved
+//! out of the parsed answer rather than cloned, and every copy this module owns is wiped when
+//! it is finished with: the answer's body, the parsed JSON, the request form and the moved
+//! strings. Wiping is best effort.
+//!
+//! What is not wiped: the copies inside reqwest, hyper and the TLS library (the request body
+//! handed to reqwest, each response chunk and the TLS records), serde_json's parsing scratch,
+//! the growth copies of the form string built by `graph_auth::form`, memory the allocator has
+//! already freed, registers and stack slots, and anything the operating system swaps out or
+//! writes to a crash dump. The bearer token lent out by [`AdminTokens::bearer`] is copied into
+//! request headers by whoever uses it, and those copies are theirs.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -34,6 +46,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SLOW_DOWN: Duration = Duration::from_secs(5);
 /// Used when the service does not say how long a token lasts.
 const DEFAULT_LIFETIME: Duration = Duration::from_secs(3600);
+/// The wait between polls never grows past this because of `slow_down` or a service hiccup.
+const LONGEST_INTERVAL: Duration = Duration::from_secs(60);
+/// The most body a token or device-code answer may have; it is read into one buffer of this size
+/// so no growth copy is left behind.
+const MAX_BODY: usize = 64 * 1024;
+/// Network errors in a row a poll rides out before the run ends as `Offline`.
+const NETWORK_RETRIES: u8 = 2;
 
 /// What a sign-in is asking permission for. Each asks only for what its job needs, in full
 /// names, and never `offline_access`.
@@ -230,11 +249,52 @@ pub fn failure_for(error: &str, codes: &[u64]) -> SigninFailure {
 
 // ---- secrets in memory ---------------------------------------------------------------------------
 
-/// Overwrites a string's bytes with zeros and empties it.
+/// Overwrites `bytes` with zeros.
+fn wipe_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(&*bytes);
+}
+
+/// Overwrites a string's bytes with zeros and empties it. Best effort, not a guarantee: the
+/// compiler is told not to drop the writes, but copies made elsewhere (see the module notes)
+/// and memory already freed are out of its reach.
 fn wipe(text: &mut String) {
     let mut bytes = std::mem::take(text).into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
+    wipe_bytes(&mut bytes);
+}
+
+/// Wipes every string in a parsed answer (object keys are names, not secrets).
+fn wipe_value(value: &mut Value) {
+    match value {
+        Value::String(text) => wipe(text),
+        Value::Array(items) => items.iter_mut().for_each(wipe_value),
+        Value::Object(map) => map.iter_mut().for_each(|(_, item)| wipe_value(item)),
+        _ => {}
+    }
+}
+
+/// A secret string that wipes itself when dropped.
+struct Wiped(String);
+
+impl Wiped {
+    /// The string, moved out; this value is left empty.
+    fn into_inner(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Moves the non-empty string `name` out of an object, leaving nothing behind to clone.
+fn take_string(value: &mut Value, name: &str) -> Option<Wiped> {
+    match value.get_mut(name)? {
+        Value::String(text) if !text.is_empty() => Some(Wiped(std::mem::take(text))),
+        _ => None,
+    }
 }
 
 /// The administrator's tokens: held by one run, in memory only, wiped when dropped. Its `Debug`
@@ -326,9 +386,22 @@ pub struct DeviceCode {
     verification_uri: Url,
     expires_at: Instant,
     interval: Duration,
+    /// Network errors in a row so far.
+    failures: u8,
 }
 
 impl DeviceCode {
+    /// Makes the wait five seconds longer, up to [`LONGEST_INTERVAL`] (a wait already longer
+    /// than that is left as it is).
+    fn lengthen(&mut self) {
+        let longer = self.interval + SLOW_DOWN;
+        self.interval = if longer > LONGEST_INTERVAL {
+            LONGEST_INTERVAL.max(self.interval)
+        } else {
+            longer
+        };
+    }
+
     /// The short code the administrator types. Shown once, in the start answer.
     #[must_use]
     pub fn user_code(&self) -> &str {
@@ -360,8 +433,9 @@ impl DeviceCode {
     }
 
     /// One poll of the token endpoint. Past the code's end this answers `Expired` without
-    /// asking. `slow_down` makes the wait five seconds longer. A refresh token in the answer is
-    /// never read.
+    /// asking. `slow_down`, a 429 and a 5xx make the wait five seconds longer (never past a
+    /// minute). A network error is answered `Pending` twice in a row, with the usual wait, and
+    /// ends the run as `Offline` the third time. A refresh token in the answer is never read.
     pub async fn poll(
         &mut self,
         client: &reqwest::Client,
@@ -378,35 +452,47 @@ impl DeviceCode {
         ]);
         let answer = match token_request(client, bases, body).await {
             Ok(answer) => answer,
+            Err(SigninFailure::Offline) => {
+                self.failures += 1;
+                return if self.failures > NETWORK_RETRIES {
+                    Poll::Failed(SigninFailure::Offline)
+                } else {
+                    Poll::Pending
+                };
+            }
             Err(failure) => return Poll::Failed(failure),
         };
+        self.failures = 0;
         if answer.transient {
-            // A hiccup at the service: ask again after the usual wait. The code's own end
+            // A hiccup at the service: ask again after a longer wait. The code's own end
             // still stops the run.
-            self.interval += SLOW_DOWN;
+            self.lengthen();
             return Poll::Pending;
         }
-        let Some(value) = answer.value else {
+        let Some(mut value) = answer.value else {
             return Poll::Failed(SigninFailure::Other);
         };
-        if answer.success {
-            return match read_tokens(&value) {
+        let outcome = if answer.success {
+            match read_tokens(&mut value) {
                 Ok(tokens) => Poll::Done(tokens),
                 Err(failure) => Poll::Failed(failure),
-            };
-        }
-        let error = value
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        match error {
-            "authorization_pending" => Poll::Pending,
-            "slow_down" => {
-                self.interval += SLOW_DOWN;
-                Poll::Pending
             }
-            _ => Poll::Failed(failure_for(error, &error_codes(&value))),
-        }
+        } else {
+            let error = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match error {
+                "authorization_pending" => Poll::Pending,
+                "slow_down" => {
+                    self.lengthen();
+                    Poll::Pending
+                }
+                _ => Poll::Failed(failure_for(error, &error_codes(&value))),
+            }
+        };
+        wipe_value(&mut value);
+        outcome
     }
 }
 
@@ -466,43 +552,41 @@ pub async fn start_device_code(
         .await
         .map_err(|_| SigninFailure::Offline)?;
     let success = response.status().is_success();
-    let bytes = response.bytes().await.map_err(|_| SigninFailure::Offline)?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| SigninFailure::Other)?;
-    if !success {
+    let body = read_body(response).await?;
+    let mut value = parse_body(body).ok_or(SigninFailure::Other)?;
+    let outcome = if success {
+        read_device_code(&mut value, bases, timing)
+    } else {
         let error = value
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        return Err(match failure_for(error, &error_codes(&value)) {
+        Err(match failure_for(error, &error_codes(&value)) {
             // Declined and expired mean nothing before a code exists.
             SigninFailure::Declined | SigninFailure::Expired => SigninFailure::Other,
             other => other,
-        });
-    }
-    read_device_code(&value, bases, timing)
+        })
+    };
+    wipe_value(&mut value);
+    outcome
 }
 
-/// The device code in a successful answer.
+/// The device code in a successful answer; its secret strings are moved out of `value`.
 fn read_device_code(
-    value: &Value,
+    value: &mut Value,
     bases: &GraphBases,
     timing: &SigninTiming,
 ) -> Result<DeviceCode, SigninFailure> {
-    let text = |name: &str| {
-        value
-            .get(name)
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-    };
-    let (Some(device_code), Some(user_code), Some(address)) = (
-        text("device_code"),
-        text("user_code"),
-        text("verification_uri"),
-    ) else {
+    let device_code = take_string(value, "device_code");
+    let user_code = take_string(value, "user_code");
+    let (Some(device_code), Some(user_code)) = (device_code, user_code) else {
         return Err(SigninFailure::Other);
     };
-    let verification_uri = Url::parse(&address).map_err(|_| SigninFailure::Other)?;
+    let verification_uri = value
+        .get("verification_uri")
+        .and_then(Value::as_str)
+        .and_then(|address| Url::parse(address).ok())
+        .ok_or(SigninFailure::Other)?;
     if !verification_uri_allowed(&verification_uri, bases.is_loopback()) {
         return Err(SigninFailure::Other);
     }
@@ -511,11 +595,12 @@ fn read_device_code(
     let lasts = Duration::from_secs(expires_in).min(timing.code_cap);
     let now = Instant::now();
     Ok(DeviceCode {
-        device_code,
-        user_code,
+        device_code: device_code.into_inner(),
+        user_code: user_code.into_inner(),
         verification_uri,
         expires_at: now.checked_add(lasts).unwrap_or(now),
         interval: Duration::from_secs(interval).max(timing.poll_floor),
+        failures: 0,
     })
 }
 
@@ -553,11 +638,22 @@ struct TokenAnswer {
     value: Option<Value>,
 }
 
-/// Sends a token request. Network errors become `Offline`; their text is dropped.
+/// Sends a token request and wipes `body` (it holds the device code) once it is sent. Network
+/// errors become `Offline`; their text is dropped.
 async fn token_request(
     client: &reqwest::Client,
     bases: &GraphBases,
-    body: String,
+    mut body: String,
+) -> Result<TokenAnswer, SigninFailure> {
+    let outcome = exchange(client, bases, &body).await;
+    wipe(&mut body);
+    outcome
+}
+
+async fn exchange(
+    client: &reqwest::Client,
+    bases: &GraphBases,
+    body: &str,
 ) -> Result<TokenAnswer, SigninFailure> {
     let url = join(&bases.login, &[DEFAULT_TENANT, "oauth2", "v2.0", "token"])
         .map_err(|_| SigninFailure::Other)?;
@@ -565,18 +661,47 @@ async fn token_request(
         .post(url)
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .timeout(REQUEST_TIMEOUT)
-        .body(body)
+        .body(body.as_bytes().to_vec())
         .send()
         .await
         .map_err(|_| SigninFailure::Offline)?;
     let status = response.status();
     let transient = status.as_u16() == 429 || status.is_server_error();
-    let bytes = response.bytes().await.map_err(|_| SigninFailure::Offline)?;
+    let body = read_body(response).await?;
     Ok(TokenAnswer {
         success: status.is_success(),
         transient,
-        value: serde_json::from_slice(&bytes).ok(),
+        value: parse_body(body),
     })
+}
+
+/// The body of an answer in one buffer this module owns, at most [`MAX_BODY`] bytes. The
+/// buffer is made at full size first, so growing it leaves no unwiped copy behind.
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, SigninFailure> {
+    let mut body = Vec::with_capacity(MAX_BODY);
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > MAX_BODY {
+                    wipe_bytes(&mut body);
+                    return Err(SigninFailure::Other);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(body),
+            Err(_) => {
+                wipe_bytes(&mut body);
+                return Err(SigninFailure::Offline);
+            }
+        }
+    }
+}
+
+/// `body` as JSON, wiped once it is parsed.
+fn parse_body(mut body: Vec<u8>) -> Option<Value> {
+    let value = serde_json::from_slice(&body).ok();
+    wipe_bytes(&mut body);
+    value
 }
 
 /// The numeric `error_codes` of a refusal.
@@ -598,31 +723,20 @@ fn seconds(value: Option<&Value>) -> Option<u64> {
 
 /// The tokens in a successful answer. Only `access_token`, `expires_in` and the ID token's
 /// `tid` and `preferred_username` are read; a `refresh_token` never is.
-fn read_tokens(value: &Value) -> Result<AdminTokens, SigninFailure> {
-    let access = value
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|t| !t.is_empty())
-        .ok_or(SigninFailure::Other)?;
-    let id_token = value
-        .get("id_token")
-        .and_then(Value::as_str)
-        .ok_or(SigninFailure::Other)?;
-    let claims = id_claims(id_token).ok_or(SigninFailure::Other)?;
-    let tenant_id = claims
-        .get("tid")
-        .and_then(Value::as_str)
-        .filter(|t| !t.is_empty())
-        .ok_or(SigninFailure::Other)?
-        .to_ascii_lowercase();
-    let account = claims
-        .get("preferred_username")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+fn read_tokens(value: &mut Value) -> Result<AdminTokens, SigninFailure> {
+    let access = take_string(value, "access_token").ok_or(SigninFailure::Other)?;
+    let id_token = take_string(value, "id_token").ok_or(SigninFailure::Other)?;
+    let mut claims = id_claims(&id_token.0).ok_or(SigninFailure::Other)?;
+    drop(id_token);
+    let tenant_id = take_string(&mut claims, "tid");
+    let account = take_string(&mut claims, "preferred_username");
+    wipe_value(&mut claims);
+    let mut tenant_id = tenant_id.ok_or(SigninFailure::Other)?.into_inner();
+    tenant_id.make_ascii_lowercase();
+    let account = account.map(Wiped::into_inner).unwrap_or_default();
     let lifetime = seconds(value.get("expires_in")).map_or(DEFAULT_LIFETIME, Duration::from_secs);
     Ok(AdminTokens::new(
-        access.to_owned(),
+        access.into_inner(),
         tenant_id,
         account,
         lifetime,
@@ -630,13 +744,15 @@ fn read_tokens(value: &Value) -> Result<AdminTokens, SigninFailure> {
 }
 
 /// The claims in the middle part of an ID token. The signature is not checked: the token came
-/// straight from the token endpoint over TLS.
+/// straight from the token endpoint over TLS. The decoded bytes are wiped.
 fn id_claims(id_token: &str) -> Option<Value> {
     let middle = id_token.split('.').nth(1)?.trim_end_matches('=');
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let mut bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(middle)
         .ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let claims = serde_json::from_slice(&bytes).ok();
+    wipe_bytes(&mut bytes);
+    claims
 }
 
 #[cfg(test)]
@@ -781,6 +897,7 @@ mod tests {
             verification_uri: Url::parse("https://microsoft.com/devicelogin").unwrap(),
             expires_at: Instant::now(),
             interval: Duration::from_secs(5),
+            failures: 0,
         };
         let shown = format!("{code:?}");
         assert!(!shown.contains("device-secret-value"), "{shown}");
@@ -800,6 +917,49 @@ mod tests {
         }
         assert!(id_claims("nodots").is_none());
         assert!(id_claims("a.!!!.c").is_none());
+    }
+
+    fn code_with(interval: Duration) -> DeviceCode {
+        DeviceCode {
+            device_code: "d".to_owned(),
+            user_code: "u".to_owned(),
+            verification_uri: Url::parse("https://microsoft.com/devicelogin").unwrap(),
+            expires_at: Instant::now(),
+            interval,
+            failures: 0,
+        }
+    }
+
+    #[test]
+    fn interval_grows_by_five_seconds_up_to_a_minute() {
+        let mut code = code_with(Duration::from_secs(5));
+        code.lengthen();
+        assert_eq!(code.wait(), Duration::from_secs(10));
+        let mut code = code_with(Duration::from_secs(58));
+        code.lengthen();
+        assert_eq!(code.wait(), Duration::from_secs(60));
+        code.lengthen();
+        assert_eq!(code.wait(), Duration::from_secs(60));
+        // A wait the service asked for that is already longer is not cut.
+        let mut code = code_with(Duration::from_secs(90));
+        code.lengthen();
+        assert_eq!(code.wait(), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn secrets_are_moved_out_and_wiped() {
+        let mut value: Value =
+            serde_json::from_str(r#"{"access_token":"abc","n":{"x":["def"]},"e":""}"#).unwrap();
+        let taken = take_string(&mut value, "access_token").unwrap();
+        assert_eq!(taken.0, "abc");
+        assert_eq!(value.get("access_token").and_then(Value::as_str), Some(""));
+        assert!(take_string(&mut value, "e").is_none());
+        assert!(take_string(&mut value, "missing").is_none());
+        wipe_value(&mut value);
+        assert_eq!(value.pointer("/n/x/0").and_then(Value::as_str), Some(""));
+        let mut bytes = *b"secret";
+        wipe_bytes(&mut bytes);
+        assert_eq!(bytes, [0u8; 6]);
     }
 
     #[test]

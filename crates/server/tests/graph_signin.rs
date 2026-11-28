@@ -169,6 +169,40 @@ async fn declined_expired_and_refused_codes() {
 }
 
 #[tokio::test]
+async fn network_errors_are_ridden_out_twice_then_offline() {
+    let fake = fake();
+    let mut code = start(&fake, &timing()).await;
+    let client = http_client().unwrap();
+    // Nothing listens on port 1 of the loopback address: the connection is refused.
+    let dead = GraphBases::loopback("http://127.0.0.1:1", "http://127.0.0.1:1").unwrap();
+    let before = code.wait();
+    assert!(matches!(
+        code.poll(&client, &dead, CLIENT).await,
+        Poll::Pending
+    ));
+    assert!(matches!(
+        code.poll(&client, &dead, CLIENT).await,
+        Poll::Pending
+    ));
+    // The usual wait, not a longer one.
+    assert_eq!(code.wait(), before);
+    // An answer from the service starts the count again.
+    assert!(matches!(poll(&fake, &mut code).await, Poll::Pending));
+    assert!(matches!(
+        code.poll(&client, &dead, CLIENT).await,
+        Poll::Pending
+    ));
+    assert!(matches!(
+        code.poll(&client, &dead, CLIENT).await,
+        Poll::Pending
+    ));
+    assert!(matches!(
+        code.poll(&client, &dead, CLIENT).await,
+        Poll::Failed(SigninFailure::Offline)
+    ));
+}
+
+#[tokio::test]
 async fn wrong_tenant_is_refused() {
     let fake = fake();
     let mut code = start(&fake, &timing()).await;
