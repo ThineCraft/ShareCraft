@@ -278,6 +278,18 @@ export function opensManual(run) {
   return run?.reason === 'conditional_access' || run?.reason === 'unverified';
 }
 
+/** What the page says when it can no longer reach the server about a run. */
+export const LOST_TOUCH = 'ShareCraft lost touch with this sign-in. Reload the page to see where it got to.';
+
+/** Milliseconds to wait before the next poll after `failures` failures in a row: 3, 6, 12, then 30 s. */
+export function pollDelay(failures) {
+  const n = Math.max(0, Math.floor(Number(failures) || 0));
+  return [3000, 6000, 12000][n] ?? 30000;
+}
+
+/** Whether polls have failed for about two minutes, since `since`, and the page should stop. */
+export const pollGivesUp = (since, now) => now - since >= 120000;
+
 /** Whether a grant run ended with the library approved, so the request for the site is no longer needed. */
 export const grantApproved = (run) =>
   run?.purpose === 'grant' && run?.state === 'done' && String(run.message ?? '').startsWith('Access is granted and the library is approved.');

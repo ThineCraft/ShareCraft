@@ -6,6 +6,9 @@ import {
   CONNECT_SENTENCE,
   GRANT_WHO,
   grantApproved,
+  LOST_TOUCH,
+  pollDelay,
+  pollGivesUp,
   SETUP_STEPS,
   SETUP_WARNING,
   SIGNIN_UNVERIFIED,
@@ -324,6 +327,14 @@ test('a_connection_row_knows_how_it_was_set_up_and_whether_it_waits', () => {
   assert.ok(grantApproved({ purpose: 'grant', state: 'done', message: 'Access is granted and the library is approved.' }));
   assert.ok(!grantApproved({ purpose: 'grant', state: 'done', message: 'Access is granted, but SharePoint has not let ShareCraft in yet.' }));
   assert.ok(!grantApproved({ purpose: 'setup', state: 'done', message: 'Access is granted and the library is approved.' }));
+});
+
+test('polls_back_off_and_give_up_after_two_minutes', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 9].map(pollDelay), [3000, 6000, 12000, 30000, 30000, 30000]);
+  assert.equal(pollDelay(undefined), 3000);
+  assert.ok(!pollGivesUp(1000, 1000 + 119999));
+  assert.ok(pollGivesUp(1000, 1000 + 120000));
+  assert.match(LOST_TOUCH, /^ShareCraft lost touch with this sign-in\. Reload the page to see where it got to\.$/);
 });
 
 test('set_up_by_text', () => {

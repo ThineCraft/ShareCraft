@@ -36,12 +36,15 @@ import {
   checkText,
   connectedText,
   expiryOf,
+  LOST_TOUCH,
   grantApproved,
   graphExplorerRequest,
   libraryRows,
   microsoftErrorText,
   needsGrant,
   organisationOf,
+  pollDelay,
+  pollGivesUp,
   removeTenantQuestion,
   setUpByText,
   signinPanel,
@@ -85,6 +88,10 @@ let signinTimer = null; // the next poll
 let signinClock = null; // the tick that keeps "works for N more minutes" right
 let signinShown = null; // the kind of panel on show, so that focus moves only when it changes
 let signinDismissed = null; // a finished run the administrator closed
+let signinPolling = false; // whether a run is being followed (the timers rest while the page is hidden)
+let signinPollSeq = 0; // each poll takes a number; an answer with an old number is ignored
+let signinFailures = 0; // polls that failed in a row
+let signinFailSince = null; // when the failures began
 let signinArranged = false; // whether "Set it up by hand" is arranged for this page load
 /** Where the panel sits for each purpose: under the card, the connections table or the refusal. */
 const PANEL_HOSTS = { setup: 'm365-setup-panel-host', renew: 'm365-renew-panel-host', grant: 'm365-grant-panel-host' };
@@ -984,6 +991,8 @@ function renderSignin(run, quiet = false) {
   $('m365-signin-title').textContent = view.title;
   const statusLine = $('m365-signin-status');
   statusLine.classList.toggle('ok', view.ok);
+  // Progress is a status; a stopped run's sentence is an alert.
+  statusLine.setAttribute('role', view.ok ? 'status' : 'alert');
   if (statusLine.textContent !== view.status) statusLine.textContent = view.status;
   $('m365-signin-codebox').hidden = view.code === null;
   if (view.code) {
@@ -1020,9 +1029,10 @@ function renderSignin(run, quiet = false) {
     if (manual && 'open' in manual) manual.open = true;
   }
   if (view.kind !== signinShown) {
+    const before = signinShown;
     signinShown = view.kind;
     if (!quiet && view.focus === 'code') $('m365-signin-code').focus();
-    else if (!quiet && view.focus === 'status') statusLine.focus();
+    else if (!quiet && (view.focus === 'status' || (before === 'waiting' && view.kind === 'working'))) statusLine.focus();
   }
 }
 
@@ -1031,32 +1041,78 @@ function stopPolling() {
   clearInterval(signinClock);
   signinTimer = null;
   signinClock = null;
+  signinPolling = false;
+  signinPollSeq += 1; // an answer still on its way is ignored
+  signinFailures = 0;
+  signinFailSince = null;
 }
 
-function beginPolling() {
-  stopPolling();
-  signinTimer = setTimeout(pollSignin, SIGNIN_POLL_MS);
+/** Sets the timer and the clock going; nothing runs while the page is hidden. */
+function armPolling(delay) {
+  clearTimeout(signinTimer);
+  clearInterval(signinClock);
+  signinTimer = null;
+  signinClock = null;
+  if (!signinPolling || document.hidden) return;
+  signinTimer = setTimeout(pollSignin, delay);
   signinClock = setInterval(() => {
     if (signinRun?.code && signinLast?.state === 'waiting') renderSignin(signinLast, true);
   }, SIGNIN_TICK_MS);
 }
 
+function beginPolling() {
+  stopPolling();
+  signinPolling = true;
+  armPolling(SIGNIN_POLL_MS);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!signinPolling || !signinRun) return;
+  if (document.hidden) {
+    clearTimeout(signinTimer);
+    clearInterval(signinClock);
+    signinTimer = null;
+    signinClock = null;
+    signinPollSeq += 1;
+  } else {
+    // Back on the page: ask at once, then carry on.
+    signinPollSeq += 1;
+    pollSignin();
+  }
+});
+
 async function pollSignin() {
+  clearTimeout(signinTimer);
   signinTimer = null;
   if (!signinRun) return;
   const id = signinRun.id;
+  signinPollSeq += 1;
+  const seq = signinPollSeq;
   const result = await api('GET', `/settings/microsoft365/signins/${encodeURIComponent(id)}`);
-  if (!signinRun || signinRun.id !== id) return;
+  if (seq !== signinPollSeq || !signinRun || signinRun.id !== id) return;
   if (!result.ok) {
     if (result.status === 404) return finishSignin(signinLast);
-    signinTimer = setTimeout(pollSignin, SIGNIN_POLL_MS);
+    const now = Date.now();
+    signinFailSince ??= now;
+    if (pollGivesUp(signinFailSince, now)) {
+      stopPolling();
+      const line = $('m365-signin-status');
+      line.setAttribute('role', 'alert');
+      line.classList.remove('ok');
+      line.textContent = LOST_TOUCH;
+      return;
+    }
+    signinFailures += 1;
+    armPolling(pollDelay(signinFailures));
     return;
   }
+  signinFailures = 0;
+  signinFailSince = null;
   signinLast = result.data;
   renderSignin(result.data);
   const kind = signinPanel(result.data);
   if (kind === 'waiting' || kind === 'working') {
-    signinTimer = setTimeout(pollSignin, SIGNIN_POLL_MS);
+    armPolling(SIGNIN_POLL_MS);
     return;
   }
   await finishSignin(result.data);
@@ -1157,7 +1213,9 @@ $('m365-signin-actions').addEventListener('click', async (event) => {
       noteIn('m365-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
       return $('m365-msg').focus();
     }
+    // Any poll in flight is ignored: pollSignin takes a new number.
     clearTimeout(signinTimer);
+    signinPolling = true;
     signinRun.code = null;
     return pollSignin();
   }
