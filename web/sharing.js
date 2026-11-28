@@ -1074,6 +1074,9 @@ document.addEventListener('visibilitychange', () => {
     signinTimer = null;
     signinClock = null;
     signinPollSeq += 1;
+    // Time spent hidden never counts toward giving up.
+    signinFailures = 0;
+    signinFailSince = null;
   } else {
     // Back on the page: ask at once, then carry on.
     signinPollSeq += 1;
