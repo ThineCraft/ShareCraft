@@ -2,11 +2,14 @@
 //! <n>]`, and started in-process by the server's tests.
 //!
 //! It keeps one tenant in memory and answers, on 127.0.0.1 only, the part of Microsoft Graph
-//! (and of the sign-in service) that ShareCraft's SharePoint libraries use, read-only:
+//! (and of the sign-in service) that ShareCraft's SharePoint libraries use. Drives and items are
+//! read-only; the sign-in and directory side (`fake_graph_directory.rs`) also takes writes:
 //!
 //! ```text
 //! graph port
-//!   POST /{tenant}/oauth2/v2.0/token        client credentials -> a token for a set time
+//!   POST /{tenant}/oauth2/v2.0/token        client credentials -> a token for a set time;
+//!                                           the device-code grant -> a delegated token
+//!   POST /{tenant}/oauth2/v2.0/devicecode   a device code and a user code
 //!   GET  /{name}.onmicrosoft.com/v2.0/.well-known/openid-configuration   the tenant's issuer
 //!   GET  /_vti_bin/client.svc               401, WWW-Authenticate: Bearer realm="<tenant>"
 //!   GET  /v1.0/sites/{host}:/sites/{name}[:/drives]   and   /v1.0/sites/{id}/drives
@@ -16,13 +19,25 @@
 //!   GET  /v1.0/shares/u!{base64url}/driveItem
 //!   GET  /v1.0/drives/{id}/root/delta       pages, nextLink, deltaLink, 410
 //!   GET  /v1.0/drives/{d}/items/{i}         with @microsoft.graph.downloadUrl
+//!   (directory, delegated tokens only: see fake_graph_directory.rs)
+//!   GET  /v1.0/servicePrincipals(appId='..')            Graph's, or a new app's
+//!   POST /v1.0/servicePrincipals                        201, or 409
+//!   GET  /v1.0/servicePrincipals/{id}/appRoleAssignments
+//!   POST /v1.0/servicePrincipals/{graph}/appRoleAssignedTo
+//!   PATCH /v1.0/applications(uniqueName='..')           Prefer: create-if-missing
+//!   GET  /v1.0/applications(uniqueName='..') | (appId='..') | /{id} | ?$filter=displayName eq '..'
+//!   POST /v1.0/applications/{id}/addPassword | removePassword
+//!   GET  /v1.0/sites/{host}:/sites/{name} | /sites/{host}   (app tokens too, as above)
+//!   GET | POST /v1.0/sites/{id}/permissions
 //! download port (stands in for {name}.sharepoint.com)
 //!   GET  /download/{opaque}                 the bytes; needs no token
 //! ```
 //!
 //! State is changed through the methods on [`FakeGraph`]: items are added, renamed, moved and
 //! deleted, a site is granted or revoked, answers are throttled, tokens expire, a resync is
-//! forced, downloads are cut or corrupted. File hashes are real QuickXorHash values.
+//! forced, downloads are cut or corrupted; device codes are approved or refused, apps and
+//! secrets are made by hand, and lag and faults are set on the directory. File hashes are real
+//! QuickXorHash values.
 //!
 //! It reads HTTP/1.1 with `Content-Length` bodies only, which is all the client sends, and it
 //! closes every connection after its answer. It uses the standard library and `serde_json`
@@ -46,6 +61,12 @@ use serde_json::{Map, Value, json};
 
 #[path = "../../crates/server/src/quickxor.rs"]
 pub mod quickxor;
+
+#[path = "fake_graph_directory.rs"]
+mod directory;
+// What each user of this file needs differs: the command uses none of these by name.
+#[allow(unused_imports)]
+pub use directory::{Admin, DirStep, FakeApp, Lag, LagOf, Role};
 
 /// The graph port `cargo xtask fake-graph` listens on unless `--port` names another.
 const DEFAULT_PORT: u16 = 8210;
@@ -210,7 +231,22 @@ struct Drive {
 struct Site {
     name: String,
     id: String,
-    granted: bool,
+    /// The applications that may read it, by app id.
+    grants: Vec<directory::Grant>,
+}
+
+/// What a token was issued to.
+#[derive(Clone)]
+enum TokenKind {
+    /// An application, by app id (client credentials).
+    App(String),
+    /// A person who signed in with a device code.
+    Delegated(directory::Delegated),
+}
+
+struct Token {
+    expires: Instant,
+    kind: TokenKind,
 }
 
 enum Remaining {
@@ -230,7 +266,9 @@ struct State {
     config: Config,
     sites: Vec<Site>,
     drives: BTreeMap<String, Drive>,
-    tokens: HashMap<String, Instant>,
+    tokens: HashMap<String, Token>,
+    /// The device codes, apps, secrets and faults of the directory side.
+    dir: directory::Dir,
     /// Download paths handed out: the opaque part to the drive and item it serves.
     downloads: HashMap<String, (String, String)>,
     throttle: Option<Throttle>,
@@ -303,14 +341,21 @@ impl FakeGraph {
         let site = Site {
             name: config.site.clone(),
             id: site_id(&config.host, &config.site),
-            granted: true,
+            grants: vec![directory::Grant::now(&config.client_id)],
+        };
+        // The tenant's root site, found by host alone; nothing is granted on it.
+        let root = Site {
+            name: String::new(),
+            id: site_id(&config.host, ""),
+            grants: Vec::new(),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 config,
-                sites: vec![site],
+                sites: vec![site, root],
                 drives: BTreeMap::new(),
                 tokens: HashMap::new(),
+                dir: directory::Dir::new(),
                 downloads: HashMap::new(),
                 throttle: None,
                 repeat_items: false,
@@ -400,10 +445,11 @@ impl FakeGraph {
             return false;
         }
         let id = site_id(&st.config.host, name);
+        let grants = vec![directory::Grant::now(&st.config.client_id)];
         st.sites.push(Site {
             name: name.to_owned(),
             id,
-            granted: true,
+            grants,
         });
         true
     }
@@ -418,15 +464,20 @@ impl FakeGraph {
         self.set_granted(site, false)
     }
 
+    /// Grants or revokes the application of `Config::client_id`.
     fn set_granted(&self, site: &str, granted: bool) -> bool {
         let mut st = self.state();
+        let client = st.config.client_id.clone();
         match st
             .sites
             .iter_mut()
             .find(|s| s.name.eq_ignore_ascii_case(site))
         {
             Some(found) => {
-                found.granted = granted;
+                found.grants.retain(|g| g.app_id != client);
+                if granted {
+                    found.grants.push(directory::Grant::now(&client));
+                }
                 true
             }
             None => false,
@@ -845,6 +896,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut port = DEFAULT_PORT;
     let mut files = DEFAULT_FILES;
     let mut secret_file = std::env::temp_dir().join("sharecraft-fake-graph-secret.txt");
+    let mut approve_after = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -863,10 +915,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--secret-file" => {
                 secret_file = it.next().ok_or("--secret-file needs a path")?.into();
             }
+            "--approve-after" => {
+                approve_after = Some(
+                    it.next()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .ok_or("--approve-after needs a number of polls")?,
+                );
+            }
             other => {
                 return Err(format!(
                     "unknown argument {other}; usage: cargo xtask fake-graph --port <n> \
-                     [--files <n>] [--secret-file <path>]"
+                     [--files <n>] [--secret-file <path>] [--approve-after <polls>]"
                 ));
             }
         }
@@ -885,7 +944,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     .map_err(|e| format!("cannot listen on 127.0.0.1:{port} and :{download_port}: {e}"))?;
     fake.add_sample_library(files)
         .ok_or("cannot make the sample library")?;
+    fake.set_approve_after(approve_after);
     println!("fake Graph and sign-in on {}", fake.graph_base());
+    if let Some(polls) = approve_after {
+        println!(
+            "every device code is approved at poll {polls}, as a Global Administrator who \
+             belongs to every site (browser checks only)"
+        );
+    }
     println!("fake download host on {}", fake.download_base());
     println!("tenant id {}", config.tenant_id);
     println!("test client id {}", config.client_id);
@@ -1080,11 +1146,14 @@ impl Response {
 fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         410 => "Gone",
         423 => "Locked",
         429 => "Too Many Requests",
@@ -1144,6 +1213,9 @@ fn answer(st: &mut State, cx: &Context, req: &Request, port: Port) -> Response {
         Port::Download => download(st, req, &segments),
         Port::Graph => match (req.method.as_str(), segments.as_slice()) {
             ("POST", [tenant, "oauth2", "v2.0", "token"]) => token_endpoint(st, req, tenant),
+            ("POST", [tenant, "oauth2", "v2.0", "devicecode"]) => {
+                directory::device_code(st, cx, req, tenant)
+            }
             ("GET", [domain, "v2.0", ".well-known", "openid-configuration"]) => {
                 openid_configuration(st, domain)
             }
@@ -1159,21 +1231,28 @@ fn answer(st: &mut State, cx: &Context, req: &Request, port: Port) -> Response {
                 }
             }
             (_, ["v1.0", rest @ ..]) => {
-                if !authorised(st, req) {
+                let Some(kind) = authorised(st, req) else {
                     return Response::error(
                         401,
                         "InvalidAuthenticationToken",
                         "Access token is empty, invalid or expired.",
                     );
+                };
+                if let Some(answer) = directory::serve(st, req, rest, &kind) {
+                    return answer;
                 }
                 if req.method != "GET" {
                     return Response::error(
                         405,
                         "methodNotAllowed",
-                        "The fake Graph is read-only.",
+                        "The fake Graph does not take that method here.",
                     );
                 }
-                graph(st, cx, req, rest)
+                match &kind {
+                    TokenKind::App(app) => graph(st, cx, req, rest, app),
+                    // Drives and items are read by apps, not by a person's token.
+                    TokenKind::Delegated(_) => denied(),
+                }
             }
             _ => Response::error(404, "itemNotFound", "No such route."),
         },
@@ -1218,24 +1297,42 @@ fn throttled(st: &mut State) -> Option<Response> {
     )
 }
 
-fn authorised(st: &mut State, req: &Request) -> bool {
-    let Some(token) = req
+/// What the request's bearer token was issued to, if it is live.
+fn authorised(st: &mut State, req: &Request) -> Option<TokenKind> {
+    let token = req
         .header("authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
+        .and_then(|v| v.strip_prefix("Bearer "))?;
     match st.tokens.get(token) {
-        Some(expires) if Instant::now() < *expires => true,
+        Some(found) if Instant::now() < found.expires => Some(found.kind.clone()),
         Some(_) => {
             st.tokens.remove(token);
-            false
+            None
         }
-        None => false,
+        None => None,
     }
 }
 
 fn token_endpoint(st: &mut State, req: &Request, tenant: &str) -> Response {
+    let form = parse_form(&String::from_utf8_lossy(&req.body));
+    if form
+        .iter()
+        .any(|(n, v)| n == "grant_type" && v == "urn:ietf:params:oauth:grant-type:device_code")
+    {
+        let tenant_ok = ["organizations", "common"]
+            .iter()
+            .any(|t| tenant.eq_ignore_ascii_case(t))
+            || tenant.eq_ignore_ascii_case(&st.config.tenant_id);
+        if !tenant_ok {
+            return Response::json(
+                400,
+                &json!({
+                    "error": "invalid_request",
+                    "error_description": "AADSTS90002: Tenant not found in this directory.",
+                }),
+            );
+        }
+        return directory::device_token(st, &form);
+    }
     st.seen.token_requests += 1;
     let oauth = |status: u16, error: &str, description: &str| {
         Response::json(
@@ -1251,7 +1348,6 @@ fn token_endpoint(st: &mut State, req: &Request, tenant: &str) -> Response {
             "AADSTS90002: Tenant not found in this directory.",
         );
     }
-    let form = parse_form(&String::from_utf8_lossy(&req.body));
     let field = |name: &str| {
         form.iter()
             .find(|(n, _)| n == name)
@@ -1265,9 +1361,16 @@ fn token_endpoint(st: &mut State, req: &Request, tenant: &str) -> Response {
             "Only client credentials are served.",
         );
     }
-    if field("client_id") != Some(st.config.client_id.as_str())
-        || field("client_secret") != Some(st.config.secret.as_str())
-    {
+    let client_id = field("client_id").unwrap_or_default().to_owned();
+    let secret = field("client_secret").unwrap_or_default().to_owned();
+    // The configured app, with the one secret `set_secret` changes; or any app the directory
+    // knows, with a live secret and consent for `Sites.Selected`.
+    let accepted = if client_id == st.config.client_id {
+        secret == st.config.secret
+    } else {
+        directory::app_may_sign_in(st, &client_id, &secret)
+    };
+    if !accepted {
         st.seen.token_failures += 1;
         return oauth(
             401,
@@ -1278,7 +1381,13 @@ fn token_endpoint(st: &mut State, req: &Request, tenant: &str) -> Response {
     st.counter += 1;
     let token = format!("fake-token-{}-{}", st.counter, random_hex());
     let lifetime = st.config.token_lifetime;
-    st.tokens.insert(token.clone(), Instant::now() + lifetime);
+    st.tokens.insert(
+        token.clone(),
+        Token {
+            expires: Instant::now() + lifetime,
+            kind: TokenKind::App(client_id),
+        },
+    );
     let seconds = lifetime.as_secs();
     Response::json(
         200,
@@ -1327,21 +1436,22 @@ fn selects(query: &str, field: &str) -> bool {
         })
 }
 
-fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str]) -> Response {
+/// What an application (`app`, by app id) may read.
+fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) -> Response {
     let hierarchical = req
         .header("prefer")
         .is_some_and(|p| p.to_ascii_lowercase().contains("hierarchicalsharing"));
     match rest {
-        ["sites", host, "sites", name] => site_answer(st, host, name, false),
-        ["sites", host, "sites", name, "drives"] => site_answer(st, host, name, true),
+        ["sites", host, "sites", name] => site_answer(st, host, name, false, app),
+        ["sites", host, "sites", name, "drives"] => site_answer(st, host, name, true, app),
         ["sites", id, "drives"] => {
             let found = st.sites.iter().position(|s| s.id.eq_ignore_ascii_case(id));
             match found {
-                Some(at) => drives_of(st, at),
+                Some(at) => drives_of(st, at, app),
                 None => Response::error(404, "itemNotFound", "No such site."),
             }
         }
-        ["drives", drive] => match drive_access(st, drive) {
+        ["drives", drive] => match drive_access(st, drive, app) {
             Ok(d) => {
                 let mut value = drive_json(&st.config.host, d);
                 // As Graph: only when asked for with $select.
@@ -1353,14 +1463,14 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str]) -> Response
             Err(response) => response,
         },
         ["drives", drive, "root"] => match st.drives.get(*drive).map(|d| d.root.clone()) {
-            Some(root) => item_answer(st, cx, drive, &root, hierarchical),
+            Some(root) => item_answer(st, cx, drive, &root, hierarchical, app),
             None => Response::error(404, "itemNotFound", "The drive was not found."),
         },
         ["drives", drive, "root", "delta" | "delta()"] => {
             let sharing = req
                 .header("prefer")
                 .is_some_and(|p| p.to_ascii_lowercase().contains("deltashowsharingchanges"));
-            delta(st, cx, drive, req.query(), hierarchical, sharing)
+            delta(st, cx, drive, req.query(), hierarchical, sharing, app)
         }
         ["drives", drive, "root:", names @ ..] if !names.is_empty() => {
             let found = st.drives.get(*drive).and_then(|d| {
@@ -1380,18 +1490,18 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str]) -> Response
                 Some(at)
             });
             match found {
-                Some(id) => item_answer(st, cx, drive, &id, hierarchical),
+                Some(id) => item_answer(st, cx, drive, &id, hierarchical, app),
                 None => Response::error(404, "itemNotFound", "The item was not found."),
             }
         }
-        ["drives", drive, "items", item] => item_answer(st, cx, drive, item, hierarchical),
-        ["shares", share, "driveItem"] => share_answer(st, share, hierarchical),
+        ["drives", drive, "items", item] => item_answer(st, cx, drive, item, hierarchical, app),
+        ["shares", share, "driveItem"] => share_answer(st, share, hierarchical, app),
         _ => Response::error(404, "itemNotFound", "No such route."),
     }
 }
 
 /// A site by address (`host:` and `name:` as they come in a path), with or without its drives.
-fn site_answer(st: &State, host: &str, name: &str, with_drives: bool) -> Response {
+fn site_answer(st: &State, host: &str, name: &str, with_drives: bool, app: &str) -> Response {
     let host = host.trim_end_matches(':');
     let name = name.trim_end_matches(':');
     let at = st
@@ -1401,10 +1511,10 @@ fn site_answer(st: &State, host: &str, name: &str, with_drives: bool) -> Respons
     match at {
         Some(at) if host.eq_ignore_ascii_case(&st.config.host) => {
             if with_drives {
-                drives_of(st, at)
+                drives_of(st, at, app)
             } else {
                 match st.sites.get(at) {
-                    Some(site) if site.granted => Response::json(
+                    Some(site) if site.grants.iter().any(|g| g.lets_in(app)) => Response::json(
                         200,
                         &json!({
                             "id": site.id,
@@ -1421,11 +1531,11 @@ fn site_answer(st: &State, host: &str, name: &str, with_drives: bool) -> Respons
     }
 }
 
-fn drives_of(st: &State, site_at: usize) -> Response {
+fn drives_of(st: &State, site_at: usize, app: &str) -> Response {
     let Some(site) = st.sites.get(site_at) else {
         return Response::error(404, "itemNotFound", "No such site.");
     };
-    if !site.granted {
+    if !site.grants.iter().any(|g| g.lets_in(app)) {
         return denied();
     }
     let value: Vec<Value> = st
@@ -1441,13 +1551,21 @@ fn denied() -> Response {
     Response::error(403, "accessDenied", "Access denied.")
 }
 
+/// Whether the application is granted on the site called `name` (a request met by a grant
+/// that is still taking effect is refused).
+fn site_allows(st: &State, name: &str, app: &str) -> bool {
+    st.sites
+        .iter()
+        .any(|s| s.name == name && s.grants.iter().any(|g| g.lets_in(app)))
+}
+
 /// A drive the application may read, or the answer to give.
-fn drive_access<'a>(st: &'a State, id: &str) -> Result<&'a Drive, Response> {
+fn drive_access<'a>(st: &'a State, id: &str, app: &str) -> Result<&'a Drive, Response> {
     let drive = st
         .drives
         .get(id)
         .ok_or_else(|| Response::error(404, "itemNotFound", "The drive was not found."))?;
-    if st.sites.iter().any(|s| s.name == drive.site && s.granted) {
+    if site_allows(st, &drive.site, app) {
         Ok(drive)
     } else {
         Err(denied())
@@ -1488,7 +1606,7 @@ fn sharepoint_ids(st: &State, drive: &Drive) -> Value {
     })
 }
 
-fn share_answer(st: &State, share: &str, hierarchical: bool) -> Response {
+fn share_answer(st: &State, share: &str, hierarchical: bool, app: &str) -> Response {
     let Some(encoded) = share.strip_prefix("u!") else {
         return Response::error(400, "invalidRequest", "Not a sharing token.");
     };
@@ -1512,7 +1630,7 @@ fn share_answer(st: &State, share: &str, hierarchical: bool) -> Response {
     let Some((base, drive)) = found else {
         return Response::error(404, "itemNotFound", "No library has that address.");
     };
-    if !st.sites.iter().any(|s| s.name == drive.site && s.granted) {
+    if !site_allows(st, &drive.site, app) {
         return denied();
     }
     // Walk the rest of the address down folders by name.
@@ -1539,9 +1657,10 @@ fn item_answer(
     drive: &str,
     id: &str,
     hierarchical: bool,
+    app: &str,
 ) -> Response {
     let (value, downloadable) = {
-        let d = match drive_access(st, drive) {
+        let d = match drive_access(st, drive, app) {
             Ok(d) => d,
             Err(response) => return response,
         };
@@ -1585,8 +1704,9 @@ fn delta(
     query: &str,
     hierarchical: bool,
     sharing: bool,
+    app: &str,
 ) -> Response {
-    if let Err(response) = drive_access(st, drive) {
+    if let Err(response) = drive_access(st, drive, app) {
         return response;
     }
     let params = parse_form(query);
