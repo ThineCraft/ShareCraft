@@ -30,8 +30,7 @@ use super::{ApiError, JsonBody};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::graph::{
-    Graph, GraphBases, GraphError, NO_SECRET, http_client, normalize_library_url, percent_decode,
-    secret_context,
+    Graph, GraphBases, GraphError, NO_SECRET, http_client, secret_context, site_of_address,
 };
 use crate::graph_auth::{AppTokens, is_guid, read_address, sharepoint_tenant};
 use crate::icap::Client;
@@ -1608,31 +1607,6 @@ async fn graph_of(state: &AppState, tenant: Uuid) -> Result<Arc<Graph>, ApiError
             GraphError::Failed(NO_SECRET) => ApiError::SecretStoreUnavailable,
             _ => ApiError::Unavailable,
         })
-}
-
-/// The site as Graph names it from an address: `host:/sites/name`, as far as the address says.
-fn site_of_address(address: &str) -> String {
-    let Ok(url) = normalize_library_url(address) else {
-        return String::new();
-    };
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let segments: Vec<String> = url
-        .path_segments()
-        .map(|s| {
-            s.filter(|p| !p.is_empty())
-                .map(percent_decode)
-                .take(2)
-                .collect()
-        })
-        .unwrap_or_default();
-    match segments.as_slice() {
-        [kind, name]
-            if ["sites", "teams", "personal"].contains(&kind.to_ascii_lowercase().as_str()) =>
-        {
-            format!("{host}:/{kind}/{name}")
-        }
-        _ => host,
-    }
 }
 
 /// `422 library_not_granted`: the app is not allowed to read the site. The site and the app's

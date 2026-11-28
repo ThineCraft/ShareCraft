@@ -818,7 +818,7 @@ async fn read_json(response: reqwest::Response) -> Result<Value, GraphError> {
 }
 
 /// The error for an answer's status. The answer's text is never read.
-fn error_for(status: u16) -> GraphError {
+pub(crate) fn error_for(status: u16) -> GraphError {
     match status {
         410 => GraphError::Resync,
         404 => GraphError::NotFound,
@@ -955,6 +955,41 @@ pub fn normalize_library_url(input: &str) -> Result<Url, GraphError> {
         .clear()
         .extend(segments.iter().map(String::as_str));
     Ok(url)
+}
+
+/// What an address says about its site: the host, and for `/sites/name`, `/teams/name` and
+/// `/personal/name` paths the kind and the name. `None` for an address that is not usable.
+pub(crate) fn site_parts(address: &str) -> Option<(String, Option<(String, String)>)> {
+    let url = normalize_library_url(address).ok()?;
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|s| {
+            s.filter(|p| !p.is_empty())
+                .map(percent_decode)
+                .take(2)
+                .collect()
+        })
+        .unwrap_or_default();
+    let named = match segments.as_slice() {
+        [kind, name]
+            if ["sites", "teams", "personal"].contains(&kind.to_ascii_lowercase().as_str()) =>
+        {
+            Some((kind.clone(), name.clone()))
+        }
+        _ => None,
+    };
+    Some((host, named))
+}
+
+/// The site as Graph names it from an address: `host:/sites/name`, as far as the address says.
+/// Empty for an address that is not usable.
+pub(crate) fn site_of_address(address: &str) -> String {
+    match site_parts(address) {
+        Some((host, Some((kind, name)))) => format!("{host}:/{kind}/{name}"),
+        Some((host, None)) => host,
+        None => String::new(),
+    }
 }
 
 /// Undoes `%XX` escapes (bytes that are not valid UTF-8 afterwards become U+FFFD).

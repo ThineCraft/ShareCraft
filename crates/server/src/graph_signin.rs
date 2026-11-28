@@ -250,7 +250,7 @@ pub fn failure_for(error: &str, codes: &[u64]) -> SigninFailure {
 // ---- secrets in memory ---------------------------------------------------------------------------
 
 /// Overwrites `bytes` with zeros.
-fn wipe_bytes(bytes: &mut [u8]) {
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
     bytes.fill(0);
     std::hint::black_box(&*bytes);
 }
@@ -258,13 +258,13 @@ fn wipe_bytes(bytes: &mut [u8]) {
 /// Overwrites a string's bytes with zeros and empties it. Best effort, not a guarantee: the
 /// compiler is told not to drop the writes, but copies made elsewhere (see the module notes)
 /// and memory already freed are out of its reach.
-fn wipe(text: &mut String) {
+pub(crate) fn wipe(text: &mut String) {
     let mut bytes = std::mem::take(text).into_bytes();
     wipe_bytes(&mut bytes);
 }
 
 /// Wipes every string in a parsed answer (object keys are names, not secrets).
-fn wipe_value(value: &mut Value) {
+pub(crate) fn wipe_value(value: &mut Value) {
     match value {
         Value::String(text) => wipe(text),
         Value::Array(items) => items.iter_mut().for_each(wipe_value),
@@ -274,11 +274,11 @@ fn wipe_value(value: &mut Value) {
 }
 
 /// A secret string that wipes itself when dropped.
-struct Wiped(String);
+pub(crate) struct Wiped(String);
 
 impl Wiped {
     /// The string, moved out; this value is left empty.
-    fn into_inner(mut self) -> String {
+    pub(crate) fn into_inner(mut self) -> String {
         std::mem::take(&mut self.0)
     }
 }
@@ -290,7 +290,7 @@ impl Drop for Wiped {
 }
 
 /// Moves the non-empty string `name` out of an object, leaving nothing behind to clone.
-fn take_string(value: &mut Value, name: &str) -> Option<Wiped> {
+pub(crate) fn take_string(value: &mut Value, name: &str) -> Option<Wiped> {
     match value.get_mut(name)? {
         Value::String(text) if !text.is_empty() => Some(Wiped(std::mem::take(text))),
         _ => None,

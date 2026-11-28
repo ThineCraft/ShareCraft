@@ -22,6 +22,7 @@ mod file_room;
 pub mod github;
 pub mod graph;
 pub mod graph_auth;
+pub mod graph_directory;
 pub mod graph_signin;
 pub mod graph_source;
 pub mod icap;
