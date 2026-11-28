@@ -157,6 +157,20 @@ export function microsoftErrorText(code, data) {
   }
 }
 
+/** The sentence for a refused sign-in start: `invalid_request` there is about the sign-in, not the hand form. */
+export function signinStartErrorText(code, data) {
+  if (code === 'invalid_request') return 'That sign-in cannot be started or continued. Start again.';
+  return microsoftErrorText(code, data);
+}
+
+/** `text` in pieces, each date (`2027-01-31`) marked so that it is never broken at its hyphens. */
+export function dateParts(text) {
+  return String(text ?? '')
+    .split(/(\d{4}-\d{2}-\d{2})/)
+    .filter((piece) => piece !== '')
+    .map((piece) => ({ text: piece, nowrap: /^\d{4}-\d{2}-\d{2}$/.test(piece) }));
+}
+
 /** What "Check" found, as the one sentence to show. */
 export function checkText(answer) {
   if (typeof answer?.message === 'string' && answer.message !== '') return answer.message;
@@ -273,9 +287,9 @@ export function signinPanel(run) {
   }
 }
 
-/** Whether a stopped run is a reason to open "Set it up by hand". */
+/** Whether a stopped run is a reason to open "Set it up by hand": Conditional Access, an unverified app, or no setup app to sign in to. */
 export function opensManual(run) {
-  return run?.reason === 'conditional_access' || run?.reason === 'unverified';
+  return run?.reason === 'conditional_access' || run?.reason === 'unverified' || run?.reason === 'app_missing';
 }
 
 /** What the page says when it can no longer reach the server about a run. */
@@ -290,9 +304,8 @@ export function pollDelay(failures) {
 /** Whether polls have failed for about two minutes, since `since`, and the page should stop. */
 export const pollGivesUp = (since, now) => now - since >= 120000;
 
-/** Whether a grant run ended with the library approved, so the request for the site is no longer needed. */
-export const grantApproved = (run) =>
-  run?.purpose === 'grant' && run?.state === 'done' && String(run.message ?? '').startsWith('Access is granted and the library is approved.');
+/** Whether a grant run ended with the library approved, so the request for the site is no longer needed. The server's flag, never its sentence. */
+export const grantApproved = (run) => run?.purpose === 'grant' && run?.state === 'done' && run?.library_approved === true;
 
 /** "By sign-in" or "By hand": how a connection was set up. */
 export const setUpByText = (setUpBy) => (setUpBy === 'signin' ? 'By sign-in' : 'By hand');
@@ -358,6 +371,9 @@ export function signinView(run, ctx = {}) {
   }
   if (kind === 'done' || kind === 'done_pending') {
     view.status = message || DONE_DEFAULT[purpose]?.(organisation) || '';
+    // Done with something left to do (a library not approved, an old secret left) is not drawn as
+    // a success. The server says which; the sentence is never read.
+    view.ok = run.outcome === 'complete';
     view.steps = [];
     view.buttons = [{ action: 'dismiss', label: 'Close' }];
     return view;

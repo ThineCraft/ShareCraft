@@ -35,6 +35,7 @@ import {
   SIGNIN_WHO,
   checkText,
   connectedText,
+  dateParts,
   expiryOf,
   LOST_TOUCH,
   grantApproved,
@@ -48,6 +49,7 @@ import {
   removeTenantQuestion,
   setUpByText,
   signinPanel,
+  signinStartErrorText,
   signinView,
   tenantRows,
   validClientId,
@@ -712,7 +714,12 @@ function showTenants() {
         h('th', { scope: 'row' }, row.name),
         h('td', {}, row.address),
         h('td', {}, row.clientId),
-        h('td', {}, row.secret, row.warning ? h('small', { class: 'meta' }, ' ', row.warning) : null),
+        h(
+          'td',
+          {},
+          ...dateParts(row.secret).map((part) => (part.nowrap ? h('span', { class: 'nowrap' }, part.text) : part.text)),
+          row.warning ? h('small', { class: 'meta' }, ' ', row.warning) : null,
+        ),
         h('td', {}, setUpByText(row.setUpBy)),
         h(
           'td',
@@ -1139,7 +1146,7 @@ async function startSignin(body, organisation) {
   noteIn('m365-msg', '');
   const result = await api('POST', '/settings/microsoft365/signins', body);
   if (!result.ok) {
-    noteIn('m365-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    noteIn('m365-msg', signinStartErrorText(result.error, result.data) || messageFor(result.error));
     return $('m365-msg').focus();
   }
   const answer = result.data;

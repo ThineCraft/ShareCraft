@@ -17,6 +17,7 @@ import {
   checkText,
   codeLine,
   connectedText,
+  dateParts,
   expiryOf,
   graphExplorerRequest,
   libraryRows,
@@ -32,6 +33,7 @@ import {
   sharePointHiddenLines,
   sharePointSummary,
   signinPanel,
+  signinStartErrorText,
   signinView,
   siteNameOf,
   stepRows,
@@ -324,9 +326,45 @@ test('a_connection_row_knows_how_it_was_set_up_and_whether_it_waits', () => {
   assert.equal(by.checkPending, true);
   assert.equal(hand.setUpBy, 'manual');
   assert.equal(hand.checkPending, false);
-  assert.ok(grantApproved({ purpose: 'grant', state: 'done', message: 'Access is granted and the library is approved.' }));
-  assert.ok(!grantApproved({ purpose: 'grant', state: 'done', message: 'Access is granted, but SharePoint has not let ShareCraft in yet.' }));
-  assert.ok(!grantApproved({ purpose: 'setup', state: 'done', message: 'Access is granted and the library is approved.' }));
+  // The flag decides, whatever the sentence says.
+  assert.ok(grantApproved({ purpose: 'grant', state: 'done', library_approved: true, message: 'Any wording at all.' }));
+  assert.ok(!grantApproved({ purpose: 'grant', state: 'done', library_approved: false, message: 'Access is granted and the library is approved.' }));
+  assert.ok(!grantApproved({ purpose: 'grant', state: 'done', message: 'Access is granted and the library is approved.' }));
+  assert.ok(!grantApproved({ purpose: 'grant', state: 'failed', library_approved: true }));
+  assert.ok(!grantApproved({ purpose: 'setup', state: 'done', library_approved: true }));
+});
+
+test('a_run_done_with_something_left_is_not_drawn_as_a_success', () => {
+  const done = { purpose: 'grant', state: 'done', steps: [], check_pending: false };
+  const complete = signinView({ ...done, outcome: 'complete', library_approved: true, message: 'Access is granted and the library is approved.' });
+  assert.equal(complete.ok, true);
+  const partial = signinView({ ...done, outcome: 'partial', library_approved: false, message: 'Access is granted, but SharePoint has not let ShareCraft in yet.' });
+  assert.equal(partial.ok, false);
+  assert.equal(partial.status, 'Access is granted, but SharePoint has not let ShareCraft in yet.');
+  assert.deepEqual(partial.buttons.map((b) => b.action), ['dismiss']);
+  // Setup that approved nothing, and a renewal that left the old secret, are partial too.
+  assert.equal(signinView({ purpose: 'setup', state: 'done', outcome: 'partial', check_pending: true, message: 'Set up.', steps: [] }).ok, false);
+  assert.equal(signinView({ purpose: 'renew', state: 'done', outcome: 'partial', message: 'The new secret is in use.', steps: [] }).ok, false);
+  assert.equal(signinView({ purpose: 'renew', state: 'done', outcome: 'complete', message: 'Renewed.', steps: [] }).ok, true);
+  // A sentence that merely sounds like success does not make it one.
+  assert.equal(signinView({ ...done, outcome: 'partial', message: 'Access is granted and the library is approved.' }).ok, false);
+});
+
+test('app_missing_opens_manual_and_a_refused_start_has_a_signin_sentence', () => {
+  assert.ok(opensManual({ state: 'failed', reason: 'app_missing' }));
+  assert.match(signinStartErrorText('invalid_request'), /^That sign-in cannot be started or continued\./);
+  assert.doesNotMatch(signinStartErrorText('invalid_request'), /client secret/);
+  assert.equal(signinStartErrorText('signin_busy'), microsoftErrorText('signin_busy'));
+  assert.match(microsoftErrorText('invalid_request'), /\(client\) id/);
+});
+
+test('a_date_in_a_cell_is_marked_so_it_never_breaks_at_a_hyphen', () => {
+  assert.deepEqual(dateParts('Set. Expires 2027-01-31'), [
+    { text: 'Set. Expires ', nowrap: false },
+    { text: '2027-01-31', nowrap: true },
+  ]);
+  assert.deepEqual(dateParts('Not set'), [{ text: 'Not set', nowrap: false }]);
+  assert.deepEqual(dateParts(''), []);
 });
 
 test('polls_back_off_and_give_up_after_two_minutes', () => {
@@ -446,4 +484,17 @@ test('sharing_page_has_the_signin_parts', () => {
   // The code is held in memory only.
   assert.doesNotMatch(js, /(localStorage|sessionStorage|indexedDB)[^\n]*(code|signin)/i);
   assert.match(js, /\/settings\/microsoft365\/signins/);
+});
+
+test('the_microsoft_tables_scroll_instead_of_crushing_at_phone_width', () => {
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8');
+  const rule = (selector) => css.split('\n').find((line) => line.startsWith(selector)) ?? '';
+  // Headers never wrap, and the tables are wider than a phone so that the .scroll box scrolls.
+  assert.match(css, /#m365-tenants-table thead th,#m365-libraries-table thead th[^{]*\{white-space:nowrap\}/);
+  assert.match(rule('#m365-tenants-table{'), /min-width:\d+rem/);
+  assert.match(rule('#m365-libraries-table{'), /min-width:\d+rem/);
+  // A word is broken only when it cannot fit, never at every letter.
+  assert.match(css, /#m365-tenants-table th,#m365-tenants-table td,#m365-libraries-table th,#m365-libraries-table td\{overflow-wrap:break-word\}/);
+  // The result panel and its buttons have a gap.
+  assert.match(css, /#m365-signin-panel:not\(\[hidden\]\)\{display:flex;flex-direction:column;gap:var\(--space-3\)/);
 });

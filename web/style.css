@@ -298,6 +298,17 @@ table.banded th{font-size:var(--text-sm);color:var(--muted);font-weight:600}
 #s3-table{min-width:40rem}
 #s3-table th{white-space:nowrap}
 table.banded tbody tr:nth-child(even){background:var(--band)}
+/* the Microsoft 365 tables keep their columns and scroll inside their .scroll box at phone width:
+   headers and short values never break letter by letter, and an id may only break at its hyphens */
+#m365-tenants-table{min-width:46rem}
+#m365-libraries-table{min-width:34rem}
+#m365-tenants-table thead th,#m365-libraries-table thead th,
+#m365-tenants-table td:nth-child(5),#m365-tenants-table td:nth-child(6) button,#m365-libraries-table td:last-child button{white-space:nowrap}
+#m365-tenants-table th,#m365-tenants-table td,#m365-libraries-table th,#m365-libraries-table td{overflow-wrap:break-word}
+#m365-tenants-table .nowrap{white-space:nowrap}
+/* the sign-in panel: one gap between the status, the code, its buttons, the steps and the actions */
+#m365-signin-panel:not([hidden]){display:flex;flex-direction:column;gap:var(--space-3);margin:var(--space-3) 0}
+#m365-signin-panel>*{margin:0}
 .crumbs-line{list-style:none;display:flex;flex-wrap:wrap;gap:2px 0;margin:0 0 var(--space-2);padding:0;font-size:var(--text-sm)}
 .crumbs-line li+li::before{content:"›" / "";margin:0 var(--space-2);color:var(--muted)}
 .crumbs-line [aria-current]{font-weight:600}
