@@ -71,6 +71,8 @@ fn new_tenant(f: &Fixture, id: Uuid, host: &str, secret: SecretId) -> NewGraphTe
         secret,
         secret_expires: None,
         set_by: f.user,
+        setup: None,
+        check_pending: false,
     }
 }
 

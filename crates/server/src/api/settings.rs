@@ -1515,6 +1515,8 @@ pub(crate) async fn put_tenant(
             secret: secret_id,
             secret_expires: expires,
             set_by: signed.session.user.id,
+            setup: None,
+            check_pending: false,
         })
         .await;
     let replaced = match recorded {

@@ -51,6 +51,54 @@ pub struct GraphTenant {
     pub secret_expires: Option<Date>,
     pub set_by: UserId,
     pub set_at: OffsetDateTime,
+    /// How the connection was made.
+    pub set_up_by: SetUpBy,
+    /// The app's object id in Microsoft Entra, when ShareCraft made the app.
+    pub app_object_id: Option<String>,
+    /// The app's service principal id, when ShareCraft made the app.
+    pub app_sp_id: Option<String>,
+    /// The id of the client secret ShareCraft made (an id, never the secret).
+    pub secret_key_id: Option<String>,
+    /// Microsoft has not yet let the app sign in; the page offers "Check again".
+    pub check_pending: bool,
+}
+
+/// How a connection was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetUpBy {
+    /// By hand: the administrator typed the ids and the secret.
+    Manual,
+    /// By one administrator sign-in.
+    Signin,
+}
+
+impl SetUpBy {
+    /// The word for it, as stored.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SetUpBy::Manual => "manual",
+            SetUpBy::Signin => "signin",
+        }
+    }
+
+    /// The way named `word`.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<SetUpBy> {
+        match word {
+            "manual" => Some(SetUpBy::Manual),
+            "signin" => Some(SetUpBy::Signin),
+            _ => None,
+        }
+    }
+}
+
+/// What a sign-in set-up made, kept with the connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupIds {
+    pub app_object_id: String,
+    pub app_sp_id: String,
+    pub secret_key_id: String,
 }
 
 /// A tenant to record, or to change when `id` is recorded already.
@@ -64,6 +112,18 @@ pub struct NewGraphTenant {
     pub secret: SecretId,
     pub secret_expires: Option<Date>,
     pub set_by: UserId,
+    /// `Some` when a sign-in made the app and the secret. `None` is a connection typed by
+    /// hand; on a change it keeps what the row remembers of a sign-in.
+    pub setup: Option<SetupIds>,
+    /// Whether Microsoft has yet to let the app sign in.
+    pub check_pending: bool,
+}
+
+/// What a secret renewal replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenewedSecret {
+    pub old_secret: SecretId,
+    pub old_key_id: Option<String>,
 }
 
 /// A document library an administrator approved for connection.
@@ -216,7 +276,7 @@ pub fn graph_tag_parts(tag: &str, size: u64) -> Option<GraphTag> {
 }
 
 /// Maps a refused write to the answer for its constraint.
-fn refused(error: sqlx::Error) -> AccessError {
+pub(crate) fn refused(error: sqlx::Error) -> AccessError {
     let code = match &error {
         sqlx::Error::Database(d) => d.code().map(std::borrow::Cow::into_owned),
         _ => None,
@@ -230,7 +290,15 @@ fn refused(error: sqlx::Error) -> AccessError {
 }
 
 fn tenant_from_row(row: &PgRow) -> Result<GraphTenant, sqlx::Error> {
+    let set_up_by: String = row.try_get("set_up_by")?;
     Ok(GraphTenant {
+        set_up_by: SetUpBy::parse(&set_up_by).ok_or_else(|| {
+            sqlx::Error::Decode(format!("unknown set_up_by {set_up_by:?}").into())
+        })?,
+        app_object_id: row.try_get("app_object_id")?,
+        app_sp_id: row.try_get("app_sp_id")?,
+        secret_key_id: row.try_get("secret_key_id")?,
+        check_pending: row.try_get("check_pending")?,
         id: row.try_get("id")?,
         name: row.try_get("name")?,
         host: row.try_get("host")?,
@@ -279,8 +347,8 @@ fn item_from_row(row: &PgRow) -> Result<GraphItem, sqlx::Error> {
     })
 }
 
-const TENANT_COLUMNS: &str =
-    "id, name, host, tenant_id, client_id, secret, secret_expires, set_by, set_at";
+const TENANT_COLUMNS: &str = "id, name, host, tenant_id, client_id, secret, secret_expires, \
+     set_by, set_at, set_up_by, app_object_id, app_sp_id, secret_key_id, check_pending";
 const LIBRARY_COLUMNS: &str =
     "id, tenant, site_id, drive_id, name, web_url, approved_by, approved_at";
 
@@ -336,8 +404,9 @@ impl Db {
                 }
                 sqlx::query(
                     "insert into graph_tenants \
-                         (id, name, host, tenant_id, client_id, secret, secret_expires, set_by) \
-                     values ($1, $2, $3, $4, $5, $6, $7, $8)",
+                         (id, name, host, tenant_id, client_id, secret, secret_expires, set_by, \
+                          set_up_by, app_object_id, app_sp_id, secret_key_id, check_pending) \
+                     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
                 )
                 .bind(t.id)
                 .bind(&t.name)
@@ -347,6 +416,15 @@ impl Db {
                 .bind(t.secret.0)
                 .bind(t.secret_expires)
                 .bind(t.set_by.0)
+                .bind(if t.setup.is_some() {
+                    SetUpBy::Signin.as_str()
+                } else {
+                    SetUpBy::Manual.as_str()
+                })
+                .bind(t.setup.as_ref().map(|s| &s.app_object_id))
+                .bind(t.setup.as_ref().map(|s| &s.app_sp_id))
+                .bind(t.setup.as_ref().map(|s| &s.secret_key_id))
+                .bind(t.check_pending)
                 .execute(&mut *tx)
                 .await
                 .map_err(refused)?;
@@ -356,7 +434,14 @@ impl Db {
                 sqlx::query(
                     "update graph_tenants set name = $2, host = $3, tenant_id = $4, \
                          client_id = $5, secret = $6, secret_expires = $7, set_by = $8, \
-                         set_at = now() \
+                         set_at = now(), \
+                         set_up_by = case when $9 then 'signin' else set_up_by end, \
+                         app_object_id = coalesce($10, app_object_id), \
+                         app_sp_id = coalesce($11, app_sp_id), \
+                         secret_key_id = case when $12::text is not null then $12 \
+                                              when secret <> $6 then null \
+                                              else secret_key_id end, \
+                         check_pending = $13 \
                      where id = $1",
                 )
                 .bind(t.id)
@@ -367,6 +452,11 @@ impl Db {
                 .bind(t.secret.0)
                 .bind(t.secret_expires)
                 .bind(t.set_by.0)
+                .bind(t.setup.is_some())
+                .bind(t.setup.as_ref().map(|s| &s.app_object_id))
+                .bind(t.setup.as_ref().map(|s| &s.app_sp_id))
+                .bind(t.setup.as_ref().map(|s| &s.secret_key_id))
+                .bind(t.check_pending)
                 .execute(&mut *tx)
                 .await
                 .map_err(refused)?;
@@ -403,6 +493,52 @@ impl Db {
             .await?;
         tx.commit().await?;
         Ok(SecretId(secret))
+    }
+
+    /// Swaps the tenant's client secret, its key id and its expiry date in one update and
+    /// answers what was replaced, which the caller forgets (and removes in Microsoft).
+    /// `NotFound` when the tenant is gone.
+    pub async fn renew_graph_secret(
+        &self,
+        tenant: Uuid,
+        secret: SecretId,
+        key_id: &str,
+        expires: Date,
+    ) -> Result<RenewedSecret, AccessError> {
+        let row = sqlx::query(
+            "update graph_tenants t set secret = $2, secret_key_id = $3, secret_expires = $4 \
+             from (select secret, secret_key_id from graph_tenants where id = $1 for update) o \
+             where t.id = $1 returning o.secret as old_secret, o.secret_key_id as old_key_id",
+        )
+        .bind(tenant)
+        .bind(secret.0)
+        .bind(key_id)
+        .bind(expires)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(refused)?;
+        let Some(row) = row else {
+            return Err(AccessError::NotFound);
+        };
+        Ok(RenewedSecret {
+            old_secret: SecretId(row.try_get("old_secret")?),
+            old_key_id: row.try_get("old_key_id")?,
+        })
+    }
+
+    /// Sets whether Microsoft has yet to let the tenant's app sign in. Nothing happens for a
+    /// tenant that is not there.
+    pub async fn set_graph_check_pending(
+        &self,
+        tenant: Uuid,
+        pending: bool,
+    ) -> Result<(), DbError> {
+        sqlx::query("update graph_tenants set check_pending = $2 where id = $1")
+            .bind(tenant)
+            .bind(pending)
+            .execute(self.pool())
+            .await?;
+        Ok(())
     }
 
     /// The approved libraries, by name.
