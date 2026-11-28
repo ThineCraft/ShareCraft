@@ -10,6 +10,7 @@ mod bulk;
 pub(crate) mod content;
 mod docs;
 mod explorer;
+mod graph_signin;
 mod groups;
 mod libraries;
 mod links;
@@ -153,6 +154,18 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/settings/microsoft365/libraries/{id}/check",
             post(settings::check_library),
+        )
+        .route(
+            "/settings/microsoft365/signins",
+            post(graph_signin::start_signin),
+        )
+        .route(
+            "/settings/microsoft365/signins/{run}",
+            get(graph_signin::signin_status).delete(graph_signin::cancel_signin),
+        )
+        .route(
+            "/settings/microsoft365/tenants/{id}/check",
+            post(graph_signin::check_connection),
         )
         .route(
             "/libraries/{id}",
@@ -376,7 +389,7 @@ async fn require_same_origin(request: Request, next: Next) -> Response {
 }
 
 /// An API failure, answered as `{"error": "<code>"}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ApiError {
     /// 400: the body is not the JSON expected.
     BadRequest,
@@ -631,7 +644,7 @@ pub(crate) enum ApiError {
     NotAnIcon,
     /// 422: Microsoft 365 did not accept the app's sign-in, or the address is not one it can use;
     /// the sentence says what to check.
-    TenantSignInFailed(&'static str),
+    TenantSignInFailed(String),
     /// 409: an approved library uses the tenant.
     TenantInUse,
     /// 409: a tenant for that SharePoint address is recorded already.
@@ -647,6 +660,15 @@ pub(crate) enum ApiError {
     SharePointFolderNotFound,
     /// 503: Microsoft 365 could not be reached, or asked ShareCraft to wait.
     Microsoft365Unreachable,
+    /// 404: the administrator's sign-in to Microsoft is not set up on this ShareCraft (no setup
+    /// app is configured).
+    SigninUnavailable,
+    /// 409: another Microsoft sign-in is waiting or working.
+    SigninBusy,
+    /// 409: the sign-in has finished already, so it cannot be cancelled.
+    SigninFinished,
+    /// 409: a Microsoft 365 connection for this SharePoint host (carried) exists already.
+    AlreadyConnected(String),
     /// 503: the database failed.
     Unavailable,
 }
@@ -674,11 +696,11 @@ impl ApiError {
     }
 
     /// The code the answer's `error` names.
-    pub(crate) fn code(self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         self.status_and_code().1
     }
 
-    pub(crate) fn status_and_code(self) -> (StatusCode, &'static str) {
+    pub(crate) fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
             ApiError::BadRequest => (StatusCode::BAD_REQUEST, "bad_request"),
             ApiError::NotSignedIn => (StatusCode::UNAUTHORIZED, "not_signed_in"),
@@ -752,7 +774,7 @@ impl ApiError {
             ApiError::SourceItemSaving => (StatusCode::CONFLICT, "source_item_saving"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
-            ApiError::SourceCopyIncomplete { status, code, .. } => (status, code),
+            ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
             ApiError::SourceWriteBlocked => (StatusCode::CONFLICT, "source_write_blocked"),
             ApiError::S3NotWritable => (StatusCode::UNPROCESSABLE_ENTITY, "s3_not_writable"),
             ApiError::ReadWriteAdminOnly => (StatusCode::FORBIDDEN, "read_write_admin_only"),
@@ -833,6 +855,10 @@ impl ApiError {
             ApiError::Microsoft365Unreachable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "microsoft365_unreachable")
             }
+            ApiError::SigninUnavailable => (StatusCode::NOT_FOUND, "signin_unavailable"),
+            ApiError::SigninBusy => (StatusCode::CONFLICT, "signin_busy"),
+            ApiError::SigninFinished => (StatusCode::CONFLICT, "signin_finished"),
+            ApiError::AlreadyConnected(_) => (StatusCode::CONFLICT, "tenant_exists"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }
@@ -1180,9 +1206,28 @@ impl IntoResponse for ApiError {
                 "error": code,
                 "message": crate::secrets::SecretError::Lost.to_string(),
             }),
-            ApiError::TenantSignInFailed(message) | ApiError::LibraryNotFound(message) => {
+            ApiError::TenantSignInFailed(message) => {
                 json!({ "error": code, "message": message })
             }
+            ApiError::LibraryNotFound(message) => json!({ "error": code, "message": message }),
+            ApiError::SigninUnavailable => json!({
+                "error": code,
+                "message": "Signing in to Microsoft to set things up is not available here. Set it up by hand.",
+            }),
+            ApiError::SigninBusy => json!({
+                "error": code,
+                "message": "Another Microsoft sign-in is in progress. Wait for it, or cancel it.",
+            }),
+            ApiError::SigninFinished => json!({
+                "error": code,
+                "message": "That sign-in has finished already.",
+            }),
+            ApiError::AlreadyConnected(host) => json!({
+                "error": code,
+                "message": format!(
+                    "{host} is already connected. Use Renew secret, or remove the connection first."
+                ),
+            }),
             ApiError::TenantInUse => json!({
                 "error": code,
                 "message": "An approved SharePoint library uses this Microsoft 365 connection. Withdraw its approval first.",

@@ -510,7 +510,7 @@ async fn doc_content(
     }
     let stored = crate::api::content::blocking(state, move |store| store.load(doc))
         .await?
-        .ok_or(unusable)?;
+        .ok_or_else(|| unusable.clone())?;
     let Content::Blob(blob) = stored.content else {
         return Err(unusable);
     };

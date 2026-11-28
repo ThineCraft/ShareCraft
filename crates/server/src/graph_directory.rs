@@ -299,6 +299,7 @@ impl Directory {
             prefer: Some("create-if-missing"),
             body: Some(&body),
             room: 0,
+            once: false,
         };
         match self.send_with(&request).await {
             Ok(reply) if reply.status == 201 => Ok(Upserted::Made),
@@ -376,6 +377,7 @@ impl Directory {
                 prefer: None,
                 body: Some(&body),
                 room: 0,
+                once: false,
             };
             match self.send_with(&request).await {
                 Ok(reply) => string_at(&reply.value, "/id").ok_or(DirError::Failed(UNEXPECTED)),
@@ -412,6 +414,7 @@ impl Directory {
                 prefer: None,
                 body: Some(&body),
                 room: 0,
+                once: false,
             };
             match self.send_with(&request).await {
                 Ok(reply) => string_at(&reply.value, "/id").ok_or(DirError::Failed(UNEXPECTED)),
@@ -450,6 +453,10 @@ impl Directory {
             prefer: None,
             body: Some(&body),
             room: SECRET_ROOM,
+            // A new secret is never asked for twice by itself: a request that failed after
+            // Microsoft acted on it would leave a second, unrecorded secret on the app. The
+            // caller decides what a failure means.
+            once: true,
         };
         let mut reply = self.send_with(&request).await?;
         // At once, before anything that can fail: the value leaves the answer for a `Secret`.
@@ -483,6 +490,7 @@ impl Directory {
             prefer: None,
             body: Some(&body),
             room: 0,
+            once: false,
         };
         self.send_with(&request).await.map(|_| ())
     }
@@ -567,6 +575,7 @@ impl Directory {
             prefer: None,
             body: Some(&body),
             room: 0,
+            once: false,
         };
         self.send_with(&request).await.map(|_| ())
     }
@@ -659,6 +668,7 @@ impl Directory {
             prefer: None,
             body: None,
             room: 0,
+            once: false,
         })
         .await
     }
@@ -699,7 +709,7 @@ impl Directory {
             attempt += 1;
             // A sending error is dropped: its text can carry the address.
             let Ok(response) = builder.send().await else {
-                if attempt >= MAX_ATTEMPTS {
+                if request.once || attempt >= MAX_ATTEMPTS {
                     eprintln!(
                         "sharecraft-server: Graph {what} could not be sent after {attempt} attempts"
                     );
@@ -731,7 +741,7 @@ impl Directory {
                     tokio::time::sleep(delay).await;
                 }
                 code @ (500 | 502 | 504) => {
-                    if attempt >= MAX_ATTEMPTS {
+                    if request.once || attempt >= MAX_ATTEMPTS {
                         eprintln!(
                             "sharecraft-server: Graph answered {code} to {what} {attempt} times"
                         );
@@ -756,6 +766,9 @@ struct Request<'a> {
     body: Option<&'a Value>,
     /// Room to make for the answer's body at once (for an answer that holds a secret).
     room: usize,
+    /// Send once: a send error or a `5xx` is the answer, with no second try. For a request that
+    /// is not safe to repeat (it makes something new).
+    once: bool,
 }
 
 /// A path segment of the form `name(key='value')`, for an address by a key other than the id.

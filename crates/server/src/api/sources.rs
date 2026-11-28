@@ -928,7 +928,7 @@ fn graph_refused(error: GraphError, folder: bool) -> ApiError {
     match error {
         GraphError::NotFound if folder => ApiError::SharePointFolderNotFound,
         GraphError::NotFound => ApiError::LibraryNotFound(SHAREPOINT_LIBRARY_GONE),
-        GraphError::Unauthorized => ApiError::TenantSignInFailed(SHAREPOINT_SIGN_IN),
+        GraphError::Unauthorized => ApiError::TenantSignInFailed(SHAREPOINT_SIGN_IN.to_owned()),
         GraphError::Forbidden => ApiError::LibraryNotFound(SHAREPOINT_NOT_GRANTED),
         GraphError::Failed(sentence) => ApiError::LibraryNotFound(sentence),
         GraphError::Offline | GraphError::Throttled { .. } => ApiError::Microsoft365Unreachable,

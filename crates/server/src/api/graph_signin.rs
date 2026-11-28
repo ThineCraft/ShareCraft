@@ -1,0 +1,1723 @@
+//! Setting up a Microsoft 365 connection with one administrator sign-in: the four routes, the
+//! run's task, and the answers that describe it.
+//!
+//! An administrator starts a run (`POST /api/settings/microsoft365/signins`), is shown a short
+//! code once, and signs in at Microsoft. The front end that took the request then runs the whole
+//! run in one task: it makes the app, its service principal, its admin consent and its client
+//! secret with the administrator's token, saves the connection, drops the token, and proves the
+//! app can sign in as itself. The run's state is a database row, so any front end can show it
+//! (`GET .../signins/{run}`) and cancel it (`DELETE`); the code and the tokens never leave the
+//! memory of the front end that started it.
+//!
+//! What never leaves this module: a token, a device code, a client secret, a key id in an
+//! answer, or a word of Microsoft's answers. The user code is answered once, by the start route.
+//! A line in the log names the run, the purpose and the step only.
+
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use collab_core::ids::UserId;
+use records::{
+    AccessError, MAX_GRAPH_TENANTS, NewGraphTenant, NewSigninRun, STOPPED_PART_WAY, SetUpBy,
+    SetupIds, SigninIds, SigninPurpose, SigninRun, SigninState,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use time::{Date, Month, OffsetDateTime, Time};
+use uuid::Uuid;
+
+use super::settings::{
+    Approved, MAX_TENANT_NAME, admin_only, approve_as_app, graph_bases, record, sign_in_failed,
+    tenant_event,
+};
+use super::{ApiError, JsonBody};
+use crate::AppState;
+use crate::auth::Signed;
+use crate::graph::{GraphError, http_client, secret_context, site_parts};
+use crate::graph_auth::{AppTokens, read_address, sharepoint_name, sharepoint_tenant};
+use crate::graph_directory::{
+    DirError, Directory, NO_SITES_SELECTED, Upserted, app_notes, secret_name, unique_name,
+};
+use crate::graph_signin::{
+    AdminTokens, DeviceCode, Poll, SigninFailure, SigninScopes, SigninTiming, start_device_code,
+};
+use crate::secrets::Secret;
+
+// ---- what a person is told ---------------------------------------------------------------------
+
+/// The longest a message in a run's row may be.
+const MAX_MESSAGE: usize = 600;
+/// The longest a library address may be (the table's limit).
+const MAX_LIBRARY_ADDRESS: usize = 1000;
+/// Every client secret ShareCraft makes has a name that starts so.
+const SECRET_NAME_START: &str = "ShareCraft ";
+
+const WAIT_OBJECTS: &str =
+    "Microsoft is still setting up the app. This usually takes a few seconds.";
+const WAIT_SECRET: &str =
+    "Waiting for Microsoft to accept the new secret. This can take a few minutes.";
+const WAIT_GRANT: &str =
+    "Waiting for SharePoint to let ShareCraft in. This can take a few minutes.";
+/// What a reloaded page shows for a run that is waiting for the code: the code is never kept.
+const WAITING_AFTER_RELOAD: &str =
+    "A sign-in is waiting. Cancel it and start again to see a new code.";
+const SLOW_DOWN: &str =
+    "Microsoft asked ShareCraft to slow down. Choose Continue setup in a minute.";
+const APP_DELETED: &str = "The app ShareCraft made earlier is in Microsoft Entra's deleted \
+     items. Restore it there, or remove this connection and set up again.";
+const POLICY_REFUSED: &str = "Your organisation's app policy refused a client secret of six \
+     months. Set the secret by hand, with the end date your policy allows.";
+const STORE_DOWN_REMOVED: &str = "The secret store could not be reached, so ShareCraft removed \
+     the secret it had just made. Nothing else needs undoing. Try again when the store is back.";
+const SITE_NOT_FOUND: &str = "SharePoint could not find that site.";
+const NOT_LET_IN: &str = "Access is granted, but SharePoint has not let ShareCraft in yet. \
+     Choose Check in a few minutes.";
+const PENDING: &str = "Set up. Microsoft has not yet accepted the new secret. Choose Check again \
+     in a few minutes.";
+const ANOTHER_APP: &str = "Your organisation already has another app called ShareCraft. \
+     ShareCraft did not change it.";
+const PROGRESS_LOST: &str =
+    "ShareCraft could not save its progress. Choose Continue setup to try again.";
+const CANCELLED_NOTHING: &str = "Cancelled. Nothing more was changed.";
+const CANCELLED_WORKING: &str = "Cancelled. What ShareCraft already made in Microsoft 365 stays. \
+     Choose Continue setup to finish.";
+const PROVED: &str = "ShareCraft can sign in as its own app.";
+const NOT_ACCEPTED: &str = "Microsoft has not accepted the secret yet. Try again in a few minutes.";
+const NO_ANSWER: &str = "ShareCraft could not reach Microsoft 365. Try again in a moment.";
+const SECRET_UNREADABLE: &str =
+    "The saved client secret could not be read. Type the client secret again.";
+
+/// What a step is called in "Microsoft 365 did not let this account {what}", and which roles it
+/// needs.
+struct Words {
+    what: &'static str,
+    roles: &'static str,
+    /// Whether "Nothing more was changed." closes the sentence.
+    tail: bool,
+}
+
+const APP_ROLES: &str = "That needs a Global Administrator, a Cloud Application Administrator or an Application \
+     Administrator.";
+const LOOK_UP: Words = Words {
+    what: "look up Microsoft Graph in the directory",
+    roles: "This needs the Privileged Role Administrator or Global Administrator role.",
+    tail: true,
+};
+const MAKE_APP: Words = Words {
+    what: "make the app",
+    roles: APP_ROLES,
+    tail: true,
+};
+const MAKE_SP: Words = Words {
+    what: "make the app's service principal",
+    roles: APP_ROLES,
+    tail: true,
+};
+const CONSENT: Words = Words {
+    what: "give the app its permission",
+    roles: "That needs a Global Administrator or a Privileged Role Administrator.",
+    tail: true,
+};
+const ADD_SECRET: Words = Words {
+    what: "add a client secret to the app",
+    roles: APP_ROLES,
+    tail: true,
+};
+const FIND_SITE: Words = Words {
+    what: "look up the site",
+    roles: "That needs a SharePoint Administrator who is also a member of the site.",
+    tail: true,
+};
+const GRANT_SITE: Words = Words {
+    what: "grant access to the site",
+    roles: "That needs a SharePoint Administrator who is also a member of the site.",
+    tail: false,
+};
+
+/// The sentences in `parts`, each ending in exactly one full stop, joined by a space. A part
+/// that already ends in a full stop does not get a second one.
+fn join_sentences(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        let part = part.trim().trim_end_matches('.');
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+        out.push('.');
+    }
+    out
+}
+
+/// `message` cut to what a run's row keeps.
+fn fit(message: &str) -> String {
+    message.chars().take(MAX_MESSAGE).collect()
+}
+
+// ---- why a run failed ---------------------------------------------------------------------------
+
+/// The reason word kept in the run's row, answered in its status and written in the
+/// `graph_signin.failed` event. One word per kind of failure; `snake_case`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reason {
+    // The sign-in itself (`SigninFailure`).
+    Declined,
+    Expired,
+    ConditionalAccess,
+    Consent,
+    Unverified,
+    AppMissing,
+    PersonalAccount,
+    WrongOrganisation,
+    Cancelled,
+    Offline,
+    Other,
+    // The steps after it.
+    /// Microsoft 365 answered 403: the account lacks a role.
+    NotAdministrator,
+    /// Microsoft asked ShareCraft to wait longer than it will.
+    Throttled,
+    /// The app ShareCraft made is in Entra's deleted items.
+    AppDeleted,
+    /// Graph in the organisation does not offer `Sites.Selected` as expected.
+    NoSitesSelected,
+    /// The organisation's app policy refused a client secret.
+    PolicyRefused,
+    /// The secret store could not keep the new secret.
+    StoreUnavailable,
+    /// A secret was left on the app and could not be removed.
+    SecretLeft,
+    /// The connection could not be saved.
+    ConnectionNotSaved,
+    /// SharePoint has no such site.
+    SiteNotFound,
+    /// Microsoft stopped accepting the administrator's sign-in part way.
+    SignInLost,
+    /// Microsoft refused a request ShareCraft made.
+    Refused,
+    /// ShareCraft could not understand an answer, or save its own progress.
+    Unexpected,
+    /// The run stopped part way (ShareCraft restarted, say).
+    Stopped,
+}
+
+impl Reason {
+    /// The word as stored and answered.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Reason::Declined => "declined",
+            Reason::Expired => "expired",
+            Reason::ConditionalAccess => "conditional_access",
+            Reason::Consent => "consent",
+            Reason::Unverified => "unverified",
+            Reason::AppMissing => "app_missing",
+            Reason::PersonalAccount => "personal_account",
+            Reason::WrongOrganisation => "wrong_organisation",
+            Reason::Cancelled => "cancelled",
+            Reason::Offline => "offline",
+            Reason::Other => "other",
+            Reason::NotAdministrator => "not_administrator",
+            Reason::Throttled => "throttled",
+            Reason::AppDeleted => "app_deleted",
+            Reason::NoSitesSelected => "no_sites_selected",
+            Reason::PolicyRefused => "policy_refused",
+            Reason::StoreUnavailable => "store_unavailable",
+            Reason::SecretLeft => "secret_left",
+            Reason::ConnectionNotSaved => "connection_not_saved",
+            Reason::SiteNotFound => "site_not_found",
+            Reason::SignInLost => "sign_in_lost",
+            Reason::Refused => "refused",
+            Reason::Unexpected => "unexpected",
+            Reason::Stopped => "stopped",
+        }
+    }
+}
+
+impl From<SigninFailure> for Reason {
+    fn from(failure: SigninFailure) -> Reason {
+        match failure {
+            SigninFailure::Declined => Reason::Declined,
+            SigninFailure::Expired => Reason::Expired,
+            SigninFailure::ConditionalAccess => Reason::ConditionalAccess,
+            SigninFailure::NeedsConsent => Reason::Consent,
+            SigninFailure::UnverifiedBlocked => Reason::Unverified,
+            SigninFailure::AppMissing => Reason::AppMissing,
+            SigninFailure::PersonalAccount => Reason::PersonalAccount,
+            SigninFailure::WrongOrganisation => Reason::WrongOrganisation,
+            SigninFailure::Cancelled => Reason::Cancelled,
+            SigninFailure::Offline => Reason::Offline,
+            SigninFailure::Other => Reason::Other,
+        }
+    }
+}
+
+/// How a run's task ended when it did not finish well.
+enum Stop {
+    /// A step failed: its key, the reason and the sentence the administrator reads.
+    Failed {
+        step: &'static str,
+        reason: Reason,
+        message: String,
+    },
+    /// The administrator cancelled (the route has written the row and the event).
+    Cancelled,
+}
+
+impl Stop {
+    fn failed(step: &'static str, reason: Reason, message: impl Into<String>) -> Stop {
+        Stop::Failed {
+            step,
+            reason,
+            message: message.into(),
+        }
+    }
+
+    /// ShareCraft's own database failed.
+    fn progress_lost(step: &'static str) -> Stop {
+        Stop::failed(step, Reason::Unexpected, PROGRESS_LOST)
+    }
+}
+
+/// What a directory call's failure means at a step. `words` says what the step was and which
+/// roles it needs.
+fn stop_for(step: &'static str, words: &Words, error: &DirError) -> Stop {
+    match error {
+        DirError::Forbidden => {
+            let lead = format!("Microsoft 365 did not let this account {}", words.what);
+            let message = if words.tail {
+                join_sentences(&[&lead, words.roles, "Nothing more was changed"])
+            } else {
+                join_sentences(&[&lead, words.roles])
+            };
+            Stop::failed(step, Reason::NotAdministrator, message)
+        }
+        DirError::Throttled { .. } => Stop::failed(step, Reason::Throttled, SLOW_DOWN),
+        DirError::Offline => Stop::failed(
+            step,
+            Reason::Offline,
+            "Microsoft 365 could not be reached. Choose Continue setup to try again.",
+        ),
+        DirError::Unauthorized => Stop::failed(
+            step,
+            Reason::SignInLost,
+            "Microsoft 365 did not accept the administrator's sign-in any more. Choose Continue \
+             setup to sign in again.",
+        ),
+        DirError::Failed(sentence) if *sentence == NO_SITES_SELECTED => {
+            Stop::failed(step, Reason::NoSitesSelected, *sentence)
+        }
+        DirError::Failed(sentence) => Stop::failed(step, Reason::Unexpected, *sentence),
+        DirError::NotFound | DirError::BadRequest | DirError::Conflict => Stop::failed(
+            step,
+            Reason::Refused,
+            "Microsoft 365 did not accept a request ShareCraft made. Nothing more was changed. \
+             Choose Continue setup to try again.",
+        ),
+    }
+}
+
+// ---- the request ----------------------------------------------------------------------------------
+
+/// `POST /api/settings/microsoft365/signins`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SigninStart {
+    /// `setup`, `grant` or `renew`.
+    purpose: String,
+    /// The SharePoint address (setup).
+    address: Option<String>,
+    /// What the connection is called (setup; the organisation's name when left out).
+    name: Option<String>,
+    /// A library to approve in the same run (setup).
+    library: Option<String>,
+    /// A failed or cancelled setup run to carry on (setup).
+    #[serde(rename = "continue")]
+    continue_run: Option<Uuid>,
+    /// The connection to grant access on or renew (grant, renew).
+    tenant: Option<Uuid>,
+}
+
+/// Everything a run's task knows. Never holds a token or a code.
+struct Job {
+    state: AppState,
+    run: Uuid,
+    actor: UserId,
+    purpose: SigninPurpose,
+    /// The SharePoint host, `contoso.sharepoint.com`.
+    host: String,
+    /// What the connection is called.
+    name: String,
+    /// The connection's id, made for this run or carried from the run being continued.
+    connection: Uuid,
+    /// The library to approve in the same run, as typed.
+    library: Option<String>,
+    /// The directory (tenant) id behind the address, which the sign-in must match.
+    tenant_id: String,
+    /// The run carries on an earlier one.
+    continued: bool,
+    timing: SigninTiming,
+}
+
+impl Job {
+    /// An event of this run, by the administrator who started it.
+    async fn event(&self, kind: &'static str, detail: Value) {
+        record(&self.state, tenant_event(kind, self.actor, detail)).await;
+    }
+
+    /// A log line: the run, the purpose and the step.
+    fn log(&self, step: &str, what: &str) {
+        eprintln!(
+            "sharecraft-server: sign-in run {} ({}), step {step}: {what}",
+            self.run,
+            self.purpose.as_str()
+        );
+    }
+}
+
+fn rfc3339(at: OffsetDateTime) -> Option<String> {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
+/// A setup run that may be carried on: failed, cancelled, or still active but stale (the
+/// status shows that as failed).
+fn continuable(run: &SigninRun, stale: bool) -> Result<(), ApiError> {
+    if run.purpose != SigninPurpose::Setup {
+        return Err(ApiError::InvalidRequest);
+    }
+    match run.state {
+        SigninState::Failed | SigninState::Cancelled => Ok(()),
+        SigninState::Waiting | SigninState::Working if stale => Ok(()),
+        SigninState::Waiting | SigninState::Working => Err(ApiError::SigninBusy),
+        SigninState::Done | SigninState::Expired => Err(ApiError::InvalidRequest),
+    }
+}
+
+/// Whether an active run is older than `stale_after`.
+fn is_stale(run: &SigninRun, stale_after: Duration) -> bool {
+    let Ok(limit) = time::Duration::try_from(stale_after) else {
+        return false;
+    };
+    run.state.is_active() && OffsetDateTime::now_utc() - run.started_at > limit
+}
+
+/// A name that is 1 to 80 characters with no control character.
+fn valid_name(text: &str) -> Result<String, ApiError> {
+    let name = text.trim();
+    if name.is_empty()
+        || name.chars().count() > MAX_TENANT_NAME
+        || name.chars().any(char::is_control)
+    {
+        return Err(ApiError::InvalidName);
+    }
+    Ok(name.to_owned())
+}
+
+/// `POST /api/settings/microsoft365/signins`: starts a run that sets up a connection with one
+/// administrator sign-in, for administrators.
+///
+/// Everything that can be refused is refused before Microsoft is asked for a code: no setup app
+/// (`404 signin_unavailable`), a bad name, a bad address, a host that is connected already
+/// (`409 tenant_exists`), five connections already, a library on another host, another run
+/// going (`409 signin_busy`). Then the code is asked for, and the answer is `202 {run,
+/// user_code, verification_uri, expires_at}`: the only time the code is answered. With
+/// `continue`, the run takes up a failed or cancelled setup run again, with its connection, host,
+/// name and library, and finds again what it made.
+pub(crate) async fn start_signin(
+    State(state): State<AppState>,
+    signed: Signed,
+    JsonBody(start): JsonBody<SigninStart>,
+) -> Result<Response, ApiError> {
+    admin_only(&signed)?;
+    let Some(client_id) = state.config().graph_setup_client.clone() else {
+        return Err(ApiError::SigninUnavailable);
+    };
+    let purpose = SigninPurpose::parse(&start.purpose).ok_or(ApiError::InvalidRequest)?;
+    // Granting access and renewing the secret are started by the same route, later.
+    if purpose != SigninPurpose::Setup || start.tenant.is_some() {
+        return Err(ApiError::InvalidRequest);
+    }
+    let actor = signed.session.user.id;
+    let db = state.db();
+    let timing = state.graphs().signin_timing();
+
+    let earlier = match start.continue_run {
+        None => None,
+        Some(id) => {
+            let run = db
+                .signin_run(id)
+                .await
+                .map_err(|e| ApiError::unavailable(&e))?
+                .ok_or(ApiError::NotFound)?;
+            continuable(&run, is_stale(&run, timing.stale_after))?;
+            Some(run)
+        }
+    };
+
+    let typed_name = match start.name.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(text) => Some(valid_name(text)?),
+    };
+    let host = match (&earlier, start.address.as_deref()) {
+        (Some(run), None) => run.host.clone(),
+        (earlier, address) => {
+            let host = read_address(address.unwrap_or_default()).map_err(sign_in_failed)?;
+            if earlier.as_ref().is_some_and(|run| run.host != host) {
+                return Err(ApiError::InvalidRequest);
+            }
+            host
+        }
+    };
+    let connection = earlier
+        .as_ref()
+        .map_or_else(Uuid::new_v4, |run| run.connection);
+    let name = typed_name
+        .or_else(|| earlier.as_ref().map(|run| run.name.clone()))
+        .unwrap_or_else(|| {
+            sharepoint_name(&host)
+                .chars()
+                .take(MAX_TENANT_NAME)
+                .collect()
+        });
+
+    let tenants = db
+        .graph_tenants()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    if tenants.iter().any(|t| t.host == host && t.id != connection) {
+        return Err(ApiError::AlreadyConnected(host));
+    }
+    if tenants.len() >= MAX_GRAPH_TENANTS && !tenants.iter().any(|t| t.id == connection) {
+        return Err(AccessError::TooMany(MAX_GRAPH_TENANTS).into());
+    }
+
+    let library = match start.library.as_deref().map(str::trim) {
+        None | Some("") => earlier.as_ref().and_then(|run| run.library_address.clone()),
+        Some(address) => {
+            let on_host = address.chars().count() <= MAX_LIBRARY_ADDRESS
+                && site_parts(address).is_some_and(|(library_host, _)| library_host == host);
+            if !on_host {
+                return Err(ApiError::TenantSignInFailed(format!(
+                    "That library is not on {host}."
+                )));
+            }
+            Some(address.to_owned())
+        }
+    };
+
+    let bases = graph_bases(&state)?;
+    let client = http_client().map_err(|_| ApiError::Unavailable)?;
+    let tenant_id = sharepoint_tenant(&client, &bases, &host)
+        .await
+        .map_err(sign_in_failed)?;
+
+    let run = Uuid::new_v4();
+    let stale_before = time::Duration::try_from(timing.stale_after)
+        .ok()
+        .map_or_else(OffsetDateTime::now_utc, |limit| {
+            OffsetDateTime::now_utc() - limit
+        });
+    db.begin_signin_run(
+        &NewSigninRun {
+            id: run,
+            purpose,
+            started_by: actor,
+            host: host.clone(),
+            connection,
+            name: name.clone(),
+            library_address: library.clone(),
+            continued_from: earlier.as_ref().map(|run| run.id),
+        },
+        stale_before,
+    )
+    .await
+    .map_err(|e| match e {
+        AccessError::Exists => ApiError::SigninBusy,
+        other => other.into(),
+    })?;
+    let job = Job {
+        state: state.clone(),
+        run,
+        actor,
+        purpose,
+        host: host.clone(),
+        name,
+        connection,
+        library,
+        tenant_id,
+        continued: earlier.is_some(),
+        timing: timing.clone(),
+    };
+    job.event(
+        "graph_signin.started",
+        json!({ "purpose": purpose.as_str(), "host": host }),
+    )
+    .await;
+
+    let scopes = if job.library.is_some() {
+        SigninScopes::SetupWithLibrary
+    } else {
+        SigninScopes::Setup
+    };
+    let code = match start_device_code(&client, &bases, &client_id, scopes, &timing).await {
+        Ok(code) => code,
+        Err(failure) => {
+            let sentence = failure.sentence(sharepoint_name(&job.host), &job.host);
+            let stop = Stop::failed("signed_in", Reason::from(failure), sentence.clone());
+            finish(&job, Err(stop)).await;
+            return Err(if failure == SigninFailure::Offline {
+                ApiError::Microsoft365Unreachable
+            } else {
+                ApiError::TenantSignInFailed(sentence)
+            });
+        }
+    };
+    let lasts = code.expires_at().saturating_duration_since(Instant::now());
+    let expires_at = time::Duration::try_from(lasts)
+        .ok()
+        .and_then(|lasts| rfc3339(OffsetDateTime::now_utc() + lasts));
+    let answer = json!({
+        "run": run,
+        "user_code": code.user_code(),
+        "verification_uri": code.verification_uri().as_str(),
+        "expires_at": expires_at,
+    });
+    tokio::spawn(run_setup(job, code));
+    Ok((StatusCode::ACCEPTED, Json(answer)).into_response())
+}
+
+// ---- the run's task --------------------------------------------------------------------------------
+
+/// The whole of a setup run: wait for the sign-in, do the steps, write the end.
+async fn run_setup(job: Job, code: DeviceCode) {
+    let outcome = match await_sign_in(&job, code).await {
+        Ok(tokens) => setup_steps(&job, tokens).await,
+        Err(stop) => Err(stop),
+    };
+    finish(&job, outcome).await;
+}
+
+/// Waits for the administrator to sign in. Each time round it sleeps the code's wait, then
+/// records that the run is still waiting (`false` means it was cancelled: nothing more is
+/// done), then asks. Past the code's end the run is expired without another poll. On success
+/// the sign-in is checked against the organisation the address belongs to.
+async fn await_sign_in(job: &Job, mut code: DeviceCode) -> Result<AdminTokens, Stop> {
+    let state = &job.state;
+    let bases = graph_bases(state).map_err(|_| Stop::progress_lost("signed_in"))?;
+    let client = http_client().map_err(|_| Stop::progress_lost("signed_in"))?;
+    let Some(client_id) = state.config().graph_setup_client.clone() else {
+        return Err(Stop::progress_lost("signed_in"));
+    };
+    let organisation = sharepoint_name(&job.host);
+    let failed = |failure: SigninFailure| {
+        Stop::failed(
+            "signed_in",
+            Reason::from(failure),
+            failure.sentence(organisation, &job.host),
+        )
+    };
+    loop {
+        tokio::time::sleep(code.wait()).await;
+        match state
+            .db()
+            .set_signin_step(job.run, SigninState::Waiting, "signed_in", None)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Err(Stop::Cancelled),
+            Err(e) => {
+                job.log("signed_in", &format!("the run could not be recorded: {e}"));
+                return Err(Stop::progress_lost("signed_in"));
+            }
+        }
+        if code.expired() {
+            return Err(failed(SigninFailure::Expired));
+        }
+        match code.poll(&client, &bases, &client_id).await {
+            Poll::Pending => {}
+            Poll::Failed(failure) => return Err(failed(failure)),
+            Poll::Done(tokens) => {
+                if let Err(failure) = tokens.check_tenant(&job.tenant_id) {
+                    return Err(failed(failure));
+                }
+                job.event(
+                    "graph_signin.signed_in",
+                    json!({
+                        "purpose": job.purpose.as_str(),
+                        "host": job.host,
+                        "account": tokens.account(),
+                    }),
+                )
+                .await;
+                let ids = SigninIds {
+                    signed_in_as: Some(tokens.account().chars().take(256).collect()),
+                    ..SigninIds::default()
+                };
+                if let Err(e) = state.db().set_signin_ids(job.run, &ids).await {
+                    job.log(
+                        "signed_in",
+                        &format!("the account could not be recorded: {e}"),
+                    );
+                }
+                return Ok(tokens);
+            }
+        }
+    }
+}
+
+/// Records that the run is working on `key`, with the sentence the page shows while it waits.
+/// `Cancelled` when the run was cancelled meanwhile.
+async fn begin_step(job: &Job, key: &'static str, message: Option<&str>) -> Result<(), Stop> {
+    match job
+        .state
+        .db()
+        .set_signin_step(job.run, SigninState::Working, key, message)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Stop::Cancelled),
+        Err(e) => {
+            job.log(key, &format!("the step could not be recorded: {e}"));
+            Err(Stop::progress_lost(key))
+        }
+    }
+}
+
+/// Records ids the run learned. A failure is logged: the run goes on with what it holds.
+async fn learned(job: &Job, step: &str, ids: SigninIds) {
+    if let Err(e) = job.state.db().set_signin_ids(job.run, &ids).await {
+        job.log(step, &format!("ids could not be recorded: {e}"));
+    }
+}
+
+/// Calls `attempt` until it finds something (`Some`), recording the wait sentence before each
+/// try so a cancelled run stops asking. The pauses are `waits` and then the last one over and
+/// over; when the next pause would pass `bound` the answer is `None`.
+async fn wait_within<T, F, Fut>(
+    job: &Job,
+    key: &'static str,
+    message: &'static str,
+    waits: &[Duration],
+    bound: Duration,
+    mut attempt: F,
+) -> Result<Option<T>, Stop>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<T>, Stop>>,
+{
+    let started = Instant::now();
+    let mut tries = 0usize;
+    loop {
+        begin_step(job, key, Some(message)).await?;
+        if let Some(found) = attempt().await? {
+            return Ok(Some(found));
+        }
+        let pause = waits
+            .get(tries)
+            .or_else(|| waits.last())
+            .copied()
+            .unwrap_or(Duration::from_secs(30));
+        tries += 1;
+        if started.elapsed().saturating_add(pause) > bound {
+            return Ok(None);
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// Waits until the app can sign in as itself with its client secret (a client-credentials token
+/// is given), for as long as [`SigninTiming::secret_waits`] and [`SigninTiming::secret_bound`]
+/// allow. `true` when it works, `false` when the bound passed first (Microsoft has not yet
+/// accepted the secret). Used by setup and, later, by renewing and granting.
+async fn wait_for_app_token(
+    job: &Job,
+    key: &'static str,
+    tokens: &AppTokens,
+    client: &reqwest::Client,
+) -> Result<bool, Stop> {
+    let waits = &job.timing.secret_waits;
+    let found = wait_within(
+        job,
+        key,
+        WAIT_SECRET,
+        waits,
+        job.timing.secret_bound,
+        || async move {
+            match tokens.token(client, true).await {
+                Ok(_) => Ok(Some(())),
+                // A new secret is not known everywhere at once; a slow service is waited out.
+                Err(GraphError::Unauthorized | GraphError::Throttled { .. }) => Ok(None),
+                Err(GraphError::Offline) => Err(Stop::failed(
+                    key,
+                    Reason::Offline,
+                    "Microsoft's sign-in service could not be reached. Choose Continue setup to \
+                     check again.",
+                )),
+                Err(_) => Err(Stop::failed(
+                    key,
+                    Reason::Unexpected,
+                    "Microsoft's sign-in service gave an answer ShareCraft could not use. \
+                     Choose Continue setup to check again.",
+                )),
+            }
+        },
+    )
+    .await?;
+    Ok(found.is_some())
+}
+
+/// What happened to the library a setup was asked to approve.
+enum Library {
+    /// None was given.
+    None,
+    /// Approved.
+    Approved,
+    /// Granted, but SharePoint has not let the app in within the bound.
+    NotLetIn,
+    /// Not tried: the app could not yet sign in.
+    Waiting,
+    /// Refused, with the reason in a sentence.
+    Refused(String),
+}
+
+/// The ids of the app a setup made or found.
+struct AppIds {
+    object_id: String,
+    app_id: String,
+    sp_id: String,
+}
+
+/// Setup, design steps 1 to 8. Takes the administrator's token; it is dropped before the app is
+/// asked to sign in as itself.
+async fn setup_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
+    let state = &job.state;
+    let db = state.db();
+    let bases = graph_bases(state).map_err(|_| Stop::progress_lost("signed_in"))?;
+    let client = http_client().map_err(|_| Stop::progress_lost("signed_in"))?;
+    let existing = if job.continued {
+        db.graph_tenant(job.connection)
+            .await
+            .map_err(|_| Stop::progress_lost("signed_in"))?
+    } else {
+        None
+    };
+    let dir = Directory::new(client.clone(), bases.clone(), tokens, job.timing.clone());
+
+    // Step 1: Graph's service principal. This also proves the token works.
+    begin_step(job, "signed_in", None).await?;
+    let graph_sp = dir
+        .graph_service_principal()
+        .await
+        .map_err(|e| stop_for("signed_in", &LOOK_UP, &e))?;
+
+    // Step 2: the app registration, made or found again.
+    begin_step(job, "app", Some(WAIT_OBJECTS)).await?;
+    let unique = unique_name(job.connection);
+    let notes = app_notes(
+        state
+            .deployment()
+            .production()
+            .map(|production| production.public.origin()),
+        OffsetDateTime::now_utc().date(),
+    );
+    let upserted = match dir.upsert_app(&unique, &notes).await {
+        Ok(upserted) => upserted,
+        Err(DirError::Conflict) => {
+            return Err(Stop::failed("app", Reason::AppDeleted, APP_DELETED));
+        }
+        Err(e) => return Err(stop_for("app", &MAKE_APP, &e)),
+    };
+    let app = dir
+        .app_by_unique_name(&unique)
+        .await
+        .map_err(|e| stop_for("app", &MAKE_APP, &e))?;
+    learned(
+        job,
+        "app",
+        SigninIds {
+            app_object_id: Some(app.object_id.clone()),
+            app_id: Some(app.app_id.clone()),
+            ..SigninIds::default()
+        },
+    )
+    .await;
+    job.event(
+        "graph_setup.app_made",
+        json!({
+            "tenant": job.name,
+            "app_id": app.app_id,
+            "result": match upserted {
+                Upserted::Made => "made",
+                Upserted::Found => "found",
+            },
+        }),
+    )
+    .await;
+    // Another app with the same display name, made by hand, is left alone and mentioned.
+    let another = dir
+        .another_app_named_sharecraft(&unique)
+        .await
+        .unwrap_or(false);
+    // A run carried on removes the secrets an earlier run made and could not record.
+    if job.continued {
+        let keep = existing.as_ref().and_then(|t| t.secret_key_id.as_deref());
+        for password in &app.passwords {
+            if password.display_name.starts_with(SECRET_NAME_START)
+                && Some(password.key_id.as_str()) != keep
+                && dir
+                    .remove_password(&app.object_id, &password.key_id)
+                    .await
+                    .is_err()
+            {
+                job.log(
+                    "app",
+                    "a secret of an earlier run was not removed from the app",
+                );
+            }
+        }
+    }
+
+    // Steps 3 and 4: its service principal, and admin consent for Sites.Selected.
+    begin_step(job, "permission", Some(WAIT_OBJECTS)).await?;
+    let sp_id = dir
+        .ensure_service_principal(&app.app_id)
+        .await
+        .map_err(|e| stop_for("permission", &MAKE_SP, &e))?;
+    learned(
+        job,
+        "permission",
+        SigninIds {
+            app_sp_id: Some(sp_id.clone()),
+            ..SigninIds::default()
+        },
+    )
+    .await;
+    let assignment = dir
+        .ensure_sites_selected(&sp_id, &graph_sp)
+        .await
+        .map_err(|e| stop_for("permission", &CONSENT, &e))?;
+    learned(
+        job,
+        "permission",
+        SigninIds {
+            role_assignment_id: Some(assignment),
+            ..SigninIds::default()
+        },
+    )
+    .await;
+    job.event("graph_setup.consented", json!({ "tenant": job.name }))
+        .await;
+
+    // A run carried on whose connection was saved with a secret that is still on the app has
+    // steps 5 and 6 done already.
+    let saved_secret = existing
+        .as_ref()
+        .filter(|t| t.set_up_by == SetUpBy::Signin)
+        .filter(|t| {
+            t.secret_key_id
+                .as_deref()
+                .is_some_and(|key| app.passwords.iter().any(|p| p.key_id == key))
+        })
+        .map(|t| t.secret);
+    let ids = AppIds {
+        object_id: app.object_id,
+        app_id: app.app_id,
+        sp_id,
+    };
+    let secret_id = match saved_secret {
+        Some(secret_id) => secret_id,
+        None => make_secret(job, &dir, &ids).await?,
+    };
+
+    // Step 7: the first library's site, while the administrator's token is held.
+    let mut library = Library::None;
+    if let Some(address) = &job.library {
+        grant_site(job, dir, &ids.app_id, address).await?;
+        library = Library::Waiting;
+    } else {
+        drop(dir);
+    }
+
+    // Step 8: as its own app, with the new secret.
+    begin_step(job, "check", Some(WAIT_SECRET)).await?;
+    let secret = state
+        .secret_store()
+        .get(db, secret_id, &secret_context(job.connection))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| Stop::failed("check", Reason::StoreUnavailable, SECRET_UNREADABLE))?;
+    let app_tokens = AppTokens::new(&bases, &job.tenant_id, &ids.app_id, Secret::new(secret));
+    let works = wait_for_app_token(job, "check", &app_tokens, &client).await?;
+    drop(app_tokens);
+    if works {
+        if let Err(e) = db.set_graph_check_pending(job.connection, false).await {
+            job.log("check", &format!("the pending check was not cleared: {e}"));
+        }
+        if let Some(address) = &job.library {
+            library = approve_first_library(job, address).await?;
+        }
+    }
+    Ok(done_message(&job.name, works, &library, another))
+}
+
+/// A client secret left on the app, in words.
+fn left_sentence(name: &str) -> String {
+    format!(
+        "A client secret named '{name}' was left on the app ShareCraft in Microsoft Entra. Delete \
+         it there."
+    )
+}
+
+/// Forgets a secret that is not wanted, in ShareCraft's store (when it was stored) and in
+/// Microsoft, while the administrator's token is still held. `false` when Microsoft kept it: the
+/// event `graph_setup.secret_left` then names it (its name and key id only).
+async fn abandon_secret(
+    job: &Job,
+    dir: &Directory,
+    object_id: &str,
+    key_id: &str,
+    name: &str,
+    stored: Option<records::SecretId>,
+) -> bool {
+    if let Some(id) = stored {
+        job.state.secret_store().forget(job.state.db(), id).await;
+    }
+    match dir.remove_password(object_id, key_id).await {
+        Ok(()) => true,
+        Err(_) => {
+            job.event(
+                "graph_setup.secret_left",
+                json!({ "name": name, "key_id": key_id }),
+            )
+            .await;
+            false
+        }
+    }
+}
+
+/// Step 5, and step 6 that follows it: adds a client secret to the app, stores it at once, and
+/// saves the connection. Answers the stored secret's id.
+async fn make_secret(job: &Job, dir: &Directory, app: &AppIds) -> Result<records::SecretId, Stop> {
+    let state = &job.state;
+    let db = state.db();
+    begin_step(job, "secret", None).await?;
+    let today = OffsetDateTime::now_utc().date();
+    let public_host = state
+        .deployment()
+        .production()
+        .map(|production| production.public.host().to_owned());
+    let name = secret_name(public_host.as_deref(), today);
+    // 12 months; the organisation's policy may refuse that, and then 6 months once.
+    let mut months = 12;
+    let created = loop {
+        let end = OffsetDateTime::new_utc(add_months(today, months), Time::MIDNIGHT);
+        match dir.add_password(&app.object_id, &name, end).await {
+            Ok(created) => break created,
+            Err(DirError::BadRequest) if months > 6 => months = 6,
+            Err(DirError::BadRequest) => {
+                return Err(Stop::failed(
+                    "secret",
+                    Reason::PolicyRefused,
+                    POLICY_REFUSED,
+                ));
+            }
+            Err(e) => return Err(stop_for("secret", &ADD_SECRET, &e)),
+        }
+    };
+    // At once, before anything else that can fail.
+    let stored = state
+        .secret_store()
+        .put(
+            db,
+            created.secret.expose().as_bytes(),
+            &secret_context(job.connection),
+        )
+        .await;
+    let secret_id = match stored {
+        Ok(id) => id,
+        Err(e) => {
+            job.log("secret", &format!("the secret store failed: {e}"));
+            let removed =
+                abandon_secret(job, dir, &app.object_id, &created.key_id, &name, None).await;
+            return Err(if removed {
+                Stop::failed("secret", Reason::StoreUnavailable, STORE_DOWN_REMOVED)
+            } else {
+                Stop::failed(
+                    "secret",
+                    Reason::SecretLeft,
+                    format!(
+                        "The secret store could not be reached, and ShareCraft could not remove \
+                         the secret it had just made. {}",
+                        left_sentence(&name)
+                    ),
+                )
+            });
+        }
+    };
+    learned(
+        job,
+        "secret",
+        SigninIds {
+            new_key_id: Some(created.key_id.clone()),
+            new_secret: Some(secret_id),
+            ..SigninIds::default()
+        },
+    )
+    .await;
+
+    // Step 6: the connection, saved before the app is asked to sign in.
+    if let Err(stop) = begin_step(job, "connection", None).await {
+        // Cancelled between the secret and the connection: the secret is not wanted.
+        abandon_secret(
+            job,
+            dir,
+            &app.object_id,
+            &created.key_id,
+            &name,
+            Some(secret_id),
+        )
+        .await;
+        return Err(stop);
+    }
+    let saved = db
+        .put_graph_tenant(&NewGraphTenant {
+            id: job.connection,
+            name: job.name.clone(),
+            host: job.host.clone(),
+            tenant_id: job.tenant_id.clone(),
+            client_id: app.app_id.clone(),
+            secret: secret_id,
+            secret_expires: Some(created.end),
+            set_by: job.actor,
+            setup: Some(SetupIds {
+                app_object_id: app.object_id.clone(),
+                app_sp_id: app.sp_id.clone(),
+                secret_key_id: created.key_id.clone(),
+            }),
+            check_pending: true,
+        })
+        .await;
+    match saved {
+        Ok(replaced) => {
+            if let Some(old) = replaced {
+                state.secret_store().forget(db, old).await;
+            }
+            state.graphs().forget(job.connection);
+            job.event(
+                "graph_tenant.saved",
+                json!({ "tenant": job.name, "host": job.host }),
+            )
+            .await;
+            Ok(secret_id)
+        }
+        Err(e) => {
+            let why = match e {
+                AccessError::Exists => format!(
+                    "{} was connected while this sign-in was running, so ShareCraft did not \
+                     save this connection.",
+                    job.host
+                ),
+                AccessError::TooMany(_) => {
+                    "ShareCraft already has as many connections as it keeps, so it did not save \
+                     this one."
+                        .to_owned()
+                }
+                other => {
+                    job.log(
+                        "connection",
+                        &format!("the connection was not saved: {other}"),
+                    );
+                    "ShareCraft could not save the connection.".to_owned()
+                }
+            };
+            let removed = abandon_secret(
+                job,
+                dir,
+                &app.object_id,
+                &created.key_id,
+                &name,
+                Some(secret_id),
+            )
+            .await;
+            Err(if removed {
+                Stop::failed(
+                    "connection",
+                    Reason::ConnectionNotSaved,
+                    join_sentences(&[
+                        &why,
+                        "The secret it had made was removed",
+                        "Choose Continue setup to try again",
+                    ]),
+                )
+            } else {
+                Stop::failed(
+                    "connection",
+                    Reason::SecretLeft,
+                    format!("{why} {}", left_sentence(&name)),
+                )
+            })
+        }
+    }
+}
+
+/// What the site of an address is called, for the event: its name, or the host for the root site.
+fn site_label(address: &str) -> String {
+    match site_parts(address) {
+        Some((_, Some((_, name)))) => name,
+        Some((host, None)) => host,
+        None => String::new(),
+    }
+}
+
+/// Step 7: finds the site of the first library and gives the app `read` on it, unless it has a
+/// grant already. The administrator's token ends with this step.
+async fn grant_site(job: &Job, dir: Directory, app_id: &str, address: &str) -> Result<(), Stop> {
+    begin_step(job, "library", None).await?;
+    let site_id = match dir.site_id(address).await {
+        Ok(id) => id,
+        Err(DirError::NotFound) => {
+            return Err(Stop::failed(
+                "library",
+                Reason::SiteNotFound,
+                SITE_NOT_FOUND,
+            ));
+        }
+        Err(e) => return Err(stop_for("library", &FIND_SITE, &e)),
+    };
+    let granted = dir
+        .site_granted(&site_id, app_id)
+        .await
+        .map_err(|e| stop_for("library", &FIND_SITE, &e))?;
+    if !granted {
+        dir.grant_site(&site_id, app_id)
+            .await
+            .map_err(|e| stop_for("library", &GRANT_SITE, &e))?;
+        job.event(
+            "graph_site.granted",
+            json!({ "tenant": job.name, "site": site_label(address), "role": "read" }),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// What an approval that failed says to the administrator.
+fn approval_sentence(error: &ApiError) -> String {
+    match error {
+        ApiError::TenantSignInFailed(sentence) => sentence.clone(),
+        ApiError::LibraryNotFound(sentence) => (*sentence).to_owned(),
+        ApiError::Microsoft365Unreachable => NO_ANSWER.to_owned(),
+        _ => "Approve it from the list of libraries.".to_owned(),
+    }
+}
+
+/// Approves the first library as the app, waiting for the site grant to take effect. Only after
+/// the app has been proved to sign in with its new secret.
+async fn approve_first_library(job: &Job, address: &str) -> Result<Library, Stop> {
+    let state = &job.state;
+    let tenant = match state.db().graph_tenant(job.connection).await {
+        Ok(Some(tenant)) => tenant,
+        _ => return Err(Stop::progress_lost("check")),
+    };
+    let (tenant, actor) = (&tenant, job.actor);
+    let found = wait_within(
+        job,
+        "check",
+        WAIT_GRANT,
+        &job.timing.grant_waits,
+        job.timing.grant_bound,
+        || async move {
+            Ok(match approve_as_app(state, tenant, address, actor).await {
+                Ok(Approved::Library(_)) | Err(ApiError::LibraryApproved) => {
+                    Some(Library::Approved)
+                }
+                Ok(Approved::NotGranted { .. }) => None,
+                Err(e) => Some(Library::Refused(approval_sentence(&e))),
+            })
+        },
+    )
+    .await?;
+    Ok(found.unwrap_or(Library::NotLetIn))
+}
+
+/// The sentence a finished setup ends with.
+fn done_message(name: &str, works: bool, library: &Library, another: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if works {
+        parts.push(format!(
+            "Connected to {name}. ShareCraft signed in as its own app."
+        ));
+    } else {
+        parts.push(PENDING.to_owned());
+    }
+    match library {
+        Library::None if works => parts.push("Approve a library next.".to_owned()),
+        Library::None => {}
+        Library::Approved => parts.push("The library is approved.".to_owned()),
+        Library::NotLetIn => parts.push(NOT_LET_IN.to_owned()),
+        Library::Waiting => parts.push("Then approve the library.".to_owned()),
+        Library::Refused(sentence) => parts.push(format!(
+            "ShareCraft could not approve the library. {sentence}"
+        )),
+    }
+    if another {
+        parts.push(ANOTHER_APP.to_owned());
+    }
+    parts.join(" ")
+}
+
+/// `date` and `months` later (the last day of the month when that day is not there).
+fn add_months(date: Date, months: u8) -> Date {
+    let counted = u32::from(u8::from(date.month())) - 1 + u32::from(months);
+    let year = date.year() + i32::try_from(counted / 12).unwrap_or(0);
+    let month = u8::try_from(counted % 12 + 1)
+        .ok()
+        .and_then(|number| Month::try_from(number).ok())
+        .unwrap_or(date.month());
+    let day = date.day().min(month.length(year));
+    Date::from_calendar_date(year, month, day).unwrap_or(date)
+}
+
+/// Ends the run: done, or failed with its reason (or expired), or nothing more for a run that
+/// was cancelled (the route has written it).
+async fn finish(job: &Job, outcome: Result<String, Stop>) {
+    let db = job.state.db();
+    match outcome {
+        Ok(message) => match db
+            .finish_signin_run(job.run, SigninState::Done, None, &fit(&message))
+            .await
+        {
+            Ok(true) => {
+                if job.purpose == SigninPurpose::Setup {
+                    job.event(
+                        "graph_setup.completed",
+                        json!({ "tenant": job.name, "host": job.host }),
+                    )
+                    .await;
+                }
+            }
+            // Cancelled meanwhile: the route's word stands.
+            Ok(false) => {}
+            Err(e) => job.log("end", &format!("the end could not be recorded: {e}")),
+        },
+        Err(Stop::Cancelled) => {}
+        Err(Stop::Failed {
+            step,
+            reason,
+            message,
+        }) => {
+            let state = if reason == Reason::Expired {
+                SigninState::Expired
+            } else {
+                SigninState::Failed
+            };
+            match db
+                .finish_signin_run(job.run, state, Some(reason.as_str()), &fit(&message))
+                .await
+            {
+                Ok(true) => {
+                    job.event(
+                        "graph_signin.failed",
+                        json!({
+                            "purpose": job.purpose.as_str(),
+                            "step": step,
+                            "reason": reason.as_str(),
+                        }),
+                    )
+                    .await;
+                }
+                Ok(false) => {}
+                Err(e) => job.log("end", &format!("the end could not be recorded: {e}")),
+            }
+        }
+    }
+}
+
+// ---- what a run looks like ------------------------------------------------------------------------
+
+/// The keys of a run's steps, in order.
+fn step_keys(purpose: SigninPurpose, has_library: bool) -> Vec<&'static str> {
+    match purpose {
+        SigninPurpose::Setup => {
+            let mut keys = vec!["signed_in", "app", "permission", "secret", "connection"];
+            if has_library {
+                keys.push("library");
+            }
+            keys.push("check");
+            keys
+        }
+        SigninPurpose::Grant => vec!["signed_in", "site", "grant", "approve"],
+        SigninPurpose::Renew => vec![
+            "signed_in",
+            "app",
+            "secret",
+            "prove",
+            "commit",
+            "remove_old",
+        ],
+    }
+}
+
+/// Each step with its state: `done` before the step reached, `current` for it while the run is
+/// going, `failed` for it when the run failed, `waiting` for every step that has not begun (and
+/// for the one reached, when the run was cancelled or expired). Every step of a finished run is
+/// `done`.
+fn steps_out(keys: &[&'static str], reached: Option<&str>, state: SigninState) -> Vec<Value> {
+    let at = reached
+        .and_then(|key| keys.iter().position(|k| *k == key))
+        .unwrap_or(0);
+    keys.iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let word = if state == SigninState::Done || index < at {
+                "done"
+            } else if index == at {
+                match state {
+                    SigninState::Waiting | SigninState::Working => "current",
+                    SigninState::Failed => "failed",
+                    _ => "waiting",
+                }
+            } else {
+                "waiting"
+            };
+            json!({ "key": key, "state": word })
+        })
+        .collect()
+}
+
+/// A run as the status answers it. Never a user code, a device code, a key id or a secret id.
+fn run_out(run: &SigninRun, stale_after: Duration, check_pending: bool) -> Value {
+    let stale = is_stale(run, stale_after);
+    let state = if stale {
+        SigninState::Failed
+    } else {
+        run.state
+    };
+    let reason = if stale {
+        Some(Reason::Stopped.as_str().to_owned())
+    } else {
+        run.reason.clone()
+    };
+    let message = if stale {
+        Some(STOPPED_PART_WAY.to_owned())
+    } else {
+        match run.state {
+            SigninState::Waiting => Some(WAITING_AFTER_RELOAD.to_owned()),
+            SigninState::Cancelled if run.signed_in_as.is_some() => {
+                Some(CANCELLED_WORKING.to_owned())
+            }
+            SigninState::Cancelled => Some(CANCELLED_NOTHING.to_owned()),
+            _ => run.message.clone(),
+        }
+    };
+    let can_continue = run.purpose == SigninPurpose::Setup
+        && matches!(state, SigninState::Failed | SigninState::Cancelled)
+        && (stale || run.signed_in_as.is_some());
+    let keys = step_keys(run.purpose, run.library_address.is_some());
+    json!({
+        "run": run.id,
+        "purpose": run.purpose.as_str(),
+        "state": state.as_str(),
+        "step": run.step,
+        "steps": steps_out(&keys, run.step.as_deref(), state),
+        "message": message,
+        "reason": reason,
+        "can_continue": can_continue,
+        "signed_in_as": run.signed_in_as,
+        "connection": run.connection,
+        "library": run.library_address,
+        "check_pending": check_pending,
+    })
+}
+
+/// A run as the status answers it, with whether its connection waits for Microsoft.
+async fn status_of(state: &AppState, run: &SigninRun) -> Result<Value, ApiError> {
+    let pending = state
+        .db()
+        .graph_tenant(run.connection)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .is_some_and(|tenant| tenant.check_pending);
+    Ok(run_out(
+        run,
+        state.graphs().signin_timing().stale_after,
+        pending,
+    ))
+}
+
+/// `GET /api/settings/microsoft365/signins/{run}`: where the run stands, for administrators:
+/// `{run, purpose, state, step, steps: [{key, state}], message, reason, can_continue,
+/// signed_in_as, connection, library, check_pending}`. A run that is waiting or working and
+/// older than the stale time reads as failed (`stopped`). Never the code.
+pub(crate) async fn signin_status(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(run): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    admin_only(&signed)?;
+    let run = state
+        .db()
+        .signin_run(run)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(status_of(&state, &run).await?))
+}
+
+/// `DELETE /api/settings/microsoft365/signins/{run}`: cancels a run that is waiting or working,
+/// for administrators. Works on a run whose task is gone. `409 signin_finished` when it has
+/// finished. Recorded as `graph_signin.cancelled`.
+pub(crate) async fn cancel_signin(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(run): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    admin_only(&signed)?;
+    let db = state.db();
+    let row = db
+        .signin_run(run)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    let cancelled = db
+        .cancel_signin_run(run)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    if !cancelled {
+        return Err(ApiError::SigninFinished);
+    }
+    record(
+        &state,
+        tenant_event(
+            "graph_signin.cancelled",
+            signed.session.user.id,
+            json!({ "purpose": row.purpose.as_str(), "host": row.host }),
+        ),
+    )
+    .await;
+    Ok(Json(json!({ "cancelled": true })))
+}
+
+/// What `GET /api/settings/microsoft365` adds: `{signin_available, active_run, last_run}`. A run
+/// that is active but stale is not the active one: it is the last, as failed.
+pub(crate) async fn signin_summary(state: &AppState) -> Result<Value, ApiError> {
+    let db = state.db();
+    let stale_after = state.graphs().signin_timing().stale_after;
+    let active = db
+        .active_signin_run()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let last = db
+        .last_signin_run()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let (active, last) = match active {
+        Some(run) if !is_stale(&run, stale_after) => (Some(run), last),
+        Some(run) => (None, Some(run)),
+        None => (None, last),
+    };
+    let active_run = match &active {
+        Some(run) => Some(status_of(state, run).await?),
+        None => None,
+    };
+    let last_run = match &last {
+        Some(run) => Some(status_of(state, run).await?),
+        None => None,
+    };
+    Ok(json!({
+        "signin_available": state.config().graph_setup_client.is_some(),
+        "active_run": active_run,
+        "last_run": last_run,
+    }))
+}
+
+/// `POST /api/settings/microsoft365/tenants/{id}/check`: asks for the app's own token again, as
+/// when the connection was saved, for administrators; `404` when there is no such connection.
+/// Answers `{ok, message}`. When it works, the connection no longer waits for Microsoft.
+pub(crate) async fn check_connection(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    admin_only(&signed)?;
+    let db = state.db();
+    let tenant = db
+        .graph_tenant(id)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    let secret = state
+        .secret_store()
+        .get(db, tenant.secret, &secret_context(id))
+        .await
+        .map_err(|e| ApiError::secret(&e))?
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| ApiError::TenantSignInFailed(SECRET_UNREADABLE.to_owned()))?;
+    let bases = graph_bases(&state)?;
+    let client = http_client().map_err(|_| ApiError::Unavailable)?;
+    let tokens = AppTokens::new(
+        &bases,
+        &tenant.tenant_id,
+        &tenant.client_id,
+        Secret::new(secret),
+    );
+    let answer = match tokens.token(&client, true).await {
+        Ok(_) => {
+            db.set_graph_check_pending(id, false)
+                .await
+                .map_err(|e| ApiError::unavailable(&e))?;
+            state.graphs().forget(id);
+            json!({ "ok": true, "message": PROVED })
+        }
+        Err(GraphError::Unauthorized) => json!({ "ok": false, "message": NOT_ACCEPTED }),
+        Err(_) => json!({ "ok": false, "message": NO_ANSWER }),
+    };
+    Ok(Json(answer))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_sign_in_failure_has_the_same_word_here() {
+        for failure in [
+            SigninFailure::Declined,
+            SigninFailure::Expired,
+            SigninFailure::ConditionalAccess,
+            SigninFailure::NeedsConsent,
+            SigninFailure::UnverifiedBlocked,
+            SigninFailure::AppMissing,
+            SigninFailure::PersonalAccount,
+            SigninFailure::WrongOrganisation,
+            SigninFailure::Cancelled,
+            SigninFailure::Offline,
+            SigninFailure::Other,
+        ] {
+            assert_eq!(Reason::from(failure).as_str(), failure.reason());
+        }
+    }
+
+    #[test]
+    fn reason_words_are_snake_case_and_distinct() {
+        let all = [
+            Reason::Declined,
+            Reason::Expired,
+            Reason::ConditionalAccess,
+            Reason::Consent,
+            Reason::Unverified,
+            Reason::AppMissing,
+            Reason::PersonalAccount,
+            Reason::WrongOrganisation,
+            Reason::Cancelled,
+            Reason::Offline,
+            Reason::Other,
+            Reason::NotAdministrator,
+            Reason::Throttled,
+            Reason::AppDeleted,
+            Reason::NoSitesSelected,
+            Reason::PolicyRefused,
+            Reason::StoreUnavailable,
+            Reason::SecretLeft,
+            Reason::ConnectionNotSaved,
+            Reason::SiteNotFound,
+            Reason::SignInLost,
+            Reason::Refused,
+            Reason::Unexpected,
+            Reason::Stopped,
+        ];
+        let words: Vec<&str> = all.iter().map(|r| r.as_str()).collect();
+        for word in &words {
+            assert!(
+                word.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{word}"
+            );
+        }
+        let mut sorted = words.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), words.len());
+    }
+
+    #[test]
+    fn joined_sentences_never_double_a_full_stop() {
+        assert_eq!(
+            join_sentences(&["One.", "Two", " Three. "]),
+            "One. Two. Three."
+        );
+        let message = join_sentences(&[
+            "Microsoft 365 did not let this account look up Microsoft Graph in the directory",
+            LOOK_UP.roles,
+            "Nothing more was changed",
+        ]);
+        assert!(!message.contains(".."), "{message}");
+        assert!(message.contains(LOOK_UP.roles), "{message}");
+        assert!(message.ends_with("Nothing more was changed."), "{message}");
+    }
+
+    #[test]
+    fn months_are_added_to_the_end_of_a_short_month() {
+        let date = |y, m: Month, d| Date::from_calendar_date(y, m, d).unwrap();
+        assert_eq!(
+            add_months(date(2026, Month::November, 27), 12),
+            date(2027, Month::November, 27)
+        );
+        assert_eq!(
+            add_months(date(2026, Month::November, 27), 6),
+            date(2027, Month::May, 27)
+        );
+        assert_eq!(
+            add_months(date(2028, Month::February, 29), 12),
+            date(2029, Month::February, 28)
+        );
+        assert_eq!(
+            add_months(date(2026, Month::August, 31), 6),
+            date(2027, Month::February, 28)
+        );
+    }
+
+    #[test]
+    fn steps_are_marked_by_where_the_run_stands() {
+        let keys = step_keys(SigninPurpose::Setup, true);
+        let words = |state, at: &str| -> Vec<String> {
+            steps_out(&keys, Some(at), state)
+                .iter()
+                .map(|s| s["state"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            words(SigninState::Working, "secret"),
+            [
+                "done", "done", "done", "current", "waiting", "waiting", "waiting"
+            ]
+        );
+        assert_eq!(
+            words(SigninState::Failed, "app"),
+            [
+                "done", "failed", "waiting", "waiting", "waiting", "waiting", "waiting"
+            ]
+        );
+        assert_eq!(words(SigninState::Done, "check"), ["done"; 7]);
+        assert_eq!(
+            step_keys(SigninPurpose::Setup, false),
+            [
+                "signed_in",
+                "app",
+                "permission",
+                "secret",
+                "connection",
+                "check"
+            ]
+        );
+    }
+}

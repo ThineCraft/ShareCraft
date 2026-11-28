@@ -385,6 +385,12 @@ impl FakeGraph {
         self.state().dir.scopes_asked.clone()
     }
 
+    /// How many device codes have been asked for.
+    #[must_use]
+    pub fn device_codes(&self) -> usize {
+        self.state().dir.devices.len()
+    }
+
     /// How many device-code token requests have been made.
     #[must_use]
     pub fn polls(&self) -> u64 {
@@ -524,6 +530,29 @@ impl FakeGraph {
             .unwrap_or_default()
     }
 
+    /// Every device code (not the user code) the fake has issued. For scans for leaks only.
+    #[must_use]
+    pub fn device_codes_issued(&self) -> Vec<String> {
+        self.state()
+            .dir
+            .devices
+            .iter()
+            .map(|d| d.device_code.clone())
+            .collect()
+    }
+
+    /// Every delegated access token the fake has issued and still holds. For scans for leaks
+    /// only.
+    #[must_use]
+    pub fn delegated_tokens_issued(&self) -> Vec<String> {
+        self.state()
+            .tokens
+            .iter()
+            .filter(|(_, token)| matches!(token.kind, TokenKind::Delegated(_)))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Every client secret `addPassword` has answered. For scans for leaks only.
     #[must_use]
     pub fn secrets_issued(&self) -> Vec<String> {
@@ -624,11 +653,14 @@ fn fault(st: &mut State, step: DirStep) -> Option<Response> {
         .iter_mut()
         .find(|(s, _, left)| *s == step && *left > 0)?;
     entry.2 -= 1;
-    Some(Response::error(
-        entry.1,
-        "fakeFault",
-        "A fault the test asked for.",
-    ))
+    let answer = Response::error(entry.1, "fakeFault", "A fault the test asked for.");
+    // A throttled call says how long to wait: more than ShareCraft is willing to, so the step
+    // ends at once instead of the test waiting.
+    Some(if entry.1 == 429 {
+        answer.with("Retry-After", "120")
+    } else {
+        answer
+    })
 }
 
 // ---- device code ----------------------------------------------------------------------------------

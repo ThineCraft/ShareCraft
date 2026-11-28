@@ -1207,7 +1207,7 @@ pub(crate) async fn change_scanner(
 /// A client secret this close to its end (or past it) is shown with a warning.
 const SECRET_WARNING_DAYS: i64 = 30;
 /// The longest a tenant's name may be.
-const MAX_TENANT_NAME: usize = 80;
+pub(super) const MAX_TENANT_NAME: usize = 80;
 /// The longest a client secret may be.
 const MAX_CLIENT_SECRET: usize = 512;
 
@@ -1237,7 +1237,7 @@ pub(crate) struct LibraryApproval {
     address: String,
 }
 
-fn admin_only(signed: &Signed) -> Result<(), ApiError> {
+pub(super) fn admin_only(signed: &Signed) -> Result<(), ApiError> {
     if signed.session.user.is_admin {
         Ok(())
     } else {
@@ -1246,19 +1246,19 @@ fn admin_only(signed: &Signed) -> Result<(), ApiError> {
 }
 
 /// Why a sign-in or a tenant lookup failed, as the answer to the person.
-fn sign_in_failed(error: GraphError) -> ApiError {
+pub(super) fn sign_in_failed(error: GraphError) -> ApiError {
     match error {
         GraphError::Unauthorized | GraphError::Forbidden => {
-            ApiError::TenantSignInFailed(SIGN_IN_REFUSED)
+            ApiError::TenantSignInFailed(SIGN_IN_REFUSED.to_owned())
         }
-        GraphError::Failed(sentence) => ApiError::TenantSignInFailed(sentence),
+        GraphError::Failed(sentence) => ApiError::TenantSignInFailed(sentence.to_owned()),
         GraphError::Offline | GraphError::Throttled { .. } => ApiError::Microsoft365Unreachable,
-        _ => ApiError::TenantSignInFailed(SIGN_IN_REFUSED),
+        _ => ApiError::TenantSignInFailed(SIGN_IN_REFUSED.to_owned()),
     }
 }
 
 /// The Graph and sign-in addresses: the loopback test ones, or Microsoft's.
-fn graph_bases(state: &AppState) -> Result<GraphBases, ApiError> {
+pub(super) fn graph_bases(state: &AppState) -> Result<GraphBases, ApiError> {
     match &state.config().graph_test_bases {
         Some(bases) => Ok(bases.clone()),
         None => GraphBases::production().map_err(|_| ApiError::Unavailable),
@@ -1266,7 +1266,7 @@ fn graph_bases(state: &AppState) -> Result<GraphBases, ApiError> {
 }
 
 /// An event of a change to the Microsoft 365 settings, with the person who made it.
-fn tenant_event(kind: &'static str, actor: UserId, detail: Value) -> NewEvent {
+pub(super) fn tenant_event(kind: &'static str, actor: UserId, detail: Value) -> NewEvent {
     NewEvent {
         kind,
         actor: Some(actor),
@@ -1279,7 +1279,7 @@ fn tenant_event(kind: &'static str, actor: UserId, detail: Value) -> NewEvent {
 
 /// Records a change as an event. The change is made already: a failure here is logged and does
 /// not undo it. Never given a value that is a secret.
-async fn record(state: &AppState, event: NewEvent) {
+pub(super) async fn record(state: &AppState, event: NewEvent) {
     if let Err(e) = state.db().append_event(&event).await {
         eprintln!("sharecraft-server: a Microsoft 365 settings event could not be written: {e}");
     }
@@ -1295,7 +1295,14 @@ fn rfc3339(at: OffsetDateTime) -> Option<String> {
 }
 
 /// How a tenant's client secret stands today, and the sentence to show when it needs a look.
-fn secret_standing(expires: Option<Date>, today: Date) -> (&'static str, Option<String>) {
+///
+/// With `signin` (the administrator can sign in to Microsoft from here), the warning offers
+/// "Renew secret" first.
+fn secret_standing(
+    expires: Option<Date>,
+    today: Date,
+    signin: bool,
+) -> (&'static str, Option<String>) {
     let Some(date) = expires else {
         return ("unknown", None);
     };
@@ -1309,10 +1316,15 @@ fn secret_standing(expires: Option<Date>, today: Date) -> (&'static str, Option<
         );
     }
     if (date - today).whole_days() <= SECRET_WARNING_DAYS {
+        let advice = if signin {
+            "Choose Renew secret, or make a new one in Microsoft Entra and set it here."
+        } else {
+            "Make a new one in Microsoft Entra and set it here before then."
+        };
         return (
             "expires_soon",
             Some(format!(
-                "The client secret stops working on {}. Make a new one in Microsoft Entra and set it here before then.",
+                "The client secret stops working on {}. {advice}",
                 iso(date)
             )),
         );
@@ -1320,9 +1332,11 @@ fn secret_standing(expires: Option<Date>, today: Date) -> (&'static str, Option<
     ("ok", None)
 }
 
-fn tenant_out(tenant: &GraphTenant, libraries_using: usize, today: Date) -> Value {
-    let (status, warning) = secret_standing(tenant.secret_expires, today);
+fn tenant_out(tenant: &GraphTenant, libraries_using: usize, today: Date, signin: bool) -> Value {
+    let (status, warning) = secret_standing(tenant.secret_expires, today, signin);
     json!({
+        "set_up_by": tenant.set_up_by.as_str(),
+        "check_pending": tenant.check_pending,
         "id": tenant.id,
         "name": tenant.name,
         "host": tenant.host,
@@ -1374,12 +1388,14 @@ async fn microsoft365_out(state: &AppState) -> Result<Value, ApiError> {
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
     let today = OffsetDateTime::now_utc().date();
-    Ok(json!({
+    let signin = super::graph_signin::signin_summary(state).await?;
+    let available = state.config().graph_setup_client.is_some();
+    let mut answer = json!({
         "tenants": tenants
             .iter()
             .map(|t| {
                 let using = libraries.iter().filter(|l| l.tenant == t.id).count();
-                tenant_out(t, using, today)
+                tenant_out(t, using, today, available)
             })
             .collect::<Vec<_>>(),
         "libraries": libraries
@@ -1389,7 +1405,13 @@ async fn microsoft365_out(state: &AppState) -> Result<Value, ApiError> {
                 library_out(l, name, &connected)
             })
             .collect::<Vec<_>>(),
-    }))
+    });
+    if let (Some(answer), Some(signin)) = (answer.as_object_mut(), signin.as_object()) {
+        for (key, value) in signin {
+            answer.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(answer)
 }
 
 /// `GET /api/settings/microsoft365`: the Microsoft 365 tenants (name, SharePoint host, directory
@@ -1463,7 +1485,7 @@ pub(crate) async fn put_tenant(
             .await
             .map_err(|e| ApiError::secret(&e))?
             .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or(ApiError::TenantSignInFailed(SECRET_UNREADABLE))?,
+            .ok_or_else(|| ApiError::TenantSignInFailed(SECRET_UNREADABLE.to_owned()))?,
         (None, None) => return Err(ApiError::InvalidRequest),
     };
 
@@ -1486,7 +1508,7 @@ pub(crate) async fn put_tenant(
             .await
             .map_err(|e| ApiError::unavailable(&e))?;
         if libraries.iter().any(|l| l.tenant == id) {
-            return Err(ApiError::TenantSignInFailed(ADDRESS_CHANGED));
+            return Err(ApiError::TenantSignInFailed(ADDRESS_CHANGED.to_owned()));
         }
     }
 
@@ -1560,6 +1582,7 @@ pub(crate) async fn put_tenant(
         &saved,
         using,
         OffsetDateTime::now_utc().date(),
+        state.config().graph_setup_client.is_some(),
     )))
 }
 
@@ -1627,7 +1650,7 @@ fn not_granted(site_id: &str, client_id: &str) -> Response {
 /// What a library lookup that failed means to the person.
 fn library_failed(error: GraphError) -> ApiError {
     match error {
-        GraphError::Unauthorized => ApiError::TenantSignInFailed(SIGN_IN_REFUSED),
+        GraphError::Unauthorized => ApiError::TenantSignInFailed(SIGN_IN_REFUSED.to_owned()),
         GraphError::Failed(sentence) => ApiError::LibraryNotFound(sentence),
         GraphError::NotFound => ApiError::LibraryNotFound(LIBRARY_NOT_FOUND),
         GraphError::Offline | GraphError::Throttled { .. } => ApiError::Microsoft365Unreachable,
@@ -1648,26 +1671,50 @@ pub(crate) async fn approve_library(
     JsonBody(approval): JsonBody<LibraryApproval>,
 ) -> Result<Response, ApiError> {
     admin_only(&signed)?;
-    let db = state.db();
-    let tenant = db
+    let tenant = state
+        .db()
         .graph_tenant(approval.tenant)
         .await
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
-    let graph = graph_of(&state, tenant.id).await?;
-    let (drive, site_id) = match graph.resolve_library(&approval.address).await {
+    match approve_as_app(&state, &tenant, &approval.address, signed.session.user.id).await? {
+        Approved::Library(library) => Ok(Json(library).into_response()),
+        Approved::NotGranted { site_id } => Ok(not_granted(&site_id, &tenant.client_id)),
+    }
+}
+
+/// What approving a library as ShareCraft's own app found.
+pub(crate) enum Approved {
+    /// Approved: the library as the route answers it.
+    Library(Value),
+    /// SharePoint refused the app: the site the grant is for.
+    NotGranted { site_id: String },
+}
+
+/// Approves the library at `address` as the tenant's own app: resolves it, reads its top
+/// folder to prove the app can see it, and records the approval by `by`. Recorded as
+/// `graph_library.approved`. A connection that was waiting for Microsoft to accept its secret
+/// is no longer, once this has worked.
+pub(crate) async fn approve_as_app(
+    state: &AppState,
+    tenant: &GraphTenant,
+    address: &str,
+    by: UserId,
+) -> Result<Approved, ApiError> {
+    let db = state.db();
+    let graph = graph_of(state, tenant.id).await?;
+    let (drive, site_id) = match graph.resolve_library(address).await {
         Ok(found) => found,
         Err(GraphError::Forbidden) => {
-            return Ok(not_granted(
-                &site_of_address(&approval.address),
-                &tenant.client_id,
-            ));
+            return Ok(Approved::NotGranted {
+                site_id: site_of_address(address),
+            });
         }
         Err(e) => return Err(library_failed(e)),
     };
     match graph.root(&drive.id).await {
         Ok(_) => {}
-        Err(GraphError::Forbidden) => return Ok(not_granted(&site_id, &tenant.client_id)),
+        Err(GraphError::Forbidden) => return Ok(Approved::NotGranted { site_id }),
         Err(e) => return Err(library_failed(e)),
     }
     let id = db
@@ -1677,13 +1724,18 @@ pub(crate) async fn approve_library(
             drive_id: drive.id,
             name: drive.name,
             web_url: drive.web_url,
-            approved_by: signed.session.user.id,
+            approved_by: by,
         })
         .await
         .map_err(|e| match e {
             AccessError::Exists => ApiError::LibraryApproved,
             other => other.into(),
         })?;
+    if tenant.check_pending
+        && let Err(e) = db.set_graph_check_pending(tenant.id, false).await
+    {
+        eprintln!("sharecraft-server: a connection's pending check could not be cleared: {e}");
+    }
     let libraries = db
         .graph_libraries()
         .await
@@ -1693,15 +1745,19 @@ pub(crate) async fn approve_library(
         .find(|l| l.id == id)
         .ok_or(ApiError::Unavailable)?;
     record(
-        &state,
+        state,
         tenant_event(
             "graph_library.approved",
-            signed.session.user.id,
+            by,
             json!({ "library": library.name, "tenant": tenant.name }),
         ),
     )
     .await;
-    Ok(Json(library_out(library, Some(&tenant.name), &[])).into_response())
+    Ok(Approved::Library(library_out(
+        library,
+        Some(&tenant.name),
+        &[],
+    )))
 }
 
 /// `DELETE /api/settings/microsoft365/libraries/{id}`: withdraws the approval, for
