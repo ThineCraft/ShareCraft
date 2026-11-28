@@ -558,6 +558,7 @@ pub fn config_at(data_dir: &Path, db: &TestDb) -> Config {
         s3_plain_loopback: true,
         secret_provider: None,
         graph_test_bases: None,
+        graph_setup_client: None,
     }
 }
 

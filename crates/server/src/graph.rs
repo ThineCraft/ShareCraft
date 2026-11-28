@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::graph_auth::{AppTokens, read_address, retry_after, sharepoint_name};
+use crate::graph_signin::SigninTiming;
 use crate::pace::Pacer;
 use crate::secrets::Secret;
 
@@ -998,6 +999,8 @@ pub struct Graphs {
     /// Attempts and back-off base for clients built from now on, so a test need not wait a
     /// minute for a request to give up.
     retries: Mutex<Option<(u32, Duration)>>,
+    /// Waits and bounds of the administrator's sign-in; a test lowers them.
+    signin_timing: Mutex<SigninTiming>,
 }
 
 impl fmt::Debug for Graphs {
@@ -1018,7 +1021,25 @@ impl Graphs {
             client: http_client()?,
             graphs: Mutex::new(HashMap::new()),
             retries: Mutex::new(None),
+            signin_timing: Mutex::new(SigninTiming::default()),
         })
+    }
+
+    /// The waits and bounds a sign-in run uses now.
+    #[must_use]
+    pub fn signin_timing(&self) -> SigninTiming {
+        self.signin_timing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Makes the sign-in runs started from now on use `timing`. For tests.
+    pub fn set_signin_timing_for_tests(&self, timing: SigninTiming) {
+        *self
+            .signin_timing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = timing;
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, Arc<Graph>>> {

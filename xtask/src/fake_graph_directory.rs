@@ -271,6 +271,8 @@ pub(super) struct Dir {
     expires_in: u64,
     interval: u64,
     approve_after: Option<u32>,
+    /// Send a refresh token even when `offline_access` was not asked for.
+    refresh_anyway: bool,
     apps: Vec<AppRec>,
     sites_selected_id: String,
     longest_secret_days: Option<u32>,
@@ -290,6 +292,7 @@ impl Dir {
             expires_in: 900,
             interval: 5,
             approve_after: None,
+            refresh_anyway: false,
             apps: Vec::new(),
             sites_selected_id: SITES_SELECTED_ID.to_owned(),
             longest_secret_days: None,
@@ -392,6 +395,12 @@ impl FakeGraph {
     /// of the fake tenant who belongs to every site (for browser checks).
     pub fn set_approve_after(&self, polls: Option<u32>) {
         self.state().dir.approve_after = polls;
+    }
+
+    /// With `true`, every device-code token answer carries a refresh token, whether or not
+    /// `offline_access` was asked for (a real service may do this; the client must drop it).
+    pub fn set_send_refresh_token_anyway(&self, on: bool) {
+        self.state().dir.refresh_anyway = on;
     }
 
     /// Every app registration, deleted ones included.
@@ -771,7 +780,7 @@ pub(super) fn device_token(st: &mut State, form: &[(String, String)]) -> Respons
         .split_whitespace()
         .map(|s| scope_name(s).to_owned())
         .collect();
-    let offline = scopes.iter().any(|s| s == "offline_access");
+    let offline = st.dir.refresh_anyway || scopes.iter().any(|s| s == "offline_access");
     st.counter += 1;
     let access = format!("fake-delegated-{}-{}", st.counter, random_hex());
     let lifetime = st.config.token_lifetime;

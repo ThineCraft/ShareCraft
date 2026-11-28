@@ -24,6 +24,10 @@ pub const DEFAULT_EDITORS: &str = "./editors";
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// GitHub's API address, used when `SHARECRAFT_GITHUB_API` is not set.
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
+
+/// The application id of ThineCraft's "ShareCraft Setup" app. Filled in when ThineCraft
+/// registers it; until then the sign-in buttons are hidden unless the setting names one.
+pub const DEFAULT_SETUP_CLIENT_ID: Option<&str> = None;
 /// Tree nodes a file-share sync creates in one Git commit and PostgreSQL transaction.
 pub const DEFAULT_SOURCE_CREATE_BATCH_SIZE: usize = 200;
 /// Largest safe file-share creation batch. This keeps allocations bounded and leaves the
@@ -103,6 +107,10 @@ pub struct Config {
     /// `SHARECRAFT_GRAPH_BASE` and `SHARECRAFT_GRAPH_LOGIN` (both `http://127.0.0.1:<port>`);
     /// Microsoft's own addresses when `None`. People using ShareCraft never choose them.
     pub graph_test_bases: Option<GraphBases>,
+    /// The application id of the "ShareCraft Setup" app the sign-in buttons use, in lower case,
+    /// from `SHARECRAFT_GRAPH_SETUP_CLIENT_ID` or [`DEFAULT_SETUP_CLIENT_ID`]. `None` hides the
+    /// buttons. It is not a secret.
+    pub graph_setup_client: Option<String>,
 }
 
 /// A database URL. It usually holds a password, so `Debug` never shows it.
@@ -206,6 +214,12 @@ pub enum ConfigError {
          production mode. Leave both unset in production mode"
     )]
     GraphBasesInProduction,
+    /// The setup client id is not a GUID. The value is not repeated.
+    #[error(
+        "SHARECRAFT_GRAPH_SETUP_CLIENT_ID is not an application id: give a GUID like \
+         00000000-0000-0000-0000-000000000000, or off."
+    )]
+    BadGraphSetupClient,
     /// The secret provider settings cannot be used; the sentence says why.
     #[error("{0}")]
     SecretProvider(String),
@@ -330,6 +344,8 @@ impl Config {
         config.github_api = github_api;
         config.live_editors = live_editors;
         config.graph_test_bases = graph_test_bases;
+        config.graph_setup_client =
+            graph_setup_client_from(read_var("SHARECRAFT_GRAPH_SETUP_CLIENT_ID")?.as_deref())?;
         config.secret_provider =
             SecretProviderSettings::from_env().map_err(ConfigError::SecretProvider)?;
         Ok(config)
@@ -418,6 +434,7 @@ impl Config {
             s3_plain_loopback: false,
             secret_provider: None,
             graph_test_bases: None,
+            graph_setup_client: DEFAULT_SETUP_CLIENT_ID.map(str::to_owned),
         })
     }
 }
@@ -480,6 +497,26 @@ pub fn graph_test_bases_from(
             .map(Some)
             .ok_or(ConfigError::BadGraphBases),
         _ => Err(ConfigError::BadGraphBases),
+    }
+}
+
+/// The setup client id from `SHARECRAFT_GRAPH_SETUP_CLIENT_ID`'s value: [`DEFAULT_SETUP_CLIENT_ID`]
+/// when it is unset, `None` for `off` or an empty value (no sign-in), a GUID in lower case.
+///
+/// # Errors
+/// `BadGraphSetupClient` for anything else; the value is not repeated.
+pub fn graph_setup_client_from(value: Option<&str>) -> Result<Option<String>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_SETUP_CLIENT_ID.map(str::to_owned));
+    };
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    if crate::graph_auth::is_guid(value) {
+        Ok(Some(value.to_ascii_lowercase()))
+    } else {
+        Err(ConfigError::BadGraphSetupClient)
     }
 }
 
@@ -675,6 +712,41 @@ mod tests {
         let defaults =
             Config::from_values(None, None, None, Some("postgres://local"), None, None).unwrap();
         assert_eq!(defaults.graph_test_bases, None);
+    }
+
+    #[test]
+    fn setup_client_unset_uses_default() {
+        assert_eq!(
+            graph_setup_client_from(None),
+            Ok(DEFAULT_SETUP_CLIENT_ID.map(str::to_owned))
+        );
+    }
+
+    #[test]
+    fn setup_client_off_or_empty_hides() {
+        for hidden in ["off", "OFF", "", "  "] {
+            assert_eq!(
+                graph_setup_client_from(Some(hidden)),
+                Ok(None),
+                "{hidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_client_guid_is_lowercased() {
+        assert_eq!(
+            graph_setup_client_from(Some(" 3A5B1C2D-0000-4000-8000-1234567890AB ")),
+            Ok(Some("3a5b1c2d-0000-4000-8000-1234567890ab".to_owned()))
+        );
+    }
+
+    #[test]
+    fn setup_client_bad_value_refuses_without_echo() {
+        let bad = "not-a-guid-secret-looking-value";
+        let error = graph_setup_client_from(Some(bad)).unwrap_err();
+        assert_eq!(error, ConfigError::BadGraphSetupClient);
+        assert!(!error.to_string().contains(bad));
     }
 
     #[test]
