@@ -58,8 +58,8 @@ pub struct AppTokens {
     /// The token and when it expires. Held while a new one is fetched, so callers that arrive
     /// meanwhile wait for it instead of asking too.
     cache: Mutex<Option<(String, Instant)>>,
-    /// The last request for a token was refused (`Unauthorized`): the secret may have been
-    /// changed by another front end. Cleared by the next token that is given.
+    /// The token endpoint's last answer refused the client id or secret (`Unauthorized`): the
+    /// secret may have been changed by another front end. Cleared by the next token given.
     refused: AtomicBool,
 }
 
@@ -89,7 +89,9 @@ impl AppTokens {
         }
     }
 
-    /// Whether the last request for a token was refused (400 or 401).
+    /// Whether the token endpoint's last answer refused the client id or secret (400 or 401).
+    /// A wait, a failure to reach it or an unreadable answer leaves it as it was; the next
+    /// token given clears it.
     #[must_use]
     pub fn refused(&self) -> bool {
         self.refused.load(Ordering::Relaxed)

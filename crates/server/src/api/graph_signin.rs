@@ -85,6 +85,35 @@ const PROGRESS_LOST: &str =
 const CANCELLED_NOTHING: &str = "Cancelled. Nothing more was changed.";
 const CANCELLED_WORKING: &str = "Cancelled. What ShareCraft already made in Microsoft 365 stays. \
      Choose Continue setup to finish.";
+const CANCELLED_GRANT_NOT_MADE: &str =
+    "Access was not granted. Nothing was changed in Microsoft 365.";
+const CANCELLED_GRANT_MADE: &str =
+    "The site was granted, but the library was not approved. Choose Check again.";
+const CANCELLED_NOT_RENEWED: &str = "The secret was not renewed. The old secret still works.";
+const CANCELLED_RENEWED: &str = "The secret was renewed. The new secret is in use.";
+const RENEW_UNREADABLE: &str = "The new secret could not be read, so the secret was not renewed. \
+     The old secret still works.";
+const RENEW_UNSURE: &str = "ShareCraft could not tell whether the new secret was saved, so it \
+     kept both secrets. Choose Check on the connection to see which one works.";
+
+/// What `wait_for_app_token` says when Microsoft's sign-in service cannot be used.
+struct WaitWords {
+    offline: &'static str,
+    unexpected: &'static str,
+}
+
+const SETUP_WAIT: WaitWords = WaitWords {
+    offline: "Microsoft's sign-in service could not be reached. Choose Continue setup to check \
+              again.",
+    unexpected: "Microsoft's sign-in service gave an answer ShareCraft could not use. Choose \
+                 Continue setup to check again.",
+};
+const RENEW_WAIT: WaitWords = WaitWords {
+    offline: "Microsoft's sign-in service could not be reached, so the secret was not renewed. \
+              The old secret still works.",
+    unexpected: "Microsoft's sign-in service gave an answer ShareCraft could not use, so the \
+                 secret was not renewed. The old secret still works.",
+};
 const PROVED: &str = "ShareCraft can sign in as its own app.";
 const NOT_ACCEPTED: &str = "Microsoft has not accepted the secret yet. Try again in a few minutes.";
 const NO_ANSWER: &str = "ShareCraft could not reach Microsoft 365. Try again in a moment.";
@@ -914,6 +943,7 @@ async fn wait_for_app_token(
     key: &'static str,
     tokens: &AppTokens,
     client: &reqwest::Client,
+    words: &WaitWords,
 ) -> Result<bool, Stop> {
     let waits = &job.timing.secret_waits;
     let found = wait_within(
@@ -927,18 +957,8 @@ async fn wait_for_app_token(
                 Ok(_) => Ok(Some(())),
                 // A new secret is not known everywhere at once; a slow service is waited out.
                 Err(GraphError::Unauthorized | GraphError::Throttled { .. }) => Ok(None),
-                Err(GraphError::Offline) => Err(Stop::failed(
-                    key,
-                    Reason::Offline,
-                    "Microsoft's sign-in service could not be reached. Choose Continue setup to \
-                     check again.",
-                )),
-                Err(_) => Err(Stop::failed(
-                    key,
-                    Reason::Unexpected,
-                    "Microsoft's sign-in service gave an answer ShareCraft could not use. \
-                     Choose Continue setup to check again.",
-                )),
+                Err(GraphError::Offline) => Err(Stop::failed(key, Reason::Offline, words.offline)),
+                Err(_) => Err(Stop::failed(key, Reason::Unexpected, words.unexpected)),
             }
         },
     )
@@ -1138,7 +1158,7 @@ async fn setup_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .ok_or_else(|| Stop::failed("check", Reason::StoreUnavailable, SECRET_UNREADABLE))?;
     let app_tokens = AppTokens::new(&bases, &job.tenant_id, &ids.app_id, Secret::new(secret));
-    let works = wait_for_app_token(job, "check", &app_tokens, &client).await?;
+    let works = wait_for_app_token(job, "check", &app_tokens, &client, &SETUP_WAIT).await?;
     drop(app_tokens);
     if works {
         if let Err(e) = db.set_graph_check_pending(job.connection, false).await {
@@ -1545,14 +1565,14 @@ async fn prove_secret(
         .ok()
         .flatten()
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .ok_or_else(|| Stop::failed("prove", Reason::StoreUnavailable, SECRET_UNREADABLE))?;
+        .ok_or_else(|| Stop::failed("prove", Reason::StoreUnavailable, RENEW_UNREADABLE))?;
     let tokens = AppTokens::new(
         &bases,
         &tenant.tenant_id,
         &tenant.client_id,
         Secret::new(secret),
     );
-    wait_for_app_token(job, "prove", &tokens, client).await
+    wait_for_app_token(job, "prove", &tokens, client, &RENEW_WAIT).await
 }
 
 /// Renew the secret, design section 11 and D97: a new secret is added and stored, proved to sign
@@ -1609,6 +1629,12 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
                     left_sentence(&stored.name)
                 ),
             ),
+            // Whatever stopped the proof, a new secret Microsoft kept is named.
+            Err(Stop::Failed { step, message, .. }) if !removed => Stop::failed(
+                step,
+                Reason::SecretLeft,
+                format!("{message} {}", left_sentence(&stored.name)),
+            ),
             Err(stop) => stop,
         });
     }
@@ -1632,11 +1658,30 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
     {
         Ok(renewed) => renewed,
         Err(e) => {
+            let mut recovered: Option<records::RenewedSecret> = None;
             let (reason, sentence) = match e {
                 AccessError::NotFound => (Reason::ConnectionRemoved, REMOVED_WHILE),
                 other => {
                     let _ = other;
                     job.log("commit", "the new secret was not saved");
+                    // The answer may have been lost after the update was made: the row says
+                    // which secret it holds. A secret the row points at is never forgotten.
+                    match db.graph_tenant(job.connection).await {
+                        Ok(Some(row)) if row.secret == stored.secret_id => {
+                            recovered = Some(records::RenewedSecret {
+                                old_secret: tenant.secret,
+                                old_key_id: tenant.secret_key_id.clone(),
+                            });
+                        }
+                        Ok(Some(_)) => {}
+                        _ => {
+                            return Err(Stop::failed(
+                                "commit",
+                                Reason::ConnectionNotSaved,
+                                RENEW_UNSURE,
+                            ));
+                        }
+                    }
                     (
                         Reason::ConnectionNotSaved,
                         "ShareCraft could not save the new secret. It removed the new secret and \
@@ -1644,24 +1689,28 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
                     )
                 }
             };
-            let removed = abandon_secret(
-                job,
-                &dir,
-                &app.object_id,
-                &stored.key_id,
-                &stored.name,
-                Some(stored.secret_id),
-            )
-            .await;
-            return Err(if removed {
-                Stop::failed("commit", reason, sentence)
+            if let Some(renewed) = recovered {
+                renewed
             } else {
-                Stop::failed(
-                    "commit",
-                    Reason::SecretLeft,
-                    format!("{sentence} {}", left_sentence(&stored.name)),
+                let removed = abandon_secret(
+                    job,
+                    &dir,
+                    &app.object_id,
+                    &stored.key_id,
+                    &stored.name,
+                    Some(stored.secret_id),
                 )
-            });
+                .await;
+                return Err(if removed {
+                    Stop::failed("commit", reason, sentence)
+                } else {
+                    Stop::failed(
+                        "commit",
+                        Reason::SecretLeft,
+                        format!("{sentence} {}", left_sentence(&stored.name)),
+                    )
+                });
+            }
         }
     };
     state.secret_store().forget(db, renewed.old_secret).await;
@@ -1683,7 +1732,9 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
     .await;
 
     // The old secret goes, when ShareCraft made it.
-    begin_step(job, "remove_old", None).await?;
+    // The renewal is committed, so this is its cleanup: a cancel does not stop it (and the step
+    // is only noted while the run is still active).
+    let _ = begin_step(job, "remove_old", None).await;
     let Some(old_key) = renewed.old_key_id else {
         return Ok(HAND_OLD_LEFT.to_owned());
     };
@@ -1701,7 +1752,19 @@ async fn renew_steps(job: &Job, tokens: AdminTokens) -> Result<String, Stop> {
                 stored.end
             ))
         }
-        Err(_) => Ok(OLD_NOT_REMOVED.to_owned()),
+        Err(_) => {
+            let name = app
+                .passwords
+                .iter()
+                .find(|password| password.key_id == old_key)
+                .map_or("", |password| password.display_name.as_str());
+            job.event(
+                "graph_setup.secret_left",
+                json!({ "name": name, "key_id": old_key }),
+            )
+            .await;
+            Ok(OLD_NOT_REMOVED.to_owned())
+        }
     }
 }
 
@@ -1850,8 +1913,24 @@ fn steps_out(keys: &[&'static str], reached: Option<&str>, state: SigninState) -
         .collect()
 }
 
+/// What a cancelled run says. Grant and renew say what was and was not done; only setup can be
+/// continued. `renewed`: the connection already holds the secret this run made.
+fn cancelled_message(run: &SigninRun, renewed: bool) -> String {
+    match run.purpose {
+        SigninPurpose::Setup if run.signed_in_as.is_some() => CANCELLED_WORKING.to_owned(),
+        SigninPurpose::Setup => CANCELLED_NOTHING.to_owned(),
+        // The grant was made at the step `grant`; the library is approved after it.
+        SigninPurpose::Grant if run.step.as_deref() == Some("approve") => {
+            CANCELLED_GRANT_MADE.to_owned()
+        }
+        SigninPurpose::Grant => CANCELLED_GRANT_NOT_MADE.to_owned(),
+        SigninPurpose::Renew if renewed => CANCELLED_RENEWED.to_owned(),
+        SigninPurpose::Renew => CANCELLED_NOT_RENEWED.to_owned(),
+    }
+}
+
 /// A run as the status answers it. Never a user code, a device code, a key id or a secret id.
-fn run_out(run: &SigninRun, stale_after: Duration, check_pending: bool) -> Value {
+fn run_out(run: &SigninRun, stale_after: Duration, check_pending: bool, renewed: bool) -> Value {
     let stale = is_stale(run, stale_after);
     let state = if stale {
         SigninState::Failed
@@ -1868,10 +1947,7 @@ fn run_out(run: &SigninRun, stale_after: Duration, check_pending: bool) -> Value
     } else {
         match run.state {
             SigninState::Waiting => Some(WAITING_AFTER_RELOAD.to_owned()),
-            SigninState::Cancelled if run.signed_in_as.is_some() => {
-                Some(CANCELLED_WORKING.to_owned())
-            }
-            SigninState::Cancelled => Some(CANCELLED_NOTHING.to_owned()),
+            SigninState::Cancelled => Some(cancelled_message(run, renewed)),
             _ => run.message.clone(),
         }
     };
@@ -1895,16 +1971,22 @@ fn run_out(run: &SigninRun, stale_after: Duration, check_pending: bool) -> Value
 
 /// A run as the status answers it, with whether its connection waits for Microsoft.
 async fn status_of(state: &AppState, run: &SigninRun) -> Result<Value, ApiError> {
-    let pending = state
+    let tenant = state
         .db()
         .graph_tenant(run.connection)
         .await
-        .map_err(|e| ApiError::unavailable(&e))?
-        .is_some_and(|tenant| tenant.check_pending);
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let pending = tenant.as_ref().is_some_and(|tenant| tenant.check_pending);
+    // A renewal that was cancelled after its commit: the row holds the key this run made.
+    let renewed = run.new_key_id.is_some()
+        && tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant.secret_key_id == run.new_key_id);
     Ok(run_out(
         run,
         state.graphs().signin_timing().stale_after,
         pending,
+        renewed,
     ))
 }
 

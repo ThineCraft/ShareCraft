@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{TestServer, TestUser, spawn_server_config_without_workers};
-use fake_graph::{Admin, Config, FakeGraph, Lag, LagOf, Role};
+use fake_graph::{Admin, Config, DirStep, FakeGraph, Lag, LagOf, Role};
 use records::{
     NewGraphState, NewSigninRun, NewSource, SigninPurpose, SigninState, SourceKind, SourceMode,
 };
@@ -912,4 +912,340 @@ async fn sync_survives_a_renewal_on_another_front_end() {
         db.source_of(library).await.unwrap().unwrap().1.state,
         records::SourceState::Ok
     );
+}
+
+// ---- cancels, and what a renewal leaves --------------------------------------------------------------
+
+impl Env {
+    /// Starts a run, signs in as `person`, and answers its id once it works on `step`.
+    async fn start_until(&self, body: Value, person: Admin, step: &str) -> String {
+        let (status, started) = self.start(body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let run = started["run"].as_str().unwrap().to_owned();
+        assert!(
+            self.fake
+                .approve_device(started["user_code"].as_str().unwrap(), person)
+        );
+        let waited = Instant::now();
+        loop {
+            let (_, answer) = self.status(&run).await;
+            if answer["step"] == step && answer["state"] == "working" {
+                return run;
+            }
+            assert!(waited.elapsed() < Duration::from_secs(20), "{answer}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn cancel(&self, run: &str) {
+        let (status, answer) = self
+            .call(
+                Method::DELETE,
+                &format!("/api/settings/microsoft365/signins/{run}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// Turns a connection made by sign-in into one the row remembers nothing of.
+    async fn forget_the_sign_in(&self) {
+        sqlx::query(
+            "update graph_tenants set set_up_by = 'manual', app_object_id = null, \
+             app_sp_id = null, secret_key_id = null",
+        )
+        .execute(self.server.records_db().test_pool())
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_prove_keeps_the_old_secret() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    let before = env.tenant(tenant).await.unwrap();
+    let secrets = env.count("select count(*) from secrets").await;
+    env.fake.lag(LagOf::NewSecret, Lag::Forever);
+    env.set_timing(SigninTiming {
+        secret_bound: Duration::from_secs(60),
+        secret_waits: vec![Duration::from_millis(40)],
+        ..quick()
+    })
+    .await;
+    let run = env
+        .start_until(
+            json!({ "purpose": "renew", "tenant": tenant }),
+            env.person(vec![Role::GlobalAdmin], &["*"]),
+            "prove",
+        )
+        .await;
+    env.cancel(&run).await;
+    // The task notices, and removes the new secret.
+    let waited = Instant::now();
+    while env.made_apps()[0].passwords.len() != 1 {
+        assert!(
+            waited.elapsed() < Duration::from_secs(10),
+            "the new secret stayed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, answer) = env.status(&run).await;
+    assert_eq!(answer["state"], "cancelled");
+    assert_eq!(
+        answer["message"],
+        "The secret was not renewed. The old secret still works."
+    );
+    assert_eq!(answer["can_continue"], false);
+    assert!(!answer["message"].as_str().unwrap().contains("Continue"));
+    let after = env.tenant(tenant).await.unwrap();
+    assert_eq!(
+        (after.secret, after.secret_key_id.clone()),
+        (before.secret, before.secret_key_id.clone())
+    );
+    assert_eq!(
+        Some(env.made_apps()[0].passwords[0].0.as_str()),
+        before.secret_key_id.as_deref()
+    );
+    assert_eq!(env.count("select count(*) from secrets").await, secrets);
+}
+
+#[tokio::test]
+async fn cancel_after_the_commit_still_removes_the_old_key() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    let before = env.tenant(tenant).await.unwrap();
+    // Removing the old key is slow (two failed tries first), so the cancel comes after the
+    // commit and before the removal.
+    env.fake.fail_directory(DirStep::RemovePassword, 500, 2);
+    let (status, started) = env
+        .start(json!({ "purpose": "renew", "tenant": tenant }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let run = started["run"].as_str().unwrap().to_owned();
+    assert!(env.fake.approve_device(
+        started["user_code"].as_str().unwrap(),
+        env.person(vec![Role::GlobalAdmin], &["*"])
+    ));
+    let waited = Instant::now();
+    while !env
+        .kinds()
+        .await
+        .contains(&"graph_secret.renewed".to_owned())
+    {
+        assert!(waited.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        env.made_apps()[0].passwords.len(),
+        2,
+        "the old key is still there"
+    );
+    env.cancel(&run).await;
+
+    let waited = Instant::now();
+    while env.made_apps()[0].passwords.len() != 1 {
+        assert!(
+            waited.elapsed() < Duration::from_secs(20),
+            "the old key was not removed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after = env.tenant(tenant).await.unwrap();
+    assert_ne!(after.secret, before.secret);
+    assert_eq!(
+        Some(env.made_apps()[0].passwords[0].0.as_str()),
+        after.secret_key_id.as_deref()
+    );
+    let waited = Instant::now();
+    while !env
+        .kinds()
+        .await
+        .contains(&"graph_secret.old_removed".to_owned())
+    {
+        assert!(waited.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, answer) = env.status(&run).await;
+    assert_eq!(answer["state"], "cancelled");
+    assert_eq!(
+        answer["message"],
+        "The secret was renewed. The new secret is in use."
+    );
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_for_a_grant_says_it_was_made() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    env.fake.add_drive("team", "Documents").unwrap();
+    env.fake.lag(LagOf::SiteGrant, Lag::Forever);
+    env.set_timing(SigninTiming {
+        grant_bound: Duration::from_secs(60),
+        grant_waits: vec![Duration::from_millis(40)],
+        ..quick()
+    })
+    .await;
+    let run = env
+        .start_until(
+            json!({ "purpose": "grant", "tenant": tenant, "address": LIBRARY }),
+            env.sharepoint_admin(),
+            "approve",
+        )
+        .await;
+    env.cancel(&run).await;
+    let (_, answer) = env.status(&run).await;
+    assert_eq!(
+        answer["message"],
+        "The site was granted, but the library was not approved. Choose Check again."
+    );
+    assert_eq!(answer["can_continue"], false);
+}
+
+#[tokio::test]
+async fn grant_works_on_a_hand_made_connection() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    env.forget_the_sign_in().await;
+    env.fake.add_drive("team", "Documents").unwrap();
+    let run = env.grant(tenant, env.sharepoint_admin()).await;
+    assert_eq!(run["state"], "done", "{run}");
+    assert_eq!(run["message"], GRANTED);
+    let after = env.tenant(tenant).await.unwrap();
+    assert_eq!(after.set_up_by, records::SetUpBy::Manual);
+    assert_eq!(env.count("select count(*) from graph_libraries").await, 1);
+}
+
+#[tokio::test]
+async fn renew_without_a_recorded_old_key_leaves_the_old_secret() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    // The row knows the app but not which secret ShareCraft made.
+    sqlx::query("update graph_tenants set secret_key_id = null")
+        .execute(env.server.records_db().test_pool())
+        .await
+        .unwrap();
+    let run = env.renew(tenant).await;
+    assert_eq!(run["state"], "done", "{run}");
+    assert_eq!(
+        run["message"],
+        "The new secret is in use. The old secret you made by hand is still in Microsoft \
+         Entra. Delete it there when you are ready."
+    );
+    assert_eq!(
+        env.made_apps()[0].passwords.len(),
+        2,
+        "the old secret stays"
+    );
+    let (_, answer) = env.check(tenant).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(
+        !env.kinds()
+            .await
+            .contains(&"graph_secret.old_removed".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_failed_old_key_removal_names_the_key_in_an_event() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    let before = env.tenant(tenant).await.unwrap();
+    env.fake.fail_directory(DirStep::RemovePassword, 500, 20);
+    let run = env.renew(tenant).await;
+    assert_eq!(run["state"], "done", "{run}");
+    assert!(
+        run["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not remove the old one"),
+        "{run}"
+    );
+    let events: Vec<(Value,)> =
+        sqlx::query_as("select detail from events where kind = 'graph_setup.secret_left'")
+            .fetch_all(env.server.records_db().test_pool())
+            .await
+            .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].0["key_id"].as_str(),
+        before.secret_key_id.as_deref()
+    );
+}
+
+#[tokio::test]
+async fn check_library_rebuilds_after_a_renewal_on_another_front_end() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let bases = GraphBases::loopback(&fake.graph_base(), &fake.graph_base()).unwrap();
+    let server = spawn_server_config_without_workers(|config| {
+        config.graph_test_bases = Some(bases);
+    })
+    .await;
+    let admin = server.admin("Ada Admin").await;
+    let state = server.app_state().await;
+    fake.add_drive("team", "Documents").unwrap();
+    let tenant = Uuid::new_v4();
+    let config = fake.config();
+    let send = |method: Method, path: String, body: Option<Value>| {
+        let (server, admin) = (&server, &admin);
+        async move {
+            let mut request = server.http(Some(admin)).request(method, server.url(&path));
+            if let Some(body) = body {
+                request = request.json(&body);
+            }
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            let text = response.text().await.unwrap();
+            (status, serde_json::from_str::<Value>(&text).unwrap())
+        }
+    };
+    let (status, answer) = send(
+        Method::PUT,
+        format!("/api/settings/microsoft365/tenants/{tenant}"),
+        Some(json!({
+            "name": "Fake Org",
+            "address": ADDRESS,
+            "client_id": config.client_id,
+            "client_secret": config.secret,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, answer) = send(
+        Method::POST,
+        "/api/settings/microsoft365/libraries".to_owned(),
+        Some(json!({ "tenant": tenant, "address": LIBRARY })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let approval = answer["id"].as_str().unwrap().to_owned();
+    let check = format!("/api/settings/microsoft365/libraries/{approval}/check");
+    let (_, answer) = send(Method::POST, check.clone(), None).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+
+    // Another front end renews the secret: the row holds the new one, Microsoft the new one
+    // only, and this front end's cached client the old one.
+    const NEW: &str = "the-renewed-secret-for-this-test";
+    let stored = state
+        .secret_store()
+        .put(state.db(), NEW.as_bytes(), &secret_context(tenant))
+        .await
+        .unwrap();
+    fake.set_secret(NEW);
+    fake.expire_tokens();
+    server
+        .records_db()
+        .renew_graph_secret(
+            tenant,
+            stored,
+            "00000000-0000-4000-8000-000000000001",
+            Date::from_calendar_date(2030, time::Month::January, 1).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let (status, answer) = send(Method::POST, check, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["ok"], true, "the client was not rebuilt: {answer}");
 }
