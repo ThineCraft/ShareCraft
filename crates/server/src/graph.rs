@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use records::{GraphItem, GraphKind};
+use records::{GraphItem, GraphKind, SecretId};
 use reqwest::Url;
 use serde_json::Value;
 use uuid::Uuid;
@@ -309,6 +309,13 @@ impl Graph {
             max_attempts: MAX_ATTEMPTS,
             backoff_base: BACKOFF_BASE,
         })
+    }
+
+    /// Whether the last request for the app's token was refused. Another front end may have
+    /// renewed the client secret, so the connection's row is read again ([`Graphs::for_tenant`]).
+    #[must_use]
+    pub fn sign_in_refused(&self) -> bool {
+        self.tokens.refused()
     }
 
     /// This client with `attempts` attempts per request and back-offs from `base`, so a test
@@ -1030,7 +1037,8 @@ pub fn secret_context(tenant: Uuid) -> Vec<u8> {
 /// cover every request made with that tenant's app.
 pub struct Graphs {
     client: reqwest::Client,
-    graphs: Mutex<HashMap<Uuid, Arc<Graph>>>,
+    /// Each client with the id of the secret it signs in with.
+    graphs: Mutex<HashMap<Uuid, (SecretId, Arc<Graph>)>>,
     /// Attempts and back-off base for clients built from now on, so a test need not wait a
     /// minute for a request to give up.
     retries: Mutex<Option<(u32, Duration)>>,
@@ -1077,12 +1085,17 @@ impl Graphs {
             .unwrap_or_else(PoisonError::into_inner) = timing;
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, Arc<Graph>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, (SecretId, Arc<Graph>)>> {
         self.graphs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The client of the recorded tenant `tenant`; on first use its client secret is read
     /// through the secret store, and the bases come from the configuration.
+    ///
+    /// Another front end may have renewed the secret. A client whose last request for a token
+    /// was refused ([`Graph::sign_in_refused`]) is checked against the connection's row: when the
+    /// row has another secret, a new client is built and kept; when it has the same one, or the
+    /// row is gone, the answer is as it was (`NotFound` for a row that is gone).
     ///
     /// # Errors
     /// `NotFound` when no such tenant is recorded; `Failed` when the record or the secret
@@ -1092,18 +1105,90 @@ impl Graphs {
         state: &AppState,
         tenant: Uuid,
     ) -> Result<Arc<Graph>, GraphError> {
-        if let Some(graph) = self.lock().get(&tenant) {
+        let cached = self
+            .lock()
+            .get(&tenant)
+            .map(|(secret, graph)| (*secret, Arc::clone(graph)));
+        if let Some((_, graph)) = &cached
+            && !graph.sign_in_refused()
+        {
             return Ok(Arc::clone(graph));
         }
-        let db = state.db();
-        let record = db
+        let record = state
+            .db()
             .graph_tenant(tenant)
             .await
             .map_err(|e| {
                 eprintln!("sharecraft-server: database failure: {e}");
                 GraphError::Failed(DATABASE)
             })?
-            .ok_or(GraphError::NotFound)?;
+            .ok_or(GraphError::NotFound);
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                if cached.is_some() {
+                    self.forget(tenant);
+                }
+                return Err(error);
+            }
+        };
+        if let Some((secret, graph)) = cached
+            && secret == record.secret
+        {
+            return Ok(graph);
+        }
+        self.build(state, &record).await
+    }
+
+    /// After a request made with `old` was refused: the client to try again with, when the
+    /// connection's secret was changed meanwhile (`None` when there is nothing new to try).
+    pub async fn rebuilt(
+        &self,
+        state: &AppState,
+        tenant: Uuid,
+        old: &Arc<Graph>,
+    ) -> Option<Arc<Graph>> {
+        match self.for_tenant(state, tenant).await {
+            Ok(newer) if !Arc::ptr_eq(&newer, old) => Some(newer),
+            _ => None,
+        }
+    }
+
+    /// Runs `call` with `graph`. When it is refused as `Unauthorized` and another front end has
+    /// renewed the secret, runs it once more with the rebuilt client. Answers the client that
+    /// gave the answer, so later calls need not be refused again.
+    ///
+    /// # Errors
+    /// The error of the last call.
+    pub async fn with_rebuild<T, F, Fut>(
+        &self,
+        state: &AppState,
+        tenant: Uuid,
+        graph: Arc<Graph>,
+        mut call: F,
+    ) -> Result<(Arc<Graph>, T), GraphError>
+    where
+        F: FnMut(Arc<Graph>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, GraphError>>,
+    {
+        match call(Arc::clone(&graph)).await {
+            Ok(found) => Ok((graph, found)),
+            Err(GraphError::Unauthorized) => match self.rebuilt(state, tenant, &graph).await {
+                Some(newer) => call(Arc::clone(&newer)).await.map(|found| (newer, found)),
+                None => Err(GraphError::Unauthorized),
+            },
+            Err(other) => Err(other),
+        }
+    }
+
+    /// A client for `record`, kept for the next caller.
+    async fn build(
+        &self,
+        state: &AppState,
+        record: &records::GraphTenant,
+    ) -> Result<Arc<Graph>, GraphError> {
+        let db = state.db();
+        let tenant = record.id;
         let secret = state
             .secret_store()
             .get(db, record.secret, &secret_context(tenant))
@@ -1133,8 +1218,16 @@ impl Graphs {
             graph = graph.with_retries(attempts, base);
         }
         let graph = Arc::new(graph);
-        // Another caller may have built one meanwhile: the first one kept wins.
-        Ok(Arc::clone(self.lock().entry(tenant).or_insert(graph)))
+        // Another caller may have built one with this secret meanwhile: the first one kept wins.
+        let mut kept = self.lock();
+        if let Some((secret, other)) = kept.get(&tenant)
+            && *secret == record.secret
+            && !other.sign_in_refused()
+        {
+            return Ok(Arc::clone(other));
+        }
+        kept.insert(tenant, (record.secret, Arc::clone(&graph)));
+        Ok(graph)
     }
 
     /// Makes the clients built from now on give a request up after `attempts` tries, waiting

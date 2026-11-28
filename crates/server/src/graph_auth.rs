@@ -14,6 +14,7 @@
 //! too. Only SharePoint hosts of Microsoft 365's worldwide cloud are accepted.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
@@ -57,6 +58,9 @@ pub struct AppTokens {
     /// The token and when it expires. Held while a new one is fetched, so callers that arrive
     /// meanwhile wait for it instead of asking too.
     cache: Mutex<Option<(String, Instant)>>,
+    /// The last request for a token was refused (`Unauthorized`): the secret may have been
+    /// changed by another front end. Cleared by the next token that is given.
+    refused: AtomicBool,
 }
 
 impl fmt::Debug for AppTokens {
@@ -81,7 +85,14 @@ impl AppTokens {
             client_id: client_id.to_owned(),
             secret,
             cache: Mutex::new(None),
+            refused: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the last request for a token was refused (400 or 401).
+    #[must_use]
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
     }
 
     /// A token: the one held while it has more than [`RENEW_BEFORE`] left, unless `force` asks
@@ -99,7 +110,13 @@ impl AppTokens {
             return Ok(token.clone());
         }
         *cache = None;
-        let (token, lifetime) = self.fetch(client).await?;
+        let fetched = self.fetch(client).await;
+        match &fetched {
+            Ok(_) => self.refused.store(false, Ordering::Relaxed),
+            Err(GraphError::Unauthorized) => self.refused.store(true, Ordering::Relaxed),
+            Err(_) => {}
+        }
+        let (token, lifetime) = fetched?;
         let now = Instant::now();
         *cache = Some((token.clone(), now.checked_add(lifetime).unwrap_or(now)));
         Ok(token)

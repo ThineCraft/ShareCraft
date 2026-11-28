@@ -1703,7 +1703,15 @@ pub(crate) async fn approve_as_app(
 ) -> Result<Approved, ApiError> {
     let db = state.db();
     let graph = graph_of(state, tenant.id).await?;
-    let (drive, site_id) = match graph.resolve_library(address).await {
+    // A refused sign-in may be another front end's renewal of the secret (design D98): the
+    // connection is read again and the request repeated once with a rebuilt client.
+    let (graph, (drive, site_id)) = match state
+        .graphs()
+        .with_rebuild(state, tenant.id, graph, |graph| async move {
+            graph.resolve_library(address).await
+        })
+        .await
+    {
         Ok(found) => found,
         Err(GraphError::Forbidden) => {
             return Ok(Approved::NotGranted {
@@ -1712,7 +1720,15 @@ pub(crate) async fn approve_as_app(
         }
         Err(e) => return Err(library_failed(e)),
     };
-    match graph.root(&drive.id).await {
+    match state
+        .graphs()
+        .with_rebuild(state, tenant.id, graph, |graph| {
+            let drive = drive.id.clone();
+            async move { graph.root(&drive).await }
+        })
+        .await
+        .map(|(_, root)| root)
+    {
         Ok(_) => {}
         Err(GraphError::Forbidden) => return Ok(Approved::NotGranted { site_id }),
         Err(e) => return Err(library_failed(e)),
@@ -1828,7 +1844,15 @@ pub(crate) async fn check_library(
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
     let graph = graph_of(&state, tenant.id).await?;
-    let found = match graph.root(&library.drive_id).await {
+    let checked = state
+        .graphs()
+        .with_rebuild(&state, tenant.id, graph, |graph| {
+            let drive = library.drive_id.clone();
+            async move { graph.root(&drive).await }
+        })
+        .await
+        .map(|(_, root)| root);
+    let found = match checked {
         Ok(_) => json!({
             "ok": true,
             "reason": "ok",

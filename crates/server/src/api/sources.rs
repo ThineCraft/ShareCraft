@@ -1080,23 +1080,33 @@ pub(crate) async fn connect_sharepoint(
             GraphError::Failed(crate::graph::NO_SECRET) => ApiError::SecretStoreUnavailable,
             _ => ApiError::Unavailable,
         })?;
-    let folder = match &path {
+    // A refused sign-in may be another front end's renewal of the secret (design D98): the
+    // connection is read again and the request repeated once with a rebuilt client.
+    let (graph, folder) = match &path {
         None => {
-            graph
-                .root(&approved.drive_id)
+            let (graph, _) = state
+                .graphs()
+                .with_rebuild(&state, approved.tenant, graph, |graph| {
+                    let drive = approved.drive_id.clone();
+                    async move { graph.root(&drive).await }
+                })
                 .await
                 .map_err(|e| graph_refused(e, false))?;
-            None
+            (graph, None)
         }
         Some(path) => {
-            let item = graph
-                .item_at(&approved.drive_id, path)
+            let (graph, item) = state
+                .graphs()
+                .with_rebuild(&state, approved.tenant, graph, |graph| {
+                    let (drive, path) = (approved.drive_id.clone(), path.clone());
+                    async move { graph.item_at(&drive, &path).await }
+                })
                 .await
                 .map_err(|e| graph_refused(e, true))?;
             if item.kind != GraphKind::Folder || item.is_root {
                 return Err(ApiError::SharePointFolderNotFound);
             }
-            Some(item)
+            (graph, Some(item))
         }
     };
     let folder_id = folder.as_ref().map(|item| item.id.clone());

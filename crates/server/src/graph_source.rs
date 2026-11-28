@@ -105,7 +105,22 @@ impl StorageSource for GraphSource {
             .map_err(graph_failed)?;
         let folder_id = graph_state.folder_id.clone();
         let show_restricted = graph_state.show_restricted;
-        let pulled = pull(state, &graph, library, &approved.drive_id, graph_state).await?;
+        let mut pulled = pull(state, &graph, library, &approved.drive_id, graph_state).await;
+        // Another front end may have renewed the connection's secret: this one's client is
+        // refused, so the connection is read again and, when its secret changed, the pull is
+        // tried once more with a new client (design D98).
+        if matches!(pulled, Err(SyncError::NotConnected(_)))
+            && graph.sign_in_refused()
+            && let Some(newer) = state.graphs().rebuilt(state, approved.tenant, &graph).await
+        {
+            let again = db
+                .graph_state(library)
+                .await
+                .map_err(database_failed)?
+                .ok_or_else(withdrawn)?;
+            pulled = pull(state, &newer, library, &approved.drive_id, again).await;
+        }
+        let pulled = pulled?;
 
         // Nothing new in SharePoint, and the library holds what the table says: the last sync
         // ended well, nothing waits out its grace, and nothing was left half applied.

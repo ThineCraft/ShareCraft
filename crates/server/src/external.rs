@@ -657,6 +657,8 @@ const DOWNLOAD_QUEUE: usize = 2;
 
 /// Where the library of a SharePoint item is read from.
 struct GraphPlace {
+    /// The connection the library's approval belongs to.
+    tenant: uuid::Uuid,
     graph: Arc<Graph>,
     drive: String,
     state: GraphState,
@@ -679,7 +681,7 @@ async fn materialise_graph(
     let mut cas_retried = false;
     loop {
         remembered_refusal(&item)?;
-        let place = graph_place(state, &item).await?;
+        let mut place = graph_place(state, &item).await?;
         // The table's row is looked at on every read, with the cache or without: what the
         // library no longer lists (flagged, restricted) is not opened through a stale node.
         graph_row_refusal(state, &item, &place.state).await?;
@@ -687,8 +689,20 @@ async fn materialise_graph(
             return cached_unless_flagged(state, &item).await;
         }
         let remote_id = item.remote_id.clone().ok_or(ExternalError::Failed)?;
-        let (seen, url) = match place.graph.item(&place.drive, &remote_id).await {
-            Ok(found) => found,
+        // A refused sign-in may be another front end's renewal of the secret (design D98): the
+        // connection is read again and the request repeated once with a rebuilt client.
+        let asked = state
+            .graphs()
+            .with_rebuild(state, place.tenant, Arc::clone(&place.graph), |graph| {
+                let (drive, id) = (place.drive.clone(), remote_id.clone());
+                async move { graph.item(&drive, &id).await }
+            })
+            .await;
+        let (seen, url) = match asked {
+            Ok((graph, found)) => {
+                place.graph = graph;
+                found
+            }
             Err(error) => return graph_refusal(state, &item, error).await,
         };
         if seen.deleted || seen.kind != GraphKind::File {
@@ -1021,6 +1035,7 @@ async fn graph_place(state: &AppState, item: &ExternalItem) -> Result<GraphPlace
         }
     };
     Ok(GraphPlace {
+        tenant: approved.tenant,
         graph,
         drive: approved.drive_id,
         state: connected,
