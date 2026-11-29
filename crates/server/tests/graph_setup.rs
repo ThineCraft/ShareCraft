@@ -2061,3 +2061,37 @@ async fn old_saved_client_does_not_retry() {
     // No second try was made.
     assert_eq!(env.fake.device_codes(), 0);
 }
+
+#[tokio::test]
+async fn cancel_during_new_client_wait_stops_it() {
+    let env = Env::with_saved_client(1).await;
+    env.set_timing(SigninTiming {
+        new_client_retry_every: Duration::from_millis(100),
+        new_client_retry_for: Duration::from_secs(30),
+        ..quick()
+    })
+    .await;
+    env.fake.refuse_device_codes_as_app_missing(10_000);
+    let begun = Instant::now();
+    let start = env.start(env.body());
+    let cancel = async {
+        let run = loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (_, settings) = env
+                .call(Method::GET, "/api/settings/microsoft365", None)
+                .await;
+            if let Some(id) = settings["active_run"]["run"].as_str() {
+                break id.to_owned();
+            }
+        };
+        env.cancel(&run).await
+    };
+    let ((status, answer), (cancelled, _)) = tokio::join!(start, cancel);
+    assert_eq!(cancelled, StatusCode::OK);
+    assert_ne!(status, StatusCode::ACCEPTED, "{answer}");
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(env.fake.device_codes(), 0);
+    env.fake.refuse_device_codes_as_app_missing(0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.fake.device_codes(), 0, "a task asked for a code later");
+}

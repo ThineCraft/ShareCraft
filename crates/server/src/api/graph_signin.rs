@@ -841,10 +841,17 @@ async fn launch(
                         < timing.new_client_retry_for =>
             {
                 tokio::time::sleep(timing.new_client_retry_every).await;
+                if !run_is_active(&state, run).await {
+                    return Err(ApiError::SigninFinished);
+                }
             }
             other => break other,
         }
     };
+    if asked.elapsed() > timing.new_client_retry_every && !run_is_active(&state, run).await {
+        // Cancelled during the wait: no code is shown and no task starts.
+        return Err(ApiError::SigninFinished);
+    }
     let code = match code {
         Ok(code) => code,
         Err(failure) => {
@@ -2024,6 +2031,14 @@ fn add_months(date: Date, months: u8) -> Date {
         .unwrap_or(date.month());
     let day = date.day().min(month.length(year));
     Date::from_calendar_date(year, month, day).unwrap_or(date)
+}
+
+/// Whether the run is still active; a run that cannot be read counts as active.
+async fn run_is_active(state: &AppState, run: Uuid) -> bool {
+    match state.db().signin_run(run).await {
+        Ok(Some(row)) => row.state.is_active(),
+        _ => true,
+    }
 }
 
 /// Ends the run: done, or failed with its reason (or expired), or nothing more for a run that

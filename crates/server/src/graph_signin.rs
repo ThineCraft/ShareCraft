@@ -139,7 +139,7 @@ impl Default for SigninTiming {
             stale_after: Duration::from_secs(30 * 60),
             new_client_age: Duration::from_secs(30 * 60),
             new_client_retry_every: Duration::from_secs(10),
-            new_client_retry_for: Duration::from_secs(120),
+            new_client_retry_for: Duration::from_secs(80),
         }
     }
 }
