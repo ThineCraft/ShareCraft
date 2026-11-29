@@ -30,6 +30,7 @@ use fake_graph::{Admin, Config, DirStep, FakeGraph, Lag, LagOf, Role};
 use records::{NewSigninRun, SetUpBy, SigninPurpose};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use server::config::SetupClientSetting;
 use server::graph::{GraphBases, secret_context};
 use server::graph_signin::SigninTiming;
 use server::secret_provider::SecretProviderSettings;
@@ -178,6 +179,18 @@ impl Env {
     }
 
     async fn build(provider: Option<SecretProviderSettings>, setup_client: bool) -> Env {
+        let setting = if setup_client {
+            SetupClientSetting::Fixed(SETUP_CLIENT.to_owned())
+        } else {
+            SetupClientSetting::Off
+        };
+        Env::build_setting(provider, setting).await
+    }
+
+    async fn build_setting(
+        provider: Option<SecretProviderSettings>,
+        setting: SetupClientSetting,
+    ) -> Env {
         let fake = FakeGraph::start(Config::default()).unwrap();
         // Poll as fast as the client's own floor allows.
         fake.set_device_timing(900, 0);
@@ -185,7 +198,7 @@ impl Env {
         let server = spawn_server_config_without_workers(|config| {
             config.graph_test_bases = Some(bases);
             config.secret_provider = provider;
-            config.graph_setup_client = setup_client.then(|| SETUP_CLIENT.to_owned());
+            config.graph_setup_client = setting;
         })
         .await;
         let admin = server.admin("Graph admin").await;
@@ -1969,4 +1982,82 @@ async fn signin_leak_scenario() {
     std::fs::write(dir.join("user_codes"), user_codes.join("\n")).unwrap();
     std::fs::write(dir.join("answers"), answers).unwrap();
     println!("{DONE}");
+}
+
+// ---- a saved setup client (D112) -----------------------------------------------------------------
+
+const STILL_PUBLISHING: &str =
+    "Microsoft is still publishing ShareCraft Setup. Try again in a minute.";
+const APP_MISSING_SENTENCE: &str = "Microsoft could not find the ShareCraft Setup app. Set ShareCraft up by hand, and tell whoever runs this ShareCraft.";
+
+impl Env {
+    /// An environment that leaves the setup client to the saved setting, with one saved
+    /// `minutes` minutes ago.
+    async fn with_saved_client(minutes: i64) -> Env {
+        let env = Env::build_setting(None, SetupClientSetting::Unset).await;
+        let saved_at = OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+        let hash = [7_u8; 32];
+        let db = env.server.records_db();
+        db.make_setup_command(
+            &hash,
+            "http://127.0.0.1",
+            env.admin.id,
+            saved_at,
+            time::Duration::minutes(15),
+        )
+        .await
+        .unwrap();
+        db.use_setup_command(&hash, SETUP_CLIENT, &env.fake.config().tenant_id, saved_at)
+            .await
+            .unwrap();
+        env.set_timing(SigninTiming {
+            new_client_retry_every: Duration::from_millis(20),
+            new_client_retry_for: Duration::from_secs(5),
+            ..quick()
+        })
+        .await;
+        env
+    }
+}
+
+#[tokio::test]
+async fn new_saved_client_retries_app_missing() {
+    let env = Env::with_saved_client(1).await;
+    env.fake.refuse_device_codes_as_app_missing(2);
+    let (status, answer) = env.start(env.body()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(env.fake.device_codes(), 1);
+    // The window is on the page: the saved client is the one in use.
+    let (_, settings) = env
+        .call(Method::GET, "/api/settings/microsoft365", None)
+        .await;
+    assert_eq!(settings["setup_client"]["source"], "saved", "{settings}");
+    assert_eq!(settings["setup_command_allowed"], true);
+}
+
+#[tokio::test]
+async fn new_saved_client_gives_up_with_the_publishing_sentence() {
+    let env = Env::with_saved_client(1).await;
+    env.set_timing(SigninTiming {
+        new_client_retry_every: Duration::from_millis(20),
+        new_client_retry_for: Duration::from_millis(200),
+        ..quick()
+    })
+    .await;
+    env.fake.refuse_device_codes_as_app_missing(10_000);
+    let (status, answer) = env.start(env.body()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["message"], STILL_PUBLISHING);
+    assert_eq!(env.fake.device_codes(), 0);
+}
+
+#[tokio::test]
+async fn old_saved_client_does_not_retry() {
+    let env = Env::with_saved_client(31).await;
+    env.fake.refuse_device_codes_as_app_missing(2);
+    let (status, answer) = env.start(env.body()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["message"], APP_MISSING_SENTENCE);
+    // No second try was made.
+    assert_eq!(env.fake.device_codes(), 0);
 }

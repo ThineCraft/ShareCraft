@@ -107,10 +107,21 @@ pub struct Config {
     /// `SHARECRAFT_GRAPH_BASE` and `SHARECRAFT_GRAPH_LOGIN` (both `http://127.0.0.1:<port>`);
     /// Microsoft's own addresses when `None`. People using ShareCraft never choose them.
     pub graph_test_bases: Option<GraphBases>,
-    /// The application id of the "ShareCraft Setup" app the sign-in buttons use, in lower case,
-    /// from `SHARECRAFT_GRAPH_SETUP_CLIENT_ID` or [`DEFAULT_SETUP_CLIENT_ID`]. `None` hides the
-    /// buttons. It is not a secret.
-    pub graph_setup_client: Option<String>,
+    /// What `SHARECRAFT_GRAPH_SETUP_CLIENT_ID` says about the "ShareCraft Setup" app the sign-in
+    /// buttons use: a fixed application id (in lower case), `off` (no sign-in, no setup command)
+    /// or nothing (the saved setting, then [`DEFAULT_SETUP_CLIENT_ID`], decide). Not a secret.
+    pub graph_setup_client: SetupClientSetting,
+}
+
+/// What the environment says about the setup client (D103).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupClientSetting {
+    /// A GUID, in lower case, fixes the id.
+    Fixed(String),
+    /// `off` or an empty value hides every sign-in button and the setup command.
+    Off,
+    /// The variable is not set.
+    Unset,
 }
 
 /// A database URL. It usually holds a password, so `Debug` never shows it.
@@ -434,7 +445,7 @@ impl Config {
             s3_plain_loopback: false,
             secret_provider: None,
             graph_test_bases: None,
-            graph_setup_client: DEFAULT_SETUP_CLIENT_ID.map(str::to_owned),
+            graph_setup_client: SetupClientSetting::Unset,
         })
     }
 }
@@ -500,21 +511,22 @@ pub fn graph_test_bases_from(
     }
 }
 
-/// The setup client id from `SHARECRAFT_GRAPH_SETUP_CLIENT_ID`'s value: [`DEFAULT_SETUP_CLIENT_ID`]
-/// when it is unset, `None` for `off` or an empty value (no sign-in), a GUID in lower case.
+/// The setup client setting from `SHARECRAFT_GRAPH_SETUP_CLIENT_ID`'s value: `Unset` when the
+/// variable is missing, `Off` for `off` or an empty value (no sign-in), `Fixed` with a GUID in
+/// lower case.
 ///
 /// # Errors
 /// `BadGraphSetupClient` for anything else; the value is not repeated.
-pub fn graph_setup_client_from(value: Option<&str>) -> Result<Option<String>, ConfigError> {
+pub fn graph_setup_client_from(value: Option<&str>) -> Result<SetupClientSetting, ConfigError> {
     let Some(value) = value else {
-        return Ok(DEFAULT_SETUP_CLIENT_ID.map(str::to_owned));
+        return Ok(SetupClientSetting::Unset);
     };
     let value = value.trim();
     if value.is_empty() || value.eq_ignore_ascii_case("off") {
-        return Ok(None);
+        return Ok(SetupClientSetting::Off);
     }
     if crate::graph_auth::is_guid(value) {
-        Ok(Some(value.to_ascii_lowercase()))
+        Ok(SetupClientSetting::Fixed(value.to_ascii_lowercase()))
     } else {
         Err(ConfigError::BadGraphSetupClient)
     }
@@ -715,11 +727,8 @@ mod tests {
     }
 
     #[test]
-    fn setup_client_unset_uses_default() {
-        assert_eq!(
-            graph_setup_client_from(None),
-            Ok(DEFAULT_SETUP_CLIENT_ID.map(str::to_owned))
-        );
+    fn setup_client_unset_is_unset() {
+        assert_eq!(graph_setup_client_from(None), Ok(SetupClientSetting::Unset));
     }
 
     #[test]
@@ -727,7 +736,7 @@ mod tests {
         for hidden in ["off", "OFF", "", "  "] {
             assert_eq!(
                 graph_setup_client_from(Some(hidden)),
-                Ok(None),
+                Ok(SetupClientSetting::Off),
                 "{hidden:?}"
             );
         }
@@ -737,7 +746,9 @@ mod tests {
     fn setup_client_guid_is_lowercased() {
         assert_eq!(
             graph_setup_client_from(Some(" 3A5B1C2D-0000-4000-8000-1234567890AB ")),
-            Ok(Some("3a5b1c2d-0000-4000-8000-1234567890ab".to_owned()))
+            Ok(SetupClientSetting::Fixed(
+                "3a5b1c2d-0000-4000-8000-1234567890ab".to_owned()
+            ))
         );
     }
 

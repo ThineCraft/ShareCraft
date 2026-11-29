@@ -1533,7 +1533,7 @@ mod tests {
             s3_plain_loopback: false,
             secret_provider: None,
             graph_test_bases: None,
-            graph_setup_client: None,
+            graph_setup_client: crate::config::SetupClientSetting::Unset,
         };
         let store = RevisionStore::open(&crate::library_path(dir)).unwrap();
         let blobs = revisions::BlobStore::open(&crate::blobs_path(dir)).unwrap();

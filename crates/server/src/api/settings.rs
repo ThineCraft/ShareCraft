@@ -1391,7 +1391,10 @@ async fn microsoft365_out(state: &AppState) -> Result<Value, ApiError> {
         .map_err(|e| ApiError::unavailable(&e))?;
     let today = OffsetDateTime::now_utc().date();
     let signin = super::graph_signin::signin_summary(state).await?;
-    let available = state.config().graph_setup_client.is_some();
+    let available = signin
+        .get("signin_available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut answer = json!({
         "tenants": tenants
             .iter()
@@ -1584,7 +1587,7 @@ pub(crate) async fn put_tenant(
         &saved,
         using,
         OffsetDateTime::now_utc().date(),
-        state.config().graph_setup_client.is_some(),
+        super::graph_signin::setup_client(&state).await?.is_some(),
     )))
 }
 

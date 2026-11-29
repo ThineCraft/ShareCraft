@@ -281,6 +281,8 @@ pub(super) struct Dir {
     lag_grant: Option<Lag>,
     faults: Vec<(DirStep, u16, u32)>,
     issued: Vec<String>,
+    /// How many more device-code requests answer `AADSTS700016` (the app is not known yet).
+    app_missing: u32,
 }
 
 impl Dir {
@@ -301,6 +303,7 @@ impl Dir {
             lag_grant: None,
             faults: Vec::new(),
             issued: Vec::new(),
+            app_missing: 0,
         }
     }
 
@@ -383,6 +386,12 @@ impl FakeGraph {
     #[must_use]
     pub fn scopes_asked(&self) -> Vec<String> {
         self.state().dir.scopes_asked.clone()
+    }
+
+    /// The next `times` device-code requests answer `AADSTS700016`, as Microsoft does for a new
+    /// app registration that is not published yet; then codes are given again.
+    pub fn refuse_device_codes_as_app_missing(&self, times: u32) {
+        self.state().dir.app_missing = times;
     }
 
     /// How many device codes have been asked for.
@@ -694,6 +703,17 @@ pub(super) fn device_code(st: &mut State, cx: &Context, req: &Request, tenant: &
             400,
             "invalid_request",
             "AADSTS90002: Tenant not found in this directory.",
+        );
+    }
+    if st.dir.app_missing > 0 {
+        st.dir.app_missing -= 1;
+        return Response::json(
+            400,
+            &json!({
+                "error": "unauthorized_client",
+                "error_description": "AADSTS700016: Application not found in the directory.",
+                "error_codes": [700_016],
+            }),
         );
     }
     let form = parse_form(&String::from_utf8_lossy(&req.body));

@@ -345,7 +345,7 @@ fn config(data_dir: &Path, db: &TestDb) -> Config {
         s3_plain_loopback: false,
         secret_provider: None,
         graph_test_bases: None,
-        graph_setup_client: None,
+        graph_setup_client: server::config::SetupClientSetting::Unset,
     }
 }
 

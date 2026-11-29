@@ -116,6 +116,12 @@ pub struct SigninTiming {
     pub grant_bound: Duration,
     /// A run that is this old and still active is treated as failed.
     pub stale_after: Duration,
+    /// A saved setup client younger than this may not be usable yet (D112).
+    pub new_client_age: Duration,
+    /// The wait between device-code tries while a new setup client is not known yet.
+    pub new_client_retry_every: Duration,
+    /// The most those tries may take in all.
+    pub new_client_retry_for: Duration,
 }
 
 impl Default for SigninTiming {
@@ -131,6 +137,9 @@ impl Default for SigninTiming {
             grant_waits: seconds(&[5, 10, 20, 30]),
             grant_bound: Duration::from_secs(300),
             stale_after: Duration::from_secs(30 * 60),
+            new_client_age: Duration::from_secs(30 * 60),
+            new_client_retry_every: Duration::from_secs(10),
+            new_client_retry_for: Duration::from_secs(120),
         }
     }
 }

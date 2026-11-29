@@ -23,8 +23,8 @@ use axum::response::{IntoResponse, Response};
 use collab_core::ids::UserId;
 use records::{
     AccessError, MAX_GRAPH_TENANTS, NewGraphTenant, NewSigninRun, STOPPED_PART_WAY,
-    STOPPED_START_AGAIN, SetUpBy, SetupIds, SigninIds, SigninOutcome, SigninPurpose, SigninRun,
-    SigninState,
+    STOPPED_START_AGAIN, SetUpBy, SetupClient, SetupIds, SigninIds, SigninOutcome, SigninPurpose,
+    SigninRun, SigninState,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +38,7 @@ use super::settings::{
 use super::{ApiError, JsonBody};
 use crate::AppState;
 use crate::auth::Signed;
+use crate::config::{DEFAULT_SETUP_CLIENT_ID, SetupClientSetting};
 use crate::graph::{GraphError, http_client, secret_context, site_parts};
 use crate::graph_auth::{AppTokens, read_address, sharepoint_name, sharepoint_tenant};
 use crate::graph_directory::{
@@ -63,6 +64,9 @@ const WAIT_SECRET: &str =
     "Waiting for Microsoft to accept the new secret. This can take a few minutes.";
 const WAIT_GRANT: &str =
     "Waiting for SharePoint to let ShareCraft in. This can take a few minutes.";
+/// What the administrator reads when a brand-new setup client is still not usable after the waits.
+const STILL_PUBLISHING: &str =
+    "Microsoft is still publishing ShareCraft Setup. Try again in a minute.";
 /// What a reloaded page shows for a run that is waiting for the code: the code is never kept.
 const WAITING_AFTER_RELOAD: &str =
     "A sign-in is waiting. Cancel it and start again to see a new code.";
@@ -579,13 +583,13 @@ pub(crate) async fn start_signin(
     JsonBody(start): JsonBody<SigninStart>,
 ) -> Result<Response, ApiError> {
     admin_only(&signed)?;
-    let Some(client_id) = state.config().graph_setup_client.clone() else {
+    let Some(choice) = setup_client(&state).await? else {
         return Err(ApiError::SigninUnavailable);
     };
     let purpose = SigninPurpose::parse(&start.purpose).ok_or(ApiError::InvalidRequest)?;
     let actor = signed.session.user.id;
     if purpose != SigninPurpose::Setup {
-        return start_for_connection(state, actor, purpose, start, client_id).await;
+        return start_for_connection(state, actor, purpose, start, choice).await;
     }
     if start.tenant.is_some() {
         return Err(ApiError::InvalidRequest);
@@ -681,7 +685,7 @@ pub(crate) async fn start_signin(
             continued_from: earlier.as_ref().map(|run| run.id),
             scopes,
         },
-        &client_id,
+        &choice,
     )
     .await
 }
@@ -710,7 +714,7 @@ async fn start_for_connection(
     actor: UserId,
     purpose: SigninPurpose,
     start: SigninStart,
-    client_id: String,
+    choice: SetupClientChoice,
 ) -> Result<Response, ApiError> {
     if start.name.is_some() || start.library.is_some() || start.continue_run.is_some() {
         return Err(ApiError::InvalidRequest);
@@ -762,13 +766,17 @@ async fn start_for_connection(
             continued_from: None,
             scopes,
         },
-        &client_id,
+        &choice,
     )
     .await
 }
 
 /// Writes the run's row, asks Microsoft for a code, starts the run's task, and answers `202`.
-async fn launch(state: AppState, launch: Launch, client_id: &str) -> Result<Response, ApiError> {
+async fn launch(
+    state: AppState,
+    launch: Launch,
+    choice: &SetupClientChoice,
+) -> Result<Response, ApiError> {
     let timing = state.graphs().signin_timing();
     let bases = graph_bases(&state)?;
     let client = http_client().map_err(|_| ApiError::Unavailable)?;
@@ -819,10 +827,32 @@ async fn launch(state: AppState, launch: Launch, client_id: &str) -> Result<Resp
     )
     .await;
 
-    let code = match start_device_code(&client, &bases, client_id, launch.scopes, &timing).await {
+    let (client_id, _, saved) = choice;
+    let fresh = saved.as_ref().is_some_and(|saved| {
+        OffsetDateTime::now_utc() - saved.registered_at
+            < time::Duration::try_from(timing.new_client_age).unwrap_or(time::Duration::ZERO)
+    });
+    let asked = Instant::now();
+    let code = loop {
+        match start_device_code(&client, &bases, client_id, launch.scopes, &timing).await {
+            Err(SigninFailure::AppMissing)
+                if fresh
+                    && asked.elapsed() + timing.new_client_retry_every
+                        < timing.new_client_retry_for =>
+            {
+                tokio::time::sleep(timing.new_client_retry_every).await;
+            }
+            other => break other,
+        }
+    };
+    let code = match code {
         Ok(code) => code,
         Err(failure) => {
-            let sentence = failure.sentence(sharepoint_name(&job.host), &job.host);
+            let sentence = if fresh && failure == SigninFailure::AppMissing {
+                STILL_PUBLISHING.to_owned()
+            } else {
+                failure.sentence(sharepoint_name(&job.host), &job.host)
+            };
             let stop = Stop::failed("signed_in", Reason::from(failure), sentence.clone());
             finish(&job, Err(stop)).await;
             return Err(if failure == SigninFailure::Offline {
@@ -869,7 +899,7 @@ async fn await_sign_in(job: &Job, mut code: DeviceCode) -> Result<AdminTokens, S
     let state = &job.state;
     let bases = graph_bases(state).map_err(|_| Stop::progress_lost("signed_in"))?;
     let client = http_client().map_err(|_| Stop::progress_lost("signed_in"))?;
-    let Some(client_id) = state.config().graph_setup_client.clone() else {
+    let Ok(Some((client_id, _, _))) = setup_client(state).await else {
         return Err(Stop::progress_lost("signed_in"));
     };
     let organisation = sharepoint_name(&job.host);
@@ -2279,11 +2309,87 @@ pub(crate) async fn signin_summary(state: &AppState) -> Result<Value, ApiError> 
         Some(run) => Some(status_of(state, run).await?),
         None => None,
     };
+    let (client, allowed) = (setup_client(state).await?, setup_command_allowed(state));
     Ok(json!({
-        "signin_available": state.config().graph_setup_client.is_some(),
+        "signin_available": client.is_some(),
+        "setup_command_allowed": allowed,
+        "setup_client": client.as_ref().map(|(_, source, saved)| json!({
+            "source": source.as_str(),
+            "tenant_id": saved.as_ref().map(|saved| saved.tenant_id.as_str()),
+        })),
         "active_run": active_run,
         "last_run": last_run,
     }))
+}
+
+/// Where the setup client id in use comes from (D103).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetupClientSource {
+    /// `SHARECRAFT_GRAPH_SETUP_CLIENT_ID` names it.
+    Environment,
+    /// The `graph_setup_client` setting a setup command saved.
+    Saved,
+    /// [`DEFAULT_SETUP_CLIENT_ID`].
+    BuiltIn,
+}
+
+impl SetupClientSource {
+    /// The word the settings answer uses.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SetupClientSource::Environment => "environment",
+            SetupClientSource::Saved => "saved",
+            SetupClientSource::BuiltIn => "built_in",
+        }
+    }
+}
+
+/// The setup client in use: its id, where it came from, and the saved setting when that is it.
+pub(crate) type SetupClientChoice = (String, SetupClientSource, Option<SetupClient>);
+
+/// D103 without the database: the environment's GUID wins, `off` hides everything, else the saved
+/// setting, else the built-in id.
+pub(crate) fn choose_setup_client(
+    setting: &SetupClientSetting,
+    saved: Option<SetupClient>,
+    built_in: Option<&str>,
+) -> Option<SetupClientChoice> {
+    match setting {
+        SetupClientSetting::Fixed(id) => Some((id.clone(), SetupClientSource::Environment, None)),
+        SetupClientSetting::Off => None,
+        SetupClientSetting::Unset => match saved {
+            Some(saved) => Some((
+                saved.client_id.clone(),
+                SetupClientSource::Saved,
+                Some(saved),
+            )),
+            None => built_in.map(|id| (id.to_owned(), SetupClientSource::BuiltIn, None)),
+        },
+    }
+}
+
+/// The setup client to use now, read on every call so a saved id needs no restart (D103).
+/// `None` when the sign-in is not available.
+pub(crate) async fn setup_client(state: &AppState) -> Result<Option<SetupClientChoice>, ApiError> {
+    let setting = &state.config().graph_setup_client;
+    let saved = match setting {
+        SetupClientSetting::Unset => state
+            .db()
+            .saved_setup_client()
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?,
+        _ => None,
+    };
+    Ok(choose_setup_client(setting, saved, DEFAULT_SETUP_CLIENT_ID))
+}
+
+/// Whether a setup command may be made: only while the environment says nothing (D104).
+pub(crate) fn setup_command_allowed(state: &AppState) -> bool {
+    command_allowed_by(&state.config().graph_setup_client)
+}
+
+fn command_allowed_by(setting: &SetupClientSetting) -> bool {
+    matches!(setting, SetupClientSetting::Unset)
 }
 
 /// `POST /api/settings/microsoft365/tenants/{id}/check`: asks for the app's own token again, as
@@ -2334,6 +2440,62 @@ pub(crate) async fn check_connection(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    const ENV_ID: &str = "3a5b1c2d-0000-4000-8000-1234567890ab";
+    const BUILT_IN: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn saved() -> SetupClient {
+        SetupClient {
+            client_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+            tenant_id: "33333333-3333-4333-8333-333333333333".to_owned(),
+            registered_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[test]
+    fn env_guid_wins_over_saved() {
+        let chosen = choose_setup_client(
+            &SetupClientSetting::Fixed(ENV_ID.to_owned()),
+            Some(saved()),
+            Some(BUILT_IN),
+        )
+        .unwrap();
+        assert_eq!(chosen.0, ENV_ID);
+        assert_eq!(chosen.1, SetupClientSource::Environment);
+    }
+
+    #[test]
+    fn env_off_hides_even_when_saved() {
+        assert!(
+            choose_setup_client(&SetupClientSetting::Off, Some(saved()), Some(BUILT_IN)).is_none()
+        );
+    }
+
+    #[test]
+    fn saved_is_used_when_env_unset() {
+        let chosen =
+            choose_setup_client(&SetupClientSetting::Unset, Some(saved()), Some(BUILT_IN)).unwrap();
+        assert_eq!(chosen.0, saved().client_id);
+        assert_eq!(chosen.1, SetupClientSource::Saved);
+        assert!(chosen.2.is_some());
+    }
+
+    #[test]
+    fn built_in_used_when_nothing_saved() {
+        let chosen = choose_setup_client(&SetupClientSetting::Unset, None, Some(BUILT_IN)).unwrap();
+        assert_eq!(chosen.0, BUILT_IN);
+        assert_eq!(chosen.1, SetupClientSource::BuiltIn);
+        assert!(choose_setup_client(&SetupClientSetting::Unset, None, None).is_none());
+    }
+
+    #[test]
+    fn command_allowed_only_when_env_unset() {
+        assert!(command_allowed_by(&SetupClientSetting::Unset));
+        assert!(!command_allowed_by(&SetupClientSetting::Off));
+        assert!(!command_allowed_by(&SetupClientSetting::Fixed(
+            ENV_ID.to_owned()
+        )));
+    }
 
     #[test]
     fn every_sign_in_failure_has_the_same_word_here() {

@@ -76,7 +76,8 @@ impl Env {
         let bases = GraphBases::loopback(&fake.graph_base(), &fake.graph_base()).unwrap();
         let server = spawn_server_config_without_workers(|config| {
             config.graph_test_bases = Some(bases);
-            config.graph_setup_client = Some(SETUP_CLIENT.to_owned());
+            config.graph_setup_client =
+                server::config::SetupClientSetting::Fixed(SETUP_CLIENT.to_owned());
         })
         .await;
         let admin = server.admin("Graph admin").await;
