@@ -995,6 +995,13 @@ fn sp_by_app_id(st: &mut State, who: &Delegated, app_id: &str) -> Response {
                         "isEnabled": true,
                     },
                 ],
+                // Delegated permissions, for scripts/register-sharecraft-setup.ps1. Made-up ids.
+                "oauth2PermissionScopes": [
+                    {"id": "0e1d2c3b-0000-4000-8000-000000000001", "value": "openid", "type": "User", "isEnabled": true},
+                    {"id": "0e1d2c3b-0000-4000-8000-000000000002", "value": "Application.ReadWrite.All", "type": "Admin", "isEnabled": true},
+                    {"id": "0e1d2c3b-0000-4000-8000-000000000003", "value": "AppRoleAssignment.ReadWrite.All", "type": "Admin", "isEnabled": true},
+                    {"id": "0e1d2c3b-0000-4000-8000-000000000004", "value": "Sites.FullControl.All", "type": "Admin", "isEnabled": true},
+                ],
             }),
         );
     }
