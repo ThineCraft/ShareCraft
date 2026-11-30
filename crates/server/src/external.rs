@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use collab_core::ids::{DocId, NodeId};
 use records::{
-    ExternalItem, GraphKind, GraphState, GraphTag, NewEvent, ScanState, SharePath, SourceKind,
-    SourceMode, Unavailable, approved_root, external_tag, graph_tag, graph_tag_parts, object_tag,
+    ExternalItem, GraphKind, GraphState, GraphTag, NewEvent, ScanState, SharePath,
+    SharePointVersion, SourceKind, SourceMode, Unavailable, approved_root, external_tag, graph_tag,
+    graph_tag_parts, object_tag,
 };
 use revisions::{BlobError, BlobRef};
 use serde_json::json;
@@ -17,7 +18,7 @@ use time::OffsetDateTime;
 
 use crate::AppState;
 use crate::blobs::{Blobs, CacheEviction, ChannelReader, Held};
-use crate::graph::{Download, Graph, GraphError};
+use crate::graph::{Download, Graph, GraphError, GraphVersion};
 use crate::quickxor::QuickXor;
 use crate::s3::{S3Error, S3Target, StoreFailure};
 use crate::share::{Flight, FsKind, FsStat, ShareFs};
@@ -893,6 +894,240 @@ pub(crate) async fn download_seen(
     let held = download_checked(state, graph, &item, url, &mut stale).await;
     drop(permit);
     held
+}
+
+/// The refusals a SharePoint file's History and its versions answer before Graph is asked: a
+/// file noted as gone, refused or flagged, or no longer let through by the library's table.
+async fn version_place(
+    state: &AppState,
+    node: NodeId,
+) -> Result<(ExternalItem, GraphPlace), ExternalError> {
+    let item = current_item(state, node).await?;
+    if item.kind != SourceKind::SharePoint {
+        return Err(ExternalError::Gone);
+    }
+    match item.unavailable {
+        Some(Unavailable::Gone) => return Err(ExternalError::Gone),
+        Some(Unavailable::Denied) => return Err(ExternalError::Denied),
+        Some(Unavailable::Flagged) => return Err(ExternalError::Flagged),
+        _ => {}
+    }
+    let place = graph_place(state, &item).await?;
+    graph_row_refusal(state, &item, &place.state).await?;
+    // SharePoint is asked even when a read found it offline a moment ago: History and its
+    // versions are opened by a person, and one request says whether it is back.
+    Ok((item, place))
+}
+
+/// What a failed request for a file's versions means.
+fn version_refusal(state: &AppState, item: &ExternalItem, error: &GraphError) -> ExternalError {
+    match error {
+        GraphError::Throttled { .. } | GraphError::Offline => {
+            state.shares().mark_offline(item.library, OFFLINE_FOR);
+            ExternalError::Offline
+        }
+        // The sign-in is refused: the listing finds that too and marks the library.
+        GraphError::Unauthorized => {
+            state.sources().wake(item.library);
+            ExternalError::Offline
+        }
+        GraphError::NotFound => ExternalError::Gone,
+        GraphError::Forbidden => ExternalError::Denied,
+        GraphError::Locked => ExternalError::Locked,
+        GraphError::Resync
+        | GraphError::Conflict
+        | GraphError::NameTaken
+        | GraphError::BadName
+        | GraphError::TooLarge
+        | GraphError::Failed(_) => {
+            eprintln!("sharecraft-server: a SharePoint version request failed: {error}");
+            ExternalError::Failed
+        }
+    }
+}
+
+/// SharePoint's versions of the file `node` (History, design section 9), asked of Graph now,
+/// newest first. A file SharePoint does not have yet (a new file whose change waits) has none.
+///
+/// # Errors
+/// `Offline` while SharePoint cannot be reached; as a read for a file that is gone, refused or
+/// flagged.
+pub(crate) async fn list_versions(
+    state: &AppState,
+    node: NodeId,
+) -> Result<Vec<GraphVersion>, ExternalError> {
+    let (item, place) = version_place(state, node).await?;
+    let Some(remote_id) = item.remote_id.clone() else {
+        return Ok(Vec::new());
+    };
+    let asked = state
+        .graphs()
+        .with_rebuild(state, place.tenant, Arc::clone(&place.graph), |graph| {
+            let (drive, id) = (place.drive.clone(), remote_id.clone());
+            async move { graph.versions(&drive, &id).await }
+        })
+        .await;
+    asked
+        .map(|(_, versions)| versions)
+        .map_err(|error| version_refusal(state, &item, &error))
+}
+
+/// The bytes of `v`, a version of the file `node` ShareCraft does not hold: downloaded from
+/// SharePoint (`/versions/{id}/content`) in its turn with the other reads, exactly the version's
+/// size (Graph's version list gives no QuickXorHash; bytes held before must match their
+/// SHA-256), pinned in the cache and scanned. In a read-and-write library the version is kept
+/// (`opened`), held like any other kept version; in a read-only one nothing is recorded.
+///
+/// # Errors
+/// `Gone` for a version SharePoint does not name; `Offline` while it cannot be reached;
+/// `TooLarge` past the largest file; `Held` while the scanner holds it; as a read otherwise.
+pub(crate) async fn fetch_version(
+    state: &AppState,
+    node: NodeId,
+    v: &SharePointVersion,
+) -> Result<Ready, ExternalError> {
+    let (item, place) = version_place(state, node).await?;
+    let remote_id = item.remote_id.clone().ok_or(ExternalError::Gone)?;
+    let version = v.graph_version.clone().ok_or(ExternalError::Gone)?;
+    let read_write = state
+        .db()
+        .source_of(item.library)
+        .await
+        .map_err(database_failed)?
+        .is_some_and(|(config, _)| config.mode == SourceMode::ReadWrite);
+    let cache_max = cache_max_bytes(state).await?;
+    if v.size > state.config().max_file_bytes || (!read_write && v.size > cache_max / 2) {
+        return Err(ExternalError::TooLarge);
+    }
+    let permit = state
+        .shares()
+        .read_turn()
+        .await
+        .ok_or(ExternalError::Busy)?;
+    let opened = state
+        .graphs()
+        .with_rebuild(state, place.tenant, Arc::clone(&place.graph), |graph| {
+            let (drive, id, version) = (place.drive.clone(), remote_id.clone(), version.clone());
+            async move { graph.open_version(&drive, &id, &version).await }
+        })
+        .await;
+    let download = match opened {
+        Ok((_, download)) => download,
+        Err(error) => {
+            drop(permit);
+            return Err(version_refusal(state, &item, &error));
+        }
+    };
+    let quick = Arc::new(Mutex::new(QuickXor::new()));
+    let stored = store_download(state.blobs(), download, v.size, quick).await;
+    drop(permit);
+    let held = match stored {
+        Ok(held) => held,
+        Err(DownloadFailure::Broken) => {
+            state.shares().mark_offline(item.library, OFFLINE_FOR);
+            return Err(ExternalError::Offline);
+        }
+        Err(DownloadFailure::Torn) => return Err(ExternalError::Failed),
+        Err(DownloadFailure::Store(error)) => return Err(blob_failed(error)),
+    };
+    let blob = held.blob();
+    if blob.size != v.size || v.sha256.is_some_and(|sha256| sha256 != blob.sha256) {
+        eprintln!(
+            "sharecraft-server: a SharePoint version of node {} did not match what was known of it",
+            node.0
+        );
+        discard(state, held).await;
+        return Err(ExternalError::Failed);
+    }
+    let now = OffsetDateTime::now_utc();
+    state
+        .db()
+        .pin_cached(&blob, now)
+        .await
+        .map_err(database_failed)?;
+    state.blobs().claimed().notify_one();
+    if read_write {
+        state
+            .db()
+            .hold_version(v.id, &blob, now)
+            .await
+            .map_err(database_failed)?;
+    }
+    if let Err(error) = scan_gate(state, &blob.sha256).await {
+        drop(held);
+        let _ = evict(state).await;
+        return Err(error);
+    }
+    let _ = evict(state).await;
+    Ok(Ready {
+        blob,
+        held,
+        revision: v.revision.clone(),
+    })
+}
+
+/// The bytes of `v`, a version of the SharePoint file `node`, for History's Open and Restore:
+/// the held bytes when ShareCraft has them (the version's own, or the file's current bytes when
+/// `v` is the version the file is now), through the scan gate; otherwise fetched
+/// ([`fetch_version`]). A version a read-and-write library records that is the file's current
+/// one is marked as held by those bytes.
+///
+/// # Errors
+/// As [`fetch_version`]; `Held` while the scanner holds held bytes.
+pub(crate) async fn version_bytes(
+    state: &AppState,
+    node: NodeId,
+    v: &SharePointVersion,
+) -> Result<Ready, ExternalError> {
+    let item = current_item(state, node).await?;
+    let current = (item.size == v.size && v.modified_ns == Some(item.mtime_ns))
+        .then_some(item.sha256)
+        .flatten();
+    let mut held_bytes = None;
+    for (sha256, own) in [(v.sha256, true), (current, false)] {
+        let Some(sha256) = sha256 else { continue };
+        let blob = BlobRef {
+            sha256,
+            size: v.size,
+        };
+        if let Some(held) = state.blobs().hold_stored(blob).await {
+            held_bytes = Some((blob, held, own));
+            break;
+        }
+    }
+    let Some((blob, held, own)) = held_bytes else {
+        return fetch_version(state, node, v).await;
+    };
+    let now = OffsetDateTime::now_utc();
+    state
+        .db()
+        .pin_cached(&blob, now)
+        .await
+        .map_err(database_failed)?;
+    if !own && v.id != uuid::Uuid::nil() {
+        let read_write = state
+            .db()
+            .source_of(item.library)
+            .await
+            .map_err(database_failed)?
+            .is_some_and(|(config, _)| config.mode == SourceMode::ReadWrite);
+        if read_write {
+            state
+                .db()
+                .hold_version(v.id, &blob, now)
+                .await
+                .map_err(database_failed)?;
+        }
+    }
+    if let Err(error) = scan_gate(state, &blob.sha256).await {
+        drop(held);
+        return Err(error);
+    }
+    Ok(Ready {
+        blob,
+        held,
+        revision: v.revision.clone(),
+    })
 }
 
 /// Downloads `item` from `url` into the content store, checked against the size and the

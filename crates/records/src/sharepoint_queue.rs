@@ -1241,7 +1241,8 @@ impl Db {
     }
 
     /// Records that the version `id` now has its bytes, `blob`, which the caller stored; they
-    /// are pinned in the cache (their `blobs` row is created if absent), in one transaction.
+    /// are pinned in the cache (their `blobs` row is created if absent), in one transaction. A
+    /// version recorded as listed becomes `opened`: someone opened it, and it is kept.
     pub async fn hold_version(
         &self,
         id: Uuid,
@@ -1251,11 +1252,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         upsert_blob(&mut tx, blob).await?;
         pin_row(&mut tx, blob, now).await?;
-        sqlx::query("update sharepoint_versions set sha256 = $2 where id = $1")
-            .bind(id)
-            .bind(blob.hex())
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "update sharepoint_versions set sha256 = $2, \
+                 reason = case when reason = 'listed' then 'opened' else reason end \
+             where id = $1",
+        )
+        .bind(id)
+        .bind(blob.hex())
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }

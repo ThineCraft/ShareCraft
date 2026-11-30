@@ -188,6 +188,9 @@ struct ExternalDetail {
     /// For a file of a read-and-write SharePoint library with changes queued for SharePoint.
     #[serde(flatten)]
     queued: Option<QueuedMark>,
+    /// `true` for a SharePoint file: it has a History (`GET /api/docs/{id}/history`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<bool>,
 }
 
 /// Where the changes of a SharePoint file queued for SharePoint stand.
@@ -434,8 +437,10 @@ pub(crate) async fn open(
             checked_out_by: None,
             sharepoint_url: None,
             queued,
+            history: None,
         }),
         (external, _) => external.map(|item| ExternalDetail {
+            history: (item.kind == records::SourceKind::SharePoint).then_some(true),
             queued,
             checked_out_by,
             sharepoint_url,

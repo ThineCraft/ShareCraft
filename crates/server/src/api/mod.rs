@@ -12,6 +12,7 @@ mod docs;
 mod explorer;
 pub(crate) mod graph_signin;
 mod groups;
+pub(crate) mod history;
 mod libraries;
 mod links;
 mod looks;
@@ -74,6 +75,9 @@ const SOURCE_ITEM_NOT_HELD: &str =
 /// The `message` of `409 sharepoint_room_open`.
 const SHAREPOINT_ROOM_OPEN: &str =
     "Someone is editing a file in this library. Try again when they have closed it.";
+
+/// The `message` of `409 sharepoint_room_open` for one file (History's restore).
+const SHAREPOINT_FILE_OPEN: &str = "This file is open for editing, or was a moment ago. Try again in a minute, once it has closed.";
 
 /// The `message` of `409 source_item_saving`.
 const SOURCE_ITEM_SAVING: &str = "This is still being saved to the storage. Try again when saving has finished, or discard the save that failed.";
@@ -352,6 +356,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/uploads/{id}/finish", post(uploads::finish))
         .route("/docs/{id}", get(docs::open))
         .route("/docs/{id}/live-base", get(content::live_base))
+        .route("/docs/{id}/history", get(history::history))
+        .route("/docs/{id}/history/restore", post(history::restore))
         .route(
             "/docs/{id}/content",
             get(content::download).put(content::save),
@@ -565,6 +571,9 @@ pub(crate) enum ApiError {
     /// 409: a read-and-write SharePoint library is not switched to read-only while a live room
     /// on a file in it is open: its checkpoints would be refused from then on.
     SharePointRoomOpen,
+    /// 409 `sharepoint_room_open`, said of one file: History's restore waits while a room on the
+    /// file is open: it holds the old bytes, and its next save would go on top of the restore.
+    SharePointFileOpen,
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -853,6 +862,7 @@ impl ApiError {
             }
             ApiError::SourceItemNotHeld => (StatusCode::CONFLICT, "source_item_not_held"),
             ApiError::SharePointRoomOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
+            ApiError::SharePointFileOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
@@ -1262,6 +1272,9 @@ impl IntoResponse for ApiError {
             }
             ApiError::SharePointRoomOpen => {
                 json!({ "error": code, "message": SHAREPOINT_ROOM_OPEN })
+            }
+            ApiError::SharePointFileOpen => {
+                json!({ "error": code, "message": SHAREPOINT_FILE_OPEN })
             }
             ApiError::SourceTooLargeToMove => {
                 json!({ "error": code, "message": SOURCE_TOO_LARGE_TO_MOVE })

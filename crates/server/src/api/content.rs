@@ -391,11 +391,24 @@ pub(crate) async fn download(
         Some(text) => {
             // Text that is not a revision id names nothing.
             let revision = RevisionId::from_str(&text).map_err(|_| ApiError::NotFound)?;
+            // Git first (a live room loads its base from there), then a SharePoint version
+            // History names, then the current revision, then a read-only library's version
+            // SharePoint lists now.
             match blocking(&state, move |store| store.load_at(doc, &revision)).await? {
                 Some(stored) => Current::Stored(stored),
-                None => match current_content(&state, doc).await? {
-                    Current::External(ready) if ready.revision == text => Current::External(ready),
-                    _ => return Err(ApiError::NotFound),
+                None => match super::history::version_content(&state, doc, &text).await? {
+                    Some(ready) => Current::External(ready),
+                    None => match current_content(&state, doc).await? {
+                        Current::External(ready) if ready.revision == text => {
+                            Current::External(ready)
+                        }
+                        _ => match super::history::listed_version_content(&state, doc, &text)
+                            .await?
+                        {
+                            Some(ready) => Current::External(ready),
+                            None => return Err(ApiError::NotFound),
+                        },
+                    },
                 },
             }
         }

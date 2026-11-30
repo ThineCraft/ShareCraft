@@ -36,7 +36,7 @@ use crate::api::content::external_error;
 use crate::blobs::write_claimed;
 use crate::checkpoint::WriteError;
 use crate::external::materialise;
-use crate::source_write::{StageRequest, stage};
+use crate::source_write::{StageError, StageRequest, stage};
 
 /// The author an outside SharePoint version is committed to Git under.
 const SHAREPOINT_AUTHOR: &str = "sharepoint";
@@ -408,6 +408,90 @@ async fn adopt_locked(state: &AppState, doc: DocId) -> Result<(), String> {
         return Ok(());
     }
     bring_in_step(state, doc, &held, true).await
+}
+
+/// History's restore (design section 9): `blob`, the bytes of an older version of `doc` (a file of
+/// the read-and-write SharePoint library `library`), restored by `by`, is queued as a new save,
+/// flushed so it goes as soon as the library takes it. Answers the file's new revision.
+///
+/// Under the lock that keeps Git and the queue in step:
+/// - refused while a live room on the file is open: the room's next checkpoint would go on top
+///   of the restored bytes, and its stage would replace the restore in the queue;
+/// - for a file a live room has kept a history of, the bytes are first committed on top of Git,
+///   credited to `by`. Restored bytes are usually bytes of the room's own history, which
+///   [`align_base`] would otherwise take for a missed stage and queue Git's current bytes over.
+///   Committed first, a failed stage leaves Git ahead of the queue, which the next open, check
+///   or emptying of a room queues again.
+///
+/// # Errors
+/// `409 sharepoint_room_open` while a room on the file is open; `409 source_write_blocked`, `413` and
+/// `503` as a save's stage is refused.
+pub(crate) async fn restore_version(
+    state: &AppState,
+    doc: DocId,
+    library: NodeId,
+    blob: BlobRef,
+    by: UserId,
+) -> Result<String, ApiError> {
+    let node = NodeId(doc.0);
+    let unavailable = |e: String| ApiError::unavailable(&e);
+    let _aligned = state.live_aligns().lock().await;
+    // Any open room, live or not, holds the file's old bytes, and its next save would
+    // conflict with the restored ones; restore waits until the room has closed.
+    if state.rooms().open_documents().contains(&doc) {
+        return Err(ApiError::SharePointFileOpen);
+    }
+    if let Some((_, current)) = git_current(state, doc).await.map_err(unavailable)?
+        && current.map(|c| c.sha256) != Some(blob.sha256)
+    {
+        let held = Held {
+            blob,
+            by: Some(by),
+            item: None,
+        };
+        commit_on_top(state, doc, &held)
+            .await
+            .map_err(unavailable)?;
+    }
+    let db = state.db();
+    let pending = db
+        .pending_write(node)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let item = db
+        .external_item(node)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let path = match (&pending, &item) {
+        (Some(pending), _) => pending.path.clone(),
+        (None, Some(item)) => item.repository_path.clone(),
+        (None, None) => return Err(ApiError::NotFound),
+    };
+    // The tag the restore is made on, as a live room's stage names it: none for an item
+    // SharePoint changed that ShareCraft has not fetched, so the queue keeps that version first.
+    let base_tag = item
+        .as_ref()
+        .filter(|item| pending.is_some() || item.sha256.is_some())
+        .map(|item| item.tag.clone());
+    stage(
+        state,
+        &StageRequest {
+            library,
+            node,
+            path: &path,
+            blob,
+            base_tag: base_tag.as_deref(),
+            seen_revision: None,
+            by,
+            flush: true,
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        StageError::Blocked => ApiError::SourceWriteBlocked,
+        StageError::TooLarge => ApiError::TooLarge,
+        StageError::Failed => ApiError::Unavailable,
+    })
 }
 
 /// How a live room of a read-and-write SharePoint file queues its saves: each checkpoint (and

@@ -437,6 +437,8 @@ const ROUTES: &[(&str, Decision)] = &[
     ("GET /api/docs/{id}", Read),
     ("GET /api/docs/{id}/content", Read),
     ("GET /api/docs/{id}/live-base", Read),
+    ("GET /api/docs/{id}/history", Read),
+    ("POST /api/docs/{id}/history/restore", Guarded),
     ("PUT /api/docs/{id}/content", Guarded),
     ("PUT /api/docs/{id}/live-checkpoint", Guarded),
     ("POST /api/docs/{id}/live-checkpoint/hash", Guarded),
@@ -721,7 +723,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 182, "the number of registered routes changed");
+    assert_eq!(routes.len(), 184, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();
@@ -791,6 +793,7 @@ enum Act {
     BulkDelete,
     BulkRestore,
     FromTemplate,
+    HistoryRestore,
     Save,
     LiveCheckpoint,
     LiveHash,
@@ -814,13 +817,16 @@ use S3rw::{Refused, Succeeds};
 
 /// A row: the request, the route it goes to, its status in an ordinary library, and its
 /// decisions in a read-and-write S3 library and in a read-and-write SharePoint library (the
-/// same two answers: `Succeeds` queues the change for SharePoint).
+/// same two answers: `Succeeds` queues the change for SharePoint). `sp_ok` is the status a
+/// `Succeeds` row answers in a read-and-write SharePoint library: `ok` for every row but one
+/// that only a SharePoint file has (History's restore, `404` elsewhere).
 struct Row {
     act: Act,
     route: &'static str,
     ok: u16,
     s3rw: Option<S3rw>,
     sprw: Option<S3rw>,
+    sp_ok: u16,
 }
 
 const fn row(act: Act, route: &'static str, ok: u16, s3rw: S3rw, sprw: S3rw) -> Row {
@@ -830,6 +836,7 @@ const fn row(act: Act, route: &'static str, ok: u16, s3rw: S3rw, sprw: S3rw) -> 
         ok,
         s3rw: Some(s3rw),
         sprw: Some(sprw),
+        sp_ok: ok,
     }
 }
 
@@ -1000,6 +1007,18 @@ const ROWS: &[Row] = &[
         Succeeds,
         Succeeds,
     ),
+    // History is SharePoint's alone: anywhere else there is no such version (404, also in a
+    // read-and-write S3 library, which answers as an ordinary one). In a read-and-write
+    // SharePoint library the version of sheet.xlsx the save above replaced is restored:
+    // queued as a new save (200).
+    Row {
+        act: Act::HistoryRestore,
+        route: "POST /api/docs/{id}/history/restore",
+        ok: 404,
+        s3rw: Some(Succeeds),
+        sprw: Some(Succeeds),
+        sp_ok: 200,
+    },
     // In an ordinary library, and in a read-and-write SharePoint library (whose GridCraft files
     // co-author live), these reach the live room's ticket check: the file has no live room
     // here, so no ticket can be held (403). Any other connected library refuses them first; a
@@ -1142,6 +1161,8 @@ impl Env {
         let server = spawn_server_config(|c| {
             c.github_api = origin;
             c.graph_test_bases = Some(bases);
+            // History's restore waits for a save's room to close.
+            c.room_grace = common::SHORT_GRACE;
         })
         .await;
         let admin = server.admin("Ada Admin").await;
@@ -1824,6 +1845,7 @@ impl Env {
                 format!("/api/libraries/{}/from-template", fx.library),
                 json!({ "template": self.template, "parent": fx.docs }),
             ),
+            Act::HistoryRestore => return self.restore_version(fx, user).await,
             Act::Save => return self.save(fx, user).await,
             Act::LiveCheckpoint => (
                 Method::PUT,
@@ -1867,6 +1889,47 @@ impl Env {
         };
         let body = (!body.is_null()).then_some(body);
         self.call(user, method, &path, body).await
+    }
+
+    /// A restore of a version of `sheet.xlsx` through History, by `user`: the oldest version
+    /// History offers to restore, or (where History has none) a made-up one.
+    async fn restore_version(&self, fx: &Fixture, user: &TestUser) -> (StatusCode, Value) {
+        let doc = fx.item("sheet.xlsx");
+        let (status, history) = self
+            .call(user, Method::GET, &format!("/api/docs/{doc}/history"), None)
+            .await;
+        let revision = if status == StatusCode::OK {
+            history["versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|row| row["can_restore"] == true)
+                .and_then(|row| row["revision"].as_str())
+                .unwrap_or_else(|| panic!("nothing to restore: {history}"))
+                .to_owned()
+        } else {
+            "ab".repeat(20)
+        };
+        // A restore waits while the file's room is open; an earlier row's editor leaves one
+        // open for its grace, so try again until it has closed.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let answer = self
+                .call(
+                    user,
+                    Method::POST,
+                    &format!("/api/docs/{doc}/history/restore"),
+                    Some(json!({ "revision": revision })),
+                )
+                .await;
+            let open =
+                answer.0 == StatusCode::CONFLICT && answer.1["error"] == "sharepoint_room_open";
+            if !open || tokio::time::Instant::now() > deadline {
+                return answer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 
     /// A save of `sheet.xlsx` through `PUT /api/docs/{id}/content`, by `user` from an editor
@@ -2254,7 +2317,8 @@ async fn every_guarded_route_follows_its_s3_read_write_decision() {
 /// The table against a read-and-write SharePoint library, for its owner and for an
 /// administrator: a `Refused` row answers its code, and a `Succeeds` row answers as in an
 /// ordinary library, its change queued for SharePoint. Once the queue is sent, SharePoint holds
-/// the uploads, the replaced file and the save, and nothing else changed there.
+/// the uploads, the replaced file and the save with History's restore after it, and nothing else
+/// changed there.
 #[tokio::test]
 async fn every_write_route_in_a_read_write_sharepoint_library() {
     let env = Env::new().await;
@@ -2280,7 +2344,7 @@ async fn every_write_route_in_a_read_write_sharepoint_library() {
             let (status, body) = env.perform(&fx, user, row.act).await;
             let code = match row.sprw.unwrap() {
                 Succeeds => {
-                    assert_eq!(status.as_u16(), row.ok, "{:?} as {who}: {body}", row.act);
+                    assert_eq!(status.as_u16(), row.sp_ok, "{:?} as {who}: {body}", row.act);
                     continue;
                 }
                 Refused(code) => code,
@@ -2363,7 +2427,8 @@ async fn every_write_route_in_a_read_write_sharepoint_library() {
         env.graph_id(&format!("papers/New folder {}", user.id.0));
     }
     assert_eq!(content("papers/replace-me.txt"), b"new bytes");
-    assert_eq!(content("papers/sheet.xlsx"), b"new sheet");
+    // History's restore came after each save: SharePoint has the version the saves replaced.
+    assert_eq!(content("papers/sheet.xlsx"), bytes_of("sheet.xlsx"));
     assert_eq!(content("papers/renamed.txt"), bytes_of("rename-me.txt"));
     assert_eq!(content("other/move-me.txt"), bytes_of("move-me.txt"));
     assert_eq!(content("other/bulk-move.txt"), bytes_of("bulk-move.txt"));

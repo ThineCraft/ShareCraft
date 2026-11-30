@@ -29,6 +29,7 @@ import {
   messageFor,
   offerRequest,
   pageFor,
+  previewKindOf,
   removedMessage,
   requireMe,
   startPalette,
@@ -41,6 +42,7 @@ import {
 import { forgetOpened, rememberOpened } from './start.js';
 import { fileWaitingText, sharePointFileNote } from './sharepoint.js';
 import { activityPanel } from './activity.js';
+import { historyPanel, historyRows, restoreVersion, versionBar, versionId } from './history.js';
 import { downloadNote, liveLook, liveStatus, setupEditorFrame } from './editor-frame.js';
 import { connectLive, liveNotice, onlyEditor, pickBanner, shownBanner, trackUnsaved, warnOnLeave } from './live-host.js';
 import { createViewer } from './file-viewer.js';
@@ -138,6 +140,10 @@ let bannerTimer = 0;        // the banner's text, written after its role changed
 let liveSavedSince = false; // a version was stored after the document answer was read
 let liveBanner = null;      // the live session's one banner (live-host.js pickBanner)
 let viewGen = 0;            // counts the files shown in the viewer; older answers are dropped
+// A version from the file's History (`?version=`), shown read-only with no session: '' for the
+// file as it is now.
+const versionRevision = versionId(location.search);
+let versionRow = null;      // that version as History lists it, once read
 const previewUrl = () => `/api/docs/${seg(docId)}/preview`;
 
 // An answer that comes back after the page moved on to another file (or was removed) is dropped.
@@ -169,6 +175,25 @@ chrome = setupEditorFrame(frameBox, {
   onActivity: ({ opener }) => {
     if (removed || !doc) return;
     activityPanel().open({ id: docId, name: doc.name, me, opener });
+  },
+  // A SharePoint file's versions. A page in the file's live room restores from the version's
+  // own page: the server waits for the room to close first.
+  hasHistory: () => !removed && doc?.external?.history === true,
+  onHistory: ({ opener }) => {
+    if (removed || !doc) return;
+    historyPanel().open({
+      doc: { id: docId, name: doc.name, editor: doc.editor },
+      opener,
+      restoreHere: !liveMode,
+      onRestored: () => {
+        if (versionRevision) {
+          location.assign(currentPage());
+          return;
+        }
+        setNotice({ kind: 'newer', text: NEWER, actions: ['reload'] });
+        readWrites();
+      },
+    });
   },
   onRenamed: (node) => {
     if (removed || !doc) return;
@@ -220,6 +245,10 @@ async function main() {
   chrome.setNodeId(docId);
   await showPlace();
   rememberOpened(me.id, { id: docId, name: doc.name, editor: doc.editor, site: path?.[0]?.name ?? '' });
+  if (versionRevision) {
+    await openVersion();
+    return;
+  }
   knownRevision = doc.revision ?? null;
   showDetail();
   setRole(doc.access);
@@ -672,6 +701,88 @@ async function openEditor() {
     return;
   }
   openSocket();
+}
+
+// ---- a version from History, read-only ----
+
+// The file page of the file as it is now.
+function currentPage() {
+  return `/file.html?doc=${seg(docId)}`;
+}
+
+/**
+ * Shows the version `versionRevision` read-only, with no session: WordCraft and GridCraft load
+ * it in the editor, whose saves are kept from the server; other types show their normal preview
+ * of it; anything else offers it as a download. A bar says which version it is, with Restore for
+ * those who may restore it and a way back to the file as it is now.
+ */
+async function openVersion() {
+  knownRevision = versionRevision;
+  showDetail();
+  chrome.setRenamable(false);
+  setRole(doc.access);
+  showDownload();
+  const history = await api('GET', `/docs/${seg(docId)}/history`);
+  if (removed) return;
+  const versions = history.ok && Array.isArray(history.data?.versions) ? history.data.versions : [];
+  versionRow = versions.find((version) => version?.revision === versionRevision) ?? null;
+  const row = history.ok ? historyRows(history.data).find((one) => one.revision === versionRevision) : null;
+  notice = {
+    kind: 'version',
+    role: 'status',
+    text: versionBar(versionRow),
+    actions: row?.canRestore ? ['restore', 'current'] : ['current'],
+  };
+  frameBox.dataset.state = 'view';
+  chrome.setStatus({ tone: 'view' });
+  const gen = viewGen;
+  if (doc.editor !== 'other' && Object.hasOwn(BRIDGES, doc.editor)) {
+    const editors = await api('GET', '/editors');
+    if (removed) return;
+    if (editors.ok && editors.data.some((editor) => editor.id === doc.editor)) {
+      statusPill.hidden = false;
+      render();
+      loadEditor();
+      return;
+    }
+  }
+  statusPill.hidden = true;
+  render();
+  const kind = previewKindOf(doc.name);
+  if (!kind) return showNoPreview();
+  if (kind === 'text') return showVersionText(gen);
+  const url = contentUrl(versionRevision);
+  const failed = () => {
+    if (!stale(gen)) showNoPreview(messageFor('unavailable'));
+  };
+  if (kind === 'image') viewer.showImage({ url, name: doc.name, onError: failed });
+  else viewer.showMedia(kind, { url, name: doc.name, onError: failed });
+}
+
+// A text version, fetched and put in as text.
+async function showVersionText(gen) {
+  const result = await fetchContent(versionRevision);
+  if (stale(gen)) return;
+  if (!result.ok) {
+    const refused = openRefusedText(result.status, result.data);
+    return showNoPreview(refused || messageFor(result.error));
+  }
+  const bytes = result.bytes ?? new Uint8Array();
+  const text = new TextDecoder().decode(bytes.subarray(0, 1024 * 1024));
+  viewer.showText({ text, cut: bytes.length >= 1024 * 1024, name: doc.name });
+}
+
+// Restores the version shown, then opens the file as it is now; a refusal says why on the bar.
+async function restoreShownVersion(button) {
+  button.disabled = true;
+  const answer = await restoreVersion(docId, versionRevision);
+  if (removed) return;
+  if (answer.ok) {
+    location.assign(currentPage());
+    return;
+  }
+  button.disabled = false;
+  setNotice({ ...notice, text: `${versionBar(versionRow)} ${answer.text}` });
 }
 
 // ---- document ----
@@ -1479,6 +1590,12 @@ function setBanner(next) {
 function actionControl(kind, shown) {
   if (kind === 'download') {
     return h('a', { class: 'button plain', href: contentUrl(knownRevision), download: '' }, 'Download');
+  }
+  if (kind === 'current') return h('a', { class: 'button plain', href: currentPage() }, 'Open current');
+  if (kind === 'restore') {
+    const button = h('button', { type: 'button', class: 'plain' }, 'Restore');
+    button.addEventListener('click', () => restoreShownVersion(button));
+    return button;
   }
   const [label, run] = {
     retry: ['Try again', () => queue.retry()],

@@ -168,11 +168,12 @@ function writeFocus(on) {
  * Wires the slim bar of an editor page. `frame` is the `.frame` element. Options:
  * `details()` answers the facts for the Details dialog (`[{ label, value }]`), `onRenamed(node)`
  * is called with the server's answer after a rename, `onActivity({ opener })` opens the file's
- * Activity panel (offered to those who may share the file). Returns the controls the page drives:
+ * Activity panel (offered to those who may share the file), `onHistory({ opener })` its History
+ * (offered while `hasHistory()` says it has one). Returns the controls the page drives:
  * `setName(name)`, `setRenamable(yes)`, `setPlace(path, folder)`, `setStatus(state)`,
  * `setPresence(people, me)`, `setNodeId(id)`.
  */
-export function setupEditorFrame(frame, { details = () => [], onRenamed = () => {}, onActivity = null } = {}) {
+export function setupEditorFrame(frame, { details = () => [], onRenamed = () => {}, onActivity = null, onHistory = null, hasHistory = () => false } = {}) {
   const $ = (id) => document.getElementById(id);
   const bar = frame.querySelector('.bar');
   const title = $('title');
@@ -295,8 +296,11 @@ export function setupEditorFrame(frame, { details = () => [], onRenamed = () => 
   // Activity (activity.js): who changed the file and when. The events route answers only those
   // who manage access, as Share does, so the item shows when Share would.
   const activityItem = h('li', { role: 'none', hidden: true }, entry('Activity', () => onActivity?.({ opener: more })));
+  // History (history.js): a SharePoint file's versions, for everyone who can see the file.
+  const historyItem = h('li', { role: 'none', hidden: true }, entry('History', () => onHistory?.({ opener: more })));
   moreMenu.replaceChildren(
     h('li', { role: 'none' }, entry('Details', showDetails)),
+    historyItem,
     activityItem,
     ...narrowOnly,
     h('li', { role: 'separator', class: 'menu-separator' }),
@@ -308,6 +312,7 @@ export function setupEditorFrame(frame, { details = () => [], onRenamed = () => 
   const syncMenu = () => {
     const small = Boolean(narrow?.matches);
     activityItem.hidden = !onActivity || accessLink.hidden;
+    historyItem.hidden = !onHistory || !hasHistory();
     narrowOnly[0].hidden = !small || accessLink.hidden;
     shareItem.href = accessLink.getAttribute('href') ?? '#';
     narrowOnly[1].hidden = !small || download.hidden || !download.getAttribute('href');
