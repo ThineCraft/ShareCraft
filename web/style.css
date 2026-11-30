@@ -2121,3 +2121,11 @@ html:has(dialog.photo-viewer[open]){overflow:hidden}
  .photo.selected::after{box-shadow:none;outline:3px solid Highlight;outline-offset:-3px}
 }
 dialog p,.msg{overflow-wrap:anywhere}
+
+/* the setup command panel: each command sits in its own box that scrolls inside itself */
+#m365-command-panel:not([hidden]){display:flex;flex-direction:column;gap:var(--space-2);margin:var(--space-3) 0}
+#m365-command-panel>*,#m365-command-lines>*{margin:0}
+#m365-command-lines{display:flex;flex-direction:column;gap:var(--space-2)}
+#m365-command-card .msg:empty{display:none}
+.cmd-row{display:flex;gap:var(--space-2);align-items:flex-start;flex-wrap:wrap}
+.cmd{flex:1 1 16rem;min-width:0;max-width:100%;margin:0;padding:var(--space-2) var(--space-3);border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--sheet);color:var(--text);font:var(--text-sm)/1.6 ui-monospace,'Cascadia Mono',Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto}

@@ -51,6 +51,12 @@ import {
   signinPanel,
   signinStartErrorText,
   signinView,
+  SETUP_COMMAND_INTRO,
+  SETUP_ONE_LINE_NOTE,
+  SETUP_POLICY_NOTE,
+  SETUP_SAVED_LINES,
+  setupClientOrganisation,
+  setupCommandView,
   tenantRows,
   validClientId,
   withdrawQuestion,
@@ -95,6 +101,13 @@ let signinPollSeq = 0; // each poll takes a number; an answer with an old number
 let signinFailures = 0; // polls that failed in a row
 let signinFailSince = null; // when the failures began
 let signinArranged = false; // whether "Set it up by hand" is arranged for this page load
+let cmdRun = null; // the setup command on show: {expiresAt, state}
+let cmdTimer = null; // the next poll of its state
+let cmdClock = null; // the tick that keeps its minutes right
+let cmdSeq = 0; // each poll takes a number; an answer with an old number is ignored
+let cmdFailures = 0;
+let cmdFailSince = null;
+let cmdPolling = false; // whether it is being followed (the timers rest while the page is hidden)
 /** Where the panel sits for each purpose: under the card, the connections table or the refusal. */
 const PANEL_HOSTS = { setup: 'm365-setup-panel-host', renew: 'm365-renew-panel-host', grant: 'm365-grant-panel-host' };
 const SIGNIN_POLL_MS = 3000;
@@ -688,6 +701,7 @@ async function showMicrosoft365() {
   showTenants();
   showApproved();
   showSigninCard();
+  showCommandCard();
   resumeSignin();
   $('m365').hidden = false;
 }
@@ -1241,6 +1255,171 @@ $('m365-signin-actions').addEventListener('click', async (event) => {
   signinLast = null;
   renderSignin(null);
   if (purpose === 'setup' && signinAvailable()) $('m365-signin-address').focus();
+});
+
+// ---- Microsoft 365: the one-line setup command ----
+// The code is kept in this page's memory only and is never put in the page's address.
+
+
+function showCommandCard() {
+  const allowed = m365Answer?.setup_command_allowed === true;
+  const card = $('m365-command-card');
+  card.hidden = !allowed;
+  if (!allowed) {
+    stopCommandPolling();
+    cmdRun = null;
+    return;
+  }
+  const client = m365Answer.setup_client ?? null;
+  const known = client !== null;
+  $('m365-command-heading').hidden = known;
+  $('m365-command-intro').hidden = known;
+  $('m365-command-intro').textContent = known ? '' : SETUP_COMMAND_INTRO;
+  $('m365-command-make').hidden = known;
+  $('m365-command-again').hidden = !known;
+  const organisation = setupClientOrganisation(client);
+  $('m365-command-client').hidden = !organisation;
+  $('m365-command-client').textContent = organisation ? `ShareCraft Setup is registered in ${organisation}.` : '';
+}
+
+function stopCommandPolling() {
+  clearTimeout(cmdTimer);
+  clearInterval(cmdClock);
+  cmdTimer = null;
+  cmdClock = null;
+  cmdPolling = false;
+  cmdSeq += 1;
+  cmdFailures = 0;
+  cmdFailSince = null;
+}
+
+function armCommandPolling(delay) {
+  clearTimeout(cmdTimer);
+  clearInterval(cmdClock);
+  cmdTimer = null;
+  cmdClock = null;
+  if (!cmdPolling || document.hidden) return;
+  cmdTimer = setTimeout(pollCommand, delay);
+  cmdClock = setInterval(() => {
+    if (cmdRun) $('m365-command-minutes').textContent = commandTimeLeft();
+  }, SIGNIN_TICK_MS);
+}
+
+const commandTimeLeft = () => setupCommandView({ state: 'waiting' }, cmdRun.expiresAt).minutes;
+
+function drawCommand(answer, quiet = true) {
+  const view = setupCommandView(answer, cmdRun.expiresAt);
+  const line = $('m365-command-status');
+  line.textContent = view.status;
+  line.classList.toggle('ok', view.ok);
+  line.setAttribute('role', view.ok ? 'status' : 'alert');
+  $('m365-command-lines').hidden = !view.showLines;
+  $('m365-command-minutes').textContent = view.minutes;
+  if (cmdRun.state !== view.state) {
+    cmdRun.state = view.state;
+    if (!quiet) line.focus();
+  }
+  return view;
+}
+
+async function pollCommand() {
+  clearTimeout(cmdTimer);
+  cmdTimer = null;
+  if (!cmdRun) return;
+  cmdSeq += 1;
+  const seq = cmdSeq;
+  const result = await api('GET', '/settings/microsoft365/setup-commands/current');
+  if (seq !== cmdSeq || !cmdRun) return;
+  if (!result.ok) {
+    const now = Date.now();
+    cmdFailSince ??= now;
+    if (pollGivesUp(cmdFailSince, now)) {
+      stopCommandPolling();
+      const line = $('m365-command-status');
+      line.setAttribute('role', 'alert');
+      line.classList.remove('ok');
+      line.textContent = LOST_TOUCH;
+      return;
+    }
+    cmdFailures += 1;
+    armCommandPolling(pollDelay(cmdFailures));
+    return;
+  }
+  cmdFailures = 0;
+  cmdFailSince = null;
+  // A newer command (made elsewhere) leaves this page's code void; the server then reports no state.
+  const view = drawCommand(result.data?.state === null ? { state: 'expired' } : result.data, false);
+  if (view.polling) return armCommandPolling(SIGNIN_POLL_MS);
+  stopCommandPolling();
+  if (view.state === 'done') {
+    await showMicrosoft365();
+    // The panel is drawn again with "Set up with Microsoft"; this sentence stays until the next command.
+    $('m365-command-panel').hidden = false;
+    $('m365-command-lines').hidden = true;
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!cmdPolling || !cmdRun) return;
+  if (document.hidden) {
+    clearTimeout(cmdTimer);
+    clearInterval(cmdClock);
+    cmdTimer = null;
+    cmdClock = null;
+    cmdSeq += 1;
+    cmdFailures = 0;
+    cmdFailSince = null;
+  } else {
+    cmdSeq += 1;
+    pollCommand();
+  }
+});
+
+async function makeCommand() {
+  noteIn('m365-command-msg', '');
+  const result = await api('POST', '/settings/microsoft365/setup-commands', { origin: location.origin });
+  if (!result.ok) {
+    noteIn('m365-command-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    return $('m365-command-msg').focus();
+  }
+  const answer = result.data;
+  stopCommandPolling();
+  cmdRun = { expiresAt: answer.expires_at, state: null };
+  $('m365-command-windows').textContent = answer.windows;
+  $('m365-command-pwsh').textContent = answer.pwsh;
+  $('m365-command-download').href = answer.download_url;
+  $('m365-command-saved1').textContent = SETUP_SAVED_LINES[0];
+  $('m365-command-saved2').textContent = SETUP_SAVED_LINES[1];
+  $('m365-command-policy').textContent = SETUP_POLICY_NOTE;
+  $('m365-command-oneline').textContent = SETUP_ONE_LINE_NOTE;
+  $('m365-command-panel').hidden = false;
+  drawCommand({ state: 'waiting' });
+  $('m365-command-status').focus();
+  cmdPolling = true;
+  armCommandPolling(SIGNIN_POLL_MS);
+}
+
+$('m365-command-make').addEventListener('click', makeCommand);
+$('m365-command-again').addEventListener('click', makeCommand);
+
+$('m365-command-panel').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-copy]');
+  if (!button) return;
+  const source = $(button.dataset.copy);
+  try {
+    await navigator.clipboard.writeText(source.textContent);
+    button.textContent = 'Copied';
+    setTimeout(() => {
+      button.textContent = 'Copy';
+    }, 2000);
+  } catch {
+    // No clipboard: the line is selected so that it can be copied by hand.
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+  }
 });
 
 $('m365-grant-start').addEventListener('click', async () => {

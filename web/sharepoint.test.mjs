@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   APPROVE_AGAIN_NOTE,
+  SETUP_COMMAND_EXPIRED,
+  SETUP_ONE_LINE_NOTE,
+  SETUP_POLICY_NOTE,
+  SETUP_SAVED_LINES,
+  setupClientOrganisation,
+  setupCommandView,
   CONNECT_SENTENCE,
   GRANT_WHO,
   grantApproved,
@@ -497,4 +503,51 @@ test('the_microsoft_tables_scroll_instead_of_crushing_at_phone_width', () => {
   assert.match(css, /#m365-tenants-table th,#m365-tenants-table td,#m365-libraries-table th,#m365-libraries-table td\{overflow-wrap:break-word\}/);
   // The result panel and its buttons have a gap.
   assert.match(css, /#m365-signin-panel:not\(\[hidden\]\)\{display:flex;flex-direction:column;gap:var\(--space-3\)/);
+});
+
+test('the setup command panel uses the exact sentences and the saved-script lines', () => {
+  assert.deepEqual(SETUP_SAVED_LINES, ['Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass', '.\\sharecraft-setup.ps1']);
+  assert.equal(SETUP_POLICY_NOTE, 'This lets scripts run in this PowerShell window only. It needs no administrator rights and ends when you close the window.');
+  assert.equal(SETUP_ONE_LINE_NOTE, "The one-line command above is not stopped by PowerShell's script policy.");
+  assert.equal(SETUP_COMMAND_EXPIRED, 'This setup command expired. Make a new one.');
+});
+
+test('the setup command state lines follow the server state and stop at expiry', () => {
+  const now = Date.parse('2026-11-29T10:00:00Z');
+  const later = '2026-11-29T10:05:30Z';
+  assert.equal(setupCommandView({ state: 'waiting' }, later, now).status, 'Waiting for the command');
+  assert.equal(setupCommandView({ state: 'fetched' }, later, now).status, 'The script was fetched. Finish the Microsoft sign-in.');
+  assert.equal(setupCommandView({ state: 'waiting' }, later, now).minutes, '5 minutes left.');
+  const done = setupCommandView({ state: 'done', tenant_id: 'abc' }, later, now);
+  assert.equal(done.status, 'ShareCraft Setup is ready.');
+  assert.equal(done.polling, false);
+  assert.equal(done.showLines, false);
+  // A code past its end is expired even when the server has not said so, and polling stops.
+  const expired = setupCommandView({ state: 'waiting' }, '2026-11-29T09:59:00Z', now);
+  assert.equal(expired.status, 'This setup command expired. Make a new one.');
+  assert.equal(expired.polling, false);
+  assert.equal(expired.ok, false);
+  assert.equal(setupCommandView({ state: 'expired' }, later, now).state, 'expired');
+});
+
+test('a saved setup client is shown by its tenant id, none by nothing', () => {
+  assert.equal(setupClientOrganisation({ source: 'saved', tenant_id: '9f3c2a10-0000-0000-0000-000000000000' }), '9f3c2a10-0000-0000-0000-000000000000');
+  assert.equal(setupClientOrganisation({ source: 'built_in', tenant_id: null }), '');
+  assert.equal(setupClientOrganisation(null), '');
+});
+
+test('the settings page offers the setup command and sends the origin like other admin calls', () => {
+  const html = read('sharing.html');
+  assert.match(html, /id="m365-command-make"[^>]*>Create setup command</);
+  assert.match(html, />Make a new setup client</);
+  assert.match(html, />Download the script</);
+  assert.match(html, /Saved the script instead\?/);
+  const js = read('sharing.js');
+  assert.match(js, /api\('POST', '\/settings\/microsoft365\/setup-commands', \{ origin: location\.origin \}\)/);
+  assert.match(js, /api\('GET', '\/settings\/microsoft365\/setup-commands\/current'\)/);
+  assert.match(js, /setup_command_allowed/);
+  // The code and its address are never written into the page's own address or storage.
+  assert.doesNotMatch(js, /(localStorage|sessionStorage|history\.(push|replace)State)[^\n]*cmd/);
+  const css = read('style.css');
+  assert.match(css, /\.cmd\{[^}]*overflow:auto/);
 });

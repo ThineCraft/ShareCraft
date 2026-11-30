@@ -261,6 +261,33 @@
     </div>
    </form>
   </section>
+  <section id="m365-command-card" aria-labelledby="m365-command-heading" hidden>
+   <h3 id="m365-command-heading">Set up with Microsoft</h3>
+   <p class="meta" id="m365-command-intro"></p>
+   <p class="meta" id="m365-command-client" hidden></p>
+   <div class="row">
+    <button type="button" id="m365-command-make">Create setup command</button>
+    <button type="button" id="m365-command-again" class="ghost" hidden>Make a new setup client</button>
+   </div>
+   <section id="m365-command-panel" aria-labelledby="m365-command-title" hidden>
+    <h4 id="m365-command-title">Setup command</h4>
+    <div id="m365-command-lines">
+     <p class="meta">Windows PowerShell</p>
+     <div class="cmd-row"><pre class="cmd" id="m365-command-windows" tabindex="0"></pre><button type="button" class="plain" data-copy="m365-command-windows">Copy</button></div>
+     <p class="meta">PowerShell 7 on Mac and Linux</p>
+     <div class="cmd-row"><pre class="cmd" id="m365-command-pwsh" tabindex="0"></pre><button type="button" class="plain" data-copy="m365-command-pwsh">Copy</button></div>
+     <p><a class="button plain" id="m365-command-download" href="#" download="sharecraft-setup.ps1">Download the script</a></p>
+     <h5>Saved the script instead?</h5>
+     <div class="cmd-row"><pre class="cmd" id="m365-command-saved1" tabindex="0"></pre><button type="button" class="plain" data-copy="m365-command-saved1">Copy</button></div>
+     <div class="cmd-row"><pre class="cmd" id="m365-command-saved2" tabindex="0"></pre><button type="button" class="plain" data-copy="m365-command-saved2">Copy</button></div>
+     <p class="meta" id="m365-command-policy"></p>
+     <p class="meta" id="m365-command-oneline"></p>
+     <p class="meta" id="m365-command-minutes"></p>
+    </div>
+    <p id="m365-command-status" role="status" class="msg ok" tabindex="-1"></p>
+   </section>
+   <p id="m365-command-msg" role="alert" class="msg" tabindex="-1"></p>
+  </section>
   <div id="m365-setup-panel-host">
    <section id="m365-signin-panel" aria-labelledby="m365-signin-title" hidden>
     <h4 id="m365-signin-title"></h4>

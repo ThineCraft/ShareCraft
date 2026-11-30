@@ -480,3 +480,54 @@ export const SHAREPOINT_UNAVAILABLE_TEXT = {
   locked: 'Locked in SharePoint',
   flagged: 'Marked unsafe by SharePoint',
 };
+
+// ---- setting up with a one-line command (the Microsoft 365 setup command) ----
+
+export const SETUP_COMMAND_INTRO =
+  'ShareCraft needs a setup app registered in your Microsoft organisation first. Make a command, run it in PowerShell and sign in as an administrator.';
+
+export const SETUP_SAVED_LINES = ['Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass', '.\\sharecraft-setup.ps1'];
+
+export const SETUP_POLICY_NOTE =
+  'This lets scripts run in this PowerShell window only. It needs no administrator rights and ends when you close the window.';
+
+export const SETUP_ONE_LINE_NOTE = "The one-line command above is not stopped by PowerShell's script policy.";
+
+export const SETUP_COMMAND_EXPIRED = 'This setup command expired. Make a new one.';
+
+const SETUP_COMMAND_STATES = {
+  waiting: 'Waiting for the command',
+  fetched: 'The script was fetched. Finish the Microsoft sign-in.',
+  done: 'ShareCraft Setup is ready.',
+  expired: SETUP_COMMAND_EXPIRED,
+};
+
+/** "5 minutes left" for the command's code; empty once it has run out. */
+export function commandMinutesText(expiresAt, now = Date.now()) {
+  const minutes = minutesLeft(expiresAt, now);
+  if (minutes <= 0) return 'Less than a minute left.';
+  return minutes === 1 ? '1 minute left.' : `${minutes} minutes left.`;
+}
+
+/**
+ * What the command panel shows for a state answer: the sentence for the state, whether the
+ * command lines are still worth showing, and whether polling should go on. A code past its end is
+ * expired even if the server has not said so yet.
+ */
+export function setupCommandView(answer, expiresAt, now = Date.now()) {
+  let state = typeof answer?.state === 'string' ? answer.state : 'waiting';
+  const end = new Date(expiresAt).getTime();
+  if (state !== 'done' && !Number.isNaN(end) && end <= new Date(now).getTime()) state = 'expired';
+  if (!(state in SETUP_COMMAND_STATES)) state = 'waiting';
+  return {
+    state,
+    status: SETUP_COMMAND_STATES[state],
+    showLines: state === 'waiting' || state === 'fetched',
+    polling: state === 'waiting' || state === 'fetched',
+    ok: state !== 'expired',
+    minutes: state === 'waiting' || state === 'fetched' ? commandMinutesText(expiresAt, now) : '',
+  };
+}
+
+/** The organisation of the saved setup client: its tenant id, as no name is known. */
+export const setupClientOrganisation = (client) => (typeof client?.tenant_id === 'string' ? client.tenant_id : '');
