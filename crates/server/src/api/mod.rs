@@ -181,6 +181,10 @@ pub(crate) fn router() -> Router<AppState> {
             get(setup_command::script).post(setup_command::save_client),
         )
         .route(
+            "/microsoft365/signin-callback",
+            get(graph_signin::signin_callback),
+        )
+        .route(
             "/libraries/{id}",
             get(libraries::show).patch(libraries::change),
         )
@@ -696,6 +700,11 @@ pub(crate) enum ApiError {
     SigninFinished,
     /// 400: the origin for a setup command is not a bare http or https origin.
     BadOrigin,
+    /// 400: the origin is plain http on a host other than this computer, which Microsoft does
+    /// not send sign-ins back to (D121).
+    OriginNotHttps,
+    /// 409: the saved ShareCraft Setup client has not registered this address's callback (D117).
+    AddressNotRegistered,
     /// 410: the setup command's code was used already.
     SetupCommandUsed,
     /// 409: a Microsoft 365 connection for this SharePoint host (carried) exists already.
@@ -890,6 +899,8 @@ impl ApiError {
             ApiError::SigninBusy => (StatusCode::CONFLICT, "signin_busy"),
             ApiError::SigninFinished => (StatusCode::CONFLICT, "signin_finished"),
             ApiError::BadOrigin => (StatusCode::BAD_REQUEST, "bad_origin"),
+            ApiError::OriginNotHttps => (StatusCode::BAD_REQUEST, "origin_not_https"),
+            ApiError::AddressNotRegistered => (StatusCode::CONFLICT, "address_not_registered"),
             ApiError::SetupCommandUsed => (StatusCode::GONE, "setup_command_used"),
             ApiError::AlreadyConnected(_) => (StatusCode::CONFLICT, "tenant_exists"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
@@ -1258,6 +1269,14 @@ impl IntoResponse for ApiError {
             ApiError::BadOrigin => json!({
                 "error": code,
                 "message": "The address must be http or https, a host and an optional port, with no path.",
+            }),
+            ApiError::OriginNotHttps => json!({
+                "error": code,
+                "message": "Microsoft only sends sign-ins back to https addresses or to this computer. Open ShareCraft at its https address to use these, or set it up by hand below.",
+            }),
+            ApiError::AddressNotRegistered => json!({
+                "error": code,
+                "message": "ShareCraft Setup does not know this address yet. Make a new setup command from this address.",
             }),
             ApiError::SetupCommandUsed => json!({
                 "error": code,

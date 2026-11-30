@@ -20,7 +20,7 @@ use server::graph_directory::{
     DirError, Directory, NO_SITES_SELECTED, SITES_SELECTED_ROLE, Upserted, app_notes, secret_name,
     unique_name,
 };
-use server::graph_signin::{Poll, SigninScopes, SigninTiming, start_device_code};
+use server::graph_signin::{Pkce, SigninScopes, SigninTiming, authorize_url, redeem_code};
 use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
@@ -36,7 +36,6 @@ fn bases(fake: &FakeGraph) -> GraphBases {
 
 fn timing() -> SigninTiming {
     SigninTiming {
-        poll_floor: Duration::from_millis(50),
         object_waits: vec![Duration::from_millis(20); 20],
         object_bound: Duration::from_millis(400),
         ..SigninTiming::default()
@@ -47,20 +46,39 @@ async fn directory_as(fake: &FakeGraph, roles: Vec<Role>, scopes: SigninScopes) 
     let timing = timing();
     let client = http_client().unwrap();
     let bases = bases(fake);
-    let mut code = start_device_code(&client, &bases, CLIENT, scopes, &timing)
-        .await
-        .unwrap();
-    let who = Admin {
+    fake.set_authorize_admin(Admin {
         tid: fake.config().tenant_id,
         name: "admin@fake.onmicrosoft.com".to_owned(),
         roles,
         sites: vec!["*".to_owned()],
-    };
-    assert!(fake.approve_device(code.user_code(), who));
-    let tokens = match code.poll(&client, &bases, CLIENT).await {
-        Poll::Done(tokens) => tokens,
-        other => panic!("expected tokens, got {other:?}"),
-    };
+    });
+    // The browser sign-in, with the fake approving at once.
+    let redirect = "https://share.example.com/api/microsoft365/signin-callback";
+    let pkce = Pkce::new().unwrap();
+    let url = authorize_url(&bases, CLIENT, redirect, scopes, &pkce).unwrap();
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let response = browser.get(url).send().await.unwrap();
+    let location = reqwest::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+    let code = location
+        .query_pairs()
+        .find(|(name, _)| name == "code")
+        .map(|(_, value)| value.into_owned())
+        .expect("a code");
+    let tokens = redeem_code(
+        &client,
+        &bases,
+        CLIENT,
+        &code,
+        redirect,
+        pkce.verifier(),
+        scopes,
+        pkce.nonce(),
+    )
+    .await
+    .unwrap();
     Directory::new(client, bases, tokens, timing)
 }
 

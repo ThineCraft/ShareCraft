@@ -49,7 +49,9 @@ const DONE: &str = "sign-in leak scenario finished";
 const APP_ROLES: &str = "That needs a Global Administrator, a Cloud Application Administrator or an Application Administrator.";
 const SLOW_DOWN: &str =
     "Microsoft asked ShareCraft to slow down. Choose Continue setup in a minute.";
-const WAITING: &str = "A sign-in is waiting. Cancel it and start again to see a new code.";
+const WAITING: &str = "Waiting for you to sign in to Microsoft in the other tab.";
+const EXPIRED_LINK: &str = "This sign-in link has expired. Start again in ShareCraft.";
+const SECURITY_DEFAULTS: &str = "Your organisation's security defaults block this sign-in. Sign in with an account that has MFA set up, or set ShareCraft up by hand below.";
 const PENDING: &str =
     "Set up. Microsoft has not yet accepted the new secret. Choose Check again in a few minutes.";
 const NOT_ACCEPTED: &str = "Microsoft has not accepted the secret yet. Try again in a few minutes.";
@@ -57,7 +59,7 @@ const NOT_ACCEPTED: &str = "Microsoft has not accepted the secret yet. Try again
 /// Waits and bounds short enough for a test.
 fn quick() -> SigninTiming {
     SigninTiming {
-        poll_floor: Duration::from_millis(30),
+        wait_check: Duration::from_millis(30),
         object_waits: vec![Duration::from_millis(20); 100],
         object_bound: Duration::from_millis(400),
         secret_waits: vec![Duration::from_millis(20)],
@@ -171,6 +173,8 @@ struct Env {
     seen: Mutex<Vec<String>>,
     /// The start answers' text.
     starts: Mutex<Vec<String>>,
+    /// The states and authorization codes of the sign-ins followed.
+    codes: Mutex<Vec<String>>,
 }
 
 impl Env {
@@ -192,8 +196,6 @@ impl Env {
         setting: SetupClientSetting,
     ) -> Env {
         let fake = FakeGraph::start(Config::default()).unwrap();
-        // Poll as fast as the client's own floor allows.
-        fake.set_device_timing(900, 0);
         let bases = GraphBases::loopback(&fake.graph_base(), &fake.graph_base()).unwrap();
         let server = spawn_server_config_without_workers(|config| {
             config.graph_test_bases = Some(bases);
@@ -215,6 +217,7 @@ impl Env {
             someone,
             seen: Mutex::new(Vec::new()),
             starts: Mutex::new(Vec::new()),
+            codes: Mutex::new(Vec::new()),
         }
     }
 
@@ -259,8 +262,12 @@ impl Env {
         self.call_as(&self.admin, method, path, body, true).await
     }
 
-    /// `POST /signins`.
-    async fn start(&self, body: Value) -> (StatusCode, Value) {
+    /// `POST /signins`, with this server's origin unless the body names one.
+    async fn start(&self, mut body: Value) -> (StatusCode, Value) {
+        if let Value::Object(map) = &mut body {
+            map.entry("origin")
+                .or_insert_with(|| json!(self.server.origin()));
+        }
         self.call_as(
             &self.admin,
             Method::POST,
@@ -269,6 +276,48 @@ impl Env {
             false,
         )
         .await
+    }
+
+    /// Opens a start answer's `authorize_url` at the fake, which answers at once with a `302`
+    /// back to ShareCraft; answers where it sends the browser.
+    async fn authorize(&self, answer: &Value) -> String {
+        let url = answer["authorize_url"].as_str().expect("an authorize_url");
+        let browser = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let response = browser.get(url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND, "{url}");
+        let location = response.headers()["location"].to_str().unwrap().to_owned();
+        let back = reqwest::Url::parse(&location).unwrap();
+        for (name, value) in back.query_pairs() {
+            if name == "code" || name == "state" {
+                self.codes.lock().unwrap().push(value.into_owned());
+            }
+        }
+        location
+    }
+
+    /// Follows Microsoft's redirect back to ShareCraft as a browser does: a top-level `GET` with
+    /// `user`'s cookie (or none) and no `Origin`. Answers the status, the headers and the page.
+    async fn callback(
+        &self,
+        user: Option<&TestUser>,
+        location: &str,
+    ) -> (StatusCode, reqwest::header::HeaderMap, String) {
+        let mut request = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .get(location);
+        if let Some(user) = user {
+            request = request.header("Cookie", &user.cookie);
+        }
+        let response = request.send().await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let page = response.text().await.unwrap();
+        self.seen.lock().unwrap().push(page.clone());
+        (status, headers, page)
     }
 
     async fn status(&self, run: &str) -> (StatusCode, Value) {
@@ -299,7 +348,12 @@ impl Env {
     }
 
     fn body(&self) -> Value {
-        json!({ "purpose": "setup", "address": ADDRESS, "name": "Fake Org" })
+        json!({
+            "purpose": "setup",
+            "address": ADDRESS,
+            "name": "Fake Org",
+            "origin": self.server.origin(),
+        })
     }
 
     fn person(&self, roles: Vec<Role>) -> Admin {
@@ -311,14 +365,19 @@ impl Env {
         }
     }
 
-    /// Signs the administrator in at the code of a start answer.
-    fn approve(&self, answer: &Value) {
-        let code = answer["user_code"].as_str().unwrap();
-        assert!(
-            self.fake
-                .approve_device(code, self.person(vec![Role::GlobalAdmin])),
-            "the code is not waiting"
-        );
+    /// Signs the administrator in through a start answer's `authorize_url` and follows the
+    /// redirect back with the administrator's cookie.
+    async fn approve(&self, answer: &Value) {
+        self.approve_as(answer, self.person(vec![Role::GlobalAdmin]))
+            .await;
+    }
+
+    /// As [`Env::approve`], with `who` signing in at Microsoft.
+    async fn approve_as(&self, answer: &Value, who: Admin) {
+        self.fake.set_authorize_admin(who);
+        let location = self.authorize(answer).await;
+        let (status, _, page) = self.callback(Some(&self.admin), &location).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
     }
 
     /// The run's status once it is neither waiting nor working.
@@ -343,7 +402,7 @@ impl Env {
     async fn run(&self, body: Value) -> Value {
         let (status, answer) = self.start(body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-        self.approve(&answer);
+        self.approve(&answer).await;
         self.wait_until_finished(answer["run"].as_str().unwrap())
             .await
     }
@@ -419,6 +478,15 @@ fn first_after(
         .find(|(_, entry)| is(&entry.method, &entry.path))
         .map(|(at, _)| at);
     found.unwrap_or_else(|| panic!("no such request after {from}: {log:?}"))
+}
+
+/// `text` as the callback page writes it.
+fn html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 #[tokio::test]
@@ -501,8 +569,13 @@ async fn setup_end_to_end() {
         env.fake.secrets_issued()[0]
     );
 
-    // One device code, with no offline_access.
-    let asked = env.fake.scopes_asked();
+    // One sign-in, with no offline_access.
+    let asked: Vec<String> = env
+        .fake
+        .authorize_requests()
+        .into_iter()
+        .map(|asked| asked.scope)
+        .collect();
     assert_eq!(asked.len(), 1);
     assert!(!asked[0].contains("offline_access"), "{asked:?}");
     assert!(asked[0].contains("Application.ReadWrite.All"));
@@ -525,11 +598,7 @@ async fn setup_end_to_end() {
 async fn setup_run_twice_is_refused_before_any_call() {
     let env = Env::new().await;
     assert_eq!(env.setup().await["state"], "done");
-    let (polls, codes, calls) = (
-        env.fake.polls(),
-        env.fake.device_codes(),
-        env.fake.log().len(),
-    );
+    let calls = env.fake.log().len();
     let (status, answer) = env.start(env.body()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert_eq!(answer["error"], "tenant_exists");
@@ -537,8 +606,6 @@ async fn setup_run_twice_is_refused_before_any_call() {
         answer["message"],
         "fake.sharepoint.com is already connected. Use Renew secret, or remove the connection first."
     );
-    assert_eq!(env.fake.polls(), polls);
-    assert_eq!(env.fake.device_codes(), codes);
     assert_eq!(env.fake.log().len(), calls);
 }
 
@@ -675,10 +742,9 @@ async fn left_secret_is_named_when_removal_answers_500() {
 async fn a_declined_sign_in_cannot_be_continued() {
     let env = Env::new().await;
     let (_, started) = env.start(env.body()).await;
-    assert!(
-        env.fake
-            .decline_device(started["user_code"].as_str().unwrap())
-    );
+    env.fake.refuse_authorize(65004, 1);
+    let location = env.authorize(&started).await;
+    env.callback(Some(&env.admin), &location).await;
     let run = env
         .wait_until_finished(started["run"].as_str().unwrap())
         .await;
@@ -752,7 +818,7 @@ async fn connection_saved_meanwhile_removes_the_new_secret() {
         .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     let secrets = env.count("select count(*) from secrets").await;
-    env.approve(&started);
+    env.approve(&started).await;
     let run = env
         .wait_until_finished(started["run"].as_str().unwrap())
         .await;
@@ -808,7 +874,12 @@ async fn setup_with_first_library_grants_and_approves() {
     );
     assert_eq!(run["library_approved"], true);
     assert_eq!(run["outcome"], "complete");
-    let asked = env.fake.scopes_asked();
+    let asked: Vec<String> = env
+        .fake
+        .authorize_requests()
+        .into_iter()
+        .map(|asked| asked.scope)
+        .collect();
     assert_eq!(asked.len(), 1);
     for scope in [
         "Application.ReadWrite.All",
@@ -870,6 +941,8 @@ async fn first_library_waits_for_the_grant_to_take_effect() {
     let env = Env::new().await;
     env.fake.add_drive("team", "Documents").unwrap();
     env.fake.lag(LagOf::SiteGrant, Lag::Forever);
+    // This server's own origin, not the first one's.
+    body["origin"] = json!(env.server.origin());
     let run = env.run(body).await;
     assert_eq!(run["state"], "done", "{run}");
     assert!(
@@ -1023,16 +1096,10 @@ async fn sign_in_outcomes() {
     let env = Env::new().await;
     let cases: [(&str, &str, &str, &str); 5] = [
         (
-            "decline",
+            "65004",
             "declined",
             "failed",
             "The sign-in was declined. Nothing was changed in Microsoft 365.",
-        ),
-        (
-            "expire",
-            "expired",
-            "expired",
-            "The code ran out before the sign-in finished. Nothing was changed. Choose Set up with Microsoft to get a new code.",
         ),
         (
             "53003",
@@ -1046,6 +1113,7 @@ async fn sign_in_outcomes() {
             "failed",
             "An administrator has to agree to ShareCraft Setup for your organisation first. Sign in with a Global Administrator, a Privileged Role Administrator or a Cloud Application Administrator.",
         ),
+        ("530035", "security_defaults", "failed", SECURITY_DEFAULTS),
         (
             "wrong tenant",
             "wrong_organisation",
@@ -1056,19 +1124,17 @@ async fn sign_in_outcomes() {
     for (how, reason, state, sentence) in cases {
         let (status, started) = env.start(env.body()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{how}: {started}");
-        let code = started["user_code"].as_str().unwrap().to_owned();
-        let done = match how {
-            "decline" => env.fake.decline_device(&code),
-            "expire" => env.fake.expire_device(&code),
-            "53003" => env.fake.refuse_device(&code, &[53003]),
-            "65001" => env.fake.refuse_device(&code, &[65001]),
-            _ => {
-                let mut stranger = env.person(vec![Role::GlobalAdmin]);
-                stranger.tid = "11111111-2222-4333-8444-555555555555".to_owned();
-                env.fake.approve_device(&code, stranger)
-            }
-        };
-        assert!(done, "{how}");
+        if let Ok(code) = how.parse::<u64>() {
+            env.fake.refuse_authorize(code, 1);
+            let location = env.authorize(&started).await;
+            let (status, _, page) = env.callback(Some(&env.admin), &location).await;
+            assert_eq!(status, StatusCode::OK, "{how}: {page}");
+            assert!(page.contains(&html(sentence)), "{how}: {page}");
+        } else {
+            let mut stranger = env.person(vec![Role::GlobalAdmin]);
+            stranger.tid = "11111111-2222-4333-8444-555555555555".to_owned();
+            env.approve_as(&started, stranger).await;
+        }
         let run = env
             .wait_until_finished(started["run"].as_str().unwrap())
             .await;
@@ -1086,57 +1152,275 @@ async fn sign_in_outcomes() {
         .map(|(_, detail)| detail)
         .collect();
     assert_eq!(failed.len(), 5);
-    assert_eq!(failed[3]["reason"], "consent");
-    assert_eq!(failed[3]["step"], "signed_in");
-    assert_eq!(failed[3]["purpose"], "setup");
+    // Several connections write events, so their ids need not follow the runs' order.
+    let consent = failed
+        .iter()
+        .find(|detail| detail["reason"] == "consent")
+        .expect("the consent failure");
+    assert_eq!(consent["step"], "signed_in");
+    assert_eq!(consent["purpose"], "setup");
     assert_eq!(env.count("select count(*) from graph_tenants").await, 0);
 }
 
 #[tokio::test]
-async fn own_deadline_expires_the_code_without_another_poll() {
+async fn start_answers_an_authorize_url_with_pkce() {
+    let env = Env::new().await;
+    let (status, started) = env.start(env.body()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let keys: Vec<&String> = started.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["authorize_url", "expires_at", "run"], "{started}");
+    assert!(started["expires_at"].as_str().unwrap().contains('T'));
+    let url = reqwest::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        url.as_str().split('?').next().unwrap(),
+        format!(
+            "{}/organizations/oauth2/v2.0/authorize",
+            env.fake.graph_base()
+        )
+    );
+    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(query["client_id"], SETUP_CLIENT);
+    assert_eq!(query["response_type"], "code");
+    assert_eq!(
+        query["redirect_uri"],
+        format!("{}/api/microsoft365/signin-callback", env.server.origin())
+    );
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(query["prompt"], "select_account");
+    assert!(query["scope"].starts_with("openid "), "{query:?}");
+    assert!(query["scope"].contains("Application.ReadWrite.All"));
+    assert!(!query["scope"].contains("offline_access"));
+    // 32 random bytes each, base64url without padding; the challenge is a SHA-256.
+    for name in ["state", "nonce", "code_challenge"] {
+        let value = &query[name];
+        assert_eq!(value.len(), 43, "{name}: {value}");
+        assert!(
+            value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "{name}: {value}"
+        );
+    }
+    assert_ne!(query["state"], query["nonce"]);
+    // A second run gets new values.
+    env.cancel(started["run"].as_str().unwrap()).await;
+    let (_, again) = env.start(env.body()).await;
+    let again = reqwest::Url::parse(again["authorize_url"].as_str().unwrap()).unwrap();
+    let again: HashMap<String, String> = again.query_pairs().into_owned().collect();
+    for name in ["state", "nonce", "code_challenge"] {
+        assert_ne!(again[name], query[name], "{name}");
+    }
+    // The run waits with the D120 sentence; nothing has reached Microsoft yet.
+    let (_, shown) = env.status(started["run"].as_str().unwrap()).await;
+    assert_eq!(shown["state"], "cancelled");
+    assert!(
+        env.fake
+            .log()
+            .iter()
+            .all(|entry| !entry.path.contains("/token"))
+    );
+}
+
+#[tokio::test]
+async fn callback_finishes_setup() {
+    let env = Env::new().await;
+    let (_, started) = env.start(env.body()).await;
+    let run = started["run"].as_str().unwrap().to_owned();
+    let (_, waiting) = env.status(&run).await;
+    assert_eq!(waiting["state"], "waiting", "{waiting}");
+    let location = env.authorize(&started).await;
+    assert!(
+        location.starts_with(&format!(
+            "{}/api/microsoft365/signin-callback?code=",
+            env.server.origin()
+        )),
+        "{location}"
+    );
+    let (status, headers, page) = env.callback(Some(&env.admin), &location).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page.contains("Signed in. ShareCraft is finishing the setup. You can close this tab."),
+        "{page}"
+    );
+    assert!(page.contains("/sharing.html#storage"), "{page}");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    let done = env.wait_until_finished(&run).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["signed_in_as"], "admin@fake.onmicrosoft.com");
+    // The code was redeemed once, with the verifier and the same redirect.
+    let redeemed = env
+        .fake
+        .log()
+        .iter()
+        .filter(|entry| entry.method == "POST" && entry.path.ends_with("/oauth2/v2.0/token"))
+        .count();
+    assert!(redeemed >= 1);
+    assert!(env.made_apps().len() == 1);
+}
+
+#[tokio::test]
+async fn callback_from_another_user_is_refused() {
+    let env = Env::new().await;
+    let (_, started) = env.start(env.body()).await;
+    let run = started["run"].as_str().unwrap().to_owned();
+    let location = env.authorize(&started).await;
+    let other_admin = env.server.admin("Another admin").await;
+    for user in [&env.someone, &other_admin] {
+        let (status, _, page) = env.callback(Some(user), &location).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{page}");
+        assert!(
+            page.contains("This sign-in was started by someone else."),
+            "{page}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (_, shown) = env.status(&run).await;
+    assert_eq!(shown["state"], "waiting", "{shown}");
+    assert!(
+        !env.fake
+            .log()
+            .iter()
+            .any(|entry| entry.path.ends_with("/token")),
+        "the code was not redeemed"
+    );
+    // The starter still can.
+    let (status, _, page) = env.callback(Some(&env.admin), &location).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(env.wait_until_finished(&run).await["state"], "done");
+}
+
+#[tokio::test]
+async fn callback_without_session_is_refused() {
+    let env = Env::new().await;
+    let (_, started) = env.start(env.body()).await;
+    let run = started["run"].as_str().unwrap().to_owned();
+    let location = env.authorize(&started).await;
+    let (status, _, page) = env.callback(None, &location).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{page}");
+    assert!(page.contains("Sign in to ShareCraft"), "{page}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (_, shown) = env.status(&run).await;
+    assert_eq!(shown["state"], "waiting", "{shown}");
+    assert!(
+        !env.fake
+            .log()
+            .iter()
+            .any(|entry| entry.path.ends_with("/token"))
+    );
+}
+
+#[tokio::test]
+async fn state_works_once() {
+    let env = Env::new().await;
+    let (_, started) = env.start(env.body()).await;
+    let run = started["run"].as_str().unwrap().to_owned();
+    let location = env.authorize(&started).await;
+    let (status, _, _) = env.callback(Some(&env.admin), &location).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, page) = env.callback(Some(&env.admin), &location).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{page}");
+    assert!(page.contains(EXPIRED_LINK), "{page}");
+    assert_eq!(env.wait_until_finished(&run).await["state"], "done");
+    let redeemed = env
+        .fake
+        .log()
+        .iter()
+        .filter(|entry| {
+            entry.method == "POST"
+                && entry.path.ends_with("/token")
+                && entry.path.starts_with("/organizations/")
+        })
+        .count();
+    assert_eq!(redeemed, 1, "the code was redeemed once");
+    // An unknown state, and none, are the same.
+    for query in ["?code=x&state=unknown", "?code=x", ""] {
+        let (status, _, page) = env
+            .callback(
+                Some(&env.admin),
+                &env.server
+                    .url(&format!("/api/microsoft365/signin-callback{query}")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {page}");
+        assert!(page.contains(EXPIRED_LINK), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn expired_state_is_refused() {
     let env = Env::new().await;
     env.set_timing(SigninTiming {
-        code_cap: Duration::from_millis(300),
+        signin_wait: Duration::from_millis(300),
         ..quick()
     })
     .await;
     let (status, started) = env.start(env.body()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let location = env.authorize(&started).await;
     let run = env
         .wait_until_finished(started["run"].as_str().unwrap())
         .await;
     assert_eq!(run["state"], "expired", "{run}");
     assert_eq!(run["reason"], "expired");
-    let polls = env.fake.polls();
-    assert!(polls > 0);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(env.fake.polls(), polls, "no poll after the deadline");
+    assert_eq!(
+        run["message"],
+        "The sign-in was not finished in time. Nothing was changed. Choose Set up with Microsoft to start again."
+    );
+    let (status, _, page) = env.callback(Some(&env.admin), &location).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{page}");
+    assert!(page.contains(EXPIRED_LINK), "{page}");
     assert_eq!(env.directory_calls(), 0);
+    assert!(
+        !env.fake
+            .log()
+            .iter()
+            .any(|entry| entry.path.ends_with("/token"))
+    );
 }
 
 #[tokio::test]
-async fn slow_down_keeps_waiting() {
-    let env = Env::new().await;
-    let (_, started) = env.start(env.body()).await;
-    let code = started["user_code"].as_str().unwrap();
-    assert!(env.fake.slow_down_device(code));
-    let polls = env.fake.polls();
-    while env.fake.polls() == polls {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // The run waits longer, and goes on when the person signs in.
-    env.approve(&started);
-    let run = env
-        .wait_until_finished(started["run"].as_str().unwrap())
-        .await;
-    assert_eq!(run["state"], "done", "{run}");
-}
-
-#[tokio::test]
-async fn cancel_while_waiting() {
+async fn error_callback_fails_the_run_with_its_sentence() {
     let env = Env::new().await;
     let (_, started) = env.start(env.body()).await;
     let run = started["run"].as_str().unwrap().to_owned();
+    env.fake.refuse_authorize(530_035, 1);
+    let location = env.authorize(&started).await;
+    assert!(location.contains("error=access_denied"), "{location}");
+    let (status, headers, page) = env.callback(Some(&env.admin), &location).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains(&html(SECURITY_DEFAULTS)), "{page}");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    let done = env.wait_until_finished(&run).await;
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(done["reason"], "security_defaults");
+    assert_eq!(done["message"], SECURITY_DEFAULTS);
+    assert_eq!(done["can_continue"], false);
+    // The state is spent: the same answer again is the expired one.
+    let (status, _, page) = env.callback(Some(&env.admin), &location).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{page}");
+    // Microsoft's own words are never shown.
+    assert!(!page.contains("The sign-in was refused"), "{page}");
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_ends_the_run() {
+    let env = Env::new().await;
+    // The run's own check is the default two seconds: the cancel route ends the wait itself.
+    env.set_timing(SigninTiming {
+        wait_check: Duration::from_secs(2),
+        ..quick()
+    })
+    .await;
+    let (_, started) = env.start(env.body()).await;
+    let run = started["run"].as_str().unwrap().to_owned();
+    let location = env.authorize(&started).await;
     let (status, answer) = env.cancel(&run).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer, json!({ "cancelled": true }));
@@ -1144,18 +1428,24 @@ async fn cancel_while_waiting() {
     assert_eq!(answer["state"], "cancelled");
     assert_eq!(answer["message"], "Cancelled. Nothing more was changed.");
     assert_eq!(answer["can_continue"], false);
-    // No further request reaches Microsoft.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let (polls, calls) = (env.fake.polls(), env.fake.log().len());
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(env.fake.polls(), polls);
-        assert_eq!(env.fake.log().len(), calls);
-    }
+    // A later callback for it does nothing.
+    let (status, _, page) = env.callback(Some(&env.admin), &location).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{page}");
+    assert!(page.contains(EXPIRED_LINK), "{page}");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        !env.fake
+            .log()
+            .iter()
+            .any(|entry| entry.path.ends_with("/token")),
+        "nothing was redeemed"
+    );
     assert_eq!(
         env.kinds().await,
         ["graph_signin.started", "graph_signin.cancelled"]
     );
+    let (_, answer) = env.status(&run).await;
+    assert_eq!(answer["state"], "cancelled");
     // And another run may begin at once.
     let (status, _) = env.start(env.body()).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -1163,6 +1453,53 @@ async fn cancel_while_waiting() {
     let (status, answer) = env.cancel(&run).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(answer["error"], "signin_finished");
+}
+
+#[tokio::test]
+async fn http_lan_origin_is_refused() {
+    let env = Env::new().await;
+    for origin in [
+        "http://192.168.1.10:8787",
+        "http://sharecraft.lan",
+        "http://[::1]:8787",
+    ] {
+        let mut body = env.body();
+        body["origin"] = json!(origin);
+        let (status, answer) = env.start(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{origin}: {answer}");
+        assert_eq!(answer["error"], "origin_not_https", "{origin}");
+        assert_eq!(
+            answer["message"],
+            "Microsoft only sends sign-ins back to https addresses or to this computer. Open ShareCraft at its https address to use these, or set it up by hand below."
+        );
+    }
+    for origin in ["javascript:x", "https://a/b", ""] {
+        let mut body = env.body();
+        body["origin"] = json!(origin);
+        let (status, answer) = env.start(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{origin}: {answer}");
+        assert_eq!(answer["error"], "bad_origin", "{origin}");
+    }
+    // Without an origin the body is not the one expected.
+    let (status, answer) = env
+        .call_as(
+            &env.admin,
+            Method::POST,
+            "/api/settings/microsoft365/signins",
+            Some(json!({ "purpose": "setup", "address": ADDRESS })),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    // https anywhere and http on this computer are allowed.
+    for origin in ["https://share.example.com", "http://localhost:8787"] {
+        let mut body = env.body();
+        body["origin"] = json!(origin);
+        let (status, answer) = env.start(body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{origin}: {answer}");
+        env.cancel(answer["run"].as_str().unwrap()).await;
+    }
+    assert_eq!(env.count("select count(*) from graph_signin_runs").await, 2);
 }
 
 #[tokio::test]
@@ -1178,7 +1515,7 @@ async fn cancel_while_working() {
     .await;
     let (_, started) = env.start(env.body()).await;
     let run = started["run"].as_str().unwrap().to_owned();
-    env.approve(&started);
+    env.approve(&started).await;
     let started_at = Instant::now();
     loop {
         let (_, answer) = env.status(&run).await;
@@ -1235,7 +1572,7 @@ async fn cancel_during_the_object_wait_stops_before_consent() {
     .await;
     let (_, started) = env.start(env.body()).await;
     let run = started["run"].as_str().unwrap().to_owned();
-    env.approve(&started);
+    env.approve(&started).await;
     let started_at = Instant::now();
     loop {
         let (_, answer) = env.status(&run).await;
@@ -1416,39 +1753,34 @@ async fn stale_run_does_not_block_a_new_one() {
 }
 
 #[tokio::test]
-async fn status_never_carries_the_code() {
+async fn status_never_carries_the_state() {
     let env = Env::new().await;
     let (_, started) = env.start(env.body()).await;
-    let code = started["user_code"].as_str().unwrap().to_owned();
-    assert!(code.contains('-'));
-    assert_eq!(
-        started["verification_uri"],
-        format!("{}/device", env.fake.graph_base())
-    );
-    assert!(started["expires_at"].as_str().unwrap().contains('T'));
+    let url = reqwest::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    let hidden = [&query["state"], &query["nonce"], &query["code_challenge"]];
     let run = started["run"].as_str().unwrap();
-    let device_codes = env.fake.device_codes_issued();
     for _ in 0..3 {
         let (status, answer) = env.status(run).await;
         assert_eq!(status, StatusCode::OK);
         let text = answer.to_string();
-        assert!(!text.contains(&code), "{text}");
-        assert!(!text.contains("user_code"), "{text}");
-        for device in &device_codes {
-            assert!(!text.contains(device), "{text}");
+        for value in hidden {
+            assert!(!text.contains(value.as_str()), "{text}");
         }
+        assert!(!text.contains("authorize_url"), "{text}");
         assert_eq!(answer["state"], "waiting");
         assert_eq!(answer["message"], WAITING);
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
-    // The settings answer says the same, without the code.
+    // The settings answer says the same, without them.
     let (_, shown) = env
         .call(Method::GET, "/api/settings/microsoft365", None)
         .await;
-    assert!(!shown.to_string().contains(&code));
     assert_eq!(shown["active_run"]["message"], WAITING);
     for text in env.seen.lock().unwrap().iter() {
-        assert!(!text.contains(&code), "{text}");
+        for value in hidden {
+            assert!(!text.contains(value.as_str()), "{text}");
+        }
     }
 }
 
@@ -1484,7 +1816,6 @@ async fn admin_only_and_one_at_a_time() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
     }
     assert!(env.fake.log().is_empty(), "nothing reached Microsoft");
-    assert_eq!(env.fake.device_codes(), 0);
 
     let (status, first) = env.start(env.body()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{first}");
@@ -1492,9 +1823,9 @@ async fn admin_only_and_one_at_a_time() {
     assert_eq!(status, StatusCode::CONFLICT, "{second}");
     assert_eq!(second["error"], "signin_busy");
     assert_eq!(
-        env.fake.device_codes(),
+        env.count("select count(*) from graph_signin_runs").await,
         1,
-        "the second start asked for no code"
+        "the second start made no run"
     );
 }
 
@@ -1517,13 +1848,12 @@ async fn sixth_connection_is_refused_before_sign_in() {
             .await;
         assert_eq!(status, StatusCode::OK, "{answer}");
     }
-    let (codes, calls) = (env.fake.device_codes(), env.fake.log().len());
+    let calls = env.fake.log().len();
     let (status, answer) = env
         .start(json!({ "purpose": "setup", "address": "f.sharepoint.com" }))
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert_eq!(answer["error"], "too_many");
-    assert_eq!(env.fake.device_codes(), codes);
     assert_eq!(env.fake.log().len(), calls);
     assert_eq!(env.count("select count(*) from graph_signin_runs").await, 0);
 }
@@ -1540,7 +1870,6 @@ async fn library_on_another_host_is_refused_before_sign_in() {
         answer["message"],
         "That library is not on fake.sharepoint.com."
     );
-    assert_eq!(env.fake.device_codes(), 0);
     assert!(env.fake.log().is_empty());
     assert_eq!(env.count("select count(*) from graph_signin_runs").await, 0);
 }
@@ -1583,7 +1912,6 @@ async fn bad_requests_are_refused_before_sign_in() {
         assert!(status.is_client_error(), "{body}: {answer}");
         assert_eq!(answer["error"], error, "{body}: {answer}");
     }
-    assert_eq!(env.fake.device_codes(), 0);
     assert_eq!(env.count("select count(*) from graph_signin_runs").await, 0);
 }
 
@@ -1637,7 +1965,6 @@ async fn no_setup_client_hides_and_answers_404() {
     let (status, answer) = env.start(env.body()).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
     assert_eq!(answer["error"], "signin_unavailable");
-    assert_eq!(env.fake.device_codes(), 0);
 }
 
 #[tokio::test]
@@ -1894,10 +2221,14 @@ fn no_secret_token_or_code_in_any_answer_event_or_log() {
     let secrets: Vec<&str> = secrets.lines().filter(|l| !l.is_empty()).collect();
     let users: Vec<&str> = users.lines().filter(|l| !l.is_empty()).collect();
     assert!(
-        secrets.len() >= 4,
-        "secrets, device codes and tokens were issued: {secrets:?}"
+        secrets.len() >= 2,
+        "secrets and tokens were issued: {secrets:?}"
     );
-    assert!(!users.is_empty());
+    assert!(
+        users.len() >= 5,
+        "states, nonces and a code: {}",
+        users.len()
+    );
     assert!(answers.len() > 500, "the answers and events were written");
     for needle in secrets.iter().chain(users.iter()) {
         assert!(
@@ -1923,21 +2254,19 @@ async fn signin_leak_scenario() {
     let dir = std::path::PathBuf::from(dir);
     let env = Env::new().await;
     env.fake.add_drive("team", "Documents").unwrap();
-    let mut user_codes = Vec::new();
 
     let (_, started) = env.start(env.body()).await;
-    user_codes.push(started["user_code"].as_str().unwrap().to_owned());
-    env.fake
-        .decline_device(started["user_code"].as_str().unwrap());
+    env.fake.refuse_authorize(65004, 1);
+    let location = env.authorize(&started).await;
+    env.callback(Some(&env.admin), &location).await;
     env.wait_until_finished(started["run"].as_str().unwrap())
         .await;
 
     let mut body = env.body();
     body["library"] = json!(LIBRARY);
     let (_, started) = env.start(body).await;
-    user_codes.push(started["user_code"].as_str().unwrap().to_owned());
     env.status(started["run"].as_str().unwrap()).await;
-    env.approve(&started);
+    env.approve(&started).await;
     let run = env
         .wait_until_finished(started["run"].as_str().unwrap())
         .await;
@@ -1961,9 +2290,16 @@ async fn signin_leak_scenario() {
     .unwrap();
 
     let mut secrets = env.fake.secrets_issued();
-    secrets.extend(env.fake.device_codes_issued());
     secrets.extend(env.fake.delegated_tokens_issued());
-    // The start answers carry the user code, once, and nothing else secret.
+    // The states, nonces and authorization codes: the start answers carry the first two, once.
+    let mut user_codes = env.codes.lock().unwrap().clone();
+    user_codes.extend(
+        env.fake
+            .authorize_requests()
+            .into_iter()
+            .map(|asked| asked.nonce),
+    );
+    // The start answers carry the state and the nonce, once, and nothing else secret.
     for text in env.starts.lock().unwrap().iter() {
         for secret in &secrets {
             assert!(!text.contains(secret), "a secret is in a start answer");
@@ -1984,114 +2320,121 @@ async fn signin_leak_scenario() {
     println!("{DONE}");
 }
 
-// ---- a saved setup client (D112) -----------------------------------------------------------------
-
-const STILL_PUBLISHING: &str =
-    "Microsoft is still publishing ShareCraft Setup. Try again in a minute.";
-const APP_MISSING_SENTENCE: &str = "Microsoft could not find the ShareCraft Setup app. Set ShareCraft up by hand, and tell whoever runs this ShareCraft.";
+// ---- a saved setup client (D116, D117) ---------------------------------------------------------
 
 impl Env {
-    /// An environment that leaves the setup client to the saved setting, with one saved
-    /// `minutes` minutes ago.
-    async fn with_saved_client(minutes: i64) -> Env {
+    /// An environment that leaves the setup client to the saved setting, saved through a setup
+    /// command with the callback address of each of `origins`.
+    async fn with_saved_client(origins: &[&str]) -> Env {
         let env = Env::build_setting(None, SetupClientSetting::Unset).await;
-        let saved_at = OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
-        let hash = [7_u8; 32];
         let db = env.server.records_db();
-        db.make_setup_command(
-            &hash,
-            "http://127.0.0.1",
-            env.admin.id,
-            saved_at,
-            time::Duration::minutes(15),
-        )
-        .await
-        .unwrap();
-        db.use_setup_command(&hash, SETUP_CLIENT, &env.fake.config().tenant_id, saved_at)
+        for (at, origin) in origins.iter().enumerate() {
+            let hash = [u8::try_from(at).unwrap() + 1; 32];
+            let now = OffsetDateTime::now_utc();
+            db.make_setup_command(
+                &hash,
+                origin,
+                env.admin.id,
+                now,
+                time::Duration::minutes(15),
+            )
             .await
             .unwrap();
-        env.set_timing(SigninTiming {
-            new_client_retry_every: Duration::from_millis(20),
-            new_client_retry_for: Duration::from_secs(5),
-            ..quick()
-        })
-        .await;
+            db.use_setup_command(
+                &hash,
+                SETUP_CLIENT,
+                &env.fake.config().tenant_id,
+                &format!("{origin}/api/microsoft365/signin-callback"),
+                now,
+            )
+            .await
+            .unwrap();
+        }
         env
     }
 }
 
 #[tokio::test]
-async fn new_saved_client_retries_app_missing() {
-    let env = Env::with_saved_client(1).await;
-    env.fake.refuse_device_codes_as_app_missing(2);
+async fn unregistered_address_is_409() {
+    let env = Env::with_saved_client(&["https://share.example.com"]).await;
     let (status, answer) = env.start(env.body()).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-    assert_eq!(env.fake.device_codes(), 1);
-    // The window is on the page: the saved client is the one in use.
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"], "address_not_registered");
+    assert_eq!(
+        answer["message"],
+        "ShareCraft Setup does not know this address yet. Make a new setup command from this address."
+    );
+    assert_eq!(env.count("select count(*) from graph_signin_runs").await, 0);
+    assert!(env.fake.log().is_empty(), "nothing reached Microsoft");
+}
+
+#[tokio::test]
+async fn registered_address_signs_in_with_the_saved_client() {
+    // The test server's own origin is known only once it runs: register it and another.
+    let env = Env::with_saved_client(&[]).await;
+    let own = env.server.origin();
+    let db = env.server.records_db();
+    for (hash, origin) in [
+        ([1_u8; 32], "https://share.example.com"),
+        ([2; 32], own.as_str()),
+    ] {
+        let now = OffsetDateTime::now_utc();
+        db.make_setup_command(
+            &hash,
+            origin,
+            env.admin.id,
+            now,
+            time::Duration::minutes(15),
+        )
+        .await
+        .unwrap();
+        db.use_setup_command(
+            &hash,
+            SETUP_CLIENT,
+            &env.fake.config().tenant_id,
+            &format!("{origin}/api/microsoft365/signin-callback"),
+            now,
+        )
+        .await
+        .unwrap();
+    }
     let (_, settings) = env
         .call(Method::GET, "/api/settings/microsoft365", None)
         .await;
-    assert_eq!(settings["setup_client"]["source"], "saved", "{settings}");
-    assert_eq!(settings["setup_command_allowed"], true);
+    let client = &settings["setup_client"];
+    assert_eq!(client["source"], "saved", "{settings}");
+    assert!(
+        client["registered_at"].as_str().unwrap().contains('T'),
+        "{client}"
+    );
+    assert_eq!(
+        client["redirect_uris"],
+        json!([
+            "https://share.example.com/api/microsoft365/signin-callback",
+            format!("{own}/api/microsoft365/signin-callback"),
+        ])
+    );
+    let run = env.setup().await;
+    assert_eq!(run["state"], "done", "{run}");
+    let asked = env.fake.authorize_requests();
+    assert_eq!(asked[0].client_id, SETUP_CLIENT);
+    assert_eq!(
+        asked[0].redirect_uri,
+        format!("{own}/api/microsoft365/signin-callback")
+    );
 }
 
 #[tokio::test]
-async fn new_saved_client_gives_up_with_the_publishing_sentence() {
-    let env = Env::with_saved_client(1).await;
-    env.set_timing(SigninTiming {
-        new_client_retry_every: Duration::from_millis(20),
-        new_client_retry_for: Duration::from_millis(200),
-        ..quick()
-    })
-    .await;
-    env.fake.refuse_device_codes_as_app_missing(10_000);
-    let (status, answer) = env.start(env.body()).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
-    assert_eq!(answer["message"], STILL_PUBLISHING);
-    assert_eq!(env.fake.device_codes(), 0);
-}
-
-#[tokio::test]
-async fn old_saved_client_does_not_retry() {
-    let env = Env::with_saved_client(31).await;
-    env.fake.refuse_device_codes_as_app_missing(2);
-    let (status, answer) = env.start(env.body()).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
-    assert_eq!(answer["message"], APP_MISSING_SENTENCE);
-    // No second try was made.
-    assert_eq!(env.fake.device_codes(), 0);
-}
-
-#[tokio::test]
-async fn cancel_during_new_client_wait_stops_it() {
-    let env = Env::with_saved_client(1).await;
-    env.set_timing(SigninTiming {
-        new_client_retry_every: Duration::from_millis(100),
-        new_client_retry_for: Duration::from_secs(30),
-        ..quick()
-    })
-    .await;
-    env.fake.refuse_device_codes_as_app_missing(10_000);
-    let begun = Instant::now();
-    let start = env.start(env.body());
-    let cancel = async {
-        let run = loop {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let (_, settings) = env
-                .call(Method::GET, "/api/settings/microsoft365", None)
-                .await;
-            if let Some(id) = settings["active_run"]["run"].as_str() {
-                break id.to_owned();
-            }
-        };
-        env.cancel(&run).await
-    };
-    let ((status, answer), (cancelled, _)) = tokio::join!(start, cancel);
-    assert_eq!(cancelled, StatusCode::OK);
-    assert_ne!(status, StatusCode::ACCEPTED, "{answer}");
-    assert!(begun.elapsed() < Duration::from_secs(5));
-    assert_eq!(env.fake.device_codes(), 0);
-    env.fake.refuse_device_codes_as_app_missing(0);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(env.fake.device_codes(), 0, "a task asked for a code later");
+async fn environment_and_built_in_clients_take_any_allowed_address() {
+    let env = Env::new().await;
+    let (_, settings) = env
+        .call(Method::GET, "/api/settings/microsoft365", None)
+        .await;
+    assert_eq!(settings["setup_client"]["source"], "environment");
+    assert!(settings["setup_client"]["registered_at"].is_null());
+    assert_eq!(settings["setup_client"]["redirect_uris"], json!([]));
+    let mut body = env.body();
+    body["origin"] = json!("https://anywhere.example.com");
+    let (status, answer) = env.start(body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
 }

@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::graph_signin::setup_command_allowed;
+use super::graph_signin::{CALLBACK_PATH, setup_command_allowed};
 use super::settings::{admin_only, record, tenant_event};
 use super::{ApiError, JsonBody};
 use crate::AppState;
@@ -60,6 +60,9 @@ pub(crate) struct ScriptQuery {
 pub(crate) struct ClientIds {
     client_id: String,
     tenant_id: String,
+    /// The sign-in callback the script registered: the command's origin and
+    /// [`CALLBACK_PATH`] (D115).
+    redirect_uri: String,
 }
 
 fn rfc3339(at: OffsetDateTime) -> Option<String> {
@@ -124,6 +127,23 @@ fn clean_origin(text: &str) -> Option<String> {
     (origin.len() <= MAX_ORIGIN).then_some(origin)
 }
 
+/// `text` as an origin Microsoft sends sign-ins back to (D121): a clean origin (`400
+/// bad_origin` otherwise) that is `https`, or `http` on `localhost` or `127.0.0.1` (`400
+/// origin_not_https` otherwise).
+pub(crate) fn returnable_origin(text: &str) -> Result<String, ApiError> {
+    let origin = clean_origin(text).ok_or(ApiError::BadOrigin)?;
+    if let Some(authority) = origin.strip_prefix("http://") {
+        let host = authority
+            .rsplit_once(':')
+            .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+            .map_or(authority, |(host, _)| host);
+        if host != "localhost" && host != "127.0.0.1" {
+            return Err(ApiError::OriginNotHttps);
+        }
+    }
+    Ok(origin)
+}
+
 /// A new code: 43 base64url characters, or `None` when the system has no randomness.
 fn new_code() -> Option<String> {
     let mut bytes = [0u8; CODE_BYTES];
@@ -177,7 +197,8 @@ fn script_answer(text: String, download: bool) -> Response {
 
 /// `POST /api/settings/microsoft365/setup-commands`: makes a code, for administrators. `403`
 /// when the environment fixes or hides the setup client, `400 bad_origin` for an origin that is
-/// not a bare http or https origin. Answers `{code, expires_at, script_url, windows, pwsh,
+/// not a bare http or https origin, `400 origin_not_https` for plain http on a host other than
+/// this computer, which Microsoft cannot send sign-ins back to (D121). Answers `{code, expires_at, script_url, windows, pwsh,
 /// download_url}`: the only time the code is answered. A code made earlier and not used is void
 /// from now on. Recorded as `graph_setup_command.made` (never the code).
 pub(crate) async fn make_command(
@@ -189,7 +210,7 @@ pub(crate) async fn make_command(
     if !setup_command_allowed(&state) {
         return Err(ApiError::Forbidden);
     }
-    let origin = clean_origin(&body.origin).ok_or(ApiError::BadOrigin)?;
+    let origin = returnable_origin(&body.origin)?;
     let code = new_code().ok_or_else(|| {
         eprintln!("sharecraft-server: no randomness for a setup command");
         ApiError::Unavailable
@@ -290,11 +311,12 @@ fn guid(text: &str) -> Option<String> {
         .map(|id| id.hyphenated().to_string())
 }
 
-/// `POST /api/microsoft365/setup-script/{code}`, no sign-in: the script's answer. `200 {saved:
-/// true}`, `410 setup_command_used` for a code used before, `404 not_found` for one that is
-/// unknown, voided or expired, `400` for ids that are not GUIDs (never echoed). The setting is
-/// saved and the code used in one transaction, so of two posts racing with one code exactly one
-/// saves.
+/// `POST /api/microsoft365/setup-script/{code}`, no sign-in: the script's answer, `{client_id,
+/// tenant_id, redirect_uri}`. `200 {saved: true}`, `410 setup_command_used` for a code used
+/// before, `404 not_found` for one that is unknown, voided or expired, `400` for ids that are not
+/// GUIDs or a `redirect_uri` that is not the command's origin and [`CALLBACK_PATH`] (never
+/// echoed). The setting is saved, with the redirect added to its `redirect_uris` (D116), and the
+/// code used in one transaction, so of two posts racing with one code exactly one saves.
 pub(crate) async fn save_client(
     State(state): State<AppState>,
     Path(code): Path<String>,
@@ -306,14 +328,22 @@ pub(crate) async fn save_client(
     let (Some(client_id), Some(tenant_id)) = (guid(&ids.client_id), guid(&ids.tenant_id)) else {
         return Err(ApiError::BadRequest);
     };
+    let now = OffsetDateTime::now_utc();
+    let hash = hash_of(&code);
+    // A live command must name its own callback; a used or unknown one is answered as such below.
+    let live = state
+        .db()
+        .live_setup_command(&hash, now)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    if let Some(command) = &live
+        && ids.redirect_uri != format!("{}{CALLBACK_PATH}", command.origin)
+    {
+        return Err(ApiError::BadRequest);
+    }
     let outcome = state
         .db()
-        .use_setup_command(
-            &hash_of(&code),
-            &client_id,
-            &tenant_id,
-            OffsetDateTime::now_utc(),
-        )
+        .use_setup_command(&hash, &client_id, &tenant_id, &ids.redirect_uri, now)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
     match outcome {
@@ -329,6 +359,7 @@ pub(crate) async fn save_client(
                     detail: json!({
                         "client_id": saved.client_id,
                         "tenant_id": saved.tenant_id,
+                        "redirect_uri": ids.redirect_uri,
                     }),
                 },
             )
@@ -377,6 +408,33 @@ mod tests {
         ] {
             assert_eq!(clean_origin(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn only_origins_microsoft_returns_to_are_kept() {
+        for good in [
+            "https://share.example.com",
+            "https://192.168.1.10:8443",
+            "http://localhost:8787",
+            "http://127.0.0.1",
+            "http://LocalHost/",
+        ] {
+            assert!(returnable_origin(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://192.168.1.10:8787",
+            "http://share.example.com",
+            "http://[::1]:8787",
+            "http://localhost.example.com",
+            "http://127.0.0.2",
+        ] {
+            assert_eq!(
+                returnable_origin(bad),
+                Err(ApiError::OriginNotHttps),
+                "{bad}"
+            );
+        }
+        assert_eq!(returnable_origin("ftp://a"), Err(ApiError::BadOrigin));
     }
 
     #[test]

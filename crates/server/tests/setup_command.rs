@@ -82,8 +82,17 @@ async fn current(server: &TestServer, admin: &common::TestUser) -> Value {
         .unwrap()
 }
 
+/// The callback address of a command made from `origin`.
+fn callback(origin: &str) -> String {
+    format!("{origin}/api/microsoft365/signin-callback")
+}
+
+fn ids_for(origin: &str) -> Value {
+    json!({ "client_id": CLIENT, "tenant_id": TENANT, "redirect_uri": callback(origin) })
+}
+
 fn ids() -> Value {
-    json!({ "client_id": CLIENT, "tenant_id": TENANT })
+    ids_for(ORIGIN)
 }
 
 #[tokio::test]
@@ -251,7 +260,7 @@ async fn posting_saves_and_voids() {
     let admin = server.admin("Setup admin").await;
     let (_, answer) = make(&server, &admin, ORIGIN).await;
     let code = answer["code"].as_str().unwrap();
-    let upper = json!({ "client_id": CLIENT.to_uppercase(), "tenant_id": TENANT.to_uppercase() });
+    let upper = json!({ "client_id": CLIENT.to_uppercase(), "tenant_id": TENANT.to_uppercase(), "redirect_uri": callback(ORIGIN) });
     let (status, text) = post(&server, code, &upper).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(
@@ -304,7 +313,8 @@ async fn posting_twice_is_410() {
     let (_, answer) = make(&server, &admin, ORIGIN).await;
     let code = answer["code"].as_str().unwrap();
     assert_eq!(post(&server, code, &ids()).await.0, StatusCode::OK);
-    let other = json!({ "client_id": TENANT, "tenant_id": CLIENT });
+    let other =
+        json!({ "client_id": TENANT, "tenant_id": CLIENT, "redirect_uri": callback(ORIGIN) });
     let (status, text) = post(&server, code, &other).await;
     assert_eq!(status, StatusCode::GONE, "{text}");
     assert_eq!(
@@ -328,11 +338,12 @@ async fn posting_non_guids_is_400_without_echo() {
     let (_, answer) = make(&server, &admin, ORIGIN).await;
     let code = answer["code"].as_str().unwrap();
     for body in [
-        json!({ "client_id": "evil-client-value", "tenant_id": TENANT }),
-        json!({ "client_id": CLIENT, "tenant_id": "evil-tenant-value" }),
-        json!({ "client_id": "", "tenant_id": "" }),
+        json!({ "client_id": "evil-client-value", "tenant_id": TENANT, "redirect_uri": callback(ORIGIN) }),
+        json!({ "client_id": CLIENT, "tenant_id": "evil-tenant-value", "redirect_uri": callback(ORIGIN) }),
+        json!({ "client_id": "", "tenant_id": "", "redirect_uri": "" }),
         json!({ "client_id": CLIENT }),
-        json!({ "client_id": CLIENT, "tenant_id": TENANT, "extra": "evil-extra-value" }),
+        json!({ "client_id": CLIENT, "tenant_id": TENANT }),
+        json!({ "client_id": CLIENT, "tenant_id": TENANT, "redirect_uri": callback(ORIGIN), "extra": "evil-extra-value" }),
     ] {
         let (status, text) = post(&server, code, &body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -371,7 +382,12 @@ async fn a_newer_command_voids_the_older() {
     assert!(text.ends_with(&format!(
         "\n}} -ShareCraft 'http://127.0.0.1:8080' -Code '{new}'\n"
     )));
-    assert_eq!(post(&server, new, &ids()).await.0, StatusCode::OK);
+    assert_eq!(
+        post(&server, new, &ids_for("http://127.0.0.1:8080"))
+            .await
+            .0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -392,6 +408,90 @@ async fn posting_without_origin_is_accepted() {
         response.json::<Value>().await.unwrap(),
         json!({ "saved": true })
     );
+}
+
+#[tokio::test]
+async fn post_back_saves_the_redirect() {
+    let server = server().await;
+    let admin = server.admin("Setup admin").await;
+    for origin in [ORIGIN, "http://localhost:8787", ORIGIN] {
+        let (_, answer) = make(&server, &admin, origin).await;
+        let code = answer["code"].as_str().unwrap();
+        let (status, text) = post(&server, code, &ids_for(origin)).await;
+        assert_eq!(status, StatusCode::OK, "{origin}: {text}");
+    }
+    let saved = server
+        .records_db()
+        .saved_setup_client()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.redirect_uris,
+        [callback(ORIGIN), callback("http://localhost:8787")]
+    );
+    let settings: Value = server
+        .http(Some(&admin))
+        .get(server.url("/api/settings/microsoft365"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        settings["setup_client"]["redirect_uris"],
+        json!([callback(ORIGIN), callback("http://localhost:8787")])
+    );
+    assert!(
+        settings["setup_client"]["registered_at"]
+            .as_str()
+            .unwrap()
+            .contains('T')
+    );
+}
+
+#[tokio::test]
+async fn post_back_with_a_foreign_redirect_is_400() {
+    let server = server().await;
+    let admin = server.admin("Setup admin").await;
+    let (_, answer) = make(&server, &admin, ORIGIN).await;
+    let code = answer["code"].as_str().unwrap();
+    for redirect in [
+        "https://evil.example.com/api/microsoft365/signin-callback".to_owned(),
+        format!("{ORIGIN}/api/microsoft365/other"),
+        format!("{ORIGIN}/api/microsoft365/signin-callback/"),
+        format!("{ORIGIN}:443/api/microsoft365/signin-callback"),
+        "http://share.example.com/api/microsoft365/signin-callback".to_owned(),
+    ] {
+        let body = json!({ "client_id": CLIENT, "tenant_id": TENANT, "redirect_uri": redirect });
+        let (status, text) = post(&server, code, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{redirect}: {text}");
+        assert!(!text.contains("evil"), "{text}");
+    }
+    // None of it used the code.
+    assert_eq!(current(&server, &admin).await["state"], "waiting");
+    assert!(
+        server
+            .records_db()
+            .saved_setup_client()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(post(&server, code, &ids()).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn making_from_an_http_lan_address_is_refused() {
+    let server = server().await;
+    let admin = server.admin("Setup admin").await;
+    for origin in ["http://192.168.1.10:8787", "http://sharecraft.lan"] {
+        let (status, answer) = make(&server, &admin, origin).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{origin}: {answer}");
+        assert_eq!(answer["error"], "origin_not_https", "{origin}");
+    }
+    assert_eq!(current(&server, &admin).await, json!({ "state": null }));
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
-//! The administrator's device-code sign-in against the fake Graph. No request leaves the
-//! machine and every credential here is made up.
+//! The administrator's browser sign-in (authorization code with PKCE) against the fake Graph: the
+//! authorize address, and redeeming the code. No request leaves the machine and every credential
+//! here is made up.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,15 +13,19 @@
 #[allow(dead_code)]
 mod fake_graph;
 
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
 
+use base64::Engine as _;
 use fake_graph::{Admin, Config, FakeGraph, Role};
+use reqwest::Url;
 use server::graph::{GraphBases, http_client};
 use server::graph_signin::{
-    AdminTokens, DeviceCode, Poll, SigninFailure, SigninScopes, SigninTiming, start_device_code,
+    AdminTokens, Pkce, SigninFailure, SigninScopes, authorize_url, failure_for, redeem_code,
 };
+use sha2::{Digest, Sha256};
 
 const CLIENT: &str = "3a5b1c2d-0000-4000-8000-1234567890ab";
+const REDIRECT: &str = "https://share.example.com/api/microsoft365/signin-callback";
 
 fn fake() -> FakeGraph {
     FakeGraph::start(Config::default()).unwrap()
@@ -28,13 +33,6 @@ fn fake() -> FakeGraph {
 
 fn bases(fake: &FakeGraph) -> GraphBases {
     GraphBases::loopback(&fake.graph_base(), &fake.graph_base()).expect("loopback bases")
-}
-
-fn timing() -> SigninTiming {
-    SigninTiming {
-        poll_floor: Duration::from_millis(50),
-        ..SigninTiming::default()
-    }
 }
 
 fn admin(fake: &FakeGraph) -> Admin {
@@ -46,171 +44,153 @@ fn admin(fake: &FakeGraph) -> Admin {
     }
 }
 
-async fn start(fake: &FakeGraph, timing: &SigninTiming) -> DeviceCode {
-    start_device_code(
+fn query(url: &Url) -> HashMap<String, String> {
+    url.query_pairs().into_owned().collect()
+}
+
+/// Opens `url` at the fake, which answers at once; the query Microsoft sends the browser back
+/// with.
+async fn authorize(url: &Url) -> HashMap<String, String> {
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let response = browser.get(url.clone()).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    let location = response.headers()["location"].to_str().unwrap();
+    query(&Url::parse(location).unwrap())
+}
+
+async fn redeem(fake: &FakeGraph, pkce: &Pkce, code: &str) -> Result<AdminTokens, SigninFailure> {
+    redeem_code(
         &http_client().unwrap(),
         &bases(fake),
         CLIENT,
+        code,
+        REDIRECT,
+        pkce.verifier(),
         SigninScopes::Setup,
-        timing,
+        pkce.nonce(),
     )
     .await
-    .unwrap()
 }
 
-async fn poll(fake: &FakeGraph, code: &mut DeviceCode) -> Poll {
-    code.poll(&http_client().unwrap(), &bases(fake), CLIENT)
-        .await
-}
-
-fn tokens(poll: Poll) -> AdminTokens {
-    match poll {
-        Poll::Done(tokens) => tokens,
-        other => panic!("expected tokens, got {other:?}"),
+#[test]
+fn pkce_values_are_random_base64url_and_the_challenge_is_s256() {
+    let one = Pkce::new().unwrap();
+    let two = Pkce::new().unwrap();
+    for value in [one.verifier(), one.state(), one.nonce(), one.challenge()] {
+        assert_eq!(value.len(), 43, "{value}");
+        assert!(
+            value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
+    }
+    let hashed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(one.verifier().as_bytes()));
+    assert_eq!(one.challenge(), hashed);
+    assert_ne!(one.verifier(), two.verifier());
+    assert_ne!(one.state(), two.state());
+    assert_ne!(one.nonce(), two.nonce());
+    assert_ne!(one.state(), one.nonce());
+    let shown = format!("{one:?}");
+    for secret in [one.verifier(), one.state(), one.nonce()] {
+        assert!(!shown.contains(secret), "{shown}");
     }
 }
 
-#[tokio::test]
-async fn device_sign_in_end_to_end() {
+#[test]
+fn authorize_url_carries_everything_microsoft_needs() {
     let fake = fake();
-    let mut code = start(&fake, &timing()).await;
+    let pkce = Pkce::new().unwrap();
+    let url = authorize_url(&bases(&fake), CLIENT, REDIRECT, SigninScopes::Grant, &pkce).unwrap();
     assert_eq!(
-        code.verification_uri().as_str(),
-        format!("{}/device", fake.graph_base())
+        url.as_str().split('?').next().unwrap(),
+        format!("{}/organizations/oauth2/v2.0/authorize", fake.graph_base())
     );
-    assert_eq!(Some(code.user_code().to_owned()), fake.last_user_code());
-    assert!(matches!(poll(&fake, &mut code).await, Poll::Pending));
-    assert!(matches!(poll(&fake, &mut code).await, Poll::Pending));
+    let asked = query(&url);
+    assert_eq!(asked["client_id"], CLIENT);
+    assert_eq!(asked["response_type"], "code");
+    assert_eq!(asked["redirect_uri"], REDIRECT);
+    assert_eq!(asked["scope"], SigninScopes::Grant.scope());
+    assert_eq!(asked["state"], pkce.state());
+    assert_eq!(asked["nonce"], pkce.nonce());
+    assert_eq!(asked["code_challenge"], pkce.challenge());
+    assert_eq!(asked["code_challenge_method"], "S256");
+    assert_eq!(asked["prompt"], "select_account");
+    assert!(!asked.contains_key("code_verifier"));
+    assert!(!url.as_str().contains(pkce.verifier()));
+}
+
+#[tokio::test]
+async fn browser_sign_in_end_to_end() {
+    let fake = fake();
     let who = admin(&fake);
-    assert!(fake.approve_device(code.user_code(), who.clone()));
-    let signed_in = tokens(poll(&fake, &mut code).await);
+    fake.set_authorize_admin(who.clone());
+    let pkce = Pkce::new().unwrap();
+    let url = authorize_url(&bases(&fake), CLIENT, REDIRECT, SigninScopes::Setup, &pkce).unwrap();
+    let back = authorize(&url).await;
+    assert_eq!(back["state"], pkce.state());
+    let signed_in = redeem(&fake, &pkce, &back["code"]).await.unwrap();
     assert_eq!(signed_in.tenant_id(), who.tid);
     assert_eq!(signed_in.account(), who.name);
     assert!(!signed_in.bearer().is_empty());
     assert!(signed_in.check_tenant(&who.tid).is_ok());
-    let asked = fake.scopes_asked();
-    assert_eq!(asked, vec![SigninScopes::Setup.scope()]);
-    assert!(asked.iter().all(|scope| !scope.contains("offline_access")));
-    // A code works once: asking again is refused.
-    assert!(matches!(
-        poll(&fake, &mut code).await,
-        Poll::Failed(SigninFailure::Expired)
-    ));
+    // A code works once.
+    assert_eq!(
+        redeem(&fake, &pkce, &back["code"]).await.unwrap_err(),
+        SigninFailure::Other
+    );
 }
 
 #[tokio::test]
-async fn interval_floor_and_slow_down() {
+async fn a_wrong_verifier_or_nonce_is_refused() {
     let fake = fake();
-    fake.set_device_timing(900, 1);
-    let mut code = start(&fake, &timing()).await;
-    assert_eq!(code.wait(), Duration::from_secs(1));
-    assert!(fake.slow_down_device(code.user_code()));
-    assert!(matches!(poll(&fake, &mut code).await, Poll::Pending));
-    assert_eq!(code.wait(), Duration::from_secs(6));
-
-    // An interval below the floor is lifted to it.
-    fake.set_device_timing(900, 0);
-    let code = start(&fake, &timing()).await;
-    assert_eq!(code.wait(), Duration::from_millis(50));
-}
-
-#[tokio::test]
-async fn expiry_is_capped_and_ends_without_another_poll() {
-    let fake = fake();
-    fake.set_device_timing(5000, 1);
-    let cap = Duration::from_millis(200);
-    let timing = SigninTiming {
-        code_cap: cap,
-        ..timing()
-    };
-    let mut code = start(&fake, &timing).await;
-    assert!(code.expires_at() <= Instant::now() + cap);
-    assert!(!code.expired());
-    tokio::time::sleep(cap + Duration::from_millis(100)).await;
-    assert!(code.expired());
-    let before = fake.polls();
-    assert!(matches!(
-        poll(&fake, &mut code).await,
-        Poll::Failed(SigninFailure::Expired)
-    ));
-    assert_eq!(fake.polls(), before);
-}
-
-#[tokio::test]
-async fn declined_expired_and_refused_codes() {
-    let fake = fake();
-    let mut declined = start(&fake, &timing()).await;
-    assert!(fake.decline_device(declined.user_code()));
-    assert!(matches!(
-        poll(&fake, &mut declined).await,
-        Poll::Failed(SigninFailure::Declined)
-    ));
-
-    let mut expired = start(&fake, &timing()).await;
-    assert!(fake.expire_device(expired.user_code()));
-    assert!(matches!(
-        poll(&fake, &mut expired).await,
-        Poll::Failed(SigninFailure::Expired)
-    ));
-
-    let mut refused = start(&fake, &timing()).await;
-    assert!(fake.refuse_device(refused.user_code(), &[53003]));
-    assert!(matches!(
-        poll(&fake, &mut refused).await,
-        Poll::Failed(SigninFailure::ConditionalAccess)
-    ));
-
-    let mut unknown = start(&fake, &timing()).await;
-    assert!(fake.refuse_device(unknown.user_code(), &[12345]));
-    assert!(matches!(
-        poll(&fake, &mut unknown).await,
-        Poll::Failed(SigninFailure::Other)
-    ));
-}
-
-#[tokio::test]
-async fn network_errors_are_ridden_out_twice_then_offline() {
-    let fake = fake();
-    let mut code = start(&fake, &timing()).await;
+    let pkce = Pkce::new().unwrap();
+    let other = Pkce::new().unwrap();
+    let url = authorize_url(&bases(&fake), CLIENT, REDIRECT, SigninScopes::Setup, &pkce).unwrap();
+    let back = authorize(&url).await;
     let client = http_client().unwrap();
-    // Nothing listens on port 1 of the loopback address: the connection is refused.
-    let dead = GraphBases::loopback("http://127.0.0.1:1", "http://127.0.0.1:1").unwrap();
-    let before = code.wait();
-    assert!(matches!(
-        code.poll(&client, &dead, CLIENT).await,
-        Poll::Pending
-    ));
-    assert!(matches!(
-        code.poll(&client, &dead, CLIENT).await,
-        Poll::Pending
-    ));
-    // The usual wait, not a longer one.
-    assert_eq!(code.wait(), before);
-    // An answer from the service starts the count again.
-    assert!(matches!(poll(&fake, &mut code).await, Poll::Pending));
-    assert!(matches!(
-        code.poll(&client, &dead, CLIENT).await,
-        Poll::Pending
-    ));
-    assert!(matches!(
-        code.poll(&client, &dead, CLIENT).await,
-        Poll::Pending
-    ));
-    assert!(matches!(
-        code.poll(&client, &dead, CLIENT).await,
-        Poll::Failed(SigninFailure::Offline)
-    ));
+    // Another verifier: Microsoft refuses.
+    let wrong = redeem_code(
+        &client,
+        &bases(&fake),
+        CLIENT,
+        &back["code"],
+        REDIRECT,
+        other.verifier(),
+        SigninScopes::Setup,
+        pkce.nonce(),
+    )
+    .await;
+    assert_eq!(wrong.unwrap_err(), SigninFailure::Other);
+    // The right verifier, but an ID token for another sign-in: ShareCraft refuses.
+    let wrong_nonce = redeem_code(
+        &client,
+        &bases(&fake),
+        CLIENT,
+        &back["code"],
+        REDIRECT,
+        pkce.verifier(),
+        SigninScopes::Setup,
+        other.nonce(),
+    )
+    .await;
+    assert_eq!(wrong_nonce.unwrap_err(), SigninFailure::Other);
 }
 
 #[tokio::test]
 async fn wrong_tenant_is_refused() {
     let fake = fake();
-    let mut code = start(&fake, &timing()).await;
     let mut who = admin(&fake);
     let expected = who.tid.clone();
     who.tid = "11111111-2222-4333-8444-555555555555".to_owned();
-    assert!(fake.approve_device(code.user_code(), who.clone()));
-    let signed_in = tokens(poll(&fake, &mut code).await);
+    fake.set_authorize_admin(who.clone());
+    let pkce = Pkce::new().unwrap();
+    let url = authorize_url(&bases(&fake), CLIENT, REDIRECT, SigninScopes::Setup, &pkce).unwrap();
+    let back = authorize(&url).await;
+    let signed_in = redeem(&fake, &pkce, &back["code"]).await.unwrap();
     assert_eq!(signed_in.tenant_id(), who.tid);
     assert_eq!(
         signed_in.check_tenant(&expected),
@@ -220,49 +200,54 @@ async fn wrong_tenant_is_refused() {
 }
 
 #[tokio::test]
+async fn offline_service_is_offline() {
+    let pkce = Pkce::new().unwrap();
+    // Nothing listens on port 1 of the loopback address: the connection is refused.
+    let dead = GraphBases::loopback("http://127.0.0.1:1", "http://127.0.0.1:1").unwrap();
+    let answer = redeem_code(
+        &http_client().unwrap(),
+        &dead,
+        CLIENT,
+        "fake-code",
+        REDIRECT,
+        pkce.verifier(),
+        SigninScopes::Setup,
+        pkce.nonce(),
+    )
+    .await;
+    assert_eq!(answer.unwrap_err(), SigninFailure::Offline);
+}
+
+#[tokio::test]
 async fn refresh_token_is_dropped_unread() {
     let fake = fake();
     fake.set_send_refresh_token_anyway(true);
-
-    // The switch works: a raw poll of another code does get a refresh token.
-    let raw = reqwest::Client::new();
-    let base = fake.graph_base();
-    let started: serde_json::Value = raw
-        .post(format!("{base}/organizations/oauth2/v2.0/devicecode"))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!("client_id={CLIENT}&scope=openid"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(fake.approve_device(started["user_code"].as_str().unwrap(), admin(&fake)));
-    let device = started["device_code"].as_str().unwrap();
-    let answer: serde_json::Value = raw
-        .post(format!("{base}/organizations/oauth2/v2.0/token"))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code\
-             &client_id={CLIENT}&device_code={device}"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let refresh = answer["refresh_token"].as_str().unwrap().to_owned();
-    assert!(refresh.starts_with("fake-refresh-"));
-
-    // The sign-in never keeps one.
-    let mut code = start(&fake, &timing()).await;
-    assert!(fake.approve_device(code.user_code(), admin(&fake)));
-    let poll_result = poll(&fake, &mut code).await;
-    let shown = format!("{poll_result:?}");
-    assert!(!shown.contains("refresh"), "{shown}");
-    let signed_in = tokens(poll_result);
+    let pkce = Pkce::new().unwrap();
+    let url = authorize_url(&bases(&fake), CLIENT, REDIRECT, SigninScopes::Setup, &pkce).unwrap();
+    let back = authorize(&url).await;
+    let signed_in = redeem(&fake, &pkce, &back["code"]).await.unwrap();
     let shown = format!("{signed_in:?}");
     assert!(!shown.contains("fake-refresh"), "{shown}");
     assert!(!shown.contains(signed_in.bearer()), "{shown}");
+}
+
+#[test]
+fn security_defaults_and_declines_have_their_own_failures() {
+    assert_eq!(
+        failure_for("access_denied", &[530_035]),
+        SigninFailure::SecurityDefaults
+    );
+    assert!(SigninFailure::SecurityDefaults.opens_manual());
+    assert_eq!(
+        SigninFailure::SecurityDefaults.sentence("contoso", "contoso.sharepoint.com"),
+        "Your organisation's security defaults block this sign-in. Sign in with an account that has MFA set up, or set ShareCraft up by hand below."
+    );
+    assert_eq!(
+        failure_for("access_denied", &[65004]),
+        SigninFailure::Declined
+    );
+    assert_eq!(
+        failure_for("access_denied", &[53003]),
+        SigninFailure::ConditionalAccess
+    );
 }

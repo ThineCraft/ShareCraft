@@ -21,6 +21,8 @@ pub struct SetupClient {
     pub client_id: String,
     pub tenant_id: String,
     pub registered_at: OffsetDateTime,
+    /// The sign-in callback addresses registered through setup commands, oldest first (D116).
+    pub redirect_uris: Vec<String>,
 }
 
 /// Where a setup command stands.
@@ -169,11 +171,16 @@ impl Db {
     /// `graph_setup_client` setting, changed by the administrator who made the code. Of two
     /// racing uses exactly one saves. `Used` when the code was used before, `Unknown` when no
     /// live code has this hash.
+    ///
+    /// `redirect_uri` is added to the saved client's `redirect_uris` when the client id is the
+    /// one saved already (never replacing the list, so two addresses can both work); a different
+    /// client id starts a list of its own, since the old addresses are on the old registration.
     pub async fn use_setup_command(
         &self,
         code_hash: &[u8; 32],
         client_id: &str,
         tenant_id: &str,
+        redirect_uri: &str,
         now: OffsetDateTime,
     ) -> Result<UseOutcome, DbError> {
         let mut tx = self.pool().begin().await?;
@@ -203,10 +210,23 @@ impl Db {
                 UseOutcome::Unknown
             });
         };
+        let before: Option<Value> =
+            sqlx::query_scalar("select value from settings where key = $1 for update")
+                .bind(SETUP_CLIENT_KEY)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let mut redirect_uris = before
+            .as_ref()
+            .filter(|value| value.get("client_id").and_then(Value::as_str) == Some(client_id))
+            .map(redirects_of)
+            .unwrap_or_default();
+        if !redirect_uris.iter().any(|known| known == redirect_uri) {
+            redirect_uris.push(redirect_uri.to_owned());
+        }
         sqlx::query(
             "insert into settings (key, value, changed_by, changed_at) \
              values ($1, jsonb_build_object('client_id', $2::text, 'tenant_id', $3::text, \
-                     'registered_at', $4::timestamptz), $5, $4) \
+                     'registered_at', $4::timestamptz, 'redirect_uris', $6::jsonb), $5, $4) \
              on conflict (key) do update set value = excluded.value, \
                  changed_by = excluded.changed_by, changed_at = excluded.changed_at",
         )
@@ -215,6 +235,7 @@ impl Db {
         .bind(tenant_id)
         .bind(now)
         .bind(made_by)
+        .bind(Value::from(redirect_uris.clone()))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -222,6 +243,7 @@ impl Db {
             client_id: client_id.to_owned(),
             tenant_id: tenant_id.to_owned(),
             registered_at: now,
+            redirect_uris,
         }))
     }
 
@@ -255,9 +277,24 @@ impl Db {
                     client_id,
                     tenant_id,
                     registered_at,
+                    redirect_uris: redirects_of(&value),
                 }),
                 _ => None,
             },
         )
     }
+}
+
+/// The `redirect_uris` strings of a saved setting; none when it has no list (saved before D116).
+fn redirects_of(value: &Value) -> Vec<String> {
+    value
+        .get("redirect_uris")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }

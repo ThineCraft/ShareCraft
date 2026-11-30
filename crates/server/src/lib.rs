@@ -167,6 +167,8 @@ struct Shared {
     s3: Arc<s3::S3>,
     /// One Microsoft Graph client per recorded Microsoft 365 tenant.
     graphs: graph::Graphs,
+    /// The administrator sign-ins waiting for Microsoft to send the browser back.
+    pending_signins: graph_signin::PendingSignins,
     /// The sync worker's wakes, turns and back-off.
     sources: source_sync::Sources,
     /// The write worker's wake and the blocked libraries it probes again.
@@ -231,6 +233,7 @@ impl AppState {
                 share_logins: Arc::new(share_login::ShareLogins::default()),
                 s3: Arc::new(s3),
                 graphs,
+                pending_signins: graph_signin::PendingSignins::default(),
                 sources: source_sync::Sources::default(),
                 writes: source_write::SourceWrites::default(),
             }),
@@ -285,6 +288,11 @@ impl AppState {
     #[must_use]
     pub fn graphs(&self) -> &graph::Graphs {
         &self.shared.graphs
+    }
+
+    /// The administrator sign-ins waiting for Microsoft to send the browser back (D118).
+    pub(crate) fn pending_signins(&self) -> &graph_signin::PendingSignins {
+        &self.shared.pending_signins
     }
 
     /// The settings the server runs with.

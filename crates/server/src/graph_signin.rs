@@ -1,36 +1,47 @@
 // Ported from DriveCraft src/auth.rs at 60d012d (MIT, ThineCraft)
-//! The administrator's sign-in to Microsoft 365, by device code.
+//! The administrator's sign-in to Microsoft 365, in the browser: the authorization code flow with
+//! PKCE (D114 to D124).
 //!
-//! An administrator opens a Microsoft page, types a short code and signs in. ShareCraft polls
-//! the token endpoint until Microsoft says yes, no or "not yet". What comes back is an
-//! [`AdminTokens`] value held in memory by the run that asked for it and dropped when the run
-//! ends. There is no refresh token, no `offline_access`, no token file and no row: if an answer
-//! carries a refresh token anyway, it is never read.
+//! The page opens Microsoft's sign-in page at [`authorize_url`] in a new tab; Microsoft sends the
+//! browser back to ShareCraft's callback with a code and the state, and the run that asked
+//! redeems the code with [`redeem_code`] and its PKCE verifier, with no client secret. What comes
+//! back is an [`AdminTokens`] value held in memory by that run and dropped when it ends. There is
+//! no refresh token, no `offline_access`, no token file and no row: if an answer carries a refresh
+//! token anyway, it is never read.
 //!
-//! What never leaves this module: a token, a device code, a user code (except through
-//! [`DeviceCode::user_code`], once, in the start answer), or a word of an answer's text. Only
+//! The verifier, the state and the nonce ([`Pkce`]) live only in memory, in [`PendingSignins`],
+//! keyed by the SHA-256 of the state (D118). They are never written to the database or logged.
+//!
+//! What never leaves this module: a token, a code, a verifier, or a word of an answer's text. Only
 //! the `error` word and the numeric `error_codes` of a failed answer are read; the
 //! `error_description` never is. Nothing here logs.
 //!
-//! Secret strings (the access token, the ID token, the device code, the user code) are moved
-//! out of the parsed answer rather than cloned, and every copy this module owns is wiped when
-//! it is finished with: the answer's body, the parsed JSON, the request form and the moved
+//! Secret strings (the access token, the ID token, the code, the verifier, the state and the
+//! nonce) are moved rather than cloned where this module can, and every copy it owns is wiped
+//! when it is finished with: the answer's body, the parsed JSON, the request form and the moved
 //! strings. Wiping is best effort.
 //!
 //! What is not wiped: the copies inside reqwest, hyper and the TLS library (the request body
 //! handed to reqwest, each response chunk and the TLS records), serde_json's parsing scratch,
-//! the growth copies of the form string built by `graph_auth::form`, memory the allocator has
-//! already freed, registers and stack slots, and anything the operating system swaps out or
-//! writes to a crash dump. The bearer token lent out by [`AdminTokens::bearer`] is copied into
-//! request headers by whoever uses it, and those copies are theirs.
+//! the growth copies of the form string built by `graph_auth::form`, the authorize address
+//! handed to the page, memory the allocator has already freed, registers and stack slots, and
+//! anything the operating system swaps out or writes to a crash dump. The bearer token lent out
+//! by [`AdminTokens::bearer`] is copied into request headers by whoever uses it, and those copies
+//! are theirs.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use collab_core::ids::UserId;
 use reqwest::Url;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
+use uuid::Uuid;
 
 use crate::graph::{GraphBases, join};
 use crate::graph_auth::form;
@@ -39,20 +50,15 @@ use crate::graph_auth::form;
 pub const DEFAULT_TENANT: &str = "organizations";
 
 const GRAPH: &str = "https://graph.microsoft.com/";
-const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// How long one request to the sign-in service may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// What `slow_down` adds to the wait between polls.
-const SLOW_DOWN: Duration = Duration::from_secs(5);
 /// Used when the service does not say how long a token lasts.
 const DEFAULT_LIFETIME: Duration = Duration::from_secs(3600);
-/// The wait between polls never grows past this because of `slow_down` or a service hiccup.
-const LONGEST_INTERVAL: Duration = Duration::from_secs(60);
-/// The most body a token or device-code answer may have; it is read into one buffer of this size
-/// so no growth copy is left behind.
+/// The most body a token answer may have; it is read into one buffer of this size so no growth
+/// copy is left behind.
 const MAX_BODY: usize = 64 * 1024;
-/// Network errors in a row a poll rides out before the run ends as `Offline`.
-const NETWORK_RETRIES: u8 = 2;
+/// The bytes of randomness in a verifier, a state and a nonce (D118).
+const RANDOM_BYTES: usize = 32;
 
 /// What a sign-in is asking permission for. Each asks only for what its job needs, in full
 /// names, and never `offline_access`.
@@ -98,10 +104,12 @@ impl SigninScopes {
 /// Waits and bounds of the sign-in and of the steps after it. A test lowers them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SigninTiming {
-    /// The least time between polls, whatever the service asks for.
-    pub poll_floor: Duration,
-    /// The longest a device code is waited for, whatever the service says.
-    pub code_cap: Duration,
+    /// How long a run waits for Microsoft to send the browser back, and how long the state
+    /// works (D118, D120).
+    pub signin_wait: Duration,
+    /// How often a run that waits for the browser records that it waits, and so finds out it
+    /// was cancelled (D120).
+    pub wait_check: Duration,
     /// Waits between tries while a new app or service principal is not yet known everywhere.
     pub object_waits: Vec<Duration>,
     /// The most that wait may take in all.
@@ -116,20 +124,14 @@ pub struct SigninTiming {
     pub grant_bound: Duration,
     /// A run that is this old and still active is treated as failed.
     pub stale_after: Duration,
-    /// A saved setup client younger than this may not be usable yet (D112).
-    pub new_client_age: Duration,
-    /// The wait between device-code tries while a new setup client is not known yet.
-    pub new_client_retry_every: Duration,
-    /// The most those tries may take in all.
-    pub new_client_retry_for: Duration,
 }
 
 impl Default for SigninTiming {
     fn default() -> Self {
         let seconds = |list: &[u64]| list.iter().map(|s| Duration::from_secs(*s)).collect();
         SigninTiming {
-            poll_floor: Duration::from_secs(5),
-            code_cap: Duration::from_secs(900),
+            signin_wait: Duration::from_secs(10 * 60),
+            wait_check: Duration::from_secs(2),
             object_waits: seconds(&[2, 4, 8, 15, 15, 15]),
             object_bound: Duration::from_secs(60),
             secret_waits: seconds(&[5, 10, 20, 30]),
@@ -137,9 +139,6 @@ impl Default for SigninTiming {
             grant_waits: seconds(&[5, 10, 20, 30]),
             grant_bound: Duration::from_secs(300),
             stale_after: Duration::from_secs(30 * 60),
-            new_client_age: Duration::from_secs(30 * 60),
-            new_client_retry_every: Duration::from_secs(10),
-            new_client_retry_for: Duration::from_secs(80),
         }
     }
 }
@@ -152,6 +151,7 @@ pub enum SigninFailure {
     Declined,
     Expired,
     ConditionalAccess,
+    SecurityDefaults,
     NeedsConsent,
     UnverifiedBlocked,
     AppMissing,
@@ -171,12 +171,16 @@ impl SigninFailure {
             SigninFailure::Declined => {
                 "The sign-in was declined. Nothing was changed in Microsoft 365.".to_owned()
             }
-            SigninFailure::Expired => "The code ran out before the sign-in finished. Nothing was \
-                changed. Choose Set up with Microsoft to get a new code."
+            SigninFailure::Expired => "The sign-in was not finished in time. Nothing was \
+                changed. Choose Set up with Microsoft to start again."
                 .to_owned(),
             SigninFailure::ConditionalAccess => "Your organisation's Conditional Access rules do \
                 not allow this kind of sign-in. Set ShareCraft up by hand instead, with the steps \
                 below."
+                .to_owned(),
+            SigninFailure::SecurityDefaults => "Your organisation's security defaults block this \
+                sign-in. Sign in with an account that has MFA set up, or set ShareCraft up by \
+                hand below."
                 .to_owned(),
             SigninFailure::NeedsConsent => "An administrator has to agree to ShareCraft Setup for \
                 your organisation first. Sign in with a Global Administrator, a Privileged Role \
@@ -214,6 +218,7 @@ impl SigninFailure {
             SigninFailure::Declined => "declined",
             SigninFailure::Expired => "expired",
             SigninFailure::ConditionalAccess => "conditional_access",
+            SigninFailure::SecurityDefaults => "security_defaults",
             SigninFailure::NeedsConsent => "consent",
             SigninFailure::UnverifiedBlocked => "unverified",
             SigninFailure::AppMissing => "app_missing",
@@ -230,7 +235,9 @@ impl SigninFailure {
     pub fn opens_manual(self) -> bool {
         matches!(
             self,
-            SigninFailure::ConditionalAccess | SigninFailure::UnverifiedBlocked
+            SigninFailure::ConditionalAccess
+                | SigninFailure::SecurityDefaults
+                | SigninFailure::UnverifiedBlocked
         )
     }
 }
@@ -242,6 +249,7 @@ pub fn failure_for(error: &str, codes: &[u64]) -> SigninFailure {
     for code in codes {
         match code {
             53000..=53004 => return SigninFailure::ConditionalAccess,
+            530_035 => return SigninFailure::SecurityDefaults,
             65001 | 90094 => return SigninFailure::NeedsConsent,
             90095 => return SigninFailure::UnverifiedBlocked,
             700_016 => return SigninFailure::AppMissing,
@@ -250,10 +258,28 @@ pub fn failure_for(error: &str, codes: &[u64]) -> SigninFailure {
         }
     }
     match error {
-        "authorization_declined" => SigninFailure::Declined,
-        "expired_token" | "bad_verification_code" => SigninFailure::Expired,
+        "authorization_declined" | "access_denied" => SigninFailure::Declined,
+        "expired_token" => SigninFailure::Expired,
         _ => SigninFailure::Other,
     }
+}
+
+/// The AADSTS numbers in a callback's `error_description` (`AADSTS530035: ...`). Only the
+/// numbers are read, never the words around them.
+#[must_use]
+pub fn aadsts_codes(description: &str) -> Vec<u64> {
+    description
+        .match_indices("AADSTS")
+        .filter_map(|(at, word)| {
+            let digits: String = description
+                .get(at + word.len()..)?
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .take(9)
+                .collect();
+            digits.parse().ok()
+        })
+        .collect()
 }
 
 // ---- secrets in memory ---------------------------------------------------------------------------
@@ -286,6 +312,16 @@ pub(crate) fn wipe_value(value: &mut Value) {
 pub(crate) struct Wiped(String);
 
 impl Wiped {
+    /// `text`, to be wiped when dropped.
+    pub(crate) fn new(text: String) -> Wiped {
+        Wiped(text)
+    }
+
+    /// The string, lent.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// The string, moved out; this value is left empty.
     pub(crate) fn into_inner(mut self) -> String {
         std::mem::take(&mut self.0)
@@ -386,255 +422,260 @@ impl Drop for AdminTokens {
     }
 }
 
-// ---- the device code -------------------------------------------------------------------------------
+// ---- the browser sign-in -----------------------------------------------------------------------
 
-/// A device code that is waiting for the administrator.
-pub struct DeviceCode {
-    device_code: String,
-    user_code: String,
-    verification_uri: Url,
-    expires_at: Instant,
-    interval: Duration,
-    /// Network errors in a row so far.
-    failures: u8,
+/// 32 random bytes as base64url without padding, or `None` when the system has no randomness.
+fn random_text() -> Option<String> {
+    let mut bytes = [0u8; RANDOM_BYTES];
+    getrandom::fill(&mut bytes).ok()?;
+    let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    wipe_bytes(&mut bytes);
+    Some(text)
 }
 
-impl DeviceCode {
-    /// Makes the wait five seconds longer, up to [`LONGEST_INTERVAL`] (a wait already longer
-    /// than that is left as it is).
-    fn lengthen(&mut self) {
-        let longer = self.interval + SLOW_DOWN;
-        self.interval = if longer > LONGEST_INTERVAL {
-            LONGEST_INTERVAL.max(self.interval)
-        } else {
-            longer
+/// The SHA-256 of `text`, as base64url without padding.
+fn s256(text: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes()))
+}
+
+/// The SHA-256 of a sign-in's state: the key it is kept under (D118).
+#[must_use]
+pub fn state_hash(state: &str) -> [u8; 32] {
+    Sha256::digest(state.as_bytes()).into()
+}
+
+/// One sign-in's secret parts: the PKCE verifier and its S256 challenge, the state and the nonce,
+/// each 32 random bytes as base64url without padding. Its `Debug` shows nothing of them; they are
+/// wiped when dropped.
+pub struct Pkce {
+    verifier: String,
+    challenge: String,
+    state: String,
+    nonce: String,
+}
+
+impl Pkce {
+    /// New random parts.
+    ///
+    /// # Errors
+    /// `Other` when the system has no randomness.
+    pub fn new() -> Result<Pkce, SigninFailure> {
+        let (Some(verifier), Some(state), Some(nonce)) =
+            (random_text(), random_text(), random_text())
+        else {
+            return Err(SigninFailure::Other);
         };
+        Ok(Pkce {
+            challenge: s256(&verifier),
+            verifier,
+            state,
+            nonce,
+        })
     }
 
-    /// The short code the administrator types. Shown once, in the start answer.
+    /// The verifier, sent only with the code to the token endpoint.
     #[must_use]
-    pub fn user_code(&self) -> &str {
-        &self.user_code
+    pub fn verifier(&self) -> &str {
+        &self.verifier
     }
 
-    /// The Microsoft page the administrator opens.
+    /// The S256 challenge of the verifier, sent in the authorize address.
     #[must_use]
-    pub fn verification_uri(&self) -> &Url {
-        &self.verification_uri
+    pub fn challenge(&self) -> &str {
+        &self.challenge
     }
 
-    /// When the code stops working.
+    /// The state, sent in the authorize address and given back with the code.
     #[must_use]
-    pub fn expires_at(&self) -> Instant {
-        self.expires_at
+    pub fn state(&self) -> &str {
+        &self.state
     }
 
-    /// How long to wait before the next poll.
+    /// The nonce, sent in the authorize address and found again in the ID token.
     #[must_use]
-    pub fn wait(&self) -> Duration {
-        self.interval
+    pub fn nonce(&self) -> &str {
+        &self.nonce
     }
 
-    /// Whether the code has run out.
-    #[must_use]
-    pub fn expired(&self) -> bool {
-        Instant::now() >= self.expires_at
-    }
-
-    /// One poll of the token endpoint. Past the code's end this answers `Expired` without
-    /// asking. `slow_down`, a 429 and a 5xx make the wait five seconds longer (never past a
-    /// minute). A network error is answered `Pending` twice in a row, with the usual wait, and
-    /// ends the run as `Offline` the third time. A refresh token in the answer is never read.
-    pub async fn poll(
-        &mut self,
-        client: &reqwest::Client,
-        bases: &GraphBases,
-        client_id: &str,
-    ) -> Poll {
-        if self.expired() {
-            return Poll::Failed(SigninFailure::Expired);
-        }
-        let body = form(&[
-            ("grant_type", DEVICE_GRANT),
-            ("client_id", client_id),
-            ("device_code", &self.device_code),
-        ]);
-        let answer = match token_request(client, bases, body).await {
-            Ok(answer) => answer,
-            Err(SigninFailure::Offline) => {
-                self.failures += 1;
-                return if self.failures > NETWORK_RETRIES {
-                    Poll::Failed(SigninFailure::Offline)
-                } else {
-                    Poll::Pending
-                };
-            }
-            Err(failure) => return Poll::Failed(failure),
-        };
-        self.failures = 0;
-        if answer.transient {
-            // A hiccup at the service: ask again after a longer wait. The code's own end
-            // still stops the run.
-            self.lengthen();
-            return Poll::Pending;
-        }
-        let Some(mut value) = answer.value else {
-            return Poll::Failed(SigninFailure::Other);
-        };
-        let outcome = if answer.success {
-            match read_tokens(&mut value) {
-                Ok(tokens) => Poll::Done(tokens),
-                Err(failure) => Poll::Failed(failure),
-            }
-        } else {
-            let error = value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            match error {
-                "authorization_pending" => Poll::Pending,
-                "slow_down" => {
-                    self.lengthen();
-                    Poll::Pending
-                }
-                _ => Poll::Failed(failure_for(error, &error_codes(&value))),
-            }
-        };
-        wipe_value(&mut value);
-        outcome
+    /// The verifier and the nonce, moved out to be kept until the code comes back.
+    pub(crate) fn into_kept(mut self) -> (Wiped, Wiped) {
+        (
+            Wiped(std::mem::take(&mut self.verifier)),
+            Wiped(std::mem::take(&mut self.nonce)),
+        )
     }
 }
 
-impl fmt::Debug for DeviceCode {
+impl fmt::Debug for Pkce {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DeviceCode")
-            .field("device_code", &"[hidden]")
-            .field("user_code", &"[hidden]")
+        f.debug_struct("Pkce")
+            .field("verifier", &"[hidden]")
+            .field("state", &"[hidden]")
+            .field("nonce", &"[hidden]")
             .finish_non_exhaustive()
     }
 }
 
-impl Drop for DeviceCode {
+impl Drop for Pkce {
     fn drop(&mut self) {
-        wipe(&mut self.device_code);
-        wipe(&mut self.user_code);
+        wipe(&mut self.verifier);
+        wipe(&mut self.state);
+        wipe(&mut self.nonce);
     }
 }
 
-/// What one poll found.
-#[derive(Debug)]
-pub enum Poll {
-    /// Not yet: wait [`DeviceCode::wait`] and ask again.
-    Pending,
-    /// The administrator signed in.
-    Done(AdminTokens),
-    /// The sign-in ended without tokens.
-    Failed(SigninFailure),
-}
-
-/// Asks for a device code.
+/// Microsoft's sign-in page for `scopes`, which sends the browser back to `redirect_uri` with a
+/// code (D117): at `{login}/organizations/oauth2/v2.0/authorize`, with the client, `code`, the
+/// redirect, the scopes, the state, the nonce, the S256 challenge and `prompt=select_account`.
 ///
 /// # Errors
-/// `Offline` when the sign-in service cannot be reached; `Other` for an answer that cannot be
-/// read or whose verification address is not Microsoft's; otherwise what [`failure_for`] makes
-/// of a refusal.
-pub async fn start_device_code(
+/// `Other` when the address cannot be built.
+pub fn authorize_url(
+    bases: &GraphBases,
+    client_id: &str,
+    redirect_uri: &str,
+    scopes: SigninScopes,
+    pkce: &Pkce,
+) -> Result<Url, SigninFailure> {
+    let mut url = join(
+        &bases.login,
+        &[DEFAULT_TENANT, "oauth2", "v2.0", "authorize"],
+    )
+    .map_err(|_| SigninFailure::Other)?;
+    url.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("response_type", "code")
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", &scopes.scope())
+        .append_pair("state", pkce.state())
+        .append_pair("nonce", pkce.nonce())
+        .append_pair("code_challenge", pkce.challenge())
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("prompt", "select_account");
+    Ok(url)
+}
+
+/// Redeems the code Microsoft sent the browser back with, as a public client: the code, the
+/// redirect it was sent to, the verifier and the scopes, no secret (D120). The ID token's `nonce`
+/// must be `nonce`. A refresh token in the answer is never read.
+///
+/// # Errors
+/// `Offline` when the sign-in service cannot be reached (or answers 429 or 5xx); `Other` for an
+/// answer that cannot be read or whose nonce is not this sign-in's; otherwise what
+/// [`failure_for`] makes of a refusal.
+#[allow(clippy::too_many_arguments)]
+pub async fn redeem_code(
     client: &reqwest::Client,
     bases: &GraphBases,
     client_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
     scopes: SigninScopes,
-    timing: &SigninTiming,
-) -> Result<DeviceCode, SigninFailure> {
-    let url = join(
-        &bases.login,
-        &[DEFAULT_TENANT, "oauth2", "v2.0", "devicecode"],
-    )
-    .map_err(|_| SigninFailure::Other)?;
-    let body = form(&[("client_id", client_id), ("scope", &scopes.scope())]);
-    // The error is dropped: its text can name the address.
-    let response = client
-        .post(url)
-        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .timeout(REQUEST_TIMEOUT)
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| SigninFailure::Offline)?;
-    let success = response.status().is_success();
-    let body = read_body(response).await?;
-    let mut value = parse_body(body).ok_or(SigninFailure::Other)?;
-    let outcome = if success {
-        read_device_code(&mut value, bases, timing)
+    nonce: &str,
+) -> Result<AdminTokens, SigninFailure> {
+    let body = form(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier),
+        ("scope", &scopes.scope()),
+    ]);
+    let answer = token_request(client, bases, body).await?;
+    if answer.transient {
+        return Err(SigninFailure::Offline);
+    }
+    let Some(mut value) = answer.value else {
+        return Err(SigninFailure::Other);
+    };
+    let outcome = if answer.success {
+        read_tokens(&mut value, nonce)
     } else {
         let error = value
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        Err(match failure_for(error, &error_codes(&value)) {
-            // Declined and expired mean nothing before a code exists.
-            SigninFailure::Declined | SigninFailure::Expired => SigninFailure::Other,
-            other => other,
-        })
+        Err(failure_for(error, &error_codes(&value)))
     };
     wipe_value(&mut value);
     outcome
 }
 
-/// The device code in a successful answer; its secret strings are moved out of `value`.
-fn read_device_code(
-    value: &mut Value,
-    bases: &GraphBases,
-    timing: &SigninTiming,
-) -> Result<DeviceCode, SigninFailure> {
-    let device_code = take_string(value, "device_code");
-    let user_code = take_string(value, "user_code");
-    let (Some(device_code), Some(user_code)) = (device_code, user_code) else {
-        return Err(SigninFailure::Other);
-    };
-    let verification_uri = value
-        .get("verification_uri")
-        .and_then(Value::as_str)
-        .and_then(|address| Url::parse(address).ok())
-        .ok_or(SigninFailure::Other)?;
-    if !verification_uri_allowed(&verification_uri, bases.is_loopback()) {
-        return Err(SigninFailure::Other);
-    }
-    let expires_in = seconds(value.get("expires_in")).ok_or(SigninFailure::Other)?;
-    let interval = seconds(value.get("interval")).unwrap_or(5);
-    let lasts = Duration::from_secs(expires_in).min(timing.code_cap);
-    let now = Instant::now();
-    Ok(DeviceCode {
-        device_code: device_code.into_inner(),
-        user_code: user_code.into_inner(),
-        verification_uri,
-        expires_at: now.checked_add(lasts).unwrap_or(now),
-        interval: Duration::from_secs(interval).max(timing.poll_floor),
-        failures: 0,
-    })
+// ---- sign-ins waiting for the browser ------------------------------------------------------------
+
+/// What the callback hands a run's task.
+pub(crate) enum SigninAnswer {
+    /// Microsoft sent a code: with what redeeming it needs.
+    Code {
+        code: Wiped,
+        verifier: Wiped,
+        nonce: Wiped,
+        redirect: String,
+    },
+    /// Microsoft sent an error.
+    Refused(SigninFailure),
 }
 
-/// Whether the address the administrator is sent to is one ShareCraft may show: with loopback
-/// (test) bases, `http://127.0.0.1:<port>/…`; otherwise `https` on `microsoft.com`, a
-/// subdomain of it, or `login.microsoft.com`, with no user name and no port.
-#[must_use]
-pub fn verification_uri_allowed(uri: &Url, loopback: bool) -> bool {
-    if !uri.username().is_empty() || uri.password().is_some() {
-        return false;
+/// A sign-in that waits for Microsoft to send the browser back (D118).
+pub(crate) struct Pending {
+    /// The run it is for.
+    pub(crate) run: Uuid,
+    /// Who started it: only they may finish it.
+    pub(crate) starter: UserId,
+    /// The SharePoint host, for the sentences.
+    pub(crate) host: String,
+    pub(crate) verifier: Wiped,
+    pub(crate) nonce: Wiped,
+    /// The redirect the code is sent to, which redeeming it repeats.
+    pub(crate) redirect: String,
+    /// When the state stops working.
+    pub(crate) expires: Instant,
+    /// The run's task, waiting.
+    pub(crate) answer: oneshot::Sender<SigninAnswer>,
+}
+
+/// The sign-ins waiting for the browser, in memory only, by the SHA-256 of their state. A
+/// restart loses them; their runs then go stale.
+#[derive(Default)]
+pub(crate) struct PendingSignins {
+    waiting: Mutex<HashMap<[u8; 32], Pending>>,
+}
+
+impl PendingSignins {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Pending>> {
+        // The map holds no invariant a panic elsewhere could break.
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    if loopback {
-        return uri.scheme() == "http"
-            && uri.host_str() == Some("127.0.0.1")
-            && uri.port().is_some();
+
+    /// Keeps `pending` under `state_hash`, and forgets every sign-in whose state has expired.
+    pub(crate) fn insert(&self, state_hash: [u8; 32], pending: Pending) {
+        let now = Instant::now();
+        let mut waiting = self.lock();
+        waiting.retain(|_, kept| kept.expires > now);
+        waiting.insert(state_hash, pending);
     }
-    let Some(host) = uri.host_str() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    uri.scheme() == "https"
-        && uri.port().is_none()
-        && (host == "microsoft.com"
-            || host == "login.microsoft.com"
-            || host.ends_with(".microsoft.com"))
+
+    /// Who started the sign-in with this state, while it works.
+    pub(crate) fn starter_of(&self, state_hash: &[u8; 32]) -> Option<UserId> {
+        let now = Instant::now();
+        self.lock()
+            .get(state_hash)
+            .filter(|pending| pending.expires > now)
+            .map(|pending| pending.starter)
+    }
+
+    /// Takes the sign-in with this state out, so it works once; `None` when there is none or its
+    /// state has expired (an expired one is forgotten too).
+    pub(crate) fn take(&self, state_hash: &[u8; 32]) -> Option<Pending> {
+        let pending = self.lock().remove(state_hash)?;
+        (pending.expires > Instant::now()).then_some(pending)
+    }
+
+    /// Forgets the sign-in of `run`, if it still waits: it was cancelled or gave up.
+    pub(crate) fn forget_run(&self, run: Uuid) {
+        self.lock().retain(|_, pending| pending.run != run);
+    }
 }
 
 // ---- reading answers ---------------------------------------------------------------------------------
@@ -647,7 +688,7 @@ struct TokenAnswer {
     value: Option<Value>,
 }
 
-/// Sends a token request and wipes `body` (it holds the device code) once it is sent. Network
+/// Sends a token request and wipes `body` (it holds the code and the verifier) once it is sent. Network
 /// errors become `Offline`; their text is dropped.
 async fn token_request(
     client: &reqwest::Client,
@@ -731,12 +772,18 @@ fn seconds(value: Option<&Value>) -> Option<u64> {
 }
 
 /// The tokens in a successful answer. Only `access_token`, `expires_in` and the ID token's
-/// `tid` and `preferred_username` are read; a `refresh_token` never is.
-fn read_tokens(value: &mut Value) -> Result<AdminTokens, SigninFailure> {
+/// `nonce`, `tid` and `preferred_username` are read; a `refresh_token` never is. The ID token's
+/// `nonce` must be `nonce`, the one this sign-in sent.
+fn read_tokens(value: &mut Value, nonce: &str) -> Result<AdminTokens, SigninFailure> {
     let access = take_string(value, "access_token").ok_or(SigninFailure::Other)?;
     let id_token = take_string(value, "id_token").ok_or(SigninFailure::Other)?;
     let mut claims = id_claims(&id_token.0).ok_or(SigninFailure::Other)?;
     drop(id_token);
+    let same = take_string(&mut claims, "nonce").is_some_and(|sent| sent.0 == nonce);
+    if !same {
+        wipe_value(&mut claims);
+        return Err(SigninFailure::Other);
+    }
     let tenant_id = take_string(&mut claims, "tid");
     let account = take_string(&mut claims, "preferred_username");
     wipe_value(&mut claims);
@@ -805,6 +852,7 @@ mod tests {
             SigninFailure::ConditionalAccess
         );
         assert!(SigninFailure::ConditionalAccess.opens_manual());
+        assert!(SigninFailure::SecurityDefaults.opens_manual());
         assert!(SigninFailure::UnverifiedBlocked.opens_manual());
         assert!(!SigninFailure::NeedsConsent.opens_manual());
         for code in 53000..=53004 {
@@ -813,6 +861,10 @@ mod tests {
                 SigninFailure::ConditionalAccess
             );
         }
+        assert_eq!(
+            failure_for("access_denied", &[530_035]),
+            SigninFailure::SecurityDefaults
+        );
         assert_eq!(failure_for("x", &[65001]), SigninFailure::NeedsConsent);
         assert_eq!(failure_for("x", &[90094]), SigninFailure::NeedsConsent);
         assert_eq!(failure_for("x", &[90095]), SigninFailure::UnverifiedBlocked);
@@ -825,13 +877,13 @@ mod tests {
             failure_for("authorization_declined", &[]),
             SigninFailure::Declined
         );
+        assert_eq!(
+            failure_for("access_denied", &[65004]),
+            SigninFailure::Declined
+        );
         assert_eq!(failure_for("expired_token", &[]), SigninFailure::Expired);
         assert_eq!(
-            failure_for("bad_verification_code", &[]),
-            SigninFailure::Expired
-        );
-        assert_eq!(
-            failure_for("authorization_declined", &[53003]),
+            failure_for("access_denied", &[53003]),
             SigninFailure::ConditionalAccess
         );
         // Every failure has a sentence and a reason word.
@@ -839,6 +891,7 @@ mod tests {
             SigninFailure::Declined,
             SigninFailure::Expired,
             SigninFailure::ConditionalAccess,
+            SigninFailure::SecurityDefaults,
             SigninFailure::NeedsConsent,
             SigninFailure::UnverifiedBlocked,
             SigninFailure::AppMissing,
@@ -868,23 +921,18 @@ mod tests {
     }
 
     #[test]
-    fn verification_uri_rules() {
-        let ok = |text: &str, loopback: bool| {
-            verification_uri_allowed(&Url::parse(text).unwrap(), loopback)
-        };
-        assert!(ok("https://microsoft.com/devicelogin", false));
-        assert!(ok("https://www.microsoft.com/link", false));
-        assert!(ok("https://login.microsoft.com/device", false));
-        assert!(!ok("http://microsoft.com/devicelogin", false));
-        assert!(!ok("https://microsoft.com.evil.example/devicelogin", false));
-        assert!(!ok("https://evilmicrosoft.com/devicelogin", false));
-        assert!(!ok("https://user@microsoft.com/devicelogin", false));
-        assert!(!ok("https://microsoft.com:8443/devicelogin", false));
-        assert!(!ok("http://127.0.0.1:8210/device", false));
-        assert!(ok("http://127.0.0.1:8210/device", true));
-        assert!(!ok("http://localhost:8210/device", true));
-        assert!(!ok("https://127.0.0.1:8210/device", true));
-        assert!(!ok("https://microsoft.com/devicelogin", true));
+    fn aadsts_numbers_are_read_from_a_description() {
+        assert_eq!(
+            aadsts_codes("AADSTS530035: Access has been blocked by security defaults."),
+            vec![530_035]
+        );
+        assert_eq!(
+            aadsts_codes("AADSTS53003 AADSTS65001: two of them"),
+            vec![53003, 65001]
+        );
+        assert!(aadsts_codes("no number here").is_empty());
+        assert!(aadsts_codes("AADSTS: none").is_empty());
+        assert!(aadsts_codes("AADSTS99999999999999999999").len() <= 1);
     }
 
     #[test]
@@ -900,17 +948,11 @@ mod tests {
             assert!(!shown.contains(secret), "{shown}");
         }
         assert!(shown.contains("[hidden]"));
-        let code = DeviceCode {
-            device_code: "device-secret-value".to_owned(),
-            user_code: "ABCD-EFGH".to_owned(),
-            verification_uri: Url::parse("https://microsoft.com/devicelogin").unwrap(),
-            expires_at: Instant::now(),
-            interval: Duration::from_secs(5),
-            failures: 0,
-        };
-        let shown = format!("{code:?}");
-        assert!(!shown.contains("device-secret-value"), "{shown}");
-        assert!(!shown.contains("ABCD-EFGH"), "{shown}");
+        let pkce = Pkce::new().unwrap();
+        let shown = format!("{pkce:?}");
+        for secret in [pkce.verifier(), pkce.state(), pkce.nonce()] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
         assert!(shown.contains("[hidden]"));
     }
 
@@ -928,31 +970,78 @@ mod tests {
         assert!(id_claims("a.!!!.c").is_none());
     }
 
-    fn code_with(interval: Duration) -> DeviceCode {
-        DeviceCode {
-            device_code: "d".to_owned(),
-            user_code: "u".to_owned(),
-            verification_uri: Url::parse("https://microsoft.com/devicelogin").unwrap(),
-            expires_at: Instant::now(),
-            interval,
-            failures: 0,
+    #[test]
+    fn tokens_need_the_sign_ins_nonce() {
+        let id_token = |claims: &str| {
+            format!(
+                "e30.{}.",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
+            )
+        };
+        let answer = |claims: &str| {
+            serde_json::json!({
+                "access_token": "a",
+                "id_token": id_token(claims),
+                "expires_in": 60,
+            })
+        };
+        let good = r#"{"tid":"ABC","preferred_username":"a@b","nonce":"n1"}"#;
+        let tokens = read_tokens(&mut answer(good), "n1").unwrap();
+        assert_eq!(tokens.tenant_id(), "abc");
+        for bad in [
+            r#"{"tid":"abc","nonce":"n2"}"#,
+            r#"{"tid":"abc"}"#,
+            r#"{"tid":"abc","nonce":7}"#,
+        ] {
+            assert_eq!(
+                read_tokens(&mut answer(bad), "n1").unwrap_err(),
+                SigninFailure::Other,
+                "{bad}"
+            );
+        }
+    }
+
+    fn pending(run: Uuid, starter: UserId, lasts: Duration) -> Pending {
+        let (answer, _) = oneshot::channel();
+        Pending {
+            run,
+            starter,
+            host: "contoso.sharepoint.com".to_owned(),
+            verifier: Wiped("v".to_owned()),
+            nonce: Wiped("n".to_owned()),
+            redirect: "https://a/api/microsoft365/signin-callback".to_owned(),
+            expires: Instant::now() + lasts,
+            answer,
         }
     }
 
     #[test]
-    fn interval_grows_by_five_seconds_up_to_a_minute() {
-        let mut code = code_with(Duration::from_secs(5));
-        code.lengthen();
-        assert_eq!(code.wait(), Duration::from_secs(10));
-        let mut code = code_with(Duration::from_secs(58));
-        code.lengthen();
-        assert_eq!(code.wait(), Duration::from_secs(60));
-        code.lengthen();
-        assert_eq!(code.wait(), Duration::from_secs(60));
-        // A wait the service asked for that is already longer is not cut.
-        let mut code = code_with(Duration::from_secs(90));
-        code.lengthen();
-        assert_eq!(code.wait(), Duration::from_secs(90));
+    fn a_waiting_sign_in_is_taken_once_until_it_expires() {
+        let signins = PendingSignins::default();
+        let (run, ann) = (Uuid::new_v4(), UserId(Uuid::new_v4()));
+        let key = state_hash("state-1");
+        assert_ne!(key, state_hash("state-2"));
+        signins.insert(key, pending(run, ann, Duration::from_secs(60)));
+        assert_eq!(signins.starter_of(&key), Some(ann));
+        assert!(signins.take(&key).is_some_and(|p| p.run == run));
+        assert!(signins.take(&key).is_none(), "a state works once");
+        assert_eq!(signins.starter_of(&key), None);
+
+        // An expired one is neither shown nor given.
+        signins.insert(key, pending(run, ann, Duration::ZERO));
+        assert_eq!(signins.starter_of(&key), None);
+        assert!(signins.take(&key).is_none());
+
+        // Forgetting a run forgets its sign-in only.
+        let other = Uuid::new_v4();
+        signins.insert(key, pending(run, ann, Duration::from_secs(60)));
+        signins.insert(
+            state_hash("b"),
+            pending(other, ann, Duration::from_secs(60)),
+        );
+        signins.forget_run(run);
+        assert!(signins.take(&key).is_none());
+        assert!(signins.take(&state_hash("b")).is_some());
     }
 
     #[test]

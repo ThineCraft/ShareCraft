@@ -35,7 +35,7 @@ const ADDRESS: &str = "fake.sharepoint.com";
 const LIBRARY: &str = "https://fake.sharepoint.com/sites/team/Documents";
 const SETUP_CLIENT: &str = "3a5b1c2d-0000-4000-8000-1234567890ab";
 
-const WAITING: &str = "A sign-in is waiting. Cancel it and start again to see a new code.";
+const WAITING: &str = "Waiting for you to sign in to Microsoft in the other tab.";
 const GRANTED: &str = "Access is granted and the library is approved.";
 const NOT_LET_IN: &str = "Access is granted, but SharePoint has not let ShareCraft in yet. \
      Choose Check in a few minutes.";
@@ -50,7 +50,7 @@ const REMOVED_WHILE: &str =
 /// Waits and bounds short enough for a test.
 fn quick() -> SigninTiming {
     SigninTiming {
-        poll_floor: Duration::from_millis(30),
+        wait_check: Duration::from_millis(30),
         object_waits: vec![Duration::from_millis(20); 100],
         object_bound: Duration::from_millis(400),
         secret_waits: vec![Duration::from_millis(20)],
@@ -72,7 +72,6 @@ struct Env {
 impl Env {
     async fn new() -> Env {
         let fake = FakeGraph::start(Config::default()).unwrap();
-        fake.set_device_timing(900, 0);
         let bases = GraphBases::loopback(&fake.graph_base(), &fake.graph_base()).unwrap();
         let server = spawn_server_config_without_workers(|config| {
             config.graph_test_bases = Some(bases);
@@ -132,7 +131,12 @@ impl Env {
         self.call_keeping(method, path, body, true).await
     }
 
-    async fn start(&self, body: Value) -> (StatusCode, Value) {
+    /// `POST /signins`, with this server's origin unless the body names one.
+    async fn start(&self, mut body: Value) -> (StatusCode, Value) {
+        if let Value::Object(map) = &mut body {
+            map.entry("origin")
+                .or_insert_with(|| json!(self.server.origin()));
+        }
         self.call_keeping(
             Method::POST,
             "/api/settings/microsoft365/signins",
@@ -191,13 +195,32 @@ impl Env {
     async fn run_as(&self, body: Value, person: Admin) -> Value {
         let (status, answer) = self.start(body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-        let code = answer["user_code"].as_str().unwrap();
-        assert!(
-            self.fake.approve_device(code, person),
-            "the code is not waiting"
-        );
+        self.sign_in(&answer, person).await;
         self.wait_until_finished(answer["run"].as_str().unwrap())
             .await
+    }
+
+    /// Signs `person` in through a start answer's `authorize_url`: the fake answers at once
+    /// with a `302` back to ShareCraft, which is followed with the administrator's cookie.
+    async fn sign_in(&self, answer: &Value, person: Admin) {
+        self.fake.set_authorize_admin(person);
+        let browser = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = answer["authorize_url"].as_str().expect("an authorize_url");
+        let response = browser.get(url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND, "{url}");
+        let location = response.headers()["location"].to_str().unwrap().to_owned();
+        let back = browser
+            .get(&location)
+            .header("Cookie", &self.admin.cookie)
+            .send()
+            .await
+            .unwrap();
+        let status = back.status();
+        let page = back.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{page}");
     }
 
     /// A connection made by sign-in (with the first library when `library`).
@@ -429,8 +452,8 @@ async fn grant_scopes_are_only_sites_full_control() {
     env.fake.add_drive("team", "Documents").unwrap();
     let run = env.grant(tenant, env.sharepoint_admin()).await;
     assert_eq!(run["state"], "done", "{run}");
-    let asked = env.fake.scopes_asked();
-    let last: Vec<&str> = asked.last().unwrap().split_whitespace().collect();
+    let asked = env.fake.authorize_requests();
+    let last: Vec<&str> = asked.last().unwrap().scope.split_whitespace().collect();
     assert_eq!(last.len(), 2, "{last:?}");
     assert!(last.contains(&"openid"), "{last:?}");
     assert!(
@@ -441,10 +464,58 @@ async fn grant_scopes_are_only_sites_full_control() {
 }
 
 #[tokio::test]
+async fn grant_and_renew_use_the_browser_sign_in() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    env.fake.add_drive("team", "Documents").unwrap();
+    let callback = format!("{}/api/microsoft365/signin-callback", env.server.origin());
+    for (body, scope) in [
+        (
+            json!({ "purpose": "grant", "tenant": tenant, "address": LIBRARY }),
+            "Sites.FullControl.All",
+        ),
+        (
+            json!({ "purpose": "renew", "tenant": tenant }),
+            "Application.ReadWrite.All",
+        ),
+    ] {
+        let (status, started) = env.start(body.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}: {started}");
+        let keys: Vec<&String> = started.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["authorize_url", "expires_at", "run"], "{started}");
+        let url = reqwest::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+        let query: std::collections::HashMap<String, String> =
+            url.query_pairs().into_owned().collect();
+        assert_eq!(query["redirect_uri"], callback);
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert!(query["scope"].ends_with(scope), "{query:?}");
+        let person = if scope == "Sites.FullControl.All" {
+            env.sharepoint_admin()
+        } else {
+            env.person(vec![Role::GlobalAdmin], &["*"])
+        };
+        env.sign_in(&started, person).await;
+        let run = env
+            .wait_until_finished(started["run"].as_str().unwrap())
+            .await;
+        assert_eq!(run["state"], "done", "{body}: {run}");
+    }
+    // Without an origin, or from an http address on the network, neither starts.
+    for body in [
+        json!({ "purpose": "grant", "tenant": tenant, "address": LIBRARY, "origin": "http://10.0.0.5:8787" }),
+        json!({ "purpose": "renew", "tenant": tenant, "origin": "http://10.0.0.5:8787" }),
+    ] {
+        let (status, answer) = env.start(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], "origin_not_https");
+    }
+}
+
+#[tokio::test]
 async fn grant_is_refused_before_sign_in_when_it_cannot_work() {
     let env = Env::new().await;
     let tenant = env.connected().await;
-    let codes = env.fake.device_codes();
+    let codes = env.count("select count(*) from graph_signin_runs").await;
     for (body, status, error) in [
         (
             json!({ "purpose": "grant", "tenant": Uuid::new_v4(), "address": LIBRARY }),
@@ -475,7 +546,10 @@ async fn grant_is_refused_before_sign_in_when_it_cannot_work() {
         assert_eq!(got, status, "{body}: {answer}");
         assert_eq!(answer["error"], error, "{body}: {answer}");
     }
-    assert_eq!(env.fake.device_codes(), codes);
+    assert_eq!(
+        env.count("select count(*) from graph_signin_runs").await,
+        codes
+    );
 }
 
 // ---- renew the secret -----------------------------------------------------------------------------
@@ -562,8 +636,8 @@ async fn renew_uses_new_and_removes_old() {
     assert_eq!(kinds, ["graph_secret.renewed", "graph_secret.old_removed"]);
     env.assert_no_secrets_shown();
     // The scopes were only the application scope.
-    let asked = env.fake.scopes_asked();
-    let last = asked.last().unwrap();
+    let asked = env.fake.authorize_requests();
+    let last = &asked.last().unwrap().scope;
     assert!(last.contains("Application.ReadWrite.All"), "{last}");
     assert!(!last.contains("Sites.FullControl.All"), "{last}");
 }
@@ -615,7 +689,7 @@ async fn renew_hand_made_connection_is_left_to_microsoft_entra() {
     .await
     .unwrap();
     let before = env.tenant(tenant).await.unwrap();
-    let codes = env.fake.device_codes();
+    let codes = env.count("select count(*) from graph_signin_runs").await;
 
     let (status, answer) = env
         .start(json!({ "purpose": "renew", "tenant": tenant }))
@@ -623,7 +697,11 @@ async fn renew_hand_made_connection_is_left_to_microsoft_entra() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
     assert_eq!(answer["error"], "tenant_sign_in_failed");
     assert_eq!(answer["message"], HAND_MADE);
-    assert_eq!(env.fake.device_codes(), codes, "no sign-in was asked for");
+    assert_eq!(
+        env.count("select count(*) from graph_signin_runs").await,
+        codes,
+        "no sign-in was asked for"
+    );
     assert_eq!(
         env.count("select count(*) from graph_signin_runs where purpose = 'renew'")
             .await,
@@ -658,10 +736,8 @@ async fn connection_removed_during_renew_cleans_up() {
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
     let run = started["run"].as_str().unwrap().to_owned();
-    assert!(env.fake.approve_device(
-        started["user_code"].as_str().unwrap(),
-        env.person(vec![Role::GlobalAdmin], &["*"])
-    ));
+    env.sign_in(&started, env.person(vec![Role::GlobalAdmin], &["*"]))
+        .await;
     let waited = Instant::now();
     loop {
         let (_, answer) = env.status(&run).await;
@@ -764,14 +840,34 @@ async fn run_state_lives_in_the_row() {
     assert_eq!(shown["state"], "waiting");
     assert_eq!(shown["message"], WAITING);
 
-    // It cancels the run through the row alone, and the task stops.
+    // It cancels the run through the row alone; the task notices and forgets its sign-in, so a
+    // later answer from Microsoft is the expired one and nothing is redeemed.
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let location = browser
+        .get(started["authorize_url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .headers()["location"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     assert!(env.server.records_db().cancel_signin_run(id).await.unwrap());
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let (polls, calls) = (env.fake.polls(), env.fake.log().len());
+    let back = browser
+        .get(&location)
+        .header("Cookie", &env.admin.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(back.status(), StatusCode::BAD_REQUEST);
+    let calls = env.fake.log().len();
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(env.fake.polls(), polls, "the task kept polling");
-        assert_eq!(env.fake.log().len(), calls);
+        assert_eq!(env.fake.log().len(), calls, "the task kept going");
     }
     let (_, shown) = env.status(&run).await;
     assert_eq!(shown["state"], "cancelled");
@@ -929,10 +1025,7 @@ impl Env {
         let (status, started) = self.start(body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
         let run = started["run"].as_str().unwrap().to_owned();
-        assert!(
-            self.fake
-                .approve_device(started["user_code"].as_str().unwrap(), person)
-        );
+        self.sign_in(&started, person).await;
         let waited = Instant::now();
         loop {
             let (_, answer) = self.status(&run).await;
@@ -1031,10 +1124,8 @@ async fn cancel_after_the_commit_still_removes_the_old_key() {
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
     let run = started["run"].as_str().unwrap().to_owned();
-    assert!(env.fake.approve_device(
-        started["user_code"].as_str().unwrap(),
-        env.person(vec![Role::GlobalAdmin], &["*"])
-    ));
+    env.sign_in(&started, env.person(vec![Role::GlobalAdmin], &["*"]))
+        .await;
     let waited = Instant::now();
     while !env
         .kinds()
