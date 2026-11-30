@@ -1146,9 +1146,9 @@ impl Response {
 fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
-        302 => "Found",
         201 => "Created",
         204 => "No Content",
+        302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

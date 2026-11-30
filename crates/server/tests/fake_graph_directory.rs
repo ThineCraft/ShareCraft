@@ -1304,3 +1304,26 @@ async fn authorize_can_refuse_with_a_code() {
     assert!(param(&again, "code").is_some());
     assert_eq!(fake.authorize_requests().len(), 2);
 }
+
+#[tokio::test]
+async fn refused_codes_carry_numeric_error_codes() {
+    let fake = fake();
+    let (_, location) = authorize(&fake, REDIRECT, "s", "n", &challenge_of(VERIFIER)).await;
+    let code = param(&location, "code").unwrap();
+    let (_, body) = redeem(&fake, "no-such-code", REDIRECT, VERIFIER).await;
+    assert_eq!(body["error_codes"], json!([70000]));
+    let (_, body) = redeem(&fake, &code, "https://elsewhere.example/cb", VERIFIER).await;
+    assert_eq!(body["error_codes"], json!([50011]));
+    let (_, body) = redeem(
+        &fake,
+        &code,
+        REDIRECT,
+        "wrong-verifier-wrong-verifier-wrong-verifier",
+    )
+    .await;
+    assert_eq!(body["error_codes"], json!([501481]));
+    let (status, _) = redeem(&fake, &code, REDIRECT, VERIFIER).await;
+    assert_eq!(status, 200);
+    let (_, body) = redeem(&fake, &code, REDIRECT, VERIFIER).await;
+    assert_eq!(body["error_codes"], json!([54005]));
+}

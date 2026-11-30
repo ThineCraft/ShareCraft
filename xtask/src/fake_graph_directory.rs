@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! POST /{tenant}/oauth2/v2.0/devicecode      a device code and a user code
-//! POST /{tenant}/oauth2/v2.0/token           (device-code and authorization-code grants, in\n//!                                            fake_graph.rs's endpoint)
+//! POST /{tenant}/oauth2/v2.0/token           (device-code and authorization-code grants, in
+//!                                            fake_graph.rs's endpoint)
 //! GET  /{tenant}/oauth2/v2.0/authorize      302 to redirect_uri with a code (PKCE S256) or an error
 //! GET  /v1.0/servicePrincipals(appId='..')   Graph's (with appRoles) or a new app's
 //! POST /v1.0/servicePrincipals               201, or 409 when it exists
@@ -1067,24 +1068,43 @@ pub(super) fn code_token(st: &mut State, form: &[(String, String)]) -> Response 
             .find(|(n, _)| n == name)
             .map_or("", |(_, v)| v.as_str())
     };
-    let grant_error = |description: &str| oauth_error(400, "invalid_grant", description);
+    let grant_error = |number: u64, description: &str| {
+        Response::json(
+            400,
+            &json!({
+                "error": "invalid_grant",
+                "error_description": description,
+                "error_codes": [number],
+            }),
+        )
+    };
     let Some(entry) = st.dir.codes.iter_mut().find(|c| c.code == field("code")) else {
-        return grant_error("AADSTS70000: The authorization code is not known.");
+        return grant_error(70_000, "AADSTS70000: The authorization code is not known.");
     };
     if entry.used {
-        return grant_error("AADSTS54005: The authorization code was already redeemed.");
+        return grant_error(
+            54_005,
+            "AADSTS54005: The authorization code was already redeemed.",
+        );
     }
     if entry.redirect_uri != field("redirect_uri") {
-        return grant_error("AADSTS50011: The redirect_uri does not match the one in the request.");
+        return grant_error(
+            50_011,
+            "AADSTS50011: The redirect_uri does not match the one in the request.",
+        );
     }
     if base64url(&Sha256::digest(field("code_verifier").as_bytes())) != entry.challenge {
-        return grant_error("AADSTS501481: The code_verifier does not match the code_challenge.");
+        return grant_error(
+            501_481,
+            "AADSTS501481: The code_verifier does not match the code_challenge.",
+        );
     }
     entry.used = true;
     let (admin, scope) = (entry.admin.clone(), entry.scope.clone());
     let nonce = (!entry.nonce.is_empty()).then(|| entry.nonce.clone());
     issue_delegated(st, admin, scope, nonce)
 }
+
 /// Whether a client-credentials request from an app the fake knows is accepted: a live secret,
 /// past its lag, and consent for `Sites.Selected`.
 pub(super) fn app_may_sign_in(st: &mut State, app_id: &str, secret: &str) -> bool {
