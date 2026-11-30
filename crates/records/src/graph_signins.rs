@@ -169,6 +169,8 @@ pub struct NewSigninRun {
     pub library_address: Option<String>,
     /// A failed run this one resumes: the ids it made are copied.
     pub continued_from: Option<Uuid>,
+    /// What the run gives the app on the site: `"read"` or `"write"`.
+    pub site_role: String,
 }
 
 /// One sign-in run.
@@ -205,6 +207,8 @@ pub struct SigninRun {
     pub library_approved: bool,
     /// How a run that is done ended.
     pub outcome: Option<SigninOutcome>,
+    /// What the run gives the app on the site: `"read"` or `"write"`.
+    pub site_role: String,
 }
 
 /// What a run learned, to record. `None` leaves a column as it is.
@@ -230,7 +234,7 @@ type CarriedIds = (
 const RUN_COLUMNS: &str = "id, purpose, started_by, started_at, host, connection, name, \
      library_address, state, step, message, reason, signed_in_as, app_object_id, app_id, \
      app_sp_id, role_assignment_id, new_key_id, new_secret, finished_at, last_step_at, \
-     library_approved, outcome";
+     library_approved, outcome, site_role";
 
 fn run_from_row(row: &PgRow) -> Result<SigninRun, sqlx::Error> {
     let purpose: String = row.try_get("purpose")?;
@@ -263,6 +267,7 @@ fn run_from_row(row: &PgRow) -> Result<SigninRun, sqlx::Error> {
         last_step_at: row.try_get("last_step_at")?,
         library_approved: row.try_get("library_approved")?,
         outcome: outcome.as_deref().and_then(SigninOutcome::parse),
+        site_role: row.try_get("site_role")?,
     })
 }
 
@@ -310,8 +315,8 @@ impl Db {
         sqlx::query(
             "insert into graph_signin_runs \
                  (id, purpose, started_by, host, connection, name, library_address, state, \
-                  app_object_id, app_id, app_sp_id, role_assignment_id) \
-             values ($1, $2, $3, $4, $5, $6, $7, 'waiting', $8, $9, $10, $11)",
+                  app_object_id, app_id, app_sp_id, role_assignment_id, site_role) \
+             values ($1, $2, $3, $4, $5, $6, $7, 'waiting', $8, $9, $10, $11, $12)",
         )
         .bind(run.id)
         .bind(run.purpose.as_str())
@@ -324,6 +329,7 @@ impl Db {
         .bind(app)
         .bind(sp)
         .bind(role)
+        .bind(&run.site_role)
         .execute(&mut *tx)
         .await
         .map_err(refused)?;

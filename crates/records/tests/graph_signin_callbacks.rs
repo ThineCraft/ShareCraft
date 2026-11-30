@@ -26,6 +26,7 @@ async fn run(test: &TestDb, name: &str) -> (Uuid, collab_core::ids::UserId) {
                 name: "Contoso".to_owned(),
                 library_address: None,
                 continued_from: None,
+                site_role: "read".to_owned(),
             },
             OffsetDateTime::now_utc() - Duration::minutes(30),
         )

@@ -85,6 +85,30 @@ async fn upsert_claimed(
     Ok(())
 }
 
+/// Locks the `blobs` row of `blob` `FOR SHARE` and pins it in the external-content cache with
+/// `now` as its most recent use (never moving that back). The row must exist.
+pub(crate) async fn pin_row(
+    conn: &mut PgConnection,
+    blob: &BlobRef,
+    now: OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("select sha256 from blobs where sha256 = $1 for share")
+        .bind(blob.hex())
+        .fetch_one(&mut *conn)
+        .await?;
+    sqlx::query(
+        "insert into source_cache (sha256, size, last_used_at) values ($1, $2, $3) \
+         on conflict (sha256) do update set size = excluded.size, \
+             last_used_at = greatest(source_cache.last_used_at, excluded.last_used_at)",
+    )
+    .bind(blob.hex())
+    .bind(size_of(blob))
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Writes the completed row naming `blob` from `revision` of `doc`, unless it exists.
 async fn insert_completed(
     conn: &mut PgConnection,
@@ -110,20 +134,7 @@ impl Db {
     pub async fn pin_cached(&self, blob: &BlobRef, now: OffsetDateTime) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
         upsert_claimed(&mut tx, blob, Origin::Upload).await?;
-        sqlx::query("select sha256 from blobs where sha256 = $1 for share")
-            .bind(blob.hex())
-            .fetch_one(&mut *tx)
-            .await?;
-        sqlx::query(
-            "insert into source_cache (sha256, size, last_used_at) values ($1, $2, $3) \
-             on conflict (sha256) do update set size = excluded.size, \
-                 last_used_at = greatest(source_cache.last_used_at, excluded.last_used_at)",
-        )
-        .bind(blob.hex())
-        .bind(size_of(blob))
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        pin_row(&mut tx, blob, now).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -145,20 +156,26 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
-    /// The total bytes pinned in the external-content cache.
+    /// The total bytes pinned in the external-content cache, not counting the bytes a
+    /// read-and-write SharePoint library keeps (`sharepoint_kept`): they are never evicted, so
+    /// they do not count against the cache.
     pub async fn cached_bytes(&self) -> Result<u64, DbError> {
-        let bytes: i64 =
-            sqlx::query_scalar("select coalesce(sum(size), 0)::bigint from source_cache")
-                .fetch_one(self.pool())
-                .await?;
+        let bytes: i64 = sqlx::query_scalar(
+            "select coalesce(sum(c.size), 0)::bigint from source_cache c \
+             where not exists (select 1 from sharepoint_kept k where k.sha256 = c.sha256)",
+        )
+        .fetch_one(self.pool())
+        .await?;
         Ok(u64::try_from(bytes).unwrap_or(0))
     }
 
-    /// At most `limit` pinned contents, least recently used first.
+    /// At most `limit` pinned contents, least recently used first. Contents a write waits to
+    /// send and those a read-and-write SharePoint library keeps are never among them.
     pub async fn coldest_cached(&self, limit: i64) -> Result<Vec<BlobRef>, DbError> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "select c.sha256, c.size from source_cache c \
              where not exists (select 1 from source_writes w where w.sha256 = c.sha256) \
+               and not exists (select 1 from sharepoint_kept k where k.sha256 = c.sha256) \
              order by c.last_used_at, c.sha256 limit $1",
         )
         .bind(limit)
@@ -179,7 +196,8 @@ impl Db {
     pub async fn unpin_cached(&self, sha256: &[u8; 32]) -> Result<bool, DbError> {
         let done = sqlx::query(
             "delete from source_cache where sha256 = $1 \
-             and not exists (select 1 from source_writes w where w.sha256 = $1)",
+             and not exists (select 1 from source_writes w where w.sha256 = $1) \
+             and not exists (select 1 from sharepoint_kept k where k.sha256 = $1)",
         )
         .bind(hex(sha256))
         .execute(self.pool())

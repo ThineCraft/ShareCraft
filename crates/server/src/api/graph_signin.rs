@@ -841,6 +841,7 @@ async fn launch(
                 name: launch.name.clone(),
                 library_address: launch.library.clone(),
                 continued_from: launch.continued_from,
+                site_role: "read".to_owned(),
             },
             stale_before,
         )

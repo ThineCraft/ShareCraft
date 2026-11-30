@@ -2094,6 +2094,12 @@ impl Db {
         let stored_size = i64::try_from(size).map_err(DbError::new)?;
         let modified = OffsetDateTime::from_unix_timestamp_nanos(i128::from(mtime_ns))
             .map_err(DbError::new)?;
+        let mut tx = self.pool().begin().await?;
+        // The bytes a read-and-write SharePoint library held for the old tag are kept as a
+        // version before the update forgets them, in the same transaction.
+        if old_tag != new_tag {
+            crate::sharepoint_queue::record_replaced(&mut tx, node, old_tag).await?;
+        }
         let done = sqlx::query(
             "update source_items set blob_sha = $3, size = $4, modified_at = $5, revision = $6, \
                  content_sha256 = null, read_at = null, unavailable = null, \
@@ -2106,8 +2112,9 @@ impl Db {
         .bind(stored_size)
         .bind(modified)
         .bind(new_external_revision())
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() > 0)
     }
 
@@ -2286,6 +2293,9 @@ impl Db {
         items: &[SourceItem],
     ) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
+        // A read-and-write SharePoint library keeps the bytes of an item the sync is about to
+        // change as a version of it.
+        crate::sharepoint_queue::record_replaced_by_items(&mut tx, library, items).await?;
         for item in items {
             sqlx::query(concat!(
                 "insert into source_items \
@@ -2639,7 +2649,8 @@ async fn disconnect_in(
     };
     let pending: i64 = sqlx::query_scalar(
         "select (select count(*) from source_writes where library_id = $1) \
-                  + (select count(*) from source_multipart where library_id = $1)",
+                  + (select count(*) from source_multipart where library_id = $1) \
+                  + (select count(*) from sharepoint_ops where library_id = $1)",
     )
     .bind(library.0)
     .fetch_one(&mut *conn)

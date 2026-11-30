@@ -72,6 +72,7 @@ fn new_run(f: &Fixture) -> NewSigninRun {
         name: "Contoso".into(),
         library_address: None,
         continued_from: None,
+        site_role: "read".to_owned(),
     }
 }
 
@@ -549,4 +550,39 @@ async fn old_finished_runs_are_forgotten_active_ones_kept() {
     assert!(db.signin_run(done.id).await.unwrap().is_none());
     assert!(db.signin_run(active.id).await.unwrap().is_some());
     assert_eq!(db.forget_signin_runs_before(cut).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_run_records_the_role_it_gives_the_app_on_the_site() {
+    let f = fixture().await;
+    let db = &f.test.db;
+    let read = new_run(&f);
+    db.begin_signin_run(&read, long_ago()).await.unwrap();
+    assert_eq!(
+        db.signin_run(read.id).await.unwrap().unwrap().site_role,
+        "read"
+    );
+    db.cancel_signin_run(read.id).await.unwrap();
+
+    let write = NewSigninRun {
+        id: Uuid::new_v4(),
+        site_role: "write".to_owned(),
+        ..new_run(&f)
+    };
+    db.begin_signin_run(&write, long_ago()).await.unwrap();
+    assert_eq!(
+        db.signin_run(write.id).await.unwrap().unwrap().site_role,
+        "write"
+    );
+    db.cancel_signin_run(write.id).await.unwrap();
+
+    let other = NewSigninRun {
+        id: Uuid::new_v4(),
+        site_role: "owner".to_owned(),
+        ..new_run(&f)
+    };
+    assert_eq!(
+        db.begin_signin_run(&other, long_ago()).await,
+        Err(AccessError::InvalidSetting)
+    );
 }

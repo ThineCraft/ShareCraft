@@ -887,6 +887,7 @@ async fn run_state_lives_in_the_row() {
                 name: "Elsewhere".to_owned(),
                 library_address: None,
                 continued_from: None,
+                site_role: "read".to_owned(),
             },
             OffsetDateTime::now_utc() - time::Duration::minutes(30),
         )
