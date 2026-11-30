@@ -415,6 +415,37 @@ async fn new_file_gets_its_graph_id_and_later_save_uses_it() {
 }
 
 #[tokio::test]
+async fn a_save_right_after_a_create_goes_to_the_created_item() {
+    let env = Env::new().await;
+    env.sync().await;
+    let node = env.new_file("fresh.xlsx", b"made here").await;
+    assert_eq!(send_due(&env.state, OffsetDateTime::now_utc()).await, 1);
+    let id = env.fake.child(&env.drive, &env.root, "fresh.xlsx").unwrap();
+    // The finish recorded the id with it: no listing is needed to learn it.
+    let item = env.db().source_item_of(node).await.unwrap().unwrap();
+    assert_eq!(item.remote_id.as_deref(), Some(id.as_str()));
+
+    // Someone edits the new file before any listing ran.
+    let editor = FileClient::connect_as(&env.server, DocId(node.0), &env.admin).await;
+    let base = env.revision(node).await;
+    env.save(&editor, node, &base, b"edited at once").await;
+    let before = env.fake.writes();
+    let now = OffsetDateTime::now_utc();
+    assert_eq!(send_due(&env.state, now + seconds(31)).await, 1);
+    assert_eq!(env.fake.writes(), before + 1);
+    assert!(env.pending(node).await.is_none(), "sent, not left waiting");
+    assert_eq!(
+        env.fake.content(&env.drive, &id).unwrap(),
+        b"edited at once"
+    );
+    assert!(
+        env.fake
+            .child(&env.drive, &env.root, "fresh (2).xlsx")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn lost_create_answer_is_adopted_not_duplicated() {
     let env = Env::new().await;
     env.sync().await;

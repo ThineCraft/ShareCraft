@@ -550,6 +550,22 @@ impl Db {
         size: u64,
         modified: OffsetDateTime,
     ) -> Result<bool, DbError> {
+        self.finish_write_as(node, sha256, tag, size, modified, None)
+            .await
+    }
+
+    /// [`Db::finish_write`] for a write that also told the store's id of the item (`remote_id`,
+    /// a SharePoint create): the item takes that id in the same transaction, whether or not a
+    /// newer stage keeps the row, so a recorded write never leaves an item without its id.
+    pub async fn finish_write_as(
+        &self,
+        node: NodeId,
+        sha256: &[u8; 32],
+        tag: &str,
+        size: u64,
+        modified: OffsetDateTime,
+        remote_id: Option<&str>,
+    ) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         // The tracking row first, then the pending row: the order [`Db::stage_write`] takes.
         sqlx::query("select 1 from source_items where node_id = $1 for update")
@@ -599,6 +615,13 @@ impl Db {
             .bind(modified)
             .execute(&mut *tx)
             .await?;
+        }
+        if let Some(remote_id) = remote_id {
+            sqlx::query("update source_items set remote_id = $2 where node_id = $1")
+                .bind(node.0)
+                .bind(remote_id)
+                .execute(&mut *tx)
+                .await?;
         }
         if !current {
             // The item's content is the old one no longer: forget it, so a read fetches the

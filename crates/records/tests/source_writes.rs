@@ -618,6 +618,67 @@ async fn finishing_a_new_file_creates_its_tracking_row() {
 }
 
 #[tokio::test]
+async fn finishing_a_created_file_records_its_store_id_in_the_same_step() {
+    let f = fixture().await;
+    let db = &f.test.db;
+    let modified = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+
+    // The finished row carries the id at once: there is no moment with the row but no id.
+    let node = new_file(&f, "N.txt").await;
+    let (blob, _) = stage(&f, node, "N.txt", b"made by a create", None, false, t0()).await;
+    let tag = tag_of(blob.size, 1_800_000_000);
+    assert!(
+        db.finish_write_as(
+            node,
+            &blob.sha256,
+            &tag,
+            blob.size,
+            modified,
+            Some("ITEM-1")
+        )
+        .await
+        .unwrap()
+    );
+    let item = db.source_item_of(node).await.unwrap().unwrap();
+    assert_eq!(item.remote_id.as_deref(), Some("ITEM-1"));
+    assert_eq!(item.blob_sha.as_deref(), Some(tag.as_str()));
+    assert_eq!(db.pending_write(node).await.unwrap(), None);
+
+    // A save that landed while the create was being sent keeps its row, and the item already
+    // has its id, so that save goes to the item rather than making the file again.
+    let other = new_file(&f, "M.txt").await;
+    let (one, _) = stage(&f, other, "M.txt", b"one", None, false, t0()).await;
+    stage(&f, other, "M.txt", b"one and more", None, false, t0()).await;
+    let tag = tag_of(one.size, 1_800_000_001);
+    assert!(
+        !db.finish_write_as(other, &one.sha256, &tag, one.size, modified, Some("ITEM-2"))
+            .await
+            .unwrap()
+    );
+    assert!(db.pending_write(other).await.unwrap().is_some());
+    let item = db.source_item_of(other).await.unwrap().unwrap();
+    assert_eq!(item.remote_id.as_deref(), Some("ITEM-2"));
+
+    // A plain finish leaves an id it does not know alone.
+    let (node3, old_tag) = tracked_file(&f, "T.txt").await;
+    db.set_remote_id(node3, "ITEM-3").await.unwrap();
+    let (blob3, _) = stage(&f, node3, "T.txt", b"edit", Some(&old_tag), false, t0()).await;
+    assert!(
+        db.finish_write(
+            node3,
+            &blob3.sha256,
+            &tag_of(blob3.size, 1),
+            blob3.size,
+            modified
+        )
+        .await
+        .unwrap()
+    );
+    let item = db.source_item_of(node3).await.unwrap().unwrap();
+    assert_eq!(item.remote_id.as_deref(), Some("ITEM-3"));
+}
+
+#[tokio::test]
 async fn fail_retry_flush_and_drop_are_refused_for_other_content() {
     let f = fixture().await;
     let db = &f.test.db;

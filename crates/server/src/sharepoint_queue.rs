@@ -91,6 +91,8 @@ fn due(entry: &QueueEntry, now: OffsetDateTime) -> bool {
 /// content change is also held back by any folder create above it that is still queued,
 /// whatever its place: a file staged first and moved later into a new folder waits for that
 /// folder. A failed or waiting entry holds back only the entries of its own item and below it.
+/// That "whatever its place" rule is for content only, on purpose: for structure changes it
+/// would deadlock ("rename X" 3, "folder F" 5, "move X into F" 6 would each wait on the other).
 ///
 /// Places are taken in the order they were given, not the order they were committed, and
 /// they may have gaps: only their order counts here.
@@ -155,6 +157,9 @@ pub enum Adopt {
 /// Whether the file `found` at a taken name (its size, QuickXorHash, the application id that
 /// last changed it and when, in nanoseconds) is the file `queued` (its size and QuickXorHash),
 /// for ShareCraft's app `our_app`, whose change was first staged at `since`.
+///
+/// `since` is the first staging, not the first attempt: it is at or before that attempt, so it
+/// still finds a lost answer, and it also finds one whose entry took a newer save meanwhile.
 #[must_use]
 pub fn adopt(
     found: (u64, Option<&str>, Option<&str>, Option<i64>),
@@ -626,16 +631,23 @@ async fn record_sent(
         .mtime_ns
         .and_then(|ns| OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns)).ok())
         .unwrap_or(now);
+    // A new file's id is recorded in the same step as the finish: never a finished item that
+    // SharePoint knows by an id the records do not.
+    let remote_id = new.then_some(item.id.as_str());
     if let Err(e) = db
-        .finish_write(row.node, &row.blob.sha256, &tag, item.size, modified)
+        .finish_write_as(
+            row.node,
+            &row.blob.sha256,
+            &tag,
+            item.size,
+            modified,
+            remote_id,
+        )
         .await
     {
         // Sent again next time: to the item, or found at its name and adopted.
         eprintln!("sharecraft-server: cannot record a sent change: {e}");
         return Step::Untouched;
-    }
-    if new && let Err(e) = db.set_remote_id(row.node, &item.id).await {
-        eprintln!("sharecraft-server: cannot record a new file's SharePoint id: {e}");
     }
     let version = NewVersion {
         library: row.library,
