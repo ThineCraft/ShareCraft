@@ -13,6 +13,7 @@ mod documents;
 mod events;
 mod explorer;
 mod graph_setup_commands;
+mod graph_signin_callbacks;
 mod graph_signins;
 mod graph_sources;
 mod groups;
@@ -58,6 +59,7 @@ pub use explorer::{
     is_explorer_cursor,
 };
 pub use graph_setup_commands::{CommandState, SetupClient, SetupCommand, UseOutcome};
+pub use graph_signin_callbacks::{Delivered, WaitingCallback};
 pub use graph_signins::{
     NewSigninRun, RUN_KEEP_DAYS, RUN_STALE_AFTER_MINUTES, STOPPED_PART_WAY, STOPPED_START_AGAIN,
     SigninIds, SigninOutcome, SigninPurpose, SigninRun, SigninState, StraySecret,

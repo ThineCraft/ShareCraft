@@ -198,9 +198,10 @@ fn script_answer(text: String, download: bool) -> Response {
 /// `POST /api/settings/microsoft365/setup-commands`: makes a code, for administrators. `403`
 /// when the environment fixes or hides the setup client, `400 bad_origin` for an origin that is
 /// not a bare http or https origin, `400 origin_not_https` for plain http on a host other than
-/// this computer, which Microsoft cannot send sign-ins back to (D121). Answers `{code, expires_at, script_url, windows, pwsh,
-/// download_url}`: the only time the code is answered. A code made earlier and not used is void
-/// from now on. Recorded as `graph_setup_command.made` (never the code).
+/// this computer, which Microsoft cannot send sign-ins back to (D121). Answers `{code,
+/// expires_at, script_url, windows, pwsh, download_url}`: the only time the code is answered. A
+/// code made earlier and not used is void from now on. Recorded as `graph_setup_command.made`
+/// (never the code).
 pub(crate) async fn make_command(
     State(state): State<AppState>,
     signed: Signed,

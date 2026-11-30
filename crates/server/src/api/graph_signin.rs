@@ -3,14 +3,16 @@
 //!
 //! An administrator starts a run (`POST /api/settings/microsoft365/signins`), and the page opens
 //! the `authorize_url` of the answer in a new tab, where they sign in at Microsoft. Microsoft
-//! sends the browser back to `GET /api/microsoft365/signin-callback` with a code, which goes to
-//! the run's task in the front end that started it. That task runs the whole run: it redeems the
-//! code with the PKCE verifier, makes the app, its service principal, its admin consent and its
-//! client secret with the administrator's token, saves the connection, drops the token, and
-//! proves the app can sign in as itself. The run's state is a database row, so any front end can
-//! show it (`GET .../signins/{run}`) and cancel it (`DELETE`); the code, the verifier, the state
-//! and the tokens never leave the memory of the front end that started it, so the callback must
-//! reach that front end.
+//! sends the browser back to `GET /api/microsoft365/signin-callback` with a code. Whichever front
+//! end receives it (D98: there may be several) leaves the code in the sign-in's database mailbox,
+//! `graph_signin_callbacks` (D125), and the run's task in the front end that started it takes it
+//! from there within two seconds, clearing it in the same statement. That task runs the whole
+//! run: it redeems the code with the PKCE verifier, makes the app, its service principal, its
+//! admin consent and its client secret with the administrator's token, saves the connection,
+//! drops the token, and proves the app can sign in as itself. The run's state is a database row,
+//! so any front end can show it (`GET .../signins/{run}`) and cancel it (`DELETE`). The verifier,
+//! the nonce and the tokens never leave the memory of the front end that started it; the code
+//! passes through the database for at most those seconds, and is useless without the verifier.
 //!
 //! What never leaves this module: a token, a code, a verifier, a client secret, a key id in an
 //! answer, or a word of Microsoft's answers. The state and the nonce are answered once, in the
@@ -20,6 +22,7 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use axum::Json;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY};
 use axum::http::{HeaderValue, StatusCode};
@@ -27,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use collab_core::ids::UserId;
 use records::{
-    AccessError, MAX_GRAPH_TENANTS, NewGraphTenant, NewSigninRun, STOPPED_PART_WAY,
+    AccessError, Delivered, MAX_GRAPH_TENANTS, NewGraphTenant, NewSigninRun, STOPPED_PART_WAY,
     STOPPED_START_AGAIN, SetUpBy, SetupClient, SetupIds, SigninIds, SigninOutcome, SigninPurpose,
     SigninRun, SigninState,
 };
@@ -51,8 +54,8 @@ use crate::graph_directory::{
     DirError, Directory, NO_SITES_SELECTED, Upserted, app_notes, secret_name, unique_name,
 };
 use crate::graph_signin::{
-    AdminTokens, Pending, Pkce, SigninAnswer, SigninFailure, SigninScopes, SigninTiming, Wiped,
-    aadsts_codes, authorize_url, redeem_code, state_hash,
+    AdminTokens, Pending, Pkce, SigninFailure, SigninScopes, SigninTiming, Wiped, aadsts_codes,
+    authorize_url, redeem_code, state_hash,
 };
 use crate::secrets::Secret;
 
@@ -869,34 +872,42 @@ async fn launch(
 
     let now = Instant::now();
     let deadline = now.checked_add(timing.signin_wait).unwrap_or(now);
-    let (answer, waiting) = tokio::sync::oneshot::channel();
     let key = state_hash(pkce.state());
+    let expires_at = time::Duration::try_from(timing.signin_wait).map_or_else(
+        |_| OffsetDateTime::now_utc(),
+        |lasts| OffsetDateTime::now_utc() + lasts,
+    );
+    // The mailbox any front end may deliver the code to (D125); the secret parts stay here.
+    if let Err(e) = state
+        .db()
+        .begin_signin_callback(&key, run, launch.actor, expires_at)
+        .await
+    {
+        let _ = e;
+        job.log("signed_in", "the sign-in could not be recorded");
+        finish(&job, Err(Stop::progress_lost("signed_in"))).await;
+        return Err(ApiError::Unavailable);
+    }
     let (verifier, nonce) = pkce.into_kept();
     state.pending_signins().insert(
         key,
         Pending {
             run,
-            starter: launch.actor,
-            host: launch.host,
             verifier,
             nonce,
             redirect: launch.redirect,
             expires: deadline,
-            answer,
         },
     );
-    let expires_at = time::Duration::try_from(timing.signin_wait)
-        .ok()
-        .and_then(|lasts| rfc3339(OffsetDateTime::now_utc() + lasts));
     let started = json!({
         "run": run,
         "authorize_url": url.as_str(),
-        "expires_at": expires_at,
+        "expires_at": rfc3339(expires_at),
     });
     tokio::spawn(run_signin(
         job,
         Waiting {
-            answer: waiting,
+            key,
             client_id: client_id.clone(),
             scopes: launch.scopes,
             deadline,
@@ -907,9 +918,10 @@ async fn launch(
 
 // ---- the run's task --------------------------------------------------------------------------------
 
-/// What a run's task waits on: the callback's answer, until `deadline`.
+/// What a run's task waits on: Microsoft's answer in the mailbox under `key`, until `deadline`.
 struct Waiting {
-    answer: tokio::sync::oneshot::Receiver<SigninAnswer>,
+    /// The SHA-256 of the state.
+    key: [u8; 32],
     /// The setup client the sign-in was started with: the code is redeemed with the same one.
     client_id: String,
     scopes: SigninScopes,
@@ -929,11 +941,12 @@ async fn run_signin(job: Job, waiting: Waiting) {
     finish(&job, outcome).await;
 }
 
-/// Waits for Microsoft to send the browser back (D120). Every [`SigninTiming::wait_check`] it
-/// records that the run is still waiting (`false` means it was cancelled: its sign-in is
-/// forgotten and nothing more is done); past the deadline the run is expired. With a code, it
-/// redeems it with the verifier and checks the nonce and the organisation the address belongs
-/// to.
+/// Waits for Microsoft to send the browser back (D120, D125). Every
+/// [`SigninTiming::wait_check`] it records that the run is still waiting (`false` means it was
+/// cancelled: its sign-in is forgotten and nothing more is done) and looks in the mailbox, which
+/// whichever front end received the redirect filled; taking the answer clears the code there.
+/// Past the deadline the run is expired. With a code, it redeems it with the verifier this front
+/// end kept, and checks the nonce and the organisation the address belongs to.
 async fn await_sign_in(job: &Job, waiting: Waiting) -> Result<AdminTokens, Stop> {
     let state = &job.state;
     let organisation = sharepoint_name(&job.host);
@@ -946,7 +959,7 @@ async fn await_sign_in(job: &Job, waiting: Waiting) -> Result<AdminTokens, Stop>
     };
     let forget = || state.pending_signins().forget_run(job.run);
     let Waiting {
-        mut answer,
+        key,
         client_id,
         scopes,
         deadline,
@@ -979,27 +992,38 @@ async fn await_sign_in(job: &Job, waiting: Waiting) -> Result<AdminTokens, Stop>
             forget();
             return Err(failed(SigninFailure::Expired));
         }
-        match tokio::time::timeout(job.timing.wait_check.min(left), &mut answer).await {
-            Ok(Ok(got)) => break got,
-            // Forgotten: the run was cancelled, or its state expired.
-            Ok(Err(_)) => {
-                return Err(if run_is_active(state, job.run).await {
-                    failed(SigninFailure::Expired)
-                } else {
-                    Stop::Cancelled
-                });
+        match state
+            .db()
+            .take_signin_callback(&key, OffsetDateTime::now_utc())
+            .await
+        {
+            Ok(Some(got)) => break got,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = e;
+                forget();
+                job.log("signed_in", "the sign-in could not be read");
+                return Err(Stop::progress_lost("signed_in"));
             }
-            Err(_) => {}
         }
+        tokio::time::sleep(job.timing.wait_check.min(left)).await;
     };
-    let (code, verifier, nonce, redirect) = match got {
-        SigninAnswer::Refused(failure) => return Err(failed(failure)),
-        SigninAnswer::Code {
-            code,
-            verifier,
-            nonce,
-            redirect,
-        } => (code, verifier, nonce, redirect),
+    let pending = state.pending_signins().take(&key);
+    let code = match got {
+        Delivered::Error { error, codes } => {
+            return Err(failed(crate::graph_signin::failure_for(&error, &codes)));
+        }
+        Delivered::Code(code) => Wiped::new(code),
+    };
+    // The secret parts went with this front end's memory (it restarted, or the state expired).
+    let Some(Pending {
+        verifier,
+        nonce,
+        redirect,
+        ..
+    }) = pending
+    else {
+        return Err(failed(SigninFailure::Expired));
     };
     // Cancelled since the code came: it is not redeemed.
     begin_step(job, "signed_in", None).await?;
@@ -1058,64 +1082,66 @@ const EXPIRED_LINK: &str = "This sign-in link has expired. Start again in ShareC
 const SOMEONE_ELSE: &str = "This sign-in was started by someone else.";
 const NOT_SIGNED_IN_PAGE: &str = "Sign in to ShareCraft in this browser first, then start the \
      Microsoft sign-in again from ShareCraft.";
+const CALLBACK_UNAVAILABLE: &str =
+    "ShareCraft could not record the sign-in. Start again in ShareCraft in a moment.";
 /// The only script the callback page runs.
 const CLOSE_SCRIPT: &str = "window.close();";
 
 /// `GET /api/microsoft365/signin-callback?code&state` or `?error&error_description&state`
-/// (D119): Microsoft's top-level redirect back, which carries the ShareCraft session cookie
-/// (`SameSite=Lax`). Only the person who started the sign-in may finish it: no session is `401`,
-/// another person `403`, and neither uses the state. An unknown, used or expired state is `400`.
-/// Each state works once. A code is handed to the run's task, which redeems it; an error fails
+/// (D119, D125): Microsoft's top-level redirect back, which carries the ShareCraft session cookie
+/// (`SameSite=Lax`). Any front end may receive it: it delivers the answer into the sign-in's
+/// database mailbox, and never needs the memory of the front end that started the sign-in. Only
+/// the person who started it may finish it: no session is `401`, another person `403`, and
+/// neither uses the state. An unknown, used or expired state, or a query that cannot be read, is
+/// `400`. Each state works once. A code goes to the run's task, which redeems it; an error fails
 /// the run with the sentence for its AADSTS code, which the page shows too. The page is a small
 /// HTML page, `no-store`, with `Referrer-Policy: no-referrer`, so the code never leaves in a
 /// referrer; nothing of the query is logged or echoed.
 pub(crate) async fn signin_callback(
     State(state): State<AppState>,
     MaybeSigned(signed): MaybeSigned,
-    Query(query): Query<CallbackQuery>,
+    query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Response {
-    let CallbackQuery {
+    let Some(signed) = signed else {
+        return callback_page(StatusCode::UNAUTHORIZED, NOT_SIGNED_IN_PAGE, false);
+    };
+    let Ok(Query(CallbackQuery {
         code,
         state: sent_state,
         error,
         error_description,
-    } = query;
-    let code = code.map(Wiped::new);
-    let Some(signed) = signed else {
-        return callback_page(StatusCode::UNAUTHORIZED, NOT_SIGNED_IN_PAGE, false);
+    })) = query
+    else {
+        return callback_page(StatusCode::BAD_REQUEST, EXPIRED_LINK, false);
     };
+    let code = code.map(Wiped::new);
     let Some(sent_state) = sent_state.map(Wiped::new) else {
         return callback_page(StatusCode::BAD_REQUEST, EXPIRED_LINK, false);
     };
     let key = state_hash(sent_state.as_str());
     drop(sent_state);
-    let signins = state.pending_signins();
-    match signins.starter_of(&key) {
-        None => return callback_page(StatusCode::BAD_REQUEST, EXPIRED_LINK, false),
-        Some(starter) if starter != signed.session.user.id => {
-            return callback_page(StatusCode::FORBIDDEN, SOMEONE_ELSE, false);
+    let db = state.db();
+    let now = OffsetDateTime::now_utc();
+    let waiting = match db.waiting_signin_callback(&key, now).await {
+        Ok(Some(waiting)) => waiting,
+        Ok(None) => return callback_page(StatusCode::BAD_REQUEST, EXPIRED_LINK, false),
+        Err(_) => {
+            return callback_page(StatusCode::SERVICE_UNAVAILABLE, CALLBACK_UNAVAILABLE, false);
         }
-        Some(_) => {}
-    }
-    let Some(pending) = signins.take(&key) else {
-        return callback_page(StatusCode::BAD_REQUEST, EXPIRED_LINK, false);
     };
-    let Pending {
-        host,
-        verifier,
-        nonce,
-        redirect,
-        answer,
-        ..
-    } = pending;
-    let (handed, sentence, close) = match (code, error) {
+    if waiting.started_by != signed.session.user.id {
+        return callback_page(StatusCode::FORBIDDEN, SOMEONE_ELSE, false);
+    }
+    let host = match db.signin_run(waiting.run).await {
+        Ok(Some(run)) if run.state.is_active() => run.host,
+        Ok(_) => return callback_page(StatusCode::BAD_REQUEST, EXPIRED_LINK, false),
+        Err(_) => {
+            return callback_page(StatusCode::SERVICE_UNAVAILABLE, CALLBACK_UNAVAILABLE, false);
+        }
+    };
+    let (delivered, sentence, close) = match (code, error) {
         (Some(code), None) => (
-            SigninAnswer::Code {
-                code,
-                verifier,
-                nonce,
-                redirect,
-            },
+            Delivered::Code(code.into_inner()),
             SIGNED_IN_PAGE.to_owned(),
             true,
         ),
@@ -1124,22 +1150,25 @@ pub(crate) async fn signin_callback(
                 .as_deref()
                 .map(aadsts_codes)
                 .unwrap_or_default();
-            let failure = match error.as_deref() {
-                Some(error) => crate::graph_signin::failure_for(error, &codes),
-                None => SigninFailure::Other,
-            };
+            let error = error.unwrap_or_default();
+            let failure = crate::graph_signin::failure_for(&error, &codes);
             (
-                SigninAnswer::Refused(failure),
+                Delivered::Error { error, codes },
                 failure.sentence(sharepoint_name(&host), &host),
                 false,
             )
         }
     };
-    if answer.send(handed).is_err() {
-        // The run's task has gone (cancelled, expired, or ShareCraft restarted).
-        return callback_page(StatusCode::BAD_REQUEST, EXPIRED_LINK, false);
+    let handed = db.deliver_signin_callback(&key, &delivered, now).await;
+    if let Delivered::Code(code) = delivered {
+        drop(Wiped::new(code));
     }
-    callback_page(StatusCode::OK, &sentence, close)
+    match handed {
+        Ok(true) => callback_page(StatusCode::OK, &sentence, close),
+        // Another answer came first, or the sign-in expired or ended meanwhile.
+        Ok(false) => callback_page(StatusCode::BAD_REQUEST, EXPIRED_LINK, false),
+        Err(_) => callback_page(StatusCode::SERVICE_UNAVAILABLE, CALLBACK_UNAVAILABLE, false),
+    }
 }
 
 /// `text` safe inside HTML.
@@ -2263,18 +2292,15 @@ fn add_months(date: Date, months: u8) -> Date {
     Date::from_calendar_date(year, month, day).unwrap_or(date)
 }
 
-/// Whether the run is still active; a run that cannot be read counts as active.
-async fn run_is_active(state: &AppState, run: Uuid) -> bool {
-    match state.db().signin_run(run).await {
-        Ok(Some(row)) => row.state.is_active(),
-        _ => true,
-    }
-}
-
 /// Ends the run: done, or failed with its reason (or expired), or nothing more for a run that
 /// was cancelled (the route has written it).
 async fn finish(job: &Job, outcome: Result<Finished, Stop>) {
     let db = job.state.db();
+    // However it ended, nothing more may arrive for it.
+    job.state.pending_signins().forget_run(job.run);
+    if db.forget_signin_callbacks(job.run).await.is_err() {
+        job.log("end", "the sign-in's mailbox could not be forgotten");
+    }
     match outcome {
         Ok(finished) => match db
             .finish_signin_run_with(
@@ -2518,6 +2544,10 @@ pub(crate) async fn cancel_signin(
     }
     // A later answer from Microsoft for it does nothing; its task ends at its next check.
     state.pending_signins().forget_run(run);
+    if let Err(e) = db.forget_signin_callbacks(run).await {
+        let _ = e;
+        eprintln!("sharecraft-server: sign-in run {run}: its mailbox could not be forgotten");
+    }
     record(
         &state,
         tenant_event(

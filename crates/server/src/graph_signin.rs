@@ -9,8 +9,10 @@
 //! no refresh token, no `offline_access`, no token file and no row: if an answer carries a refresh
 //! token anyway, it is never read.
 //!
-//! The verifier, the state and the nonce ([`Pkce`]) live only in memory, in [`PendingSignins`],
-//! keyed by the SHA-256 of the state (D118). They are never written to the database or logged.
+//! The verifier and the nonce ([`Pkce`]) live only in memory, in [`PendingSignins`] of the front
+//! end that started the sign-in, keyed by the SHA-256 of the state (D118). They are never written
+//! to the database or logged. The state itself is kept nowhere; its hash keys the database
+//! mailbox through which any front end hands the code back (D125).
 //!
 //! What never leaves this module: a token, a code, a verifier, or a word of an answer's text. Only
 //! the `error` word and the numeric `error_codes` of a failed answer are read; the
@@ -35,12 +37,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use collab_core::ids::UserId;
 use reqwest::Url;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::graph::{GraphBases, join};
@@ -604,39 +604,23 @@ pub async fn redeem_code(
 
 // ---- sign-ins waiting for the browser ------------------------------------------------------------
 
-/// What the callback hands a run's task.
-pub(crate) enum SigninAnswer {
-    /// Microsoft sent a code: with what redeeming it needs.
-    Code {
-        code: Wiped,
-        verifier: Wiped,
-        nonce: Wiped,
-        redirect: String,
-    },
-    /// Microsoft sent an error.
-    Refused(SigninFailure),
-}
-
-/// A sign-in that waits for Microsoft to send the browser back (D118).
+/// The secret parts of a sign-in that waits for Microsoft to send the browser back (D118), kept
+/// in the memory of the front end that started it. The code itself comes through the database
+/// mailbox (`graph_signin_callbacks`, D125), so any front end may receive the redirect; it is
+/// useless without this verifier.
 pub(crate) struct Pending {
     /// The run it is for.
     pub(crate) run: Uuid,
-    /// Who started it: only they may finish it.
-    pub(crate) starter: UserId,
-    /// The SharePoint host, for the sentences.
-    pub(crate) host: String,
     pub(crate) verifier: Wiped,
     pub(crate) nonce: Wiped,
     /// The redirect the code is sent to, which redeeming it repeats.
     pub(crate) redirect: String,
     /// When the state stops working.
     pub(crate) expires: Instant,
-    /// The run's task, waiting.
-    pub(crate) answer: oneshot::Sender<SigninAnswer>,
 }
 
-/// The sign-ins waiting for the browser, in memory only, by the SHA-256 of their state. A
-/// restart loses them; their runs then go stale.
+/// The sign-ins this front end started that wait for the browser, in memory only, by the SHA-256
+/// of their state. A restart loses them; their runs then go stale.
 #[derive(Default)]
 pub(crate) struct PendingSignins {
     waiting: Mutex<HashMap<[u8; 32], Pending>>,
@@ -654,15 +638,6 @@ impl PendingSignins {
         let mut waiting = self.lock();
         waiting.retain(|_, kept| kept.expires > now);
         waiting.insert(state_hash, pending);
-    }
-
-    /// Who started the sign-in with this state, while it works.
-    pub(crate) fn starter_of(&self, state_hash: &[u8; 32]) -> Option<UserId> {
-        let now = Instant::now();
-        self.lock()
-            .get(state_hash)
-            .filter(|pending| pending.expires > now)
-            .map(|pending| pending.starter)
     }
 
     /// Takes the sign-in with this state out, so it works once; `None` when there is none or its
@@ -1001,44 +976,34 @@ mod tests {
         }
     }
 
-    fn pending(run: Uuid, starter: UserId, lasts: Duration) -> Pending {
-        let (answer, _) = oneshot::channel();
+    fn pending(run: Uuid, lasts: Duration) -> Pending {
         Pending {
             run,
-            starter,
-            host: "contoso.sharepoint.com".to_owned(),
             verifier: Wiped("v".to_owned()),
             nonce: Wiped("n".to_owned()),
             redirect: "https://a/api/microsoft365/signin-callback".to_owned(),
             expires: Instant::now() + lasts,
-            answer,
         }
     }
 
     #[test]
     fn a_waiting_sign_in_is_taken_once_until_it_expires() {
         let signins = PendingSignins::default();
-        let (run, ann) = (Uuid::new_v4(), UserId(Uuid::new_v4()));
+        let run = Uuid::new_v4();
         let key = state_hash("state-1");
         assert_ne!(key, state_hash("state-2"));
-        signins.insert(key, pending(run, ann, Duration::from_secs(60)));
-        assert_eq!(signins.starter_of(&key), Some(ann));
+        signins.insert(key, pending(run, Duration::from_secs(60)));
         assert!(signins.take(&key).is_some_and(|p| p.run == run));
         assert!(signins.take(&key).is_none(), "a state works once");
-        assert_eq!(signins.starter_of(&key), None);
 
-        // An expired one is neither shown nor given.
-        signins.insert(key, pending(run, ann, Duration::ZERO));
-        assert_eq!(signins.starter_of(&key), None);
+        // An expired one is not given.
+        signins.insert(key, pending(run, Duration::ZERO));
         assert!(signins.take(&key).is_none());
 
         // Forgetting a run forgets its sign-in only.
         let other = Uuid::new_v4();
-        signins.insert(key, pending(run, ann, Duration::from_secs(60)));
-        signins.insert(
-            state_hash("b"),
-            pending(other, ann, Duration::from_secs(60)),
-        );
+        signins.insert(key, pending(run, Duration::from_secs(60)));
+        signins.insert(state_hash("b"), pending(other, Duration::from_secs(60)));
         signins.forget_run(run);
         assert!(signins.take(&key).is_none());
         assert!(signins.take(&state_hash("b")).is_some());

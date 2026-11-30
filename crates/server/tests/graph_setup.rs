@@ -169,7 +169,7 @@ struct Env {
     fake: FakeGraph,
     admin: TestUser,
     someone: TestUser,
-    /// Every answer's text but the start answers', which carry the user code once.
+    /// Every answer's text but the start answers', which carry the state and the nonce once.
     seen: Mutex<Vec<String>>,
     /// The start answers' text.
     starts: Mutex<Vec<String>>,
@@ -1265,6 +1265,57 @@ async fn callback_finishes_setup() {
     assert!(env.made_apps().len() == 1);
 }
 
+impl Env {
+    /// A second front end on the same database (D98), with the same settings, serving on its
+    /// own address. Answers that address; the server runs until the test ends.
+    async fn second_front_end(&self) -> (SocketAddr, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = common::config_at(dir.path(), &self.server.db);
+        config.graph_test_bases =
+            Some(GraphBases::loopback(&self.fake.graph_base(), &self.fake.graph_base()).unwrap());
+        config.graph_setup_client = SetupClientSetting::Fixed(SETUP_CLIENT.to_owned());
+        let listener = tokio::net::TcpListener::bind(config.addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = server::prepare(config).await.unwrap();
+        let app = server::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, dir)
+    }
+}
+
+#[tokio::test]
+async fn callback_reaches_another_front_end() {
+    let env = Env::new().await;
+    let (other, _dir) = env.second_front_end().await;
+    let (_, started) = env.start(env.body()).await;
+    let run = started["run"].as_str().unwrap().to_owned();
+    let location = env.authorize(&started).await;
+    // The proxy sends Microsoft's redirect to the other front end.
+    let elsewhere = location.replacen(&env.server.origin(), &format!("http://{other}"), 1);
+    assert_ne!(elsewhere, location);
+    let (status, _, page) = env.callback(Some(&env.admin), &elsewhere).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page.contains("Signed in. ShareCraft is finishing the setup."),
+        "{page}"
+    );
+    // The run's task, in the front end that started it, takes the code and finishes.
+    let done = env.wait_until_finished(&run).await;
+    assert_eq!(done["state"], "done", "{done}");
+    // Once only, on either front end.
+    for again in [&location, &elsewhere] {
+        let (status, _, page) = env.callback(Some(&env.admin), again).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{page}");
+    }
+    // Nothing of the sign-in is left in the mailbox.
+    assert_eq!(
+        env.count("select count(*) from graph_signin_callbacks")
+            .await,
+        0
+    );
+}
 #[tokio::test]
 async fn callback_from_another_user_is_refused() {
     let env = Env::new().await;
@@ -2217,20 +2268,20 @@ fn no_secret_token_or_code_in_any_answer_event_or_log() {
         "the scenario failed:\n{written}"
     );
     let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
-    let (secrets, users, answers) = (read("secrets"), read("user_codes"), read("answers"));
+    let (secrets, states, answers) = (read("secrets"), read("states_and_codes"), read("answers"));
     let secrets: Vec<&str> = secrets.lines().filter(|l| !l.is_empty()).collect();
-    let users: Vec<&str> = users.lines().filter(|l| !l.is_empty()).collect();
+    let states: Vec<&str> = states.lines().filter(|l| !l.is_empty()).collect();
     assert!(
         secrets.len() >= 2,
         "secrets and tokens were issued: {secrets:?}"
     );
     assert!(
-        users.len() >= 5,
+        states.len() >= 5,
         "states, nonces and a code: {}",
-        users.len()
+        states.len()
     );
     assert!(answers.len() > 500, "the answers and events were written");
-    for needle in secrets.iter().chain(users.iter()) {
+    for needle in secrets.iter().chain(states.iter()) {
         assert!(
             !written.contains(needle),
             "a secret is in the output of the scenario"
@@ -2243,7 +2294,7 @@ fn no_secret_token_or_code_in_any_answer_event_or_log() {
 }
 
 /// A declined sign-in, a full setup with a first library, a connection check and the settings
-/// answer; then every answer (but the start answers' user code), event and log line is scanned
+/// answer; then every answer (but the start answers' state and nonce), event and log line is scanned
 /// by the parent. Run only by [`no_secret_token_or_code_in_any_answer_event_or_log`].
 #[tokio::test]
 #[ignore = "run in a child process by no_secret_token_or_code_in_any_answer_event_or_log"]
@@ -2292,8 +2343,8 @@ async fn signin_leak_scenario() {
     let mut secrets = env.fake.secrets_issued();
     secrets.extend(env.fake.delegated_tokens_issued());
     // The states, nonces and authorization codes: the start answers carry the first two, once.
-    let mut user_codes = env.codes.lock().unwrap().clone();
-    user_codes.extend(
+    let mut states_and_codes = env.codes.lock().unwrap().clone();
+    states_and_codes.extend(
         env.fake
             .authorize_requests()
             .into_iter()
@@ -2315,7 +2366,7 @@ async fn signin_leak_scenario() {
         answers.push_str(&row);
     }
     std::fs::write(dir.join("secrets"), secrets.join("\n")).unwrap();
-    std::fs::write(dir.join("user_codes"), user_codes.join("\n")).unwrap();
+    std::fs::write(dir.join("states_and_codes"), states_and_codes.join("\n")).unwrap();
     std::fs::write(dir.join("answers"), answers).unwrap();
     println!("{DONE}");
 }
