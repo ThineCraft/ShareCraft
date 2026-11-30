@@ -109,7 +109,11 @@ impl From<GraphError> for DirError {
             GraphError::Throttled { retry_after } => DirError::Throttled { retry_after },
             GraphError::Offline => DirError::Offline,
             GraphError::Failed(sentence) => DirError::Failed(sentence),
-            GraphError::Resync | GraphError::Locked => DirError::Failed(REFUSED),
+            GraphError::Resync
+            | GraphError::Locked
+            | GraphError::NameTaken
+            | GraphError::BadName
+            | GraphError::TooLarge => DirError::Failed(REFUSED),
         }
     }
 }

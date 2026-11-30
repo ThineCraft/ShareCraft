@@ -711,6 +711,20 @@ impl FakeGraph {
         self.set_granted(site, true)
     }
 
+    /// Sets the role of the application's grant on the site (`read`, `write`, `owner` or
+    /// `fullcontrol`), as an administrator does through the directory; false when there is no
+    /// such site or the application is not granted on it. Writes need `write` or more.
+    pub fn set_grant_role(&self, site: &str, role: &str) -> bool {
+        let mut st = self.state();
+        let client = st.config.client_id.clone();
+        st.sites
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(site))
+            .and_then(|s| s.grants.iter_mut().find(|g| g.app_id == client))
+            .map(|g| g.role = role.to_owned())
+            .is_some()
+    }
+
     /// Takes the grant away: the site's drives answer 403 until it is granted again.
     pub fn revoke(&self, site: &str) -> bool {
         self.set_granted(site, false)
@@ -1806,6 +1820,20 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) 
             }
         }
         ["drives", drive, "items", item] => item_answer(st, cx, drive, item, hierarchical, app),
+        // `items/{parent}:/{name}`: the child of a folder by its name (any case).
+        ["drives", drive, "items", parent, name] if parent.ends_with(':') => {
+            let found = st
+                .drives
+                .get(*drive)
+                .and_then(|d| {
+                    d.sibling(parent.trim_end_matches(':'), name.trim_end_matches(':'), "")
+                })
+                .map(|i| i.id.clone());
+            match found {
+                Some(id) => item_answer(st, cx, drive, &id, hierarchical, app),
+                None => Response::error(404, "itemNotFound", "The item was not found."),
+            }
+        }
         ["drives", drive, "items", item, "versions"] => versions_answer(st, drive, item, app),
         [
             "drives",

@@ -1138,7 +1138,13 @@ async fn graph_refusal(
             state.shares().mark_offline(item.library, OFFLINE_FOR);
             cached_unless_flagged(state, item).await
         }
-        GraphError::Resync | GraphError::Conflict | GraphError::Failed(_) => {
+        // The write refusals never answer a read; they are failures all the same.
+        GraphError::Resync
+        | GraphError::Conflict
+        | GraphError::NameTaken
+        | GraphError::BadName
+        | GraphError::TooLarge
+        | GraphError::Failed(_) => {
             eprintln!("sharecraft-server: a SharePoint read failed: {error}");
             Err(ExternalError::Failed)
         }

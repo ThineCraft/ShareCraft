@@ -15,13 +15,15 @@ mod fake_graph;
 
 use std::time::{Duration, Instant};
 
-use fake_graph::{Config, FakeGraph, Spell};
+use fake_graph::{AwayMode, Config, FakeGraph, FakeSettings, Spell};
 use records::GraphKind;
 use serde_json::json;
 use server::graph::{
-    DeltaPage, DownloadUrl, Graph, GraphBases, GraphError, http_client, parse_item,
+    DeltaPage, DownloadUrl, Graph, GraphBases, GraphError, SIMPLE_UPLOAD_MAX, StrictSetting,
+    Target, UPLOAD_PIECE, UploadBody, http_client, parse_item,
 };
 use server::graph_auth::{AppTokens, sharepoint_tenant};
+use server::quickxor::QuickXor;
 use server::secrets::Secret;
 
 const HOST: &str = "fake.sharepoint.com";
@@ -704,4 +706,555 @@ async fn download_address_and_response_never_print_their_token() {
         "{shown}"
     );
     assert_eq!(&response.bytes().await.unwrap()[..], b"hello");
+}
+
+// ---- writes, upload sessions, versions and library settings ------------------------------------
+
+/// A library the app may write to.
+fn writable_library(fake: &FakeGraph) -> (String, String) {
+    assert!(fake.set_grant_role("team", "write"));
+    library(fake)
+}
+
+/// A file holding `bytes`, and the upload body that describes it.
+fn upload(bytes: &[u8]) -> (tempfile::NamedTempFile, UploadBody) {
+    use std::io::Write as _;
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(bytes).unwrap();
+    file.flush().unwrap();
+    let mut quick = QuickXor::new();
+    quick.update(bytes);
+    let body = UploadBody {
+        path: file.path().to_path_buf(),
+        size: u64::try_from(bytes.len()).unwrap(),
+        quick_xor: quick.finalize_base64(),
+    };
+    (file, body)
+}
+
+/// `len` bytes that differ from place to place, so a piece sent out of order shows.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| u8::try_from((i * 7 + i / 251) % 251).unwrap())
+        .collect()
+}
+
+/// The requests the fake answered after the first `from` of its log, as `(method, path)`.
+fn requests_since(fake: &FakeGraph, from: usize) -> Vec<(String, String)> {
+    fake.log()
+        .into_iter()
+        .skip(from)
+        .map(|e| (e.method, e.path))
+        .collect()
+}
+
+#[tokio::test]
+async fn new_file_put_and_name_taken() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = writable_library(&fake);
+    let g = graph(&fake);
+    let (_keep, body) = upload(b"first draft");
+    let target = Target::New {
+        parent: &root,
+        name: "new file.txt",
+    };
+    let written = g.put_content(&drive, target, &body, None).await.unwrap();
+    assert_eq!(written.item.name, "new file.txt");
+    assert_eq!(written.item.size, 11);
+    assert_eq!(written.item.kind, GraphKind::File);
+    assert_eq!(written.strict, None);
+    assert_eq!(
+        fake.content(&drive, &written.item.id).unwrap(),
+        b"first draft"
+    );
+    assert_eq!(
+        fake.child(&drive, &root, "new file.txt"),
+        Some(written.item.id)
+    );
+
+    // The name is taken, whatever its case: the second one is not a replacement.
+    let (_keep2, other) = upload(b"second");
+    for name in ["new file.txt", "NEW FILE.txt"] {
+        let target = Target::New {
+            parent: &root,
+            name,
+        };
+        let err = g
+            .put_content(&drive, target, &other, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, GraphError::NameTaken, "{name}");
+    }
+    assert_eq!(fake.writes(), 1);
+
+    // A name SharePoint forbids.
+    let target = Target::New {
+        parent: &root,
+        name: "ends with a dot.",
+    };
+    let err = g
+        .put_content(&drive, target, &other, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GraphError::BadName);
+}
+
+#[tokio::test]
+async fn replace_with_stale_if_match_is_conflict() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = writable_library(&fake);
+    let file = fake.add_file(&drive, &root, "a.txt", b"one").unwrap();
+    let g = graph(&fake);
+    let (before, _) = g.item(&drive, &file).await.unwrap();
+    let tag = before.etag.clone().unwrap();
+
+    let (_k1, body) = upload(b"two!");
+    let written = g
+        .put_content(&drive, Target::Item(&file), &body, Some(&tag))
+        .await
+        .unwrap();
+    assert_eq!(written.item.id, file);
+    assert_eq!(written.item.size, 4);
+    assert_eq!(fake.content(&drive, &file).unwrap(), b"two!");
+
+    // The tag is stale now: SharePoint changed the file since it was read.
+    let (_k2, again) = upload(b"three");
+    let err = g
+        .put_content(&drive, Target::Item(&file), &again, Some(&tag))
+        .await
+        .unwrap_err();
+    assert_eq!(err, GraphError::Conflict);
+    assert_eq!(
+        fake.content(&drive, &file).unwrap(),
+        b"two!",
+        "nothing was written"
+    );
+
+    // With no tag the file is replaced whatever it is.
+    g.put_content(&drive, Target::Item(&file), &again, None)
+        .await
+        .unwrap();
+    assert_eq!(fake.content(&drive, &file).unwrap(), b"three");
+
+    // Checked out by somebody: locked.
+    fake.set_checked_out_by(&drive, &file, Some("Someone Else"));
+    let err = g
+        .put_content(&drive, Target::Item(&file), &body, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GraphError::Locked);
+}
+
+#[tokio::test]
+async fn upload_sizes_around_the_limits() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = writable_library(&fake);
+    let g = graph(&fake);
+    let simple = usize::try_from(SIMPLE_UPLOAD_MAX).unwrap();
+    let piece = usize::try_from(UPLOAD_PIECE).unwrap();
+    assert_eq!(piece % 327_680, 0, "pieces are multiples of 320 KiB");
+    // (size, simple PUTs, sessions, pieces)
+    let cases = [
+        (0, 1, 0, 0),
+        (simple, 1, 0, 0),
+        (simple + 1, 0, 1, 1),
+        (piece + 1, 0, 1, 2),
+    ];
+    for (size, simples, sessions, pieces) in cases {
+        let bytes = pattern(size);
+        let (_keep, body) = upload(&bytes);
+        let name = format!("size-{size}.bin");
+        let from = fake.log().len();
+        let written = g
+            .put_content(
+                &drive,
+                Target::New {
+                    parent: &root,
+                    name: &name,
+                },
+                &body,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(written.item.size, u64::try_from(size).unwrap(), "{size}");
+        assert!(
+            fake.content(&drive, &written.item.id).unwrap() == bytes,
+            "the bytes read back are the bytes sent ({size})"
+        );
+        let seen = requests_since(&fake, from);
+        let count = |method: &str, ends: &str, has: &str| {
+            seen.iter()
+                .filter(|(m, p)| m == method && p.ends_with(ends) && p.contains(has))
+                .count()
+        };
+        assert_eq!(
+            count("PUT", "/content", "/v1.0/"),
+            simples,
+            "simple PUTs of {size}"
+        );
+        assert_eq!(
+            count("POST", "/createUploadSession", "/v1.0/"),
+            sessions,
+            "sessions of {size}"
+        );
+        assert_eq!(count("PUT", "", "/upload/"), pieces, "pieces of {size}");
+
+        // The same size, replacing a file.
+        let again = pattern(size + 1);
+        let (_keep2, body2) = upload(&again);
+        g.put_content(&drive, Target::Item(&written.item.id), &body2, None)
+            .await
+            .unwrap();
+        assert!(fake.content(&drive, &written.item.id).unwrap() == again);
+    }
+    assert_eq!(fake.seen().download_token_faults, 0);
+}
+
+#[tokio::test]
+async fn bytes_the_service_did_not_keep_are_a_failure() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = writable_library(&fake);
+    let g = graph(&fake);
+    let (_keep, mut body) = upload(b"what was sent");
+    body.quick_xor = "AAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned();
+    let err = g
+        .put_content(
+            &drive,
+            Target::New {
+                parent: &root,
+                name: "x.txt",
+            },
+            &body,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        GraphError::Failed("SharePoint stored something other than what was sent.")
+    );
+}
+
+#[tokio::test]
+async fn upload_session_sends_no_token_and_address_never_logged() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = writable_library(&fake);
+    let g = graph(&fake);
+    let bytes = pattern(usize::try_from(UPLOAD_PIECE).unwrap() + 5);
+    let (_keep, body) = upload(&bytes);
+    g.put_content(
+        &drive,
+        Target::New {
+            parent: &root,
+            name: "big.bin",
+        },
+        &body,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fake.seen().download_token_faults,
+        0,
+        "pieces carry no token"
+    );
+
+    // A refusal at the end of a session says nothing of the address.
+    fake.set_max_file_size(1000);
+    let err = g
+        .put_content(
+            &drive,
+            Target::New {
+                parent: &root,
+                name: "bigger.bin",
+            },
+            &body,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, GraphError::TooLarge);
+    let shown = format!("{err} {err:?} {g:?}");
+    assert!(
+        !shown.contains("/upload") && !shown.contains("tempauth"),
+        "{shown}"
+    );
+    assert_eq!(fake.seen().download_token_faults, 0);
+
+    // A simple PUT over the file-size limit is TooLarge as well.
+    let (_k, small) = upload(&pattern(2000));
+    let err = g
+        .put_content(
+            &drive,
+            Target::New {
+                parent: &root,
+                name: "small.bin",
+            },
+            &small,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, GraphError::TooLarge);
+}
+
+#[tokio::test]
+async fn folder_patch_delete_round_trip() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = writable_library(&fake);
+    let g = graph(&fake);
+
+    let docs = g.create_folder(&drive, &root, "Docs").await.unwrap();
+    assert_eq!(docs.kind, GraphKind::Folder);
+    assert_eq!(docs.name, "Docs");
+    assert_eq!(
+        g.create_folder(&drive, &root, "docs").await.unwrap_err(),
+        GraphError::NameTaken
+    );
+    assert_eq!(
+        g.create_folder(&drive, &root, "bad.").await.unwrap_err(),
+        GraphError::BadName
+    );
+    let other = g.create_folder(&drive, &root, "Other").await.unwrap();
+
+    // Rename, then move, then both.
+    let renamed = g
+        .update_item(&drive, &docs.id, Some("Papers"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "Papers");
+    let moved = g
+        .update_item(&drive, &docs.id, None, Some(&other.id), None)
+        .await
+        .unwrap();
+    assert_eq!(moved.parent_id.as_deref(), Some(other.id.as_str()));
+    let found = g.child(&drive, &other.id, "Papers").await.unwrap();
+    assert_eq!(found.id, docs.id);
+    assert_eq!(
+        g.child(&drive, &root, "Papers").await.unwrap_err(),
+        GraphError::NotFound
+    );
+    let both = g
+        .update_item(&drive, &docs.id, Some("Final"), Some(&root), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (both.name.as_str(), both.parent_id.as_deref()),
+        ("Final", Some(root.as_str()))
+    );
+    // A name that is taken, and one that is forbidden.
+    assert_eq!(
+        g.update_item(&drive, &docs.id, Some("other"), None, None)
+            .await
+            .unwrap_err(),
+        GraphError::NameTaken
+    );
+    assert_eq!(
+        g.update_item(&drive, &docs.id, Some("bad."), None, None)
+            .await
+            .unwrap_err(),
+        GraphError::BadName
+    );
+    assert!(matches!(
+        g.update_item(&drive, &docs.id, None, None, None).await,
+        Err(GraphError::Failed(_))
+    ));
+
+    // A case-only rename is one patch, not a clash with itself.
+    let file = fake.add_file(&drive, &root, "report.docx", b"r").unwrap();
+    let from = fake.log().len();
+    let cased = g
+        .update_item(&drive, &file, Some("Report.docx"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(cased.name, "Report.docx");
+    assert_eq!(
+        requests_since(&fake, from)
+            .iter()
+            .filter(|(m, _)| m == "PATCH")
+            .count(),
+        1
+    );
+
+    // Delete goes to the recycle bin; deleting what is gone is fine.
+    g.delete_item(&drive, &docs.id, false).await.unwrap();
+    assert_eq!(fake.recycle_bin(&drive), vec![docs.id.clone()]);
+    g.delete_item(&drive, &docs.id, false).await.unwrap();
+    assert_eq!(
+        g.child(&drive, &root, "Final").await.unwrap_err(),
+        GraphError::NotFound
+    );
+    g.delete_item(&drive, "no-such-item", true).await.unwrap();
+}
+
+#[tokio::test]
+async fn permanent_delete_refused_falls_to_error() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = writable_library(&fake);
+    let file = fake.add_file(&drive, &root, "keep.txt", b"keep").unwrap();
+    let g = graph(&fake);
+    fake.set_permanent_delete(false);
+    assert_eq!(
+        g.delete_item(&drive, &file, true).await.unwrap_err(),
+        GraphError::Forbidden
+    );
+    assert_eq!(fake.content(&drive, &file).unwrap(), b"keep");
+    assert!(fake.recycle_bin(&drive).is_empty());
+
+    fake.set_permanent_delete(true);
+    g.delete_item(&drive, &file, true).await.unwrap();
+    assert!(fake.content(&drive, &file).is_none());
+    assert!(fake.recycle_bin(&drive).is_empty(), "not in the bin");
+}
+
+#[tokio::test]
+async fn versions_listed_and_old_version_opens() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = writable_library(&fake);
+    let file = fake.add_file(&drive, &root, "a.txt", b"one").unwrap();
+    let g = graph(&fake);
+    for text in [&b"second"[..], b"third one"] {
+        let (_keep, body) = upload(text);
+        g.put_content(&drive, Target::Item(&file), &body, None)
+            .await
+            .unwrap();
+    }
+    let listed = g.versions(&drive, &file).await.unwrap();
+    let expected = fake.versions(&drive, &file);
+    assert!(expected.len() >= 3);
+    let seen: Vec<(String, u64)> = listed.iter().map(|v| (v.id.clone(), v.size)).collect();
+    assert_eq!(seen, expected, "newest first, as SharePoint gives them");
+    assert!(listed.iter().all(|v| v.modified_ns.is_some()));
+    assert!(
+        listed
+            .iter()
+            .all(|v| v.modified_by.as_deref() == Some("Fake Editor"))
+    );
+
+    let oldest = listed.last().unwrap();
+    assert_eq!(oldest.size, 3);
+    let opened = g.open_version(&drive, &file, &oldest.id).await.unwrap();
+    assert_eq!(opened.bytes().await.unwrap(), b"one");
+    assert_eq!(fake.seen().download_token_faults, 0);
+    assert_eq!(
+        g.open_version(&drive, &file, "9999.0").await.unwrap_err(),
+        GraphError::NotFound
+    );
+}
+
+#[tokio::test]
+async fn strict_settings_are_recognised() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    assert!(fake.set_grant_role("team", "write"));
+    let g = graph(&fake);
+    let cases = [
+        ("Plain", FakeSettings::default(), None, Some(0)),
+        (
+            "Checkout",
+            FakeSettings {
+                check_out: true,
+                ..FakeSettings::default()
+            },
+            Some(StrictSetting::CheckOut),
+            Some(0),
+        ),
+        (
+            "Columns",
+            FakeSettings {
+                required_column: true,
+                ..FakeSettings::default()
+            },
+            Some(StrictSetting::RequiredColumns),
+            Some(0),
+        ),
+        (
+            "Minor",
+            FakeSettings {
+                minor_versions: true,
+                ..FakeSettings::default()
+            },
+            Some(StrictSetting::MinorVersions),
+            Some(0),
+        ),
+        (
+            "Approval",
+            FakeSettings {
+                approval: true,
+                ..FakeSettings::default()
+            },
+            Some(StrictSetting::Approval),
+            Some(2),
+        ),
+    ];
+    for (name, settings, strict, moderation) in cases {
+        let drive = fake.add_drive("team", name).unwrap();
+        let root = fake.root_id(&drive).unwrap();
+        assert!(fake.set_library_settings(&drive, settings));
+        let (_keep, body) = upload(b"settings");
+        let written = g
+            .put_content(
+                &drive,
+                Target::New {
+                    parent: &root,
+                    name: "s.txt",
+                },
+                &body,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(written.strict, strict, "{name}");
+        assert_eq!(
+            g.moderation_of(&drive, &written.item.id).await.unwrap(),
+            moderation,
+            "{name}"
+        );
+
+        let read = g.library_settings(&drive).await.unwrap();
+        assert_eq!(
+            read.required_columns,
+            if settings.required_column {
+                vec!["Department".to_owned()]
+            } else {
+                Vec::new()
+            },
+            "{name}"
+        );
+        // The list answer does not say these; they stay unknown.
+        assert_eq!(
+            (read.check_out, read.approval, read.minor_versions),
+            (None, None, None),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn writes_while_away_are_paced_errors() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = writable_library(&fake);
+    let g = graph(&fake);
+    let (_keep, body) = upload(b"away");
+    g.drive(&drive).await.unwrap(); // a token is held already
+    fake.set_away(Some(AwayMode::Throttled(120)));
+    let err = g
+        .put_content(
+            &drive,
+            Target::New {
+                parent: &root,
+                name: "a.txt",
+            },
+            &body,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GraphError::Throttled { .. }), "{err:?}");
+    // The hold-off gate covers the other write calls: no request goes out.
+    let before = fake.log().len();
+    let err = g.create_folder(&drive, &root, "F").await.unwrap_err();
+    assert!(matches!(err, GraphError::Throttled { .. }), "{err:?}");
+    assert_eq!(fake.log().len(), before);
+    fake.set_away(None);
 }
