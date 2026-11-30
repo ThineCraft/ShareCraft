@@ -368,6 +368,14 @@ test('discardQuestion names the changes that depend on a SharePoint change', () 
   assert.equal(discardQuestion(1), 'Discard this change and the 1 change that depends on it? It is undone here too.');
 });
 
+test('a discard that stopped part way says what is still waiting', () => {
+  assert.equal(
+    sourceWriteErrorText('discard_incomplete', {}),
+    'Some of the changes were undone here. The others could not be undone, so they are still waiting to go to SharePoint.',
+  );
+  assert.equal(sourceWriteErrorText('discard_incomplete', { message: '2 of the changes were undone here.' }), '2 of the changes were undone here.');
+});
+
 test('discardQuestion asks differently for a new file', () => {
   assert.equal(discardQuestion(false), 'Discard this change? The file goes back to what is in the bucket.');
   assert.equal(discardQuestion(true), 'Discard this file? It was never saved to the bucket.');

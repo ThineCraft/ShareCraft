@@ -620,6 +620,98 @@ impl Db {
         Ok(entries)
     }
 
+    /// Puts `entry` back in its library's queue exactly as it was read (its place, state, error
+    /// and attempts), after a discard withdrew it and could not undo it. A content change takes
+    /// its file's revision back too. Whether it went back: a newer save of the same file queued
+    /// since keeps its own place, and this one is not put back.
+    pub async fn requeue(&self, entry: &QueueEntry) -> Result<bool, DbError> {
+        let mut tx = self.pool().begin().await?;
+        let done = match &entry.what {
+            Queued::Content(w) => {
+                let done = sqlx::query(
+                    "insert into source_writes \
+                         (node_id, library_id, path, sha256, size, revision, base_tag, by_user, \
+                          state, error, attempts, next_try_at, flush, first_staged_at, staged_at, \
+                          seq, waiting) \
+                     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                             $16, $17) \
+                     on conflict do nothing",
+                )
+                .bind(w.node.0)
+                .bind(w.library.0)
+                .bind(&w.path)
+                .bind(w.blob.hex())
+                .bind(column(w.blob.size))
+                .bind(&w.revision)
+                .bind(w.base_tag.as_deref())
+                .bind(w.by.0)
+                .bind(w.state.as_str())
+                .bind(w.error.as_deref())
+                .bind(i32::try_from(w.attempts).unwrap_or(i32::MAX))
+                .bind(w.next_try_at)
+                .bind(w.flush)
+                .bind(w.first_staged_at)
+                .bind(w.staged_at)
+                .bind(entry.seq)
+                .bind(w.waiting.as_deref())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    > 0;
+                if done {
+                    sqlx::query("update source_items set revision = $2 where node_id = $1")
+                        .bind(w.node.0)
+                        .bind(&w.revision)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                done
+            }
+            Queued::Op {
+                kind,
+                name,
+                parent,
+                old_name,
+                old_parent,
+                base_tag,
+                state,
+                error,
+                attempts,
+                next_try_at,
+            } => {
+                sqlx::query(
+                    "insert into sharepoint_ops \
+                         (seq, library_id, node_id, kind, name, parent_id, old_name, \
+                          old_parent_id, base_tag, by_user, state, error, attempts, next_try_at, \
+                          made_at) \
+                     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+                     on conflict do nothing",
+                )
+                .bind(entry.seq)
+                .bind(entry.library.0)
+                .bind(entry.node.0)
+                .bind(kind.as_str())
+                .bind(name.as_deref())
+                .bind(parent.map(|p| p.0))
+                .bind(old_name.as_deref())
+                .bind(old_parent.map(|p| p.0))
+                .bind(base_tag.as_deref())
+                .bind(entry.by.0)
+                .bind(state.as_str())
+                .bind(error.as_deref())
+                .bind(i32::try_from(*attempts).unwrap_or(i32::MAX))
+                .bind(*next_try_at)
+                .bind(entry.made_at)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    > 0
+            }
+        };
+        tx.commit().await?;
+        Ok(done)
+    }
+
     /// Whether an entry (of either kind) is still queued at `seq`.
     pub async fn entry_queued(&self, seq: i64) -> Result<bool, DbError> {
         let queued: bool = sqlx::query_scalar(

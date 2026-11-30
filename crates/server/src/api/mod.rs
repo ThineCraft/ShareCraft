@@ -610,6 +610,9 @@ pub(crate) enum ApiError {
     /// 409: a Discard of a SharePoint change that this many queued changes depend on, not
     /// confirmed with that count (`?dependents=`); the answer's `count` says how many.
     DiscardHasDependents(u64),
+    /// 409: a Discard undid `undone` changes and could not undo the other `left`, which stay
+    /// queued as they were; the answer's `message` says so in words.
+    DiscardIncomplete { undone: u64, left: u64 },
     /// 422: the name does not keep its editor's extension, or a file no editor opens would
     /// take an editor's extension.
     WrongExtension,
@@ -869,6 +872,7 @@ impl ApiError {
             ApiError::BranchNotFound => (StatusCode::UNPROCESSABLE_ENTITY, "branch_not_found"),
             ApiError::SourceBusy => (StatusCode::CONFLICT, "source_busy"),
             ApiError::DiscardHasDependents(_) => (StatusCode::CONFLICT, "discard_has_dependents"),
+            ApiError::DiscardIncomplete { .. } => (StatusCode::CONFLICT, "discard_incomplete"),
             ApiError::RepositoryTooLarge => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "repository_too_large")
             }
@@ -1217,6 +1221,15 @@ impl IntoResponse for ApiError {
             ApiError::Held(scan) => json!({ "error": code, "scan": scan }),
             ApiError::TooMany(limit) => json!({ "error": code, "limit": limit }),
             ApiError::DiscardHasDependents(count) => json!({ "error": code, "count": count }),
+            ApiError::DiscardIncomplete { undone, left } => json!({
+                "error": code,
+                "undone": undone,
+                "left": left,
+                "message": format!(
+                    "{undone} of the changes were undone here. {left} could not be undone, so \
+                     they are still waiting to go to SharePoint."
+                ),
+            }),
             ApiError::SourceReadOnly => json!({ "error": code, "message": SOURCE_READ_ONLY }),
             ApiError::SourceWritesPending => {
                 json!({ "error": code, "message": SOURCE_WRITES_PENDING })

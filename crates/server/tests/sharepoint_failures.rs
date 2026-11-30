@@ -687,21 +687,27 @@ async fn restricted_item_is_held_as_failed() {
 
 // ---- fix round 1: discard under the lock, and each kind of undo ----------------------------
 
-/// A change made inside the failed folder between the question and the confirmation: the
-/// count is judged again under the lock, the answer names the new count, and nothing changes.
+/// A change made inside the failed folder while a discard is on its way to the lock: the first
+/// count (3) matched the person's, but the count judged again under the lock is 4. The answer
+/// names the new count, and nothing changes.
 #[tokio::test]
 async fn discard_count_changed_since_the_question_is_asked_again() {
     let env = Env::new().await;
     let (folder, _, _, _) = four_changes(&env).await;
+    let (reached, release) = server::sharepoint_queue::hold_next_recount_for_tests(env.library);
+    let request = env.server.http(Some(&env.admin)).delete(
+        env.server
+            .url(&format!("{}?dependents=3", env.writes_path(folder))),
+    );
+    let discard = tokio::spawn(async move {
+        let response = request.send().await.unwrap();
+        answer(response).await
+    });
+    reached.notified().await;
     env.upload(folder, "late.txt", b"late", false).await;
     let before = env.queue().await;
-    let (status, body) = env
-        .call(
-            Method::DELETE,
-            &format!("{}?dependents=3", env.writes_path(folder)),
-            None,
-        )
-        .await;
+    release.notify_one();
+    let (status, body) = discard.await.unwrap();
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "discard_has_dependents", "{body}");
     assert_eq!(body["count"], 4, "{body}");
@@ -712,6 +718,97 @@ async fn discard_count_changed_since_the_question_is_asked_again() {
     );
 }
 
+/// The old name of a refused rename is taken twenty times over: the undo is judged before
+/// anything is withdrawn, so the discard is refused and the change stays queued as it was.
+#[tokio::test]
+async fn discard_refused_when_the_old_name_cannot_come_back() {
+    let env = Env::new().await;
+    env.file("a.txt", b"a bytes");
+    env.sync().await;
+    let a = env.child(env.library, "a.txt").await;
+    env.patch(a, json!({ "name": "draft_vti_.txt" })).await;
+    env.drain().await;
+    for n in 1..=20 {
+        let name = if n == 1 {
+            "a.txt".to_owned()
+        } else {
+            format!("a ({n}).txt")
+        };
+        env.upload(env.library, &name, b"taken", false).await;
+    }
+    let before: Vec<QueueEntry> = env.queue().await;
+
+    let (status, body) = env.call(Method::DELETE, &env.writes_path(a), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "name_taken", "{body}");
+    assert_eq!(env.queue().await, before, "nothing withdrawn");
+    assert_eq!(
+        env.db().node(a).await.unwrap().unwrap().name,
+        "draft_vti_.txt"
+    );
+}
+
+/// An undo that still fails once its change was withdrawn (the old name was taken twenty times
+/// over meanwhile) puts that change back in the queue as it was; what was undone before it
+/// stays undone, and the answer says the discard stopped part way.
+#[tokio::test]
+async fn undo_that_fails_puts_its_change_back() {
+    let env = Env::new().await;
+    env.file("a.txt", b"a bytes");
+    env.sync().await;
+    let a = env.child(env.library, "a.txt").await;
+    env.patch(a, json!({ "name": "draft_vti_.txt" })).await;
+    env.upload(env.library, "draft_vti_.txt", b"a edited", true)
+        .await;
+    env.drain().await;
+    let queue = env.queue().await;
+    assert_eq!(
+        entries_of(&queue, a),
+        [("failed", Some(BAD_NAME.to_owned())), ("ready", None)]
+    );
+    let rename = queue
+        .iter()
+        .find(|e| e.node == a && matches!(e.what, Queued::Op { .. }))
+        .unwrap()
+        .clone();
+
+    let (reached, release) = server::sharepoint_queue::hold_next_discard_for_tests(env.library);
+    let request = env.server.http(Some(&env.admin)).delete(
+        env.server
+            .url(&format!("{}?dependents=1", env.writes_path(a))),
+    );
+    let discard = tokio::spawn(async move {
+        let response = request.send().await.unwrap();
+        answer(response).await
+    });
+    reached.notified().await;
+    for n in 1..=20 {
+        let name = if n == 1 {
+            "a.txt".to_owned()
+        } else {
+            format!("a ({n}).txt")
+        };
+        env.upload(env.library, &name, b"taken", false).await;
+    }
+    release.notify_one();
+    let (status, body) = discard.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "discard_incomplete", "{body}");
+    assert_eq!(body["undone"], 1, "{body}");
+    assert_eq!(body["left"], 1, "{body}");
+
+    // The save was undone; the rename is back, exactly as it was, and the tree agrees with it.
+    let queue = env.queue().await;
+    let back: Vec<&QueueEntry> = queue.iter().filter(|e| e.node == a).collect();
+    assert_eq!(back, [&rename]);
+    assert!(env.db().pending_write(a).await.unwrap().is_none());
+    assert_eq!(
+        env.db().node(a).await.unwrap().unwrap().name,
+        "draft_vti_.txt"
+    );
+    let tracked = env.db().source_item_of(a).await.unwrap().unwrap();
+    assert_eq!(tracked.repository_path, "draft_vti_.txt");
+}
 /// A save that lands while a discard of the file's failed change is deciding restamps the
 /// change: the discard withdraws nothing (404), the file is not deleted, and the newer save is
 /// sent.

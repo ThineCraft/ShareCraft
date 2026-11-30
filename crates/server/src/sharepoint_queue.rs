@@ -1740,7 +1740,17 @@ pub(crate) async fn discard(
 ) -> Result<u64, ApiError> {
     let db = state.db();
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
-    own_entry(state, actor, library, node).await?;
+    // A first judgement, outside the lock: a wrong count is answered at once.
+    let (queue, entry) = own_entry(state, actor, library, node).await?;
+    let ancestors = ancestors_of(state, library, &queue)
+        .await
+        .map_err(unavailable)?;
+    let count = dependents(&queue, entry.seq, &below_of(&ancestors)).len();
+    let count = u64::try_from(count).unwrap_or(u64::MAX);
+    if count > 0 && confirmed != Some(count) {
+        return Err(ApiError::DiscardHasDependents(count));
+    }
+    gate(&RECOUNT_GATES, library).await;
     let lock = crate::source_write::lock_source(db, library).await?;
     // Read again under the lock: the queue may have changed since.
     let (queue, entry) = own_entry(state, actor, library, node).await?;
@@ -1768,27 +1778,12 @@ pub(crate) async fn discard(
             }
         )
     };
-    // A new file goes with its change: the person must be allowed to delete it, judged before
-    // anything is withdrawn.
-    for e in chosen
-        .iter()
-        .filter(|e| matches!(e.what, Queued::Content(_)))
-    {
-        if db
-            .source_item_of(e.node)
-            .await
-            .map_err(unavailable)?
-            .is_none()
-        {
-            let access = db
-                .effective_access(actor.id, e.node)
-                .await
-                .map_err(unavailable)?
-                .ok_or(ApiError::NotFound)?;
-            crate::tree::require(&access, records::Perms::DELETE)?;
-        }
+    // Every undo is judged before anything is withdrawn: a new file's delete, a folder's
+    // removal, a rename's or move's way back (its rights and a free name).
+    for e in &chosen {
+        check_undo(state, actor, e).await?;
     }
-    discard_gate(library).await;
+    gate(&DISCARD_GATES, library).await;
     // Withdrawn while no entry can be claimed for sending; one being sent now is left alone.
     let deciding = DECIDING.lock().await;
     if chosen.iter().any(|e| delete_in_flight(library, e.seq)) {
@@ -1803,12 +1798,30 @@ pub(crate) async fn discard(
     drop(deciding);
     let mut discarded = 0u64;
     let mut outcome = Ok(());
-    for e in chosen {
-        if !is_delete(e) && !withdrawn.contains(&e.seq) {
-            continue;
-        }
+    let todo: Vec<&QueueEntry> = chosen
+        .into_iter()
+        .filter(|e| is_delete(e) || withdrawn.contains(&e.seq))
+        .collect();
+    for (at, e) in todo.iter().enumerate() {
         if let Err(error) = undo(state, actor, library, e).await {
-            outcome = Err(error);
+            // What was withdrawn and not undone goes back to the queue as it was (a delete
+            // was never withdrawn), so ShareCraft and the queue still agree.
+            let rest = todo.get(at..).unwrap_or_default();
+            for back in rest.iter().filter(|e| !is_delete(e)) {
+                if let Err(e) = db.requeue(back).await {
+                    eprintln!("sharecraft-server: a change that could not be undone was lost: {e}");
+                }
+            }
+            state.writes().wake();
+            let left = u64::try_from(rest.len()).unwrap_or(u64::MAX);
+            outcome = Err(if discarded == 0 {
+                error
+            } else {
+                ApiError::DiscardIncomplete {
+                    undone: discarded,
+                    left,
+                }
+            });
             break;
         }
         discarded += 1;
@@ -1838,6 +1851,54 @@ pub(crate) async fn discard(
     Ok(discarded)
 }
 
+/// Whether the undo of `entry` (see [`undo`]) can be done now by `actor`, changing nothing: a
+/// new file's delete (`delete` on it), a folder's removal (`delete` on it), a rename's or move's
+/// way back (its rights and a free name, `409 name_taken`). A changed file's content needs
+/// nothing; a delete's restore judges itself and withdraws nothing when refused.
+async fn check_undo(state: &AppState, actor: &User, entry: &QueueEntry) -> Result<(), ApiError> {
+    let db = state.db();
+    let node = entry.node;
+    match &entry.what {
+        Queued::Content(_) => {
+            let tracked = db
+                .source_item_of(node)
+                .await
+                .map_err(|e| ApiError::unavailable(&e))?
+                .is_some();
+            if !tracked {
+                let access = db
+                    .effective_access(actor.id, node)
+                    .await
+                    .map_err(|e| ApiError::unavailable(&e))?
+                    .ok_or(ApiError::NotFound)?;
+                crate::tree::require(&access, records::Perms::DELETE)?;
+            }
+            Ok(())
+        }
+        Queued::Op {
+            kind: OpKind::Folder,
+            ..
+        } => crate::sharepoint_write::check_take_back_folder(state, actor, node).await,
+        Queued::Op {
+            kind: OpKind::Delete,
+            ..
+        } => Ok(()),
+        Queued::Op {
+            old_name,
+            old_parent,
+            ..
+        } => {
+            crate::sharepoint_write::check_put_back(
+                state,
+                actor,
+                node,
+                old_name.as_deref(),
+                *old_parent,
+            )
+            .await
+        }
+    }
+}
 /// Undoes the queued change `entry` of `library` in ShareCraft, under the library's source lock
 /// the discard holds (see [`discard`]). Every change but a delete was withdrawn already; a
 /// delete is withdrawn by its restore, and one whose item is no longer in the bin (purged) just
@@ -1915,8 +1976,26 @@ pub fn hold_next_discard_for_tests(library: NodeId) -> (Arc<Notify>, Arc<Notify>
     gate
 }
 
-async fn discard_gate(library: NodeId) {
-    let gate = DISCARD_GATES
+/// Per library, a discard paused once it has judged the count outside the lock, before it takes
+/// the lock and judges it again (tests only).
+static RECOUNT_GATES: LazyLock<Mutex<HashMap<Uuid, Gate>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Pauses the next discard in `library` after its first count, before it takes the library's
+/// source lock and counts again (tests only). Answers the notice given when it is reached and
+/// the one that lets it go.
+pub fn hold_next_recount_for_tests(library: NodeId) -> (Arc<Notify>, Arc<Notify>) {
+    let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    RECOUNT_GATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(library.0, gate.clone());
+    gate
+}
+
+/// Waits at the gate of `library` in `gates`, if a test set one.
+async fn gate(gates: &Mutex<HashMap<Uuid, Gate>>, library: NodeId) {
+    let gate = gates
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&library.0);

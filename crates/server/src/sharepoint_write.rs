@@ -374,34 +374,12 @@ pub(crate) async fn put_back(
     parent: Option<NodeId>,
 ) -> Result<(), ApiError> {
     let db = state.db();
-    let Some(item) = db.node(node).await.map_err(unavailable)? else {
+    let Some((item, new_name, destination)) =
+        put_back_plan(state, actor, node, name, parent).await?
+    else {
         return Ok(());
     };
-    let Some(current) = item.parent.filter(|_| !item.deleted) else {
-        return Ok(());
-    };
-    let destination = parent.unwrap_or(current);
-    let wanted = name.unwrap_or(&item.name);
-    if wanted == item.name && destination == current {
-        return Ok(());
-    }
     let folder = item.kind == NodeKind::Folder;
-    let mut free = None;
-    for n in 1..=LAST_NUMBER {
-        let tried = nth_name(wanted, folder, n);
-        if tried == item.name && destination == current {
-            return Ok(());
-        }
-        if db
-            .name_free(destination, &tried, Some(node))
-            .await
-            .map_err(unavailable)?
-        {
-            free = Some(tried);
-            break;
-        }
-    }
-    let new_name = free.ok_or(AccessError::NameTaken)?;
     renamed_in_tree(state, actor, &item, &new_name, destination).await?;
     let from = match db.source_item_of(node).await.map_err(unavailable)? {
         Some(row) => Some(row.repository_path),
@@ -416,6 +394,93 @@ pub(crate) async fn put_back(
     }
     if item.kind == NodeKind::Document && new_name != item.name {
         crate::api::nodes::after_rename(state, DocId(node.0)).await;
+    }
+    Ok(())
+}
+
+/// Whether [`put_back`] can be done now, judged as it judges it, changing nothing.
+///
+/// # Errors
+/// As [`put_back`] would answer.
+pub(crate) async fn check_put_back(
+    state: &AppState,
+    actor: &User,
+    node: NodeId,
+    name: Option<&str>,
+    parent: Option<NodeId>,
+) -> Result<(), ApiError> {
+    put_back_plan(state, actor, node, name, parent)
+        .await
+        .map(|_| ())
+}
+
+/// What [`put_back`] does to `node`: the item, the name it takes and the folder it goes to;
+/// `None` when there is nothing to do (it is not live, or already there). Judged as
+/// [`tree::apply`] judges the rename and the move: `edit` on the item, `add` on a folder it
+/// moves into, a free name (`409 name_taken` when all twenty are taken).
+async fn put_back_plan(
+    state: &AppState,
+    actor: &User,
+    node: NodeId,
+    name: Option<&str>,
+    parent: Option<NodeId>,
+) -> Result<Option<(Node, String, NodeId)>, ApiError> {
+    let db = state.db();
+    let Some(item) = db.node(node).await.map_err(unavailable)? else {
+        return Ok(None);
+    };
+    let Some(current) = item.parent.filter(|_| !item.deleted) else {
+        return Ok(None);
+    };
+    let destination = parent.unwrap_or(current);
+    let wanted = name.unwrap_or(&item.name);
+    if wanted == item.name && destination == current {
+        return Ok(None);
+    }
+    let (_, access) = tree::visible(db, actor, node).await?;
+    tree::require(&access, Perms::EDIT)?;
+    if destination != current {
+        let (place, place_access) = tree::visible(db, actor, destination).await?;
+        if !matches!(place.kind, NodeKind::Library | NodeKind::Folder) {
+            return Err(AccessError::WrongPlace.into());
+        }
+        tree::require(&place_access, Perms::ADD)?;
+    }
+    let folder = item.kind == NodeKind::Folder;
+    for n in 1..=LAST_NUMBER {
+        let tried = nth_name(wanted, folder, n);
+        if tried == item.name && destination == current {
+            return Ok(None);
+        }
+        if db
+            .name_free(destination, &tried, Some(node))
+            .await
+            .map_err(unavailable)?
+        {
+            return Ok(Some((item, tried, destination)));
+        }
+    }
+    Err(AccessError::NameTaken.into())
+}
+
+/// Whether [`take_back_folder`] can be done now: `delete` on the folder, when it is live.
+///
+/// # Errors
+/// `404`, `403` as a delete is judged.
+pub(crate) async fn check_take_back_folder(
+    state: &AppState,
+    actor: &User,
+    folder: NodeId,
+) -> Result<(), ApiError> {
+    let db = state.db();
+    let live = db
+        .node(folder)
+        .await
+        .map_err(unavailable)?
+        .is_some_and(|node| !node.deleted);
+    if live {
+        let (_, access) = tree::visible(db, actor, folder).await?;
+        tree::require(&access, Perms::DELETE)?;
     }
     Ok(())
 }

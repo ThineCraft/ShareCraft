@@ -531,6 +531,8 @@ const SERVER_WORDED = {
     'This changed in the storage since ShareCraft last looked. ShareCraft is checking it again; try again in a minute.',
   source_copy_incomplete:
     'The copy stopped part way: some items were copied and are being saved to the storage; the rest were not copied.',
+  discard_incomplete:
+    'Some of the changes were undone here. The others could not be undone, so they are still waiting to go to SharePoint.',
 };
 
 const serverMessage = (data) => (typeof data?.message === 'string' ? data.message.trim() : '');
