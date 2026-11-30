@@ -54,6 +54,7 @@ pub mod secrets;
 pub mod share;
 pub mod share_login;
 pub mod sharepoint_hold;
+mod sharepoint_live;
 pub mod sharepoint_queue;
 mod sharepoint_switch;
 mod sharepoint_write;
@@ -181,6 +182,9 @@ struct Shared {
     writes: source_write::SourceWrites,
     /// The wake of the holder that fetches every file of read-and-write SharePoint libraries.
     holder: sharepoint_hold::HolderWake,
+    /// Held while a live room's Git history and a SharePoint file's held bytes are compared and
+    /// brought in step (see [`sharepoint_live`]).
+    live_aligns: tokio::sync::Mutex<()>,
     /// What the free-disk check is told the data folder's disk has, instead of asking it. For
     /// tests.
     free_bytes_for_tests: std::sync::Mutex<Option<u64>>,
@@ -248,6 +252,7 @@ impl AppState {
                 sources: source_sync::Sources::default(),
                 writes: source_write::SourceWrites::default(),
                 holder: sharepoint_hold::HolderWake::default(),
+                live_aligns: tokio::sync::Mutex::new(()),
                 free_bytes_for_tests: std::sync::Mutex::new(None),
             }),
         })
@@ -345,6 +350,11 @@ impl AppState {
 
     fn blobs(&self) -> &Arc<Blobs> {
         &self.shared.blobs
+    }
+
+    /// The lock a SharePoint file's live history is brought in step with its held bytes under.
+    fn live_aligns(&self) -> &tokio::sync::Mutex<()> {
+        &self.shared.live_aligns
     }
 
     fn uploads(&self) -> &Arc<Uploads> {
@@ -485,14 +495,18 @@ impl AppState {
         )
     }
 
-    /// The command channel of `doc`'s live room, opening it if needed.
-    fn open_live_room(&self, doc: DocId) -> LiveLink {
+    /// The command channel of `doc`'s live room, opening it if needed. A room of a file that
+    /// saves to SharePoint also stages each checkpoint for its library's queue (see
+    /// [`sharepoint_live::LiveStager`]).
+    fn open_live_room(&self, doc: DocId, saves: source_write::SavesTo) -> LiveLink {
         self.shared.rooms.open_live(
             doc,
             live_store::LiveDb {
                 db: self.shared.db.clone(),
                 store: Arc::clone(&self.shared.checkpointer),
                 blobs: Arc::clone(&self.shared.blobs),
+                stage: (saves == source_write::SavesTo::SharePoint)
+                    .then(|| sharepoint_live::LiveStager::new(self.clone())),
             },
             self.shared.events.clone(),
             LiveTiming {

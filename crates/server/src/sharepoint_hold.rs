@@ -205,10 +205,17 @@ pub(crate) async fn keep_covered(
     Ok(())
 }
 
-/// Reads one file into the cache, as an open would.
+/// Reads one file into the cache, as an open would. A file a live room keeps a history of takes
+/// the bytes into it when nothing is queued for it (see
+/// [`crate::sharepoint_live::adopt_outside`]).
 async fn hold_one(state: &AppState, node: NodeId) -> Outcome {
     match materialise(state, node).await {
-        Ok(Some(_ready)) => Outcome::Held,
+        Ok(Some(ready)) => {
+            // Held until the adoption is done.
+            crate::sharepoint_live::adopt_outside(state, DocId(node.0), ready.blob).await;
+            drop(ready);
+            Outcome::Held
+        }
         Ok(None) => Outcome::Left,
         Err(ExternalError::Offline) => Outcome::Offline,
         // Gone, refused, too large, locked, flagged, held by the scan, changing or failed: the

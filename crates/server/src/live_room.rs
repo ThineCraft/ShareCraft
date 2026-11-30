@@ -3103,6 +3103,8 @@ impl<S: LiveStore> LiveRoom<S> {
                 node: Some(self.doc.into()),
                 detail: serde_json::json!({ "head": self.head.0, "entries": entries }),
             });
+            // A file whose saves are queued for an outside library sends its last one now.
+            self.store.live_room_emptied(self.doc).await;
             if self.head > self.saved_through {
                 self.events.emit(NewEvent {
                     kind: "live.file_behind",

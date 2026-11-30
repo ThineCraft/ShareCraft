@@ -1000,22 +1000,23 @@ const ROWS: &[Row] = &[
         Succeeds,
         Succeeds,
     ),
-    // In an ordinary library these reach the live room's ticket check: the file has no live
-    // room here, so no ticket can be held (403). A connected library refuses them first; a
+    // In an ordinary library, and in a read-and-write SharePoint library (whose GridCraft files
+    // co-author live), these reach the live room's ticket check: the file has no live room
+    // here, so no ticket can be held (403). Any other connected library refuses them first; a
     // bucket file never opens in a live room.
     row(
         Act::LiveCheckpoint,
         "PUT /api/docs/{id}/live-checkpoint",
         403,
         READ_ONLY,
-        READ_ONLY,
+        Succeeds,
     ),
     row(
         Act::LiveHash,
         "POST /api/docs/{id}/live-checkpoint/hash",
         403,
         READ_ONLY,
-        READ_ONLY,
+        Succeeds,
     ),
     // Through the bucket like a file's rename, but a save below it waits to be written: the
     // test seeds a failed one of read-me.txt that waits a day, so the answer does not hang on

@@ -55,22 +55,31 @@ pub(crate) fn node_id(text: &str) -> Result<NodeId, ApiError> {
     parse_id(text).map(NodeId)
 }
 
-/// `409 source_read_only` if `node` is, or lies in, a library connected to a source, whatever
-/// its mode: used by the live room's checkpoint routes, since a file of a connected library
-/// never opens in a live room. One query, never cached: a library connected or disconnected a
-/// moment ago is judged as it now is.
+/// `409 source_read_only` if `doc` lies in a library connected to a source other than a
+/// read-and-write SharePoint library: used by the live room's checkpoint routes, since only a
+/// file of an ordinary library or of a read-and-write SharePoint library opens in a live room
+/// (see [`crate::ws::room_kind_for`]). Never cached: a library connected, disconnected or switched
+/// a moment ago is judged as it now is.
 ///
 /// The guard belongs in the HTTP handlers (and the editor's seat, see [`read_only_seat`]),
 /// never in [`tree::apply`], [`move_one`], [`delete_one`] or the upload functions, which the
 /// sync engine calls directly to change the library.
-pub(crate) async fn require_not_connected(db: &Db, node: NodeId) -> Result<(), ApiError> {
-    match db
-        .source_library_of(node)
+pub(crate) async fn require_live_allowed(db: &Db, doc: DocId) -> Result<(), ApiError> {
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let Some(library) = db
+        .source_library_of(doc.into())
         .await
-        .map_err(|e| ApiError::unavailable(&e))?
-    {
-        Some(_) => Err(ApiError::SourceReadOnly),
-        None => Ok(()),
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    match db.source_of(library).await.map_err(unavailable)? {
+        Some((config, _))
+            if config.kind == SourceKind::SharePoint && config.mode == SourceMode::ReadWrite =>
+        {
+            Ok(())
+        }
+        _ => Err(ApiError::SourceReadOnly),
     }
 }
 

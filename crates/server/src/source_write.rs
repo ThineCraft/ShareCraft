@@ -72,7 +72,11 @@ pub(crate) struct SharePointTarget {
 pub(crate) enum SavesTo {
     Git,
     Bucket,
+    /// A read-and-write SharePoint library: a live room may open its GridCraft files.
     SharePoint,
+    /// A read-only SharePoint library: its files keep the file session, saves through the queue
+    /// once the library is switched to read and write.
+    SharePointReadOnly,
 }
 
 impl SavesTo {
@@ -586,10 +590,12 @@ pub(crate) async fn staged_path(
 /// bucket or to SharePoint has its session use the [`ExternalCheckpointer`], which refuses a
 /// save while the library is read-only.
 ///
-/// A read-only SharePoint library answers [`SavesTo::SharePoint`] too, as a read-only S3 one
-/// answers [`SavesTo::Bucket`]: a file session opened while the library is read-only stays open
-/// when it is switched to read and write, and its seat may then edit; had it been opened on Git,
-/// its saves would go to Git and never reach the queue.
+/// A read-only SharePoint library answers [`SavesTo::SharePointReadOnly`], which saves through the
+/// [`ExternalCheckpointer`] as [`SavesTo::SharePoint`] does, as a read-only S3 one answers
+/// [`SavesTo::Bucket`]: a file session opened while the library is read-only stays open when it
+/// is switched to read and write, and its seat may then edit; had it been opened on Git, its
+/// saves would go to Git and never reach the queue. Only a read-and-write library's files may
+/// open in a live room (see [`crate::ws::room_kind_for`]).
 ///
 /// # Errors
 /// `503 unavailable` when the records cannot say. The caller opens no session then: a bucket
@@ -609,7 +615,13 @@ pub(crate) async fn saves_to(state: &AppState, doc: DocId) -> Result<SavesTo, Ap
     };
     Ok(match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _)) if config.kind == SourceKind::S3 => SavesTo::Bucket,
-        Some((config, _)) if config.kind == SourceKind::SharePoint => SavesTo::SharePoint,
+        Some((config, _)) if config.kind == SourceKind::SharePoint => {
+            if config.mode == SourceMode::ReadWrite {
+                SavesTo::SharePoint
+            } else {
+                SavesTo::SharePointReadOnly
+            }
+        }
         _ => SavesTo::Git,
     })
 }

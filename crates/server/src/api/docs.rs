@@ -342,8 +342,8 @@ pub(crate) async fn open(
             stored_through: collab_core::ids::Seq(0),
         });
     let (scan, threat) = scan_fields(mark);
-    // A bucket (or, until Task 12, SharePoint) file's session is never live; if that cannot be
-    // told, nothing is answered.
+    // A bucket or read-only SharePoint file's session is never live; if that cannot be told,
+    // nothing is answered.
     let saves = crate::source_write::saves_to(&state, doc).await?;
     let session = match crate::ws::room_kind_for(&state, document.editor, saves) {
         crate::ws::RoomKind::Live => "live",

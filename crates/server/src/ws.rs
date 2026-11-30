@@ -92,11 +92,13 @@ pub(crate) fn room_kind(live_editors: &[Editor], editor: Editor, installed_live:
     }
 }
 
-/// [`room_kind`] for `editor` with this server's settings and installed editors; a file that
-/// saves to a bucket (see [`crate::source_write::saves_to`]) never opens in a live room, but in
-/// the file session, which saves to its bucket. Until SharePoint live rooms come (Task 12), a
-/// file that saves to SharePoint opens in its file session too. The document answer and the
-/// WebSocket both use it, so they never disagree about the session kind.
+/// [`room_kind`] for `editor` with this server's settings and installed editors. A file of a
+/// read-and-write SharePoint library opens as in an ordinary library: a co-authoring editor's
+/// file in a live room, which also queues its saves for SharePoint (see
+/// [`crate::sharepoint_live`]). A file that saves to a bucket or to a read-only SharePoint library
+/// (see [`crate::source_write::saves_to`]) never opens in a live room, but in the file session,
+/// which saves through the [`crate::source_write::ExternalCheckpointer`]. The document answer and
+/// the WebSocket both use it, so they never disagree about the session kind.
 pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) -> RoomKind {
     let installed_live = state
         .editors()
@@ -104,7 +106,7 @@ pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) ->
         .and_then(|manifest| manifest.live_format())
         .is_some();
     match room_kind(&state.config().live_editors, editor, installed_live) {
-        RoomKind::Live if saves != SavesTo::Git => RoomKind::File,
+        RoomKind::Live if !matches!(saves, SavesTo::Git | SavesTo::SharePoint) => RoomKind::File,
         kind => kind,
     }
 }
@@ -170,13 +172,19 @@ async fn visitor(
         return Err(ApiError::Held(scan));
     }
     let saves = crate::source_write::saves_to(state, doc).await?;
+    let kind = room_kind_for(state, document.editor, saves);
+    if kind == RoomKind::Live && saves == SavesTo::SharePoint {
+        // The room opens on the held bytes, brought into its Git history first; bytes not held
+        // while SharePoint is away give the usual offline answer.
+        crate::sharepoint_live::align_base(state, doc).await?;
+    }
     Ok(Visitor {
         user: session.user.id,
         session: session.id,
         expires_at: session.expires_at,
         name: session.user.name,
         role,
-        kind: room_kind_for(state, document.editor, saves),
+        kind,
         doc_name: document.name,
         saves,
     })
@@ -596,7 +604,7 @@ async fn join_live_room(
         returning_through,
     } = join;
     join_with(
-        || state.open_live_room(doc),
+        || state.open_live_room(doc, visitor.saves),
         |room| &room.commands,
         |tx, accepted| LiveCommand::Join {
             conn,

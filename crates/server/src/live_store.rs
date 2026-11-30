@@ -451,6 +451,10 @@ pub(crate) trait LiveStore: Clone + Send + Sync + 'static {
         session: Uuid,
         at: OffsetDateTime,
     ) -> impl Future<Output = Result<(), DbError>> + Send;
+
+    /// The room's session ended with nobody left in it: a store that queues its saves for an
+    /// outside library sends the last one now rather than after the coalescing wait.
+    fn live_room_emptied(&self, doc: DocId) -> impl Future<Output = ()> + Send;
 }
 
 fn validate_checkpoint_description(
@@ -686,6 +690,9 @@ impl LiveStore for Db {
     async fn end_live_session(&self, session: Uuid, at: OffsetDateTime) -> Result<(), DbError> {
         Db::end_live_session(self, session, at).await
     }
+
+    /// The database alone queues nothing.
+    async fn live_room_emptied(&self, _doc: DocId) {}
 }
 
 /// The production live store: the database, plus the library and content store that a
@@ -695,6 +702,10 @@ pub(crate) struct LiveDb {
     pub db: Db,
     pub store: Arc<dyn Checkpointer>,
     pub blobs: Arc<Blobs>,
+    /// For a file of a read-and-write SharePoint library: each checkpoint and major write, once
+    /// stored, is also staged for the library's queue, and the last is flushed when the room
+    /// empties. `None` elsewhere.
+    pub stage: Option<crate::sharepoint_live::LiveStager>,
 }
 
 impl LiveDb {
@@ -784,6 +795,196 @@ impl LiveStore for LiveDb {
     }
 
     async fn write_live_checkpoint(
+        &self,
+        doc: DocId,
+        write: &LiveWrite<'_>,
+    ) -> Result<String, LiveWriteError> {
+        let Some(stage) = &self.stage else {
+            return self.commit_checkpoint(doc, write).await;
+        };
+        // A newer SharePoint version is taken into Git first, so the commit meets it as stale;
+        // the commit and its stage are made under the same lock.
+        let _in_step = stage.before_write(doc).await;
+        let written = self.commit_checkpoint(doc, write).await;
+        let by = write
+            .authors
+            .first()
+            .and_then(|author| Uuid::parse_str(&author.id).ok())
+            .map(UserId);
+        stage.stage_git_current(doc, by).await;
+        written
+    }
+
+    async fn write_live_major(
+        &self,
+        doc: DocId,
+        write: &MajorWrite<'_>,
+    ) -> Result<MajorWritten, LiveWriteError> {
+        let Some(stage) = &self.stage else {
+            return self.commit_major(doc, write).await;
+        };
+        let _in_step = stage.before_write(doc).await;
+        let written = self.commit_major(doc, write).await;
+        stage.stage_git_current(doc, Some(write.person)).await;
+        written
+    }
+
+    async fn adopt_live_base(
+        &self,
+        doc: DocId,
+        checkpoint: &NewLiveCheckpoint<'_>,
+        at: OffsetDateTime,
+    ) -> Result<(), DbError> {
+        self.db.adopt_live_base(doc, checkpoint, at).await
+    }
+
+    async fn describe_live_revision(
+        &self,
+        doc: DocId,
+        revision: &str,
+    ) -> Result<Option<RevisionInfo>, String> {
+        let revision = RevisionId::from_str(revision).map_err(|error| error.to_string())?;
+        self.blocking(move |store| {
+            store
+                .describe(doc, &revision)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn record_live_checkpoint(
+        &self,
+        doc: DocId,
+        checkpoint: &NewLiveCheckpoint<'_>,
+    ) -> Result<(), DbError> {
+        self.db.record_live_checkpoint(doc, checkpoint).await
+    }
+
+    async fn reconcile_live_checkpoint(
+        &self,
+        doc: DocId,
+        parent: Option<&str>,
+        checkpoint: &NewLiveCheckpoint<'_>,
+        described: &RevisionInfo,
+        expected_fields: &Map<String, Value>,
+    ) -> Result<(), DbError> {
+        LiveStore::reconcile_live_checkpoint(
+            &self.db,
+            doc,
+            parent,
+            checkpoint,
+            described,
+            expected_fields,
+        )
+        .await
+    }
+
+    async fn verify_live_checkpoint(
+        &self,
+        doc: DocId,
+        revision: &str,
+        through: Seq,
+        at: OffsetDateTime,
+    ) -> Result<(), DbError> {
+        self.db
+            .verify_live_checkpoint(doc, revision, through, at)
+            .await
+    }
+
+    async fn live_return_tombstone(
+        &self,
+        doc: DocId,
+        session: Uuid,
+        participant: u32,
+    ) -> Result<Option<LiveReturnTombstoneRow>, DbError> {
+        self.db
+            .live_return_tombstone(doc, session, participant)
+            .await
+    }
+
+    async fn start_live_session(
+        &self,
+        doc: DocId,
+        session: Uuid,
+        format: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), DbError> {
+        self.db.start_live_session(doc, session, format, at).await
+    }
+
+    async fn add_live_participant(
+        &self,
+        doc: DocId,
+        session: Uuid,
+        client: ClientId,
+        user: UserId,
+        at: OffsetDateTime,
+    ) -> Result<u32, DbError> {
+        self.db
+            .add_live_participant(doc, session, client, user, at)
+            .await
+    }
+
+    async fn end_live_place(
+        &self,
+        session: Uuid,
+        number: u32,
+        reason: GoneReason,
+        at: OffsetDateTime,
+    ) -> Result<(), DbError> {
+        self.db.end_live_place(session, number, reason, at).await
+    }
+
+    async fn append_live_change(
+        &self,
+        doc: DocId,
+        change: &NewLiveChange<'_>,
+    ) -> Result<(), DbError> {
+        self.db.append_live_change(doc, change).await
+    }
+
+    async fn cancel_live_entry(&self, doc: DocId, cancel: &NewLiveCancel) -> Result<(), DbError> {
+        self.db.cancel_live_entry(doc, cancel).await
+    }
+
+    async fn consume_live_local(
+        &self,
+        doc: DocId,
+        client: ClientId,
+        user: UserId,
+        local: u64,
+        reason: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), DbError> {
+        self.db
+            .consume_live_local(doc, client, user, local, reason, at)
+            .await
+    }
+
+    async fn live_local(
+        &self,
+        doc: DocId,
+        client: ClientId,
+        local: u64,
+    ) -> Result<LiveLocal, DbError> {
+        self.db.live_local(doc, client, local).await
+    }
+
+    async fn end_live_session(&self, session: Uuid, at: OffsetDateTime) -> Result<(), DbError> {
+        self.db.end_live_session(session, at).await
+    }
+
+    async fn live_room_emptied(&self, doc: DocId) {
+        if let Some(stage) = &self.stage {
+            stage.flush(doc).await;
+        }
+    }
+}
+
+impl LiveDb {
+    /// Commits `write` on top of its base and records it: [`LiveStore::write_live_checkpoint`]
+    /// without the SharePoint queue.
+    async fn commit_checkpoint(
         &self,
         doc: DocId,
         write: &LiveWrite<'_>,
@@ -887,7 +1088,8 @@ impl LiveStore for LiveDb {
         }
     }
 
-    async fn write_live_major(
+    /// Writes a major version: [`LiveStore::write_live_major`] without the SharePoint queue.
+    async fn commit_major(
         &self,
         doc: DocId,
         write: &MajorWrite<'_>,
@@ -1037,151 +1239,6 @@ impl LiveStore for LiveDb {
             copy: copy.map(|copy| copy.to_string()),
             current,
         })
-    }
-
-    async fn adopt_live_base(
-        &self,
-        doc: DocId,
-        checkpoint: &NewLiveCheckpoint<'_>,
-        at: OffsetDateTime,
-    ) -> Result<(), DbError> {
-        self.db.adopt_live_base(doc, checkpoint, at).await
-    }
-
-    async fn describe_live_revision(
-        &self,
-        doc: DocId,
-        revision: &str,
-    ) -> Result<Option<RevisionInfo>, String> {
-        let revision = RevisionId::from_str(revision).map_err(|error| error.to_string())?;
-        self.blocking(move |store| {
-            store
-                .describe(doc, &revision)
-                .map_err(|error| error.to_string())
-        })
-        .await
-    }
-
-    async fn record_live_checkpoint(
-        &self,
-        doc: DocId,
-        checkpoint: &NewLiveCheckpoint<'_>,
-    ) -> Result<(), DbError> {
-        self.db.record_live_checkpoint(doc, checkpoint).await
-    }
-
-    async fn reconcile_live_checkpoint(
-        &self,
-        doc: DocId,
-        parent: Option<&str>,
-        checkpoint: &NewLiveCheckpoint<'_>,
-        described: &RevisionInfo,
-        expected_fields: &Map<String, Value>,
-    ) -> Result<(), DbError> {
-        LiveStore::reconcile_live_checkpoint(
-            &self.db,
-            doc,
-            parent,
-            checkpoint,
-            described,
-            expected_fields,
-        )
-        .await
-    }
-
-    async fn verify_live_checkpoint(
-        &self,
-        doc: DocId,
-        revision: &str,
-        through: Seq,
-        at: OffsetDateTime,
-    ) -> Result<(), DbError> {
-        self.db
-            .verify_live_checkpoint(doc, revision, through, at)
-            .await
-    }
-
-    async fn live_return_tombstone(
-        &self,
-        doc: DocId,
-        session: Uuid,
-        participant: u32,
-    ) -> Result<Option<LiveReturnTombstoneRow>, DbError> {
-        self.db
-            .live_return_tombstone(doc, session, participant)
-            .await
-    }
-
-    async fn start_live_session(
-        &self,
-        doc: DocId,
-        session: Uuid,
-        format: &str,
-        at: OffsetDateTime,
-    ) -> Result<(), DbError> {
-        self.db.start_live_session(doc, session, format, at).await
-    }
-
-    async fn add_live_participant(
-        &self,
-        doc: DocId,
-        session: Uuid,
-        client: ClientId,
-        user: UserId,
-        at: OffsetDateTime,
-    ) -> Result<u32, DbError> {
-        self.db
-            .add_live_participant(doc, session, client, user, at)
-            .await
-    }
-
-    async fn end_live_place(
-        &self,
-        session: Uuid,
-        number: u32,
-        reason: GoneReason,
-        at: OffsetDateTime,
-    ) -> Result<(), DbError> {
-        self.db.end_live_place(session, number, reason, at).await
-    }
-
-    async fn append_live_change(
-        &self,
-        doc: DocId,
-        change: &NewLiveChange<'_>,
-    ) -> Result<(), DbError> {
-        self.db.append_live_change(doc, change).await
-    }
-
-    async fn cancel_live_entry(&self, doc: DocId, cancel: &NewLiveCancel) -> Result<(), DbError> {
-        self.db.cancel_live_entry(doc, cancel).await
-    }
-
-    async fn consume_live_local(
-        &self,
-        doc: DocId,
-        client: ClientId,
-        user: UserId,
-        local: u64,
-        reason: &str,
-        at: OffsetDateTime,
-    ) -> Result<(), DbError> {
-        self.db
-            .consume_live_local(doc, client, user, local, reason, at)
-            .await
-    }
-
-    async fn live_local(
-        &self,
-        doc: DocId,
-        client: ClientId,
-        local: u64,
-    ) -> Result<LiveLocal, DbError> {
-        self.db.live_local(doc, client, local).await
-    }
-
-    async fn end_live_session(&self, session: Uuid, at: OffsetDateTime) -> Result<(), DbError> {
-        self.db.end_live_session(session, at).await
     }
 }
 
@@ -1569,6 +1626,9 @@ mod memory {
     }
 
     impl LiveStore for MemStore {
+        /// Nothing is queued in memory.
+        async fn live_room_emptied(&self, _doc: DocId) {}
+
         async fn current_revision(&self, doc: DocId) -> Result<Option<String>, DbError> {
             Ok(self
                 .state()?
@@ -2437,6 +2497,20 @@ mod tests {
         Uuid::from_u128(n)
     }
 
+    /// The in-memory store keeps no queue: an emptied room has nothing to flush.
+    #[tokio::test]
+    async fn mem_store_room_emptied_does_nothing() {
+        let store = MemStore::default();
+        store.live_room_emptied(DocId(id(1))).await;
+        assert!(
+            store
+                .current_revision(DocId(id(1)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn checkpoint<'a>(
         revision: &'a str,
         session: Uuid,
@@ -2858,6 +2932,7 @@ mod tests {
             db: db.clone(),
             store: library.clone(),
             blobs: blobs.clone(),
+            stage: None,
         };
         let session = Uuid::new_v4();
         db.start_live_session(doc, session, "gridcraft/1", OffsetDateTime::UNIX_EPOCH)

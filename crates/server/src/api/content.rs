@@ -152,22 +152,27 @@ pub(crate) enum Current {
     None,
 }
 
-/// The current stored revision, or a share-backed document materialised on first use.
+/// An external document materialised (see [`crate::external::materialise`]), else the current
+/// stored revision.
 pub(crate) async fn current_content(state: &AppState, doc: DocId) -> Result<Current, ApiError> {
-    if let Some(stored) = blocking(state, move |store| store.load(doc)).await? {
-        return Ok(Current::Stored(stored));
-    }
+    // A file of a connected library is what its store holds now (its queued write, else the
+    // item), even when a live room keeps a Git history of it, as in a read-and-write SharePoint
+    // library: SharePoint may have a newer version than the room's last checkpoint.
     match crate::external::materialise(state, NodeId(doc.0)).await {
-        Ok(Some(ready)) => Ok(Current::External(ready)),
-        Ok(None) => Ok(Current::None),
+        Ok(Some(ready)) => return Ok(Current::External(ready)),
+        Ok(None) => {}
         Err(error) => {
             let kind = match state.db().external_item(NodeId(doc.0)).await {
                 Ok(Some(item)) => item.kind,
                 _ => SourceKind::Share,
             };
-            Err(external_error(error, kind))
+            return Err(external_error(error, kind));
         }
     }
+    Ok(match blocking(state, move |store| store.load(doc)).await? {
+        Some(stored) => Current::Stored(stored),
+        None => Current::None,
+    })
 }
 
 pub(crate) fn external_error(error: ExternalError, kind: SourceKind) -> ApiError {
@@ -412,7 +417,9 @@ pub(crate) async fn download(
 }
 
 /// `GET /api/docs/{id}/live-base?at={seq}`: opaque identity data for the room's current base.
-/// The base is plain-file data only when no verified checkpoint exists.
+/// The base is plain-file data only when no verified checkpoint exists. For a file of a
+/// read-and-write SharePoint library, the held current bytes are first brought into the room's
+/// history when they differ (see [`crate::sharepoint_live::align_base`]).
 pub(crate) async fn live_base(
     State(state): State<AppState>,
     signed: Signed,
@@ -426,6 +433,10 @@ pub(crate) async fn live_base(
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
     let query = query_of(query)?;
+    if crate::source_write::saves_to(&state, doc).await? == crate::source_write::SavesTo::SharePoint
+    {
+        crate::sharepoint_live::align_base(&state, doc).await?;
+    }
     let at = Seq(query.at);
     let loaded = db
         .load_live(doc)
@@ -1059,8 +1070,8 @@ pub(crate) async fn live_checkpoint(
     if !access.can_edit() {
         return Err(access.refusal().into());
     }
-    // A library connected to a source is read-only: no checkpoint is stored into it.
-    super::nodes::require_not_connected(state.db(), doc.into()).await?;
+    // Only an ordinary or a read-and-write SharePoint library takes a checkpoint.
+    super::nodes::require_live_allowed(state.db(), doc).await?;
     let query = query_of(query)?;
     let base = match query.base {
         Some(text) => Some(RevisionId::from_str(&text).map_err(|_| ApiError::BadRequest)?),
@@ -1174,8 +1185,8 @@ pub(crate) async fn live_checkpoint_hash(
     if !access.can_edit() {
         return Err(access.refusal().into());
     }
-    // A hash can lead to major versions being stored: refused in a connected library.
-    super::nodes::require_not_connected(state.db(), doc.into()).await?;
+    // A hash can lead to major versions being stored: refused where a checkpoint is.
+    super::nodes::require_live_allowed(state.db(), doc).await?;
     let sha256 = parse_sha256(&body.sha256).ok_or(ApiError::BadRequest)?;
     let session_sha256 = parse_sha256(&body.session_sha256).ok_or(ApiError::BadRequest)?;
     let link = state.rooms().live_link(doc).ok_or(ApiError::Forbidden)?;
