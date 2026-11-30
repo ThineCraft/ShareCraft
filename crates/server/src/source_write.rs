@@ -1839,7 +1839,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// change or the write worker (which holds it only to check a row and to record a finish, never
 /// while content travels) to give it up (`409 source_busy` after that). Held, no listing runs,
 /// no write starts and no write's finish is recorded in the library.
-async fn lock_source(db: &Db, library: NodeId) -> Result<SourceLock, ApiError> {
+pub(crate) async fn lock_source(db: &Db, library: NodeId) -> Result<SourceLock, ApiError> {
     let deadline = tokio::time::Instant::now() + LOCK_WAIT;
     loop {
         if let Some(lock) = db
@@ -1886,7 +1886,7 @@ pub(crate) async fn external_path(
 }
 
 /// Whether the library that `place` is in (or is) has its folders off.
-async fn folders_off(db: &Db, place: NodeId) -> Result<bool, ApiError> {
+pub(crate) async fn folders_off(db: &Db, place: NodeId) -> Result<bool, ApiError> {
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let Some(library) = db.library_of(place).await.map_err(unavailable)? else {
         return Ok(false);
@@ -2099,7 +2099,7 @@ impl Restructure {
 
 /// The name `name` for `node` once checked as [`tree::apply`] checks a rename: a file's keeps
 /// its editor's extension (`422 wrong_extension`), anything else is a valid node name.
-async fn checked_name(db: &Db, node: &Node, name: &str) -> Result<String, ApiError> {
+pub(crate) async fn checked_name(db: &Db, node: &Node, name: &str) -> Result<String, ApiError> {
     let document = if node.kind == NodeKind::Document {
         db.document(DocId(node.id.0))
             .await

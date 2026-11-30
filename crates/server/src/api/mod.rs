@@ -63,6 +63,14 @@ const SOURCE_WRITES_PENDING: &str =
 /// The `message` of `409 source_action_unavailable`.
 const SOURCE_ACTION_UNAVAILABLE: &str = "This cannot be done yet in a library stored in S3.";
 
+/// The `message` of `409 source_action_unavailable` in a SharePoint library.
+const SHAREPOINT_ACTION_UNAVAILABLE: &str =
+    "This cannot be done in a SharePoint library from ShareCraft.";
+
+/// The `message` of `409 source_item_not_held`.
+const SOURCE_ITEM_NOT_HELD: &str =
+    "ShareCraft does not hold this file's content, so it cannot be copied or restored now.";
+
 /// The `message` of `409 source_item_saving`.
 const SOURCE_ITEM_SAVING: &str = "This is still being saved to the storage. Try again when saving has finished, or discard the save that failed.";
 
@@ -543,6 +551,13 @@ pub(crate) enum ApiError {
     /// 409: the item, or something inside the folder, has a change not yet written to the
     /// bucket (saving or failed).
     SourceItemSaving,
+    /// 409 `source_action_unavailable`, said of a read-and-write SharePoint library: the
+    /// action is not one ShareCraft makes there (a move into or out of it, say).
+    SharePointActionUnavailable,
+    /// 409: the bytes of a file of a read-and-write SharePoint library are needed and
+    /// ShareCraft does not hold them (a copy while the library is away, a restore of a file
+    /// whose delete was sent and whose bytes were never kept).
+    SourceItemNotHeld,
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -820,6 +835,10 @@ impl ApiError {
             }
             ApiError::SourceTooManyObjects(_) => (StatusCode::CONFLICT, "source_too_many_objects"),
             ApiError::SourceItemSaving => (StatusCode::CONFLICT, "source_item_saving"),
+            ApiError::SharePointActionUnavailable => {
+                (StatusCode::CONFLICT, "source_action_unavailable")
+            }
+            ApiError::SourceItemNotHeld => (StatusCode::CONFLICT, "source_item_not_held"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
@@ -1209,6 +1228,12 @@ impl IntoResponse for ApiError {
                 "message": crate::source_write::too_many_sentence(count),
             }),
             ApiError::SourceItemSaving => json!({ "error": code, "message": SOURCE_ITEM_SAVING }),
+            ApiError::SharePointActionUnavailable => {
+                json!({ "error": code, "message": SHAREPOINT_ACTION_UNAVAILABLE })
+            }
+            ApiError::SourceItemNotHeld => {
+                json!({ "error": code, "message": SOURCE_ITEM_NOT_HELD })
+            }
             ApiError::SourceTooLargeToMove => {
                 json!({ "error": code, "message": SOURCE_TOO_LARGE_TO_MOVE })
             }

@@ -835,21 +835,26 @@ const fn row(act: Act, route: &'static str, ok: u16, s3rw: S3rw, sprw: S3rw) -> 
 
 const UNAVAILABLE: S3rw = Refused("source_action_unavailable");
 const READ_ONLY: S3rw = Refused("source_read_only");
+/// A SharePoint file whose bytes ShareCraft never held cannot be made again there.
+const NOT_HELD: S3rw = Refused("source_item_not_held");
 
 /// The table: one row per way a guarded route can change a library. Destructive rows (the
 /// folder and the library themselves) come last.
 ///
-/// In a read-and-write SharePoint library (Task 7) the content rows (uploads, upload sessions,
-/// saves) are queued for SharePoint and succeed; every structure row is unavailable until the
-/// queue sends structure changes (Task 8). The library itself is refused as read-only, as in S3,
-/// and so are the live checkpoints until a SharePoint file opens in a live room (Task 12).
+/// In a read-and-write SharePoint library the content rows (uploads, upload sessions, saves) and
+/// the structure rows (new folders, renames, moves and copies inside it, copies into it,
+/// deletes) are made at once and queued for SharePoint, and succeed; moves into or out of it
+/// stay unavailable. The fixture's binned files were put in the bin by the listing, which held
+/// none of their bytes, so they cannot be made again in SharePoint (`source_item_not_held`). The
+/// library itself is refused as read-only, as in S3, and so are the live checkpoints until a
+/// SharePoint file opens in a live room (Task 12).
 const ROWS: &[Row] = &[
     row(
         Act::CreateFolder,
         "POST /api/nodes/{id}/children",
         201,
         Succeeds,
-        UNAVAILABLE,
+        Succeeds,
     ),
     // A blank file has no bytes to store.
     row(
@@ -903,14 +908,14 @@ const ROWS: &[Row] = &[
         "PATCH /api/nodes/{id}",
         200,
         Succeeds,
-        UNAVAILABLE,
+        Succeeds,
     ),
     row(
         Act::MoveWithin,
         "PATCH /api/nodes/{id}",
         200,
         Succeeds,
-        UNAVAILABLE,
+        Succeeds,
     ),
     row(
         Act::MoveIn,
@@ -931,14 +936,14 @@ const ROWS: &[Row] = &[
         "POST /api/nodes/{id}/copy",
         201,
         Succeeds,
-        UNAVAILABLE,
+        Succeeds,
     ),
     row(
         Act::CopyWithin,
         "POST /api/nodes/{id}/copy",
         201,
         Succeeds,
-        UNAVAILABLE,
+        Succeeds,
     ),
     // Deletes move the objects into the library's holding folder (slice 2). The binned files
     // of the fixture were put in the bin by the listing, which holds nothing of them: they
@@ -948,16 +953,16 @@ const ROWS: &[Row] = &[
         "DELETE /api/nodes/{id}",
         204,
         Succeeds,
-        UNAVAILABLE,
+        Succeeds,
     ),
     row(
         Act::Restore,
         "POST /api/bin/{id}/restore",
         200,
         UNAVAILABLE,
-        UNAVAILABLE,
+        NOT_HELD,
     ),
-    row(Act::BulkMove, "POST /api/bulk", 200, Succeeds, UNAVAILABLE),
+    row(Act::BulkMove, "POST /api/bulk", 200, Succeeds, Succeeds),
     row(
         Act::BulkMoveIn,
         "POST /api/bulk",
@@ -972,26 +977,14 @@ const ROWS: &[Row] = &[
         UNAVAILABLE,
         UNAVAILABLE,
     ),
-    row(
-        Act::BulkCopyIn,
-        "POST /api/bulk",
-        200,
-        Succeeds,
-        UNAVAILABLE,
-    ),
-    row(
-        Act::BulkDelete,
-        "POST /api/bulk",
-        200,
-        Succeeds,
-        UNAVAILABLE,
-    ),
+    row(Act::BulkCopyIn, "POST /api/bulk", 200, Succeeds, Succeeds),
+    row(Act::BulkDelete, "POST /api/bulk", 200, Succeeds, Succeeds),
     row(
         Act::BulkRestore,
         "POST /api/bulk",
         200,
         UNAVAILABLE,
-        UNAVAILABLE,
+        NOT_HELD,
     ),
     row(
         Act::FromTemplate,
@@ -1032,7 +1025,7 @@ const ROWS: &[Row] = &[
         "PATCH /api/nodes/{id}",
         200,
         Refused("source_item_saving"),
-        UNAVAILABLE,
+        Succeeds,
     ),
     row(
         Act::RenameLibrary,
@@ -1046,7 +1039,7 @@ const ROWS: &[Row] = &[
         "DELETE /api/nodes/{id}",
         204,
         Succeeds,
-        UNAVAILABLE,
+        Succeeds,
     ),
     row(
         Act::DeleteLibrary,
@@ -2308,34 +2301,80 @@ async fn every_write_route_in_a_read_write_sharepoint_library() {
                 assert_eq!(body["message"], MESSAGE, "{:?} as {who}: {body}", row.act);
             }
         }
+        // The deletes put their items in the bin, their deletes queued: restored, so the next
+        // person deletes them again (each comes back as the item SharePoint still has).
+        for entry in [
+            fx.item("delete-me.txt"),
+            fx.item("bulk-delete.txt"),
+            fx.doomed.as_str(),
+        ] {
+            let (status, body) = env
+                .call(
+                    user,
+                    Method::POST,
+                    &format!("/api/bin/{entry}/restore"),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "restore as {who}: {body}");
+            assert!(body["renamed"].is_null(), "restore as {who}: {body}");
+        }
+        // The bulk copy names no name: its original takes a new one, so the next person's copy
+        // is not refused as taken.
+        let (status, body) = env
+            .call(
+                user,
+                Method::PATCH,
+                &format!("/api/nodes/{}", fx.item("bulk-copy-in.txt")),
+                Some(json!({
+                    "name": format!("bulk-copy-in-{}.txt", Uuid::new_v4().simple()),
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "rename as {who}: {body}");
     }
     // Nothing reached SharePoint during the requests: changes wait in the queue.
     assert_eq!(env.graph.writes(), writes_before);
 
     let later = OffsetDateTime::now_utc() + time::Duration::seconds(60);
-    for _ in 0..5 {
-        send_due(&env.state, later).await;
+    for _ in 0..40 {
+        if send_due(&env.state, later).await == 0 {
+            break;
+        }
     }
+    let library = NodeId(fx.library.parse().unwrap());
+    let queue = env
+        .server
+        .records_db()
+        .sharepoint_queue(library)
+        .await
+        .unwrap();
+    assert!(queue.is_empty(), "everything was sent: {queue:?}");
     let drive = env.graph_drive();
     let content = |path: &str| env.graph.content(&drive, &env.graph_id(path)).unwrap();
+    // `docs` was renamed `papers`.
     for user in [&env.olive, &env.admin] {
         assert_eq!(
-            content(&format!("docs/uploaded-{}.txt", user.id.0)),
+            content(&format!("papers/uploaded-{}.txt", user.id.0)),
             b"new bytes"
         );
         assert_eq!(content(&format!("finish-{}.txt", user.id.0)), b"ab");
+        env.graph_id(&format!("papers/New folder {}", user.id.0));
     }
-    assert_eq!(content("docs/replace-me.txt"), b"new bytes");
-    assert_eq!(content("docs/sheet.xlsx"), b"new sheet");
-    // The structure is as it was: nothing renamed, moved, copied or deleted.
-    for name in DOCS_FILES {
-        env.graph_id(&format!("docs/{name}"));
-    }
+    assert_eq!(content("papers/replace-me.txt"), b"new bytes");
+    assert_eq!(content("papers/sheet.xlsx"), b"new sheet");
+    assert_eq!(content("papers/renamed.txt"), bytes_of("rename-me.txt"));
+    assert_eq!(content("other/move-me.txt"), bytes_of("move-me.txt"));
+    assert_eq!(content("other/bulk-move.txt"), bytes_of("bulk-move.txt"));
+    assert_eq!(content("papers/copy-me.txt"), bytes_of("copy-me.txt"));
+    // The deleted items were restored before their deletes went: they are where they were.
+    env.graph_id("papers/delete-me.txt");
+    env.graph_id("papers/bulk-delete.txt");
     env.graph_id("doomed/inside.txt");
     env.graph_id("other/kept.txt");
-    // Two new files and one session's file for each person, the replaced file once and the
-    // sheet once: the second save of each waited and went out as one write.
-    assert_eq!(env.graph.writes(), writes_before + 6);
+    assert!(env.graph.recycle_bin(&drive).is_empty());
+    // The items moved out or in stay where they were.
+    env.graph_id("papers/move-out.txt");
 }
 
 /// The same rows in ordinary libraries, as an owner and as an administrator (each with a

@@ -17,8 +17,8 @@ use records::{FileType, ScanState};
 use serde::{Deserialize, Serialize};
 
 use super::nodes::{
-    copy_checked, delete_checked, move_one, node_id, require_not_connected_for, restore_checked,
-    restructure_place,
+    InStore, copy_checked, delete_checked, move_one, node_id, require_not_connected_for,
+    restore_checked, restructure_place,
 };
 use super::{ApiError, JsonBody, to_completion};
 use crate::AppState;
@@ -188,11 +188,20 @@ async fn one(
         (BulkOp::Move, Some(parent)) => {
             // Out of, into or between connected libraries: refused as the single-item route
             // refuses it. Inside a read-and-write S3 library: through the bucket.
-            if restructure_place(state.db(), actor.id, id, Some(parent))
-                .await?
-                .is_some()
-            {
-                let done = rename_or_move(state, actor, id, None, Some(parent)).await?;
+            if let Some(store) = restructure_place(state.db(), actor.id, id, Some(parent)).await? {
+                let done = match store {
+                    InStore::S3 => rename_or_move(state, actor, id, None, Some(parent)).await?,
+                    InStore::SharePoint => {
+                        crate::sharepoint_write::rename_or_move(
+                            state,
+                            actor,
+                            id,
+                            None,
+                            Some(parent),
+                        )
+                        .await?
+                    }
+                };
                 return Ok(Done {
                     left_behind: (done.left_behind > 0).then_some(done.left_behind),
                     ..Done::default()

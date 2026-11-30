@@ -810,6 +810,79 @@ impl Db {
         })
     }
 
+    /// Records that the folder create at `seq` was sent and SharePoint knows the folder of
+    /// `node` as `remote_id`, in one transaction: the folder's tracking row takes the id and the
+    /// entry leaves the queue. Whether the entry was still there.
+    pub async fn finish_folder_op(
+        &self,
+        seq: i64,
+        node: NodeId,
+        remote_id: &str,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("update source_items set remote_id = $2 where node_id = $1")
+            .bind(node.0)
+            .bind(remote_id)
+            .execute(&mut *tx)
+            .await?;
+        let done = sqlx::query("delete from sharepoint_ops where seq = $1")
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Forgets the tracking row of `node` once it is purged and no structure change of it is
+    /// queued any more: a purge keeps the row of an item whose delete is still queued, so the
+    /// delete can name the item in SharePoint (see `after_purge`). Whether a row went.
+    pub async fn forget_purged_item(&self, node: NodeId) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "delete from source_items i where i.node_id = $1 \
+               and exists (select 1 from nodes n where n.id = i.node_id \
+                           and n.purged_at is not null) \
+               and not exists (select 1 from sharepoint_ops o where o.node_id = i.node_id)",
+        )
+        .bind(node.0)
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Holds the structure change at `seq` back until `until`, as it is (still ready, so the
+    /// structure changes after it keep waiting for it), with no attempt counted.
+    pub async fn defer_op(&self, seq: i64, until: OffsetDateTime) -> Result<(), DbError> {
+        sqlx::query("update sharepoint_ops set next_try_at = $2 where seq = $1")
+            .bind(seq)
+            .bind(until)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// The nodes deleted with the recycle bin entry `entry` (the entry itself among them), not
+    /// purged.
+    pub async fn binned_with(&self, entry: NodeId) -> Result<Vec<NodeId>, DbError> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "select id from nodes where deleted_with = $1 and purged_at is null order by id",
+        )
+        .bind(entry.0)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(ids.into_iter().map(NodeId).collect())
+    }
+
+    /// Forgets the SharePoint ids of `nodes`: SharePoint no longer has those items (their
+    /// delete was sent), and they are made again as new items.
+    pub async fn clear_remote_ids(&self, nodes: &[NodeId]) -> Result<(), DbError> {
+        let ids: Vec<Uuid> = nodes.iter().map(|n| n.0).collect();
+        sqlx::query("update source_items set remote_id = null where node_id = any($1)")
+            .bind(&ids)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     /// Records that SharePoint knows the item of `node` as `remote_id`, once a create was sent.
     pub async fn set_remote_id(&self, node: NodeId, remote_id: &str) -> Result<(), DbError> {
         sqlx::query("update source_items set remote_id = $2 where node_id = $1")

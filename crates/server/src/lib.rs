@@ -56,6 +56,7 @@ pub mod share_login;
 pub mod sharepoint_hold;
 pub mod sharepoint_queue;
 mod sharepoint_switch;
+mod sharepoint_write;
 pub mod sites;
 pub mod source;
 pub mod source_sync;

@@ -2111,25 +2111,33 @@ async fn protect_queued<T>(
     if queued.nodes.is_empty() && queued.deleted_remote_ids.is_empty() {
         return Ok(());
     }
-    // The folders whose create is queued, as `repository_path` prefixes ending in `/`.
-    let new_folders: Vec<String> = recorded
+    // The folders with a queued change (a create, or a rename or move SharePoint has not had
+    // yet), as `repository_path` prefixes ending in `/`: everything below them is where
+    // ShareCraft put it, not where the listing still has it.
+    let queued_folders: Vec<String> = recorded
         .iter()
-        .filter(|item| queued.new_folders.contains(&item.node))
+        .filter(|item| item.blob_sha.is_none() && queued.nodes.contains(&item.node))
         .map(|item| format!("{}/", item.repository_path.trim_end_matches('/')))
         .collect();
+    let mut protected_ids: HashSet<&str> = HashSet::new();
     for item in recorded {
-        let below_new = new_folders
+        let below = queued_folders
             .iter()
             .any(|folder| format!("{}/", item.repository_path).starts_with(folder.as_str()));
-        if queued.nodes.contains(&item.node) || below_new {
+        if queued.nodes.contains(&item.node) || below {
             listing.protected.insert(item.node);
+            if let Some(id) = &item.remote_id {
+                protected_ids.insert(id.as_str());
+            }
         }
     }
+    // A protected item keeps its recorded entry: the listing's own entry of it (by its
+    // SharePoint id, at the place it had before a queued move) is dropped, as is an item whose
+    // delete is queued.
     listing.entries.retain(|entry| {
-        entry
-            .remote_id
-            .as_ref()
-            .is_none_or(|id| !queued.deleted_remote_ids.contains(id))
+        entry.remote_id.as_ref().is_none_or(|id| {
+            !queued.deleted_remote_ids.contains(id) && !protected_ids.contains(id.as_str())
+        })
     });
     Ok(())
 }

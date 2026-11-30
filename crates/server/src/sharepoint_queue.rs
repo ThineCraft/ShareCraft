@@ -2,9 +2,10 @@
 //! SharePoint in the order they were made (design section 6).
 //!
 //! **What it sends.** A content change (a save, an upload) is a row of `source_writes` with a
-//! place in the library's queue (`seq`). This module sends those; structure changes (rows of
-//! `sharepoint_ops`) are left in the queue for their sender (Task 8), but they order the content
-//! changes all the same (see [`runnable`]).
+//! place in the library's queue (`seq`); a structure change (a new folder, a rename or move, a
+//! delete) is a row of `sharepoint_ops`. Both are sent here, in the order [`runnable`] allows.
+//! A new item whose name SharePoint already has goes out as `name (2)` … `name (20)`, and takes
+//! that name in ShareCraft too.
 //!
 //! **Nothing is lost.** An entry leaves the queue only once SharePoint has answered for it and
 //! the answer is recorded, under the library's source lock, so a listing never sees the entry
@@ -27,8 +28,8 @@ use std::sync::Arc;
 
 use collab_core::ids::NodeId;
 use records::{
-    AwayReason, COALESCE, EntryState, NewVersion, PendingState, PendingWrite, QueueEntry, Queued,
-    ScanState, VersionReason, graph_tag,
+    AwayReason, COALESCE, EntryState, GraphKind, NewEvent, NewVersion, OpKind, PendingState,
+    PendingWrite, QueueEntry, Queued, ScanState, VersionReason, graph_tag,
 };
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt as _;
@@ -36,7 +37,12 @@ use tokio::io::AsyncReadExt as _;
 use crate::AppState;
 use crate::graph::{Graph, GraphError, StrictSetting, Target, UploadBody, Written};
 use crate::quickxor::QuickXor;
-use crate::source_write::{WRITES_AT_ONCE, finish_lock};
+use crate::sharepoint_write::renamed_by_sharepoint;
+use crate::source_write::{WRITES_AT_ONCE, finish_lock, numbered_name};
+
+/// The last number a taken name is given in SharePoint: `name (2)` to `name (20)`.
+pub const LAST_NUMBER: u32 = 20;
+const ALL_NAMES_TAKEN: &str = "Every name from (2) to (20) is taken in SharePoint.";
 
 /// How long an entry is held back when its content is still being scanned, or the library's
 /// source lock could not be had to record what was sent.
@@ -76,9 +82,11 @@ fn due(entry: &QueueEntry, now: OffsetDateTime) -> bool {
                 && (write.flush || write.first_staged_at + COALESCE <= now)
                 && come(write.next_try_at)
         }
+        // A waiting structure change goes again once its time has come, as a waiting content
+        // change does.
         Queued::Op {
             state, next_try_at, ..
-        } => *state == EntryState::Ready && come(*next_try_at),
+        } => *state != EntryState::Failed && come(*next_try_at),
     }
 }
 
@@ -205,7 +213,7 @@ enum Step {
 /// Sends the entries of every read-and-write SharePoint library that may go at `now` (see
 /// [`runnable`]), one after another, up to [`WRITES_AT_ONCE`] per library; a library that is
 /// away is left until it is back. Answers how many entries were acted on: sent, failed or set
-/// waiting. Structure changes are not sent here (Task 8).
+/// waiting.
 pub async fn send_due(state: &AppState, now: OffsetDateTime) -> usize {
     let libraries = match state.db().read_write_sharepoint_libraries().await {
         Ok(libraries) => libraries,
@@ -232,52 +240,69 @@ async fn send_library(state: &AppState, library: NodeId, now: OffsetDateTime) ->
             return 0;
         }
     }
-    let queue = match db.sharepoint_queue(library).await {
-        Ok(queue) => queue,
-        Err(e) => {
-            eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
-            return 0;
-        }
-    };
-    if queue.is_empty() {
-        return 0;
-    }
-    let ancestors = match ancestors_of(state, library, &queue).await {
-        Ok(ancestors) => ancestors,
-        Err(e) => {
-            eprintln!("sharecraft-server: cannot read where queued items are: {e}");
-            return 0;
-        }
-    };
-    let by_seq: HashMap<i64, &QueueEntry> = queue.iter().map(|entry| (entry.seq, entry)).collect();
     let mut connection: Option<Connection> = None;
     let mut acted = 0;
     let mut taken = 0;
-    for seq in runnable(&queue, &ancestors, now) {
-        if taken >= WRITES_AT_ONCE {
+    // A structure change sent may let the entries after it go: the queue is read again then,
+    // within the turn's [`WRITES_AT_ONCE`].
+    'turn: loop {
+        let queue = match db.sharepoint_queue(library).await {
+            Ok(queue) => queue,
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
+                break;
+            }
+        };
+        if queue.is_empty() {
             break;
         }
-        let Some(entry) = by_seq.get(&seq) else {
-            continue;
+        let ancestors = match ancestors_of(state, library, &queue).await {
+            Ok(ancestors) => ancestors,
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read where queued items are: {e}");
+                break;
+            }
         };
-        // Structure changes are sent by their own sender (Task 8).
-        if !matches!(entry.what, Queued::Content(_)) {
-            continue;
-        }
-        taken += 1;
-        if connection.is_none() {
-            match connect(state, library).await {
-                Some(found) => connection = Some(found),
-                None => return acted,
+        let by_seq: HashMap<i64, &QueueEntry> =
+            queue.iter().map(|entry| (entry.seq, entry)).collect();
+        let mut again = false;
+        for seq in runnable(&queue, &ancestors, now) {
+            if taken >= WRITES_AT_ONCE {
+                break 'turn;
+            }
+            let Some(entry) = by_seq.get(&seq) else {
+                continue;
+            };
+            taken += 1;
+            if connection.is_none() {
+                match connect(state, library).await {
+                    Some(found) => connection = Some(found),
+                    None => break 'turn,
+                }
+            }
+            let Some(conn) = connection.as_mut() else {
+                break 'turn;
+            };
+            let op = matches!(entry.what, Queued::Op { .. });
+            let step = if op {
+                send_op(state, conn, entry, now).await
+            } else {
+                send_content(state, conn, entry, now).await
+            };
+            match step {
+                Step::Acted => {
+                    acted += 1;
+                    if op {
+                        again = true;
+                        break;
+                    }
+                }
+                Step::Untouched => {}
+                Step::Stop => break 'turn,
             }
         }
-        let Some(conn) = connection.as_mut() else {
-            return acted;
-        };
-        match send_content(state, conn, entry, now).await {
-            Step::Acted => acted += 1,
-            Step::Untouched => {}
-            Step::Stop => break,
+        if !again {
+            break;
         }
     }
     acted
@@ -520,7 +545,7 @@ async fn parent_id(
 }
 
 /// A new file's name was taken in SharePoint: when what is there is this file (its answer was
-/// lost, see [`adopt`]), it is adopted; otherwise the entry waits (Task 8 numbers the name).
+/// lost, see [`adopt`]), it is adopted; otherwise ours goes out under the first free numbered name.
 async fn taken(
     state: &AppState,
     conn: &Connection,
@@ -560,16 +585,340 @@ async fn taken(
             Ok(written) => record_sent(state, row, &written, true, now).await,
             Err(error) => failed(state, row, seq, &error, now).await,
         },
+        // Someone else's file: ours goes out under the first free numbered name, and takes
+        // that name here too.
         Adopt::No => {
+            for n in 2..=LAST_NUMBER {
+                let numbered = numbered_name(name, n);
+                let target = Target::New {
+                    parent,
+                    name: &numbered,
+                };
+                match conn
+                    .graph
+                    .put_content(&conn.drive, target, body, None)
+                    .await
+                {
+                    Ok(written) => {
+                        renamed_by_sharepoint(state, row.library, row.node, row.by, &numbered)
+                            .await;
+                        let Ok(Some(moved)) = state.db().pending_write(row.node).await else {
+                            return Step::Untouched;
+                        };
+                        return record_sent(state, &moved, &written, true, now).await;
+                    }
+                    Err(GraphError::NameTaken) => {}
+                    Err(error) => return failed(state, row, seq, &error, now).await,
+                }
+            }
+            fail(state, seq, ALL_NAMES_TAKEN).await;
+            Step::Acted
+        }
+    }
+}
+
+/// Sends the structure change `entry` of `conn`'s library.
+async fn send_op(
+    state: &AppState,
+    conn: &mut Connection,
+    entry: &QueueEntry,
+    now: OffsetDateTime,
+) -> Step {
+    let Queued::Op {
+        kind,
+        name,
+        parent,
+        old_name,
+        old_parent,
+        ..
+    } = &entry.what
+    else {
+        return Step::Untouched;
+    };
+    match kind {
+        OpKind::Folder => send_folder(state, conn, entry, now).await,
+        OpKind::Rename => {
+            // Only what changed is sent: a name not changed is not sent, nor a folder.
+            let name = name.as_deref().filter(|n| Some(*n) != old_name.as_deref());
+            let parent = parent.filter(|p| Some(*p) != *old_parent);
+            send_rename(state, conn, entry, name, parent, now).await
+        }
+        OpKind::Delete => send_delete(state, conn, entry, now).await,
+    }
+}
+
+/// Removes the structure change at `seq`, sent or no longer needed.
+async fn finish(state: &AppState, seq: i64) -> Step {
+    match state.db().finish_op(seq).await {
+        Ok(_) => Step::Acted,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot record a sent structure change: {e}");
+            Step::Untouched
+        }
+    }
+}
+
+/// Makes the folder of `entry` in SharePoint, under its name and in its folder as they are now
+/// (a rename or move made before it was sent is folded into it). A name taken there by a folder
+/// ShareCraft's app made since the change (an answer lost) is that folder; one taken by anything
+/// else is numbered `(2)` to `(20)`, and the folder renamed here to match.
+async fn send_folder(
+    state: &AppState,
+    conn: &mut Connection,
+    entry: &QueueEntry,
+    now: OffsetDateTime,
+) -> Step {
+    let db = state.db();
+    let seq = entry.seq;
+    let node = match db.node(entry.node).await {
+        Ok(Some(node)) if !node.deleted => node,
+        // Deleted meanwhile: there is nothing to make.
+        Ok(_) => return finish(state, seq).await,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a queued folder: {e}");
+            return Step::Untouched;
+        }
+    };
+    let parent = match parent_id(state, conn, node.parent).await {
+        Ok(Some(parent)) => parent,
+        Ok(None) => {
+            defer_op(state, seq, now + time::Duration::seconds(HELD_SECONDS)).await;
+            return Step::Untouched;
+        }
+        Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
+    };
+    for n in 1..=LAST_NUMBER {
+        let name = crate::sharepoint_write::nth_name(&node.name, true, n);
+        match conn.graph.create_folder(&conn.drive, &parent, &name).await {
+            Ok(item) => {
+                if n > 1 {
+                    renamed_by_sharepoint(state, conn.library, node.id, entry.by, &name).await;
+                }
+                return match db.finish_folder_op(seq, node.id, &item.id).await {
+                    Ok(_) => Step::Acted,
+                    Err(e) => {
+                        eprintln!("sharecraft-server: cannot record a sent folder: {e}");
+                        Step::Untouched
+                    }
+                };
+            }
+            Err(GraphError::NameTaken) if n == 1 => {
+                if let Some(id) = own_folder(conn, &parent, &name, entry.made_at).await {
+                    return match db.finish_folder_op(seq, node.id, &id).await {
+                        Ok(_) => Step::Acted,
+                        Err(e) => {
+                            eprintln!("sharecraft-server: cannot record a sent folder: {e}");
+                            Step::Untouched
+                        }
+                    };
+                }
+            }
+            Err(GraphError::NameTaken) => {}
+            Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
+        }
+    }
+    fail(state, seq, ALL_NAMES_TAKEN).await;
+    Step::Acted
+}
+
+/// The id of the folder `name` in `parent` when ShareCraft's app made it at or after `since`:
+/// a create whose answer was lost.
+async fn own_folder(
+    conn: &Connection,
+    parent: &str,
+    name: &str,
+    since: OffsetDateTime,
+) -> Option<String> {
+    let (item, writer) = conn
+        .graph
+        .child_and_writer(&conn.drive, parent, name)
+        .await
+        .ok()?;
+    let since_ns = i64::try_from(since.unix_timestamp_nanos()).unwrap_or(i64::MAX);
+    let ours = !conn.client_id.is_empty()
+        && writer.is_some_and(|app| app.eq_ignore_ascii_case(&conn.client_id));
+    (item.kind == GraphKind::Folder && ours && item.mtime_ns.is_some_and(|at| at >= since_ns))
+        .then_some(item.id)
+}
+
+/// Renames and/or moves the item of `entry` in SharePoint by its id, in one call (a folder
+/// moves whole). A name taken there is numbered `(2)` to `(20)`, and the item renamed here to
+/// match. An item SharePoint no longer has is not made again for a rename: the change is
+/// dropped (`sharepoint.rename_dropped`).
+async fn send_rename(
+    state: &AppState,
+    conn: &mut Connection,
+    entry: &QueueEntry,
+    name: Option<&str>,
+    parent: Option<NodeId>,
+    now: OffsetDateTime,
+) -> Step {
+    let db = state.db();
+    let seq = entry.seq;
+    let remote = match db.source_item_of(entry.node).await {
+        Ok(item) => item.and_then(|item| item.remote_id),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a queued item: {e}");
+            return Step::Untouched;
+        }
+    };
+    let node = match db.node(entry.node).await {
+        Ok(node) => node,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a queued item: {e}");
+            return Step::Untouched;
+        }
+    };
+    // Not in SharePoint (its create reads where it is now), or gone: nothing to send.
+    let (Some(remote), Some(node)) = (remote, node) else {
+        return finish(state, seq).await;
+    };
+    let parent_remote = match parent {
+        None => None,
+        Some(parent) => match parent_id(state, conn, Some(parent)).await {
+            Ok(Some(id)) => Some(id),
+            // Its new folder is not in SharePoint yet: it waits for it.
+            Ok(None) => {
+                defer_op(state, seq, now + time::Duration::seconds(HELD_SECONDS)).await;
+                return Step::Untouched;
+            }
+            Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
+        },
+    };
+    if name.is_none() && parent_remote.is_none() {
+        return finish(state, seq).await;
+    }
+    let folder = node.kind == records::NodeKind::Folder;
+    let base = name.map_or_else(|| node.name.clone(), str::to_owned);
+    for n in 1..=LAST_NUMBER {
+        let tried = (n > 1).then(|| crate::sharepoint_write::nth_name(&base, folder, n));
+        let sent_name = tried.as_deref().or(name);
+        match conn
+            .graph
+            .update_item(
+                &conn.drive,
+                &remote,
+                sent_name,
+                parent_remote.as_deref(),
+                None,
+            )
+            .await
+        {
+            Ok(_) => {
+                if let Some(numbered) = &tried {
+                    renamed_by_sharepoint(state, conn.library, entry.node, entry.by, numbered)
+                        .await;
+                }
+                return finish(state, seq).await;
+            }
+            Err(GraphError::NameTaken) => {}
+            Err(GraphError::NotFound) => {
+                eprintln!(
+                    "sharecraft-server: a rename of an item SharePoint no longer has was dropped"
+                );
+                state.events().emit(NewEvent {
+                    kind: "sharepoint.rename_dropped",
+                    actor: None,
+                    subject: None,
+                    document: None,
+                    node: Some(conn.library),
+                    detail: serde_json::json!({ "node": entry.node.0.to_string() }),
+                });
+                return finish(state, seq).await;
+            }
+            Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
+        }
+    }
+    fail(state, seq, ALL_NAMES_TAKEN).await;
+    Step::Acted
+}
+
+/// Deletes the item of `entry` in SharePoint, into its recycle bin; one already gone is done.
+/// The tracking row of an item purged meanwhile goes once its delete is sent.
+async fn send_delete(
+    state: &AppState,
+    conn: &mut Connection,
+    entry: &QueueEntry,
+    now: OffsetDateTime,
+) -> Step {
+    let db = state.db();
+    let seq = entry.seq;
+    let remote = match db.source_item_of(entry.node).await {
+        Ok(item) => item.and_then(|item| item.remote_id),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a queued item: {e}");
+            return Step::Untouched;
+        }
+    };
+    if let Some(remote) = remote
+        && let Err(error) = conn.graph.delete_item(&conn.drive, &remote, false).await
+    {
+        return op_failed(state, conn.library, seq, &error, now).await;
+    }
+    let step = finish(state, seq).await;
+    if let Err(e) = db.forget_purged_item(entry.node).await {
+        eprintln!("sharecraft-server: cannot forget a purged item: {e}");
+    }
+    step
+}
+
+/// What a refused or failed send of the structure change at `seq` means for it: as
+/// [`failed`] for a content change, but a change that may pass by itself stays ready, held
+/// back, so the structure changes after it keep their order.
+async fn op_failed(
+    state: &AppState,
+    library: NodeId,
+    seq: i64,
+    error: &GraphError,
+    now: OffsetDateTime,
+) -> Step {
+    match error {
+        GraphError::Offline | GraphError::Unauthorized | GraphError::Forbidden => {
+            eprintln!(
+                "sharecraft-server: the changes of SharePoint library {} wait: {error}",
+                library.0
+            );
+            defer_op(state, seq, now + time::Duration::seconds(RETRY_SECONDS)).await;
+            Step::Stop
+        }
+        GraphError::Throttled { retry_after } => {
+            eprintln!(
+                "sharecraft-server: the changes of SharePoint library {} wait: {error}",
+                library.0
+            );
+            let asked = i64::try_from(retry_after.as_secs()).unwrap_or(i64::MAX);
+            let wait = asked.max(RETRY_SECONDS);
+            defer_op(state, seq, now + time::Duration::seconds(wait)).await;
+            Step::Stop
+        }
+        GraphError::Locked => {
             wait(
                 state,
                 seq,
-                NAME_TAKEN,
+                LOCKED,
                 now + time::Duration::seconds(WAITING_SECONDS),
             )
             .await;
             Step::Acted
         }
+        GraphError::Conflict | GraphError::Resync | GraphError::NameTaken => {
+            defer_op(state, seq, now + time::Duration::seconds(RETRY_SECONDS)).await;
+            Step::Untouched
+        }
+        GraphError::NotFound
+        | GraphError::BadName
+        | GraphError::TooLarge
+        | GraphError::Failed(_) => {
+            fail(state, seq, &error.to_string()).await;
+            Step::Acted
+        }
+    }
+}
+
+/// The structure change at `seq` is held back until `until`, still ready.
+async fn defer_op(state: &AppState, seq: i64, until: OffsetDateTime) {
+    if let Err(e) = state.db().defer_op(seq, until).await {
+        eprintln!("sharecraft-server: cannot hold a queued change back: {e}");
     }
 }
 
