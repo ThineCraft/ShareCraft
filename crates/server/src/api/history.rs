@@ -442,20 +442,24 @@ pub(crate) async fn version_content(
 
 /// The bytes of a version of a read-only library's file `doc` named by `revision` (see
 /// [`listed_revision`]): SharePoint's list is asked, and the version fetched; nothing is kept.
-/// `None` when `doc` is no such file, or SharePoint lists no version of that name.
+/// `None` when `doc` is no such file, `revision` is the file's current one (served as the
+/// current file is), or SharePoint lists no version of that name. Asked before the current file
+/// is, so an older version opens without the current file being fetched or scanned.
 ///
 /// # Errors
-/// As a read of the file.
+/// As a read of the file; `503` when the database cannot be read.
 pub(crate) async fn listed_version_content(
     state: &AppState,
     doc: DocId,
     revision: &str,
 ) -> Result<Option<Ready>, ApiError> {
     let node = NodeId(doc.0);
-    let Ok((item, kept)) = sharepoint_file(state, doc).await else {
-        return Ok(None);
+    let (item, kept) = match sharepoint_file(state, doc).await {
+        Ok(found) => found,
+        Err(ApiError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
     };
-    if kept {
+    if kept || item.revision == revision {
         return Ok(None);
     }
     let listed = list_versions(state, node)
@@ -483,7 +487,8 @@ pub(crate) async fn listed_version_content(
 /// Refused: `404` without access, for a file that is not a SharePoint file or a version that is
 /// not the file's; `403` for someone who may not edit it; `409 source_read_only` in a read-only
 /// library; `409 source_item_not_held` for a version not held while SharePoint is away; `409
-/// sharepoint_room_open` while a room on the file is open; `423 held` while the scanner
+/// sharepoint_room_open` while a room on the file is open (a file session nobody is in is
+/// ended instead); `423 held` while the scanner
 /// holds its bytes.
 pub(crate) async fn restore(
     State(state): State<AppState>,

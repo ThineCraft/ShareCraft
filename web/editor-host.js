@@ -429,6 +429,23 @@ export function connect(frame, bridge, handlers) {
   return make(frame, bridge, handlers);
 }
 
+/**
+ * Like `connect`, for an editor that only shows a file (a version from History): the editor's
+ * saves and its unsaved-change reports never reach `handlers`, and the page cannot ask it to
+ * save, so nothing typed in it is kept, offered or warned about. Only `ready` and `failed` are
+ * passed on. The editors take no read-only flag, so this is the page's side of read-only.
+ */
+export function connectViewOnly(frame, bridge, handlers) {
+  const shown = connect(frame, bridge, { ready: handlers?.ready, failed: handlers?.failed });
+  return {
+    open: shown.open,
+    start: shown.start,
+    requestSave: () => false,
+    stored() {},
+    close: shown.close,
+  };
+}
+
 const BRIDGE_KINDS = Object.freeze({
   'craft-web-host': craftWebHost,
   'solidcraft-request': solidcraftRequest,

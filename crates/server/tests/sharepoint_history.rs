@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use collab_core::ids::{ClientId, DocId, NodeId};
 use common::live::FORMAT;
-use common::{TIMEOUT, TestServer, TestUser, spawn_server_config_without_workers};
+use common::{FileClient, TIMEOUT, TestServer, TestUser, spawn_server_config_without_workers};
 use fake_graph::{AwayMode, Config, FakeGraph};
 use fake_icap::{Behaviour, FakeIcap, eicar};
 use protocol::live::{LiveBuild, LiveClientMsg, LiveServerMsg};
@@ -60,6 +60,11 @@ impl Env {
     /// A server with live GridCraft, the fake Graph with an empty library, and the library
     /// connected read and write. No background worker runs: the test syncs, holds and sends.
     async fn new() -> Env {
+        Env::with_grace(common::SHORT_GRACE).await
+    }
+
+    /// Like [`Env::new`], with empty rooms staying open for `grace`.
+    async fn with_grace(grace: Duration) -> Env {
         let fake = FakeGraph::start(Config::default()).unwrap();
         let bases = GraphBases::loopback(&fake.graph_base(), &fake.graph_base()).unwrap();
         let server = spawn_server_config_without_workers(|config| {
@@ -68,7 +73,7 @@ impl Env {
             common::enable_live_gridcraft(config);
             config.live_heartbeat = Duration::from_secs(1);
             config.live_checkpoint_quiet = Duration::from_millis(50);
-            config.room_grace = common::SHORT_GRACE;
+            config.room_grace = grace;
         })
         .await;
         let admin = server.admin("Ada Admin").await;
@@ -476,7 +481,8 @@ async fn history_shows_while_away_from_the_stored_list() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "source_item_not_held");
     let (status, _) = env.open(doc, &revision_of(one)).await;
-    assert_ne!(status, StatusCode::OK);
+    // The usual offline answer for a file whose bytes are not here.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     // A held one opens.
     let (status, bytes) = env.open(doc, &revision_of(labelled(&away, "3.0"))).await;
     assert_eq!(status, StatusCode::OK);
@@ -711,6 +717,109 @@ async fn read_only_library_history_online_only() {
     let (status, body) = env.history_as(&env.admin, doc).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], "source_unavailable");
+}
+
+/// In a read-only library an older version opens on its own: the current file is neither
+/// fetched nor asked about, so its refusal (here: infected) does not stand in the way.
+#[tokio::test]
+async fn read_only_version_opens_while_the_current_file_is_refused() {
+    let env = Env::new().await;
+    let doc = env.listed_file("notes.txt", b"notes one").await;
+    let mut infected = b"notes two ".to_vec();
+    infected.extend_from_slice(&eicar());
+    env.edit_in_sharepoint("notes.txt", &infected);
+    env.db()
+        .set_source_mode(env.library, SourceMode::ReadOnly)
+        .await
+        .unwrap();
+    env.sync().await;
+    let one = revision_of(labelled(&env.history(doc).await, "1.0"));
+    let scanner = FakeIcap::start("127.0.0.1:0".parse().unwrap(), Behaviour::default()).unwrap();
+    env.db()
+        .set_setting(env.admin.id, SCANNER_URL, json!(scanner.url()))
+        .await
+        .unwrap();
+    let downloads = env.downloads();
+
+    let url = env.server.url(&format!("/api/docs/{}/content", doc.0));
+    let http = env.server.http(Some(&env.admin));
+    let mut opening = tokio::spawn(async move {
+        let response = http
+            .get(url)
+            .query(&[("revision", one.as_str())])
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.bytes().await.unwrap().to_vec())
+    });
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let (status, bytes) = loop {
+        let _ = server::scan_once(&env.state, OffsetDateTime::now_utc()).await;
+        if let Ok(answer) = tokio::time::timeout(Duration::from_millis(20), &mut opening).await {
+            break answer.unwrap();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "opening timed out");
+    };
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(bytes, b"notes one");
+    assert_eq!(
+        env.downloads() - downloads,
+        1,
+        "only the version was fetched"
+    );
+}
+
+/// A file session nobody is in any more (in its grace) is ended when a restore asks; while
+/// someone is in it, the restore waits.
+#[tokio::test]
+async fn restore_ends_an_empty_file_session_at_once() {
+    let env = Env::with_grace(common::LONG_GRACE).await;
+    let doc = env.listed_file("letter.docx", b"letter one").await;
+    hold_due(&env.state).await;
+    env.edit_in_sharepoint("letter.docx", b"letter two");
+    env.sync().await;
+    hold_due(&env.state).await;
+    let one = revision_of(labelled(&env.history(doc).await, "1.0"));
+
+    // Someone has the file open in the editor: the restore waits, theirs included.
+    let mut editor = FileClient::connect_as(&env.server, doc, &env.admin).await;
+    let (status, body) = env.restore_as(&env.admin, doc, &one).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "sharepoint_room_open");
+    assert!(
+        env.db()
+            .pending_write(NodeId(doc.0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // They leave. The empty session would stay open for a minute; the restore ends it and is
+    // made at once (a moment's retry covers the leave reaching the session).
+    editor.close().await;
+    let mut answer = env.restore_as(&env.admin, doc, &one).await;
+    for _ in 0..40 {
+        if answer.0 != StatusCode::CONFLICT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        answer = env.restore_as(&env.admin, doc, &one).await;
+    }
+    assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+    assert_eq!(
+        env.db()
+            .pending_write(NodeId(doc.0))
+            .await
+            .unwrap()
+            .map(|pending| pending.blob),
+        Some(BlobRef::of(b"letter one"))
+    );
+    assert_eq!(env.current_bytes(doc).await, b"letter one");
 }
 
 #[tokio::test]

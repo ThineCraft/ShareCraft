@@ -4,6 +4,7 @@ import {
   BRIDGES,
   SaveQueue,
   connect,
+  connectViewOnly,
   classifySave,
   editorUrl,
   newDocEditors,
@@ -874,4 +875,34 @@ test('new_document_offers_only_editors_the_library_takes', () => {
   assert.deepEqual(newDocEditors(['.solidcraft.json']), ['solidcraft']);
   // Types the library blocks are not offered either.
   assert.deepEqual(newDocEditors(null, ['.docx', '.TXT']), ['gridcraft', 'solidcraft']);
+});
+
+test('a version view starts no writable bridge', async () => {
+  let listener = null;
+  const editor = recordingEditor(Promise.resolve());
+  const { frame, posted } = craftFrame('gridcraft', editor.app);
+  frame.ownerDocument.defaultView.addEventListener = (_type, fn) => (listener = fn);
+  const heard = [];
+  const handlers = {
+    ready: (m) => heard.push(m.kind),
+    failed: (m) => heard.push(m.kind),
+    save: (m) => heard.push(m.kind),
+    dirty: (m) => heard.push(m.kind),
+  };
+  const host = connectViewOnly(frame, BRIDGES.gridcraft, handlers);
+  const send = (data) => listener({ source: frame.contentWindow, origin: 'https://sharecraft.test', data });
+  send({ type: 'gridcraft:ready', version: '1' });
+  send({ type: 'gridcraft:dirty', dirty: true });
+  send({ type: 'gridcraft:save', name: 'Book.xlsx', bytes: new Uint8Array([1]) });
+  send({ type: 'gridcraft:failed', error: 'boom' });
+  // Only ready and failed reach the page: an edit is never kept, offered or warned about.
+  assert.deepEqual(heard, ['ready', 'failed']);
+  // The page never asks the editor to save.
+  assert.equal(host.requestSave(), false);
+  assert.deepEqual(editor.executed, []);
+  // The version itself is still shown.
+  const bytes = new Uint8Array([7]);
+  await host.start('Book.xlsx', bytes);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'gridcraft:open');
 });

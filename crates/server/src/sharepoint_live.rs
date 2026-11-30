@@ -437,8 +437,9 @@ pub(crate) async fn restore_version(
     let unavailable = |e: String| ApiError::unavailable(&e);
     let _aligned = state.live_aligns().lock().await;
     // Any open room, live or not, holds the file's old bytes, and its next save would
-    // conflict with the restored ones; restore waits until the room has closed.
-    if state.rooms().open_documents().contains(&doc) {
+    // conflict with the restored ones; restore waits until the room has closed. A file session
+    // nobody is in any more (waiting out its grace) is ended now instead.
+    if state.rooms().open_documents().contains(&doc) && !state.rooms().end_empty_file(doc).await {
         return Err(ApiError::SharePointFileOpen);
     }
     if let Some((_, current)) = git_current(state, doc).await.map_err(unavailable)?

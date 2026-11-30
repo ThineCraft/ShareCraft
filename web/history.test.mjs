@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { historyRows, openTarget, versionBar, versionId } from './history.js';
+import { historyRows, openTarget, restoresHere, versionBar, versionId } from './history.js';
 
 const UTC = { language: 'en-GB', timeZone: 'UTC' };
 const NOW = Date.parse('2026-11-30T15:00:00Z');
@@ -84,4 +84,15 @@ test('versionId: only 40 hexadecimal digits name a version', () => {
   assert.equal(versionId(`?doc=${DOC}`), '');
   assert.equal(versionId(`?doc=${DOC}&version=../x`), '');
   assert.equal(versionId(`?doc=${DOC}&version=${'a'.repeat(41)}`), '');
+});
+
+test('restoresHere: a page in the file room restores from the version page', () => {
+  // A preview page holds no room: Restore is in the panel.
+  assert.equal(restoresHere({}), true);
+  assert.equal(restoresHere(), true);
+  // An editor page holds the file's room, a file session or a live room: the panel sends people
+  // to the version's own page, as a restore waits for the room to close.
+  assert.equal(restoresHere({ session: true }), false);
+  assert.equal(restoresHere({ live: true }), false);
+  assert.equal(restoresHere({ live: true, session: true }), false);
 });

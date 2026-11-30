@@ -122,6 +122,16 @@ export function versionId(search) {
   return /^[0-9a-f]{40}$/.test(value) ? value : '';
 }
 
+/**
+ * Whether the History panel offers Restore itself. A page in the file's room, a live room
+ * (`live`) or a file session (`session`), never does: the server refuses a restore while the
+ * room is open, so such a page sends people to the version's own page, and leaving it closes
+ * the room.
+ */
+export function restoresHere({ live = false, session = false } = {}) {
+  return live !== true && session !== true;
+}
+
 // ---- on the page ----
 
 /** Asks the server to restore `revision` of `docId`: `{ ok, text }`. */
@@ -135,7 +145,7 @@ export async function restoreVersion(docId, revision) {
  * The History panel: one `<dialog>` for the page, a sheet at the right on wide screens and a
  * bottom sheet on phones. `open({ doc, opener, onRestored, restoreHere })` loads and shows the
  * History of `doc` (`{ id, name, editor }`); focus goes back to `opener` when it closes. With
- * `restoreHere` false (a page in the file's live room) versions are restored from their own page.
+ * `restoreHere` false (a page in the file's room; see `restoresHere`) versions are restored from their own page.
  */
 export function createHistoryPanel() {
   const title = h('h2', { id: 'history-title' }, 'History');

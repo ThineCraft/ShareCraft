@@ -9,6 +9,7 @@ import {
   SaveQueue,
   classifySave,
   connect as connectEditor,
+  connectViewOnly,
   editorUrl,
   nextStatus,
   noticeAfter,
@@ -42,7 +43,7 @@ import {
 import { forgetOpened, rememberOpened } from './start.js';
 import { fileWaitingText, sharePointFileNote } from './sharepoint.js';
 import { activityPanel } from './activity.js';
-import { historyPanel, historyRows, restoreVersion, versionBar, versionId } from './history.js';
+import { historyPanel, historyRows, restoresHere, restoreVersion, versionBar, versionId } from './history.js';
 import { downloadNote, liveLook, liveStatus, setupEditorFrame } from './editor-frame.js';
 import { connectLive, liveNotice, onlyEditor, pickBanner, shownBanner, trackUnsaved, warnOnLeave } from './live-host.js';
 import { createViewer } from './file-viewer.js';
@@ -94,7 +95,8 @@ let doc = null;             // { id, name, editor, access, revision } from the s
 let path = [];              // the breadcrumb path as it was when the page loaded
 let folder = null;          // the step above the file in its breadcrumb, where closing goes
 let socket = null;
-let joined = false;         // the server answered the join on the current socket
+let inSession = false;      // this page opened the file's session (its room)
+let joined = false;        // the server answered the join on the current socket
 let everJoined = false;
 let delay = FIRST_DELAY;
 let retryTimer = 0;
@@ -176,15 +178,15 @@ chrome = setupEditorFrame(frameBox, {
     if (removed || !doc) return;
     activityPanel().open({ id: docId, name: doc.name, me, opener });
   },
-  // A SharePoint file's versions. A page in the file's live room restores from the version's
-  // own page: the server waits for the room to close first.
+  // A SharePoint file's versions. A page in the file's room (live or not) restores from the
+  // version's own page: restore waits for the room to close, which leaving this page does.
   hasHistory: () => !removed && doc?.external?.history === true,
   onHistory: ({ opener }) => {
     if (removed || !doc) return;
     historyPanel().open({
       doc: { id: docId, name: doc.name, editor: doc.editor },
       opener,
-      restoreHere: !liveMode,
+      restoreHere: restoresHere({ live: liveMode, session: inSession }),
       onRestored: () => {
         if (versionRevision) {
           location.assign(currentPage());
@@ -205,7 +207,8 @@ chrome = setupEditorFrame(frameBox, {
 });
 
 addEventListener('beforeunload', (event) => {
-  if (removed) return;
+  // A version from History keeps nothing, so leaving it loses nothing.
+  if (removed || versionRevision) return;
   // Unsaved changes in the editor, a copy the server has not stored, or live changes waiting.
   if (editorDirty || queue.kept || mine || (liveMode && warnOnLeave(liveState))) {
     event.preventDefault();
@@ -917,6 +920,7 @@ function openSocket() {
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${scheme}://${location.host}/ws/docs/${seg(docId)}`);
   socket = ws;
+  inSession = true;
   joined = false;
   ws.onopen = () => {
     if (ws === socket) ws.send(JSON.stringify({ type: 'join', client: clientId }));
@@ -1184,8 +1188,10 @@ function startEditor() {
     title: `${editorName()} editor`,
     allow: 'clipboard-read; clipboard-write',
   });
-  // The bridge listens before the editor can say it is ready.
-  bridge = connectEditor(element, BRIDGES[doc.editor], {
+  // The bridge listens before the editor can say it is ready. A version from History is only
+  // shown: the editor's saves and unsaved changes never reach this page.
+  const connectFrame = versionRevision ? connectViewOnly : connectEditor;
+  bridge = connectFrame(element, BRIDGES[doc.editor], {
     ready: onReady,
     save: onEditorSave,
     dirty: onDirty,
