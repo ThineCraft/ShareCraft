@@ -22,7 +22,7 @@
 <p class="eyebrow">ThineCraft / Delivery sequencing</p>
 <h1>ShareCraft build order</h1>
 <p class="lede">Live co-authoring is the main feature. Its plumbing is built first, in Rust, and every other part of the platform forms alongside it.</p>
-<div class="meta"><span>Version 0.26 · Draft for review</span><span>27 November 2026</span><span>Companion to <a href="scope.html" style="color:inherit">Scope of Works v0.27</a></span></div>
+<div class="meta"><span>Version 0.27 · Draft for review</span><span>30 November 2026</span><span>Companion to <a href="scope.html" style="color:inherit">Scope of Works v0.28</a></span></div>
 </header>
 <div class="layout">
 <nav aria-label="Document contents"><p>In this document</p>
@@ -137,6 +137,16 @@
 <tr><td>S3 slice 3</td><td>The candidates are listed above (the file share joins the shared write path, delete markers, budget enforcement).</td></tr>
 </tbody></table></div>
 <p>The merge of <code>share-logins</code> waits for the owner. Details and the deferred minors are in <a href="BUILDING.html#file-shares">BUILDING.html, section 36</a> and <a href="BUILDING.html#secret-store">section 39</a>.</p></div>
+<div class="note" style="margin-top:16px"><p><strong>Progress, 30 November 2026: SharePoint libraries.</strong> A library can now show a document library in SharePoint Online (Microsoft Graph, read-only). It is <strong>merged into <code>main</code> (<code>a8c2aa6</code>) and in production on melli since 30 November 2026</strong>; the branch was <code>sharepoint-surfacing</code>, and it needed the secret store of the share-logins work, which was in <code>main</code> first. It came in four parts, each with its design in <code>plans/</code>: surfacing the library (Scope of Works D78 to D86); setting up by one administrator sign-in (D87 to D101); a one-time setup command that lets each installation make its own &ldquo;ShareCraft Setup&rdquo; registration (D102 to D113); and a browser sign-in with PKCE that replaces the device code (D114 to D125). The device code was dropped because the owner&rsquo;s first real run was refused with AADSTS530035: Security Defaults block it. The Organisation settings page is now four tabs (General, File safety, Connected storage, Navigation). Migrations 0030 to 0033; the route guard counts 182 routes. <strong>Checked:</strong> the whole path was tried end to end against the owner&rsquo;s real Microsoft tenant on 30 November 2026 and it worked; the GitHub check on <code>main</code> was green (run 46358092168). <strong>Not checked, and open:</strong> the setup command has not yet been run through Cloudflare on the production address; a plain <code>http://</code> address on another computer cannot use the Microsoft sign-ins, because Microsoft returns only to https or localhost (the page says so), and a server restart during a sign-in means starting it again.</p>
+<table class="banded"><caption>What comes next, to be chosen by the owner</caption>
+<thead><tr><th>Option</th><th>What it is</th></tr></thead>
+<tbody>
+<tr><td>A Cloudflare check</td><td>Run the setup command through Cloudflare on the production address, which has not been done.</td></tr>
+<tr><td>SharePoint lists and hierarchical content types</td><td>A possible next feature. Not started.</td></tr>
+<tr><td>SharePoint Phase 1b and Phase 2</td><td>Change notifications, custom columns shown read-only and certificate credentials (Phase 1b); writes on the S3 write path (Phase 2). The design says Phase 2 waits until Phase 1 has run on the owner&rsquo;s tenant for a while.</td></tr>
+<tr><td>A vault adapter service, file share Phase 2, S3 slice 3</td><td>Still open, as listed in the share-logins note above.</td></tr>
+</tbody></table>
+<p>Details are in <a href="BUILDING.html#sharepoint">BUILDING.html, section 40</a>.</p></div>
 <p class="small" style="margin-top:16px">The pairing of each editor with a platform stage shows roughly when it lands, not a dependency. The editor track moves at the pace each codebase allows. Its order (GridCraft, WordCraft, PdfCraft, SolidCraft) follows the <a href="editor-readiness.html">editor readiness report</a> and was approved by the owner on 9 November 2026: GridCraft's changes are already structured data and its rule for reconciling row and column changes largely exists, so it is the lowest-risk first proof on a real editor; SolidCraft, where one person's change can invalidate another's and rebuilds block the screen, stays last. Opening real editors in Stage 1 was approved at the same time, because it needs only the host bridge each editor already has.</p>
 </section>
 
@@ -198,9 +208,10 @@
 <p>Version 0.24 adds the editable S3 storage slice 2 progress note (25 November 2026): built on <code>s3-writes-2</code> and not merged, with the live check and what it found, and slice 3 candidates named. The stages and their order do not change.</p>
 <p>Version 0.25 adds the file-share progress note (26 November 2026): Phase 1, read-only, is built on <code>fileshare-surfacing</code> and not merged beyond Task 9, with what was and was not checked on a real share, and the next work is named: stored share credentials. The stages and their order do not change.</p>
 <p>Version 0.26 adds the share-logins progress note (27 November 2026): stored share logins and the outside secret provider are built on <code>share-logins</code> and not merged, with what was and was not checked (the real-share step was not done), and what comes next. The stages and their order do not change.</p>
-<p class="small">Scope of Works v0.27 adds D75 to D77 for share logins and the secret provider, and amends D73. Scope of Works v0.26 added D72 to D74 for file-share libraries, Phase 1. Scope of Works v0.25 added D68 to D71 for slice 2. Scope of Works v0.24 added D65 to D67 for editable S3 storage. Scope of Works v0.22 recorded D14 (Rust), D15 (co-authoring first), SC-27, its source decisions and the G4 status; its delivery order matches this plan.</p>
+<p>Version 0.27 adds the SharePoint progress note (30 November 2026): SharePoint libraries are merged into <code>main</code> and in production, with what was checked on the owner&rsquo;s real tenant, what is still open, and what comes next. The stages and their order do not change.</p>
+<p class="small">Scope of Works v0.28 adds D78 to D125 for SharePoint libraries. Scope of Works v0.27 adds D75 to D77 for share logins and the secret provider, and amends D73. Scope of Works v0.26 added D72 to D74 for file-share libraries, Phase 1. Scope of Works v0.25 added D68 to D71 for slice 2. Scope of Works v0.24 added D65 to D67 for editable S3 storage. Scope of Works v0.22 recorded D14 (Rust), D15 (co-authoring first), SC-27, its source decisions and the G4 status; its delivery order matches this plan.</p>
 </section>
 
-<footer>ShareCraft · ThineCraft · Sequencing Plan v0.26 · Updated 27 November 2026<br>Proposed order, not an approved design. Read with Scope of Works v0.27.</footer>
+<footer>ShareCraft · ThineCraft · Sequencing Plan v0.27 · Updated 30 November 2026<br>Proposed order, not an approved design. Read with Scope of Works v0.28.</footer>
 </main></div>
 </body></html>
