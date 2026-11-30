@@ -404,6 +404,19 @@ const ROUTES: &[(&str, Decision)] = &[
         "POST /api/settings/microsoft365/tenants/{id}/check",
         Allowed("organisation settings"),
     ),
+    (
+        "POST /api/settings/microsoft365/setup-commands",
+        Allowed("organisation settings"),
+    ),
+    (
+        "GET /api/settings/microsoft365/setup-commands/current",
+        Read,
+    ),
+    ("GET /api/microsoft365/setup-script/{code}", Read),
+    (
+        "POST /api/microsoft365/setup-script/{code}",
+        Allowed("saves the setup client id; no library is touched"),
+    ),
     ("GET /api/nodes/{id}/inheritance/preview", Read),
     ("GET /api/explorer/{root}", Read),
     ("GET /api/explorer/{root}/counts", Read),
@@ -705,7 +718,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 177, "the number of registered routes changed");
+    assert_eq!(routes.len(), 181, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

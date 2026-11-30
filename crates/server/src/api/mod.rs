@@ -22,6 +22,7 @@ mod requests;
 mod roles;
 mod session;
 mod settings;
+pub(crate) mod setup_command;
 mod sites;
 mod sources;
 mod templates;
@@ -166,6 +167,18 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/settings/microsoft365/tenants/{id}/check",
             post(graph_signin::check_connection),
+        )
+        .route(
+            "/settings/microsoft365/setup-commands",
+            post(setup_command::make_command),
+        )
+        .route(
+            "/settings/microsoft365/setup-commands/current",
+            get(setup_command::current_command),
+        )
+        .route(
+            "/microsoft365/setup-script/{code}",
+            get(setup_command::script).post(setup_command::save_client),
         )
         .route(
             "/libraries/{id}",
@@ -667,6 +680,10 @@ pub(crate) enum ApiError {
     SigninBusy,
     /// 409: the sign-in has finished already, so it cannot be cancelled.
     SigninFinished,
+    /// 400: the origin for a setup command is not a bare http or https origin.
+    BadOrigin,
+    /// 410: the setup command's code was used already.
+    SetupCommandUsed,
     /// 409: a Microsoft 365 connection for this SharePoint host (carried) exists already.
     AlreadyConnected(String),
     /// 503: the database failed.
@@ -858,6 +875,8 @@ impl ApiError {
             ApiError::SigninUnavailable => (StatusCode::NOT_FOUND, "signin_unavailable"),
             ApiError::SigninBusy => (StatusCode::CONFLICT, "signin_busy"),
             ApiError::SigninFinished => (StatusCode::CONFLICT, "signin_finished"),
+            ApiError::BadOrigin => (StatusCode::BAD_REQUEST, "bad_origin"),
+            ApiError::SetupCommandUsed => (StatusCode::GONE, "setup_command_used"),
             ApiError::AlreadyConnected(_) => (StatusCode::CONFLICT, "tenant_exists"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
@@ -1221,6 +1240,14 @@ impl IntoResponse for ApiError {
             ApiError::SigninFinished => json!({
                 "error": code,
                 "message": "That sign-in has finished already.",
+            }),
+            ApiError::BadOrigin => json!({
+                "error": code,
+                "message": "The address must be http or https, a host and an optional port, with no path.",
+            }),
+            ApiError::SetupCommandUsed => json!({
+                "error": code,
+                "message": "This setup command was already used. Make a new one in ShareCraft.",
             }),
             ApiError::AlreadyConnected(host) => json!({
                 "error": code,

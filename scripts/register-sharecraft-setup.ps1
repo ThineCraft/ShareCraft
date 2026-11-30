@@ -31,6 +31,14 @@
 .PARAMETER GraphBase
     Microsoft Graph's address. Change it only to test against `cargo xtask fake-graph`.
 
+.PARAMETER ShareCraft
+    The address of a ShareCraft server that made a one-time setup command (with -Code). When both
+    are given, the script posts the new client id and the organisation id back to that server.
+    ShareCraft serves this script with both already filled in.
+
+.PARAMETER Code
+    The one-time code of the setup command (with -ShareCraft).
+
 .EXAMPLE
     .\scripts\register-sharecraft-setup.ps1
 #>
@@ -38,11 +46,16 @@
 param(
     [string]$Tenant = 'organizations',
     [string]$LoginBase = 'https://login.microsoftonline.com',
-    [string]$GraphBase = 'https://graph.microsoft.com'
+    [string]$GraphBase = 'https://graph.microsoft.com',
+    [string]$ShareCraft = '',
+    [string]$Code = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ([bool]$ShareCraft -ne [bool]$Code) {
+    throw 'Give both -ShareCraft and -Code, or neither.'
+}
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # Microsoft's "Microsoft Graph Command Line Tools" public client (the one Graph PowerShell uses).
@@ -57,6 +70,35 @@ $DelegatedScopes = @('openid', 'Application.ReadWrite.All', 'AppRoleAssignment.R
 
 $LoginBase = $LoginBase.TrimEnd('/')
 $GraphBase = $GraphBase.TrimEnd('/')
+$ShareCraft = $ShareCraft.TrimEnd('/')
+
+# The claims in the middle part of a token, or $null when it is not a readable token.
+function Get-TokenClaims {
+    param([string]$Jwt)
+    $parts = $Jwt.Split('.')
+    if ($parts.Count -lt 2 -or -not $parts[1]) { return $null }
+    $middle = $parts[1].Replace('-', '+').Replace('_', '/')
+    while ($middle.Length % 4 -ne 0) { $middle += '=' }
+    try {
+        return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($middle)) | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+}
+
+# The organisation (tenant) id the signed-in token belongs to: from the access token, or from the
+# ID token when the access token is not a readable one.
+function Get-TenantId {
+    param($TokenAnswer)
+    foreach ($name in @('access_token', 'id_token')) {
+        if ($TokenAnswer.PSObject.Properties.Name -notcontains $name) { continue }
+        $claims = Get-TokenClaims ([string]$TokenAnswer.$name)
+        if ($claims -and ($claims.PSObject.Properties.Name -contains 'tid') -and $claims.tid) {
+            return [string]$claims.tid
+        }
+    }
+    return $null
+}
 
 function Get-ErrorBody {
     param($ErrorRecord)
@@ -103,7 +145,7 @@ function Invoke-SetupSignIn {
                     client_id   = $GraphCliClientId
                     device_code = $device.device_code
                 }
-            return $token.access_token
+            return $token
         } catch {
             $body = Get-ErrorBody $_
             $code = if ($body -and ($body.PSObject.Properties.Name -contains 'error')) { $body.error } else { $null }
@@ -130,7 +172,7 @@ function Invoke-Graph {
         $Body = $null,
         [hashtable]$Headers = @{}
     )
-    $all = @{ Authorization = "Bearer $script:Token" }
+    $all = @{ Authorization = "Bearer $Token" }
     foreach ($key in $Headers.Keys) { $all[$key] = $Headers[$key] }
     $arguments = @{ Method = $Method; Uri = "$GraphBase/v1.0/$Path"; Headers = $all }
     if ($null -ne $Body) {
@@ -150,9 +192,14 @@ function Invoke-Graph {
     }
 }
 
-$script:Token = $null
+# The token lives in this scope only (not $script:), so a script run with `irm | iex` leaves
+# nothing behind in the caller's session.
+$Token = $null
 try {
-    $script:Token = Invoke-SetupSignIn
+    $answer = Invoke-SetupSignIn
+    $Token = $answer.access_token
+    $TenantId = Get-TenantId $answer
+    $answer = $null
     Write-Host 'Signed in.'
 
     # Look the delegated permission ids up by name rather than trusting copied GUIDs.
@@ -181,12 +228,29 @@ try {
         Write-Host "Updated the existing '$DisplayName' registration."
     }
 
-    Write-Host ''
-    Write-Host "Application (client) id: $($app.appId)"
-    Write-Host ''
-    Write-Host 'This id is not secret. Put it into ShareCraft as DEFAULT_SETUP_CLIENT_ID'
-    Write-Host '(crates/server/src/config.rs), or set SHARECRAFT_GRAPH_SETUP_CLIENT_ID to try it first.'
-    Write-Host 'Microsoft can take a few minutes to make a new registration usable everywhere.'
+    if ($ShareCraft) {
+        if (-not $TenantId) { throw 'The sign-in did not say which organisation it belongs to.' }
+        $payload = @{ client_id = [string]$app.appId; tenant_id = $TenantId } | ConvertTo-Json -Compress
+        try {
+            Invoke-RestMethod -Method Post -Uri "$ShareCraft/api/microsoft365/setup-script/$Code" `
+                -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($payload)) | Out-Null
+        } catch {
+            if ((Get-StatusCode $_) -eq 410) {
+                throw 'This setup command was already used. Make a new one in ShareCraft.'
+            }
+            throw "ShareCraft did not accept the setup client ($(Get-StatusCode $_)). Make a new setup command in ShareCraft."
+        }
+        Write-Host ''
+        Write-Host 'ShareCraft has the setup client. Go back to your browser.'
+    } else {
+        Write-Host ''
+        Write-Host "Application (client) id: $($app.appId)"
+        Write-Host ''
+        Write-Host 'This id is not secret. Put it into ShareCraft as DEFAULT_SETUP_CLIENT_ID'
+        Write-Host '(crates/server/src/config.rs), or set SHARECRAFT_GRAPH_SETUP_CLIENT_ID to try it first.'
+        Write-Host 'Microsoft can take a few minutes to make a new registration usable everywhere.'
+    }
 } finally {
-    $script:Token = $null
+    $Token = $null
+    $TenantId = $null
 }
