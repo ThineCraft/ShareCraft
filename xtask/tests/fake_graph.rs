@@ -982,6 +982,58 @@ fn new_file_with_taken_name_is_409() {
 }
 
 #[test]
+fn simple_put_over_4_mib_is_refused_but_a_session_takes_it() {
+    let fake = FakeGraph::start(Config::default()).unwrap();
+    let (drive, root) = library(&fake);
+    let id = fake.add_file(&drive, &root, "a.bin", b"a").unwrap();
+    let token = writer(&fake);
+    let edge = vec![9u8; 4_194_304];
+
+    // Exactly 4 MiB is a simple upload; one byte more is not.
+    assert_eq!(put_to(&fake, &token, &drive, &id, &edge).status, 200);
+    assert_eq!(fake.content(&drive, &id).unwrap().len(), 4_194_304);
+    let over = put_to(&fake, &token, &drive, &id, &vec![9u8; 4_194_305]);
+    assert_eq!(over.status, 413);
+    assert_eq!(fake.content(&drive, &id).unwrap().len(), 4_194_304);
+    assert_eq!(
+        put_new(&fake, &token, &drive, &root, "n1.bin", &edge).status,
+        201
+    );
+    let over = put_new(
+        &fake,
+        &token,
+        &drive,
+        &root,
+        "n2.bin",
+        &vec![9u8; 4_194_305],
+    );
+    assert_eq!(over.status, 413);
+    assert!(fake.child(&drive, &root, "n2.bin").is_none());
+    assert_eq!(fake.writes(), 2);
+
+    // A session is not held to it: a 4 MiB + 1 byte file in one last piece.
+    let opened = send(
+        &fake,
+        "POST",
+        &format!("/v1.0/drives/{drive}/items/{root}:/n3.bin:/createUploadSession"),
+        &token,
+        &[JSON],
+        b"{}",
+    );
+    let url = opened.json()["uploadUrl"].as_str().unwrap().to_owned();
+    let at = url.strip_prefix(&fake.download_base()).unwrap();
+    let body = vec![9u8; 4_194_305];
+    let done = call(
+        fake.download_addr(),
+        "PUT",
+        at,
+        &[("Content-Range", "bytes 0-4194304/4194305")],
+        &body,
+    );
+    assert_eq!(done.status, 201);
+}
+
+#[test]
 fn forbidden_names_are_400_too_large_is_413_and_checked_out_is_423() {
     let fake = FakeGraph::start(Config::default()).unwrap();
     let (drive, root) = library(&fake);

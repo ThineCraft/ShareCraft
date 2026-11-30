@@ -100,6 +100,8 @@ const MAX_REQUEST: usize = 1 << 20;
 const MAX_BODY: usize = 32 << 20;
 /// An upload session's pieces, but the last, are a multiple of this many bytes (320 KiB).
 const UPLOAD_MULTIPLE: u64 = 327_680;
+/// The most a simple upload (a plain PUT of the content) may carry: 4 MiB.
+const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
 /// How long a connection may sit idle.
 const IDLE: Duration = Duration::from_secs(30);
 /// 2026-01-01T00:00:00Z; an item's modified time is this plus its change number in seconds.
@@ -1548,7 +1550,7 @@ fn answer(st: &mut State, cx: &Context, req: &Request, port: Port) -> Response {
                     TokenKind::App(app) => write(st, cx, req, rest, app),
                     // Drives and items are read and written by apps, not by a person's token.
                     TokenKind::Delegated(_) if req.method == "GET" => denied(),
-                    TokenKind::Delegated(_) => not_taken(),
+                    TokenKind::Delegated(_) => denied(),
                 }
             }
             _ => Response::error(404, "itemNotFound", "No such route."),
@@ -2551,6 +2553,14 @@ fn put_content(st: &mut State, req: &Request, drive: &str, at: At<'_>, app: &str
     }
     if max.is_some_and(|limit| u64::try_from(req.body.len()).unwrap_or(u64::MAX) > limit) {
         return too_large();
+    }
+    // A simple upload takes 4 MiB at most; a larger file goes by an upload session.
+    if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > SIMPLE_UPLOAD_MAX {
+        return Response::error(
+            413,
+            "requestEntityTooLarge",
+            "Use an upload session for a file over 4 MiB.",
+        );
     }
     let (id, created) = store(d, place, &req.body);
     written(d, &id, created)
