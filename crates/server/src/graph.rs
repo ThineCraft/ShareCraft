@@ -86,7 +86,6 @@ const NO_SITE: &str = "No SharePoint site was found at that address.";
 const NOT_A_LIBRARY: &str = "That address is not a document library on the site.";
 const NO_SITE_IDS: &str = "The library does not say which site it belongs to.";
 const DATABASE: &str = "The Microsoft 365 settings could not be read.";
-const NOT_WHAT_SENT: &str = "SharePoint stored something other than what was sent.";
 const NO_UPLOAD_FILE: &str = "The file to upload could not be read.";
 const NOTHING_TO_CHANGE: &str = "There is nothing to change.";
 /// What `Graphs::for_tenant` says when the client secret cannot be read.
@@ -800,8 +799,9 @@ impl Graph {
     /// by an upload session in pieces of [`UPLOAD_PIECE`]. `if_match` is the eTag the content was
     /// based on: SharePoint refuses the write with `Conflict` when the file has changed since.
     ///
-    /// The QuickXorHash SharePoint answers must be the one in `body`. The answer also says whether
-    /// the library's settings leave the file unpublished ([`Written::strict`]).
+    /// The answer also says whether the QuickXorHash came back as sent
+    /// ([`Written::sent_hash_matched`]; a difference is reported, not failed) and whether the
+    /// library's settings leave the file unpublished ([`Written::strict`]).
     ///
     /// # Errors
     /// `NameTaken`, `BadName`, `TooLarge`, `Conflict`, `Locked`, `Forbidden`, as any request;
@@ -819,11 +819,18 @@ impl Graph {
             self.session_put(drive, target, body, if_match).await?
         };
         let item = parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
-        if item.quick_xor.as_deref() != Some(body.quick_xor.as_str()) {
-            return Err(GraphError::Failed(NOT_WHAT_SENT));
-        }
+        // SharePoint may rewrite a file on upload (Office files) or leave the hash out. The
+        // write is made either way, so it is reported, never failed.
+        let sent_hash_matched = item
+            .quick_xor
+            .as_deref()
+            .map(|answered| answered == body.quick_xor);
         let strict = self.strictness(drive, &item, &value).await;
-        Ok(Written { item, strict })
+        Ok(Written {
+            item,
+            strict,
+            sent_hash_matched,
+        })
     }
 
     /// The address of `target` followed by `tail`: `items/{id}/{tail}`, or
@@ -1158,7 +1165,7 @@ impl Graph {
             .map(|columns| {
                 columns
                     .iter()
-                    .filter(|c| c.get("required").and_then(Value::as_bool) == Some(true))
+                    .filter(|c| user_made_required(c))
                     .filter_map(|c| text(c, "/name"))
                     .collect()
             })
@@ -1210,6 +1217,9 @@ pub struct Written {
     pub item: GraphItem,
     /// The library setting that left the file unpublished, if one did.
     pub strict: Option<StrictSetting>,
+    /// Whether the QuickXorHash SharePoint answered is the one sent: `Some(false)` when
+    /// SharePoint rewrote the file, `None` when it gave no hash. The write stands in each case.
+    pub sent_hash_matched: Option<bool>,
 }
 
 /// A library setting that makes a write end up unpublished: SharePoint kept the bytes, but
@@ -1341,9 +1351,43 @@ pub(crate) fn write_refusal(status: u16, code: Option<&str>) -> GraphError {
     }
 }
 
-/// The `error.code` of a refusal's body, when it has one.
-async fn refusal_code(response: reqwest::Response) -> Option<String> {
-    let bytes = response.bytes().await.ok()?;
+/// Whether a column of the library's list is one a person made and requires: a built-in column
+/// (the name, the title, a hidden or read-only one) is required in every library and says
+/// nothing of the library's settings.
+fn user_made_required(column: &Value) -> bool {
+    const BUILT_IN: [&str; 8] = [
+        "name",
+        "fileleafref",
+        "title",
+        "linkfilename",
+        "linkfilenamenomenu",
+        "linktitle",
+        "linktitlenomenu",
+        "contenttype",
+    ];
+    let flag = |key: &str| column.get(key).and_then(Value::as_bool);
+    let built_in = text(column, "/name")
+        .is_none_or(|name| BUILT_IN.contains(&name.to_ascii_lowercase().as_str()));
+    flag("required") == Some(true)
+        && flag("readOnly") != Some(true)
+        && flag("hidden") != Some(true)
+        && flag("isDeletable") != Some(false)
+        && !built_in
+}
+
+/// The most of a refusal's body that is read.
+const REFUSAL_BODY_MAX: usize = 64 * 1024;
+
+/// The `error.code` of a refusal's body, when it has one; no more than [`REFUSAL_BODY_MAX`]
+/// bytes of the body are read.
+async fn refusal_code(mut response: reqwest::Response) -> Option<String> {
+    let mut bytes = Vec::new();
+    while bytes.len() < REFUSAL_BODY_MAX {
+        match response.chunk().await {
+            Ok(Some(piece)) => bytes.extend_from_slice(&piece),
+            _ => break,
+        }
+    }
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     text(&value, "/error/code")
 }

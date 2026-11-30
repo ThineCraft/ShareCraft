@@ -516,6 +516,9 @@ struct State {
     max_file_size: Option<u64>,
     /// The next write is made, and its answer is lost.
     lose_next: bool,
+    /// The next simple write's answer carries another QuickXorHash, as when SharePoint rewrites
+    /// the file on upload.
+    rewrite_next: bool,
     /// Writes answered 2xx.
     writes: u64,
     repeat_items: bool,
@@ -609,6 +612,7 @@ impl FakeGraph {
                 permanent_delete: true,
                 max_file_size: None,
                 lose_next: false,
+                rewrite_next: false,
                 writes: 0,
                 repeat_items: false,
                 realm: true,
@@ -975,6 +979,12 @@ impl FakeGraph {
     /// The next write is made, and then its connection is closed without an answer.
     pub fn lose_next_answer(&self) {
         self.state().lose_next = true;
+    }
+
+    /// The next simple upload is stored as sent, but its answer carries another QuickXorHash,
+    /// as when SharePoint rewrites an Office file on upload.
+    pub fn rewrite_next_upload(&self) {
+        self.state().rewrite_next = true;
     }
 
     /// A live file's bytes.
@@ -2321,6 +2331,9 @@ fn list_answer(st: &State, req: &Request, drive: &str, app: &str) -> Response {
             &mut value,
             "columns",
             json!([
+                // Built-in columns: Name is always required, and is not the library's own.
+                { "name": "FileLeafRef", "displayName": "Name", "required": true,
+                  "readOnly": false, "hidden": false },
                 { "name": "Title", "required": false },
                 { "name": "Department", "required": d.settings.required_column },
             ]),
@@ -2557,8 +2570,18 @@ fn write(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) 
         }
         _ => not_taken(),
     };
+    let mut response = response;
     if (200..300).contains(&response.status) {
         st.writes += 1;
+        if st.rewrite_next && req.method == "PUT" {
+            st.rewrite_next = false;
+            if let Ok(mut value) = serde_json::from_slice::<Value>(&response.body)
+                && let Some(hash) = value.pointer_mut("/file/hashes/quickXorHash")
+            {
+                *hash = Value::String("rewrittenByOffice0000000000=".to_owned());
+                response.body = value.to_string().into_bytes();
+            }
+        }
     }
     response
 }

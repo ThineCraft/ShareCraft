@@ -1512,7 +1512,14 @@ fn strict_settings_show_in_publication() {
             .collect()
     };
     fake.set_library_settings(&drive, FakeSettings::default());
-    assert!(required_flags(&columns("columns")).iter().all(|r| !r));
+    // Only the built-in Name column is required, as in every library.
+    assert_eq!(
+        required_flags(&columns("columns"))
+            .iter()
+            .filter(|r| **r)
+            .count(),
+        1
+    );
     fake.set_library_settings(
         &drive,
         FakeSettings {
@@ -1520,7 +1527,13 @@ fn strict_settings_show_in_publication() {
             ..FakeSettings::default()
         },
     );
-    assert!(required_flags(&columns("columns")).contains(&true));
+    assert_eq!(
+        required_flags(&columns("columns"))
+            .iter()
+            .filter(|r| **r)
+            .count(),
+        2
+    );
     // Only when asked for.
     assert!(columns("fields")["columns"].is_null());
     assert!(!fake.set_library_settings("b!nosuchdrive", FakeSettings::default()));

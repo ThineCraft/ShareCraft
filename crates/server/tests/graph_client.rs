@@ -912,28 +912,46 @@ async fn upload_sizes_around_the_limits() {
 }
 
 #[tokio::test]
-async fn bytes_the_service_did_not_keep_are_a_failure() {
+async fn a_rewritten_or_hashless_answer_is_reported_not_failed() {
     let fake = FakeGraph::start(Config::default()).unwrap();
     let (drive, root) = writable_library(&fake);
     let g = graph(&fake);
-    let (_keep, mut body) = upload(b"what was sent");
-    body.quick_xor = "AAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned();
-    let err = g
-        .put_content(
-            &drive,
-            Target::New {
-                parent: &root,
-                name: "x.txt",
-            },
-            &body,
-            None,
-        )
+    let (_keep, body) = upload(b"what was sent");
+    let new = |name| Target::New {
+        parent: &root,
+        name,
+    };
+
+    // As sent: the hash matches.
+    let same = g
+        .put_content(&drive, new("same.txt"), &body, None)
         .await
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(same.sent_hash_matched, Some(true));
+
+    // SharePoint rewrote the file: the write stands, and the caller gets the new item.
+    fake.rewrite_next_upload();
+    let written = g
+        .put_content(&drive, new("report.docx"), &body, None)
+        .await
+        .unwrap();
+    assert_eq!(written.sent_hash_matched, Some(false));
+    assert_eq!(written.item.name, "report.docx");
+    assert!(written.item.etag.is_some());
     assert_eq!(
-        err,
-        GraphError::Failed("SharePoint stored something other than what was sent.")
+        fake.child(&drive, &root, "report.docx"),
+        Some(written.item.id.clone())
     );
+
+    // A replace too: the item carries the id and the tag to base the next write on.
+    fake.rewrite_next_upload();
+    let again = g
+        .put_content(&drive, Target::Item(&written.item.id), &body, None)
+        .await
+        .unwrap();
+    assert_eq!(again.sent_hash_matched, Some(false));
+    assert_eq!(again.item.id, written.item.id);
+    assert_ne!(again.item.etag, written.item.etag);
 }
 
 #[tokio::test]
