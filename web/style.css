@@ -330,7 +330,6 @@ table.banded tbody tr:nth-child(even){background:var(--band)}
 .request-form .msg:empty{display:none}
 .quote{margin:var(--space-2) 0;padding:var(--space-2) var(--space-3);border-left:3px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere}
 pre.text{margin:0 0 var(--space-3);padding:var(--space-3);max-height:60vh;overflow:auto;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--sheet);font:var(--text-sm)/1.6 ui-monospace,'Cascadia Mono',Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
-.signin-code{margin:0 0 var(--space-3);padding:var(--space-3) var(--space-4);max-width:100%;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--sheet);color:var(--text);font:var(--text-xl)/1.3 ui-monospace,'Cascadia Mono',Consolas,monospace;font-weight:600;letter-spacing:.08em;overflow-wrap:anywhere;user-select:all}
 #trail{margin:var(--space-3) 0 0}
 #trail button{min-height:var(--control-sm);padding:0 var(--space-2)}
 .list li.role .role-form{margin-top:var(--space-2)}

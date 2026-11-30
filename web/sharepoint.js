@@ -143,6 +143,10 @@ export function microsoftErrorText(code, data) {
       return 'Signing in to Microsoft to set things up is not available here. Set it up by hand.';
     case 'signin_finished':
       return 'That sign-in has finished already.';
+    case 'origin_not_https':
+      return NOT_HTTPS_NOTICE;
+    case 'address_not_registered':
+      return ADDRESS_NOT_REGISTERED;
     case 'secret_store_unavailable':
       return 'The secret store could not be reached. Nothing was saved. Try again in a moment.';
     case 'tenant_in_use':
@@ -183,8 +187,8 @@ export function needsGrant(answer) {
 }
 
 // ---- setting up by one administrator sign-in ----
-// The page shows the user code and the verification address and nothing else of the sign-in:
-// never a token, a secret or a key id. The server's answers carry none.
+// The page shows the sign-in's progress and nothing else of it: never a token, a secret, a code or a
+// key id. The server's answers carry none.
 
 /** Who may sign in to set up (design section 16, "Ready"). */
 export const SIGNIN_WHO =
@@ -196,8 +200,45 @@ export const SIGNIN_UNVERIFIED =
 /** Who may sign in to grant access to a site. */
 export const GRANT_WHO = 'You sign in as a SharePoint Administrator who is a member of the site.';
 
-/** What a waiting run says when the page has no code to show (after a reload). The server says the same. */
-export const WAITING_AFTER_RELOAD = 'A sign-in is waiting. Cancel it and start again to see a new code.';
+/** What a waiting run says; the server says the same (D120). */
+export const SIGNIN_WAITING = 'Waiting for you to sign in to Microsoft in the other tab.';
+
+/** The link shown when the browser refused to open the sign-in tab (D123). */
+export const OPEN_SIGNIN_LINK = 'Open the Microsoft sign-in';
+
+/** Shown, with the sign-in buttons and the setup command disabled, on an http address Microsoft cannot return to (D121). */
+export const NOT_HTTPS_NOTICE =
+  'Microsoft only sends sign-ins back to https addresses or to this computer. Open ShareCraft at its https address to use these, or set it up by hand below.';
+
+/** The server's 409 address_not_registered (D117), shown beside Make a new setup client. */
+export const ADDRESS_NOT_REGISTERED = 'ShareCraft Setup does not know this address yet. Make a new setup command from this address.';
+
+/** Whether Microsoft can send a sign-in back to this page's origin: https, or http on this computer (D121). */
+export function originAllowsMicrosoftSignin(origin) {
+  let url;
+  try {
+    url = new URL(String(origin));
+  } catch {
+    return false;
+  }
+  if (url.protocol === 'https:') return true;
+  return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+}
+
+/** How long a brand-new ShareCraft Setup needs before Microsoft knows it (D122). */
+export const PUBLISH_SECONDS = 90;
+
+/** Whole seconds until Microsoft has published ShareCraft Setup, registered at egisteredAt; 0 once it has, or when unknown. */
+export function publishSecondsLeft(registeredAt, now = Date.now()) {
+  if (typeof registeredAt !== 'string' || registeredAt === '') return 0;
+  const start = new Date(registeredAt).getTime();
+  const from = new Date(now).getTime();
+  if (Number.isNaN(start) || Number.isNaN(from)) return 0;
+  return Math.max(0, Math.ceil((start + PUBLISH_SECONDS * 1000 - from) / 1000));
+}
+
+/** The sentence while ShareCraft Setup is being published (D122). */
+export const publishingLine = (seconds) => `Microsoft is publishing ShareCraft Setup. Set up with Microsoft is ready in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`;
 
 /** The sentence a hand-made connection gets for Renew; the server answers the same. */
 export const RENEW_BY_HAND = 'This connection was set up by hand. Renew its secret in Microsoft Entra.';
@@ -208,12 +249,6 @@ export function minutesLeft(expiresAt, now = Date.now()) {
   const from = new Date(now).getTime();
   if (Number.isNaN(end) || Number.isNaN(from)) return 0;
   return Math.max(0, Math.floor((end - from) / 60000));
-}
-
-/** The sentence beside the code (design section 6, "Waiting"). */
-export function codeLine(userCode, organisation, minutes) {
-  const left = minutes === 1 ? '1 more minute' : minutes <= 0 ? 'less than a minute' : `${minutes} more minutes`;
-  return `Open microsoft.com/devicelogin, enter the code ${userCode} and sign in as an administrator of ${organisation}. The code works for ${left}.`;
 }
 
 /** The organisation's name from an address (`contoso.sharepoint.com`, a page of it, or `contoso`). */
@@ -324,8 +359,6 @@ const DONE_DEFAULT = {
 
 /**
  * What the panel for a run shows, as plain data the page draws and the tests read.
- * `ctx.code` is `{userCode, verificationUri, expiresAt}` while this page holds the code from the start
- * answer (kept in memory only), else null. A reloaded page never has one.
  */
 export function signinView(run, ctx = {}) {
   const kind = signinPanel(run);
@@ -337,7 +370,6 @@ export function signinView(run, ctx = {}) {
     title: PANEL_TITLES[purpose] ?? PANEL_TITLES.setup,
     status: '',
     ok: true,
-    code: null,
     steps: [],
     buttons: [],
     openManual: false,
@@ -346,19 +378,7 @@ export function signinView(run, ctx = {}) {
   const message = typeof run.message === 'string' ? run.message.trim() : '';
   const cancel = { action: 'cancel', label: 'Cancel' };
   if (kind === 'waiting') {
-    if (ctx.code?.userCode) {
-      const minutes = minutesLeft(ctx.code.expiresAt, ctx.now ?? Date.now());
-      view.status = codeLine(ctx.code.userCode, organisation, minutes);
-      view.code = {
-        text: ctx.code.userCode,
-        uri: ctx.code.verificationUri,
-        linkText: 'Open microsoft.com/devicelogin',
-        copyText: 'Copy code',
-      };
-      view.focus = 'code';
-    } else {
-      view.status = WAITING_AFTER_RELOAD;
-    }
+    view.status = message || SIGNIN_WAITING;
     view.buttons = [cancel];
     return view;
   }
@@ -497,7 +517,7 @@ export const SETUP_COMMAND_EXPIRED = 'This setup command expired. Make a new one
 /** Shown when another command (made in another tab or window) took the place of this page's. */
 export const SETUP_COMMAND_REPLACED = 'This setup command was replaced. Make a new one.';
 /** Shown while Set up with Microsoft waits for the server (a brand-new setup client can take a minute). */
-export const SIGNIN_START_PENDING = 'Starting the sign-in. With a new ShareCraft Setup this can take a minute.';
+export const SIGNIN_START_PENDING = 'Starting the sign-in.';
 
 const SETUP_COMMAND_STATES = {
   waiting: 'Waiting for the command',

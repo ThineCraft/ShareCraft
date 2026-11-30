@@ -21,9 +21,15 @@ import {
   SETUP_WARNING,
   SIGNIN_UNVERIFIED,
   SIGNIN_WHO,
-  WAITING_AFTER_RELOAD,
+  ADDRESS_NOT_REGISTERED,
+  NOT_HTTPS_NOTICE,
+  OPEN_SIGNIN_LINK,
+  PUBLISH_SECONDS,
+  SIGNIN_WAITING,
+  originAllowsMicrosoftSignin,
+  publishSecondsLeft,
+  publishingLine,
   checkText,
-  codeLine,
   connectedText,
   dateParts,
   expiryOf,
@@ -246,7 +252,7 @@ const setupSteps = (...states) =>
 
 /** Everything a view shows, as one string: what a person reads and the buttons they can press. */
 const shown = (view) =>
-  [view.title, view.status, view.code?.text, view.code?.linkText, view.code?.copyText, ...view.steps.map((s) => `${s.label}: ${s.mark}`), ...view.buttons.map((b) => `[${b.label}]`)]
+  [view.title, view.status, ...view.steps.map((s) => `${s.label}: ${s.mark}`), ...view.buttons.map((b) => `[${b.label}]`)]
     .filter(Boolean)
     .join('\n');
 
@@ -258,13 +264,7 @@ test('minutes_left_rounds_down_and_stops_at_zero', () => {
   assert.equal(minutesLeft('nonsense', T0), 0);
 });
 
-test('code_line_names_code_organisation_and_minutes', () => {
-  assert.equal(
-    codeLine('ABCD-EFGH', 'contoso', 14),
-    'Open microsoft.com/devicelogin, enter the code ABCD-EFGH and sign in as an administrator of contoso. The code works for 14 more minutes.',
-  );
-  assert.match(codeLine('ABCD-EFGH', 'contoso', 1), /works for 1 more minute\.$/);
-  assert.match(codeLine('ABCD-EFGH', 'contoso', 0), /works for less than a minute\.$/);
+test('organisation_of_an_address', () => {
   assert.equal(organisationOf('https://contoso.sharepoint.com/sites/team'), 'contoso');
   assert.equal(organisationOf('Contoso.SharePoint.com'), 'contoso');
   assert.equal(organisationOf('contoso'), 'contoso');
@@ -411,31 +411,17 @@ test('the_who_and_unverified_sentences_are_the_design_text', () => {
   assert.equal(GRANT_WHO, 'You sign in as a SharePoint Administrator who is a member of the site.');
 });
 
-test('a_waiting_run_with_the_code_shows_code_link_copy_and_cancel', () => {
-  const code = { userCode: 'ABCD-EFGH', verificationUri: 'https://login.microsoftonline.com/common/oauth2/deviceauth', expiresAt: T0 + 14 * 60000 + 30000 };
-  const view = signinView({ purpose: 'setup', state: 'waiting', steps: setupSteps('current') }, { code, now: T0, organisation: 'contoso' });
+test('a_waiting_run_says_to_sign_in_in_the_other_tab_and_shows_no_code', () => {
+  const view = signinView({ purpose: 'setup', state: 'waiting', steps: setupSteps('current'), message: SIGNIN_WAITING }, { now: T0, organisation: 'contoso' });
   assert.equal(view.kind, 'waiting');
-  assert.equal(view.focus, 'code');
-  assert.equal(view.code.text, 'ABCD-EFGH');
-  assert.equal(view.code.uri, code.verificationUri);
+  assert.equal(view.focus, 'status');
+  assert.equal(view.code, undefined);
   const text = shown(view);
-  assert.ok(text.includes('The code works for 14 more minutes.'));
-  assert.ok(text.includes('Open microsoft.com/devicelogin'));
-  assert.ok(text.includes('Copy code'));
-  assert.ok(text.includes('[Cancel]'));
-});
-
-test('waiting_after_reload_says_cancel_and_start_again', () => {
-  // A reloaded page has the run's answer and no code: the server never sends the code twice.
-  const run = { purpose: 'setup', state: 'waiting', step: 'signed_in', steps: setupSteps('current'), message: WAITING_AFTER_RELOAD, check_pending: false };
-  const view = signinView(run, { code: null, now: T0, organisation: 'contoso' });
-  const text = shown(view);
-  assert.ok(text.includes('A sign-in is waiting. Cancel it and start again to see a new code.'));
+  assert.equal(view.status, 'Waiting for you to sign in to Microsoft in the other tab.');
+  assert.ok(!/devicelogin|Copy code/.test(text), 'no device code parts');
   assert.deepEqual(view.buttons, [{ action: 'cancel', label: 'Cancel' }]);
-  assert.equal(view.code, null);
-  assert.ok(!/[A-Z]{4}-[A-Z]{4}/.test(text), 'no code is shown');
-  // The same when the server's own wording is missing.
-  assert.ok(shown(signinView({ purpose: 'setup', state: 'waiting' }, {})).includes('Cancel it and start again'));
+  // The same sentence when the run carries no wording of its own (just after the start).
+  assert.equal(signinView({ purpose: 'setup', state: 'waiting' }, {}).status, SIGNIN_WAITING);
 });
 
 test('working_shows_the_steps_the_server_sentence_and_cancel', () => {
@@ -487,7 +473,8 @@ test('sharing_page_has_the_signin_parts', () => {
   assert.doesNotMatch(html, /<details id="m365-manual"[^>]*\bopen\b/);
   assert.match(html, /<details id="m365-grant-manual">\s*<summary>Or grant it by hand in Graph Explorer<\/summary>/);
   assert.match(html, /target="_blank" rel="noopener"/);
-  assert.match(html, /Copy code<\/button>/);
+  assert.doesNotMatch(html, /Copy code|devicelogin|signin-code/);
+  assert.match(html, /id="m365-signin-open"[^>]*rel="noopener"[^>]*>Open the Microsoft sign-in</);
   const js = read('sharing.js');
   // The code is held in memory only.
   assert.doesNotMatch(js, /(localStorage|sessionStorage|indexedDB)[^\n]*(code|signin)/i);
@@ -564,9 +551,54 @@ test('a_replaced_setup_command_says_so_and_stops_polling', () => {
 });
 
 test('the_pending_start_note_and_the_buttons_that_wait_for_their_post', () => {
-  assert.equal(SIGNIN_START_PENDING, 'Starting the sign-in. With a new ShareCraft Setup this can take a minute.');
+  assert.equal(SIGNIN_START_PENDING, 'Starting the sign-in.');
   const js = read('sharing.js');
-  assert.match(js, /start\.disabled = true;\s*showStartPending\(\)/);
+  assert.match(js, /signinBusy = true;\s*syncSigninButtons\(\);\s*showStartPending\(\)/);
   assert.match(js, /for \(const button of buttons\) button\.disabled = true;/);
   assert.match(js, /arrangeSignin\(\);/);
+});
+
+test('the_page_origin_is_one_microsoft_can_return_to', () => {
+  assert.equal(originAllowsMicrosoftSignin('https://share.example.com'), true);
+  assert.equal(originAllowsMicrosoftSignin('http://localhost:8788'), true);
+  assert.equal(originAllowsMicrosoftSignin('http://127.0.0.1:8788'), true);
+  assert.equal(originAllowsMicrosoftSignin('http://192.168.1.20:8788'), false);
+  assert.equal(originAllowsMicrosoftSignin('http://share.example.com'), false);
+  assert.equal(originAllowsMicrosoftSignin('http://localhost.evil.example'), false);
+  assert.equal(originAllowsMicrosoftSignin('nonsense'), false);
+  assert.equal(originAllowsMicrosoftSignin(''), false);
+  assert.equal(NOT_HTTPS_NOTICE, 'Microsoft only sends sign-ins back to https addresses or to this computer. Open ShareCraft at its https address to use these, or set it up by hand below.');
+  assert.equal(microsoftErrorText('origin_not_https', {}), NOT_HTTPS_NOTICE);
+});
+
+test('a_new_setup_client_counts_down_90_seconds_from_its_registration', () => {
+  const at = '2026-11-30T10:00:00Z';
+  const start = Date.parse(at);
+  assert.equal(PUBLISH_SECONDS, 90);
+  assert.equal(publishSecondsLeft(at, start), 90);
+  assert.equal(publishSecondsLeft(at, start + 1000), 89);
+  assert.equal(publishSecondsLeft(at, start + 89500), 1);
+  assert.equal(publishSecondsLeft(at, start + 90000), 0);
+  assert.equal(publishSecondsLeft(at, start + 3600000), 0);
+  assert.equal(publishSecondsLeft(null, start), 0);
+  assert.equal(publishSecondsLeft('nonsense', start), 0);
+  assert.equal(publishingLine(42), 'Microsoft is publishing ShareCraft Setup. Set up with Microsoft is ready in 42 seconds.');
+  assert.equal(publishingLine(1), 'Microsoft is publishing ShareCraft Setup. Set up with Microsoft is ready in 1 second.');
+});
+
+test('an_unregistered_address_shows_its_sentence_and_the_tab_is_handled_in_the_click', () => {
+  assert.equal(ADDRESS_NOT_REGISTERED, 'ShareCraft Setup does not know this address yet. Make a new setup command from this address.');
+  assert.equal(microsoftErrorText('address_not_registered', {}), ADDRESS_NOT_REGISTERED);
+  assert.equal(OPEN_SIGNIN_LINK, 'Open the Microsoft sign-in');
+  const js = read('sharing.js');
+  const html = read('sharing.html');
+  assert.match(html, /id="m365-command-unregistered"/);
+  // Every start sends the origin; the blank tab opens before the first await and is closed when the start fails.
+  assert.match(js, /\{ \.\.\.body, origin: location\.origin \}/);
+  assert.match(js, /window\.open\('', '_blank'\)/);
+  assert.equal((js.match(/const tab = openSigninTab\(\);/g) ?? []).length, 4);
+  assert.match(js, /if \(!result\.ok\) \{\s*closeSigninTab\(tab\);/);
+  assert.match(js, /tab\.location\.href = url/);
+  assert.doesNotMatch(js, /postMessage|window\.opener|addEventListener\('message'/);
+  assert.doesNotMatch(js, /innerHTML/);
 });

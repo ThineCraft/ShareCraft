@@ -53,6 +53,11 @@ import {
   signinView,
   SETUP_COMMAND_INTRO,
   SIGNIN_START_PENDING,
+  NOT_HTTPS_NOTICE,
+  OPEN_SIGNIN_LINK,
+  originAllowsMicrosoftSignin,
+  publishingLine,
+  publishSecondsLeft,
   SETUP_ONE_LINE_NOTE,
   SETUP_POLICY_NOTE,
   SETUP_SAVED_LINES,
@@ -89,12 +94,14 @@ let sharesAnswer = null; // the file-share settings as the server last answered 
 let m365Answer = null; // the Microsoft 365 tenants and approved libraries as the server last answered them
 let m365Editing = null; // the tenant whose secret is being replaced, or null when adding
 let m365Grant = null; // what "Check" under the grant request asks again
-// The sign-in run this page shows. The code from the start answer lives here, in memory only: it is
-// never stored, and a reloaded page never has it.
-let signinRun = null; // {id, purpose, organisation, code: {userCode, verificationUri, expiresAt} | null}
+// The sign-in run this page shows. Nothing secret is kept: the address of the Microsoft sign-in is
+// shown only as a link when the browser refused the tab, and is never stored.
+let signinRun = null; // {id, purpose, organisation, openUrl: string | null}
 let signinLast = null; // the last status answer for that run
 let signinTimer = null; // the next poll
-let signinClock = null; // the tick that keeps "works for N more minutes" right
+let signinClock = null; // unused since the device code went; kept so that stopPolling stays simple
+let signinBusy = false; // a start is being answered, or a run is waiting or working
+let publishTimer = null; // the one-second tick of the ShareCraft Setup publishing countdown
 let signinShown = null; // the kind of panel on show, so that focus moves only when it changes
 let signinDismissed = null; // a finished run the administrator closed
 let signinPolling = false; // whether a run is being followed (the timers rest while the page is hidden)
@@ -113,6 +120,12 @@ let cmdPolling = false; // whether it is being followed (the timers rest while t
 const PANEL_HOSTS = { setup: 'm365-setup-panel-host', renew: 'm365-renew-panel-host', grant: 'm365-grant-panel-host' };
 const SIGNIN_POLL_MS = 3000;
 const SIGNIN_TICK_MS = 15000;
+
+// Whether Microsoft can send a sign-in back to this page (D121), and the wait for a new ShareCraft Setup (D122).
+const ORIGIN_OK = originAllowsMicrosoftSignin(location.origin);
+
+/** Seconds until a brand-new ShareCraft Setup is published at Microsoft (D122); 0 when there is nothing to wait for. */
+const publishLeft = () => publishSecondsLeft(m365Answer?.setup_client?.registered_at ?? null);
 const MIB = 1024 * 1024;
 
 /** The sentence for each reason the server gives for an endpoint, in plain words. */
@@ -907,7 +920,9 @@ $('m365-tenants').addEventListener('click', async (event) => {
   if (!tenant) return;
   noteIn('m365-msg', '');
   if (button.dataset.action === 'renew') {
-    return startSignin({ purpose: 'renew', tenant: tenant.id }, organisationOf(tenant.host));
+    if (!ORIGIN_OK) return;
+    const tab = openSigninTab(); // inside the click, before any await
+    return startSignin({ purpose: 'renew', tenant: tenant.id }, organisationOf(tenant.host), tab);
   }
   if (button.dataset.action === 'check-again') {
     const checked = await api('POST', `/settings/microsoft365/tenants/${encodeURIComponent(tenant.id)}/check`);
@@ -1058,22 +1073,56 @@ function arrangeSignin() {
   }
 }
 
+/** Every button that starts a sign-in or a setup command: off for an address Microsoft cannot return to, off while a run is going. */
+function syncSigninButtons() {
+  const left = publishLeft();
+  $('m365-signin-start').disabled = !ORIGIN_OK || left > 0 || signinBusy;
+  $('m365-grant-start').disabled = !ORIGIN_OK || signinBusy;
+  for (const id of ['m365-command-make', 'm365-command-again']) $(id).disabled = !ORIGIN_OK;
+  for (const button of document.querySelectorAll('#m365-tenants button[data-action="renew"]')) button.disabled = !ORIGIN_OK || signinBusy;
+  for (const id of ['m365-signin-notice', 'm365-command-notice', 'm365-grant-notice']) {
+    $(id).hidden = ORIGIN_OK;
+    $(id).textContent = ORIGIN_OK ? '' : NOT_HTTPS_NOTICE;
+  }
+  const line = $('m365-signin-publishing');
+  line.hidden = left <= 0;
+  line.textContent = left > 0 ? publishingLine(left) : '';
+}
+
+/** Runs the publishing countdown once a second until it is over, then lets the button go. */
+function tickPublishing() {
+  clearInterval(publishTimer);
+  publishTimer = null;
+  syncSigninButtons();
+  if (publishLeft() > 0) publishTimer = setInterval(() => {
+    syncSigninButtons();
+    if (publishLeft() <= 0) {
+      clearInterval(publishTimer);
+      publishTimer = null;
+    }
+  }, 1000);
+}
+
 function showSigninCard() {
   const available = signinAvailable();
   $('m365-signin-card').hidden = !available;
-  if (!available) return;
-  $('m365-signin-who').textContent = SIGNIN_WHO;
-  $('m365-signin-unverified').textContent = SIGNIN_UNVERIFIED;
+  if (available) {
+    $('m365-signin-who').textContent = SIGNIN_WHO;
+    $('m365-signin-unverified').textContent = SIGNIN_UNVERIFIED;
+  }
+  tickPublishing();
 }
 
 /** Draws the panel for a status answer. Focus moves only when the kind of panel changes. */
 function renderSignin(run, quiet = false) {
-  const view = signinView(run, { code: signinRun?.code ?? null, now: Date.now(), organisation: signinRun?.organisation ?? '' });
+  const view = signinView(run, { organisation: signinRun?.organisation ?? '' });
   const panel = $('m365-signin-panel');
   if (view === null) {
     panel.hidden = true;
     signinShown = null;
-    $('m365-signin-start').disabled = false;
+    signinBusy = false;
+    $('m365-signin-opener').hidden = true;
+    syncSigninButtons();
     return;
   }
   const host = $(PANEL_HOSTS[run.purpose] ?? PANEL_HOSTS.setup);
@@ -1085,18 +1134,13 @@ function renderSignin(run, quiet = false) {
   // Progress is a status; a stopped run's sentence is an alert.
   statusLine.setAttribute('role', view.ok ? 'status' : 'alert');
   if (statusLine.textContent !== view.status) statusLine.textContent = view.status;
-  $('m365-signin-codebox').hidden = view.code === null;
-  if (view.code) {
-    $('m365-signin-code').textContent = view.code.text;
+  // The link is only for a browser that refused the tab, and only while the run waits for the sign-in.
+  const opener = $('m365-signin-opener');
+  opener.hidden = !(signinRun?.openUrl && view.kind === 'waiting');
+  if (!opener.hidden) {
     const link = $('m365-signin-open');
-    try {
-      const uri = new URL(view.code.uri);
-      if (uri.protocol === 'https:' || uri.hostname === 'localhost' || uri.hostname === '127.0.0.1') link.href = uri.href;
-    } catch {
-      // Keep the address the page ships with.
-    }
-    link.textContent = view.code.linkText;
-    $('m365-signin-copy').textContent = view.code.copyText;
+    link.href = signinRun.openUrl;
+    link.textContent = OPEN_SIGNIN_LINK;
   }
   const steps = $('m365-signin-steps');
   steps.hidden = view.steps.length === 0;
@@ -1114,7 +1158,8 @@ function renderSignin(run, quiet = false) {
     );
   }
   const active = view.kind === 'waiting' || view.kind === 'working';
-  $('m365-signin-start').disabled = active;
+  signinBusy = active;
+  syncSigninButtons();
   if (view.openManual) {
     const manual = $('m365-manual');
     if (manual && 'open' in manual) manual.open = true;
@@ -1122,8 +1167,7 @@ function renderSignin(run, quiet = false) {
   if (view.kind !== signinShown) {
     const before = signinShown;
     signinShown = view.kind;
-    if (!quiet && view.focus === 'code') $('m365-signin-code').focus();
-    else if (!quiet && (view.focus === 'status' || (before === 'waiting' && view.kind === 'working'))) statusLine.focus();
+    if (!quiet && (view.focus === 'status' || (before === 'waiting' && view.kind === 'working'))) statusLine.focus();
   }
 }
 
@@ -1146,9 +1190,7 @@ function armPolling(delay) {
   signinClock = null;
   if (!signinPolling || document.hidden) return;
   signinTimer = setTimeout(pollSignin, delay);
-  signinClock = setInterval(() => {
-    if (signinRun?.code && signinLast?.state === 'waiting') renderSignin(signinLast, true);
-  }, SIGNIN_TICK_MS);
+
 }
 
 function beginPolling() {
@@ -1212,10 +1254,10 @@ async function pollSignin() {
   await finishSignin(result.data);
 }
 
-/** The run has ended: the code is let go, and the tables show what it did. */
+/** The run has ended: the link is let go, and the tables show what it did. */
 async function finishSignin(run) {
   stopPolling();
-  if (signinRun) signinRun.code = null;
+  if (signinRun) signinRun.openUrl = null;
   if (run === null) {
     renderSignin(null);
     return;
@@ -1225,29 +1267,78 @@ async function finishSignin(run) {
   renderSignin(run, true);
 }
 
-/** Starts a run and shows its code. The code is kept in this page's memory only. */
-async function startSignin(body, organisation) {
+/**
+ * Opens the blank tab the Microsoft sign-in will use. It must run inside the click itself, before any
+ * await, so that pop-up blockers allow it (D123). Null when the browser refused it.
+ */
+function openSigninTab() {
+  try {
+    return window.open('', '_blank');
+  } catch {
+    return null;
+  }
+}
+
+/** A sign-in address the page will follow: https, or this computer. */
+function safeSigninUrl(text) {
+  try {
+    const url = new URL(text);
+    if (url.protocol === 'https:' || url.hostname === 'localhost' || url.hostname === '127.0.0.1') return url.href;
+  } catch {
+    // Not an address.
+  }
+  return null;
+}
+
+/** Closes the blank tab of a start that did not begin a sign-in. */
+function closeSigninTab(tab) {
+  try {
+    tab?.close();
+  } catch {
+    // Already gone.
+  }
+}
+
+/**
+ * Starts a run, sends the tab opened in the click to Microsoft, and follows the run. 	ab is that
+ * blank tab, or null when the browser refused it: the link "Open the Microsoft sign-in" shows then.
+ */
+async function startSignin(body, organisation, tab = null) {
   noteIn('m365-msg', '');
-  const result = await api('POST', '/settings/microsoft365/signins', body);
+  $('m365-command-unregistered').hidden = true;
+  const result = await api('POST', '/settings/microsoft365/signins', { ...body, origin: location.origin });
   if (!result.ok) {
+    closeSigninTab(tab);
+    if (result.error === 'address_not_registered') {
+      const note = $('m365-command-unregistered');
+      note.textContent = ADDRESS_NOT_REGISTERED;
+      note.hidden = false;
+    }
     noteIn('m365-msg', signinStartErrorText(result.error, result.data) || messageFor(result.error));
     return $('m365-msg').focus();
   }
   const answer = result.data;
+  const url = safeSigninUrl(answer.authorize_url);
+  let openUrl = null;
+  if (url === null) closeSigninTab(tab);
+  else if (tab && !tab.closed) {
+    try {
+      tab.opener = null;
+      tab.location.href = url;
+    } catch {
+      openUrl = url;
+    }
+  } else {
+    openUrl = url;
+  }
   stopPolling();
   signinDismissed = null;
-  signinRun = {
-    id: answer.run,
-    purpose: body.purpose,
-    organisation,
-    code: { userCode: answer.user_code, verificationUri: answer.verification_uri, expiresAt: answer.expires_at },
-  };
+  signinRun = { id: answer.run, purpose: body.purpose, organisation, openUrl };
   signinLast = { purpose: body.purpose, state: 'waiting', steps: [] };
   signinShown = null;
   renderSignin(signinLast);
   beginPolling();
 }
-
 /** A run the page did not start: one still going after a reload, or one that can be continued. */
 function resumeSignin() {
   if (signinRun) return;
@@ -1256,7 +1347,7 @@ function resumeSignin() {
   const run = active ?? (last && last.can_continue === true && last.run !== signinDismissed ? last : null);
   if (run === null) return;
   const tenant = (m365Answer.tenants ?? []).find((entry) => entry.id === run.connection);
-  signinRun = { id: run.run, purpose: run.purpose, organisation: organisationOf(tenant?.host ?? ''), code: null };
+  signinRun = { id: run.run, purpose: run.purpose, organisation: organisationOf(tenant?.host ?? ''), openUrl: null };
   signinLast = run;
   renderSignin(run, true);
   if (active) beginPolling();
@@ -1274,18 +1365,21 @@ $('m365-signin-form').addEventListener('submit', async (event) => {
   const library = $('m365-signin-library').value.trim();
   if (name) body.name = name;
   if (library) body.library = library;
-  const start = $('m365-signin-start');
-  start.disabled = true;
+  if (!ORIGIN_OK) return;
+  const tab = openSigninTab(); // inside the click, before any await
+  signinBusy = true;
+  syncSigninButtons();
   showStartPending();
   try {
-    await startSignin(body, organisationOf(address));
+    await startSignin(body, organisationOf(address), tab);
   } finally {
     // Any answer ends the wait; renderSignin draws the run if one began, else the note goes.
     if (signinRun) renderSignin(signinLast, true);
     else {
       $('m365-signin-panel').hidden = true;
       signinShown = null;
-      start.disabled = false;
+      signinBusy = false;
+      syncSigninButtons();
     }
   }
 });
@@ -1301,32 +1395,12 @@ function showStartPending() {
   line.classList.add('ok');
   line.setAttribute('role', 'status');
   line.textContent = SIGNIN_START_PENDING;
-  $('m365-signin-codebox').hidden = true;
+  $('m365-signin-opener').hidden = true;
   $('m365-signin-steps').hidden = true;
   $('m365-signin-actions').replaceChildren();
   $('m365-signin-actions').dataset.key = '';
   signinShown = 'pending';
 }
-
-$('m365-signin-copy').addEventListener('click', async () => {
-  const text = signinRun?.code?.userCode;
-  if (!text) return;
-  const button = $('m365-signin-copy');
-  try {
-    await navigator.clipboard.writeText(text);
-    button.textContent = 'Copied';
-    setTimeout(() => {
-      button.textContent = 'Copy code';
-    }, 2000);
-  } catch {
-    // No clipboard: the code is selected so that it can be copied by hand.
-    const range = document.createRange();
-    range.selectNodeContents($('m365-signin-code'));
-    const selection = getSelection();
-    selection?.removeAllRanges();
-    selection?.addRange(range);
-  }
-});
 
 $('m365-signin-actions').addEventListener('click', async (event) => {
   const button = event.target.closest('button[data-action]');
@@ -1341,12 +1415,14 @@ $('m365-signin-actions').addEventListener('click', async (event) => {
     // Any poll in flight is ignored: pollSignin takes a new number.
     clearTimeout(signinTimer);
     signinPolling = true;
-    signinRun.code = null;
+    signinRun.openUrl = null;
     return pollSignin();
   }
   if (action === 'continue') {
+    if (!ORIGIN_OK) return;
     const from = signinLast?.run ?? signinRun.id;
-    return startSignin({ purpose: 'setup', continue: from }, signinRun.organisation);
+    const tab = openSigninTab(); // inside the click, before any await
+    return startSignin({ purpose: 'setup', continue: from }, signinRun.organisation, tab);
   }
   // "Start again" and "Close": the panel goes, and the starting control takes the focus.
   const purpose = signinRun.purpose;
@@ -1359,7 +1435,7 @@ $('m365-signin-actions').addEventListener('click', async (event) => {
 });
 
 // ---- Microsoft 365: the one-line setup command ----
-// The code is kept in this page's memory only and is never put in the page's address.
+// The command's code is kept in this page's memory only and is never put in the page's address.
 
 
 function showCommandCard() {
@@ -1483,13 +1559,15 @@ document.addEventListener('visibilitychange', () => {
 
 async function makeCommand() {
   noteIn('m365-command-msg', '');
+  $('m365-command-unregistered').hidden = true;
+  if (!ORIGIN_OK) return;
   const buttons = [$('m365-command-make'), $('m365-command-again')];
   for (const button of buttons) button.disabled = true;
   let result;
   try {
     result = await api('POST', '/settings/microsoft365/setup-commands', { origin: location.origin });
   } finally {
-    for (const button of buttons) button.disabled = false;
+    syncSigninButtons();
   }
   if (!result.ok) {
     noteIn('m365-command-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
@@ -1541,8 +1619,10 @@ $('m365-grant-start').addEventListener('click', async () => {
   const tenant = library?.tenant ?? m365Grant.tenant;
   const address = library?.address ?? m365Grant.address;
   if (!tenant || !address) return noteIn('m365-approve-msg', 'This could not be done. Try again in a moment.');
+  if (!ORIGIN_OK) return;
+  const tab = openSigninTab(); // inside the click, before any await
   const host = m365Answer.tenants.find((entry) => entry.id === tenant)?.host ?? address;
-  await startSignin({ purpose: 'grant', tenant, address }, organisationOf(host));
+  await startSignin({ purpose: 'grant', tenant, address }, organisationOf(host), tab);
 });
 
 $('scan-existing').addEventListener('click', async () => {

@@ -251,6 +251,8 @@
    <h3 id="m365-signin-heading">Set up with Microsoft</h3>
    <p class="meta" id="m365-signin-who"></p>
    <p class="meta" id="m365-signin-unverified"></p>
+   <p class="msg" id="m365-signin-notice" role="alert" hidden></p>
+   <p class="meta" id="m365-signin-publishing" hidden></p>
    <form id="m365-signin-form" class="stack" aria-labelledby="m365-signin-heading" autocomplete="off">
     <div class="field">
      <label for="m365-signin-address">SharePoint address</label>
@@ -276,10 +278,12 @@
    <h3 id="m365-command-heading">Set up with Microsoft</h3>
    <p class="meta" id="m365-command-intro"></p>
    <p class="meta" id="m365-command-client" hidden></p>
+   <p class="msg" id="m365-command-notice" role="alert" hidden></p>
    <div class="row">
     <button type="button" id="m365-command-make">Create setup command</button>
     <button type="button" id="m365-command-again" class="ghost" hidden>Make a new setup client</button>
    </div>
+   <p class="msg" id="m365-command-unregistered" role="alert" hidden></p>
    <section id="m365-command-panel" aria-labelledby="m365-command-title" hidden>
     <h4 id="m365-command-title">Setup command</h4>
     <div id="m365-command-lines">
@@ -303,13 +307,7 @@
    <section id="m365-signin-panel" aria-labelledby="m365-signin-title" hidden>
     <h4 id="m365-signin-title"></h4>
     <p id="m365-signin-status" role="status" class="msg ok" tabindex="-1"></p>
-    <div id="m365-signin-codebox" hidden>
-     <p class="signin-code" id="m365-signin-code" tabindex="-1"></p>
-     <div class="row">
-      <button type="button" id="m365-signin-copy" class="plain">Copy code</button>
-      <a class="button plain" id="m365-signin-open" href="https://microsoft.com/devicelogin" target="_blank" rel="noopener">Open microsoft.com/devicelogin</a>
-     </div>
-    </div>
+    <p id="m365-signin-opener" hidden><a class="button plain" id="m365-signin-open" href="#" target="_blank" rel="noopener">Open the Microsoft sign-in</a></p>
     <ol id="m365-signin-steps" class="list" hidden></ol>
     <div class="row" id="m365-signin-actions"></div>
    </section>
@@ -406,6 +404,7 @@
    <h4 id="m365-grant-heading">Grant ShareCraft access to the site</h4>
    <div id="m365-grant-signin" hidden>
     <p class="meta" id="m365-grant-who"></p>
+    <p class="msg" id="m365-grant-notice" role="alert" hidden></p>
     <div class="row">
      <button type="button" id="m365-grant-start">Grant access</button>
     </div>
