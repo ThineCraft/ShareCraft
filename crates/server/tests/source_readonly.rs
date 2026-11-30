@@ -362,14 +362,6 @@ const ROUTES: &[(&str, Decision)] = &[
     ("GET /api/s3/endpoints", Read),
     ("GET /api/sharepoint/libraries", Read),
     ("PUT /api/settings/s3", Allowed("organisation settings")),
-    (
-        "PUT /api/settings/shares/logins/{server}",
-        Allowed("organisation settings"),
-    ),
-    (
-        "DELETE /api/settings/shares/logins/{server}",
-        Allowed("organisation settings"),
-    ),
     ("GET /api/settings/microsoft365", Read),
     (
         "PUT /api/settings/microsoft365/tenants/{id}",
