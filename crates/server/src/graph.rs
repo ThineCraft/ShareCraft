@@ -584,6 +584,18 @@ impl Graph {
         self.library(drive_id).await.map(|(info, _)| info)
     }
 
+    /// The bytes the library holds as its quota says (`quota.used`); `None` when Graph does not
+    /// say. Nothing is listed yet when a library is first connected, so this stands for its size.
+    ///
+    /// # Errors
+    /// As any request.
+    pub async fn drive_used(&self, drive_id: &str) -> Result<Option<u64>, GraphError> {
+        let mut url = self.api(&["drives", drive_id])?;
+        url.set_query(Some("$select=id,quota"));
+        let value = self.get_json(url).await?;
+        Ok(value.pointer("/quota/used").and_then(Value::as_u64))
+    }
+
     /// The library and, when Graph gives it, its site key `host,siteId,webId`.
     async fn library(&self, drive_id: &str) -> Result<(DriveInfo, Option<String>), GraphError> {
         let mut url = self.api(&["drives", drive_id])?;

@@ -491,6 +491,21 @@ export function readWriteAdminOnlyText() {
   return 'Only an administrator can make a library read and write.';
 }
 
+/**
+ * The modes offered when connecting a SharePoint library: "Read and write" only to
+ * administrators, who alone may ask for it; everyone else connects read-only.
+ */
+export function sharePointWriteChoice(isAdmin) {
+  const choices = [{ value: 'read_only', label: 'Read only' }];
+  if (isAdmin === true) choices.push({ value: 'read_write', label: 'Read and write' });
+  return choices;
+}
+
+/** What is said after a switch to read and write when the write check left a file behind, else ''. */
+export function writeCheckText(data) {
+  return data?.write_check === 'recycle_bin' ? "The check left one file in SharePoint's recycle bin." : '';
+}
+
 const WRITE_TEXTS = {
   s3_not_writable:
     'That access key can read the bucket but is not allowed to write to it. Use a key that may write, or connect read-only.',
@@ -562,6 +577,19 @@ export function sourceWriteErrorText(code, data) {
   if (code === 'source_file_too_large') return message || sourceFileTooLargeText(Number(data?.limit));
   if (code === 'source_write_blocked') return sourceWriteBlockedText();
   if (code === 'read_write_admin_only') return readWriteAdminOnlyText();
+  if (code === 'sharepoint_library_strict') {
+    return message || 'This library has a setting that leaves saved files unpublished, so ShareCraft can only read it.';
+  }
+  if (code === 'sharepoint_write_check_failed') {
+    return message || 'ShareCraft could not write to this library, so it can only read it.';
+  }
+  if (code === 'not_enough_disk') {
+    if (message) return message;
+    const needed = Number(data?.needed);
+    const free = Number(data?.free);
+    if (!Number.isFinite(needed) || !Number.isFinite(free)) return 'This server does not have enough free disk for this library.';
+    return `This server needs ${needed.toLocaleString('en-GB')} bytes of free disk to hold this library and has ${free.toLocaleString('en-GB')}.`;
+  }
   return Object.hasOwn(WRITE_TEXTS, code) ? WRITE_TEXTS[code] : '';
 }
 
@@ -570,7 +598,7 @@ export function sourceWriteErrorText(code, data) {
  * write (a blocked one is tried again the same way); owners switch a writable library back.
  */
 export function modeSwitchText(source, isAdmin) {
-  if (source?.kind !== 's3') return null;
+  if (source?.kind !== 's3' && source?.kind !== 'sharepoint') return null;
   if (source.mode === 'read_write') {
     if (source.write_state === 'blocked' && isAdmin) return { to: 'read_write', label: 'Try again' };
     return { to: 'read_only', label: 'Switch to read-only' };

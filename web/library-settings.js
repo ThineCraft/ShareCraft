@@ -40,6 +40,7 @@ import {
   sourceSummary,
   sourceWriteErrorText,
   webhookInstructions,
+  writeCheckText,
   writeCountsText,
 } from './source-panel.js';
 import { RESTRICTED_NOTE, SOURCE_DISCONNECT, SOURCE_INTRO, sharePointHiddenLines } from './sharepoint.js';
@@ -302,7 +303,9 @@ function showSource() {
   $('share-source').hidden = !share;
   $('sharepoint-source').hidden = !sharePoint;
   $('source-intro').textContent = sharePoint
-    ? SOURCE_INTRO
+    ? source.mode === 'read_write'
+      ? 'This library shows the files in a SharePoint library. Files open from SharePoint when someone asks for them.'
+      : SOURCE_INTRO
     : share
     ? 'This library shows the files in a file share. Files stay on the share and open from it when someone asks for them. In this release the library is read-only.'
     : s3
@@ -505,7 +508,47 @@ function showSharePointSource() {
   $('sharepoint-restricted-box').hidden = !(me.is_admin === true && approved);
   $('sharepoint-restricted').checked = source.show_restricted === true;
   $('sharepoint-restricted-note').textContent = RESTRICTED_NOTE;
+  showSharePointMode();
 }
+
+/** What people can do in the SharePoint library, and the one switch this person may use. */
+function showSharePointMode() {
+  const writable = source.mode === 'read_write';
+  $('sharepoint-mode-text').textContent = writable
+    ? 'Read and write. What people change here is saved to SharePoint.'
+    : 'Read only. Files open from SharePoint but cannot be changed in ShareCraft.';
+  const choice = modeSwitchText(source, me.is_admin === true && source.approved !== false);
+  $('sharepoint-mode-switch').hidden = choice === null;
+  if (choice !== null) {
+    $('sharepoint-mode-switch').textContent = choice.label;
+    $('sharepoint-mode-switch').dataset.to = choice.to;
+  }
+}
+
+$('sharepoint-mode-switch').addEventListener('click', async () => {
+  if (source === null || source.kind !== 'sharepoint') return;
+  const button = $('sharepoint-mode-switch');
+  const to = button.dataset.to;
+  showMessage($('sharepoint-mode-error'), '');
+  showMessage($('sharepoint-mode-status'), '');
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  const result = await api('PATCH', `/libraries/${seg(libraryId)}/source`, { mode: to });
+  button.disabled = false;
+  button.removeAttribute('aria-busy');
+  if (!result.ok) {
+    showMessage($('sharepoint-mode-error'), sourceWriteErrorText(result.error, result.data) || messageFor(result.error));
+    button.focus();
+    return;
+  }
+  source = result.data;
+  showSource();
+  const left = writeCheckText(result.data);
+  const done = to === 'read_write' ? 'This library is now read and write.' : 'This library is now read only.';
+  showMessage($('sharepoint-mode-status'), left ? `${done} ${left}` : done);
+  // The button may be gone now (an owner who is not an administrator cannot switch back): focus stays on the page.
+  (button.hidden ? $('sharepoint-mode-text') : button).focus();
+});
 
 /** Reads the answer again after a change, so the page shows what the server holds. */
 async function readSharePoint() {

@@ -1,4 +1,5 @@
-// Denied, not forbidden: only share_login's Windows sign-in module allows unsafe code.
+// Denied, not forbidden: only share_login's Windows sign-in module and disk's one free-space
+// call allow unsafe code.
 #![deny(unsafe_code)]
 //! The ShareCraft session server: one room per open document, reached over WebSocket, and a
 //! JSON API for signing in.
@@ -15,6 +16,7 @@ mod checkpoint;
 pub mod cli;
 pub mod config;
 pub mod deployment;
+pub mod disk;
 pub mod editors;
 mod events;
 pub mod external;
@@ -51,6 +53,7 @@ pub mod secret_store;
 pub mod secrets;
 pub mod share;
 pub mod share_login;
+mod sharepoint_switch;
 pub mod sites;
 pub mod source;
 pub mod source_sync;
@@ -173,6 +176,9 @@ struct Shared {
     sources: source_sync::Sources,
     /// The write worker's wake and the blocked libraries it probes again.
     writes: source_write::SourceWrites,
+    /// What the free-disk check is told the data folder's disk has, instead of asking it. For
+    /// tests.
+    free_bytes_for_tests: std::sync::Mutex<Option<u64>>,
 }
 
 impl AppState {
@@ -236,6 +242,7 @@ impl AppState {
                 pending_signins: graph_signin::PendingSignins::default(),
                 sources: source_sync::Sources::default(),
                 writes: source_write::SourceWrites::default(),
+                free_bytes_for_tests: std::sync::Mutex::new(None),
             }),
         })
     }

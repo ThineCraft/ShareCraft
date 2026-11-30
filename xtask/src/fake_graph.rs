@@ -1793,6 +1793,16 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) 
                 if selects(req.query(), "sharePointIds") {
                     put(&mut value, "sharePointIds", sharepoint_ids(st, d));
                 }
+                // The bytes of the live files, as the drive's quota says what it holds.
+                if selects(req.query(), "quota") {
+                    let used: usize = d
+                        .items
+                        .values()
+                        .filter(|i| !i.deleted && i.kind == Kind::File)
+                        .map(|i| i.bytes.len())
+                        .sum();
+                    put(&mut value, "quota", json!({ "used": used }));
+                }
                 Response::json(200, &value)
             }
             Err(response) => response,

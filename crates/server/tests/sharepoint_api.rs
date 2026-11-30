@@ -323,7 +323,7 @@ async fn connect_requires_approval() {
 #[tokio::test]
 async fn connect_read_write_is_refused() {
     let env = Env::new().await;
-    for mode in ["read_write", "write", ""] {
+    for mode in ["write", ""] {
         let (status, answer) = env
             .connect_as(
                 &env.manager,
@@ -333,6 +333,16 @@ async fn connect_read_write_is_refused() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{mode}: {answer}");
         assert_eq!(answer["error"], "invalid_request");
     }
+    // Read and write is for administrators: anyone else is refused before anything is asked
+    // (the administrators' side is in sharepoint_switch).
+    let (status, answer) = env
+        .connect_as(
+            &env.manager,
+            json!({ "name": "Writable", "approval": env.approval, "mode": "read_write" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"], "read_write_admin_only");
     assert_eq!(sharepoint_libraries(&env).await, 0);
     // Read-only, said outright, is what every connection is.
     let (status, answer) = env

@@ -54,9 +54,10 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "s
 tower-http = { version = "0.7.1", features = ["fs"] }
 uuid = { version = "1.29.2", features = ["v4"] }
 
-# Signing in to a file server with a stored login (WNetAddConnection2W).
+# Signing in to a file server with a stored login (WNetAddConnection2W), and the free space of
+# the data folder's disk (GetDiskFreeSpaceExW).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_WNet"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_WNet", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 flate2 = "1.1.11"

@@ -561,6 +561,14 @@ pub(crate) enum ApiError {
     S3NotWritable,
     /// 403: only an administrator may make a library read and write.
     ReadWriteAdminOnly,
+    /// 422: the write check could not write to the SharePoint library; the sentence says why
+    /// (the app's grant only reads, or SharePoint refused the check file).
+    SharePointWriteCheckFailed(String),
+    /// 409: the SharePoint library's settings leave a saved file unpublished, so ShareCraft can
+    /// only read it; the sentence says which setting, and what an owner can change.
+    SharePointStrictLibrary(&'static str),
+    /// 507: the data folder's disk has too little room for the library's files and a tenth more.
+    NotEnoughDisk { needed: u64, free: u64 },
     /// 409: the library is kept in step with a source (a GitHub repository), so nothing in it
     /// is created, changed, moved, copied in, deleted or restored here; administrators too.
     /// The answer's `message` says so in words.
@@ -818,6 +826,14 @@ impl ApiError {
             ApiError::SourceWriteBlocked => (StatusCode::CONFLICT, "source_write_blocked"),
             ApiError::S3NotWritable => (StatusCode::UNPROCESSABLE_ENTITY, "s3_not_writable"),
             ApiError::ReadWriteAdminOnly => (StatusCode::FORBIDDEN, "read_write_admin_only"),
+            ApiError::SharePointWriteCheckFailed(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "sharepoint_write_check_failed",
+            ),
+            ApiError::SharePointStrictLibrary(_) => {
+                (StatusCode::CONFLICT, "sharepoint_library_strict")
+            }
+            ApiError::NotEnoughDisk { .. } => (StatusCode::INSUFFICIENT_STORAGE, "not_enough_disk"),
             ApiError::SourceReadOnly => (StatusCode::CONFLICT, "source_read_only"),
             ApiError::SourceUnavailable("offline", _) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable")
@@ -1206,6 +1222,18 @@ impl IntoResponse for ApiError {
             ApiError::ReadWriteAdminOnly => {
                 json!({ "error": code, "message": READ_WRITE_ADMIN_ONLY })
             }
+            ApiError::SharePointWriteCheckFailed(message) => {
+                json!({ "error": code, "message": message })
+            }
+            ApiError::SharePointStrictLibrary(message) => {
+                json!({ "error": code, "message": message })
+            }
+            ApiError::NotEnoughDisk { needed, free } => json!({
+                "error": code,
+                "needed": needed,
+                "free": free,
+                "message": crate::sharepoint_switch::not_enough_disk_sentence(needed, free),
+            }),
             ApiError::SourceUnavailable(reason, kind) => json!({
                 "error": code,
                 "reason": reason,

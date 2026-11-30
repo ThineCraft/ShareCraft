@@ -28,6 +28,8 @@ import {
   sourceWriteBlockedText,
   readWriteAdminOnlyText,
   sourceWriteErrorText,
+  sharePointWriteChoice,
+  writeCheckText,
   mayResolve,
   leftBehindText,
   moveStaysInLibrary,
@@ -455,6 +457,43 @@ test('modeSwitchText offers only the switch the person may make', () => {
   assert.deepEqual(modeSwitchText({ ...rw, write_state: 'blocked' }, false), { to: 'read_only', label: 'Switch to read-only' });
   assert.equal(modeSwitchText({ kind: 'github', state: 'ok' }, true), null);
   assert.equal(modeSwitchText(null, true), null);
+});
+
+test('sharePointWriteChoice shows "Read and write" only to administrators', () => {
+  assert.deepEqual(sharePointWriteChoice(true), [
+    { value: 'read_only', label: 'Read only' },
+    { value: 'read_write', label: 'Read and write' },
+  ]);
+  for (const notAdmin of [false, undefined, null, 'true']) {
+    assert.deepEqual(sharePointWriteChoice(notAdmin), [{ value: 'read_only', label: 'Read only' }]);
+  }
+});
+
+test('a SharePoint library offers the same mode switch as S3', () => {
+  const ro = { kind: 'sharepoint', mode: 'read_only' };
+  const rw = { kind: 'sharepoint', mode: 'read_write' };
+  assert.deepEqual(modeSwitchText(ro, true), { to: 'read_write', label: 'Switch to read and write' });
+  assert.equal(modeSwitchText(ro, false), null);
+  assert.deepEqual(modeSwitchText(rw, true), { to: 'read_only', label: 'Switch to read-only' });
+  assert.deepEqual(modeSwitchText(rw, false), { to: 'read_only', label: 'Switch to read-only' });
+});
+
+test('the write check and its refusals are worded plainly', () => {
+  assert.equal(writeCheckText({ write_check: 'recycle_bin' }), "The check left one file in SharePoint's recycle bin.");
+  assert.equal(writeCheckText({ write_check: 'clean' }), '');
+  assert.equal(writeCheckText(null), '');
+  const strict = 'This library requires content approval, so ShareCraft can only read it.';
+  assert.equal(sourceWriteErrorText('sharepoint_library_strict', { message: strict }), strict);
+  assert.notEqual(sourceWriteErrorText('sharepoint_library_strict', {}), '');
+  const role = "ShareCraft's app may only read this site. Run Grant access again and choose Read and write.";
+  assert.equal(sourceWriteErrorText('sharepoint_write_check_failed', { message: role }), role);
+  assert.notEqual(sourceWriteErrorText('sharepoint_write_check_failed', {}), '');
+  assert.equal(
+    sourceWriteErrorText('not_enough_disk', { needed: 1100, free: 1000 }),
+    'This server needs 1,100 bytes of free disk to hold this library and has 1,000.',
+  );
+  assert.equal(sourceWriteErrorText('not_enough_disk', { message: 'Ours.' }), 'Ours.');
+  assert.notEqual(sourceWriteErrorText('not_enough_disk', {}), '');
 });
 
 test('overwriteNote shows for conditional no or unknown and for nothing else', () => {

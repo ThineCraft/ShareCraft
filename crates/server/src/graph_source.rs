@@ -431,7 +431,7 @@ enum Place {
 /// is not listed and not counted. Hidden, with everything below them, and counted (files and
 /// packages; a folder is not a file): packages (`packages`; only the package itself is
 /// counted), items SharePoint flagged (`flagged`), unless `show_restricted` items with
-/// permissions of their own (`restricted`), and `~$` lock files (`system`). Paths over 400
+/// permissions of their own (`restricted`), and `~$` lock files and the file the write check makes (`system`). Paths over 400
 /// characters and items over [`MAX_DEPTH`] levels down are hidden as long. Unless
 /// `show_restricted`, a connected folder that has permissions of its own, or is inside a folder
 /// that has, is restricted with everything in it: only the library's top folder's own
@@ -590,7 +590,7 @@ fn own_reason(item: &GraphItem, show_restricted: bool) -> Option<Reason> {
         Some(Reason::Flagged)
     } else if item.own_permissions && !show_restricted {
         Some(Reason::Restricted)
-    } else if item.name.starts_with("~$") {
+    } else if item.name.starts_with("~$") || crate::sharepoint_switch::is_check_file(&item.name) {
         Some(Reason::System)
     } else {
         None
