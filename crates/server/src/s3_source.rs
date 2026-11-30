@@ -245,6 +245,7 @@ pub fn entries_of(
             kind: EntryKind::File,
             sha: object_tag(object.size, object.modified_s, &object.etag, archived),
             size: object.size,
+            remote_id: None,
         });
     }
     let mut entries: Vec<TreeEntry> = folders
@@ -254,6 +255,7 @@ pub fn entries_of(
             kind: EntryKind::Dir,
             sha: String::new(),
             size: 0,
+            remote_id: None,
         })
         .chain(files)
         .collect();
@@ -323,6 +325,8 @@ impl StorageSource for S3Source {
             credit: None,
             hidden: listed.hidden,
             took: listed.took,
+            modified: HashMap::new(),
+            gone: HashSet::new(),
             seen: (),
         })))
     }

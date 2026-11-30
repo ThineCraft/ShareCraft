@@ -243,6 +243,13 @@ pub enum AccessError {
     /// The library is connected to a source already.
     #[error("that library is already connected to a source")]
     SourceExists,
+    /// An organisation-wide list (Microsoft 365 tenants, approved SharePoint libraries) is full:
+    /// the most it takes.
+    #[error("there are already {0} of those")]
+    TooMany(usize),
+    /// The thing is used by another, which must go first.
+    #[error("that is still in use")]
+    InUse,
     /// Another library uses the same or an overlapping file-share location.
     #[error("that file-share location is already in use")]
     ShareLocationInUse,

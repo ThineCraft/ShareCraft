@@ -298,6 +298,17 @@ table.banded th{font-size:var(--text-sm);color:var(--muted);font-weight:600}
 #s3-table{min-width:40rem}
 #s3-table th{white-space:nowrap}
 table.banded tbody tr:nth-child(even){background:var(--band)}
+/* the Microsoft 365 tables keep their columns and scroll inside their .scroll box at phone width:
+   headers and short values never break letter by letter, and an id may only break at its hyphens */
+#m365-tenants-table{min-width:46rem}
+#m365-libraries-table{min-width:34rem}
+#m365-tenants-table thead th,#m365-libraries-table thead th,
+#m365-tenants-table td:nth-child(5),#m365-tenants-table td:nth-child(6) button,#m365-libraries-table td:last-child button{white-space:nowrap}
+#m365-tenants-table th,#m365-tenants-table td,#m365-libraries-table th,#m365-libraries-table td{overflow-wrap:break-word}
+#m365-tenants-table .nowrap{white-space:nowrap}
+/* the sign-in panel: one gap between the status, the code, its buttons, the steps and the actions */
+#m365-signin-panel:not([hidden]){display:flex;flex-direction:column;gap:var(--space-3);margin:var(--space-3) 0}
+#m365-signin-panel>*{margin:0}
 .crumbs-line{list-style:none;display:flex;flex-wrap:wrap;gap:2px 0;margin:0 0 var(--space-2);padding:0;font-size:var(--text-sm)}
 .crumbs-line li+li::before{content:"›" / "";margin:0 var(--space-2);color:var(--muted)}
 .crumbs-line [aria-current]{font-weight:600}
@@ -2109,3 +2120,19 @@ html:has(dialog.photo-viewer[open]){overflow:hidden}
  .photo.selected::after{box-shadow:none;outline:3px solid Highlight;outline-offset:-3px}
 }
 dialog p,.msg{overflow-wrap:anywhere}
+
+/* the setup command panel: each command sits in its own box that scrolls inside itself */
+#m365-command-panel:not([hidden]){display:flex;flex-direction:column;gap:var(--space-2);margin:var(--space-3) 0}
+#m365-command-panel>*,#m365-command-lines>*{margin:0}
+#m365-command-lines{display:flex;flex-direction:column;gap:var(--space-2)}
+#m365-command-card .msg:empty{display:none}
+.cmd-row{display:flex;gap:var(--space-2);align-items:flex-start;flex-wrap:wrap}
+.cmd{flex:1 1 16rem;min-width:0;max-width:100%;margin:0;padding:var(--space-2) var(--space-3);border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--sheet);color:var(--text);font:var(--text-sm)/1.6 ui-monospace,'Cascadia Mono',Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto}
+/* organisation settings: four tabs (the .studio-tabs bar scrolls sideways inside itself at phone width) */
+.settings-tabs{margin-top:var(--space-3)}
+.settings-panel:focus-visible{outline:2px solid var(--accent-ink);outline-offset:2px}
+.page .settings-panel h2{font-size:var(--text-xl);line-height:var(--leading-tight);font-weight:700;color:var(--text);margin:0 0 var(--space-3)}
+.page .settings-panel h3{font-size:var(--text-md);font-weight:700;color:var(--text);margin:var(--space-5) 0 var(--space-2)}
+.page .settings-panel>section{margin-top:var(--space-6);padding-top:var(--space-5);border-top:1px solid var(--line)}
+.page .settings-panel>section:first-child{margin-top:0;padding-top:0;border-top:0}
+.page .settings-panel>section:first-child>h3:first-child{margin-top:0}

@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint surfacing design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.08rem;margin:0 0 8px}h4{font-size:.98rem;margin:14px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px 12px;overflow-x:auto;font:13px/1.5 Consolas,Menlo,monospace;margin:0 0 12px}
+pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
+.task{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:14px 16px 6px;margin:20px 0}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+.small{font-size:.9rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>SharePoint surfacing: design and scope</h1>
+<p class="sub">Design, 27 November 2026; decisions accepted by the owner the same day. Branch <code>sharepoint-surfacing</code> in <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, cut from main 2472d85. Companion plan: <a href="2026-11-27-sharepoint-surfacing.html">2026-11-27-sharepoint-surfacing.html</a>. The owner accepted D78 to D86 and all nine answers in section 3 on 27 November 2026. Work starts only after the share-logins SecretStore (Tasks 1 and 2) reaches main. Nothing here is built. Nothing was tried against Microsoft 365; no live call was made.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> A ShareCraft library can be connected to a document library in SharePoint Online. Its folders and files then appear in ShareCraft as ordinary items, as GitHub repositories, file shares and S3 buckets already do (SC-27). Phase 1 is read-only. ShareCraft signs in to Microsoft Graph as an application of the customer's own (app-only), with access only to the sites an administrator granted (<code>Sites.Selected</code>). It learns about changes with delta queries, reads a file's bytes only when someone opens it, scans them and keeps them in the size-bounded cache, and uses no site quota. ShareCraft's permissions decide who sees what. The credential goes through the <code>SecretStore</code> from the share-logins plan, so several front ends can share it from a vault. Most of the Graph code already works in DriveCraft and is ported, not invented.</p>
+</div>
+
+<h2>Contents</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Section</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Intent, goals and non-goals</td></tr>
+<tr><td>2</td><td>Decisions at a glance, D78 to D86 (accepted)</td></tr>
+<tr><td>3</td><td>Decided by the owner (the nine former open questions)</td></tr>
+<tr><td>4</td><td>What DriveCraft has proven, and what ShareCraft takes from it</td></tr>
+<tr><td>5</td><td>Authentication: the app registration and least privilege</td></tr>
+<tr><td>6</td><td>Secrets through the SecretStore</td></tr>
+<tr><td>7</td><td>Admin approval: tenants and libraries</td></tr>
+<tr><td>8</td><td>How a library maps onto ShareCraft</td></tr>
+<tr><td>9</td><td>Change detection: delta, and change notifications later</td></tr>
+<tr><td>10</td><td>Reading files: lazy fetch, cache, limits, throttling</td></tr>
+<tr><td>11</td><td>Permissions</td></tr>
+<tr><td>12</td><td>Metadata, versions, check-out and odd items</td></tr>
+<tr><td>13</td><td>Phase 2: what writes would look like</td></tr>
+<tr><td>14</td><td>Testing without a tenant, and the owner's real check</td></tr>
+<tr><td>15</td><td>Where it sits in the order</td></tr>
+<tr><td>16</td><td>Risks and things not verified</td></tr>
+</tbody>
+</table></div>
+
+<h2>1. Intent, goals and non-goals</h2>
+<p>The owner's direction (27 November 2026): move ShareCraft towards surfacing a SharePoint library, shown inside ShareCraft the way GitHub repositories, file shares and S3 buckets are. The connection is an attribute of a library, not a new library kind (D61). It joins the storage-source seam (D74) as its fifth source.</p>
+<h4>Goals</h4>
+<ul class="band">
+<li>Connect one SharePoint Online document library (a Graph <i>drive</i>), or one folder inside it, to one ShareCraft library.</li>
+<li>Show its folders and files with stable identities. A rename or move in SharePoint keeps the ShareCraft item, its links and its permissions.</li>
+<li>Read bytes only on first open, scan them, keep them in the shared cache, and charge nothing to the site's quota (as D72).</li>
+<li>Use the least privilege Microsoft offers, with no per-machine administrator work on Windows.</li>
+<li>Keep every credential in the <code>SecretStore</code>, so several front ends can share it.</li>
+<li>Be testable end to end without a tenant, against a fake Graph.</li>
+</ul>
+<h4>Non-goals (Phase 1)</h4>
+<ul class="band">
+<li>No writes to SharePoint. Writes are Phase 2 (section 13).</li>
+<li>No migration of content into ShareCraft (that is SC-17).</li>
+<li>No reading or copying of SharePoint permissions into ShareCraft.</li>
+<li>No OneDrive personal drives, Teams chat files or other users' OneDrives. Only document libraries on sites the administrator approved.</li>
+<li>No national clouds (GCC High, DoD, China). Worldwide Microsoft 365 only, as in DriveCraft (<code>site.rs</code> refuses other clouds).</li>
+<li>No Google Drive (the DriveCraft decision of 14 November 2026 stands for ShareCraft too).</li>
+</ul>
+<h4>Anti-goals (a failure even if it works)</h4>
+<ul class="band">
+<li>A ShareCraft user sees a file that the administrator did not intend to expose, because the app can read more than the people can.</li>
+<li>A secret in Git, a log, an event, an error, an API answer or a backup in readable form.</li>
+<li>A vault-specific SDK compiled into the ShareCraft executable.</li>
+<li>A change to the customer's SharePoint permissions made as a side effect of connecting.</li>
+</ul>
+
+<h2>2. Decisions at a glance</h2>
+<p>Rows marked "D" are scope decisions, numbered from D78 (D74 is last on main; the share-logins plan reserves D75 to D77). The owner accepted all of them, with the nine answers in section 3, on 27 November 2026 ("Accept all nine"). They go into scope.html in Task 12.</p>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Point</th><th>Decision (owner, 27 November 2026)</th></tr></thead>
+<tbody>
+<tr><td>D78</td><td>Phase 1 scope</td><td>Read-only surfacing of one SharePoint document library (or a folder in it) per ShareCraft library. Browse, open, preview, download, search names, share links, scan. Content routes answer <code>409 source_read_only</code>. Writes come later on the D65 write path.</td></tr>
+<tr><td>D79</td><td>Sign-in</td><td>App-only (client credentials) with a single-tenant Entra ID app registration that the customer creates in their own tenant. Permission: Microsoft Graph application permission <code>Sites.Selected</code>, with role <code>read</code> granted per site. Not delegated.</td></tr>
+<tr><td>D80</td><td>Credential type</td><td>A client secret in Phase 1. A certificate follows when ShareCraft has a way to sign that needs no new crypto crate (decision 2 in section 3). A managed identity or workload federation is for a later cloud-hosted ShareCraft.</td></tr>
+<tr><td>D81</td><td>Secrets</td><td>The client secret and the webhook <code>clientState</code> are stored only through <code>SecretStore</code>. Access tokens live only in memory, per process. This depends on share-logins Tasks 1 and 2 being merged first.</td></tr>
+<tr><td>D82</td><td>Approval</td><td>An administrator adds a Microsoft 365 tenant (its app registration and secret), then approves document libraries by address. Site managers can connect only approved libraries. ShareCraft talks only to <code>login.microsoftonline.com</code>, <code>graph.microsoft.com</code> and the tenant's own <code>*.sharepoint.com</code> download hosts.</td></tr>
+<tr><td>D83</td><td>Identity</td><td>Each item is known by its Graph <code>driveItem</code> id. <code>source_items</code> gains <code>remote_id</code>, and the sync plan matches by it before path, so renames and moves made in SharePoint keep the ShareCraft item, folders included.</td></tr>
+<tr><td>D84</td><td>Change detection</td><td>Delta queries on the library root, polled (every 2 minutes by default, doubling when quiet, at most 30 minutes). Graph change notifications are an optional hint in Phase 1b, on production only.</td></tr>
+<tr><td>D85</td><td>Content</td><td>External content, as D72: bytes read on first open, SHA-256 computed then, the listed QuickXorHash checked, scanned, kept in the shared cache. No quota is used.</td></tr>
+<tr><td>D86</td><td>Visibility</td><td>ShareCraft permissions decide. SharePoint permissions are not read. Folders and files that have permissions of their own in SharePoint are left out by default, and counted, so that connecting never widens who can see them (decision 4 in section 3).</td></tr>
+<tr><td>-</td><td>Odd items</td><td>OneNote notebooks and other packages, items SharePoint flags as malware, and files over the size limits are hidden and counted by reason. Checked-out files show their last published version and say who has them out.</td></tr>
+<tr><td>-</td><td>Testing</td><td>A fake Graph in <code>xtask/src/fake_graph.rs</code> (token endpoint, drives, sites, delta with paging and 410, item and content with redirects, 429 and 503, subscriptions), started by the server's tests and by <code>cargo xtask fake-graph</code>. One real check on the owner's tenant at the end.</td></tr>
+<tr><td>-</td><td>Code reuse</td><td>Port DriveCraft's Graph code into <code>crates/server</code> (copied with provenance, changed to native TLS and app-only). Do not make a shared crate yet (section 4).</td></tr>
+</tbody>
+</table></div>
+
+<h2>3. Decided by the owner</h2>
+<p>These were nine open questions, each with a recommendation. The owner accepted all nine recommendations on 27 November 2026 ("Accept all nine"). Each item below is now an owner decision of that date; the question and reasoning are kept for the record.</p>
+<ol class="band">
+<li><b>Where SharePoint goes in the source order.</b> D62 says GitHub, file share, S3, then Azure Blob. <i>Decided (owner, 27 November 2026):</i> SharePoint next, before Azure Blob. Microsoft 365 is where most customers' documents already are, and DriveCraft has already proven the Graph side.</li>
+<li><b>Client secret or certificate in Phase 1.</b> Microsoft prefers certificates. A certificate needs ShareCraft to sign a JWT with RSA. The server has no RSA signer today, and D64 keeps <code>ring</code> and <code>rustls</code> out. Options: the <code>rsa</code> crate (it has an open timing advisory, RUSTSEC-2023-0071), or the operating system (CNG through <code>windows-sys</code> on Windows, OpenSSL on Linux), which is two code paths. <i>Decided (owner, 27 November 2026):</i> client secret in Phase 1, with its expiry date recorded and warned about 30 days ahead; certificate through the operating system as a follow-up.</li>
+<li><b>Site-level or library-level grant.</b> <code>Sites.Selected</code> grants the app one whole site. <code>Lists.SelectedOperations.Selected</code> grants one library only. Microsoft's documentation says that granting an app on a list <b>breaks permission inheritance on that list</b>. That changes the customer's SharePoint, which is an anti-goal. <i>Decided (owner, 27 November 2026):</i> <code>Sites.Selected</code> with the <code>read</code> role by default; allow the list-level permission as an option the administrator chooses knowingly, with that warning shown.</li>
+<li><b>Items with their own SharePoint permissions.</b> The app can read everything in a granted site, including folders that only a few people can open in SharePoint. <i>Decided (owner, 27 November 2026):</i> leave such folders and files out by default and count them ("12 folders have their own SharePoint permissions and are not shown"). An administrator can choose to show them for one library. Whether Graph marks them reliably with <code>Sites.Selected</code> must be checked on the owner's tenant (DriveCraft's own scope lists this as unconfirmed).</li>
+<li><b>Change notifications in Phase 1.</b> They need a public HTTPS address. Production has one (share.shawnklewis.com behind Cloudflare); a development PC does not. Delta polling is cheap: an unchanged library costs one small request. <i>Decided (owner, 27 November 2026):</i> Phase 1 polls only. Notifications come in Phase 1b, switched on only where a public address is configured, after checking that Cloudflare lets Microsoft's POSTs through.</li>
+<li><b>Custom SharePoint columns.</b> <i>Decided (owner, 27 November 2026):</i> Phase 1 shows built-in properties only (modified, modified by, created by, size, a link to open in SharePoint, checked out by). Custom columns as read-only properties in Phase 1b, using DriveCraft's column code.</li>
+<li><b>Who owns the app registration.</b> One registration per customer tenant, made by that customer's administrator (as DriveCraft does), or one ThineCraft multi-tenant app. <i>Decided (owner, 27 November 2026):</i> the customer's own single-tenant registration. No publisher verification, no ThineCraft secret in anyone's tenant, and the customer can revoke it alone.</li>
+<li><b>The owner's real check.</b> It needs, from the owner: a test site and library in his tenant; an app registration with <code>Sites.Selected</code> (application) and admin consent; a client secret typed by the owner into ShareCraft's settings page, never into chat; and the site grant made by the owner in Graph Explorer. <i>Decided (owner, 27 November 2026):</i> a small dedicated test site, with a few hundred files including a OneNote notebook, a checked-out file, a restricted folder and a file over the cache's per-file limit.</li>
+<li><b>Writes.</b> <i>Decided (owner, 27 November 2026):</i> do not start Phase 2 until Phase 1 has run on the owner's tenant for a while. Phase 2 then follows the S3 write path, but with SharePoint's own recycle bin and versions (section 13).</li>
+</ol>
+
+<h2>4. What DriveCraft has proven, and what ShareCraft takes from it</h2>
+<p>DriveCraft (<code>H:\Source\repos\ThineCraft\DriveCraft</code>, version 0.1.2, commit 60d012d) is a Rust sync client that is Microsoft-only. It has signed in, listed, downloaded, uploaded and kept two folders in step against a real SharePoint Online test library. Its Graph code was read for this design, function by function. Its <code>remote.rs</code> says the engine was written so that "ShareCraft can be added later as a second implementation"; this design runs the other way and lets ShareCraft reuse the Graph side.</p>
+<h4>What it does, and where</h4>
+<div class="scroll"><table>
+<thead><tr><th>Concern</th><th>DriveCraft code</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td>Sign-in</td><td><code>auth.rs</code>: <code>Authenticator::login_browser</code>, <code>login_device_code</code>, <code>access_token</code>, <code>TokenSource</code></td><td>Delegated sign-in as the person (PKCE in the browser, or device code). Public client, no secret. Scopes <code>Files.ReadWrite.All</code> or <code>Files.Read.All</code>, <code>Sites.Read.All</code>, <code>User.Read</code>, <code>offline_access</code>. Refresh 120 seconds before expiry. Tokens saved under DPAPI on Windows.</td></tr>
+<tr><td>Tenant from address</td><td><code>site.rs</code>: <code>read</code>, <code>sharepoint_tenant</code>, <code>realm</code>, <code>tenant_in_issuer</code></td><td>Turns <code>contoso.sharepoint.com</code> into the tenant id: an empty bearer request to <code>/_vti_bin/client.svc</code> answers with <code>WWW-Authenticate: Bearer realm="&lt;tenant&gt;"</code>; falls back to the <code>.well-known/openid-configuration</code> of <code>contoso.onmicrosoft.com</code>. Refuses national clouds.</td></tr>
+<tr><td>Finding a library</td><td><code>graph.rs</code>: <code>resolve_library</code>, <code>library_of_link</code>, <code>site_of</code>; <code>paths.rs</code>: <code>normalize_library_url</code></td><td>From a browser address: first <code>/shares/u!{base64url}/driveItem</code>, then <code>/sites/{host}:/sites/{name}:/drives</code> and the longest matching <code>webUrl</code>. <code>site_of</code> gets the <code>{host},{siteId},{webId}</code> key from <code>sharePointIds</code>.</td></tr>
+<tr><td>Delta</td><td><code>graph.rs</code>: <code>delta</code>, <code>DELTA_PREFER</code>; <code>engine.rs</code>: <code>pull_remote</code>; <code>catalog.rs</code>: <code>apply_delta_page</code>, <code>begin_resync</code></td><td><code>/drives/{id}/root/delta</code> with <code>Prefer: deltashowremovedasdeleted, hierarchicalsharing</code>. Each page is stored at once with its <code>nextLink</code> as a cursor, so an interrupted first scan resumes. The <code>deltaLink</code> is kept for next time. A 410 starts a full rescan; items the rescan did not mention are marked deleted when it completes (a <code>generation</code> and <code>seen</code> column).</td></tr>
+<tr><td>Paths from ids</td><td><code>catalog.rs</code>: <code>remote_items</code> table, <code>remote_path</code></td><td>Items are kept by id with <code>parent_id</code> and <code>name</code>. A path is rebuilt by walking parents, because delta does not report descendants when a folder is renamed.</td></tr>
+<tr><td>Reading an item</td><td><code>graph.rs</code>: <code>parse_item</code></td><td>Folder, file or other (a <code>package</code> such as a OneNote notebook, or a <code>malware</code> facet). <code>eTag</code>, <code>cTag</code>, <code>quickXorHash</code>, modified time, the <code>deleted</code> facet, and whether the item has permissions of its own (the <code>shared</code> facet under <code>hierarchicalsharing</code>).</td></tr>
+<tr><td>Throttling</td><td><code>graph.rs</code>: <code>send</code>, <code>hold_off</code>, <code>backoff</code>; <code>pace.rs</code>: <code>Pacer</code></td><td>429, 503 and 509 wait exactly as long as <code>Retry-After</code> says, and hold every request back meanwhile. 500, 502, 504 and network errors back off from 0.5 s, doubling, with jitter, up to 8 attempts. The pacer starts at 20 requests a second, cuts to four fifths of the measured pace on a throttle, eases back in. A <code>User-Agent</code> of the form <code>ISV|ThineCraft|DriveCraft/version</code>, as Microsoft asks.</td></tr>
+<tr><td>Safe links</td><td><code>graph.rs</code>: <code>trusted_link</code></td><td>A stored <code>nextLink</code> or <code>deltaLink</code> is followed with the token only if it points at the same scheme, host and port as the Graph base.</td></tr>
+<tr><td>Errors</td><td><code>graph.rs</code>: <code>error_for</code>; <code>remote.rs</code>: <code>RemoteError</code></td><td>410 resync, 404 not found, 409/412 conflict, 401, 403, 423 checked out or locked, 507 out of space. Logs carry the method and path only, never a query string, because download links carry tokens.</td></tr>
+<tr><td>Download</td><td><code>graph.rs</code>: <code>download</code>; <code>quickxor.rs</code></td><td>Streams <code>/items/{id}/content</code> to disk while computing QuickXorHash, retries a broken stream up to three times.</td></tr>
+<tr><td>Upload</td><td><code>graph.rs</code>: <code>upload_simple</code>, <code>upload_session</code>, <code>create_folder</code>, <code>delete</code>, <code>move_item</code></td><td>Up to 4 MiB in one PUT, larger in an upload session in 10 MiB pieces (multiples of 320 KiB). <code>conflictBehavior=fail</code> for new files, <code>If-Match: eTag</code> for replacements and deletes. The session's upload URL is sent no token.</td></tr>
+<tr><td>Columns</td><td><code>graph.rs</code>: <code>parse_column</code>, <code>library_columns</code>, <code>item_fields</code></td><td>Reads a library's columns and a file's values through <code>listItem?$expand=fields</code>.</td></tr>
+<tr><td>Check-out</td><td><code>graph.rs</code>: <code>checked_out</code>, <code>check_out</code>, <code>check_in</code></td><td>Lists checked-out files with <code>Prefer: HonorNonIndexedQueriesWarningMayFailRandomly</code>.</td></tr>
+<tr><td>Batching</td><td><code>graph.rs</code>: <code>batch_get</code></td><td>Up to 20 reads in one <code>$batch</code>, each throttled part retried on its own.</td></tr>
+<tr><td>Names</td><td><code>paths.rs</code>: <code>invalid_server_name</code>, <code>SERVER_PATH_LIMIT</code> (400)</td><td>SharePoint's refused names (<code>_vti_</code>, device names, <code>.lock</code>, <code>desktop.ini</code>) and path limit.</td></tr>
+<tr><td>Recycle bin</td><td><code>graph.rs</code>: <code>recycle_bin_page</code>, <code>restore_binned</code></td><td>Only through the beta Graph, which Microsoft may change. Not needed in Phase 1.</td></tr>
+</tbody>
+</table></div>
+<h4>Ported, changed, or not used</h4>
+<div class="scroll"><table>
+<thead><tr><th>Part</th><th>In ShareCraft</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><code>send</code>, <code>hold_off</code>, <code>backoff</code>, <code>trusted_link</code>, <code>error_for</code>, <code>parse_item</code>, <code>delta</code>, <code>DELTA_PREFER</code></td><td>Ported into <code>crates/server/src/graph.rs</code>, close to unchanged.</td><td>Proven against a real tenant. Only the error type changes to ShareCraft's, and messages become plain sentences of ours (no response text kept, as in <code>source_sync.rs</code>).</td></tr>
+<tr><td><code>pace.rs</code>, <code>quickxor.rs</code></td><td>Ported unchanged, with their tests.</td><td>Pure code with no dependencies beyond the standard library and <code>base64</code>.</td></tr>
+<tr><td><code>site.rs</code> <code>read</code> and <code>sharepoint_tenant</code></td><td>Ported for the administrator's "add a tenant" form.</td><td>The administrator types an address, not a tenant id.</td></tr>
+<tr><td><code>resolve_library</code>, <code>site_of</code>, <code>normalize_library_url</code></td><td>Ported for "approve a library by its address". The <code>/shares/u!</code> first try is kept but may be refused under <code>Sites.Selected</code>; the site path is then used.</td><td>Same input a person copies from the browser.</td></tr>
+<tr><td><code>catalog.rs</code> <code>remote_items</code>, <code>apply_delta_page</code>, <code>begin_resync</code>, <code>remote_path</code></td><td>Re-written in PostgreSQL as <code>source_graph_items</code> and records functions, same rules.</td><td>ShareCraft keeps state in PostgreSQL, not SQLite.</td></tr>
+<tr><td><code>auth.rs</code></td><td>Not used. A new app-only token source with the same <code>TokenSource</code> shape.</td><td>ShareCraft is a confidential client with no person present. DPAPI is a per-user store and does not serve several front ends.</td></tr>
+<tr><td><code>net.rs</code> <code>client_builder</code> (reqwest with <code>rustls</code>)</td><td>Replaced by the server's reqwest with <code>native-tls</code>, no proxy, no cookies.</td><td>D64: the server uses the operating system's TLS and keeps <code>rustls</code> and <code>ring</code> out.</td></tr>
+<tr><td><code>download</code></td><td>Changed: ShareCraft asks for the item first and fetches its <code>@microsoft.graph.downloadUrl</code> with no token, after checking the host is the tenant's <code>*.sharepoint.com</code>. The URL is never logged or stored.</td><td>The server's HTTP client does not follow redirects (as the S3 client); the content address answers with a redirect to a pre-authenticated URL.</td></tr>
+<tr><td><code>upload_*</code>, <code>move_item</code>, <code>delete</code>, <code>check_out</code>, <code>check_in</code></td><td>Kept for Phase 2.</td><td>Phase 1 never writes.</td></tr>
+<tr><td>Seeds, the sync engine, local files, problems view</td><td>Not used.</td><td>Client-side concerns.</td></tr>
+</tbody>
+</table></div>
+<p><b>Shared crate or copy.</b> A copy with provenance, for now. DriveCraft is MIT; ShareCraft is MIT OR Apache-2.0; both are ThineCraft's own code, so the copy is allowed. The two differ in TLS stack, error type, logging and sign-in. A shared <code>graph-core</code> crate (parsing, QuickXor, the pacer, error mapping) is worth extracting once both sides have settled; it would live in its own repository and be versioned, which is more process than one port justifies today.</p>
+<p><b>Where ShareCraft must differ from DriveCraft.</b> It runs as a server, not as a person; it signs in as an application; it serves many people from one connection, so it must apply its own permissions; it keeps secrets for several front ends; and it cannot download whole libraries, so it reads on first open.</p>
+
+<h2>5. Authentication: the app registration and least privilege</h2>
+<h4>Decided: app-only with Sites.Selected</h4>
+<ul class="band">
+<li>The customer's administrator creates one app registration in the Microsoft Entra admin center: single tenant, no redirect address, a client secret.</li>
+<li>Under API permissions: Microsoft Graph, <b>application</b> permission <code>Sites.Selected</code>, then "Grant admin consent". With only this, the app can reach nothing yet.</li>
+<li>For each site to surface, the administrator grants the app the <code>read</code> role with one request in Graph Explorer (a web page, nothing to install), signed in as an administrator who holds <code>Sites.FullControl.All</code>:
+<pre><code>POST https://graph.microsoft.com/v1.0/sites/{site-id}/permissions
+{ "roles": ["read"],
+  "grantedToIdentities": [{ "application": { "id": "{client-id}", "displayName": "ShareCraft" } }] }</code></pre>
+ShareCraft's settings page shows this request with the site id and client id filled in, and a "Check access" button that tries the library.</li>
+<li>ShareCraft gets tokens with the client-credentials grant from <code>https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token</code>, scope <code>https://graph.microsoft.com/.default</code>. A token lasts about an hour. It is kept only in memory and renewed five minutes before expiry, or once after a 401.</li>
+<li>Nothing is installed on any machine. No PowerShell module is needed. The ShareCraft server only makes HTTPS requests.</li>
+</ul>
+<h4>Why not the alternatives</h4>
+<div class="scroll"><table>
+<thead><tr><th>Option</th><th>For</th><th>Against</th></tr></thead>
+<tbody>
+<tr><td>Delegated, as DriveCraft (a person signs in, ShareCraft keeps the refresh token)</td><td>Never exceeds that person's access. Already written.</td><td>The library breaks when that person leaves, changes password, or is caught by a conditional-access rule. Refresh tokens lapse after inactivity. ShareCraft would act as one person for everyone, which hides who really read what.</td></tr>
+<tr><td>App-only with <code>Sites.Read.All</code> or <code>Files.Read.All</code></td><td>One consent, nothing to grant per site.</td><td>Reads every site in the tenant. Far beyond least privilege.</td></tr>
+<tr><td>App-only with <code>Lists.SelectedOperations.Selected</code></td><td>One library, not a whole site.</td><td>The grant breaks permission inheritance on that library (Microsoft's own note). Offered only as a knowing choice (decision 3 in section 3).</td></tr>
+<tr><td>App-only with <code>Sites.Selected</code> (decided)</td><td>Only granted sites. The tenant can revoke a site or the whole consent at any time. Site-level grants do not break inheritance.</td><td>An administrator step per site. The app sees the whole site, so ShareCraft's own approval narrows it to libraries (section 7).</td></tr>
+</tbody>
+</table></div>
+<p class="small">Delta's documented least permission for applications is <code>Files.Read.All</code>. That Selected scopes are honoured for delta, item reads and subscriptions is stated in Microsoft's Selected-permissions overview but must still be confirmed on the owner's tenant (section 14).</p>
+
+<h2>6. Secrets through the SecretStore</h2>
+<p>The share-logins plan (<code>plans/2026-11-27-share-logins.html</code> on branch <code>share-logins</code>, worktree <code>ShareCraft-logins</code>) moves every secret behind <code>SecretStore</code> with <code>put</code>, <code>get</code> and <code>forget</code>. Without configuration it uses today's sealed store (<code>secret.key</code> in the data folder). With <code>SHARECRAFT_SECRET_PROVIDER</code> set, new secrets go to an outside HTTPS provider by a small documented contract, and any vault sits behind a separate adapter service. No vault SDK is compiled into ShareCraft. Values are cached in memory for 60 seconds.</p>
+<ul class="band">
+<li><b>Stored through SecretStore:</b> each tenant's client secret (context <code>graph-client-secret:&lt;tenant row id&gt;</code>), and in Phase 1b each library's notification <code>clientState</code> (context <code>graph-client-state:&lt;library&gt;</code>).</li>
+<li><b>Not stored at all:</b> access tokens. Each front end gets its own from Entra ID. That is normal for client credentials and keeps the vault out of the hot path.</li>
+<li><b>Stored in plain columns:</b> tenant id, client id, drive id, site id, delta links. A delta link is an opaque address that is useless without a token; it is not a secret. It is still never logged.</li>
+<li><b>Write-only in the interface.</b> After saving, the secret is never shown again. The form shows "set on 27 Nov 2026, expires 27 Nov 2027" and offers "replace".</li>
+<li><b>A secret the provider cannot give</b> (provider down): the library shows "The secret store could not be reached", keeps what it has, and retries. It never marks items deleted.</li>
+<li><b>Dependency.</b> share-logins Tasks 1 (the seam) and 2 (the provider) must be merged to main before this plan's Task 1. If they are late, this plan does not fall back to calling <code>seal</code> directly; it waits, so no second path for secrets is ever written.</li>
+</ul>
+
+<h2>7. Admin approval: tenants and libraries</h2>
+<p>As with approved share roots (D73) and approved S3 endpoints, nothing can be connected until an administrator says so.</p>
+<ol class="band">
+<li><b>Add a tenant</b> (Sharing settings, Microsoft 365): the SharePoint address, the client id, the client secret, and the secret's expiry date. ShareCraft finds the tenant id from the address, gets a token to prove the secret works, and stores the secret only if that succeeds. At most 5 tenants.</li>
+<li><b>Approve a library</b>: paste its address from the browser. ShareCraft resolves it to a site id and drive id, checks it can read the library's root, and lists it by name. At most 50 approved libraries. A library the app cannot read is refused with the grant request to copy.</li>
+<li><b>Connect</b> (site managers): pick an approved library, optionally a folder inside it, and a ShareCraft document or image library. Read-only only. One SharePoint library or folder can be connected once; an overlapping folder is refused, as with shares.</li>
+<li><b>Withdrawing an approval</b> stops its libraries (<code>not_connected</code>) and keeps what they show, as for shares. Removing a tenant is refused while libraries use it.</li>
+</ol>
+<p><b>Egress.</b> There is no custom address. ShareCraft calls <code>login.microsoftonline.com</code> and <code>graph.microsoft.com</code> only, plus download URLs whose host is the tenant's own <code>{name}.sharepoint.com</code> or <code>{name}-my.sharepoint.com</code>. Anything else is refused before a byte is sent. This keeps the feature from being used to probe other addresses. Tests and development may point both bases at <code>http://127.0.0.1:&lt;port&gt;</code> through <code>SHARECRAFT_GRAPH_BASE</code> and <code>SHARECRAFT_GRAPH_LOGIN</code>, which are refused unless they are loopback (as <code>SHARECRAFT_GITHUB_API</code> and the S3 <code>plain_loopback</code> form).</p>
+
+<h2>8. How a library maps onto ShareCraft</h2>
+<ul class="band">
+<li><b>Kind.</b> <code>library_sources.kind</code> gains <code>sharepoint</code>; <code>ContentMode::External</code>, as share and S3.</li>
+<li><b>The item table.</b> A new <code>source_graph_items</code> table keeps what delta said about every item: id, parent id, name, kind, size, eTag, cTag, QuickXorHash, modified time, whether it has its own permissions, whether it is a package or flagged, deleted, and the generation it was last seen in. It is DriveCraft's <code>remote_items</code> in PostgreSQL.</li>
+<li><b>The listing.</b> <code>look</code> pulls delta pages into that table. <code>list</code> then builds the full entry list the engine already expects (path, kind, tag, size) by walking parents from the connected folder, like DriveCraft's <code>remote_path</code>. The engine itself is unchanged except for the identity rule below.</li>
+<li><b>Identity.</b> <code>source_items</code> gains <code>remote_id</code>, unique per library. The plan matches an entry to a known item by <code>remote_id</code> first, then by path. A file or folder renamed or moved in SharePoint keeps its ShareCraft item, links and permissions. For GitHub, share and S3 the column stays null and behaviour is unchanged. A move to another library or site in SharePoint gives a new id, so it is a delete and an add, which is what it is.</li>
+<li><b>Change tag.</b> <code>blob_sha</code> holds <code>q{size}-{quickXorHash}</code>. Not the eTag, which changes on a rename, and not the cTag, which delta leaves out on create and modify in SharePoint (Microsoft's delta page says so). Where a file has no hash yet (just uploaded), the modified time is used: <code>m{size}-{mtime}</code>.</li>
+<li><b>Names.</b> SharePoint names are already unique ignoring case within a folder, so collision numbering rarely applies, but the existing rule stays. Paths longer than 400 characters below the library are hidden as <code>long</code>.</li>
+<li><b>Subfolder connections.</b> Delta is offered only on the drive root for SharePoint. A connection to a folder still reads the whole library's delta and keeps only that folder's subtree. The file limit counts only what is shown; the page says the whole library is read.</li>
+</ul>
+
+<h2>9. Change detection</h2>
+<h4>Delta (always on)</h4>
+<ul class="band">
+<li>The first sync enumerates the library through delta pages. Each page is stored with its <code>nextLink</code> as a cursor, so a cut-short first scan resumes (DriveCraft's <code>apply_delta_page</code>). New items are created in batches, as the share's first listing is (200 per Git commit).</li>
+<li>Nothing is applied to the ShareCraft tree until a page set ends with a <code>deltaLink</code>. A sync that fails part way changes no items.</li>
+<li>Later syncs call the <code>deltaLink</code>. An unchanged library answers with an empty page: one small request. The poll starts at 2 minutes, doubles after each quiet poll, and stops at 30 minutes; a change, "Update now" or a notification sets it back.</li>
+<li><b>410 Gone</b> (<code>resyncChangesApplyDifferences</code> or <code>resyncChangesUploadDifferences</code>): start a full enumeration with a new generation. Items not seen when it completes are removed, after the usual grace. Read-only means the two codes need no different handling.</li>
+<li>The same item can appear more than once; the last one wins. A deleted folder is removed only after its children are, as Microsoft advises.</li>
+<li>Removal keeps the share's grace (one poll time) before an item goes to ShareCraft's recycle bin, so a file moved out and back does not lose its links.</li>
+</ul>
+<h4>Change notifications (Phase 1b, optional)</h4>
+<ul class="band">
+<li>A subscription on <code>/drives/{drive-id}/root</code>, change type <code>updated</code> (the only type drive roots support). The longest life is 42,300 minutes; ShareCraft renews every 3 days.</li>
+<li>The address is <code>https://share.shawnklewis.com/hooks/graph/{library}</code>, outside <code>/api</code> as the GitHub hook is. Graph's validation request carries <code>validationToken</code>, which must be echoed as plain text within 10 seconds. Each notification is checked against the library's <code>clientState</code> (from <code>SecretStore</code>), answered <code>202</code> at once, and only wakes the library. Delta does the real work, so a lost, repeated or forged notification can cause at most one extra poll.</li>
+<li>Average latency is under a minute, at most six hours, so polling stays on, at its slowest 30-minute pace.</li>
+<li>Production is behind Cloudflare. Its bot and WAF rules must let Microsoft's POSTs reach <code>/hooks/graph/</code>. This is checked before switching notifications on.</li>
+<li>With several front ends, a notification may arrive at a front end that is not running that library's sync. It wakes its own worker, which takes the per-library advisory lock as today; the other front end's poll catches up anyway.</li>
+<li>No public address (a development PC): notifications stay off and the page says "changes are checked every few minutes".</li>
+</ul>
+
+<h2>10. Reading files: lazy fetch, cache, limits, throttling</h2>
+<ul class="band">
+<li><b>First open.</b> The file session or download asks <code>external::materialise</code>. For SharePoint it gets the item (<code>GET /drives/{d}/items/{i}?$select=id,eTag,size,file,@microsoft.graph.downloadUrl,deleted,malware,package</code>). If the item changed since the listing, the library is woken and the read uses the new state. The download URL is fetched with no token, streamed into the content store while computing SHA-256 and QuickXorHash, and refused if the QuickXorHash differs from the item's. Then the scan gate and the cache, exactly as for shares and S3.</li>
+<li><b>No quota.</b> Content is in the external-content cache (<code>source_cache</code>, 10 GiB by default, least recently used out first). Nothing counts against the site's usage.</li>
+<li><b>Offline.</b> When Graph cannot be reached, a cached copy is still served after its scan, as for shares.</li>
+<li><b>Remembered refusals.</b> 404 is <code>gone</code>; 403 is <code>denied</code>; 423 is <code>locked</code>; an item with the <code>malware</code> facet is a new reason, <code>flagged</code>, never downloaded. Over the largest file the server takes, or half the cache, is <code>too_large</code> and hidden at listing time.</li>
+<li><b>Throttling.</b> One Graph client per tenant, shared by syncs and reads, so its pacer and its hold-off apply to everything sent with that app's identity. A 429 or 503 waits the server's <code>Retry-After</code>. A sync that is told to wait longer than a minute ends with the library in <code>rate_limited</code> and a <code>retry_at</code>, as GitHub's rate limit does; reads waiting on a held gate give up after the usual 20 seconds with a retryable 503.</li>
+<li><b>Large libraries.</b> The file limit (<code>source_max_files</code>, 50,000 by default) applies. A library over it is refused at the first sync with its count, before anything is created. Delta pages are about 200 items each; 50,000 items is about 250 requests, a few minutes at the starting pace.</li>
+<li><b>Requests are free.</b> Graph's file and delta calls are not metered. This design uses no metered Graph API.</li>
+</ul>
+
+<h2>11. Permissions</h2>
+<div class="scroll"><table>
+<thead><tr><th>Layer</th><th>Who decides</th><th>What it means</th></tr></thead>
+<tbody>
+<tr><td>What ShareCraft can reach</td><td>The tenant: <code>Sites.Selected</code> consent and the per-site grant</td><td>The outer limit. Revoking either stops ShareCraft at once.</td></tr>
+<tr><td>Which libraries can be connected</td><td>ShareCraft administrators (section 7)</td><td>Narrows the granted sites to chosen libraries.</td></tr>
+<tr><td>What is shown in a library</td><td>ShareCraft, D86</td><td>Items with their own SharePoint permissions are left out by default, with everything inside them.</td></tr>
+<tr><td>Who sees what in ShareCraft</td><td>ShareCraft roles and inheritance (SC-11)</td><td>A new connected library starts with its creator as owner, as every connected library does.</td></tr>
+<tr><td>SharePoint's own permissions</td><td>Not read</td><td>Not translated. Doing so would need group membership and SharePoint groups that ShareCraft cannot resolve, and higher privileges.</td></tr>
+</tbody>
+</table></div>
+<p><b>The honest consequence, said on the page.</b> Everyone who can open the ShareCraft library reads through one app identity. SharePoint's audit log records the app, not the person; ShareCraft's own events record the person. Someone who cannot open a file in SharePoint can open it in ShareCraft if ShareCraft's permissions let them. The approval page and the connect page say this in plain words.</p>
+<p><b>How "own permissions" is known.</b> With <code>Prefer: hierarchicalsharing</code>, delta puts a <code>shared</code> facet only on items where a permission hierarchy starts. DriveCraft relies on this (<code>parse_item</code>'s <code>own_permissions</code>). Microsoft says correct permission processing needs <code>Sites.FullControl.All</code>, which this design will not ask for. So the facet is used as a hint and checked on the owner's tenant. If it turns out not to be sent under <code>Sites.Selected</code>, the default must become "connect only libraries whose administrator confirms everything in them may be shown", and the page must say that nothing is left out.</p>
+
+<h2>12. Metadata, versions, check-out and odd items</h2>
+<div class="scroll"><table>
+<thead><tr><th>SharePoint thing</th><th>Phase 1</th><th>Later</th></tr></thead>
+<tbody>
+<tr><td>Built-in properties</td><td>Size, modified, modified by, created, created by, a link to open the file in SharePoint. Read-only.</td><td>-</td></tr>
+<tr><td>Custom columns</td><td>Not shown.</td><td>Read-only properties through DriveCraft's <code>library_columns</code> and <code>item_fields</code> (Phase 1b). Writable in Phase 2 only if asked.</td></tr>
+<tr><td>Content types, managed metadata, retention labels</td><td>Not shown.</td><td>Shown as text where Graph gives it.</td></tr>
+<tr><td>Versions</td><td>One version, the current one. History says "SharePoint keeps this file's history".</td><td>Read-only version list from <code>/items/{id}/versions</code>; open an old version.</td></tr>
+<tr><td>Checked-out files</td><td>Others see the last published version, which is what Graph serves. A marker says "Checked out in SharePoint by Ana".</td><td>In Phase 2 a save to a checked-out file is refused (423) in plain words.</td></tr>
+<tr><td>Minor and draft versions</td><td>The app with <code>read</code> sees what Graph returns for an app; to be confirmed on the owner's tenant.</td><td>-</td></tr>
+<tr><td>OneNote notebooks and other packages</td><td>Hidden, counted as <code>packages</code>. A notebook is a folder of internal files that only OneNote understands.</td><td>A link out to open it in SharePoint.</td></tr>
+<tr><td>Items flagged as malware by SharePoint</td><td>Hidden, counted as <code>flagged</code>; never downloaded.</td><td>-</td></tr>
+<tr><td>Files over the size limits (SharePoint allows 250 GB)</td><td>Hidden, counted as <code>size</code>, as for shares and S3.</td><td>-</td></tr>
+<tr><td>Office lock and temporary files (<code>~$*</code>)</td><td>Hidden as <code>system</code>, as for shares.</td><td>-</td></tr>
+<tr><td>Files with no hash yet</td><td>Shown; tag falls back to size and time.</td><td>-</td></tr>
+<tr><td>Teams channel folders, Loop and Whiteboard files</td><td>Ordinary files and folders; a <code>.loop</code> or <code>.whiteboard</code> file downloads as stored and previews as an unknown type.</td><td>-</td></tr>
+</tbody>
+</table></div>
+
+<h2>13. Phase 2: what writes would look like</h2>
+<p>Writes join the store-neutral write path built for S3 (D65, <code>source_write.rs</code>) as a new store arm. Everything is staged, scanned, then written by the background worker.</p>
+<ul class="band">
+<li><b>Grant.</b> The site grant becomes <code>write</code>. A write probe (as D66) checks the app can write before an administrator can switch a library to read and write.</li>
+<li><b>Upload and save.</b> DriveCraft's <code>upload_simple</code> (up to 4 MiB) and <code>upload_session</code> (larger, pieces of 10 MiB), with <code>conflictBehavior=fail</code> for new files and <code>If-Match: eTag</code> for replacements. A 412 is a conflict, kept as the "(edited by …)" copy (D67). SharePoint makes a new version itself, so history is real.</li>
+<li><b>Rename and move.</b> One <code>PATCH</code> with <code>If-Match</code>, keeping the item id. No copy-and-delete, so no 1,000-item cap is needed for folders (D69 does not apply).</li>
+<li><b>Delete.</b> SharePoint's own recycle bin keeps deleted items (93 days). No holding folder (D68 does not apply). ShareCraft's bin entry points at SharePoint's bin; restore uses DriveCraft's <code>restore_binned</code>, which is a beta Graph call, so restore may be "open in SharePoint" at first.</li>
+<li><b>Check-out.</b> A save to a file checked out by someone else is refused with their name. ShareCraft could check out while a live session runs; that binds SharePoint users too, unlike S3.</li>
+<li><b>Echo.</b> Each write records the returned eTag and QuickXorHash, so the next delta recognises ShareCraft's own change.</li>
+<li><b>Attribution.</b> SharePoint will show the app as the author. ShareCraft records the person. Writing the person into a column is possible but not proposed.</li>
+</ul>
+
+<h2>14. Testing without a tenant, and the owner's real check</h2>
+<h4>The fake Graph</h4>
+<p><code>xtask/src/fake_graph.rs</code>: an in-memory Graph and token service on <code>127.0.0.1</code>, written on <code>tokio</code> (already an xtask dependency) and included by the server's tests with <code>#[path]</code>, as <code>fake_icap.rs</code> is. <code>cargo xtask fake-graph --port N</code> runs it for browser checks. No new crate.</p>
+<ul class="band">
+<li>Token endpoint: client credentials; a wrong secret answers 401 <code>invalid_client</code>; tokens expire on command.</li>
+<li>Sites and drives: by host and path, by id, <code>/shares/u!…</code>, <code>/sites/{id}/permissions</code> answering as granted or not.</li>
+<li>Delta: pages of a set size, <code>nextLink</code> and <code>deltaLink</code>, the <code>deleted</code> facet, repeated items, renamed folders reported without their children, a forced 410 with a <code>Location</code>, the <code>shared</code> facet on chosen items, packages and <code>malware</code>.</li>
+<li>Items and content: <code>@microsoft.graph.downloadUrl</code> on a second loopback port standing in for <code>*.sharepoint.com</code>, a wrong hash on command, a stream cut part way, 404, 403, 423.</li>
+<li>Throttling: 429 and 503 with <code>Retry-After</code>, on a request count or for a time; batch parts throttled alone.</li>
+<li>Subscriptions (Phase 1b): create and renew, and a call to the notification address with a validation token and with notifications.</li>
+<li>A request log with method, path and status, never a header value or query string.</li>
+</ul>
+<h4>What the real check needs from the owner</h4>
+<ol class="band">
+<li>A test site in his Microsoft 365 tenant, with a document library of a few hundred files: nested folders, a renamed folder, a OneNote notebook, a checked-out file, a folder with its own permissions, a file over the cache's per-file limit, and a long path.</li>
+<li>An app registration (single tenant) with the Graph application permission <code>Sites.Selected</code>, admin consent granted, and a client secret. The owner types the secret into ShareCraft's settings page himself. It is never pasted into chat.</li>
+<li>The site grant (<code>read</code>) made by the owner in Graph Explorer, using the request ShareCraft shows.</li>
+<li>About an hour: connect, browse, open a few files and compare their SHA-256 with a download from SharePoint, rename and move in SharePoint and watch the items keep their links, revoke the grant and see a plain refusal.</li>
+<li>Nothing billed is used. Graph's file calls are not metered.</li>
+</ol>
+
+<h2>15. Where it sits in the order</h2>
+<p>SC-27 phase A5 (after GitHub A1, file share A2, S3 A3 and S3 writes; Azure Blob follows it, owner decision of 27 November 2026). It runs on the platform track beside the editor track and does not change the stages (D15). It starts after share-logins Tasks 1 and 2 are merged, because it stores a secret.</p>
+<div class="scroll"><table>
+<thead><tr><th>Part</th><th>Delivers</th><th>Needs</th></tr></thead>
+<tbody>
+<tr><td>Phase 1</td><td>Read-only surfacing (plan Tasks 1 to 9), real check (Task 11)</td><td>SecretStore merged</td></tr>
+<tr><td>Phase 1b</td><td>Change notifications on production; custom columns read-only; certificate credentials</td><td>Phase 1; decisions 2, 5, 6 in section 3</td></tr>
+<tr><td>Phase 2</td><td>Writes on the D65 path (section 13)</td><td>Phase 1 in use; the owner's go-ahead</td></tr>
+<tr><td>DriveCraft sync</td><td>A surfaced SharePoint library through SC-23 like any library. (DriveCraft users can also sync the SharePoint library directly.)</td><td>Stage 4</td></tr>
+</tbody>
+</table></div>
+
+<h2>16. Risks and things not verified</h2>
+<ul class="band">
+<li><b>Exposure through one app identity.</b> The app reads everything in a granted site. Leaving out items with their own permissions depends on a facet Microsoft says needs a higher permission to be exact. Unverified under <code>Sites.Selected</code>.</li>
+<li><b>List-level grants change the customer's SharePoint.</b> Granting an app on a list breaks that list's inheritance. The default avoids it.</li>
+<li><b>Selected scopes with delta and subscriptions</b> are believed to work; delta's documented least permission is <code>Files.Read.All</code>. Confirm on the owner's tenant before promising it.</li>
+<li><b>Certificate credentials need a signer</b> the server does not have; D64 rules out the easy route.</li>
+<li><b>The shared planner changes.</b> Matching by <code>remote_id</code> touches <code>plan_with_repairs</code>, used by GitHub, share and S3. Their suites must stay green.</li>
+<li><b>Whole-library delta for a folder connection</b> reads the whole library's item list, which may be far bigger than what is shown.</li>
+<li><b>Download URLs carry access.</b> They must never be logged, stored or sent to a browser. Only the method and path are logged.</li>
+<li><b>Cloudflare</b> may challenge Microsoft's notification POSTs; not tried.</li>
+<li><b>Several front ends.</b> <code>Sources::wake</code> is in memory, so a notification wakes only the front end that got it. Polling covers the rest.</li>
+<li><b>SecretStore is not merged.</b> This plan is blocked on it by design.</li>
+<li><b>DriveCraft's evidence is from one small test library.</b> Its getting-started page says it has not been tried on a large or busy library.</li>
+<li><b>Microsoft facts were read from its documentation on 27 November 2026</b> (Selected permissions overview, driveItem delta, subscription resource). None was tried.</li>
+</ul>
+</main>
+</body>
+</html>

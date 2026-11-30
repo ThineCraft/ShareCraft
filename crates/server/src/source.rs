@@ -32,6 +32,9 @@ pub struct TreeEntry {
     pub sha: String,
     /// Its size in bytes for a file or symbolic link; 0 otherwise.
     pub size: u64,
+    /// The identity the store gives the item across renames and moves (a SharePoint driveItem
+    /// id); `None` where the path is the identity (GitHub, file shares, S3).
+    pub remote_id: Option<String>,
 }
 
 /// Whether source content is copied into the content store during a sync or read on demand.
@@ -59,6 +62,13 @@ pub(crate) struct Listing<S> {
     pub hidden: Hidden,
     #[allow(dead_code)]
     pub took: Duration,
+    /// The modified time, in nanoseconds, of each file whose tag does not carry one, by the
+    /// identity the store gives it (a SharePoint file's tag names its content only).
+    pub modified: HashMap<String, i64>,
+    /// The identities (as `TreeEntry::remote_id`) of items the store named that are left out of
+    /// this listing for a cause known now (SharePoint permissions, a malware flag): they leave
+    /// the library at once, not after the grace polls.
+    pub gone: HashSet<String>,
     pub seen: S,
 }
 

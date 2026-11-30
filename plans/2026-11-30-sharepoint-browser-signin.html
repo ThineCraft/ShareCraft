@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint browser sign-in plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.task{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:14px 16px 6px;margin:20px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>SharePoint browser sign-in: implementation plan</h1>
+<p class="sub">Spec: <a href="2026-11-30-sharepoint-browser-signin-design.html">2026-11-30-sharepoint-browser-signin-design.html</a> (D114 to D124). Branch <code>sharepoint-surfacing</code>, worktree <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, base 4e026e6 plus the plan commit. Subagent-driven, one task at a time.</p>
+
+<p><b>Goal:</b> replace device-code sign-in with the browser authorization code flow (PKCE) in the setup script and in the server's setup, grant and renew. <b>Tech:</b> Rust (axum, sqlx), plain JS, Windows PowerShell 5.1-compatible script.</p>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>PowerShell tool only; never Bash or Monitor. Never print .env contents, database URLs or passwords; never edit .env.</li>
+<li>Commit on <code>sharepoint-surfacing</code> only; never push, merge or install. Messages end with a blank line and <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Never dispatch subagents.</li>
+<li>Build with <code>$env:CARGO_TARGET_DIR = 'J:\cargo-target\sharecraft-sharepoint-t1'</code>. A test server runs from <code>-t2</code> on port 18788: never touch it, ports 18788 to 18791, or its process. Targeted tests, clippy <code>-D warnings</code> and <code>cargo fmt --check</code> as <code>.github/workflows/check.yml</code> runs them; not the whole workspace suite.</li>
+<li>Callback path exactly <code>/api/microsoft365/signin-callback</code>. Verifier, state and nonce: 32 random bytes, base64url without padding; PKCE S256; state map keyed by SHA-256 of state; 10-minute expiry; each state once (D118).</li>
+<li>Exact user-facing sentences are in D114, D117, D119, D120, D121 and D122; copy them verbatim.</li>
+<li>Tokens, codes, verifiers and states are never logged, never put in events, never echoed in errors.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ul class="band">
+<li>A callback reached by a different signed-in user, or with no session, must not hand the code to the run.</li>
+<li>A replayed state (second callback) must not redeem twice.</li>
+<li>Cancel while waiting for the callback ends the run within seconds and a later callback for it does nothing.</li>
+<li>An origin that is http on a non-local host is refused by the server, not only greyed out in the page.</li>
+<li>The script's upsert must keep redirect URIs already on the registration (PATCH replaces the list).</li>
+</ul>
+
+<div class="task" id="task-1">
+<h2>Task 1: the fake Graph's browser sign-in</h2>
+<p><b>Files:</b> <code>xtask/src/fake_graph.rs</code>, <code>xtask/src/fake_graph_directory.rs</code>; tests in <code>crates/server/tests/fake_graph_directory.rs</code>.</p>
+<p><b>Produces:</b> <code>GET /{tenant}/oauth2/v2.0/authorize</code>: validates <code>client_id</code>, <code>response_type=code</code>, <code>redirect_uri</code>, <code>state</code>, <code>code_challenge</code> with <code>S256</code>; answers <code>302</code> to <code>redirect_uri?code=..&amp;state=..</code> (approved as the configured role, as the device approval is today), or to <code>redirect_uri?error=access_denied&amp;error_description=AADSTS530035...&amp;state=..</code> when told to refuse. The <code>authorization_code</code> grant at the existing token endpoint: single-use codes, the verifier must hash to the challenge, the <code>redirect_uri</code> must match; answers the same token JSON as the device grant, with an ID token carrying <code>tid</code> and the request's <code>nonce</code>. A <code>FakeGraph</code> method to make the next authorize answers refuse with a given AADSTS code (<code>refuse_authorize(code: u64, times: u32)</code>), and <code>authorize_requests()</code> returning what was asked.</p>
+<p><b>Tests:</b> <code>authorize_redirects_with_code_and_state</code>; <code>code_needs_the_right_verifier</code>; <code>code_works_once</code>; <code>code_needs_the_same_redirect</code>; <code>id_token_carries_nonce_and_tid</code>; <code>authorize_can_refuse_with_a_code</code>.</p>
+<p>Commit: <code>Fake Graph: browser sign-in with PKCE</code>.</p>
+</div>
+
+<div class="task" id="task-2">
+<h2>Task 2: the server's browser sign-in</h2>
+<p><b>Files:</b> <code>crates/server/src/graph_signin.rs</code> (redemption; remove device code), <code>crates/server/src/api/graph_signin.rs</code> (start, task wait, callback), <code>crates/server/src/api/setup_command.rs</code> and <code>crates/records/src/graph_setup_commands.rs</code> (D115/D116 <code>redirect_uri</code>), <code>crates/server/src/api/mod.rs</code> (route; the route count in <code>crates/server/tests/source_readonly.rs</code> grows by one), existing sign-in tests updated (<code>graph_signin.rs</code>, <code>graph_setup.rs</code>, <code>graph_grant_renew.rs</code>, <code>setup_command.rs</code>).</p>
+<p><b>Consumes:</b> Task 1's fake endpoints.</p>
+<p><b>Produces:</b></p>
+<ul class="band">
+<li><code>pub struct Pkce { verifier, challenge, state, nonce }</code> with <code>Pkce::new()</code>; <code>pub fn authorize_url(bases, client_id, redirect_uri, scopes, &amp;Pkce) -&gt; Url</code>; <code>pub async fn redeem_code(client, bases, client_id, code, redirect_uri, verifier, scopes, nonce) -&gt; Result&lt;AdminTokens, SigninFailure&gt;</code> (checks nonce; <code>AdminTokens</code> and <code>check_tenant</code> unchanged).</li>
+<li>An in-memory <code>PendingSignins</code> in <code>AppState</code> (D118) with <code>insert</code>, <code>take(state_hash) -&gt; Option&lt;Pending&gt;</code> and expiry sweep; the run's task holds the receiving end of a one-shot channel.</li>
+<li>Start routes take <code>origin</code> (D117, D121: <code>400 origin_not_https</code>; <code>409 address_not_registered</code>) and answer <code>202 {"run","authorize_url","expires_at"}</code>.</li>
+<li><code>GET /api/microsoft365/signin-callback</code> (D119), outside the same-origin rule only if GET already is; requires a session and the starter.</li>
+<li>The task's wait (D120), with the waiting sentence, cancel every 2 s, 10-minute expiry.</li>
+<li>Setup-command post-back accepts and requires <code>redirect_uri</code> equal to <code>origin + /api/microsoft365/signin-callback</code> of the command's origin, and saves it into <code>redirect_uris</code> (D116); making a command refuses http non-local origins (D121).</li>
+<li>Remove device-code starting and polling, the D112 retry and its timing fields; the settings answer still says <code>setup_client.registered_at</code> so the page can count down (add it if missing).</li>
+</ul>
+<p><b>Tests:</b> <code>start_answers_an_authorize_url_with_pkce</code>; <code>callback_finishes_setup</code> (fake approves; follow the 302 back to the callback with the same cookie; the run reaches done); <code>callback_from_another_user_is_refused</code>; <code>callback_without_session_is_refused</code>; <code>state_works_once</code>; <code>expired_state_is_refused</code>; <code>error_callback_fails_the_run_with_its_sentence</code> (530035 gets the Conditional Access sentence, or a new Security Defaults sentence if <code>failure_for</code> lacks one: "Your organisation's security defaults block this sign-in. Sign in with an account that has MFA set up, or set ShareCraft up by hand below."); <code>cancel_while_waiting_ends_the_run</code>; <code>http_lan_origin_is_refused</code>; <code>unregistered_address_is_409</code>; <code>grant_and_renew_use_the_browser_sign_in</code>; <code>post_back_saves_the_redirect</code>; <code>post_back_with_a_foreign_redirect_is_400</code>. Update or delete the device-code tests.</p>
+<p>Commit(s): <code>SharePoint sign-in: browser sign-in with PKCE replaces the device code</code>.</p>
+</div>
+
+<div class="task" id="task-3">
+<h2>Task 3: the script's browser sign-in</h2>
+<p><b>Files:</b> <code>scripts/register-sharecraft-setup.ps1</code>; <code>crates/server/tests/setup_command.rs</code> only if the served text checks change.</p>
+<p><b>Builds (D114, D115):</b> replace the device-code sign-in with the loopback authorization code flow; <code>-NoBrowser</code>; GET the existing registration's <code>publicClient.redirectUris</code> (404 means none) and send the merged list; when <code>-ShareCraft</code> is given, add <code>&lt;ShareCraft&gt;/api/microsoft365/signin-callback</code> and post <code>redirect_uri</code> back. Keep Windows PowerShell 5.1 compatibility, warnings not errors, the token cleared on every path, and the blocked-sign-in hint (add 530035 to its codes).</p>
+<p><b>Check by hand:</b> against <code>xtask fake-graph --port 18792</code> with <code>-NoBrowser -LoginBase/-GraphBase http://127.0.0.1:18792</code>: a small helper fetches the printed URL with <code>Invoke-WebRequest -MaximumRedirection 0</code> and requests the <code>Location</code> it gets, which is the script's own listener. Run it twice to show the redirect list is merged, not replaced.</p>
+<p>Commit: <code>Setup script: browser sign-in and the ShareCraft callback address</code>.</p>
+</div>
+
+<div class="task" id="task-4">
+<h2>Task 4: the page</h2>
+<p><b>Files:</b> <code>web/sharepoint.js</code>, <code>web/sharing.js</code>, <code>web/sharing.html</code>, <code>web/style.css</code>, web tests.</p>
+<p><b>Builds (D121 to D123):</b> start requests send <code>origin</code>; open a blank tab inside the click, send it to <code>authorize_url</code>, or show "Open the Microsoft sign-in" when refused; the run panel drops the code display and shows D120's waiting sentence; the 90-second countdown after <code>registered_at</code>; the http-non-local notice with buttons and the setup command disabled; <code>409 address_not_registered</code> shows its sentence with the Make a new setup client link.</p>
+<p>Commit: <code>SharePoint settings: browser sign-in in a new tab</code>.</p>
+</div>
+
+<h2>After the tasks</h2>
+<ol class="band">
+<li>Whole-branch review of the four tasks on the most capable model; one fix wave.</li>
+<li>Browser check against the fake: setup command, then Set up with Microsoft through the new tab, at 375 px too.</li>
+<li>Restart the owner's test server on the new build; the owner tries it against the real tenant.</li>
+</ol>
+</main>
+</body>
+</html>

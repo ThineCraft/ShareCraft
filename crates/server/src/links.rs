@@ -381,6 +381,19 @@ pub async fn sweep_once(state: &AppState, now: OffsetDateTime) -> usize {
     if let Err(e) = db.forget_old_attempts(now).await {
         eprintln!("sharecraft-server: database failure: {e}");
     }
+    // Finished Microsoft sign-in runs are kept for the page's last result, then forgotten.
+    if let Err(e) = db
+        .forget_signin_runs_before(now - time::Duration::days(records::RUN_KEEP_DAYS))
+        .await
+    {
+        eprintln!("sharecraft-server: old Microsoft sign-in runs could not be forgotten: {e}");
+    }
+    // Sign-in mailboxes whose state has expired (D125).
+    if let Err(e) = db.forget_expired_signin_callbacks(now).await {
+        eprintln!("sharecraft-server: expired Microsoft sign-ins could not be forgotten: {e}");
+    }
+    // Client secrets that a sign-in run made and stopped before anything held them.
+    crate::api::graph_signin::forget_stray_secrets(state, now).await;
     crate::blobs::settle_stale_claims(state, now).await;
     crate::api::uploads::sweep_uploads(state, now).await;
     crate::tree::purge_due(state, now).await;

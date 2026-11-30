@@ -1,0 +1,1315 @@
+// Ported from DriveCraft src/graph.rs at 60d012d (MIT, ThineCraft)
+//! Microsoft Graph, read-only and as an application: SharePoint document libraries.
+//!
+//! One [`Graph`] serves one tenant, so its pacer and its hold-off gate cover every request made
+//! with that application ([`Graphs`] keeps one per tenant). Requests are paced, a 429, 503 or
+//! 509 is waited out exactly as `Retry-After` says while every other request is held back too,
+//! and 500, 502, 504 and network errors are retried with a doubling back-off. A wait of more
+//! than a minute is not slept through: the request answers [`GraphError::Throttled`] at once.
+//!
+//! What never leaves this module: a token, the client secret, a download address (it is
+//! pre-authenticated), a delta or next link, or any text of a Graph answer. Log lines carry
+//! the method and path only, and errors are short sentences of ShareCraft's own.
+//!
+//! Every link followed with a token must point back at the Graph base ([`Graph::delta`]); a
+//! download address is fetched without a token and only from the tenant's own SharePoint hosts
+//! ([`Graph::open_download`]). The HTTP client follows no redirects and uses no proxy.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use records::{GraphItem, GraphKind, SecretId};
+use reqwest::Url;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::graph_auth::{AppTokens, read_address, retry_after, sharepoint_name};
+use crate::graph_signin::SigninTiming;
+use crate::pace::Pacer;
+use crate::secrets::Secret;
+
+/// How the change feed is asked for. Deletions come as items marked deleted, and sharing
+/// information comes only on items that have permissions of their own, which is how ShareCraft
+/// learns which parts of a library not everyone can open. A change of permissions alone does not
+/// touch an item's content tags, so `deltashowsharingchanges` also asks for the items whose
+/// permissions changed, each marked [`SHARED_CHANGED`].
+pub const DELTA_PREFER: &str =
+    "deltashowremovedasdeleted, hierarchicalsharing, deltashowsharingchanges";
+
+/// The annotation Graph puts on a change-feed item whose permissions changed.
+const SHARED_CHANGED: &str = "@microsoft.graph.sharedChanged";
+
+/// Microsoft asks applications to identify themselves like this; identified traffic is
+/// prioritised over anonymous traffic when a tenant is under load.
+pub const USER_AGENT: &str = concat!("ISV|ThineCraft|ShareCraft/", env!("CARGO_PKG_VERSION"));
+
+/// The Graph version every path starts with.
+const VERSION: &str = "v1.0";
+/// How long a connection may take to open.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection that goes silent this long is abandoned and retried, not waited on forever.
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Attempts of one request before it gives up.
+const MAX_ATTEMPTS: u32 = 8;
+/// The first back-off is twice this; each one after doubles, up to 64 times this.
+const BACKOFF_BASE: Duration = Duration::from_millis(500);
+/// A wait longer than this is not slept through: the caller is told to come back.
+pub const LONGEST_WAIT: Duration = Duration::from_secs(60);
+/// What a drive is asked for: its description and the ids of the site it belongs to.
+const DRIVE_SELECT: &str = "$select=id,name,webUrl,driveType,sharePointIds";
+
+const BAD_BASE: &str = "The Microsoft Graph address could not be used.";
+const NO_CLIENT: &str = "The HTTPS client could not be set up.";
+const UNEXPECTED: &str = "SharePoint gave an answer ShareCraft could not read.";
+const SERVER_TROUBLE: &str = "SharePoint is having trouble. Try again later.";
+const REFUSED: &str = "SharePoint refused the request.";
+const OUT_OF_SPACE: &str = "The SharePoint library is out of space.";
+const FOREIGN_LINK: &str = "A link from SharePoint pointed at another server, so it was not used.";
+const FOREIGN_DOWNLOAD: &str =
+    "A download address was not on the organisation's SharePoint, so it was not used.";
+const NOT_A_WEB_ADDRESS: &str = "That is not a web address.";
+const NOT_HTTPS: &str = "The library address must start with https://.";
+const OTHER_TENANT: &str = "That address is not on this organisation's SharePoint.";
+const NO_SITE: &str = "No SharePoint site was found at that address.";
+const NOT_A_LIBRARY: &str = "That address is not a document library on the site.";
+const NO_SITE_IDS: &str = "The library does not say which site it belongs to.";
+const DATABASE: &str = "The Microsoft 365 settings could not be read.";
+/// What `Graphs::for_tenant` says when the client secret cannot be read.
+pub const NO_SECRET: &str = "The app's client secret could not be read.";
+
+/// Why a Graph request did not give what was asked. The sentences are ShareCraft's own and
+/// never carry a secret, a token, an address or a word of Graph's answer.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GraphError {
+    /// The delta link is no longer good (410): the library is read again from the start.
+    #[error("The library's list of changes has to be read again from the start.")]
+    Resync,
+    /// 409 or 412.
+    #[error("The item changed in SharePoint meanwhile.")]
+    Conflict,
+    /// 404.
+    #[error("SharePoint could not find it.")]
+    NotFound,
+    /// The sign-in was refused, or a 401 stayed after one renewal.
+    #[error("Microsoft 365 did not accept the app's sign-in.")]
+    Unauthorized,
+    /// 403: the app was not granted the site.
+    #[error("The app has not been given access to this in SharePoint.")]
+    Forbidden,
+    /// 423: locked or checked out.
+    #[error("The file is locked or checked out in SharePoint.")]
+    Locked,
+    /// The service asked for a wait this long (more than [`LONGEST_WAIT`], or after the last
+    /// attempt).
+    #[error("SharePoint asked ShareCraft to wait {} seconds.", retry_after.as_secs().max(1))]
+    Throttled { retry_after: Duration },
+    /// The service could not be reached.
+    #[error("SharePoint could not be reached.")]
+    Offline,
+    /// Anything else, as a sentence.
+    #[error("{0}")]
+    Failed(&'static str),
+}
+
+/// Where Graph and the sign-in service are: Microsoft's, or a loopback test server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphBases {
+    /// `https://graph.microsoft.com/`; the `v1.0` path is added to it.
+    pub graph: Url,
+    /// `https://login.microsoftonline.com/`.
+    pub login: Url,
+}
+
+impl GraphBases {
+    /// Microsoft's own addresses.
+    ///
+    /// # Errors
+    /// `Failed` if they do not parse, which they always do.
+    pub fn production() -> Result<GraphBases, GraphError> {
+        let parse = |text: &str| Url::parse(text).map_err(|_| GraphError::Failed(BAD_BASE));
+        Ok(GraphBases {
+            graph: parse("https://graph.microsoft.com/")?,
+            login: parse("https://login.microsoftonline.com/")?,
+        })
+    }
+
+    /// Test bases: each must be exactly `http://127.0.0.1:<port>` (a trailing `/` allowed);
+    /// `None` otherwise.
+    #[must_use]
+    pub fn loopback(graph: &str, login: &str) -> Option<GraphBases> {
+        Some(GraphBases {
+            graph: loopback_base(graph)?,
+            login: loopback_base(login)?,
+        })
+    }
+
+    /// Whether these are loopback test bases.
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_base(&self.graph)
+    }
+}
+
+fn loopback_base(text: &str) -> Option<Url> {
+    let url = Url::parse(text.trim()).ok()?;
+    (is_loopback_base(&url)
+        && url.port().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
+fn is_loopback_base(url: &Url) -> bool {
+    url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
+}
+
+/// `base` with `segments` added to its path, each escaped as one segment.
+pub(crate) fn join(base: &Url, segments: &[&str]) -> Result<Url, GraphError> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|()| GraphError::Failed(BAD_BASE))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
+}
+
+/// The HTTP client for Graph, the sign-in service and downloads: the operating system's TLS
+/// (D64), no redirects, no proxy, no cookies, 30-second connect and 120-second read time-outs.
+///
+/// # Errors
+/// `Failed` when it cannot be built.
+pub fn http_client() -> Result<reqwest::Client, GraphError> {
+    reqwest::Client::builder()
+        .tls_backend_native()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|_| GraphError::Failed(NO_CLIENT))
+}
+
+/// Counters for one client's traffic.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NetStats {
+    pub requests: u64,
+    pub retries: u64,
+    pub throttled: u64,
+    pub throttle_wait_ms: u64,
+    /// The pace now allowed, in requests a second.
+    pub pace: f64,
+    /// How many times the pace was cut because the server asked for a wait.
+    pub pace_cuts: u64,
+}
+
+/// A document library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveInfo {
+    pub id: String,
+    pub name: String,
+    pub web_url: String,
+    pub drive_type: String,
+}
+
+/// One page of a library's changes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeltaPage {
+    pub items: Vec<GraphItem>,
+    /// Ids of the items Graph marked as having had their permissions changed: the sync reads
+    /// their permissions again.
+    pub shared_changed: HashSet<String>,
+    /// Where the walk goes on; never logged.
+    pub next_link: Option<String>,
+    /// Where the next walk starts, on the last page; never logged.
+    pub delta_link: Option<String>,
+}
+
+impl fmt::Debug for DeltaPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hidden = |link: &Option<String>| link.as_ref().map(|_| "[hidden]");
+        f.debug_struct("DeltaPage")
+            .field("items", &self.items.len())
+            .field("next_link", &hidden(&self.next_link))
+            .field("delta_link", &hidden(&self.delta_link))
+            .finish()
+    }
+}
+
+/// Whether a request carries the app's token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Auth {
+    Token,
+    /// A pre-authenticated download address: no token is sent to it.
+    Download,
+}
+
+/// The Graph client of one tenant.
+pub struct Graph {
+    client: reqwest::Client,
+    bases: GraphBases,
+    tokens: AppTokens,
+    /// The organisation's name in its SharePoint hosts (`contoso`).
+    name: String,
+    /// No request is sent before this moment. Set when the server asks for a wait.
+    not_before: Mutex<Instant>,
+    /// Spaces requests out, and learns from the server how fast is too fast.
+    pacer: Pacer,
+    requests: AtomicU64,
+    retries: AtomicU64,
+    throttled: AtomicU64,
+    throttle_wait_ms: AtomicU64,
+    max_attempts: u32,
+    backoff_base: Duration,
+}
+
+impl fmt::Debug for Graph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Graph")
+            .field("name", &self.name)
+            .field("bases", &self.bases)
+            .field("tokens", &self.tokens)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Graph {
+    /// A client for the tenant whose SharePoint host is `host`, sending with `client` to
+    /// `bases` and signing in with `tokens`.
+    ///
+    /// # Errors
+    /// `Failed` when `host` is not a SharePoint host of the worldwide cloud.
+    pub fn new(
+        client: reqwest::Client,
+        bases: GraphBases,
+        host: &str,
+        tokens: AppTokens,
+    ) -> Result<Graph, GraphError> {
+        let host = read_address(host)?;
+        let now = Instant::now();
+        Ok(Graph {
+            client,
+            bases,
+            tokens,
+            name: sharepoint_name(&host).to_owned(),
+            not_before: Mutex::new(now),
+            pacer: Pacer::new(now),
+            requests: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            throttled: AtomicU64::new(0),
+            throttle_wait_ms: AtomicU64::new(0),
+            max_attempts: MAX_ATTEMPTS,
+            backoff_base: BACKOFF_BASE,
+        })
+    }
+
+    /// Whether the last request for the app's token was refused. Another front end may have
+    /// renewed the client secret, so the connection's row is read again ([`Graphs::for_tenant`]).
+    #[must_use]
+    pub fn sign_in_refused(&self) -> bool {
+        self.tokens.refused()
+    }
+
+    /// This client with `attempts` attempts per request and back-offs from `base`, so a test
+    /// need not wait a minute for a request to give up.
+    #[must_use]
+    pub fn with_retries(mut self, attempts: u32, base: Duration) -> Self {
+        self.max_attempts = attempts.max(1);
+        self.backoff_base = base;
+        self
+    }
+
+    /// The counters of this client's traffic.
+    #[must_use]
+    pub fn stats(&self) -> NetStats {
+        NetStats {
+            requests: self.requests.load(Ordering::Relaxed),
+            retries: self.retries.load(Ordering::Relaxed),
+            throttled: self.throttled.load(Ordering::Relaxed),
+            throttle_wait_ms: self.throttle_wait_ms.load(Ordering::Relaxed),
+            pace: self.pacer.rate(),
+            pace_cuts: self.pacer.cuts(),
+        }
+    }
+
+    /// A Graph address: the base, `v1.0`, then `segments`.
+    fn api(&self, segments: &[&str]) -> Result<Url, GraphError> {
+        let mut url = join(&self.bases.graph, &[VERSION])?;
+        url.path_segments_mut()
+            .map_err(|()| GraphError::Failed(BAD_BASE))?
+            .extend(segments);
+        Ok(url)
+    }
+
+    fn gate(&self) -> MutexGuard<'_, Instant> {
+        self.not_before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until requests may go again, or answers `Throttled` when that is more than
+    /// [`LONGEST_WAIT`] away.
+    async fn wait_for_gate(&self) -> Result<(), GraphError> {
+        let until = *self.gate();
+        let wait = until.saturating_duration_since(Instant::now());
+        if wait > LONGEST_WAIT {
+            return Err(GraphError::Throttled {
+                retry_after: whole_seconds(wait),
+            });
+        }
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        Ok(())
+    }
+
+    /// Holds every request back for `delay`. Several requests in flight are often throttled
+    /// together; only the time this actually adds to the wait is counted.
+    fn hold_off(&self, delay: Duration) {
+        let now = Instant::now();
+        let Some(until) = now.checked_add(delay) else {
+            return;
+        };
+        let mut gate = self.gate();
+        let already = (*gate).max(now);
+        if until > already {
+            let added = u64::try_from((until - already).as_millis()).unwrap_or(u64::MAX);
+            self.throttle_wait_ms.fetch_add(added, Ordering::Relaxed);
+            *gate = until;
+        }
+    }
+
+    /// The wait before attempt `attempt + 1`: doubling from twice the base, with jitter.
+    fn backoff(&self, attempt: u32) -> Duration {
+        let base = u64::try_from(self.backoff_base.as_millis()).unwrap_or(u64::MAX);
+        let doubled = base.saturating_mul(1u64 << attempt.min(6));
+        let jitter = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos()))
+            .unwrap_or(0)
+            % (base / 5 * 4 + 1);
+        Duration::from_millis(doubled.saturating_add(jitter))
+    }
+
+    /// Sends a request, honouring the server's throttling and retrying what is safe to retry.
+    /// `make` is called once per attempt.
+    async fn send(
+        &self,
+        auth: Auth,
+        make: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, GraphError> {
+        let mut attempt = 0u32;
+        let mut renewed = false;
+        loop {
+            self.wait_for_gate().await?;
+            let slot = self.pacer.reserve(Instant::now());
+            if !slot.is_zero() {
+                tokio::time::sleep(slot).await;
+            }
+            let mut builder = make(&self.client);
+            if auth == Auth::Token {
+                let token = self.tokens.token(&self.client, false).await?;
+                builder = builder.bearer_auth(token);
+            }
+            attempt += 1;
+            let (client, request) = builder.build_split();
+            let request = request.map_err(|_| GraphError::Failed(BAD_BASE))?;
+            // What is being asked, for the log: the method and the path only, and nothing of a
+            // download address, which is pre-authenticated.
+            let what = match auth {
+                Auth::Token => {
+                    let path: String = request.url().path().chars().take(90).collect();
+                    format!("{} {path}", request.method())
+                }
+                Auth::Download => "a download".to_owned(),
+            };
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            // A sending error is dropped: its text can carry the address.
+            let Ok(response) = client.execute(request).await else {
+                if attempt >= self.max_attempts {
+                    eprintln!(
+                        "sharecraft-server: Graph {what} could not be sent after {attempt} attempts"
+                    );
+                    return Err(GraphError::Offline);
+                }
+                self.retries.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(self.backoff(attempt)).await;
+                continue;
+            };
+            let status = response.status();
+            if status.is_success() {
+                return Ok(response);
+            }
+            match status.as_u16() {
+                401 if auth == Auth::Token && !renewed => {
+                    renewed = true;
+                    self.tokens.token(&self.client, true).await?;
+                }
+                code @ (429 | 503 | 509) => {
+                    // The server is asking for a pause. Wait as long as it says.
+                    self.throttled.fetch_add(1, Ordering::Relaxed);
+                    let delay =
+                        retry_after(response.headers()).unwrap_or_else(|| self.backoff(attempt));
+                    self.hold_off(delay);
+                    if delay > LONGEST_WAIT || attempt >= self.max_attempts {
+                        eprintln!(
+                            "sharecraft-server: Graph answered {code} to {what}; asked to wait {}s",
+                            delay.as_secs()
+                        );
+                        return Err(GraphError::Throttled { retry_after: delay });
+                    }
+                    eprintln!(
+                        "sharecraft-server: Graph answered {code} to {what}; waiting {}s as asked",
+                        delay.as_secs()
+                    );
+                    let _ = self.pacer.slow_down(Instant::now(), delay);
+                }
+                code @ (500 | 502 | 504) => {
+                    if attempt >= self.max_attempts {
+                        eprintln!(
+                            "sharecraft-server: Graph answered {code} to {what} {attempt} times"
+                        );
+                        return Err(GraphError::Failed(SERVER_TROUBLE));
+                    }
+                    self.retries.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(self.backoff(attempt)).await;
+                }
+                code => return Err(error_for(code)),
+            }
+        }
+    }
+
+    /// The JSON of a `GET` with the token.
+    async fn get_json(&self, url: Url) -> Result<Value, GraphError> {
+        let response = self.send(Auth::Token, |c| c.get(url.clone())).await?;
+        read_json(response).await
+    }
+
+    /// A link from Graph (a next or delta link) is followed with the token attached, so it must
+    /// point back at the same server and nowhere else.
+    fn trusted_link(&self, link: &str) -> Result<Url, GraphError> {
+        let url = Url::parse(link).map_err(|_| GraphError::Failed(FOREIGN_LINK))?;
+        let base = &self.bases.graph;
+        if url.scheme() == base.scheme()
+            && url.host_str() == base.host_str()
+            && url.port_or_known_default() == base.port_or_known_default()
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
+            Ok(url)
+        } else {
+            Err(GraphError::Failed(FOREIGN_LINK))
+        }
+    }
+
+    /// Whether `url` may be fetched as a download: `https` on the tenant's `{name}.sharepoint.com`
+    /// or `{name}-my.sharepoint.com` (default port, no user name), or, with loopback test bases
+    /// only, plain `http` on 127.0.0.1 (the fake Graph serves downloads on a port of its own).
+    #[must_use]
+    pub fn download_allowed(&self, url: &DownloadUrl) -> bool {
+        let url = &url.0;
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        if self.bases.is_loopback() && url.scheme() == "http" {
+            return url.host_str() == Some("127.0.0.1");
+        }
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        url.scheme() == "https"
+            && url.port().is_none()
+            && (host.eq_ignore_ascii_case(&format!("{}.sharepoint.com", self.name))
+                || host.eq_ignore_ascii_case(&format!("{}-my.sharepoint.com", self.name)))
+    }
+
+    // ---- libraries ---------------------------------------------------------------------------
+
+    /// The library `drive_id`.
+    ///
+    /// # Errors
+    /// As any request; `Failed` for an answer that is not a library.
+    pub async fn drive(&self, drive_id: &str) -> Result<DriveInfo, GraphError> {
+        self.library(drive_id).await.map(|(info, _)| info)
+    }
+
+    /// The library and, when Graph gives it, its site key `host,siteId,webId`.
+    async fn library(&self, drive_id: &str) -> Result<(DriveInfo, Option<String>), GraphError> {
+        let mut url = self.api(&["drives", drive_id])?;
+        url.set_query(Some(DRIVE_SELECT));
+        let value = self.get_json(url).await?;
+        let info = drive_info(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
+        Ok((info, site_key(&value)))
+    }
+
+    /// The document library behind an address copied from the browser, and its site key
+    /// (`host,siteId,webId`). The address must be on this tenant's SharePoint.
+    ///
+    /// # Errors
+    /// `Failed` for an address that is not usable, not this tenant's, or not a library (the
+    /// site's libraries are not named); `Forbidden` when the site is not granted; as any
+    /// request otherwise.
+    pub async fn resolve_library(&self, address: &str) -> Result<(DriveInfo, String), GraphError> {
+        let url = normalize_library_url(address)?;
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let checked = read_address(&host)?;
+        if checked != host || sharepoint_name(&host) != self.name {
+            return Err(GraphError::Failed(OTHER_TENANT));
+        }
+
+        // First try: ask Graph what the address points to. Under Sites.Selected this may be
+        // refused; the site's own list of libraries is tried next.
+        let share = format!(
+            "u!{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(url.as_str())
+        );
+        match self
+            .get_json(self.api(&["shares", &share, "driveItem"])?)
+            .await
+        {
+            Ok(value) => {
+                if let Some(id) = text(&value, "/parentReference/driveId") {
+                    return self.library_with_site(&id).await;
+                }
+            }
+            Err(
+                e @ (GraphError::Unauthorized | GraphError::Throttled { .. } | GraphError::Offline),
+            ) => {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+
+        // Second try: list the site's libraries and match the address.
+        let segments: Vec<String> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).map(percent_decode).collect())
+            .unwrap_or_default();
+        let drives_url = match segments.as_slice() {
+            [kind, name, ..]
+                if ["sites", "teams", "personal"].contains(&kind.to_ascii_lowercase().as_str()) =>
+            {
+                self.api(&[
+                    "sites",
+                    &format!("{host}:"),
+                    kind,
+                    &format!("{name}:"),
+                    "drives",
+                ])?
+            }
+            _ => self.api(&["sites", &host, "drives"])?,
+        };
+        let listing = match self.get_json(drives_url).await {
+            Ok(value) => value,
+            Err(GraphError::NotFound) => return Err(GraphError::Failed(NO_SITE)),
+            Err(e) => return Err(e),
+        };
+        let wanted = percent_decode(url.path()).to_lowercase();
+        let wanted = wanted.trim_end_matches('/');
+        let drives: Vec<DriveInfo> = listing
+            .get("value")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(drive_info).collect())
+            .unwrap_or_default();
+        let mut best: Option<(usize, &DriveInfo)> = None;
+        for drive in &drives {
+            let Ok(drive_url) = Url::parse(&drive.web_url) else {
+                continue;
+            };
+            let path = percent_decode(drive_url.path()).to_lowercase();
+            let path = path.trim_end_matches('/');
+            let matches = wanted == path || wanted.starts_with(&format!("{path}/"));
+            if matches && best.is_none_or(|(length, _)| path.len() > length) {
+                best = Some((path.len(), drive));
+            }
+        }
+        match best {
+            Some((_, drive)) => self.library_with_site(&drive.id).await,
+            None => Err(GraphError::Failed(NOT_A_LIBRARY)),
+        }
+    }
+
+    async fn library_with_site(&self, drive_id: &str) -> Result<(DriveInfo, String), GraphError> {
+        match self.library(drive_id).await? {
+            (info, Some(key)) => Ok((info, key)),
+            (_, None) => Err(GraphError::Failed(NO_SITE_IDS)),
+        }
+    }
+
+    // ---- items -------------------------------------------------------------------------------
+
+    /// The library's top folder.
+    ///
+    /// # Errors
+    /// As any request; `Failed` for an answer that is not an item.
+    pub async fn root(&self, drive_id: &str) -> Result<GraphItem, GraphError> {
+        let value = self
+            .get_json(self.api(&["drives", drive_id, "root"])?)
+            .await?;
+        parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))
+    }
+
+    /// One page of the library's changes: from the start with no `link`, otherwise from a next
+    /// or delta link Graph gave (refused unless it points back at the Graph base).
+    ///
+    /// # Errors
+    /// `Resync` when the link is no longer good (410); `Failed` for a foreign link, before any
+    /// token is asked for; as any request otherwise.
+    pub async fn delta(&self, drive_id: &str, link: Option<&str>) -> Result<DeltaPage, GraphError> {
+        let url = match link {
+            Some(link) => self.trusted_link(link)?,
+            None => self.api(&["drives", drive_id, "root", "delta"])?,
+        };
+        let response = self
+            .send(Auth::Token, |c| {
+                c.get(url.clone()).header("Prefer", DELTA_PREFER)
+            })
+            .await?;
+        let value = read_json(response).await?;
+        let raw: &[Value] = value
+            .get("value")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let items: Vec<GraphItem> = raw.iter().filter_map(parse_item).collect();
+        let shared_changed = raw
+            .iter()
+            .filter(|v| match v.get(SHARED_CHANGED) {
+                Some(Value::Bool(flag)) => *flag,
+                Some(Value::String(word)) => word.eq_ignore_ascii_case("true"),
+                _ => false,
+            })
+            .filter_map(|v| text(v, "/id"))
+            .collect();
+        Ok(DeltaPage {
+            items,
+            shared_changed,
+            next_link: text(&value, "/@odata.nextLink"),
+            delta_link: text(&value, "/@odata.deltaLink"),
+        })
+    }
+
+    /// One item, and the pre-authenticated address its bytes download from (files only).
+    ///
+    /// # Errors
+    /// As any request; `Failed` for an answer that is not an item.
+    pub async fn item(
+        &self,
+        drive_id: &str,
+        id: &str,
+    ) -> Result<(GraphItem, Option<DownloadUrl>), GraphError> {
+        let url = self.api(&["drives", drive_id, "items", id])?;
+        // Sharing information, as in the change feed: a file with permissions of its own says so.
+        let response = self
+            .send(Auth::Token, |c| {
+                c.get(url.clone()).header("Prefer", "hierarchicalsharing")
+            })
+            .await?;
+        let value = read_json(response).await?;
+        let item = parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
+        let download = value
+            .get("@microsoft.graph.downloadUrl")
+            .and_then(Value::as_str)
+            .and_then(DownloadUrl::parse);
+        Ok((item, download))
+    }
+
+    /// The item at `path` (names joined by `/`, below the library's top folder).
+    ///
+    /// # Errors
+    /// `NotFound` when nothing is there; as any request; `Failed` for an answer that is not an
+    /// item.
+    pub async fn item_at(&self, drive_id: &str, path: &str) -> Result<GraphItem, GraphError> {
+        let mut segments = vec!["drives", drive_id, "root:"];
+        segments.extend(path.split('/').filter(|name| !name.is_empty()));
+        let value = self.get_json(self.api(&segments)?).await?;
+        parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))
+    }
+
+    /// Starts a download from `url`, an address [`Graph::item`] gave: sent with no token, and
+    /// only when [`Graph::download_allowed`] passes it. The answer's body is the file.
+    ///
+    /// # Errors
+    /// `Failed` for an address on any other host, before anything is sent; as any request
+    /// otherwise.
+    pub async fn open_download(&self, url: &DownloadUrl) -> Result<Download, GraphError> {
+        if !self.download_allowed(url) {
+            return Err(GraphError::Failed(FOREIGN_DOWNLOAD));
+        }
+        self.send(Auth::Download, |c| c.get(url.0.clone()))
+            .await
+            .map(Download)
+    }
+}
+
+/// A pre-authenticated download address. Its query is a credential, so it has no `Display` and
+/// its `Debug` shows nothing of it; it reaches the network only through [`Graph::open_download`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct DownloadUrl(Url);
+
+impl DownloadUrl {
+    /// The address in `text`, or `None` when it is not a URL.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Url::parse(text).ok().map(Self)
+    }
+
+    /// Whether `text` shows this address: all of it, its path or its query. The address itself
+    /// is never given out; this is for tests that prove it is not printed.
+    #[must_use]
+    pub fn appears_in(&self, text: &str) -> bool {
+        text.contains(self.0.as_str())
+            || text.contains(self.0.path())
+            || self.0.query().is_some_and(|query| text.contains(query))
+    }
+}
+
+impl std::fmt::Debug for DownloadUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DownloadUrl([hidden])")
+    }
+}
+
+/// A started download. Its `Debug` hides the address a `reqwest::Response` would print.
+pub struct Download(reqwest::Response);
+
+impl Download {
+    /// The advertised length of the body, when there is one.
+    #[must_use]
+    pub fn content_length(&self) -> Option<u64> {
+        self.0.content_length()
+    }
+
+    /// The next piece of the body, or `None` at its end.
+    ///
+    /// # Errors
+    /// `Offline` when the connection fails part-way.
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, GraphError> {
+        let chunk = self.0.chunk().await.map_err(|_| GraphError::Offline)?;
+        Ok(chunk.map(|piece| piece.to_vec()))
+    }
+
+    /// The whole body.
+    ///
+    /// # Errors
+    /// `Offline` when the connection fails part-way.
+    pub async fn bytes(self) -> Result<Vec<u8>, GraphError> {
+        let bytes = self.0.bytes().await.map_err(|_| GraphError::Offline)?;
+        Ok(bytes.to_vec())
+    }
+}
+
+impl std::fmt::Debug for Download {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Download({})", self.0.status().as_u16())
+    }
+}
+
+/// `wait` rounded up to whole seconds.
+fn whole_seconds(wait: Duration) -> Duration {
+    Duration::from_secs(wait.as_secs() + u64::from(wait.subsec_nanos() > 0))
+}
+
+/// The body of a successful answer as JSON.
+async fn read_json(response: reqwest::Response) -> Result<Value, GraphError> {
+    let bytes = response.bytes().await.map_err(|_| GraphError::Offline)?;
+    serde_json::from_slice(&bytes).map_err(|_| GraphError::Failed(UNEXPECTED))
+}
+
+/// The error for an answer's status. The answer's text is never read.
+pub(crate) fn error_for(status: u16) -> GraphError {
+    match status {
+        410 => GraphError::Resync,
+        404 => GraphError::NotFound,
+        409 | 412 => GraphError::Conflict,
+        401 => GraphError::Unauthorized,
+        403 => GraphError::Forbidden,
+        423 => GraphError::Locked,
+        507 => GraphError::Failed(OUT_OF_SPACE),
+        400..=499 => GraphError::Failed(REFUSED),
+        _ => GraphError::Failed(SERVER_TROUBLE),
+    }
+}
+
+/// The string at a JSON pointer.
+fn text(value: &Value, pointer: &str) -> Option<String> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn drive_info(value: &Value) -> Option<DriveInfo> {
+    Some(DriveInfo {
+        id: text(value, "/id")?,
+        name: text(value, "/name").unwrap_or_else(|| "Documents".to_owned()),
+        web_url: text(value, "/webUrl").unwrap_or_default(),
+        drive_type: text(value, "/driveType").unwrap_or_default(),
+    })
+}
+
+/// The site key `host,siteId,webId` from a drive's `sharePointIds`.
+fn site_key(value: &Value) -> Option<String> {
+    let host = text(value, "/sharePointIds/siteUrl")
+        .and_then(|s| Url::parse(&s).ok())
+        .and_then(|s| s.host_str().map(str::to_owned))?;
+    let site = text(value, "/sharePointIds/siteId")?;
+    let web = text(value, "/sharePointIds/webId")?;
+    Some(format!("{host},{site},{web}"))
+}
+
+fn parse_time(s: &str) -> Option<i64> {
+    let t = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
+    i64::try_from(t.unix_timestamp_nanos()).ok()
+}
+
+/// Reads one driveItem from Graph's JSON; `None` without an id.
+///
+/// A package (a OneNote notebook) is [`GraphKind::Package`], and so is an item with no facet
+/// ShareCraft knows, so both are hidden. A malware facet sets `flagged`, whatever the kind.
+#[must_use]
+pub fn parse_item(v: &Value) -> Option<GraphItem> {
+    let id = text(v, "/id")?;
+    let deleted = v.get("deleted").is_some() || v.get("@removed").is_some();
+    let is_root = v.get("root").is_some();
+    let kind = if v.get("package").is_some() {
+        GraphKind::Package
+    } else if v.get("folder").is_some() || is_root {
+        GraphKind::Folder
+    } else if v.get("file").is_some() || deleted {
+        GraphKind::File
+    } else {
+        GraphKind::Package
+    };
+    let mtime_ns = text(v, "/fileSystemInfo/lastModifiedDateTime")
+        .or_else(|| text(v, "/lastModifiedDateTime"))
+        .and_then(|s| parse_time(&s));
+    Some(GraphItem {
+        id,
+        parent_id: if is_root {
+            None
+        } else {
+            text(v, "/parentReference/id")
+        },
+        name: text(v, "/name").unwrap_or_default(),
+        kind,
+        size: v.get("size").and_then(Value::as_u64).unwrap_or(0),
+        etag: text(v, "/eTag"),
+        quick_xor: text(v, "/file/hashes/quickXorHash"),
+        mtime_ns,
+        is_root,
+        deleted,
+        // With `hierarchicalsharing` asked for, Graph puts a sharing facet only on an item
+        // where a permission hierarchy starts: one that does not simply take its folder's
+        // permissions. The facet is there, possibly empty, even when the item is not shared
+        // with anyone. The library's top folder always starts one.
+        own_permissions: !is_root && v.get("shared").is_some_and(|s| !s.is_null()),
+        flagged: v.get("malware").is_some_and(|m| !m.is_null()),
+        checked_out_by: text(v, "/publication/checkedOutBy/user/displayName"),
+        modified_by: text(v, "/lastModifiedBy/user/displayName"),
+        web_url: text(v, "/webUrl"),
+    })
+}
+
+// ---- addresses (ported from DriveCraft src/paths.rs) --------------------------------------------
+
+/// Tidies a library address pasted from the browser into the library's own address: view pages
+/// (`/Forms/AllItems.aspx`), query strings and sharing prefixes (`/:f:/r/`) are dropped.
+///
+/// # Errors
+/// `Failed` for text that is not a web address, or not `https://`.
+pub fn normalize_library_url(input: &str) -> Result<Url, GraphError> {
+    let mut url = Url::parse(input.trim()).map_err(|_| GraphError::Failed(NOT_A_WEB_ADDRESS))?;
+    if url.scheme() != "https" {
+        return Err(GraphError::Failed(NOT_HTTPS));
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    let mut segments: Vec<String> = url
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).map(percent_decode).collect())
+        .unwrap_or_default();
+    // A sharing-style prefix: /:f:/r/sites/...
+    if segments.len() >= 2
+        && segments
+            .first()
+            .is_some_and(|s| s.len() > 1 && s.starts_with(':') && s.ends_with(':'))
+    {
+        segments = segments.into_iter().skip(2).collect();
+    }
+    if let Some(at) = segments
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case("Forms"))
+    {
+        segments.truncate(at);
+    }
+    if segments
+        .last()
+        .is_some_and(|last| last.to_ascii_lowercase().ends_with(".aspx"))
+    {
+        segments.pop();
+    }
+    url.path_segments_mut()
+        .map_err(|()| GraphError::Failed(NOT_A_WEB_ADDRESS))?
+        .clear()
+        .extend(segments.iter().map(String::as_str));
+    Ok(url)
+}
+
+/// What an address says about its site: the host, and for `/sites/name`, `/teams/name` and
+/// `/personal/name` paths the kind and the name. `None` for an address that is not usable.
+pub(crate) fn site_parts(address: &str) -> Option<(String, Option<(String, String)>)> {
+    let url = normalize_library_url(address).ok()?;
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|s| {
+            s.filter(|p| !p.is_empty())
+                .map(percent_decode)
+                .take(2)
+                .collect()
+        })
+        .unwrap_or_default();
+    let named = match segments.as_slice() {
+        [kind, name]
+            if ["sites", "teams", "personal"].contains(&kind.to_ascii_lowercase().as_str()) =>
+        {
+            Some((kind.clone(), name.clone()))
+        }
+        _ => None,
+    };
+    Some((host, named))
+}
+
+/// The site as Graph names it from an address: `host:/sites/name`, as far as the address says.
+/// Empty for an address that is not usable.
+pub(crate) fn site_of_address(address: &str) -> String {
+    match site_parts(address) {
+        Some((host, Some((kind, name)))) => format!("{host}:/{kind}/{name}"),
+        Some((host, None)) => host,
+        None => String::new(),
+    }
+}
+
+/// Undoes `%XX` escapes (bytes that are not valid UTF-8 afterwards become U+FFFD).
+#[must_use]
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let escaped = (byte == b'%')
+            .then(|| bytes.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(decoded) => {
+                out.push(decoded);
+                at += 3;
+            }
+            None => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---- one client per tenant ----------------------------------------------------------------------
+
+/// The context a tenant's client secret is sealed with.
+#[must_use]
+pub fn secret_context(tenant: Uuid) -> Vec<u8> {
+    format!("graph-client-secret:{tenant}").into_bytes()
+}
+
+/// One [`Graph`] per recorded tenant, built on first use, so the pacer and the hold-off gate
+/// cover every request made with that tenant's app.
+pub struct Graphs {
+    client: reqwest::Client,
+    /// Each client with the id of the secret it signs in with.
+    graphs: Mutex<HashMap<Uuid, (SecretId, Arc<Graph>)>>,
+    /// Attempts and back-off base for clients built from now on, so a test need not wait a
+    /// minute for a request to give up.
+    retries: Mutex<Option<(u32, Duration)>>,
+    /// Waits and bounds of the administrator's sign-in; a test lowers them.
+    signin_timing: Mutex<SigninTiming>,
+}
+
+impl fmt::Debug for Graphs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Graphs")
+            .field("tenants", &self.lock().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Graphs {
+    /// No clients yet, and the HTTP client they will share.
+    ///
+    /// # Errors
+    /// `Failed` when the HTTP client cannot be built.
+    pub fn new() -> Result<Graphs, GraphError> {
+        Ok(Graphs {
+            client: http_client()?,
+            graphs: Mutex::new(HashMap::new()),
+            retries: Mutex::new(None),
+            signin_timing: Mutex::new(SigninTiming::default()),
+        })
+    }
+
+    /// The waits and bounds a sign-in run uses now.
+    #[must_use]
+    pub fn signin_timing(&self) -> SigninTiming {
+        self.signin_timing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Makes the sign-in runs started from now on use `timing`. For tests.
+    pub fn set_signin_timing_for_tests(&self, timing: SigninTiming) {
+        *self
+            .signin_timing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = timing;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, (SecretId, Arc<Graph>)>> {
+        self.graphs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The client of the recorded tenant `tenant`; on first use its client secret is read
+    /// through the secret store, and the bases come from the configuration.
+    ///
+    /// Another front end may have renewed the secret. A client whose last request for a token
+    /// was refused ([`Graph::sign_in_refused`]) is checked against the connection's row: when the
+    /// row has another secret, a new client is built and kept; when it has the same one, or the
+    /// row is gone, the answer is as it was (`NotFound` for a row that is gone).
+    ///
+    /// # Errors
+    /// `NotFound` when no such tenant is recorded; `Failed` when the record or the secret
+    /// cannot be read, or the host is not usable.
+    pub async fn for_tenant(
+        &self,
+        state: &AppState,
+        tenant: Uuid,
+    ) -> Result<Arc<Graph>, GraphError> {
+        let cached = self
+            .lock()
+            .get(&tenant)
+            .map(|(secret, graph)| (*secret, Arc::clone(graph)));
+        if let Some((_, graph)) = &cached
+            && !graph.sign_in_refused()
+        {
+            return Ok(Arc::clone(graph));
+        }
+        let record = state
+            .db()
+            .graph_tenant(tenant)
+            .await
+            .map_err(|e| {
+                eprintln!("sharecraft-server: database failure: {e}");
+                GraphError::Failed(DATABASE)
+            })?
+            .ok_or(GraphError::NotFound);
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                if cached.is_some() {
+                    self.forget(tenant);
+                }
+                return Err(error);
+            }
+        };
+        if let Some((secret, graph)) = cached
+            && secret == record.secret
+        {
+            return Ok(graph);
+        }
+        self.build(state, &record).await
+    }
+
+    /// After a request made with `old` was refused: the client to try again with, when the
+    /// connection's secret was changed meanwhile (`None` when there is nothing new to try).
+    pub async fn rebuilt(
+        &self,
+        state: &AppState,
+        tenant: Uuid,
+        old: &Arc<Graph>,
+    ) -> Option<Arc<Graph>> {
+        match self.for_tenant(state, tenant).await {
+            Ok(newer) if !Arc::ptr_eq(&newer, old) => Some(newer),
+            _ => None,
+        }
+    }
+
+    /// Runs `call` with `graph`. When it is refused as `Unauthorized` and another front end has
+    /// renewed the secret, runs it once more with the rebuilt client. Answers the client that
+    /// gave the answer, so later calls need not be refused again.
+    ///
+    /// # Errors
+    /// The error of the last call.
+    pub async fn with_rebuild<T, F, Fut>(
+        &self,
+        state: &AppState,
+        tenant: Uuid,
+        graph: Arc<Graph>,
+        mut call: F,
+    ) -> Result<(Arc<Graph>, T), GraphError>
+    where
+        F: FnMut(Arc<Graph>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, GraphError>>,
+    {
+        match call(Arc::clone(&graph)).await {
+            Ok(found) => Ok((graph, found)),
+            Err(GraphError::Unauthorized) => match self.rebuilt(state, tenant, &graph).await {
+                Some(newer) => call(Arc::clone(&newer)).await.map(|found| (newer, found)),
+                None => Err(GraphError::Unauthorized),
+            },
+            Err(other) => Err(other),
+        }
+    }
+
+    /// A client for `record`, kept for the next caller.
+    async fn build(
+        &self,
+        state: &AppState,
+        record: &records::GraphTenant,
+    ) -> Result<Arc<Graph>, GraphError> {
+        let db = state.db();
+        let tenant = record.id;
+        let secret = state
+            .secret_store()
+            .get(db, record.secret, &secret_context(tenant))
+            .await
+            .map_err(|e| {
+                eprintln!(
+                    "sharecraft-server: the client secret of Microsoft 365 tenant {tenant} could \
+                     not be read: {e}"
+                );
+                GraphError::Failed(NO_SECRET)
+            })?
+            .ok_or(GraphError::Failed(NO_SECRET))?;
+        let secret = String::from_utf8(secret).map_err(|_| GraphError::Failed(NO_SECRET))?;
+        let bases = match &state.config().graph_test_bases {
+            Some(bases) => bases.clone(),
+            None => GraphBases::production()?,
+        };
+        let tokens = AppTokens::new(
+            &bases,
+            &record.tenant_id,
+            &record.client_id,
+            Secret::new(secret),
+        );
+        let mut graph = Graph::new(self.client.clone(), bases, &record.host, tokens)?;
+        let retries = *self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((attempts, base)) = retries {
+            graph = graph.with_retries(attempts, base);
+        }
+        let graph = Arc::new(graph);
+        // Another caller may have built one with this secret meanwhile: the first one kept wins.
+        let mut kept = self.lock();
+        if let Some((secret, other)) = kept.get(&tenant)
+            && *secret == record.secret
+            && !other.sign_in_refused()
+        {
+            return Ok(Arc::clone(other));
+        }
+        kept.insert(tenant, (record.secret, Arc::clone(&graph)));
+        Ok(graph)
+    }
+
+    /// Makes the clients built from now on give a request up after `attempts` tries, waiting
+    /// from `base` between them. For tests; clients already built are not changed.
+    pub fn set_retries_for_tests(&self, attempts: u32, base: Duration) {
+        *self.retries.lock().unwrap_or_else(PoisonError::into_inner) = Some((attempts, base));
+    }
+
+    /// Drops the client of `tenant`, after its secret changed or it was removed; the next use
+    /// builds a new one.
+    pub fn forget(&self, tenant: Uuid) {
+        self.lock().remove(&tenant);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_browser_addresses() {
+        let u = normalize_library_url(
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Forms/AllItems.aspx?viewid=1",
+        )
+        .unwrap();
+        assert_eq!(
+            u.as_str(),
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents"
+        );
+        let u = normalize_library_url(
+            "https://contoso.sharepoint.com/:f:/r/sites/Team/Shared%20Documents?csf=1",
+        )
+        .unwrap();
+        assert_eq!(
+            u.as_str(),
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents"
+        );
+        assert!(normalize_library_url("http://contoso.sharepoint.com/x").is_err());
+        assert!(normalize_library_url("not a link").is_err());
+    }
+
+    #[test]
+    fn percent_decoding_leaves_broken_escapes() {
+        assert_eq!(percent_decode("Shared%20Documents"), "Shared Documents");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    #[test]
+    fn errors_by_status() {
+        assert_eq!(error_for(410), GraphError::Resync);
+        assert_eq!(error_for(404), GraphError::NotFound);
+        assert_eq!(error_for(412), GraphError::Conflict);
+        assert_eq!(error_for(403), GraphError::Forbidden);
+        assert_eq!(error_for(423), GraphError::Locked);
+        assert_eq!(error_for(507), GraphError::Failed(OUT_OF_SPACE));
+        assert_eq!(error_for(400), GraphError::Failed(REFUSED));
+    }
+
+    #[test]
+    fn test_bases_are_loopback_only() {
+        assert!(GraphBases::loopback("http://127.0.0.1:8210", "http://127.0.0.1:8210/").is_some());
+        for bad in [
+            "https://127.0.0.1:8210",
+            "http://localhost:8210",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8210/v1.0",
+            "http://user@127.0.0.1:8210",
+            "http://10.0.0.1:8210",
+            "https://graph.microsoft.com",
+        ] {
+            assert!(
+                GraphBases::loopback(bad, "http://127.0.0.1:1").is_none(),
+                "{bad}"
+            );
+        }
+        assert!(!GraphBases::production().unwrap().is_loopback());
+    }
+
+    #[test]
+    fn user_agent_names_sharecraft() {
+        assert!(USER_AGENT.starts_with("ISV|ThineCraft|ShareCraft/"));
+    }
+}

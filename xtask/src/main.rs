@@ -17,6 +17,10 @@
 //! - `fake-icap [--port 1344] [--preview 1024|none] [--slow] [--fail]` runs a small ICAP
 //!   server for development: content holding the EICAR test string is infected, anything else
 //!   clean;
+//! - `fake-graph [--port 8210] [--files 50] [--secret-file PATH]` serves a fake Microsoft Graph
+//!   and sign-in service on 127.0.0.1 (the port and the next one, for downloads) with a sample
+//!   SharePoint library, for development; it prints the base addresses and a test client id,
+//!   and writes the test secret to a file whose path it prints;
 //! - `package [--out DIR]` makes a ready-to-run Windows package (release builds, the pages, the
 //!   editors and a private PostgreSQL) and zips it; see `package.rs`.
 
@@ -24,6 +28,9 @@ mod editors;
 // Also included by the server's tests, which use the parts the command does not.
 #[allow(dead_code)]
 mod fake_icap;
+// Also included by the server's tests, which use the parts the command does not.
+#[allow(dead_code)]
+mod fake_graph;
 mod fake_secret_provider;
 mod package;
 mod tls_proxy;
@@ -57,13 +64,14 @@ fn main() -> ExitCode {
         Some("scale") => scale(),
         Some("editors") => editors::dispatch(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("fake-icap") => fake_icap::run(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("fake-graph") => fake_graph::run(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("fake-secret-provider") => {
             fake_secret_provider::run(&std::env::args().skip(2).collect::<Vec<_>>())
         }
         Some("package") => package::run_package(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("tls-proxy") => tls_proxy::run(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => Err(
-            "usage: cargo xtask <web|check|licences|wasm|pages|test|scale|editors|fake-icap|fake-secret-provider|package|tls-proxy>"
+            "usage: cargo xtask <web|check|licences|wasm|pages|test|scale|editors|fake-icap|fake-graph|fake-secret-provider|package|tls-proxy>"
                 .to_owned(),
         ),
     };

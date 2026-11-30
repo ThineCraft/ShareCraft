@@ -10,6 +10,7 @@ mod bulk;
 pub(crate) mod content;
 mod docs;
 mod explorer;
+pub(crate) mod graph_signin;
 mod groups;
 mod libraries;
 mod links;
@@ -21,6 +22,7 @@ mod requests;
 mod roles;
 mod session;
 mod settings;
+pub(crate) mod setup_command;
 mod sites;
 mod sources;
 mod templates;
@@ -107,6 +109,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/sites/{id}/libraries/share", post(sources::connect_share))
         .route("/sites/{id}/libraries/s3", post(sources::connect_s3))
         .route(
+            "/sites/{id}/libraries/sharepoint",
+            post(sources::connect_sharepoint),
+        )
+        .route(
             "/libraries/{id}/source",
             get(sources::show)
                 .patch(sources::change)
@@ -132,6 +138,52 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/settings/s3", get(settings::s3).put(settings::change_s3))
         .route("/s3/endpoints", get(settings::s3_names))
+        .route("/sharepoint/libraries", get(sources::approved_names))
+        .route("/settings/microsoft365", get(settings::microsoft365))
+        .route(
+            "/settings/microsoft365/tenants/{id}",
+            put(settings::put_tenant).delete(settings::remove_tenant),
+        )
+        .route(
+            "/settings/microsoft365/libraries",
+            post(settings::approve_library),
+        )
+        .route(
+            "/settings/microsoft365/libraries/{id}",
+            delete(settings::withdraw_library),
+        )
+        .route(
+            "/settings/microsoft365/libraries/{id}/check",
+            post(settings::check_library),
+        )
+        .route(
+            "/settings/microsoft365/signins",
+            post(graph_signin::start_signin),
+        )
+        .route(
+            "/settings/microsoft365/signins/{run}",
+            get(graph_signin::signin_status).delete(graph_signin::cancel_signin),
+        )
+        .route(
+            "/settings/microsoft365/tenants/{id}/check",
+            post(graph_signin::check_connection),
+        )
+        .route(
+            "/settings/microsoft365/setup-commands",
+            post(setup_command::make_command),
+        )
+        .route(
+            "/settings/microsoft365/setup-commands/current",
+            get(setup_command::current_command),
+        )
+        .route(
+            "/microsoft365/setup-script/{code}",
+            get(setup_command::script).post(setup_command::save_client),
+        )
+        .route(
+            "/microsoft365/signin-callback",
+            get(graph_signin::signin_callback),
+        )
         .route(
             "/libraries/{id}",
             get(libraries::show).patch(libraries::change),
@@ -344,7 +396,10 @@ async fn no_store(request: Request, next: Next) -> Response {
 
 /// Refuses requests from other origins, and requests that change something without `Origin`.
 async fn require_same_origin(request: Request, next: Next) -> Response {
-    let origin_needed = request.method() != Method::GET;
+    // The setup script posts its answer from PowerShell, which sends no `Origin`, and it has no
+    // cookie session: the one-time code in the path is the proof, so a page on another site
+    // gains nothing by sending this request. Exactly this route is exempt.
+    let origin_needed = request.method() != Method::GET && !is_setup_script_post(&request);
     if !SameOrigin::of(request.extensions())
         || (origin_needed && !request.headers().contains_key(ORIGIN))
     {
@@ -353,8 +408,19 @@ async fn require_same_origin(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+/// `POST /api/microsoft365/setup-script/{code}`, as the router sees it (nested under `/api`, so
+/// the prefix may or may not be stripped).
+fn is_setup_script_post(request: &Request) -> bool {
+    let path = request.uri().path();
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    request.method() == Method::POST
+        && path
+            .strip_prefix("/microsoft365/setup-script/")
+            .is_some_and(|code| !code.is_empty() && !code.contains('/'))
+}
+
 /// An API failure, answered as `{"error": "<code>"}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ApiError {
     /// 400: the body is not the JSON expected.
     BadRequest,
@@ -386,6 +452,8 @@ pub(crate) enum ApiError {
     BuiltinRole,
     /// 409: the group is still assigned somewhere.
     GroupInUse,
+    /// An organisation-wide record (a Microsoft 365 tenant) is still used by another.
+    InUse,
     /// 400: a site's groups cannot be deleted.
     SiteGroup,
     /// 409: another item in the same place already has that name (ignoring case).
@@ -605,6 +673,42 @@ pub(crate) enum ApiError {
     /// 422: the image cannot be a tab icon: a png or svg, square within 10 %, a png at least
     /// 32 pixels a side, at most 256 KiB; or a brand image that is not of kind `icon`.
     NotAnIcon,
+    /// 422: Microsoft 365 did not accept the app's sign-in, or the address is not one it can use;
+    /// the sentence says what to check.
+    TenantSignInFailed(String),
+    /// 409: an approved library uses the tenant.
+    TenantInUse,
+    /// 409: a tenant for that SharePoint address is recorded already.
+    TenantExists,
+    /// 422: the address is not a SharePoint document library the app can use; the sentence
+    /// says why. (library_not_granted, which carries the site, is answered by the route.)
+    LibraryNotFound(&'static str),
+    /// 409: that library is approved already.
+    LibraryApproved,
+    /// 422: the SharePoint library is not (or no longer) approved by an administrator.
+    SharePointNotApproved,
+    /// 422: the folder is not in the SharePoint library, or is not a folder.
+    SharePointFolderNotFound,
+    /// 503: Microsoft 365 could not be reached, or asked ShareCraft to wait.
+    Microsoft365Unreachable,
+    /// 404: the administrator's sign-in to Microsoft is not set up on this ShareCraft (no setup
+    /// app is configured).
+    SigninUnavailable,
+    /// 409: another Microsoft sign-in is waiting or working.
+    SigninBusy,
+    /// 409: the sign-in has finished already, so it cannot be cancelled.
+    SigninFinished,
+    /// 400: the origin for a setup command is not a bare http or https origin.
+    BadOrigin,
+    /// 400: the origin is plain http on a host other than this computer, which Microsoft does
+    /// not send sign-ins back to (D121).
+    OriginNotHttps,
+    /// 409: the saved ShareCraft Setup client has not registered this address's callback (D117).
+    AddressNotRegistered,
+    /// 410: the setup command's code was used already.
+    SetupCommandUsed,
+    /// 409: a Microsoft 365 connection for this SharePoint host (carried) exists already.
+    AlreadyConnected(String),
     /// 503: the database failed.
     Unavailable,
 }
@@ -632,11 +736,11 @@ impl ApiError {
     }
 
     /// The code the answer's `error` names.
-    pub(crate) fn code(self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         self.status_and_code().1
     }
 
-    pub(crate) fn status_and_code(self) -> (StatusCode, &'static str) {
+    pub(crate) fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
             ApiError::BadRequest => (StatusCode::BAD_REQUEST, "bad_request"),
             ApiError::NotSignedIn => (StatusCode::UNAUTHORIZED, "not_signed_in"),
@@ -652,6 +756,7 @@ impl ApiError {
             ApiError::RoleInUse => (StatusCode::CONFLICT, "role_in_use"),
             ApiError::BuiltinRole => (StatusCode::BAD_REQUEST, "builtin_role"),
             ApiError::GroupInUse => (StatusCode::CONFLICT, "group_in_use"),
+            ApiError::InUse => (StatusCode::CONFLICT, "in_use"),
             ApiError::SiteGroup => (StatusCode::BAD_REQUEST, "site_group"),
             ApiError::NameTaken => (StatusCode::CONFLICT, "name_taken"),
             ApiError::ParentInBin => (StatusCode::CONFLICT, "parent_in_bin"),
@@ -709,7 +814,7 @@ impl ApiError {
             ApiError::SourceItemSaving => (StatusCode::CONFLICT, "source_item_saving"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
-            ApiError::SourceCopyIncomplete { status, code, .. } => (status, code),
+            ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
             ApiError::SourceWriteBlocked => (StatusCode::CONFLICT, "source_write_blocked"),
             ApiError::S3NotWritable => (StatusCode::UNPROCESSABLE_ENTITY, "s3_not_writable"),
             ApiError::ReadWriteAdminOnly => (StatusCode::FORBIDDEN, "read_write_admin_only"),
@@ -773,6 +878,31 @@ impl ApiError {
                 (StatusCode::UNPROCESSABLE_ENTITY, "licence_not_confirmed")
             }
             ApiError::NotAnIcon => (StatusCode::UNPROCESSABLE_ENTITY, "not_an_icon"),
+            ApiError::TenantSignInFailed(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "tenant_sign_in_failed")
+            }
+            ApiError::TenantInUse => (StatusCode::CONFLICT, "tenant_in_use"),
+            ApiError::TenantExists => (StatusCode::CONFLICT, "tenant_exists"),
+            ApiError::LibraryNotFound(_) => (StatusCode::UNPROCESSABLE_ENTITY, "library_not_found"),
+            ApiError::LibraryApproved => (StatusCode::CONFLICT, "library_already_approved"),
+            ApiError::SharePointNotApproved => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "sharepoint_not_approved")
+            }
+            ApiError::SharePointFolderNotFound => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "sharepoint_folder_not_found",
+            ),
+            ApiError::Microsoft365Unreachable => {
+                (StatusCode::SERVICE_UNAVAILABLE, "microsoft365_unreachable")
+            }
+            ApiError::SigninUnavailable => (StatusCode::NOT_FOUND, "signin_unavailable"),
+            ApiError::SigninBusy => (StatusCode::CONFLICT, "signin_busy"),
+            ApiError::SigninFinished => (StatusCode::CONFLICT, "signin_finished"),
+            ApiError::BadOrigin => (StatusCode::BAD_REQUEST, "bad_origin"),
+            ApiError::OriginNotHttps => (StatusCode::BAD_REQUEST, "origin_not_https"),
+            ApiError::AddressNotRegistered => (StatusCode::CONFLICT, "address_not_registered"),
+            ApiError::SetupCommandUsed => (StatusCode::GONE, "setup_command_used"),
+            ApiError::AlreadyConnected(_) => (StatusCode::CONFLICT, "tenant_exists"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }
@@ -794,6 +924,8 @@ impl From<AccessError> for ApiError {
             AccessError::RoleInUse => ApiError::RoleInUse,
             AccessError::BuiltinRole => ApiError::BuiltinRole,
             AccessError::GroupInUse => ApiError::GroupInUse,
+            AccessError::InUse => ApiError::InUse,
+            AccessError::TooMany(limit) => ApiError::TooMany(limit),
             AccessError::SiteGroup => ApiError::SiteGroup,
             AccessError::LinkGroup => ApiError::LinkGroup,
             AccessError::LinkRoleTooHigh => ApiError::LinkRoleTooHigh,
@@ -1118,6 +1250,68 @@ impl IntoResponse for ApiError {
                 "error": code,
                 "message": crate::secrets::SecretError::Lost.to_string(),
             }),
+            ApiError::TenantSignInFailed(message) => {
+                json!({ "error": code, "message": message })
+            }
+            ApiError::LibraryNotFound(message) => json!({ "error": code, "message": message }),
+            ApiError::SigninUnavailable => json!({
+                "error": code,
+                "message": "Signing in to Microsoft to set things up is not available here. Set it up by hand.",
+            }),
+            ApiError::SigninBusy => json!({
+                "error": code,
+                "message": "Another Microsoft sign-in is in progress. Wait for it, or cancel it.",
+            }),
+            ApiError::SigninFinished => json!({
+                "error": code,
+                "message": "That sign-in has finished already.",
+            }),
+            ApiError::BadOrigin => json!({
+                "error": code,
+                "message": "The address must be http or https, a host and an optional port, with no path.",
+            }),
+            ApiError::OriginNotHttps => json!({
+                "error": code,
+                "message": "Microsoft only sends sign-ins back to https addresses or to this computer. Open ShareCraft at its https address to use these, or set it up by hand below.",
+            }),
+            ApiError::AddressNotRegistered => json!({
+                "error": code,
+                "message": "ShareCraft Setup does not know this address yet. Make a new setup command from this address.",
+            }),
+            ApiError::SetupCommandUsed => json!({
+                "error": code,
+                "message": "This setup command was already used. Make a new one in ShareCraft.",
+            }),
+            ApiError::AlreadyConnected(host) => json!({
+                "error": code,
+                "message": format!(
+                    "{host} is already connected. Use Renew secret, or remove the connection first."
+                ),
+            }),
+            ApiError::TenantInUse => json!({
+                "error": code,
+                "message": "An approved SharePoint library uses this Microsoft 365 connection. Withdraw its approval first.",
+            }),
+            ApiError::TenantExists => json!({
+                "error": code,
+                "message": "A Microsoft 365 connection for that SharePoint address exists already.",
+            }),
+            ApiError::LibraryApproved => json!({
+                "error": code,
+                "message": "That library is approved already.",
+            }),
+            ApiError::SharePointNotApproved => json!({
+                "error": code,
+                "message": "An administrator has not approved this SharePoint library. Ask one to approve it in the settings.",
+            }),
+            ApiError::SharePointFolderNotFound => json!({
+                "error": code,
+                "message": "That folder is not in the SharePoint library.",
+            }),
+            ApiError::Microsoft365Unreachable => json!({
+                "error": code,
+                "message": "ShareCraft could not reach Microsoft 365. Try again in a moment.",
+            }),
             _ => json!({ "error": code }),
         };
         (status, Json(body)).into_response()
@@ -1218,6 +1412,25 @@ fn source_unavailable_message(reason: &str, kind: SourceKind) -> &'static str {
                 "This library has used its request budget for the month. Files opened before still open; a library owner can raise the budget."
             }
             _ => "This file cannot be read from S3 storage right now.",
+        };
+    }
+    if kind == SourceKind::SharePoint {
+        return match reason {
+            "gone" => "This file is no longer in the SharePoint library.",
+            "denied" => "ShareCraft is not allowed to open this file in SharePoint.",
+            "offline" => {
+                "SharePoint cannot be reached. Files opened before still open; others will open when it is back."
+            }
+            "changing" => {
+                "This file changed in SharePoint while it was being read. Try again in a moment."
+            }
+            "too_large" => {
+                "This file is too large to open from SharePoint with the current cache size."
+            }
+            "not_approved" => "This SharePoint library is no longer approved for ShareCraft.",
+            "locked" => "This file is locked in SharePoint. Try again when it is free.",
+            "flagged" => "SharePoint marked this file as unsafe, so ShareCraft will not open it.",
+            _ => "This file cannot be read from SharePoint right now.",
         };
     }
     match reason {
@@ -1379,6 +1592,8 @@ mod tests {
             source_create_batch_size: crate::config::DEFAULT_SOURCE_CREATE_BATCH_SIZE,
             s3_plain_loopback: false,
             secret_provider: None,
+            graph_test_bases: None,
+            graph_setup_client: crate::config::SetupClientSetting::Unset,
         };
         let store = RevisionStore::open(&crate::library_path(dir)).unwrap();
         let blobs = revisions::BlobStore::open(&crate::blobs_path(dir)).unwrap();

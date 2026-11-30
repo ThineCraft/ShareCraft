@@ -39,6 +39,7 @@ import {
   siteChrome,
 } from './common.js';
 import { forgetOpened, rememberOpened } from './start.js';
+import { sharePointFileNote } from './sharepoint.js';
 import { activityPanel } from './activity.js';
 import { downloadNote, liveLook, liveStatus, setupEditorFrame } from './editor-frame.js';
 import { connectLive, liveNotice, onlyEditor, pickBanner, shownBanner, trackUnsaved, warnOnLeave } from './live-host.js';
@@ -223,6 +224,7 @@ async function main() {
   showDetail();
   setRole(doc.access);
   showDownload();
+  showSharePointNote();
   showWrites();
   if (doc.editor === 'other') loadSiblings();
   await openAsChosen();
@@ -688,6 +690,17 @@ function setRole(access) {
 
 function contentUrl(revision) {
   return `/api/docs/${seg(docId)}/content?revision=${encodeURIComponent(revision)}`;
+}
+
+/** A SharePoint file says who has it checked out and, to the library's owners, links to its page there. */
+function showSharePointNote() {
+  const box = $('sharepoint-note');
+  const { checkedOut, url, linkText } = sharePointFileNote(removed ? null : doc?.external);
+  const parts = [];
+  if (checkedOut) parts.push(h('span', {}, checkedOut));
+  if (url) parts.push(h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, linkText));
+  box.replaceChildren(...parts.flatMap((part, at) => (at ? [' ', part] : [part])));
+  box.hidden = parts.length === 0;
 }
 
 // The bar's Download link fetches the revision this page knows; there is none before a save.

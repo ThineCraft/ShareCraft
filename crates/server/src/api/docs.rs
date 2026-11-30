@@ -179,6 +179,46 @@ struct ExternalDetail {
     /// `true` for an S3 object in an archive storage class that has not been restored.
     #[serde(skip_serializing_if = "Option::is_none")]
     storage_class_archived: Option<bool>,
+    /// Who has a SharePoint file checked out, when someone has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked_out_by: Option<String>,
+    /// The file's page in SharePoint: for the library's owners only, as the library's address is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sharepoint_url: Option<String>,
+}
+
+/// What a SharePoint library's walk knows of its item `remote_id` for the file details: who has
+/// it checked out, and its address in SharePoint when `caller` is one of the library's owners (an
+/// administrator, whoever connected it, or one who manages its access).
+async fn sharepoint_facts(
+    state: &AppState,
+    caller: &Signed,
+    item: &records::ExternalItem,
+) -> Result<(Option<String>, Option<String>), ApiError> {
+    let (Some(remote_id), records::SourceKind::SharePoint) = (&item.remote_id, item.kind) else {
+        return Ok((None, None));
+    };
+    let db = state.db();
+    let Some(known) = db
+        .graph_item(item.library, remote_id)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+    else {
+        return Ok((None, None));
+    };
+    let user = &caller.session.user;
+    let owner = user.is_admin
+        || db
+            .source_of(item.library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .is_some_and(|(config, _)| config.connected_by == user.id)
+        || db
+            .effective_access(user.id, item.library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .is_some_and(|access| access.can_manage_access());
+    Ok((known.checked_out_by, known.web_url.filter(|_| owner)))
 }
 
 pub(crate) fn unavailable_name(unavailable: Unavailable) -> &'static str {
@@ -188,6 +228,7 @@ pub(crate) fn unavailable_name(unavailable: Unavailable) -> &'static str {
         Unavailable::TooLarge => "too_large",
         Unavailable::Locked => "locked",
         Unavailable::Archived => "archived",
+        Unavailable::Flagged => "flagged",
     }
 }
 
@@ -266,6 +307,10 @@ pub(crate) async fn open(
         }
     };
     let staged_bytes = pending.as_ref().map(|pending| pending.blob.size);
+    let (checked_out_by, sharepoint_url) = match &external {
+        Some(item) => sharepoint_facts(&state, &signed, item).await?,
+        None => (None, None),
+    };
     let external = match (external, staged_bytes) {
         (None, Some(bytes)) => Some(ExternalDetail {
             bytes,
@@ -273,8 +318,12 @@ pub(crate) async fn open(
             read: true,
             unavailable: None,
             storage_class_archived: None,
+            checked_out_by: None,
+            sharepoint_url: None,
         }),
         (external, _) => external.map(|item| ExternalDetail {
+            checked_out_by,
+            sharepoint_url,
             bytes: staged_bytes.unwrap_or(item.size),
             modified_at: OffsetDateTime::from_unix_timestamp_nanos(i128::from(item.mtime_ns))
                 .ok()

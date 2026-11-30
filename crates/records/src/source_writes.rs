@@ -1046,7 +1046,7 @@ impl Db {
     /// The tracking row of `node` in its connected library, if it has one.
     pub async fn source_item_of(&self, node: NodeId) -> Result<Option<SourceItem>, DbError> {
         let row = sqlx::query(
-            "select node_id, path, repository_path, blob_sha, size from source_items \
+            "select node_id, path, repository_path, blob_sha, size, remote_id from source_items \
              where node_id = $1",
         )
         .bind(node.0)

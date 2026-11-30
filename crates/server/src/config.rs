@@ -8,6 +8,7 @@ use std::time::Duration;
 use records::Editor;
 
 use crate::deployment::Deployment;
+use crate::graph::GraphBases;
 use crate::secret_provider::SecretProviderSettings;
 
 /// Address used when `SHARECRAFT_ADDR` is not set.
@@ -23,6 +24,10 @@ pub const DEFAULT_EDITORS: &str = "./editors";
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// GitHub's API address, used when `SHARECRAFT_GITHUB_API` is not set.
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
+
+/// The application id of ThineCraft's "ShareCraft Setup" app. Filled in when ThineCraft
+/// registers it; until then the sign-in buttons are hidden unless the setting names one.
+pub const DEFAULT_SETUP_CLIENT_ID: Option<&str> = None;
 /// Tree nodes a file-share sync creates in one Git commit and PostgreSQL transaction.
 pub const DEFAULT_SOURCE_CREATE_BATCH_SIZE: usize = 200;
 /// Largest safe file-share creation batch. This keeps allocations bounded and leaves the
@@ -98,6 +103,25 @@ pub struct Config {
     /// The outside secret provider, when `SHARECRAFT_SECRET_PROVIDER` and
     /// `SHARECRAFT_SECRET_PROVIDER_TOKEN_FILE` set one up; secrets are sealed here when `None`.
     pub secret_provider: Option<SecretProviderSettings>,
+    /// Loopback test bases for Microsoft Graph and its sign-in service, from
+    /// `SHARECRAFT_GRAPH_BASE` and `SHARECRAFT_GRAPH_LOGIN` (both `http://127.0.0.1:<port>`);
+    /// Microsoft's own addresses when `None`. People using ShareCraft never choose them.
+    pub graph_test_bases: Option<GraphBases>,
+    /// What `SHARECRAFT_GRAPH_SETUP_CLIENT_ID` says about the "ShareCraft Setup" app the sign-in
+    /// buttons use: a fixed application id (in lower case), `off` (no sign-in, no setup command)
+    /// or nothing (the saved setting, then [`DEFAULT_SETUP_CLIENT_ID`], decide). Not a secret.
+    pub graph_setup_client: SetupClientSetting,
+}
+
+/// What the environment says about the setup client (D103).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupClientSetting {
+    /// A GUID, in lower case, fixes the id.
+    Fixed(String),
+    /// `off` or an empty value hides every sign-in button and the setup command.
+    Off,
+    /// The variable is not set.
+    Unset,
 }
 
 /// A database URL. It usually holds a password, so `Debug` never shows it.
@@ -187,6 +211,26 @@ pub enum ConfigError {
          yet: {0}. Leave SHARECRAFT_LIVE_EDITORS unset in production mode"
     )]
     LiveNotReadyForProduction(&'static str),
+    /// The Graph test bases are not both loopback addresses, or only one is set. The values are
+    /// not repeated.
+    #[error(
+        "SHARECRAFT_GRAPH_BASE and SHARECRAFT_GRAPH_LOGIN are for tests: set both to an address \
+         like http://127.0.0.1:8210, or leave both unset"
+    )]
+    BadGraphBases,
+    /// The Graph test bases are set in production mode, where Microsoft's own addresses are the
+    /// only ones allowed.
+    #[error(
+        "SHARECRAFT_GRAPH_BASE and SHARECRAFT_GRAPH_LOGIN are for tests and are not accepted in \
+         production mode. Leave both unset in production mode"
+    )]
+    GraphBasesInProduction,
+    /// The setup client id is not a GUID. The value is not repeated.
+    #[error(
+        "SHARECRAFT_GRAPH_SETUP_CLIENT_ID is not an application id: give a GUID like \
+         00000000-0000-0000-0000-000000000000, or off."
+    )]
+    BadGraphSetupClient,
     /// The secret provider settings cannot be used; the sentence says why.
     #[error("{0}")]
     SecretProvider(String),
@@ -210,6 +254,18 @@ fn refuse_live_in_production(
             Err(ConfigError::LiveNotReadyForProduction(blocker))
         }
         _ => Ok(()),
+    }
+}
+
+/// Refuses the Graph test bases in production mode.
+fn refuse_graph_bases_in_production(
+    production: bool,
+    bases: Option<&GraphBases>,
+) -> Result<(), ConfigError> {
+    if production && bases.is_some() {
+        Err(ConfigError::GraphBasesInProduction)
+    } else {
+        Ok(())
     }
 }
 
@@ -270,6 +326,10 @@ impl Config {
         let hsts_seconds = read_var("SHARECRAFT_HSTS_SECONDS")?;
         let github_api = github_api_from(read_var("SHARECRAFT_GITHUB_API")?.as_deref())?;
         let live_editors = live_editors_from(read_var("SHARECRAFT_LIVE_EDITORS")?.as_deref())?;
+        let graph_test_bases = graph_test_bases_from(
+            read_var("SHARECRAFT_GRAPH_BASE")?.as_deref(),
+            read_var("SHARECRAFT_GRAPH_LOGIN")?.as_deref(),
+        )?;
         let mut config = Self::from_values_in(
             DeploymentValues {
                 public_url: public_url.as_deref(),
@@ -288,8 +348,15 @@ impl Config {
             &live_editors,
             LIVE_PRODUCTION_BLOCKERS,
         )?;
+        refuse_graph_bases_in_production(
+            config.deployment.is_production(),
+            graph_test_bases.as_ref(),
+        )?;
         config.github_api = github_api;
         config.live_editors = live_editors;
+        config.graph_test_bases = graph_test_bases;
+        config.graph_setup_client =
+            graph_setup_client_from(read_var("SHARECRAFT_GRAPH_SETUP_CLIENT_ID")?.as_deref())?;
         config.secret_provider =
             SecretProviderSettings::from_env().map_err(ConfigError::SecretProvider)?;
         Ok(config)
@@ -377,6 +444,8 @@ impl Config {
             source_create_batch_size: DEFAULT_SOURCE_CREATE_BATCH_SIZE,
             s3_plain_loopback: false,
             secret_provider: None,
+            graph_test_bases: None,
+            graph_setup_client: SetupClientSetting::Unset,
         })
     }
 }
@@ -422,6 +491,45 @@ pub fn github_api_from(value: Option<&str>) -> Result<String, ConfigError> {
         return Err(bad());
     }
     Ok(trimmed.to_owned())
+}
+
+/// The Graph test bases from `SHARECRAFT_GRAPH_BASE` and `SHARECRAFT_GRAPH_LOGIN`: `None` when
+/// both are unset, the bases when both are `http://127.0.0.1:<port>`.
+///
+/// # Errors
+/// `BadGraphBases` for any other value, or when only one is set.
+pub fn graph_test_bases_from(
+    base: Option<&str>,
+    login: Option<&str>,
+) -> Result<Option<GraphBases>, ConfigError> {
+    match (base, login) {
+        (None, None) => Ok(None),
+        (Some(base), Some(login)) => GraphBases::loopback(base, login)
+            .map(Some)
+            .ok_or(ConfigError::BadGraphBases),
+        _ => Err(ConfigError::BadGraphBases),
+    }
+}
+
+/// The setup client setting from `SHARECRAFT_GRAPH_SETUP_CLIENT_ID`'s value: `Unset` when the
+/// variable is missing, `Off` for `off` or an empty value (no sign-in), `Fixed` with a GUID in
+/// lower case.
+///
+/// # Errors
+/// `BadGraphSetupClient` for anything else; the value is not repeated.
+pub fn graph_setup_client_from(value: Option<&str>) -> Result<SetupClientSetting, ConfigError> {
+    let Some(value) = value else {
+        return Ok(SetupClientSetting::Unset);
+    };
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("off") {
+        return Ok(SetupClientSetting::Off);
+    }
+    if crate::graph_auth::is_guid(value) {
+        Ok(SetupClientSetting::Fixed(value.to_ascii_lowercase()))
+    } else {
+        Err(ConfigError::BadGraphSetupClient)
+    }
 }
 
 /// Parses a listening address, any IP address and port, for production mode.
@@ -581,6 +689,88 @@ mod tests {
         ] {
             assert_eq!(github_api_from(Some(bad)), Err(ConfigError::BadGithubApi));
         }
+    }
+
+    #[test]
+    fn graph_test_bases_are_loopback_or_unset() {
+        assert_eq!(graph_test_bases_from(None, None), Ok(None));
+        let bases = graph_test_bases_from(
+            Some("http://127.0.0.1:8210"),
+            Some("http://127.0.0.1:8210/"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(bases.is_loopback());
+        assert_eq!(bases.graph.as_str(), "http://127.0.0.1:8210/");
+        for (base, login) in [
+            (Some("http://127.0.0.1:8210"), None),
+            (None, Some("http://127.0.0.1:8210")),
+            (
+                Some("https://graph.microsoft.com"),
+                Some("http://127.0.0.1:8210"),
+            ),
+            (
+                Some("http://127.0.0.1:8210"),
+                Some("http://evil.example.com:8210"),
+            ),
+            (Some("http://0.0.0.0:8210"), Some("http://127.0.0.1:8210")),
+        ] {
+            assert_eq!(
+                graph_test_bases_from(base, login),
+                Err(ConfigError::BadGraphBases),
+                "{base:?} {login:?}"
+            );
+        }
+        let defaults =
+            Config::from_values(None, None, None, Some("postgres://local"), None, None).unwrap();
+        assert_eq!(defaults.graph_test_bases, None);
+    }
+
+    #[test]
+    fn setup_client_unset_is_unset() {
+        assert_eq!(graph_setup_client_from(None), Ok(SetupClientSetting::Unset));
+    }
+
+    #[test]
+    fn setup_client_off_or_empty_hides() {
+        for hidden in ["off", "OFF", "", "  "] {
+            assert_eq!(
+                graph_setup_client_from(Some(hidden)),
+                Ok(SetupClientSetting::Off),
+                "{hidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_client_guid_is_lowercased() {
+        assert_eq!(
+            graph_setup_client_from(Some(" 3A5B1C2D-0000-4000-8000-1234567890AB ")),
+            Ok(SetupClientSetting::Fixed(
+                "3a5b1c2d-0000-4000-8000-1234567890ab".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn setup_client_bad_value_refuses_without_echo() {
+        let bad = "not-a-guid-secret-looking-value";
+        let error = graph_setup_client_from(Some(bad)).unwrap_err();
+        assert_eq!(error, ConfigError::BadGraphSetupClient);
+        assert!(!error.to_string().contains(bad));
+    }
+
+    #[test]
+    fn production_refuses_the_graph_test_bases() {
+        let bases =
+            graph_test_bases_from(Some("http://127.0.0.1:8210"), Some("http://127.0.0.1:8210"))
+                .unwrap();
+        assert_eq!(
+            refuse_graph_bases_in_production(true, bases.as_ref()),
+            Err(ConfigError::GraphBasesInProduction)
+        );
+        assert!(refuse_graph_bases_in_production(false, bases.as_ref()).is_ok());
+        assert!(refuse_graph_bases_in_production(true, None).is_ok());
     }
 
     #[test]

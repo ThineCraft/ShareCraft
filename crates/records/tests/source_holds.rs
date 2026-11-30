@@ -151,6 +151,7 @@ async fn track(f: &Fixture, repository_path: &str, path: &str) -> NodeId {
                 size: 4,
                 mtime_ns: 1_700_000_000_000_000_000,
                 tag: Some(object_tag(4, 1_700_000_000, "\"etag\"", false)),
+                remote_id: None,
             },
         )
         .await
@@ -850,6 +851,7 @@ async fn a_new_file_takes_the_folder_of_its_tracked_parent() {
             repository_path: "docs/".into(),
             blob_sha: None,
             size: 0,
+            remote_id: None,
         }],
     )
     .await

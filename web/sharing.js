@@ -24,6 +24,49 @@ import { mountAdminShell } from './admin-shell.js';
 import { navigationBody, navigationEditor, placePicker } from './navigation.js';
 import { validSharePath } from './source-panel.js';
 import { LOGIN_HELP, loginErrorText, loginRows, loginServers, removeLoginQuestion, runsAsLoginLine } from './share-logins.js';
+import {
+  APPROVE_AGAIN_NOTE,
+  GRANT_HELP,
+  GRANT_WHO,
+  SECRET_NOTE,
+  SETUP_STEPS,
+  SETUP_WARNING,
+  SIGNIN_UNVERIFIED,
+  SIGNIN_WHO,
+  checkText,
+  connectedText,
+  dateParts,
+  expiryOf,
+  LOST_TOUCH,
+  grantApproved,
+  graphExplorerRequest,
+  libraryRows,
+  microsoftErrorText,
+  needsGrant,
+  organisationOf,
+  pollDelay,
+  pollGivesUp,
+  removeTenantQuestion,
+  setUpByText,
+  signinPanel,
+  signinStartErrorText,
+  signinView,
+  SETUP_COMMAND_INTRO,
+  SIGNIN_START_PENDING,
+  NOT_HTTPS_NOTICE,
+  OPEN_SIGNIN_LINK,
+  originAllowsMicrosoftSignin,
+  publishingLine,
+  publishSecondsLeft,
+  SETUP_ONE_LINE_NOTE,
+  SETUP_POLICY_NOTE,
+  SETUP_SAVED_LINES,
+  setupClientOrganisation,
+  setupCommandView,
+  tenantRows,
+  validClientId,
+  withdrawQuestion,
+} from './sharepoint.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -48,6 +91,40 @@ let scanner = null; // the scanner settings as the server last answered them
 
 let s3Answer = null; // the S3 settings as the server last answered them: endpoints and in_use
 let sharesAnswer = null; // the file-share settings as the server last answered them
+let m365Answer = null; // the Microsoft 365 tenants and approved libraries as the server last answered them
+let m365Editing = null; // the tenant whose secret is being replaced, or null when adding
+let m365Grant = null; // what "Check" under the grant request asks again
+// The sign-in run this page shows. Nothing secret is kept: the address of the Microsoft sign-in is
+// shown only as a link when the browser refused the tab, and is never stored.
+let signinRun = null; // {id, purpose, organisation, openUrl: string | null}
+let signinLast = null; // the last status answer for that run
+let signinTimer = null; // the next poll
+let signinBusy = false; // a start is being answered, or a run is waiting or working
+let publishTimer = null; // the one-second tick of the ShareCraft Setup publishing countdown
+let signinShown = null; // the kind of panel on show, so that focus moves only when it changes
+let signinDismissed = null; // a finished run the administrator closed
+let signinPolling = false; // whether a run is being followed (the timers rest while the page is hidden)
+let signinPollSeq = 0; // each poll takes a number; an answer with an old number is ignored
+let signinFailures = 0; // polls that failed in a row
+let signinFailSince = null; // when the failures began
+let signinArranged = null; // whether sign-in was available when "Set it up by hand" is arranged for this page load
+let cmdRun = null; // the setup command on show: {expiresAt, state}
+let cmdTimer = null; // the next poll of its state
+let cmdClock = null; // the tick that keeps its minutes right
+let cmdSeq = 0; // each poll takes a number; an answer with an old number is ignored
+let cmdFailures = 0;
+let cmdFailSince = null;
+let cmdPolling = false; // whether it is being followed (the timers rest while the page is hidden)
+/** Where the panel sits for each purpose: under the card, the connections table or the refusal. */
+const PANEL_HOSTS = { setup: 'm365-setup-panel-host', renew: 'm365-renew-panel-host', grant: 'm365-grant-panel-host' };
+const SIGNIN_POLL_MS = 3000;
+const SIGNIN_TICK_MS = 15000;
+
+// Whether Microsoft can send a sign-in back to this page (D121), and the wait for a new ShareCraft Setup (D122).
+const ORIGIN_OK = originAllowsMicrosoftSignin(location.origin);
+
+/** Seconds until a brand-new ShareCraft Setup is published at Microsoft (D122); 0 when there is nothing to wait for. */
+const publishLeft = () => publishSecondsLeft(m365Answer?.setup_client?.registered_at ?? null);
 const MIB = 1024 * 1024;
 
 /** The sentence for each reason the server gives for an endpoint, in plain words. */
@@ -88,9 +165,69 @@ const S3_FIELD = {
 const S3_FIELDS = ['name', 'url', 'region', 'style', 'allow'];
 
 
+// The four tabs. The hash names the tab (#general, #safety, #storage, #navigation) or an element
+// inside a panel (#m365, #s3, ...): that panel is shown and the element scrolled to. Panels are only
+// hidden, never removed, so every field keeps what was typed in it when another tab is chosen.
+const TAB_NAMES = ['general', 'safety', 'storage', 'navigation'];
+const tabList = $('settings-tabs');
+const tabButtons = [...tabList.querySelectorAll('[role=tab]')];
+
+function hashTarget() {
+  let id = '';
+  try {
+    id = decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return { tab: 'general', element: null };
+  }
+  if (TAB_NAMES.includes(id)) return { tab: id, element: null };
+  const element = id ? document.getElementById(id) : null;
+  const panel = element?.closest('[role=tabpanel]');
+  return panel ? { tab: panel.id.replace(/^panel-/, ''), element } : { tab: 'general', element: null };
+}
+
+function selectTab(name) {
+  for (const button of tabButtons) {
+    const on = button.dataset.tab === name;
+    button.setAttribute('aria-selected', String(on));
+    button.tabIndex = on ? 0 : -1;
+    $(button.getAttribute('aria-controls')).hidden = !on;
+    if (on) button.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
+}
+
+/** Shows the tab the hash asks for; with `scroll`, brings an element the hash names into view. */
+function applyHash(scroll = false) {
+  const { tab, element } = hashTarget();
+  selectTab(tab);
+  if (scroll && element && !element.hidden) element.scrollIntoView?.({ block: 'start' });
+}
+
+function chooseTab(name) {
+  if (location.hash === `#${name}`) applyHash();
+  else location.hash = name; // a new history entry, so Back returns to the tab before
+}
+
+tabList.addEventListener('click', (event) => {
+  const button = event.target.closest('[role=tab]');
+  if (button) chooseTab(button.dataset.tab);
+});
+tabList.addEventListener('keydown', (event) => {
+  const at = tabButtons.indexOf(event.target.closest('[role=tab]'));
+  if (at < 0) return;
+  const last = tabButtons.length - 1;
+  const to = { ArrowLeft: at === 0 ? last : at - 1, ArrowRight: at === last ? 0 : at + 1, Home: 0, End: last }[event.key];
+  if (to === undefined) return;
+  event.preventDefault();
+  tabButtons[to].focus();
+  chooseTab(tabButtons[to].dataset.tab);
+});
+addEventListener('hashchange', () => applyHash(true));
+applyHash();
+
 if (!me.is_admin) {
   status.textContent = 'Only administrators can change the organisation settings.';
 } else {
+  tabList.hidden = false;
   const result = await api('GET', '/settings/sharing');
   if (result.ok) {
     show(result.data);
@@ -104,7 +241,9 @@ if (!me.is_admin) {
   await showScanner();
   await showS3Storage();
   await showShares();
+  await showMicrosoft365();
   await showGlobal();
+  applyHash(true); // sections appear as they load: an element the hash names can be scrolled to now
 }
 
 function show(settings) {
@@ -620,6 +759,868 @@ $('shares-limits').addEventListener('submit', async (event) => {
   }
   showShareSettings(result.data);
   noteIn('shares-msg', 'Saved. The new limits apply to the next listing and the next file opened.', true);
+});
+
+// ---- Microsoft 365: connections and approved SharePoint libraries ----
+
+$('m365-setup').replaceChildren(...SETUP_STEPS.map((step) => h('li', {}, step)));
+$('m365-warning').textContent = SETUP_WARNING;
+$('m365-approve-again').textContent = APPROVE_AGAIN_NOTE;
+
+async function showMicrosoft365() {
+  const result = await api('GET', '/settings/microsoft365');
+  if (!result.ok) return noteIn('m365-msg', messageFor(result.error));
+  m365Answer = result.data;
+  arrangeSignin();
+  showTenants();
+  showApproved();
+  showSigninCard();
+  showCommandCard();
+  resumeSignin();
+  $('m365').hidden = false;
+}
+
+/** Puts the form back to adding a connection; the secret field is always emptied. */
+function resetTenantForm() {
+  m365Editing = null;
+  for (const id of ['m365-name', 'm365-address', 'm365-client', 'm365-secret', 'm365-expires']) $(id).value = '';
+  $('m365-form-heading').textContent = 'Add a connection';
+  $('m365-save').textContent = 'Save connection';
+  $('m365-secret').required = false;
+  $('m365-secret-note').textContent = '';
+  $('m365-cancel').hidden = true;
+}
+
+function showTenants() {
+  // The end of a secret is a day, shown as the server gives it (2027-01-31), not moved by a time zone.
+  const rows = tenantRows(m365Answer.tenants);
+  $('m365-tenants').replaceChildren(
+    ...rows.map((row) =>
+      h(
+        'tr',
+        {},
+        h('th', { scope: 'row' }, row.name),
+        h('td', {}, row.address),
+        h('td', {}, row.clientId),
+        h(
+          'td',
+          {},
+          ...dateParts(row.secret).map((part) => (part.nowrap ? h('span', { class: 'nowrap' }, part.text) : part.text)),
+          row.warning ? h('small', { class: 'meta' }, ' ', row.warning) : null,
+        ),
+        h('td', {}, setUpByText(row.setUpBy)),
+        h(
+          'td',
+          {},
+          row.checkPending
+            ? h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'check-again', 'aria-label': `Check again that ${row.name} can sign in` }, 'Check again')
+            : null,
+          row.checkPending ? ' ' : null,
+          // Renew is for a connection ShareCraft set up; one made by hand is renewed in Microsoft Entra.
+          signinAvailable() && row.setUpBy === 'signin'
+            ? h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'renew', 'aria-label': `Renew the client secret of ${row.name}` }, 'Renew secret')
+            : null,
+          signinAvailable() && row.setUpBy === 'signin' ? ' ' : null,
+          h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'replace', 'aria-label': `Replace the client secret of ${row.name}` }, 'Replace'),
+          ' ',
+          h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'remove', 'aria-label': `Remove ${row.name}` }, 'Remove'),
+        ),
+      ),
+    ),
+  );
+  $('m365-tenants-table').hidden = rows.length === 0;
+  $('m365-tenants-none').hidden = rows.length > 0;
+  $('m365-approve-tenant').replaceChildren(...rows.map((row) => h('option', { value: row.id }, `${row.name} (${row.address})`)));
+  $('m365-secret-note').textContent = m365Editing ? SECRET_NOTE : '';
+}
+
+function showApproved() {
+  const rows = libraryRows(m365Answer.libraries);
+  $('m365-libraries').replaceChildren(
+    ...rows.map((row) =>
+      h(
+        'tr',
+        {},
+        h('th', { scope: 'row' }, row.name),
+        h('td', {}, row.site),
+        h('td', {}, connectedText(row.connected)),
+        h(
+          'td',
+          {},
+          h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'check', 'aria-label': `Check ${row.name}` }, 'Check'),
+          ' ',
+          h('button', { type: 'button', class: 'plain', 'data-id': row.id, 'data-action': 'withdraw', 'aria-label': `Stop approving ${row.name}` }, 'Remove'),
+        ),
+      ),
+    ),
+  );
+  $('m365-libraries-table').hidden = rows.length === 0;
+  $('m365-libraries-none').hidden = rows.length > 0;
+}
+
+/** Shows the Graph Explorer request for a site the app may not read yet, or hides it. */
+function showGrant(answer, again) {
+  m365Grant = needsGrant(answer) ? again : null;
+  $('m365-grant').hidden = m365Grant === null;
+  // With sign-in, "Grant access" is the main button and the Graph Explorer request is the fallback.
+  $('m365-grant-signin').hidden = m365Grant === null || !signinAvailable();
+  $('m365-grant-who').textContent = GRANT_WHO;
+  $('m365-grant-help').textContent = GRANT_HELP;
+  $('m365-grant-request').textContent = m365Grant ? graphExplorerRequest(answer.site_id, answer.client_id) : '';
+  $('m365-grant-check').hidden = m365Grant === null;
+  noteIn('m365-grant-msg', '', true);
+}
+
+$('m365-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  noteIn('m365-msg', '');
+  const fail = (text, field) => {
+    noteIn('m365-msg', text);
+    field.focus();
+  };
+  const name = $('m365-name').value.trim();
+  const address = $('m365-address').value.trim();
+  const clientId = $('m365-client').value.trim();
+  const secret = $('m365-secret').value;
+  const expires = expiryOf($('m365-expires').value);
+  if (!name) return fail(microsoftErrorText('invalid_name'), $('m365-name'));
+  if (!address) return fail('Enter the SharePoint address.', $('m365-address'));
+  if (!validClientId(clientId)) return fail(microsoftErrorText('invalid_request'), $('m365-client'));
+  if (!m365Editing && secret === '') return fail('Enter the client secret.', $('m365-secret'));
+  if (expires === null) return fail('Enter the day the secret ends as a date.', $('m365-expires'));
+  const body = { name, address, client_id: clientId };
+  if (secret !== '') body.client_secret = secret;
+  if (expires !== '') body.secret_expires = expires;
+  $('m365-secret').value = ''; // the secret is read once and never put back
+  noteIn('m365-msg', 'Signing in to Microsoft 365…', true);
+  const id = m365Editing ?? crypto.randomUUID();
+  const result = await api('PUT', `/settings/microsoft365/tenants/${encodeURIComponent(id)}`, body);
+  delete body.client_secret;
+  if (!result.ok) {
+    const text = microsoftErrorText(result.error, result.data) || messageFor(result.error);
+    noteIn('m365-msg', `${text}${secret !== '' ? ' Retype the client secret before trying again.' : ''}`);
+    return $('m365-msg').focus();
+  }
+  resetTenantForm();
+  await showMicrosoft365();
+  noteIn('m365-msg', 'Saved. ShareCraft signed in with the client secret.', true);
+  $('m365-msg').focus();
+});
+
+$('m365-cancel').addEventListener('click', () => {
+  resetTenantForm();
+  noteIn('m365-msg', '');
+});
+
+$('m365-tenants').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-id]');
+  if (!button || !m365Answer) return;
+  const tenant = m365Answer.tenants.find((entry) => entry.id === button.dataset.id);
+  if (!tenant) return;
+  noteIn('m365-msg', '');
+  if (button.dataset.action === 'renew') {
+    if (!ORIGIN_OK) return;
+    const tab = openSigninTab(); // inside the click, before any await
+    return startSignin({ purpose: 'renew', tenant: tenant.id }, organisationOf(tenant.host), tab);
+  }
+  if (button.dataset.action === 'check-again') {
+    const checked = await api('POST', `/settings/microsoft365/tenants/${encodeURIComponent(tenant.id)}/check`);
+    if (!checked.ok) {
+      noteIn('m365-msg', microsoftErrorText(checked.error, checked.data) || messageFor(checked.error));
+      return $('m365-msg').focus();
+    }
+    if (checked.data.ok === true) await showMicrosoft365();
+    noteIn('m365-msg', checked.data.message ?? '', checked.data.ok === true);
+    return $('m365-msg').focus();
+  }
+  if (button.dataset.action === 'replace') {
+    // The address, name and id are put back; the secret field is left empty and takes the focus.
+    m365Editing = tenant.id;
+    $('m365-name').value = tenant.name;
+    $('m365-address').value = tenant.host;
+    $('m365-client').value = tenant.client_id;
+    $('m365-expires').value = '';
+    $('m365-secret').value = '';
+    $('m365-form-heading').textContent = `Replace the client secret of ${tenant.name}`;
+    $('m365-save').textContent = 'Save connection';
+    $('m365-secret-note').textContent = SECRET_NOTE;
+    $('m365-cancel').hidden = false;
+    return $('m365-secret').focus();
+  }
+  const sure = await confirmDialog(removeTenantQuestion(tenant.name, tenant.set_up_by), 'Remove connection');
+  if (!sure) return button.focus();
+  const result = await api('DELETE', `/settings/microsoft365/tenants/${encodeURIComponent(tenant.id)}`);
+  if (!result.ok) {
+    noteIn('m365-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    return $('m365-msg').focus();
+  }
+  if (m365Editing === tenant.id) resetTenantForm();
+  await showMicrosoft365();
+  noteIn('m365-msg', `Removed ${tenant.name}.`, true);
+  $('m365-msg').focus(); // the button is gone: the confirmation takes the focus
+});
+
+/** Approves the library at `address` through `tenant`, and shows the grant request when needed. */
+async function approveLibrary(tenant, address) {
+  noteIn('m365-approve-msg', 'Asking SharePoint…', true);
+  const result = await api('POST', '/settings/microsoft365/libraries', { tenant, address });
+  if (result.ok) {
+    $('m365-approve-address').value = '';
+    showGrant(null, null);
+    await showMicrosoft365();
+    noteIn('m365-approve-msg', `Approved ${result.data.name}. Site owners can connect it now.`, true);
+    return $('m365-approve-msg').focus();
+  }
+  if (result.error === 'library_not_granted') {
+    showGrant(result.data, { tenant, address });
+    noteIn('m365-approve-msg', result.data?.message ?? '');
+    return $('m365-approve-msg').focus();
+  }
+  showGrant(null, null);
+  noteIn('m365-approve-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+  $('m365-approve-msg').focus();
+}
+
+$('m365-approve').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const tenant = $('m365-approve-tenant').value;
+  const address = $('m365-approve-address').value.trim();
+  if (!tenant) return noteIn('m365-approve-msg', 'Add a connection first.');
+  if (!address) {
+    noteIn('m365-approve-msg', 'Enter the address of the library.');
+    return $('m365-approve-address').focus();
+  }
+  await approveLibrary(tenant, address);
+});
+
+$('m365-libraries').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-id]');
+  if (!button || !m365Answer) return;
+  const library = m365Answer.libraries.find((entry) => entry.id === button.dataset.id);
+  if (!library) return;
+  noteIn('m365-approve-msg', '');
+  if (button.dataset.action === 'check') {
+    const result = await api('POST', `/settings/microsoft365/libraries/${encodeURIComponent(library.id)}/check`);
+    if (!result.ok) return noteIn('m365-approve-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    showGrant(result.data, { check: library.id });
+    noteIn('m365-approve-msg', `${library.name}: ${checkText(result.data)}`, result.data.ok === true);
+    return $('m365-approve-msg').focus();
+  }
+  const sure = await confirmDialog(withdrawQuestion(library.name, library.connected), 'Remove approval');
+  if (!sure) return button.focus();
+  const result = await api('DELETE', `/settings/microsoft365/libraries/${encodeURIComponent(library.id)}`);
+  if (!result.ok) {
+    noteIn('m365-approve-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    return $('m365-approve-msg').focus();
+  }
+  showGrant(null, null);
+  await showMicrosoft365();
+  noteIn('m365-approve-msg', `Stopped approving ${library.name}.`, true);
+  $('m365-approve-msg').focus();
+});
+
+$('m365-grant-copy').addEventListener('click', async () => {
+  const text = $('m365-grant-request').textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    noteIn('m365-grant-msg', 'Copied.', true);
+  } catch {
+    // No clipboard: the request is selected so that it can be copied by hand.
+    const range = document.createRange();
+    range.selectNodeContents($('m365-grant-request'));
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    noteIn('m365-grant-msg', 'Press Ctrl+C to copy the selected request.', true);
+  }
+});
+
+$('m365-grant-check').addEventListener('click', async () => {
+  if (!m365Grant) return;
+  if (m365Grant.check) {
+    const result = await api('POST', `/settings/microsoft365/libraries/${encodeURIComponent(m365Grant.check)}/check`);
+    if (!result.ok) return noteIn('m365-grant-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    if (result.data.ok) showGrant(null, null);
+    else showGrant(result.data, m365Grant);
+    return noteIn('m365-approve-msg', checkText(result.data), result.data.ok === true);
+  }
+  await approveLibrary(m365Grant.tenant, m365Grant.address);
+});
+
+// ---- Microsoft 365: set up, grant access and renew with one administrator sign-in ----
+
+function signinAvailable() {
+  return m365Answer?.signin_available === true;
+}
+
+/**
+ * With no sign-in available the manual parts show open, as they always did; with one they fold
+ * under "Set it up by hand". Runs on every answer, so the parts fold once a setup command has
+ * made Set up with Microsoft available.
+ */
+function arrangeSignin() {
+  const available = signinAvailable();
+  if (signinArranged === available) return;
+  const first = signinArranged === null;
+  signinArranged = available;
+  for (const id of ['m365-manual', 'm365-grant-manual']) {
+    const details = $(id);
+    const summary = details.querySelector(':scope > summary');
+    if (summary) summary.hidden = !available;
+    if (!available) details.open = true;
+    else if (!first) details.open = false;
+  }
+}
+
+/** Every button that starts a sign-in or a setup command: off for an address Microsoft cannot return to, off while a run is going. */
+function syncSigninButtons() {
+  const left = publishLeft();
+  $('m365-signin-start').disabled = !ORIGIN_OK || left > 0 || signinBusy;
+  $('m365-grant-start').disabled = !ORIGIN_OK || signinBusy;
+  for (const id of ['m365-command-make', 'm365-command-again']) $(id).disabled = !ORIGIN_OK;
+  for (const button of document.querySelectorAll('#m365-tenants button[data-action="renew"]')) button.disabled = !ORIGIN_OK || signinBusy;
+  for (const id of ['m365-signin-notice', 'm365-command-notice', 'm365-grant-notice']) {
+    $(id).hidden = ORIGIN_OK;
+    $(id).textContent = ORIGIN_OK ? '' : NOT_HTTPS_NOTICE;
+  }
+  const line = $('m365-signin-publishing');
+  line.hidden = left <= 0;
+  line.textContent = left > 0 ? publishingLine(left) : '';
+}
+
+/** Runs the publishing countdown once a second until it is over, then lets the button go. */
+function tickPublishing() {
+  clearInterval(publishTimer);
+  publishTimer = null;
+  syncSigninButtons();
+  if (publishLeft() > 0) publishTimer = setInterval(() => {
+    syncSigninButtons();
+    if (publishLeft() <= 0) {
+      clearInterval(publishTimer);
+      publishTimer = null;
+    }
+  }, 1000);
+}
+
+function showSigninCard() {
+  const available = signinAvailable();
+  $('m365-signin-card').hidden = !available;
+  if (available) {
+    $('m365-signin-who').textContent = SIGNIN_WHO;
+    $('m365-signin-unverified').textContent = SIGNIN_UNVERIFIED;
+  }
+  tickPublishing();
+}
+
+/** Draws the panel for a status answer. Focus moves only when the kind of panel changes. */
+function renderSignin(run, quiet = false) {
+  const view = signinView(run, { organisation: signinRun?.organisation ?? '' });
+  const panel = $('m365-signin-panel');
+  if (view === null) {
+    panel.hidden = true;
+    signinShown = null;
+    signinBusy = false;
+    $('m365-signin-opener').hidden = true;
+    syncSigninButtons();
+    return;
+  }
+  const host = $(PANEL_HOSTS[run.purpose] ?? PANEL_HOSTS.setup);
+  if (panel.parentElement !== host) host.append(panel);
+  panel.hidden = false;
+  $('m365-signin-title').textContent = view.title;
+  const statusLine = $('m365-signin-status');
+  statusLine.classList.toggle('ok', view.ok);
+  // Progress is a status; a stopped run's sentence is an alert.
+  statusLine.setAttribute('role', view.ok ? 'status' : 'alert');
+  if (statusLine.textContent !== view.status) statusLine.textContent = view.status;
+  // The link is only for a browser that refused the tab, and only while the run waits for the sign-in.
+  const opener = $('m365-signin-opener');
+  opener.hidden = !(signinRun?.openUrl && view.kind === 'waiting');
+  if (!opener.hidden) {
+    const link = $('m365-signin-open');
+    link.href = signinRun.openUrl;
+    link.textContent = OPEN_SIGNIN_LINK;
+  }
+  const steps = $('m365-signin-steps');
+  steps.hidden = view.steps.length === 0;
+  steps.replaceChildren(
+    ...view.steps.map((row) => h('li', {}, h('span', { class: 'grow' }, row.label), h('strong', {}, row.mark))),
+  );
+  const actions = $('m365-signin-actions');
+  const key = view.buttons.map((button) => button.action).join(' ');
+  if (actions.dataset.key !== key) {
+    actions.dataset.key = key;
+    actions.replaceChildren(
+      ...view.buttons.map((button, index) =>
+        h('button', { type: 'button', class: index === 0 && button.action !== 'cancel' && button.action !== 'dismiss' ? '' : 'plain', 'data-action': button.action }, button.label),
+      ),
+    );
+  }
+  const active = view.kind === 'waiting' || view.kind === 'working';
+  signinBusy = active;
+  syncSigninButtons();
+  if (view.openManual) {
+    const manual = $('m365-manual');
+    if (manual && 'open' in manual) manual.open = true;
+  }
+  if (view.kind !== signinShown) {
+    const before = signinShown;
+    signinShown = view.kind;
+    if (!quiet && (view.focus === 'status' || (before === 'waiting' && view.kind === 'working'))) statusLine.focus();
+  }
+}
+
+function stopPolling() {
+  clearTimeout(signinTimer);
+  signinTimer = null;
+  signinPolling = false;
+  signinPollSeq += 1; // an answer still on its way is ignored
+  signinFailures = 0;
+  signinFailSince = null;
+}
+
+/** Sets the timer and the clock going; nothing runs while the page is hidden. */
+function armPolling(delay) {
+  clearTimeout(signinTimer);
+  signinTimer = null;
+  if (!signinPolling || document.hidden) return;
+  signinTimer = setTimeout(pollSignin, delay);
+}
+
+function beginPolling() {
+  stopPolling();
+  signinPolling = true;
+  armPolling(SIGNIN_POLL_MS);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!signinPolling || !signinRun) return;
+  if (document.hidden) {
+    clearTimeout(signinTimer);
+    signinTimer = null;
+    signinPollSeq += 1;
+    // Time spent hidden never counts toward giving up.
+    signinFailures = 0;
+    signinFailSince = null;
+  } else {
+    // Back on the page: ask at once, then carry on.
+    signinPollSeq += 1;
+    pollSignin();
+  }
+});
+
+async function pollSignin() {
+  clearTimeout(signinTimer);
+  signinTimer = null;
+  if (!signinRun) return;
+  const id = signinRun.id;
+  signinPollSeq += 1;
+  const seq = signinPollSeq;
+  const result = await api('GET', `/settings/microsoft365/signins/${encodeURIComponent(id)}`);
+  if (seq !== signinPollSeq || !signinRun || signinRun.id !== id) return;
+  if (!result.ok) {
+    if (result.status === 404) return finishSignin(signinLast);
+    const now = Date.now();
+    signinFailSince ??= now;
+    if (pollGivesUp(signinFailSince, now)) {
+      stopPolling();
+      const line = $('m365-signin-status');
+      line.setAttribute('role', 'alert');
+      line.classList.remove('ok');
+      line.textContent = LOST_TOUCH;
+      return;
+    }
+    signinFailures += 1;
+    armPolling(pollDelay(signinFailures));
+    return;
+  }
+  signinFailures = 0;
+  signinFailSince = null;
+  signinLast = result.data;
+  renderSignin(result.data);
+  const kind = signinPanel(result.data);
+  if (kind === 'waiting' || kind === 'working') {
+    armPolling(SIGNIN_POLL_MS);
+    return;
+  }
+  await finishSignin(result.data);
+}
+
+/** The run has ended: the link is let go, and the tables show what it did. */
+async function finishSignin(run) {
+  stopPolling();
+  if (signinRun) signinRun.openUrl = null;
+  if (run === null) {
+    renderSignin(null);
+    return;
+  }
+  if (grantApproved(run)) showGrant(null, null);
+  await showMicrosoft365();
+  renderSignin(run, true);
+}
+
+/**
+ * Opens the blank tab the Microsoft sign-in will use. It must run inside the click itself, before any
+ * await, so that pop-up blockers allow it (D123). Null when the browser refused it.
+ */
+function openSigninTab() {
+  try {
+    return window.open('', '_blank');
+  } catch {
+    return null;
+  }
+}
+
+/** A sign-in address the page will follow: https, or this computer. */
+function safeSigninUrl(text) {
+  try {
+    const url = new URL(text);
+    if (url.protocol === 'https:' || url.hostname === 'localhost' || url.hostname === '127.0.0.1') return url.href;
+  } catch {
+    // Not an address.
+  }
+  return null;
+}
+
+/** Closes the blank tab of a start that did not begin a sign-in. */
+function closeSigninTab(tab) {
+  try {
+    tab?.close();
+  } catch {
+    // Already gone.
+  }
+}
+
+/**
+ * Starts a run, sends the tab opened in the click to Microsoft, and follows the run. "tab" is that
+ * blank tab, or null when the browser refused it: the link "Open the Microsoft sign-in" shows then.
+ */
+async function startSignin(body, organisation, tab = null) {
+  noteIn('m365-msg', '');
+  $('m365-command-unregistered').hidden = true;
+  let result;
+  try {
+    result = await api('POST', '/settings/microsoft365/signins', { ...body, origin: location.origin });
+  } catch (error) {
+    closeSigninTab(tab);
+    throw error;
+  }
+  if (!result.ok) {
+    closeSigninTab(tab);
+    if (result.error === 'address_not_registered') {
+      const note = $('m365-command-unregistered');
+      note.textContent = ADDRESS_NOT_REGISTERED;
+      note.hidden = false;
+    }
+    noteIn('m365-msg', signinStartErrorText(result.error, result.data) || messageFor(result.error));
+    return $('m365-msg').focus();
+  }
+  const answer = result.data;
+  const url = safeSigninUrl(answer.authorize_url);
+  let openUrl = null;
+  if (url === null) closeSigninTab(tab);
+  else if (tab && !tab.closed) {
+    try {
+      tab.opener = null;
+      tab.location.href = url;
+    } catch {
+      openUrl = url;
+    }
+  } else {
+    openUrl = url;
+  }
+  stopPolling();
+  signinDismissed = null;
+  signinRun = { id: answer.run, purpose: body.purpose, organisation, openUrl };
+  signinLast = { purpose: body.purpose, state: 'waiting', steps: [] };
+  signinShown = null;
+  renderSignin(signinLast);
+  beginPolling();
+}
+/** A run the page did not start: one still going after a reload, or one that can be continued. */
+function resumeSignin() {
+  if (signinRun) return;
+  const active = m365Answer.active_run ?? null;
+  const last = m365Answer.last_run ?? null;
+  const run = active ?? (last && last.can_continue === true && last.run !== signinDismissed ? last : null);
+  if (run === null) return;
+  const tenant = (m365Answer.tenants ?? []).find((entry) => entry.id === run.connection);
+  signinRun = { id: run.run, purpose: run.purpose, organisation: organisationOf(tenant?.host ?? ''), openUrl: null };
+  signinLast = run;
+  renderSignin(run, true);
+  if (active) beginPolling();
+}
+
+$('m365-signin-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const address = $('m365-signin-address').value.trim();
+  if (!address) {
+    noteIn('m365-msg', 'Enter the SharePoint address.');
+    return $('m365-signin-address').focus();
+  }
+  const body = { purpose: 'setup', address };
+  const name = $('m365-signin-name').value.trim();
+  const library = $('m365-signin-library').value.trim();
+  if (name) body.name = name;
+  if (library) body.library = library;
+  if (!ORIGIN_OK) return;
+  const tab = openSigninTab(); // inside the click, before any await
+  signinBusy = true;
+  syncSigninButtons();
+  showStartPending();
+  try {
+    await startSignin(body, organisationOf(address), tab);
+  } finally {
+    // Any answer ends the wait; renderSignin draws the run if one began, else the note goes.
+    if (signinRun) renderSignin(signinLast, true);
+    else {
+      $('m365-signin-panel').hidden = true;
+      signinShown = null;
+      signinBusy = false;
+      syncSigninButtons();
+    }
+  }
+});
+
+/** The first Set up with Microsoft after a command can wait about a minute: say so, in the status area. */
+function showStartPending() {
+  const panel = $('m365-signin-panel');
+  const host = $(PANEL_HOSTS.setup);
+  if (panel.parentElement !== host) host.append(panel);
+  panel.hidden = false;
+  $('m365-signin-title').textContent = '';
+  const line = $('m365-signin-status');
+  line.classList.add('ok');
+  line.setAttribute('role', 'status');
+  line.textContent = SIGNIN_START_PENDING;
+  $('m365-signin-opener').hidden = true;
+  $('m365-signin-steps').hidden = true;
+  $('m365-signin-actions').replaceChildren();
+  $('m365-signin-actions').dataset.key = '';
+  signinShown = 'pending';
+}
+
+$('m365-signin-actions').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-action]');
+  if (!button || !signinRun) return;
+  const action = button.dataset.action;
+  if (action === 'cancel') {
+    const result = await api('DELETE', `/settings/microsoft365/signins/${encodeURIComponent(signinRun.id)}`);
+    if (!result.ok && result.error !== 'signin_finished') {
+      noteIn('m365-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+      return $('m365-msg').focus();
+    }
+    // Any poll in flight is ignored: pollSignin takes a new number.
+    clearTimeout(signinTimer);
+    signinPolling = true;
+    signinRun.openUrl = null;
+    return pollSignin();
+  }
+  if (action === 'continue') {
+    if (!ORIGIN_OK) return;
+    const from = signinLast?.run ?? signinRun.id;
+    const tab = openSigninTab(); // inside the click, before any await
+    return startSignin({ purpose: 'setup', continue: from }, signinRun.organisation, tab);
+  }
+  // "Start again" and "Close": the panel goes, and the starting control takes the focus.
+  const purpose = signinRun.purpose;
+  signinDismissed = signinRun.id;
+  stopPolling();
+  signinRun = null;
+  signinLast = null;
+  renderSignin(null);
+  if (purpose === 'setup' && signinAvailable()) $('m365-signin-address').focus();
+});
+
+// ---- Microsoft 365: the one-line setup command ----
+// The command's code is kept in this page's memory only and is never put in the page's address.
+
+
+function showCommandCard() {
+  const allowed = m365Answer?.setup_command_allowed === true;
+  const card = $('m365-command-card');
+  card.hidden = !allowed;
+  if (!allowed) {
+    stopCommandPolling();
+    cmdRun = null;
+    return;
+  }
+  const client = m365Answer.setup_client ?? null;
+  const known = client !== null;
+  $('m365-command-heading').hidden = known;
+  $('m365-command-intro').hidden = known;
+  $('m365-command-intro').textContent = known ? '' : SETUP_COMMAND_INTRO;
+  $('m365-command-make').hidden = known;
+  $('m365-command-again').hidden = !known;
+  const organisation = setupClientOrganisation(client);
+  $('m365-command-client').hidden = !organisation;
+  $('m365-command-client').textContent = organisation ? `ShareCraft Setup is registered in ${organisation}.` : '';
+}
+
+function stopCommandPolling() {
+  clearTimeout(cmdTimer);
+  clearInterval(cmdClock);
+  cmdTimer = null;
+  cmdClock = null;
+  cmdPolling = false;
+  cmdSeq += 1;
+  cmdFailures = 0;
+  cmdFailSince = null;
+}
+
+function armCommandPolling(delay) {
+  clearTimeout(cmdTimer);
+  clearInterval(cmdClock);
+  cmdTimer = null;
+  cmdClock = null;
+  if (!cmdPolling || document.hidden) return;
+  cmdTimer = setTimeout(pollCommand, delay);
+  cmdClock = setInterval(() => {
+    if (cmdRun) $('m365-command-minutes').textContent = commandTimeLeft();
+  }, SIGNIN_TICK_MS);
+}
+
+const commandTimeLeft = () => setupCommandView({ state: 'waiting' }, cmdRun.expiresAt).minutes;
+
+function drawCommand(answer, quiet = true) {
+  const view = setupCommandView(answer, cmdRun.expiresAt);
+  const line = $('m365-command-status');
+  line.textContent = view.status;
+  line.classList.toggle('ok', view.ok);
+  line.setAttribute('role', view.ok ? 'status' : 'alert');
+  $('m365-command-lines').hidden = !view.showLines;
+  $('m365-command-minutes').textContent = view.minutes;
+  if (cmdRun.state !== view.state) {
+    cmdRun.state = view.state;
+    if (!quiet) line.focus();
+  }
+  return view;
+}
+
+async function pollCommand() {
+  clearTimeout(cmdTimer);
+  cmdTimer = null;
+  if (!cmdRun) return;
+  cmdSeq += 1;
+  const seq = cmdSeq;
+  const result = await api('GET', '/settings/microsoft365/setup-commands/current');
+  if (seq !== cmdSeq || !cmdRun) return;
+  if (!result.ok) {
+    const now = Date.now();
+    cmdFailSince ??= now;
+    if (pollGivesUp(cmdFailSince, now)) {
+      stopCommandPolling();
+      const line = $('m365-command-status');
+      line.setAttribute('role', 'alert');
+      line.classList.remove('ok');
+      line.textContent = LOST_TOUCH;
+      return;
+    }
+    cmdFailures += 1;
+    armCommandPolling(pollDelay(cmdFailures));
+    return;
+  }
+  cmdFailures = 0;
+  cmdFailSince = null;
+  // /current answers with the newest live command. Another one (made in another tab or window),
+  // or none, means this page's code is void: its lines would serve an expired script.
+  const current = result.data ?? {};
+  const mine = current.state !== null && typeof current.state === 'string'
+    && new Date(current.expires_at).getTime() === new Date(cmdRun.expiresAt).getTime();
+  const view = drawCommand(mine ? current : { state: current.state === null ? 'expired' : 'replaced' }, false);
+  if (view.polling) return armCommandPolling(SIGNIN_POLL_MS);
+  stopCommandPolling();
+  if (view.state === 'done') {
+    // Set up with Microsoft is now available. The command card goes back to "registered in ..."
+    // with Make a new setup client, and the manual parts fold away.
+    cmdRun = null;
+    $('m365-command-panel').hidden = true;
+    await showMicrosoft365();
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!cmdPolling || !cmdRun) return;
+  if (document.hidden) {
+    clearTimeout(cmdTimer);
+    clearInterval(cmdClock);
+    cmdTimer = null;
+    cmdClock = null;
+    cmdSeq += 1;
+    cmdFailures = 0;
+    cmdFailSince = null;
+  } else {
+    cmdSeq += 1;
+    pollCommand();
+  }
+});
+
+async function makeCommand() {
+  noteIn('m365-command-msg', '');
+  $('m365-command-unregistered').hidden = true;
+  if (!ORIGIN_OK) return;
+  const buttons = [$('m365-command-make'), $('m365-command-again')];
+  for (const button of buttons) button.disabled = true;
+  let result;
+  try {
+    result = await api('POST', '/settings/microsoft365/setup-commands', { origin: location.origin });
+  } finally {
+    syncSigninButtons();
+  }
+  if (!result.ok) {
+    noteIn('m365-command-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
+    return $('m365-command-msg').focus();
+  }
+  const answer = result.data;
+  stopCommandPolling();
+  cmdRun = { expiresAt: answer.expires_at, state: null };
+  $('m365-command-windows').textContent = answer.windows;
+  $('m365-command-pwsh').textContent = answer.pwsh;
+  $('m365-command-download').href = answer.download_url;
+  $('m365-command-saved1').textContent = SETUP_SAVED_LINES[0];
+  $('m365-command-saved2').textContent = SETUP_SAVED_LINES[1];
+  $('m365-command-policy').textContent = SETUP_POLICY_NOTE;
+  $('m365-command-oneline').textContent = SETUP_ONE_LINE_NOTE;
+  $('m365-command-panel').hidden = false;
+  drawCommand({ state: 'waiting' });
+  $('m365-command-status').focus();
+  cmdPolling = true;
+  armCommandPolling(SIGNIN_POLL_MS);
+}
+
+$('m365-command-make').addEventListener('click', makeCommand);
+$('m365-command-again').addEventListener('click', makeCommand);
+
+$('m365-command-panel').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-copy]');
+  if (!button) return;
+  const source = $(button.dataset.copy);
+  try {
+    await navigator.clipboard.writeText(source.textContent);
+    button.textContent = 'Copied';
+    setTimeout(() => {
+      button.textContent = 'Copy';
+    }, 2000);
+  } catch {
+    // No clipboard: the line is selected so that it can be copied by hand.
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+  }
+});
+
+$('m365-grant-start').addEventListener('click', async () => {
+  if (!m365Grant || !m365Answer) return;
+  const library = m365Grant.check ? m365Answer.libraries.find((entry) => entry.id === m365Grant.check) : null;
+  const tenant = library?.tenant ?? m365Grant.tenant;
+  const address = library?.address ?? m365Grant.address;
+  if (!tenant || !address) return noteIn('m365-approve-msg', 'This could not be done. Try again in a moment.');
+  if (!ORIGIN_OK) return;
+  const tab = openSigninTab(); // inside the click, before any await
+  const host = m365Answer.tenants.find((entry) => entry.id === tenant)?.host ?? address;
+  await startSignin({ purpose: 'grant', tenant, address }, organisationOf(host), tab);
 });
 
 $('scan-existing').addEventListener('click', async () => {

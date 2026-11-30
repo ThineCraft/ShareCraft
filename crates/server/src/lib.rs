@@ -20,6 +20,11 @@ mod events;
 pub mod external;
 mod file_room;
 pub mod github;
+pub mod graph;
+pub mod graph_auth;
+pub mod graph_directory;
+pub mod graph_signin;
+pub mod graph_source;
 pub mod icap;
 pub mod libraries;
 mod links;
@@ -29,9 +34,11 @@ mod live_room;
 mod live_store;
 mod looks;
 mod members;
+mod pace;
 pub mod photos;
 pub mod previews;
 mod projection;
+pub mod quickxor;
 mod room;
 pub mod s3;
 pub mod s3_sign;
@@ -158,6 +165,10 @@ struct Shared {
     share_logins: Arc<share_login::ShareLogins>,
     /// The S3 client: clients per endpoint and the usage meter.
     s3: Arc<s3::S3>,
+    /// One Microsoft Graph client per recorded Microsoft 365 tenant.
+    graphs: graph::Graphs,
+    /// The administrator sign-ins waiting for Microsoft to send the browser back.
+    pending_signins: graph_signin::PendingSignins,
     /// The sync worker's wakes, turns and back-off.
     sources: source_sync::Sources,
     /// The write worker's wake and the blocked libraries it probes again.
@@ -185,6 +196,9 @@ impl AppState {
         let github = github::GithubClient::new(&config.github_api)
             .map_err(|e| std::io::Error::other(format!("cannot set up the GitHub client: {e}")))?;
         let s3 = s3::S3::new(config.s3_plain_loopback);
+        let graphs = graph::Graphs::new().map_err(|e| {
+            std::io::Error::other(format!("cannot set up the Microsoft Graph client: {e}"))
+        })?;
         let mut secret_store = secret_store::SecretStore::local(secrets);
         if let Some(settings) = &config.secret_provider {
             let provider =
@@ -218,6 +232,8 @@ impl AppState {
                 shares: Arc::new(share::Shares::default()),
                 share_logins: Arc::new(share_login::ShareLogins::default()),
                 s3: Arc::new(s3),
+                graphs,
+                pending_signins: graph_signin::PendingSignins::default(),
                 sources: source_sync::Sources::default(),
                 writes: source_write::SourceWrites::default(),
             }),
@@ -266,6 +282,17 @@ impl AppState {
     #[must_use]
     pub fn s3(&self) -> &s3::S3 {
         &self.shared.s3
+    }
+
+    /// One Microsoft Graph client per recorded Microsoft 365 tenant.
+    #[must_use]
+    pub fn graphs(&self) -> &graph::Graphs {
+        &self.shared.graphs
+    }
+
+    /// The administrator sign-ins waiting for Microsoft to send the browser back (D118).
+    pub(crate) fn pending_signins(&self) -> &graph_signin::PendingSignins {
+        &self.shared.pending_signins
     }
 
     /// The settings the server runs with.

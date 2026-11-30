@@ -132,6 +132,10 @@ const ROUTES: &[(&str, Decision)] = &[
         "POST /api/sites/{id}/libraries/s3",
         Allowed("makes a new library and connects it; no existing library's files change"),
     ),
+    (
+        "POST /api/sites/{id}/libraries/sharepoint",
+        Allowed("makes a new library and connects it; no existing library's files change"),
+    ),
     ("GET /api/libraries/{id}", Read),
     ("GET /api/libraries/{id}/source", Read),
     (
@@ -356,7 +360,59 @@ const ROUTES: &[(&str, Decision)] = &[
     ),
     ("GET /api/settings/s3", Read),
     ("GET /api/s3/endpoints", Read),
+    ("GET /api/sharepoint/libraries", Read),
     ("PUT /api/settings/s3", Allowed("organisation settings")),
+    ("GET /api/settings/microsoft365", Read),
+    (
+        "PUT /api/settings/microsoft365/tenants/{id}",
+        Allowed("organisation settings"),
+    ),
+    (
+        "DELETE /api/settings/microsoft365/tenants/{id}",
+        Allowed("organisation settings"),
+    ),
+    (
+        "POST /api/settings/microsoft365/libraries",
+        Allowed("organisation settings"),
+    ),
+    (
+        "DELETE /api/settings/microsoft365/libraries/{id}",
+        Allowed("organisation settings"),
+    ),
+    (
+        "POST /api/settings/microsoft365/libraries/{id}/check",
+        Allowed("organisation settings"),
+    ),
+    (
+        "POST /api/settings/microsoft365/signins",
+        Allowed("organisation settings"),
+    ),
+    ("GET /api/settings/microsoft365/signins/{run}", Read),
+    (
+        "DELETE /api/settings/microsoft365/signins/{run}",
+        Allowed("organisation settings"),
+    ),
+    (
+        "POST /api/settings/microsoft365/tenants/{id}/check",
+        Allowed("organisation settings"),
+    ),
+    (
+        "POST /api/settings/microsoft365/setup-commands",
+        Allowed("organisation settings"),
+    ),
+    (
+        "GET /api/settings/microsoft365/setup-commands/current",
+        Read,
+    ),
+    ("GET /api/microsoft365/setup-script/{code}", Read),
+    (
+        "POST /api/microsoft365/setup-script/{code}",
+        Allowed("saves the setup client id; no library is touched"),
+    ),
+    (
+        "GET /api/microsoft365/signin-callback",
+        Allowed("finishes an administrator's Microsoft sign-in; no library is touched"),
+    ),
     ("GET /api/nodes/{id}/inheritance/preview", Read),
     ("GET /api/explorer/{root}", Read),
     ("GET /api/explorer/{root}/counts", Read),
@@ -658,7 +714,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 165, "the number of registered routes changed");
+    assert_eq!(routes.len(), 182, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();
@@ -1174,6 +1230,7 @@ impl Env {
                         self.s3.put(S3_BUCKET, path, bytes);
                     }
                 }
+                SourceKind::SharePoint => unreachable!("no SharePoint fake yet"),
             }
             self.sync(&library).await;
             let top = self.children(&library).await;
@@ -1193,6 +1250,7 @@ impl Env {
                     self.fake.commit("main", &kept);
                     self.sync(&library).await;
                 }
+                SourceKind::SharePoint => unreachable!("no SharePoint fake yet"),
                 SourceKind::Share | SourceKind::S3 => {
                     for name in BINNED {
                         let path = format!("docs/{name}");

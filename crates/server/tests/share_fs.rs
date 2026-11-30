@@ -54,19 +54,22 @@ async fn lists_folders_before_files_with_tags_and_sizes() {
                 path: "docs".into(),
                 kind: EntryKind::Dir,
                 sha: String::new(),
-                size: 0
+                size: 0,
+                remote_id: None,
             },
             TreeEntry {
                 path: "docs/report.txt".into(),
                 kind: EntryKind::File,
                 sha: external_tag(6, 27),
-                size: 6
+                size: 6,
+                remote_id: None,
             },
             TreeEntry {
                 path: "top.txt".into(),
                 kind: EntryKind::File,
                 sha: external_tag(3, 11),
-                size: 3
+                size: 3,
+                remote_id: None,
             },
         ]
     );

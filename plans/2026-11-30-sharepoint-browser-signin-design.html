@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint browser sign-in design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>SharePoint browser sign-in: design</h1>
+<p class="sub">Design change, 30 November 2026. Branch <code>sharepoint-surfacing</code>, written at 4e026e6. It replaces the device-code sign-in of D87 onwards (<a href="2026-11-27-sharepoint-setup-signin-design.html">setup sign-in design</a>) and of the setup command (<a href="2026-11-29-sharepoint-setup-command-design.html">D102 to D113</a>), and settles D114 to D125. Cause: the owner's first real run failed with AADSTS530035, "Access has been blocked by security defaults". Security Defaults, which most small tenants run, and Microsoft's managed Conditional Access policy both block device-code sign-in. The owner said "Yes, write it up and build it" on 30 November 2026. The Microsoft rules are from Microsoft Learn (redirect URI restrictions, the authorization code flow and the application upsert), read on 30 November 2026.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> Both sign-ins become the ordinary browser sign-in, the authorization code flow with PKCE, which Security Defaults allow with MFA. The <b>setup script</b> opens the person's browser at Microsoft's sign-in page through Microsoft Graph Command Line Tools and catches the answer on <code>http://localhost</code>, as Graph PowerShell does. When it creates ShareCraft Setup, it also registers the installation's own address as a place Microsoft may send sign-ins back to. <b>Set up with Microsoft</b>, <b>Grant access</b> and <b>Renew secret</b> then open Microsoft's sign-in page in a new tab. Microsoft sends the browser back to <code>&lt;ShareCraft&gt;/api/microsoft365/signin-callback</code>, and the server redeems the code itself, with the PKCE verifier and no secret. Everything after the sign-in (the app, consent, secret, grants, renew) is unchanged.</p>
+</div>
+
+<h2>1. Goals, non-goals and limits</h2>
+<ul class="band">
+<li>Goal: setup, grant and renew work in tenants with Security Defaults or a device-code block.</li>
+<li>Goal: no code to type; the person signs in on Microsoft's normal page, with MFA.</li>
+<li>Non-goal: no change to what is created in Microsoft, to the secret handling, or to the manual path.</li>
+<li>Limit (Microsoft's rule): sign-ins come back only to <code>https://</code> addresses, or to <code>http://localhost</code> and <code>http://127.0.0.1</code>. A ShareCraft reached by plain <code>http</code> on another host, for example <code>http://192.168.1.10:8787</code>, cannot receive one. The page says so and points to the https address or the manual steps (D121).</li>
+</ul>
+
+<h2>2. Approaches</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>Trade-off</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td>A. Browser sign-in for both, the server redeeming as a public client through a "Mobile and desktop" redirect URI.</td><td>Works under Security Defaults; the tokens never pass through the page; needs an https address (or localhost).</td><td><b>Chosen.</b></td></tr>
+<tr><td>B. SPA redirect: the page redeems the code and hands the tokens to the server.</td><td>Admin tokens would pass through page JavaScript.</td><td>Not chosen.</td></tr>
+<tr><td>C. Web redirect with a client secret on ShareCraft Setup.</td><td>A second secret to make, store and renew.</td><td>Not chosen.</td></tr>
+<tr><td>D. Keep device code and ask customers to allow it.</td><td>Weakens their security; many cannot.</td><td>Not chosen; device code is removed.</td></tr>
+</tbody>
+</table></div>
+
+<h2>3. Decisions, D114 to D125</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Subject</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D114</td><td>Script sign-in</td><td>Authorization code with PKCE (S256), client Microsoft Graph Command Line Tools, tenant segment <code>organizations</code>, redirect <code>http://localhost:&lt;free port&gt;/</code> caught by a <code>System.Net.HttpListener</code> on that prefix, a random <code>state</code> checked on return. The browser is opened with <code>Start-Process</code> on Windows, <code>open</code> on macOS and <code>xdg-open</code> on Linux; the URL is also printed. <code>-NoBrowser</code> prints the URL only (for tests and for people who prefer to paste it). The listener answers the browser with "Signed in. You can close this tab and go back to PowerShell." and stops after one answer or 5 minutes. No device code anywhere.</td></tr>
+<tr><td>D115</td><td>The callback address</td><td><code>&lt;origin&gt;/api/microsoft365/signin-callback</code>, where origin is the setup command's origin (D106). The script reads the registration's current <code>publicClient.redirectUris</code>, adds this one and the native URI if missing, and sends the whole list in the upsert (PATCH replaces the list). It posts <code>redirect_uri</code> back with <code>client_id</code> and <code>tenant_id</code>.</td></tr>
+<tr><td>D116</td><td>The saved setting</td><td><code>graph_setup_client</code> gains <code>"redirect_uris": [..]</code>, the callback URIs registered through setup commands (added to, never replaced, so two addresses can both work).</td></tr>
+<tr><td>D117</td><td>Starting a server sign-in</td><td>The three start routes take <code>"origin"</code> (the page's <code>location.origin</code>, checked as D106). The redirect is <code>origin + /api/microsoft365/signin-callback</code>. With a saved client, it must be in <code>redirect_uris</code>, else <code>409 address_not_registered</code> with "ShareCraft Setup does not know this address yet. Make a new setup command from this address." With an environment or built-in client it is used as is. The answer is <code>202 {"run","authorize_url","expires_at"}</code>; <code>authorize_url</code> carries <code>client_id</code>, <code>response_type=code</code>, <code>redirect_uri</code>, the run's scopes, <code>state</code>, <code>nonce</code>, <code>code_challenge</code>, <code>code_challenge_method=S256</code> and <code>prompt=select_account</code>, at <code>&lt;login base&gt;/organizations/oauth2/v2.0/authorize</code>.</td></tr>
+<tr><td>D118</td><td>Where the secret parts live</td><td>The verifier, state and nonce are 32 random bytes each, base64url. The verifier and nonce live only in the memory of the process that started the run, in a map from the SHA-256 of <code>state</code> to the run, the verifier, the nonce, the redirect, the starter and an expiry of 10 minutes; only the state's hash also goes to the mailbox of D125. The verifier, nonce and state are never written to the database or logged. A server restart loses the verifier and nonce; the run then expires as a stale run does today.</td></tr>
+<tr><td>D119</td><td>The callback</td><td><code>GET /api/microsoft365/signin-callback?code&amp;state</code> or <code>?error&amp;error_description&amp;state</code>. It needs the starter's own ShareCraft session (the cookie comes with Microsoft's top-level redirect); another user gets "This sign-in was started by someone else." An unknown, used or expired state gets "This sign-in link has expired. Start again in ShareCraft." Each state works once. On success it hands the code to the run's task and answers a small page: "Signed in. ShareCraft is finishing the setup. You can close this tab." It tries <code>window.close()</code> and links back to <code>/sharing.html#storage</code>. On <code>error</code> the run fails with the sentence for its AADSTS code (the existing <code>failure_for</code>), and the page shows that sentence. The page is <code>no-store</code> and has <code>Referrer-Policy: no-referrer</code>, so the code never leaves in a referrer.</td></tr>
+<tr><td>D120</td><td>The run's task</td><td>The task waits for its code with the run's existing cancel check (every 2 seconds) and the 10-minute expiry. It redeems at <code>/organizations/oauth2/v2.0/token</code> with <code>grant_type=authorization_code</code>, <code>code</code>, <code>redirect_uri</code>, <code>code_verifier</code>, <code>client_id</code> and the scopes, with no secret. It checks the ID token's <code>nonce</code> and <code>tid</code> (the organisation check D90 is unchanged). From there the steps are the existing setup, grant and renew steps. The run's waiting step reads "Waiting for you to sign in to Microsoft in the other tab."</td></tr>
+<tr><td>D121</td><td>Addresses Microsoft cannot return to</td><td>When the page's origin is <code>http</code> and its host is not <code>localhost</code> or <code>127.0.0.1</code>, the page shows the sign-in buttons and the setup command disabled, with "Microsoft only sends sign-ins back to https addresses or to this computer. Open ShareCraft at its https address to use these, or set it up by hand below." The server refuses such origins with <code>400 origin_not_https</code>.</td></tr>
+<tr><td>D122</td><td>A brand-new ShareCraft Setup</td><td>Microsoft shows an "app not found" page, not a redirect, for an app it has not published yet, so the server cannot retry (D112's retry is removed). Instead, for 90 seconds after <code>registered_at</code> the page shows "Microsoft is publishing ShareCraft Setup. Set up with Microsoft is ready in N seconds." with the button disabled. The tab Microsoft opens is otherwise the place errors show.</td></tr>
+<tr><td>D123</td><td>The new tab</td><td>The page opens a blank tab in the click itself (so pop-up blockers allow it), then sends it to <code>authorize_url</code> when the start answers. If the browser refused the tab, the page shows the link "Open the Microsoft sign-in" instead. The existing run panel and polling stay as they are.</td></tr>
+<tr><td>D124</td><td>Testing</td><td>The fake Graph serves <code>/authorize</code>, which approves at once (as the configured role) by redirecting to <code>redirect_uri</code> with a code and the state, or with <code>error</code> on command, and the <code>authorization_code</code> grant, checking the verifier against the challenge and the redirect. Server tests drive start, callback, redemption, cancel, expiry, wrong user, used state and error answers. The script is checked by hand against the fake with <code>-NoBrowser</code>. The browser check runs the setup command and Set up with Microsoft end to end against the fake. The real check on the owner's tenant follows.</td></tr>
+<tr><td>D125</td><td>The code travels through the database</td><td>The authorization code reaches the starting process through the <code>graph_signin_callbacks</code> table, keyed by the SHA-256 of <code>state</code>, so the callback can land on any front end. The verifier and nonce stay in the starting process's memory. The code is cleared when it is taken, and rows are deleted on every run ending, on cancel and on expiry. The accepted cost is a short-lived, single-use code in the database, which is useless without the verifier. Ruling during the build, 30 November 2026.</td></tr>
+</tbody>
+</table></div>
+
+<h2>4. What is removed</h2>
+<ul class="band">
+<li>The device-code start and poll in the server (<code>start_device_code</code>, <code>DeviceCode</code>, <code>Poll</code>), the D112 retry loop and its timing fields, and the device-code parts of the run panel (the code, the verification link and its copy button).</li>
+<li>The fake Graph's device-code endpoints stay for its existing tests only if other tests still need them; otherwise they go too.</li>
+</ul>
+
+<h2>5. Left to the builder</h2>
+<ul class="band">
+<li>The look of the callback page, using the app's stylesheet.</li>
+<li>Event-log wording, following the existing sign-in events.</li>
+</ul>
+</main>
+</body>
+</html>

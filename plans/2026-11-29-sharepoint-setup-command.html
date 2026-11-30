@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint setup command plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.task{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:14px 16px 6px;margin:20px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>SharePoint setup command: implementation plan</h1>
+<p class="sub">For agentic workers: use subagent-driven development, one task at a time. Spec: <a href="2026-11-29-sharepoint-setup-command-design.html">2026-11-29-sharepoint-setup-command-design.html</a> (D102 to D113), which adds to <a href="2026-11-27-sharepoint-setup-signin-design.html">2026-11-27-sharepoint-setup-signin-design.html</a>. Branch <code>sharepoint-surfacing</code>, worktree <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, base 2eb9902.</p>
+
+<p><b>Goal:</b> each installation gets its ShareCraft Setup client id from a one-line PowerShell command made on the Sharing settings page. <b>Architecture:</b> a one-time code (records + migration 0032), the setup client id held in the <code>settings</code> table and read per request, two admin routes and two code-only public routes in the server, the repository helper script built into the server and wrapped with the address and code, and a panel in the Sharing settings page. <b>Tech:</b> Rust (axum, sqlx, PostgreSQL), plain JavaScript web pages, Windows PowerShell 5.1-compatible script.</p>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Use the PowerShell tool only. Never the Bash tool and never Monitor (they print environment variables, including keys). Never print the contents of .env, database URLs or passwords. Never edit .env.</li>
+<li>Commit on <code>sharepoint-surfacing</code> only; never push, merge or install tools. Every commit message ends with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>.</li>
+<li>Build with <code>$env:CARGO_TARGET_DIR = 'J:\cargo-target\sharecraft-sharepoint-t1'</code> (the running test server locks the default target). Run targeted tests only; the full suite runs on GitHub.</li>
+<li>Never dispatch subagents.</li>
+<li>Code: 32 random bytes, base64url without padding (43 characters); store only SHA-256; 15 minutes; single use; a new code voids any unused one (D105).</li>
+<li>Setting key <code>graph_setup_client</code>, value <code>{"client_id","tenant_id","registered_at"}</code> (D102). Precedence: env GUID, env <code>off</code>/empty hides all, else setting, else <code>DEFAULT_SETUP_CLIENT_ID</code> (D103).</li>
+<li>Routes exactly as D107. Errors never echo submitted values. The script answer is <code>text/plain; charset=utf-8</code> with <code>Cache-Control: no-store</code>; <code>?download=1</code> adds <code>Content-Disposition: attachment; filename="sharecraft-setup.ps1"</code>.</li>
+<li>Exact user-facing sentences are in D108, D109, D111 and D112; copy them verbatim.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ul class="band">
+<li>An origin with a quote, a path, a non-http scheme or a trailing slash must not end up in the served script (D106, D108 quoting).</li>
+<li>Two posts racing with one code: exactly one saves; the other gets <code>410 setup_command_used</code>.</li>
+<li>A code made, then a second made: the first is void for both fetch and post.</li>
+<li>The env variable set to <code>off</code> must hide the command and refuse the admin route, not just hide the button.</li>
+<li>The served script run by <code>irm | iex</code> must leave no token variable behind in the caller's session.</li>
+</ul>
+
+<div class="task" id="task-1">
+<h2>Task 1: codes and the saved setup client (records)</h2>
+<p><b>Files:</b> create <code>crates/records/migrations/0032_graph_setup_commands.sql</code> (table from design section 4), create <code>crates/records/src/graph_setup_commands.rs</code>, register it in <code>crates/records/src/lib.rs</code>; tests beside the existing records tests (follow <code>graph_signins.rs</code>'s test pattern).</p>
+<p><b>Produces:</b></p>
+<ul class="band">
+<li><code>pub struct SetupClient { pub client_id: String, pub tenant_id: String, pub registered_at: OffsetDateTime }</code></li>
+<li><code>pub enum CommandState { Waiting, Fetched, Done, Expired }</code> and <code>pub struct SetupCommand { pub id: Uuid, pub origin: String, pub created_at, pub expires_at, pub fetched_at: Option&lt;_&gt;, pub used_at: Option&lt;_&gt;, pub client_id: Option&lt;String&gt;, pub tenant_id: Option&lt;String&gt; }</code> with <code>fn state(&amp;self, now) -&gt; CommandState</code>.</li>
+<li><code>pub async fn make_setup_command(db, code_hash: &amp;[u8; 32], origin: &amp;str, by: UserId, now, ttl: Duration) -&gt; Result&lt;SetupCommand&gt;</code>: voids every unused, unvoided row (<code>voided_at = now</code>) and inserts, in one transaction.</li>
+<li><code>pub async fn live_setup_command(db, code_hash, now) -&gt; Result&lt;Option&lt;SetupCommand&gt;&gt;</code>: unused, unvoided, unexpired.</li>
+<li><code>pub async fn mark_setup_command_fetched(db, id, now)</code> (sets <code>fetched_at</code> only if null).</li>
+<li><code>pub enum UseOutcome { Saved(SetupClient), Used, Unknown }</code>; <code>pub async fn use_setup_command(db, code_hash, client_id, tenant_id, now) -&gt; Result&lt;UseOutcome&gt;</code>: in one transaction, <code>update … set used_at … where code_hash = $1 and used_at is null and voided_at is null and expires_at &gt; now returning …</code>; if a row comes back, upsert the <code>settings</code> row <code>graph_setup_client</code> with <code>changed_by = created_by</code>; else <code>Used</code> when a used row with that hash exists, else <code>Unknown</code>.</li>
+<li><code>pub async fn current_setup_command(db) -&gt; Result&lt;Option&lt;SetupCommand&gt;&gt;</code>: the newest unvoided row.</li>
+<li><code>pub async fn saved_setup_client(db) -&gt; Result&lt;Option&lt;SetupClient&gt;&gt;</code>.</li>
+</ul>
+<p><b>Tests (names and what they assert):</b> <code>making_a_command_voids_the_unused_one</code>; <code>a_used_code_cannot_be_used_again</code> (second call gives <code>Used</code>); <code>an_expired_code_is_unknown</code>; <code>two_racing_uses_save_once</code> (join two uses; exactly one <code>Saved</code>); <code>using_saves_the_setting_with_the_maker</code> (<code>saved_setup_client</code> returns the ids, settings <code>changed_by</code> is the maker); <code>fetching_keeps_the_code_live</code>; <code>state_follows_the_row</code> (Waiting, Fetched, Done, Expired).</p>
+<p>Commit: <code>Records: one-time setup commands and the saved setup client</code>.</p>
+</div>
+
+<div class="task" id="task-2">
+<h2>Task 2: which setup client is used (server)</h2>
+<p><b>Files:</b> <code>crates/server/src/config.rs</code>, <code>crates/server/src/api/graph_signin.rs</code> (uses at about lines 582, 872, 2283), <code>crates/server/src/api/settings.rs</code> (about 1394, 1587), <code>crates/server/src/graph_signin.rs</code> if the retry lives there; tests in the existing config and sign-in test files.</p>
+<p><b>Consumes:</b> Task 1's <code>saved_setup_client</code>.</p>
+<p><b>Produces:</b></p>
+<ul class="band">
+<li>In config: <code>pub enum SetupClientSetting { Fixed(String), Off, Unset }</code> replacing <code>graph_setup_client: Option&lt;String&gt;</code>; <code>graph_setup_client_from</code> returns it (GUID lowercased; <code>off</code>/empty is Off; missing is Unset; a bad value still refuses without echo). Existing config tests updated to the new shape.</li>
+<li><code>pub(crate) enum SetupClientSource { Environment, Saved, BuiltIn }</code> and <code>pub(crate) async fn setup_client(state: &amp;AppState) -&gt; Result&lt;Option&lt;(String, SetupClientSource, Option&lt;SetupClient&gt;)&gt;, ApiError&gt;</code> applying D103 on every call. Every former reader of <code>config().graph_setup_client</code> calls it.</li>
+<li><code>pub(crate) fn setup_command_allowed(state) -&gt; bool</code>: true only when the setting is <code>Unset</code> (D104).</li>
+<li>The Microsoft 365 settings answer (<code>signin_summary</code> and the settings route) gains <code>"setup_command_allowed": bool</code> and <code>"setup_client": {"source": "environment"|"saved"|"built_in", "tenant_id": …}</code> or null.</li>
+<li>D112: when starting the device code fails with <code>SigninFailure::AppMissing</code>, the source is <code>Saved</code> and <code>registered_at</code> is under 30 minutes old, retry every 10 seconds for up to 2 minutes, then fail with the D112 sentence. Make the 10 s / 2 min / 30 min values part of <code>SigninTiming</code> so tests can shrink them.</li>
+</ul>
+<p><b>Tests:</b> <code>env_guid_wins_over_saved</code>; <code>env_off_hides_even_when_saved</code>; <code>saved_is_used_when_env_unset</code>; <code>built_in_used_when_nothing_saved</code>; <code>command_allowed_only_when_env_unset</code>; <code>new_saved_client_retries_app_missing</code> (fake Graph answers AADSTS700016 twice, then a code: the start succeeds); <code>old_saved_client_does_not_retry</code>. Use the fake Graph's existing fault hooks; add an <code>AppMissing</code> device-code fault there if none exists.</p>
+<p>Commit: <code>SharePoint sign-in: the setup client comes from the environment, the saved setting or the built-in id</code>.</p>
+</div>
+
+<div class="task" id="task-3">
+<h2>Task 3: the setup command routes and the served script (server)</h2>
+<p><b>Files:</b> create <code>crates/server/src/api/setup_command.rs</code>; route wiring in <code>crates/server/src/api/mod.rs</code>; route count in <code>crates/server/tests/source_readonly.rs</code> (177 becomes 181) and any public-route allow list the guard test keeps; <code>scripts/register-sharecraft-setup.ps1</code>; a new integration test file <code>crates/server/tests/setup_command.rs</code>.</p>
+<p><b>Consumes:</b> Task 1's records, Task 2's <code>setup_command_allowed</code>.</p>
+<p><b>Script changes (D109):</b> add optional <code>[string]$ShareCraft</code> and <code>[string]$Code</code> parameters (both or neither); keep the token in a local variable, not <code>$script:</code>, and clear it in <code>finally</code>; read <code>tid</code> from the access token's payload (base64url decode, pad); when both are given, <code>POST "$ShareCraft/api/microsoft365/setup-script/$Code"</code> with JSON <code>{"client_id","tenant_id"}</code>, then write the D109 sentence; a 410 writes "This setup command was already used. Make a new one in ShareCraft."; without them, print the id as today.</p>
+<p><b>Routes (D107, D108, D110):</b></p>
+<ul class="band">
+<li><code>POST /api/settings/microsoft365/setup-commands</code>, admin only (same check as the sign-in routes), refused with <code>403</code> when <code>setup_command_allowed</code> is false. Body <code>{"origin"}</code>: accept only <code>http</code>/<code>https</code>, a host, an optional port, no path other than empty, no query, no fragment, no user info; drop one trailing slash; otherwise <code>400 bad_origin</code>. Answers <code>{"code","expires_at","script_url","windows","pwsh","download_url"}</code> where <code>windows</code> is <code>irm '&lt;script_url&gt;' | iex</code> and <code>pwsh</code> is <code>pwsh -c "irm '&lt;script_url&gt;' | iex"</code>. The code is shown only in this answer.</li>
+<li><code>GET /api/settings/microsoft365/setup-commands/current</code>, admin only: <code>{"state","expires_at","tenant_id"}</code> or <code>{"state":null}</code>.</li>
+<li><code>GET /api/microsoft365/setup-script/{code}</code>, no sign-in: a live code gets <code>&amp; {\n&lt;script&gt;\n} -ShareCraft '&lt;origin&gt;' -Code '&lt;code&gt;'</code> (single quotes doubled) and marks it fetched; any other code gets the D108 expired script. The script text is <code>include_str!("../../../../scripts/register-sharecraft-setup.ps1")</code>.</li>
+<li><code>POST /api/microsoft365/setup-script/{code}</code>, no sign-in: D110. <code>200 {"saved":true}</code>, <code>410 setup_command_used</code>, <code>404 not_found</code> for unknown or expired, <code>400</code> for non-GUIDs. Writes events "setup command made" and "setup client saved" following the sign-in events.</li>
+</ul>
+<p><b>Tests:</b> <code>making_needs_an_admin</code>; <code>making_is_refused_when_env_fixes_or_hides</code>; <code>bad_origins_are_refused</code> (<code>javascript:x</code>, <code>https://a/b</code>, <code>https://a?x</code>, <code>https://u@a</code>, <code>https://a'b</code>); <code>the_script_carries_origin_and_code</code> (parse the answer: ends with the expected invocation, content type, no-store); <code>download_sets_the_file_name</code>; <code>an_unknown_code_gets_the_expired_script</code>; <code>posting_saves_and_voids</code> (then <code>setup_client</code> source is Saved, and the current state is done); <code>posting_twice_is_410</code>; <code>posting_non_guids_is_400_without_echo</code>; <code>a_newer_command_voids_the_older</code>.</p>
+<p>Also run the script once by hand against <code>cargo xtask fake-graph --port 18790 --approve-after 2</code> with no ShareCraft parameters to show the standalone path still prints the id.</p>
+<p>Commit: <code>SharePoint setup command: one-time code routes and the served helper script</code>.</p>
+</div>
+
+<div class="task" id="task-4">
+<h2>Task 4: the setup command panel (web)</h2>
+<p><b>Files:</b> <code>web/sharepoint.js</code>, <code>web/sharing.html</code>, <code>web/style.css</code>; any web tests the repository keeps for these pages.</p>
+<p><b>Consumes:</b> Task 2's <code>setup_command_allowed</code> and <code>setup_client</code> in the settings answer; Task 3's routes.</p>
+<p><b>Builds (D104, D111):</b> with no setup client and the command allowed, the Microsoft 365 panel shows <b>Create setup command</b> where <b>Set up with Microsoft</b> would be; with a saved client, a small <b>Make a new setup client</b> link. The command panel shows, in order: the Windows line with a Copy button; the PowerShell 7 line with a Copy button; a <b>Download the script</b> link; a "Saved the script instead?" block with <code>Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass</code> and <code>.\sharecraft-setup.ps1</code>, each with a Copy button, and the sentence "This lets scripts run in this PowerShell window only. It needs no administrator rights and ends when you close the window."; the sentence "The one-line command above is not stopped by PowerShell's script policy."; the minutes left; and the state line ("Waiting for the command", "The script was fetched. Finish the Microsoft sign-in.", "ShareCraft Setup is ready."). On ready it reloads the panel so <b>Set up with Microsoft</b> shows. Polling uses the existing sign-in polling helper (pauses when hidden, backs off) and stops at expiry with "This setup command expired. Make a new one." Code blocks wrap or scroll inside their own box at 375 px; light and dark both readable.</p>
+<p>Commit: <code>SharePoint settings: the setup command panel</code>.</p>
+</div>
+
+<h2>After the tasks</h2>
+<ol class="band">
+<li>Whole-branch review of 2eb9902..HEAD on the most capable model; one fix wave.</li>
+<li>Browser check (D113) on a fake-Graph server: make the command, run the Windows line in Windows PowerShell, watch the page move on, finish setup, at 375 px in light and dark.</li>
+<li>Records: add D102 to D113 to the records task list; the real check on the owner's tenant adds "the setup command creates ShareCraft Setup and the first Set up with Microsoft succeeds within D112's wait".</li>
+</ol>
+</main>
+</body>
+</html>

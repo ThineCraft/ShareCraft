@@ -12,6 +12,10 @@ mod db;
 mod documents;
 mod events;
 mod explorer;
+mod graph_setup_commands;
+mod graph_signin_callbacks;
+mod graph_signins;
+mod graph_sources;
 mod groups;
 mod libraries;
 mod links;
@@ -53,6 +57,17 @@ pub use events::{Event, NewEvent};
 pub use explorer::{
     AssignmentView, Break, ExplorerFilter, PrincipalView, RestorePreview, UserRef, breaks_csv,
     is_explorer_cursor,
+};
+pub use graph_setup_commands::{CommandState, SetupClient, SetupCommand, UseOutcome};
+pub use graph_signin_callbacks::{Delivered, WaitingCallback};
+pub use graph_signins::{
+    NewSigninRun, RUN_KEEP_DAYS, RUN_STALE_AFTER_MINUTES, STOPPED_PART_WAY, STOPPED_START_AGAIN,
+    SigninIds, SigninOutcome, SigninPurpose, SigninRun, SigninState, StraySecret,
+};
+pub use graph_sources::{
+    GRAPH_WITHDRAWN, GraphItem, GraphKind, GraphLibrary, GraphState, GraphTag, GraphTenant,
+    MAX_GRAPH_LIBRARIES, MAX_GRAPH_TENANTS, NewGraphLibrary, NewGraphState, NewGraphTenant,
+    RenewedSecret, SetUpBy, SetupIds, graph_tag, graph_tag_parts,
 };
 pub use groups::{Group, SiteGroup};
 pub use libraries::{

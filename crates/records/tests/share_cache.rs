@@ -101,6 +101,7 @@ async fn external_document(
         size: blob.size,
         mtime_ns,
         tag: None,
+        remote_id: None,
     };
     fixture
         .test

@@ -18,10 +18,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use collab_core::ids::NodeId;
 use records::{
-    AccessError, Budget, LibraryKind, NewEvent, NewSource, Perms, S3Endpoint, S3Place, SecretId,
-    SharePath, SourceChange, SourceConfig, SourceKind, SourceMode, SourceStatus, Tri, Usage, User,
-    Versioning, WriteState, approved_root, clean_prefix, s3_location, usable_here, valid_bucket,
-    valid_root,
+    AccessError, Budget, GraphItem, GraphKind, LibraryKind, NewEvent, NewGraphState, NewSource,
+    Perms, S3Endpoint, S3Place, SecretId, SharePath, SourceChange, SourceConfig, SourceKind,
+    SourceMode, SourceStatus, Tri, Usage, User, Versioning, WriteState, approved_root,
+    clean_prefix, s3_location, usable_here, valid_bucket, valid_root,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -33,6 +33,7 @@ use super::{ApiError, JsonBody, recheck_below, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::github::{EntryKind, GithubError, Head, RepoRef};
+use crate::graph::{Graph, GraphError, percent_decode};
 use crate::libraries;
 use crate::s3::{S3Error, S3Target};
 use crate::s3_sign::Credentials;
@@ -61,6 +62,15 @@ const MAX_KEY_ID_BYTES: usize = 128;
 const MAX_SECRET_KEY_BYTES: usize = 1000;
 /// The longest the probe of a bucket may take, both of its requests together.
 const S3_PROBE_LIMIT: Duration = Duration::from_secs(20);
+/// Seconds between reads of a new SharePoint library (they back off while it is quiet).
+const SHAREPOINT_POLL_SECONDS: u32 = 120;
+/// How many levels above a SharePoint folder are followed when two connections are compared.
+const MAX_FOLDER_LEVELS: usize = 120;
+const SHAREPOINT_SIGN_IN: &str = "Microsoft 365 did not accept the app's sign-in. \
+     An administrator can check the application (client) id and the client secret.";
+const SHAREPOINT_NOT_GRANTED: &str = "ShareCraft is not allowed to read this SharePoint site. \
+     An administrator can check the library in the settings.";
+const SHAREPOINT_LIBRARY_GONE: &str = "SharePoint cannot find this library any more.";
 
 /// Asks the sync worker to sync `library` at once, after an owner acted on its connection: its
 /// failures in a row are forgotten (no back-off left from before). The outcome is recorded in
@@ -311,6 +321,9 @@ async fn answer_of(
     let (config, status) = source_of(state, library).await?;
     if config.kind == SourceKind::S3 {
         return s3_answer(state, &config, &status, reveal_path, admin).await;
+    }
+    if config.kind == SourceKind::SharePoint {
+        return sharepoint_out(state, &config, &status, reveal_path).await;
     }
     let mut answer = source_out(origin, &config, &status, reveal_path);
     if config.kind == SourceKind::Share
@@ -868,6 +881,510 @@ pub(crate) async fn connect_share(
         .into_response())
 }
 
+/// The body of `POST /api/sites/{id}/libraries/sharepoint`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConnectSharePointBody {
+    name: String,
+    /// `document` when not given.
+    kind: Option<String>,
+    /// The approved SharePoint library (an approval's id).
+    approval: Uuid,
+    /// A folder of it, as a path of names; the whole library when not given.
+    folder: Option<String>,
+    /// Only `read_only` is taken.
+    mode: Option<String>,
+}
+
+/// The folder `text` names as a clean path of names (no slash at either end), `None` for the
+/// whole library; `422 invalid_request` for a path with an empty, `.` or `..` name, or a name
+/// SharePoint does not allow.
+fn sharepoint_folder(text: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let path = text.trim().trim_matches('/');
+    if path.is_empty() {
+        return Ok(None);
+    }
+    if path.len() > MAX_FOLDER_BYTES
+        || path.split('/').any(|name| {
+            name.is_empty()
+                || name == "."
+                || name == ".."
+                || name != name.trim()
+                || name
+                    .chars()
+                    .any(|c| c.is_control() || "\\:*?\"<>|".contains(c))
+        })
+    {
+        return Err(ApiError::InvalidRequest);
+    }
+    Ok(Some(path.to_owned()))
+}
+
+/// What a failed Graph request means to the person connecting a library.
+fn graph_refused(error: GraphError, folder: bool) -> ApiError {
+    match error {
+        GraphError::NotFound if folder => ApiError::SharePointFolderNotFound,
+        GraphError::NotFound => ApiError::LibraryNotFound(SHAREPOINT_LIBRARY_GONE),
+        GraphError::Unauthorized => ApiError::TenantSignInFailed(SHAREPOINT_SIGN_IN.to_owned()),
+        GraphError::Forbidden => ApiError::LibraryNotFound(SHAREPOINT_NOT_GRANTED),
+        GraphError::Failed(sentence) => ApiError::LibraryNotFound(sentence),
+        GraphError::Offline | GraphError::Throttled { .. } => ApiError::Microsoft365Unreachable,
+        _ => ApiError::Unavailable,
+    }
+}
+
+/// The ids of `item` and every folder above it, up to the library's top folder.
+async fn folder_chain(
+    graph: &Graph,
+    drive: &str,
+    item: GraphItem,
+) -> Result<Vec<String>, GraphError> {
+    let mut chain = vec![item.id.clone()];
+    let mut above = item.parent_id;
+    let mut top = item.is_root;
+    while !top && chain.len() < MAX_FOLDER_LEVELS {
+        let Some(id) = above.take() else {
+            break;
+        };
+        let (parent, _) = graph.item(drive, &id).await?;
+        top = parent.is_root;
+        above = parent.parent_id.clone();
+        chain.push(parent.id);
+    }
+    Ok(chain)
+}
+
+/// One lock for each approval, kept for as long as the process lives (an entry is a few
+/// bytes, and approvals come and go rarely, so the map is not trimmed).
+fn connect_lock(approval: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(locks.entry(approval).or_default())
+}
+
+/// Whether the new connection to `folder` (the folder's chain of ids, or `None` for the whole
+/// library) is in, around or the same as a connection already made through `approval`.
+async fn overlaps_connection(
+    state: &AppState,
+    graph: &Graph,
+    approval: Uuid,
+    drive: &str,
+    folder: Option<&[String]>,
+) -> Result<bool, ApiError> {
+    let others = state
+        .db()
+        .graph_folders(approval)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    for (_, other) in others {
+        let (Some(chain), Some(other)) = (folder, other) else {
+            // One of them is the whole library.
+            return Ok(true);
+        };
+        // The new folder is the other one or inside it.
+        if chain.contains(&other) {
+            return Ok(true);
+        }
+        // The other is inside the new folder (the new folder is the first in its own chain).
+        let Some(new_id) = chain.first() else {
+            continue;
+        };
+        match graph.item(drive, &other).await {
+            Ok((item, _)) => {
+                if folder_chain(graph, drive, item)
+                    .await
+                    .map_err(|e| graph_refused(e, false))?
+                    .contains(new_id)
+                {
+                    return Ok(true);
+                }
+            }
+            // Gone from SharePoint: it will say so when it is read.
+            Err(GraphError::NotFound) => {}
+            Err(e) => return Err(graph_refused(e, false)),
+        }
+    }
+    Ok(false)
+}
+
+/// Makes a new read-only library backed by an approved SharePoint library, or a folder of it.
+///
+/// `POST /api/sites/{id}/libraries/sharepoint {name, kind?, approval, folder?}`, for someone
+/// who may make a library in the site (`manage_site`), and starts its first read in the
+/// background. SharePoint is asked first: nothing is made when the folder is not there
+/// (`422 sharepoint_folder_not_found`) or the library cannot be read. `422 sharepoint_not_approved`
+/// for an approval that is not there; `422 invalid_request` for a mode other than `read_only`, a
+/// folder that is not a path of plain names or a kind that is not `document` or `image`; `409
+/// source_exists` when another library shows this one or a folder in, around or the same as the
+/// folder. `201 {id, source}`.
+pub(crate) async fn connect_sharepoint(
+    State(state): State<AppState>,
+    signed: Signed,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody<ConnectSharePointBody>,
+) -> Result<Response, ApiError> {
+    let site = node_id(&id)?;
+    let actor = signed.session.user;
+    let (place, access) = tree::visible(state.db(), &actor, site).await?;
+    if place.kind != records::NodeKind::Site {
+        return Err(ApiError::WrongPlace);
+    }
+    tree::require(&access, Perms::MANAGE_SITE)?;
+
+    let kind = match body.kind.as_deref() {
+        None | Some("document") => LibraryKind::Document,
+        Some("image") => LibraryKind::Image,
+        Some(_) => return Err(ApiError::InvalidRequest),
+    };
+    if body.mode.as_deref().is_some_and(|mode| mode != "read_only") {
+        return Err(ApiError::InvalidRequest);
+    }
+    let name = records::validate_node_name(&body.name)
+        .map_err(ApiError::from)?
+        .to_owned();
+    let path = sharepoint_folder(body.folder.as_deref())?;
+    let approved = state
+        .db()
+        .graph_libraries()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .into_iter()
+        .find(|approved| approved.id == body.approval)
+        .ok_or(ApiError::SharePointNotApproved)?;
+    if !state
+        .db()
+        .name_free(site, &name, None)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+    {
+        return Err(ApiError::NameTaken);
+    }
+
+    // SharePoint is asked before anything is made: the library is there and readable, and the
+    // folder is a folder in it.
+    let graph = state
+        .graphs()
+        .for_tenant(&state, approved.tenant)
+        .await
+        .map_err(|e| match e {
+            GraphError::NotFound => ApiError::SharePointNotApproved,
+            GraphError::Failed(crate::graph::NO_SECRET) => ApiError::SecretStoreUnavailable,
+            _ => ApiError::Unavailable,
+        })?;
+    // A refused sign-in may be another front end's renewal of the secret (design D98): the
+    // connection is read again and the request repeated once with a rebuilt client.
+    let (graph, folder) = match &path {
+        None => {
+            let (graph, _) = state
+                .graphs()
+                .with_rebuild(&state, approved.tenant, graph, |graph| {
+                    let drive = approved.drive_id.clone();
+                    async move { graph.root(&drive).await }
+                })
+                .await
+                .map_err(|e| graph_refused(e, false))?;
+            (graph, None)
+        }
+        Some(path) => {
+            let (graph, item) = state
+                .graphs()
+                .with_rebuild(&state, approved.tenant, graph, |graph| {
+                    let (drive, path) = (approved.drive_id.clone(), path.clone());
+                    async move { graph.item_at(&drive, &path).await }
+                })
+                .await
+                .map_err(|e| graph_refused(e, true))?;
+            if item.kind != GraphKind::Folder || item.is_root {
+                return Err(ApiError::SharePointFolderNotFound);
+            }
+            (graph, Some(item))
+        }
+    };
+    let folder_id = folder.as_ref().map(|item| item.id.clone());
+    let chain = match folder {
+        Some(item) => Some(
+            folder_chain(&graph, &approved.drive_id, item)
+                .await
+                .map_err(|e| graph_refused(e, true))?,
+        ),
+        None => None,
+    };
+    // Two connections of folders in or around each other, asked for at the same moment, must
+    // not both pass: the one that checks second waits until the first has connected.
+    let connecting = connect_lock(approved.id).lock_owned().await;
+    if overlaps_connection(
+        &state,
+        &graph,
+        approved.id,
+        &approved.drive_id,
+        chain.as_deref(),
+    )
+    .await?
+    {
+        return Err(ApiError::SourceExists);
+    }
+
+    let library = NodeId(Uuid::new_v4());
+    let origin = origin(&state, &headers)?;
+    {
+        let state = state.clone();
+        let actor = actor.clone();
+        to_completion(async move {
+            // Held until the connection is recorded (or has failed).
+            let _connecting = connecting;
+            tree::create_library(&state, &actor, site, library, &name, kind).await?;
+            if let Err(error) = state
+                .db()
+                .connect_graph_source(
+                    &NewSource {
+                        library,
+                        kind: SourceKind::SharePoint,
+                        owner: String::new(),
+                        repo: String::new(),
+                        branch: String::new(),
+                        folder: String::new(),
+                        location: None,
+                        mode: SourceMode::ReadOnly,
+                        token: None,
+                        poll_seconds: SHAREPOINT_POLL_SECONDS,
+                        connected_by: actor.id,
+                    },
+                    &NewGraphState {
+                        approval: approved.id,
+                        folder_id,
+                        // Only an administrator turns this on, afterwards.
+                        show_restricted: false,
+                    },
+                )
+                .await
+            {
+                purge_new_library(&state, &actor, library).await;
+                return Err(match error {
+                    AccessError::NotFound => ApiError::SharePointNotApproved,
+                    other => other.into(),
+                });
+            }
+            abandon_uploads_into(&state, library).await;
+            emit(
+                &state,
+                "source.connected",
+                &actor,
+                library,
+                json!({ "kind": "sharepoint" }),
+            );
+            wake(&state, library);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": library.0.to_string(),
+            "source": answer_of(&state, &origin, library, true, actor.is_admin).await?,
+        })),
+    )
+        .into_response())
+}
+
+/// What a library on the home site (an address with no `/sites/{name}`) is said to be in.
+const HOME_SITE: &str = "Home site";
+
+/// The name of the site a SharePoint address is in: `team` for
+/// `https://contoso.sharepoint.com/sites/team/Documents`, else a plain name: never the host.
+fn site_of(web_url: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(web_url) else {
+        return String::new();
+    };
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|s| {
+            s.filter(|p| !p.is_empty())
+                .map(percent_decode)
+                .take(2)
+                .collect()
+        })
+        .unwrap_or_default();
+    match segments.as_slice() {
+        [kind, name]
+            if ["sites", "teams", "personal"].contains(&kind.to_ascii_lowercase().as_str()) =>
+        {
+            name.clone()
+        }
+        // The host would show viewers the organisation's name, which hiding the address is
+        // meant to keep from them.
+        _ => HOME_SITE.to_owned(),
+    }
+}
+
+/// `GET /api/sharepoint/libraries`: the approved SharePoint libraries as `[{id, name, site}]`,
+/// and nothing else (no address, host or tenant), for anyone signed in (`401` otherwise). The
+/// new-library dialog lists them for the owners of a site, who are not administrators.
+pub(crate) async fn approved_names(
+    State(state): State<AppState>,
+    _signed: Signed,
+) -> Result<Json<Value>, ApiError> {
+    let libraries = state
+        .db()
+        .graph_libraries()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    Ok(Json(Value::Array(
+        libraries
+            .iter()
+            .map(|l| json!({ "id": l.id, "name": l.name, "site": site_of(&l.web_url) }))
+            .collect(),
+    )))
+}
+
+/// A SharePoint connection as the routes answer it. The address is shown only when
+/// `reveal_path`, as a share's path is. A library whose approval was withdrawn has no Graph
+/// state: it answers its status, with no names.
+async fn sharepoint_out(
+    state: &AppState,
+    config: &SourceConfig,
+    status: &SourceStatus,
+    reveal_path: bool,
+) -> Result<Value, ApiError> {
+    let db = state.db();
+    let graph = db
+        .graph_state(config.library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let approved = match &graph {
+        Some(graph) => db
+            .graph_libraries()
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .into_iter()
+            .find(|approved| approved.id == graph.approval),
+        None => None,
+    };
+    Ok(json!({
+        "kind": "sharepoint",
+        "mode": config.mode.as_str(),
+        "library_name": approved.as_ref().map(|a| a.name.clone()),
+        "site": approved.as_ref().map(|a| site_of(&a.web_url)),
+        "web_url": if reveal_path { approved.as_ref().map(|a| a.web_url.clone()) } else { None },
+        "approved": approved.is_some(),
+        "show_restricted": graph.as_ref().is_some_and(|g| g.show_restricted),
+        "state": status.state.as_str(),
+        "last_synced_at": rfc3339(status.last_synced_at),
+        "last_checked_at": rfc3339(status.last_checked_at),
+        "last_error": status.last_error,
+        "files": status.files,
+        "bytes": status.bytes,
+        "hidden": status.hidden,
+        "hidden_by": status.hidden_detail,
+        "poll_seconds": config.poll_seconds,
+        "next_check_at": rfc3339(status.next_check_at),
+    }))
+}
+
+/// `PATCH /api/libraries/{id}/source` for a SharePoint library: `poll_seconds` (60 to 86 400),
+/// for its owners, and `show_restricted`, for administrators only (`403` for anyone else, who
+/// can never turn it on). Either one makes the library due again with its quiet reads counted
+/// afresh, so a change takes effect without waiting for SharePoint to change. `422
+/// invalid_request` for a branch, folder, token or a poll time out of range; `422
+/// sharepoint_not_approved` for `show_restricted` of a library whose approval was withdrawn.
+async fn change_sharepoint(
+    state: AppState,
+    actor: User,
+    library: NodeId,
+    origin: &str,
+    body: ChangeBody,
+    config: &SourceConfig,
+) -> Result<Json<Value>, ApiError> {
+    if body.branch.is_some()
+        || body.folder.is_some()
+        || body.token.is_some()
+        || body.clear_token.is_some()
+        || body
+            .poll_seconds
+            .is_some_and(|s| !(records::MIN_POLL_SECONDS..=records::MAX_POLL_SECONDS).contains(&s))
+    {
+        return Err(ApiError::InvalidRequest);
+    }
+    if body.show_restricted.is_some() && !actor.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let admin = actor.is_admin;
+    let current = state
+        .db()
+        .graph_state(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let poll_seconds = body.poll_seconds.filter(|s| *s != config.poll_seconds);
+    let show = match body.show_restricted {
+        Some(show) => {
+            let current = current.as_ref().ok_or(ApiError::SharePointNotApproved)?;
+            (show != current.show_restricted).then_some(show)
+        }
+        None => None,
+    };
+    if poll_seconds.is_some() || show.is_some() {
+        let mut fields: Vec<&str> = Vec::new();
+        if poll_seconds.is_some() {
+            fields.push("poll_seconds");
+        }
+        if show.is_some() {
+            fields.push("show_restricted");
+        }
+        let state = state.clone();
+        to_completion(async move {
+            let db = state.db();
+            if poll_seconds.is_some() {
+                db.change_source(
+                    library,
+                    &SourceChange {
+                        poll_seconds,
+                        ..SourceChange::default()
+                    },
+                )
+                .await?;
+            }
+            if let Some(show) = show
+                && !db
+                    .set_graph_show_restricted(library, show)
+                    .await
+                    .map_err(|e| ApiError::unavailable(&e))?
+            {
+                return Err(ApiError::SharePointNotApproved);
+            }
+            db.reset_graph_quiet(library)
+                .await
+                .map_err(|e| ApiError::unavailable(&e))?;
+            // The change moved the generation on, so a sync under way records nothing of its
+            // result. Shown items change with `show_restricted`, so the library is due again
+            // as a whole (a read that found nothing new would answer unchanged). A wait
+            // SharePoint asked for stands: asking sooner would only be refused again.
+            db.requeue_source_preserving_rate_limit(library, None, time::OffsetDateTime::now_utc())
+                .await
+                .map_err(|e| ApiError::unavailable(&e))?;
+            emit(
+                &state,
+                "source.changed",
+                &actor,
+                library,
+                json!({ "fields": fields }),
+            );
+            wake(&state, library);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(Json(answer_of(&state, origin, library, true, admin).await?))
+}
+
 /// Removes `library`, made a moment ago by `actor` for a connection that then failed. It is
 /// deleted first, closing the create race. Only a library that still has no children is then
 /// purged; if concurrent user content reached it, the library and that content stay recoverable
@@ -965,6 +1482,9 @@ pub(crate) struct ChangeBody {
     endpoint: Option<Value>,
     /// S3: `read_only` or `read_write`.
     mode: Option<String>,
+    /// SharePoint, administrators only: show the items that have SharePoint permissions of
+    /// their own.
+    show_restricted: Option<bool>,
 }
 
 /// `PATCH /api/libraries/{id}/source {branch?, folder?, poll_seconds?, token?,
@@ -991,6 +1511,9 @@ pub(crate) async fn change(
     if body.bucket.is_some() || body.prefix.is_some() || body.endpoint.is_some() {
         return Err(ApiError::InvalidRequest);
     }
+    if body.show_restricted.is_some() && config.kind != SourceKind::SharePoint {
+        return Err(ApiError::InvalidRequest);
+    }
     if config.kind == SourceKind::S3 {
         let origin = origin(&state, &headers)?;
         return change_s3(state, actor, library, &origin, body, &config).await;
@@ -1001,6 +1524,10 @@ pub(crate) async fn change(
         || body.mode.is_some()
     {
         return Err(ApiError::InvalidRequest);
+    }
+    if config.kind == SourceKind::SharePoint {
+        let origin = origin(&state, &headers)?;
+        return change_sharepoint(state, actor, library, &origin, body, &config).await;
     }
     if config.kind == SourceKind::Share
         && (body.branch.is_some()
@@ -1199,7 +1726,7 @@ pub(crate) async fn sync_now(
 ) -> Result<Response, ApiError> {
     let library = node_id(&id)?;
     require_manager(state.db(), signed.session.user.id, library).await?;
-    let (_, status) = source_of(&state, library).await?;
+    let (config, status) = source_of(&state, library).await?;
     // A sync under way may have read the branch before what is to be synced now: it records
     // nothing of its result, and the one woken here reads the branch afresh.
     if !state
@@ -1209,6 +1736,14 @@ pub(crate) async fn sync_now(
         .map_err(|e| ApiError::unavailable(&e))?
     {
         return Err(ApiError::NotFound);
+    }
+    // "Update now" starts a SharePoint library's count of quiet reads over.
+    if config.kind == SourceKind::SharePoint {
+        state
+            .db()
+            .reset_graph_quiet(library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
     }
     if matches!(
         status.state,

@@ -1930,6 +1930,7 @@ pub(crate) async fn create_folder(
         repository_path: format!("{path}/"),
         blob_sha: None,
         size: 0,
+        remote_id: None,
     };
     if let Err(e) = db.upsert_source_items(library, &[item]).await {
         // The folder exists without its tracking: the next listing tracks it by its path.
@@ -2428,6 +2429,7 @@ async fn record_moved(state: &AppState, plan: &Restructure, moved: &Moved) {
                 repository_path: plan.rebased(&item.repository_path),
                 blob_sha: item.blob_sha.clone(),
                 size: item.size,
+                remote_id: None,
             })
         })
         .collect();
@@ -2708,6 +2710,7 @@ async fn record_copied(
                 repository_path,
                 blob_sha: None,
                 size: item.size,
+                remote_id: None,
             });
             continue;
         }
@@ -2722,6 +2725,8 @@ async fn record_copied(
             size: seen.size,
             mtime_ns: i64::try_from(seen.modified.unix_timestamp_nanos()).unwrap_or(0),
             tag: Some(seen.tag.clone()),
+            // A copy is a new item: SharePoint gives it an id when it is listed.
+            remote_id: None,
         });
     }
     if let Err(e) = db.upsert_source_items(plan.library, &folders).await {
@@ -2786,7 +2791,8 @@ struct AcrossPlan {
 }
 
 /// Where `node` of a connected library is read from for a copy out of it: `409
-/// source_copy_unavailable` for a file share, whose files are not copied yet.
+/// source_copy_unavailable` for a file share or a SharePoint library, whose files are not copied
+/// yet (they have no stored revision to copy from).
 async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let Some(library) = db.source_library_of(node).await.map_err(unavailable)? else {
@@ -2794,7 +2800,7 @@ async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     };
     match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _)) if config.kind == SourceKind::S3 => Ok(AcrossFrom::Bucket(library)),
-        Some((config, _)) if config.kind == SourceKind::Share => {
+        Some((config, _)) if matches!(config.kind, SourceKind::Share | SourceKind::SharePoint) => {
             Err(ApiError::SourceCopyUnavailable)
         }
         _ => Ok(AcrossFrom::Tree),

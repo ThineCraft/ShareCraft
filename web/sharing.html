@@ -18,8 +18,15 @@
   <nav id="admin-nav" class="admin-nav" aria-label="Admin centre"></nav>
   <main class="admin-main">
  <h1>Organisation settings</h1>
+ <div class="studio-tabs settings-tabs" role="tablist" aria-label="Organisation settings sections" id="settings-tabs" hidden>
+  <button type="button" role="tab" id="tab-general" aria-selected="true" aria-controls="panel-general" tabindex="0" data-tab="general">General</button>
+  <button type="button" role="tab" id="tab-safety" aria-selected="false" aria-controls="panel-safety" tabindex="-1" data-tab="safety">File safety</button>
+  <button type="button" role="tab" id="tab-storage" aria-selected="false" aria-controls="panel-storage" tabindex="-1" data-tab="storage">Connected storage</button>
+  <button type="button" role="tab" id="tab-navigation" aria-selected="false" aria-controls="panel-navigation" tabindex="-1" data-tab="navigation">Navigation</button>
+ </div>
  <p id="status" role="status" aria-live="polite" class="meta"></p>
  <p id="error" role="alert" class="msg"></p>
+ <div class="settings-panel" role="tabpanel" id="panel-general" aria-labelledby="tab-general" tabindex="0">
  <h2 id="sharing-heading" hidden>Sharing</h2>
  <form id="settings" class="stack" aria-labelledby="sharing-heading" hidden>
   <p class="note">When links for anyone are on, a person without an account can view and download what such a link shares, and anyone who has the address can use it. Turn them on only if you need them. Turning them off stops every link for anyone at once.</p>
@@ -47,6 +54,8 @@
    <p id="regional-msg" role="alert" class="msg"></p>
   </form>
  </section>
+ </div>
+ <div class="settings-panel" role="tabpanel" id="panel-safety" aria-labelledby="tab-safety" tabindex="0" hidden>
  <section id="files" aria-labelledby="files-heading" hidden>
   <h2 id="files-heading">Blocked file types</h2>
   <form id="files-form" class="stack">
@@ -104,6 +113,8 @@
   <p id="scan-existing-msg" role="status" class="msg ok"></p>
   <p><a href="/quarantine.html">Open the quarantine</a></p>
  </section>
+ </div>
+ <div class="settings-panel" role="tabpanel" id="panel-storage" aria-labelledby="tab-storage" tabindex="0" hidden>
  <section id="s3" aria-labelledby="s3-heading" hidden>
   <h2 id="s3-heading">S3 storage</h2>
   <p class="note">ShareCraft connects only to these addresses and to Amazon S3. Addresses inside private networks are refused unless you list the range here.</p>
@@ -233,6 +244,185 @@
   </form>
   <p id="shares-msg" role="alert" class="msg" tabindex="-1"></p>
  </section>
+ <section id="m365" aria-labelledby="m365-heading" hidden>
+  <h2 id="m365-heading">Microsoft 365</h2>
+  <p class="meta">ShareCraft reads SharePoint libraries as its own app, with read access only. ShareCraft's own permissions decide who sees a file; SharePoint's permissions are not read.</p>
+  <section id="m365-signin-card" aria-labelledby="m365-signin-heading" hidden>
+   <h3 id="m365-signin-heading">Set up with Microsoft</h3>
+   <p class="meta" id="m365-signin-who"></p>
+   <p class="meta" id="m365-signin-unverified"></p>
+   <p class="msg" id="m365-signin-notice" role="alert" hidden></p>
+   <p class="meta" id="m365-signin-publishing" hidden></p>
+   <form id="m365-signin-form" class="stack" aria-labelledby="m365-signin-heading" autocomplete="off">
+    <div class="field">
+     <label for="m365-signin-address">SharePoint address</label>
+     <input type="text" id="m365-signin-address" autocomplete="off" spellcheck="false" placeholder="contoso.sharepoint.com" aria-describedby="m365-signin-address-note">
+     <small id="m365-signin-address-note" class="meta">The address of any page on your SharePoint, or just the organisation's name.</small>
+    </div>
+    <div class="field">
+     <label for="m365-signin-name">Name</label>
+     <input type="text" id="m365-signin-name" autocomplete="off" maxlength="80" aria-describedby="m365-signin-name-note">
+     <small id="m365-signin-name-note" class="meta">Optional. The organisation's name is used when this is empty.</small>
+    </div>
+    <div class="field">
+     <label for="m365-signin-library">Also approve this library</label>
+     <input type="text" id="m365-signin-library" autocomplete="off" spellcheck="false" placeholder="https://contoso.sharepoint.com/sites/team/Shared Documents" aria-describedby="m365-signin-library-note">
+     <small id="m365-signin-library-note" class="meta">Optional. The address of the library, as you see it in your browser.</small>
+    </div>
+    <div class="row">
+     <button type="submit" id="m365-signin-start">Set up with Microsoft</button>
+    </div>
+   </form>
+  </section>
+  <section id="m365-command-card" aria-labelledby="m365-command-heading" hidden>
+   <h3 id="m365-command-heading">Set up with Microsoft</h3>
+   <p class="meta" id="m365-command-intro"></p>
+   <p class="meta" id="m365-command-client" hidden></p>
+   <p class="msg" id="m365-command-notice" role="alert" hidden></p>
+   <div class="row">
+    <button type="button" id="m365-command-make">Create setup command</button>
+    <button type="button" id="m365-command-again" class="ghost" hidden>Make a new setup client</button>
+   </div>
+   <p class="msg" id="m365-command-unregistered" role="alert" hidden></p>
+   <section id="m365-command-panel" aria-labelledby="m365-command-title" hidden>
+    <h4 id="m365-command-title">Setup command</h4>
+    <div id="m365-command-lines">
+     <p class="meta">Windows PowerShell</p>
+     <div class="cmd-row"><pre class="cmd" id="m365-command-windows" tabindex="0"></pre><button type="button" class="plain" data-copy="m365-command-windows">Copy</button></div>
+     <p class="meta">PowerShell 7 on Mac and Linux</p>
+     <div class="cmd-row"><pre class="cmd" id="m365-command-pwsh" tabindex="0"></pre><button type="button" class="plain" data-copy="m365-command-pwsh">Copy</button></div>
+     <p><a class="button plain" id="m365-command-download" href="#" download="sharecraft-setup.ps1">Download the script</a></p>
+     <h5>Saved the script instead?</h5>
+     <div class="cmd-row"><pre class="cmd" id="m365-command-saved1" tabindex="0"></pre><button type="button" class="plain" data-copy="m365-command-saved1">Copy</button></div>
+     <div class="cmd-row"><pre class="cmd" id="m365-command-saved2" tabindex="0"></pre><button type="button" class="plain" data-copy="m365-command-saved2">Copy</button></div>
+     <p class="meta" id="m365-command-policy"></p>
+     <p class="meta" id="m365-command-oneline"></p>
+     <p class="meta" id="m365-command-minutes"></p>
+    </div>
+    <p id="m365-command-status" role="status" class="msg ok" tabindex="-1"></p>
+   </section>
+   <p id="m365-command-msg" role="alert" class="msg" tabindex="-1"></p>
+  </section>
+  <div id="m365-setup-panel-host">
+   <section id="m365-signin-panel" aria-labelledby="m365-signin-title" hidden>
+    <h4 id="m365-signin-title"></h4>
+    <p id="m365-signin-status" role="status" class="msg ok" tabindex="-1"></p>
+    <p id="m365-signin-opener" hidden><a class="button plain" id="m365-signin-open" href="#" target="_blank" rel="noopener">Open the Microsoft sign-in</a></p>
+    <ol id="m365-signin-steps" class="list" hidden></ol>
+    <div class="row" id="m365-signin-actions"></div>
+   </section>
+  </div>
+  <h3 id="m365-tenants-heading">Connections</h3>
+  <div class="scroll">
+   <table class="banded" id="m365-tenants-table" hidden>
+    <caption class="visually-hidden">Microsoft 365 connections</caption>
+    <thead>
+     <tr>
+      <th scope="col">Name</th>
+      <th scope="col">SharePoint address</th>
+      <th scope="col">Application (client) id</th>
+      <th scope="col">Client secret</th>
+      <th scope="col">Set up</th>
+      <th scope="col"><span class="visually-hidden">Actions</span></th>
+     </tr>
+    </thead>
+    <tbody id="m365-tenants"></tbody>
+   </table>
+  </div>
+  <p id="m365-tenants-none" class="meta" hidden>No connection is set up yet. Add one to approve SharePoint libraries.</p>
+  <div id="m365-renew-panel-host"></div>
+  <p id="m365-msg" role="alert" class="msg" tabindex="-1"></p>
+  <details id="m365-manual">
+   <summary>Set it up by hand</summary>
+   <h3 id="m365-setup-heading">Set up the app</h3>
+   <ol id="m365-setup" class="list" aria-labelledby="m365-setup-heading"></ol>
+   <p class="note" id="m365-warning"></p>
+   <form id="m365-form" class="stack" aria-labelledby="m365-form-heading" autocomplete="off">
+    <h4 id="m365-form-heading">Add a connection</h4>
+    <div class="field">
+     <label for="m365-name">Name</label>
+     <input type="text" id="m365-name" autocomplete="off" maxlength="80">
+    </div>
+    <div class="field">
+     <label for="m365-address">SharePoint address</label>
+     <input type="text" id="m365-address" autocomplete="off" spellcheck="false" placeholder="contoso.sharepoint.com" aria-describedby="m365-address-note">
+     <small id="m365-address-note" class="meta">The address of any page on your SharePoint, or just the organisation's name.</small>
+    </div>
+    <div class="field">
+     <label for="m365-client">Application (client) id</label>
+     <input type="text" id="m365-client" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000">
+    </div>
+    <div class="field">
+     <label for="m365-secret">Client secret</label>
+     <input type="password" id="m365-secret" autocomplete="new-password" maxlength="512" aria-describedby="m365-secret-note">
+     <small id="m365-secret-note" class="meta"></small>
+    </div>
+    <div class="field">
+     <label for="m365-expires">Secret ends on</label>
+     <input type="date" id="m365-expires" aria-describedby="m365-expires-note">
+     <small id="m365-expires-note" class="meta">So that ShareCraft can warn you before it stops working. Optional.</small>
+    </div>
+    <div class="row">
+     <button type="submit" id="m365-save">Save connection</button>
+     <button type="button" id="m365-cancel" class="plain" hidden>Cancel</button>
+    </div>
+   </form>
+  </details>
+  <h3 id="m365-libraries-heading">Approved libraries</h3>
+  <p class="meta" id="m365-approve-again"></p>
+  <div class="scroll">
+   <table class="banded" id="m365-libraries-table" hidden>
+    <caption class="visually-hidden">Approved SharePoint libraries</caption>
+    <thead>
+     <tr>
+      <th scope="col">Library</th>
+      <th scope="col">Site</th>
+      <th scope="col">Connected libraries</th>
+      <th scope="col"><span class="visually-hidden">Actions</span></th>
+     </tr>
+    </thead>
+    <tbody id="m365-libraries"></tbody>
+   </table>
+  </div>
+  <p id="m365-libraries-none" class="meta" hidden>No library is approved yet. People cannot connect a SharePoint library until one is.</p>
+  <form id="m365-approve" class="stack" aria-labelledby="m365-approve-heading">
+   <h4 id="m365-approve-heading">Approve a library</h4>
+   <div class="field">
+    <label for="m365-approve-tenant">Connection</label>
+    <select id="m365-approve-tenant"></select>
+   </div>
+   <div class="field">
+    <label for="m365-approve-address">Library address</label>
+    <input type="text" id="m365-approve-address" autocomplete="off" spellcheck="false" placeholder="https://contoso.sharepoint.com/sites/team/Shared Documents" aria-describedby="m365-approve-note">
+    <small id="m365-approve-note" class="meta">The address of the library, as you see it in your browser.</small>
+   </div>
+   <div><button type="submit">Approve library</button></div>
+  </form>
+  <p id="m365-approve-msg" role="alert" class="msg" tabindex="-1"></p>
+  <div id="m365-grant-panel-host"></div>
+  <section id="m365-grant" aria-labelledby="m365-grant-heading" hidden>
+   <h4 id="m365-grant-heading">Grant ShareCraft access to the site</h4>
+   <div id="m365-grant-signin" hidden>
+    <p class="meta" id="m365-grant-who"></p>
+    <p class="msg" id="m365-grant-notice" role="alert" hidden></p>
+    <div class="row">
+     <button type="button" id="m365-grant-start">Grant access</button>
+    </div>
+   </div>
+   <details id="m365-grant-manual">
+    <summary>Or grant it by hand in Graph Explorer</summary>
+    <p class="meta" id="m365-grant-help"></p>
+    <pre class="text" id="m365-grant-request" tabindex="0" aria-label="The request to send in Graph Explorer"></pre>
+    <div class="row">
+     <button type="button" id="m365-grant-copy" class="plain">Copy</button>
+     <button type="button" id="m365-grant-check" class="plain" hidden>Check</button>
+    </div>
+    <p id="m365-grant-msg" role="status" class="msg ok"></p>
+   </details>
+  </section>
+ </section>
+ </div>
+ <div class="settings-panel" role="tabpanel" id="panel-navigation" aria-labelledby="tab-navigation" tabindex="0" hidden>
  <section id="global" aria-labelledby="global-heading" hidden>
   <h2 id="global-heading">Global navigation</h2>
   <p class="meta">The bar at the top of every page. A link to a place is shown only to people who can open it.</p>
@@ -240,6 +430,7 @@
   <p><button type="button" id="save-global">Save global navigation</button></p>
   <p id="global-msg" role="alert" class="msg"></p>
  </section>
+ </div>
   </main>
  </div>
 </div>

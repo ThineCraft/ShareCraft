@@ -379,6 +379,7 @@ impl GithubClient {
                     kind,
                     sha: row.sha,
                     size,
+                    remote_id: None,
                 })
             })
             .collect()

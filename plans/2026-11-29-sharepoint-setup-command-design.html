@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint setup command design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px 12px;overflow-x:auto;font:13px/1.5 Consolas,Menlo,monospace;margin:0 0 12px}
+pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>SharePoint setup command: design</h1>
+<p class="sub">Design addition, 29 November 2026. Branch <code>sharepoint-surfacing</code>, written at 2eb9902. It adds to the setup-by-sign-in design (<a href="2026-11-27-sharepoint-setup-signin-design.html">2026-11-27-sharepoint-setup-signin-design.html</a>, D87 to D101) and settles D102 to D113. The owner asked for it on 29 November 2026: each installation must get its "ShareCraft Setup" registration by itself, through a PowerShell command whose URL carries a one-time code, with the script calling ShareCraft back ("Yes, write it up and build it"). The owner also asked that the page show the command that lets PowerShell run scripts.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> The setup sign-in needs a public client, "ShareCraft Setup". The 27 November design had ThineCraft register one and build its id in. The owner wants every installation to be able to set itself up without anything from ThineCraft. So when no setup client is known, the Sharing settings page offers <b>Create setup command</b>. ShareCraft makes a one-time code and shows one line to paste into PowerShell. That line fetches the helper script from ShareCraft, with the ShareCraft address and the code filled in. The script signs the admin in once through Microsoft's own "Microsoft Graph Command Line Tools" public client, creates "ShareCraft Setup" in the admin's organisation, and posts its client id and tenant id back to ShareCraft with the code as proof. ShareCraft saves the id in its settings, voids the code, and the waiting page moves on to the normal <b>Set up with Microsoft</b> step. Only the client id travels, and it is not secret.</p>
+</div>
+
+<h2>1. Goals and non-goals</h2>
+<ul class="band">
+<li>Goal: a person who administers both ShareCraft and their Microsoft organisation sets everything up from the ShareCraft page plus one pasted PowerShell line. Nobody opens Entra and nobody copies an id.</li>
+<li>Goal: the page shows the command that lets PowerShell run a saved script, for when the person saves the script instead of using the one line.</li>
+<li>Goal: the helper script in the repository stays usable on its own (prints the id), and is the same file ShareCraft serves.</li>
+<li>Non-goal: the script never sees or carries the ShareCraft app's secret. The server still makes the secret and stores it through the <code>SecretStore</code> (D87 onwards, unchanged).</li>
+<li>Non-goal: no change to the manual path, which stays for organisations that block the Microsoft Graph Command Line Tools app or device-code sign-in.</li>
+<li>Anti-goal: a new way into ShareCraft that lets someone without a code change anything. The public routes accept only a valid, unused, unexpired code.</li>
+</ul>
+
+<h2>2. Approaches</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>Trade-off</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td>A. All in the portal: the first "Set up with Microsoft" signs in through Microsoft Graph Command Line Tools and creates the setup client itself.</td><td>No PowerShell at all, but ShareCraft's own server would sign in as a Microsoft first-party client.</td><td>Not chosen.</td></tr>
+<tr><td>B. A one-line PowerShell command whose URL is the code; the script calls ShareCraft back.</td><td>Needs PowerShell; the person can read the script before running it; ShareCraft only ever receives an id.</td><td><b>Chosen by the owner.</b></td></tr>
+<tr><td>C. ThineCraft registers one setup client and builds its id in.</td><td>Smoothest, but every installation depends on ThineCraft.</td><td>Kept possible: a built-in id still works when set (D104).</td></tr>
+</tbody>
+</table></div>
+
+<h2>3. Decisions, D102 to D113</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Subject</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D102</td><td>Where the setup client id lives</td><td>In the <code>settings</code> table under the key <code>graph_setup_client</code>, value <code>{"client_id","tenant_id","registered_at"}</code>, with <code>changed_by</code> set to the admin who made the code. Not in .env and not in the executable.</td></tr>
+<tr><td>D103</td><td>Which id is used</td><td>In order: <code>SHARECRAFT_GRAPH_SETUP_CLIENT_ID</code> when set (a GUID fixes it; <code>off</code> or empty hides every sign-in button and the setup command), else the saved setting, else <code>DEFAULT_SETUP_CLIENT_ID</code>. Read on every request, so a saved id takes effect without a restart.</td></tr>
+<tr><td>D104</td><td>When the page offers the command</td><td>When the variable is unset. With no id known, the Sharing settings panel shows <b>Create setup command</b> in place of <b>Set up with Microsoft</b>. With an id already known, the panel shows the id's organisation and a small <b>Make a new setup client</b> link that offers the same command (for a deleted or broken registration). When the variable fixes an id, no command is offered.</td></tr>
+<tr><td>D105</td><td>The code</td><td>32 random bytes, sent as 43 base64url characters. Only its SHA-256 hash is stored. It lasts 15 minutes and works once. Making a new one voids any unused one, so at most one is live. Only a ShareCraft administrator can make one (the same check the sign-in routes use).</td></tr>
+<tr><td>D106</td><td>The address the script calls back</td><td>The browser sends <code>location.origin</code> when it asks for a code. The server checks it is an <code>http</code> or <code>https</code> origin with no path and stores it with the code. The served script calls that origin. The server never builds the address from a <code>Host</code> header.</td></tr>
+<tr><td>D107</td><td>The routes</td><td>Admin: <code>POST /api/settings/microsoft365/setup-commands</code> (body <code>{"origin"}</code>, answers the code, its expiry and the command lines) and <code>GET /api/settings/microsoft365/setup-commands/current</code> (answers <code>waiting</code>, <code>fetched</code>, <code>done</code> or <code>expired</code>, with the organisation when done). Public, code only: <code>GET /api/microsoft365/setup-script/{code}</code> (the script; add <code>?download=1</code> for a file download) and <code>POST /api/microsoft365/setup-script/{code}</code> (body <code>{"client_id","tenant_id"}</code>).</td></tr>
+<tr><td>D108</td><td>What the served script is</td><td>The repository's <code>scripts/register-sharecraft-setup.ps1</code>, built into the server, wrapped as <code>&amp; { &lt;script&gt; } -ShareCraft '&lt;origin&gt;' -Code '&lt;code&gt;'</code> so it runs from <code>irm … | iex</code>. Values are put in as single-quoted PowerShell strings with quotes doubled. An unknown, used or expired code gets a short script that only writes "This setup command has expired or was already used. Make a new one in ShareCraft." and changes nothing. The script answer is <code>text/plain; charset=utf-8</code> with <code>Cache-Control: no-store</code>.</td></tr>
+<tr><td>D109</td><td>What the script posts back</td><td>After it creates or updates the registration, the script posts <code>client_id</code> and the <code>tid</code> read from its own access token. It then writes "ShareCraft has the setup client. Go back to your browser." Without <code>-ShareCraft</code> and <code>-Code</code> it prints the id as it does today. The registration becomes multi-tenant (<code>AzureADMultipleOrgs</code>) as today, so one installation can set up connections in more than one organisation. Its unique name stays fixed per organisation, so running the command again reuses the same registration.</td></tr>
+<tr><td>D110</td><td>What the server checks on the post</td><td>The code's hash matches an unused, unexpired code; <code>client_id</code> and <code>tenant_id</code> are GUIDs (lowercased). It saves D102's setting and marks the code used in one transaction. A second post with the same code gets <code>410 setup_command_used</code>. A bad body gets <code>400</code> without echoing the values. The fetch marks the code <code>fetched</code> but does not use it, so a download followed by a run works.</td></tr>
+<tr><td>D111</td><td>What the page shows</td><td>A panel with: the one line for Windows, <code>irm '&lt;url&gt;' | iex</code>, with a Copy button; the same for PowerShell 7 on Mac and Linux, <code>pwsh -c "irm '&lt;url&gt;' | iex"</code>; a <b>Download the script</b> link; for the saved script, the line that lets this PowerShell window run scripts, <code>Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass</code>, then <code>.\sharecraft-setup.ps1</code>, with the note that it only affects that one window, needs no administrator rights and ends when the window closes; a note that the one-line command is not stopped by the script policy; the minutes left; and the state: "Waiting for the command", "The script was fetched; finish the Microsoft sign-in", then "ShareCraft Setup is ready". On ready it shows <b>Set up with Microsoft</b>. Polling follows the existing rules: it pauses while the page is hidden, backs off, and gives up when the code expires.</td></tr>
+<tr><td>D112</td><td>A brand-new setup client</td><td>Microsoft can take a few minutes to make a new registration usable. When the device-code request answers that the client is unknown (<code>AADSTS700016</code>) and the setting was saved less than 30 minutes ago, the sign-in start waits and retries for up to 80 seconds (ruling during the build: keeps the start request under Cloudflare's 100-second limit; a cancel stops the wait) before it reports "Microsoft is still publishing ShareCraft Setup. Try again in a minute."</td></tr>
+<tr><td>D113</td><td>Testing</td><td>Records and route tests for the code's life (make, void, fetch, post, used, expired, origin rules). A route-count update. A browser check on a fake-Graph server: make the command, run the real served line in Windows PowerShell against the fake Graph, watch the page move on, then complete setup. The real check on the owner's tenant joins the existing Task 9 list. Checked on 29 November 2026: the served line run in Windows PowerShell 5.1 against a fake-Graph check server posted back with no Origin header and the page moved on to a working Set up with Microsoft.</td></tr>
+</tbody>
+</table></div>
+
+<h2>4. Storage</h2>
+<p>Migration <code>0032_graph_setup_commands.sql</code>: table <code>graph_setup_commands</code> with <code>id uuid</code>, <code>code_hash bytea unique</code>, <code>origin text</code>, <code>created_by uuid references users</code>, <code>created_at</code>, <code>expires_at</code>, <code>fetched_at</code>, <code>used_at</code>, <code>voided_at</code>, <code>client_id text</code>, <code>tenant_id text</code>. The setup client itself is D102's setting row.</p>
+
+<h2>5. Left to the builder</h2>
+<ul class="band">
+<li>The exact panel layout, inside the existing Sharing settings Microsoft 365 panel and its styles, at 375 px in light and dark.</li>
+<li>Event-log wording for "setup command made" and "setup client saved", following the existing sign-in events.</li>
+<li>Whether the fake Graph needs anything more for the browser check (it already serves the device code, the token and the application upsert).</li>
+</ul>
+</main>
+</body>
+</html>

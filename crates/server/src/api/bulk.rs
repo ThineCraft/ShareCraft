@@ -129,7 +129,7 @@ pub(crate) async fn run(
         };
         for item in body.items {
             let done = match node_id(&item) {
-                Ok(id) => one(&state, &actor, op, id, parent, into).await,
+                Ok(id) => one(&state, &actor, op, id, parent, into.clone()).await,
                 Err(e) => Err(e),
             };
             results.push(match done {

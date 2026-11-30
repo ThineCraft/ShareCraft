@@ -1,0 +1,700 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint setup by sign-in plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.08rem;margin:0 0 8px}h4{font-size:.98rem;margin:14px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px 12px;overflow-x:auto;font:13px/1.5 Consolas,Menlo,monospace;margin:0 0 12px}
+pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
+.task{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:14px 16px 6px;margin:20px 0}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+.small{font-size:.9rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>SharePoint setup by one admin sign-in: task cards</h1>
+<p class="sub">Implementation plan, 27 November 2026. Branch <code>sharepoint-surfacing</code> in <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, written at 7aac928. The design is <a href="2026-11-27-sharepoint-setup-signin-design.html">2026-11-27-sharepoint-setup-signin-design.html</a> (decisions D87 to D101, approved by the owner on 27 November 2026); it is binding here, and executors read it with this plan. It sits between Phase 1's Task 10 (done, 22ab1c1) and Phase 1's Task 11, the real check (<a href="2026-11-27-sharepoint-surfacing.html">2026-11-27-sharepoint-surfacing.html</a>). Nothing below is built.</p>
+
+<div class="note">
+<p><b>For agentic workers.</b> Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry out this plan task by task. Each step is one action with a checkable result. A task's implementer sees only their own card, so each card's Interfaces block names what it uses and what it makes.</p>
+</div>
+
+<p><b>Goal.</b> An administrator clicks "Set up with Microsoft", types a short code at microsoft.com/devicelogin, signs in once, and ShareCraft makes the customer's own <code>Sites.Selected</code> app, its consent, its secret and the connection. The same quick sign-in grants a site and renews the secret.</p>
+<p><b>Architecture.</b> A device-code sign-in ported from DriveCraft gives a short-lived delegated token held in memory by one run. A directory client makes the Graph calls of design sections 7, 10 and 11 with that token. The run's state is a database row, so any front end shows and cancels it. ShareCraft still reads SharePoint only as its own app.</p>
+<p><b>Tech stack.</b> Rust 2024, axum, reqwest (native-tls, no <code>json</code> feature), sqlx on PostgreSQL, <code>serde_json::Value</code>, plain JavaScript modules tested with <code>node --test</code>.</p>
+<p><b>Spec.</b> <code>plans/2026-11-27-sharepoint-setup-signin-design.html</code>. Section numbers below ("design §7") point into it. Sentences marked "verbatim" are copied from it exactly.</p>
+
+<h2>Contents</h2>
+<div class="scroll"><table>
+<thead><tr><th>Task</th><th>What it builds</th><th>Needs</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Records: migration 0031 (new tenant columns, the name fix, <code>graph_signin_runs</code>), the run functions, secret renewal in one statement</td><td>nothing</td></tr>
+<tr><td>2</td><td>The fake Graph grows: device code, delegated tokens, applications, service principals, consent, secrets, site permissions, lag and faults</td><td>nothing</td></tr>
+<tr><td>3</td><td>The setup client id setting and the device-code sign-in (<code>graph_signin.rs</code>, ported)</td><td>2</td></tr>
+<tr><td>4</td><td>The directory client (<code>graph_directory.rs</code>): every delegated Graph call, with the propagation waits</td><td>2, 3</td></tr>
+<tr><td>5</td><td>The setup run (with an optional first library) and its routes (<code>api/graph_signin.rs</code>), "Check again", the settings answer, the route guard</td><td>1, 3, 4</td></tr>
+<tr><td>6</td><td>Grant access as its own run, renew secret, and the client rebuild on other front ends</td><td>5</td></tr>
+<tr><td>7</td><td>Pages: the Microsoft 365 section, state by state</td><td>5, 6</td></tr>
+<tr><td>8</td><td>Whole-branch review and one fix wave</td><td>1 to 7</td></tr>
+<tr><td>9 (controller)</td><td>Real check on the owner's tenant (Phase 1 Task 11 plus the sign-in checks)</td><td>8, the owner</td></tr>
+<tr><td>10</td><td>The records: BUILDING.html, scope.html (D87 to D101), sequencing.html</td><td>9</td></tr>
+</tbody>
+</table></div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Rust 2024. Workspace lints deny <code>unwrap_used</code>, <code>expect_used</code>, <code>panic</code> and <code>indexing_slicing</code>; <code>unsafe_code</code> is forbidden. DriveCraft's <code>auth.rs</code> uses <code>?</code> on <code>anyhow</code> and <code>serde</code> derives; the port uses neither. Test files carry the usual <code>#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]</code> line.</li>
+<li>No new crates. <code>git diff 7aac928 -- Cargo.lock</code> shows no added package, and no <code>Cargo.toml</code> gains a dependency. reqwest stays <code>native-tls</code> without its <code>json</code> feature: bodies are read as bytes and parsed with <code>serde_json::Value</code>. ID tokens are decoded with the <code>base64</code> crate the server already has.</li>
+<li>Ported code carries a first line "Ported from DriveCraft src/auth.rs at 60d012d (MIT, ThineCraft)". 60d012d is <code>git -C H:\Source\repos\ThineCraft\DriveCraft rev-parse --short HEAD</code> on 27 November 2026; check it again before Task 3 and use what it prints.</li>
+<li>Every secret goes through <code>AppState::secret_store()</code> (<code>put</code>, <code>get</code>, <code>forget</code>) with <code>graph::secret_context(connection id)</code>. No task calls <code>seal</code>, <code>unseal</code>, <code>put_secret</code> or <code>get_secret</code>.</li>
+<li>The administrator's tokens live in memory only, in the run that asked for them. No refresh token, no <code>offline_access</code>, no token file or row. Never log, store, answer or put in an event: a token, a device code, a user code (except once, in the start answer), a client secret, a key id in an answer, an <code>error_description</code>, or any Graph answer body. Logs carry a method and a path only, as <code>Graph::send</code> does.</li>
+<li>No live Microsoft call in any test or build task. Tests use the fake Graph (<code>xtask/src/fake_graph.rs</code>) through the existing loopback-only <code>SHARECRAFT_GRAPH_BASE</code> and <code>SHARECRAFT_GRAPH_LOGIN</code> (in tests, <code>config.graph_test_bases</code>).</li>
+<li>Migration number 0031 (the branch's highest is 0030). If main gains a 0031 before this branch merges, renumber at the merge, as was done for 0027. LF line endings.</li>
+<li>Every new route is added to <code>ROUTES</code> in <code>crates/server/tests/source_readonly.rs</code>, and the count (173 today) goes up, in the same task. Routes are registered in <code>crates/server/src/api/mod.rs</code>, which the guard parses.</li>
+<li>Pages pass at 375 px and in dark mode, use the existing settings styles and colour tokens, and band long lists. Plain, short sentences in everything a person sees.</li>
+<li>Local runs are targeted only, in PowerShell (never the Bash tool), with <code>$env:CARGO_TARGET_DIR = 'J:\cargo-target\sharecraft-sharepoint'</code>, for example <code>cargo xtask test -p server --test graph_setup -- --test-threads=2</code>. Page scripts: <code>node --test web/sharepoint.test.mjs</code>. Before each commit: <code>cargo fmt --all -- --check</code> and <code>cargo clippy -p server -p records -p xtask --all-targets -- -D warnings</code>. The full suite runs on GitHub <code>check.yml</code> after a push, which needs the owner's yes. Never print <code>.env</code>, database URLs or secrets.</li>
+<li>Commits end with a blank line and <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. In PowerShell: <code>git commit -m @'</code>, the message, a blank line, the trailer, then <code>'@</code> at column 0. Merging and pushing wait for the owner.</li>
+</ul>
+
+<h2>Review focus</h2>
+<p>The five cases the design implies but its test list does not name, most likely to bite first. Each has a test in the task that owns the code.</p>
+<ol class="band">
+<li><b>A sixth connection.</b> Five connections exist (<code>MAX_GRAPH_TENANTS</code>). Setup must refuse before the sign-in, not make an app and a secret in Microsoft and then fail at step 6. Test <code>sixth_connection_is_refused_before_sign_in</code> (Task 5).</li>
+<li><b>A run left behind by a restart.</b> The one-active index would block every new run for up to 30 minutes. Cancel must work on a run whose task is gone, and a start must mark runs older than 30 minutes failed first. Tests <code>cancel_works_without_its_task</code> and <code>stale_run_does_not_block_a_new_one</code> (Tasks 1 and 5).</li>
+<li><b>A reloaded page.</b> The administrator reloads while the code waits. The status answer must never carry the user code, and the page must say "A sign-in is waiting. Cancel it and start again to see a new code." Test <code>status_never_carries_the_code</code> (Task 5) and <code>waiting_after_reload_says_cancel_and_start_again</code> (Task 7).</li>
+<li><b>A library on another host.</b> "Also approve this library" (or Grant access) gets an address on a different SharePoint host from the connection. Refuse before the sign-in. Test <code>library_on_another_host_is_refused_before_sign_in</code> (Task 5).</li>
+<li><b>The connection removed during a renewal.</b> Another administrator removes it in another tab while the new secret waits to be accepted. The commit then fails: the new secret must be removed in Microsoft and forgotten, and nothing recorded. Test <code>connection_removed_during_renew_cleans_up</code> (Task 6).</li>
+</ol>
+
+<h2>Choices this plan makes</h2>
+<p>Design section 19 leaves these to the builder. They are settled here so no task has to choose.</p>
+<ul class="band">
+<li><b>The run row also keeps the connection's name</b> (<code>name</code>, 1 to 80 characters), so "Continue setup" can save the connection without asking again. And <code>new_secret</code> is <code>on delete set null</code>, because <code>forget</code> deletes a sealed secret's row at once.</li>
+<li><b>Shutdown.</b> No special handling. A run whose task died stays active in its row until it is 30 minutes old; readers then treat it as failed (design §8), the next start marks it failed in the database, and Cancel works on it at any time. A front end cannot tell another front end's run from a dead one, so marking runs failed at start-up would break several front ends.</li>
+<li><b>Housekeeping.</b> Finished runs older than 30 days are deleted by the existing minute sweep, <code>links::sweep_once</code>, through one new records call.</li>
+<li><b>Default name.</b> <code>sharepoint_name(host)</code> (<code>contoso</code>). No <code>GET /organization</code>.</li>
+<li><b>AADSTS codes.</b> Conditional Access: 53000 to 53004. Consent needed: 65001, 90094. Unverified app blocked: 90095. Setup app missing: 700016. Personal account: 500200, 50020. The error word decides only when no code matches: <code>authorization_declined</code> is Declined, <code>expired_token</code> and <code>bad_verification_code</code> are Expired, anything else is Other. The real check (Task 9) confirms or corrects them.</li>
+<li><b>Retries without reading bodies.</b> A 400 or 404 in steps 2 to 4 is retried within the 60-second object wait, whatever the body says. A 400 from <code>addPassword</code> is the lifetime policy. A 400 or 409 from the upsert is the deleted-app case. No Graph error text is read.</li>
+<li><b>The status answer adds two fields</b> to design §15's list: <code>reason</code> (the same reason word as the <code>graph_signin.failed</code> event) and <code>can_continue</code>, so the page can open "Set it up by hand" and show "Continue setup" without reading sentences.</li>
+<li><b>Strings are cleared on drop</b> without a new crate: <code>let mut b = std::mem::take(&amp;mut s).into_bytes(); b.fill(0); std::hint::black_box(&amp;b);</code>.</li>
+<li><b>Step keys</b>, in order. Setup: <code>signed_in</code>, <code>app</code>, <code>permission</code>, <code>secret</code>, <code>connection</code>, <code>library</code> (only with a first library), <code>check</code>. Grant: <code>signed_in</code>, <code>site</code>, <code>grant</code>, <code>approve</code>. Renew: <code>signed_in</code>, <code>app</code>, <code>secret</code>, <code>prove</code>, <code>commit</code>, <code>remove_old</code>.</li>
+</ul>
+
+<h2>File structure</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>crates/records/migrations/0031_graph_signin.sql</code> (new)</td><td>New <code>graph_tenants</code> columns, the 80-character name check, <code>graph_signin_runs</code> and its one-active index.</td></tr>
+<tr><td><code>crates/records/src/graph_signins.rs</code> (new)</td><td>The run row: types and functions.</td></tr>
+<tr><td><code>crates/records/src/graph_sources.rs</code></td><td><code>GraphTenant</code> and <code>NewGraphTenant</code> gain the setup fields; <code>renew_graph_secret</code>, <code>set_graph_check_pending</code>.</td></tr>
+<tr><td><code>xtask/src/fake_graph_directory.rs</code> (new), <code>xtask/src/fake_graph.rs</code></td><td>The fake's device code, delegated tokens, directory and site permissions. The new file is a child module (<code>#[path = "fake_graph_directory.rs"] mod directory;</code>), so the tests' <code>#[path]</code> include still works.</td></tr>
+<tr><td><code>crates/server/src/config.rs</code></td><td><code>SHARECRAFT_GRAPH_SETUP_CLIENT_ID</code>, <code>DEFAULT_SETUP_CLIENT_ID</code>, <code>Config::graph_setup_client</code>.</td></tr>
+<tr><td><code>crates/server/src/graph_signin.rs</code> (new)</td><td>The device-code sign-in (ported), <code>AdminTokens</code>, sign-in failures and their sentences, <code>SigninTiming</code>.</td></tr>
+<tr><td><code>crates/server/src/graph_directory.rs</code> (new)</td><td>The directory and site-permission calls of design §7, §10, §11, with the ported send rules and the object wait.</td></tr>
+<tr><td><code>crates/server/src/graph.rs</code>, <code>graph_auth.rs</code></td><td><code>Graphs</code> keeps the secret id per client and the sign-in timing; <code>AppTokens</code> remembers a refused sign-in; <code>error_for</code> and <code>retry_after</code> become <code>pub(crate)</code>.</td></tr>
+<tr><td><code>crates/server/src/api/graph_signin.rs</code> (new), <code>api/mod.rs</code>, <code>api/settings.rs</code></td><td>The routes and the run's task for the three purposes; the new <code>ApiError</code> variants; the settings answer's new fields; <code>approve_as_app</code> shared with <code>approve_library</code>.</td></tr>
+<tr><td><code>crates/server/src/graph_source.rs</code>, <code>external.rs</code>, <code>api/sources.rs</code></td><td>One retry with a rebuilt client after a refused sign-in (D98).</td></tr>
+<tr><td><code>crates/server/src/links.rs</code></td><td>The sweep deletes finished runs older than 30 days.</td></tr>
+<tr><td><code>web/sharepoint.js</code>, <code>web/sharepoint.test.mjs</code>, <code>web/sharing.js</code>, <code>web/sharing.html</code></td><td>Pure helpers and their tests; the section's panels.</td></tr>
+<tr><td>Tests (new): <code>crates/records/tests/graph_signins.rs</code>, <code>crates/server/tests/{fake_graph_directory, graph_signin, graph_directory, graph_setup, graph_grant_renew}.rs</code></td><td>One file per task. <code>source_readonly.rs</code> changes in Task 5.</td></tr>
+</tbody>
+</table></div>
+
+<h2>Shared types</h2>
+<pre><code>// records::graph_sources (changed)
+pub enum SetUpBy { Manual, Signin }                           // "manual" | "signin"
+pub struct SetupIds { pub app_object_id: String, pub app_sp_id: String, pub secret_key_id: String }
+pub struct GraphTenant { /* existing fields */, pub set_up_by: SetUpBy,
+    pub app_object_id: Option&lt;String&gt;, pub app_sp_id: Option&lt;String&gt;,
+    pub secret_key_id: Option&lt;String&gt;, pub check_pending: bool }
+pub struct NewGraphTenant { /* existing fields */, pub setup: Option&lt;SetupIds&gt;, pub check_pending: bool }
+
+// records::graph_signins (new)
+pub enum SigninPurpose { Setup, Grant, Renew }                // "setup" | "grant" | "renew"
+pub enum SigninState { Waiting, Working, Done, Failed, Cancelled, Expired }
+pub struct SigninRun { pub id: Uuid, pub purpose: SigninPurpose, pub started_by: UserId,
+    pub started_at: OffsetDateTime, pub host: String, pub connection: Uuid, pub name: String,
+    pub library_address: Option&lt;String&gt;, pub state: SigninState, pub step: Option&lt;String&gt;,
+    pub message: Option&lt;String&gt;, pub reason: Option&lt;String&gt;, pub signed_in_as: Option&lt;String&gt;,
+    pub app_object_id: Option&lt;String&gt;, pub app_id: Option&lt;String&gt;, pub app_sp_id: Option&lt;String&gt;,
+    pub role_assignment_id: Option&lt;String&gt;, pub new_key_id: Option&lt;String&gt;,
+    pub new_secret: Option&lt;SecretId&gt;, pub finished_at: Option&lt;OffsetDateTime&gt; }
+
+// server::graph_signin (new)
+pub enum SigninFailure { Declined, Expired, ConditionalAccess, NeedsConsent, UnverifiedBlocked,
+    AppMissing, PersonalAccount, WrongOrganisation, Cancelled, Offline, Other }
+pub struct AdminTokens { /* access, tenant_id, account, expires; Debug "[hidden]" */ }
+pub struct SigninTiming { pub poll_floor: Duration, pub code_cap: Duration,
+    pub object_waits: Vec&lt;Duration&gt;, pub object_bound: Duration,
+    pub secret_waits: Vec&lt;Duration&gt;, pub secret_bound: Duration,
+    pub grant_waits: Vec&lt;Duration&gt;, pub grant_bound: Duration, pub stale_after: Duration }
+// Default: 5 s; 900 s; [2,4,8,15,15,15] s within 60 s; [5,10,20,30] s then 30 s within 300 s
+// (secret and grant alike); 30 min.
+
+// server::graph_directory (new)
+pub enum DirError { Unauthorized, Forbidden, NotFound, BadRequest, Conflict,
+    Throttled { retry_after: Duration }, Offline, Failed(&amp;'static str) }</code></pre>
+<p class="small">Names are a proposal; an implementer may adjust one to match neighbouring code and says so in the report, and the Interfaces blocks of later tasks are then read with that change.</p>
+
+<h2>Task cards</h2>
+
+<div class="task">
+<h3>Task 1: records</h3>
+<p><b>Files.</b> Create <code>crates/records/migrations/0031_graph_signin.sql</code>, <code>crates/records/src/graph_signins.rs</code>, <code>crates/records/tests/graph_signins.rs</code>. Modify <code>crates/records/src/{graph_sources.rs, lib.rs}</code>, and the one caller of <code>put_graph_tenant</code>, <code>crates/server/src/api/settings.rs</code> (<code>put_tenant</code>), so the workspace builds.</p>
+<h4>Migration 0031</h4>
+<p>Design §15's SQL, with three changes: the name fix, a <code>name</code> and a <code>reason</code> column on the run, and <code>on delete set null</code> for <code>new_secret</code>.</p>
+<pre><code>alter table graph_tenants drop constraint graph_tenants_name_check;
+alter table graph_tenants add constraint graph_tenants_name_check
+  check (char_length(name) between 1 and 80);      -- MAX_TENANT_NAME and maxlength="80" say 80
+-- then design §15's "alter table graph_tenants add column ..." five columns, unchanged
+create table graph_signin_runs ( /* design §15, plus: */
+  name text not null check (char_length(name) between 1 and 80),
+  reason text check (char_length(reason) &lt;= 40),
+  /* and: */ new_secret uuid references secrets(id) on delete set null, ... );
+-- design §15's partial unique index graph_signin_runs_one_active, unchanged</code></pre>
+<h4>Interfaces</h4>
+<ul class="band">
+<li>Consumes: <code>Db</code>, <code>SecretId</code>, <code>UserId</code>, <code>AccessError</code> as today.</li>
+<li>Produces, on <code>impl Db</code> (all <code>pub async</code>):
+<pre><code>fn begin_signin_run(&amp;self, run: &amp;NewSigninRun, stale_before: OffsetDateTime) -&gt; Result&lt;(), AccessError&gt;;
+  // one transaction: active runs started before stale_before become 'failed' with STOPPED_PART_WAY
+  // and reason "stopped"; then insert. Another active run: AccessError::Exists.
+  // With run.continued_from = Some(id): copies app_object_id, app_id, app_sp_id, role_assignment_id.
+fn signin_run(&amp;self, id: Uuid) -&gt; Result&lt;Option&lt;SigninRun&gt;, DbError&gt;;
+fn active_signin_run(&amp;self) -&gt; Result&lt;Option&lt;SigninRun&gt;, DbError&gt;;
+fn last_signin_run(&amp;self) -&gt; Result&lt;Option&lt;SigninRun&gt;, DbError&gt;;        // newest finished
+fn set_signin_step(&amp;self, id: Uuid, state: SigninState, step: &amp;str, message: Option&lt;&amp;str&gt;)
+  -&gt; Result&lt;bool, DbError&gt;;                                                 // false: no longer active
+fn set_signin_ids(&amp;self, id: Uuid, ids: &amp;SigninIds) -&gt; Result&lt;(), DbError&gt;;  // None leaves a column
+fn finish_signin_run(&amp;self, id: Uuid, state: SigninState, reason: Option&lt;&amp;str&gt;, message: &amp;str)
+  -&gt; Result&lt;bool, DbError&gt;;                                                 // only while active
+fn cancel_signin_run(&amp;self, id: Uuid) -&gt; Result&lt;bool, DbError&gt;;           // true if it was active
+fn forget_signin_runs_before(&amp;self, before: OffsetDateTime) -&gt; Result&lt;u64, DbError&gt;; // finished only
+fn renew_graph_secret(&amp;self, tenant: Uuid, secret: SecretId, key_id: &amp;str, expires: Date)
+  -&gt; Result&lt;RenewedSecret, AccessError&gt;;   // one update; NotFound when the tenant is gone
+fn set_graph_check_pending(&amp;self, tenant: Uuid, pending: bool) -&gt; Result&lt;(), DbError&gt;;
+
+pub struct NewSigninRun { pub id: Uuid, pub purpose: SigninPurpose, pub started_by: UserId,
+  pub host: String, pub connection: Uuid, pub name: String,
+  pub library_address: Option&lt;String&gt;, pub continued_from: Option&lt;Uuid&gt; }
+pub struct SigninIds { pub signed_in_as: Option&lt;String&gt;, pub app_object_id: Option&lt;String&gt;,
+  pub app_id: Option&lt;String&gt;, pub app_sp_id: Option&lt;String&gt;, pub role_assignment_id: Option&lt;String&gt;,
+  pub new_key_id: Option&lt;String&gt;, pub new_secret: Option&lt;SecretId&gt; }     // Default: all None
+pub struct RenewedSecret { pub old_secret: SecretId, pub old_key_id: Option&lt;String&gt; }
+pub const STOPPED_PART_WAY: &amp;str;   // design §8, verbatim: "The sign-in stopped part way, ..."
+pub const RUN_STALE_AFTER_MINUTES: i64 = 30;
+pub const RUN_KEEP_DAYS: i64 = 30;</code></pre></li>
+<li><code>put_graph_tenant</code>: on insert, <code>setup: Some(ids)</code> writes <code>set_up_by = 'signin'</code> and the three ids; <code>None</code> writes <code>'manual'</code>. On update, <code>None</code> keeps <code>set_up_by</code>, <code>app_object_id</code> and <code>app_sp_id</code>, and clears <code>secret_key_id</code> when the secret changed (a typed secret has no key id ShareCraft made). <code>check_pending</code> is written as given. <code>put_tenant</code> passes <code>setup: None, check_pending: false</code>.</li>
+</ul>
+<ol class="band">
+<li><b>Step 1. Write the failing tests</b> in <code>crates/records/tests/graph_signins.rs</code>:
+<ul>
+<li><code>tenant_name_of_eighty_characters_is_accepted</code>: a name of 80 <code>a</code>s saves; 81 is <code>InvalidSetting</code>.</li>
+<li><code>signin_tenant_keeps_its_ids_and_manual_change_keeps_them</code>: insert with <code>setup: Some(..)</code>; read back <code>set_up_by == SetUpBy::Signin</code> and the ids; a manual update with a new secret keeps <code>set_up_by</code>, <code>app_object_id</code>, <code>app_sp_id</code> and leaves <code>secret_key_id == None</code>.</li>
+<li><code>one_active_run_at_a_time</code>: a second <code>begin_signin_run</code> is <code>Err(AccessError::Exists)</code>; after <code>finish_signin_run(.., Done, ..)</code> a new one begins.</li>
+<li><code>stale_run_does_not_block_a_new_one</code>: begin, then begin another with <code>stale_before</code> after the first's start; the first reads <code>state == Failed</code>, <code>reason == Some("stopped")</code>, <code>message == Some(STOPPED_PART_WAY)</code>.</li>
+<li><code>cancelled_run_refuses_steps</code>: after <code>cancel_signin_run</code> (true), <code>set_signin_step</code> answers false and <code>finish_signin_run</code> answers false; a second cancel answers false.</li>
+<li><code>continued_run_carries_the_ids</code>: ids set on run A; run B with <code>continued_from: Some(A)</code> reads the same four ids.</li>
+<li><code>forgetting_a_secret_clears_the_run_column</code>: <code>new_secret</code> set, then the <code>secrets</code> row deleted; the run reads <code>new_secret == None</code>.</li>
+<li><code>renewal_swaps_secret_key_and_date_at_once</code>: answers the old secret and old key id; the row has the new three; a removed tenant is <code>NotFound</code>.</li>
+<li><code>old_finished_runs_are_forgotten_active_ones_kept</code>.</li>
+</ul></li>
+<li><b>Step 2. Run them and see them fail</b> (they do not compile): <code>cargo xtask test -p records --test graph_signins -- --test-threads=2</code>.</li>
+<li><b>Step 3. Write the migration and the functions.</b> The existing <code>refused</code> helper maps check violations; a unique violation on <code>graph_signin_runs_one_active</code> becomes <code>Exists</code>.</li>
+<li><b>Step 4. Run the tests and see them pass</b>, then <code>cargo xtask test -p records --test graph_sources -- --test-threads=2</code> and <code>cargo xtask test -p server --test graph_settings -- --test-threads=2</code> (unchanged behaviour).</li>
+<li><b>Step 5. Commit</b> the migration, the two records files, <code>lib.rs</code>, the test and <code>settings.rs</code>: "SharePoint sign-in: records for sign-in runs and set-up connections".</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 2: the fake Graph grows</h3>
+<p><b>Files.</b> Create <code>xtask/src/fake_graph_directory.rs</code>, <code>crates/server/tests/fake_graph_directory.rs</code>. Modify <code>xtask/src/fake_graph.rs</code> (token kinds, routing of non-GET methods, apps and site grants, the module line, the doc comment's route list).</p>
+<h4>What it serves (in addition to today's routes)</h4>
+<div class="scroll"><table>
+<thead><tr><th>Request</th><th>Answer</th></tr></thead>
+<tbody>
+<tr><td><code>POST /organizations/oauth2/v2.0/devicecode</code></td><td><code>device_code</code>, <code>user_code</code> (<code>ABCD-EFGH</code> style), <code>verification_uri</code> = <code>{graph base}device</code>, <code>expires_in</code>, <code>interval</code>, <code>message</code>. Records the <code>scope</code> asked.</td></tr>
+<tr><td><code>POST /organizations/oauth2/v2.0/token</code>, device-code grant</td><td><code>authorization_pending</code> (400) until a test decides; then the token, <code>slow_down</code>, <code>authorization_declined</code>, <code>expired_token</code>, or <code>{error, error_codes}</code>. On approval: an opaque <code>access_token</code>, <code>expires_in</code>, an unsigned <code>id_token</code> (<code>base64url(header).base64url({"tid","preferred_username"}).</code>), and a <code>refresh_token</code> only if <code>offline_access</code> was asked.</td></tr>
+<tr><td><code>POST /{tenant}/oauth2/v2.0/token</code>, client credentials</td><td>As today for <code>Config::client_id</code> and <code>set_secret</code>. Also any app the fake knows, with a live secret, and only when it has the <code>Sites.Selected</code> assignment. A secret under lag is refused (401) until the lag ends.</td></tr>
+<tr><td><code>GET /v1.0/servicePrincipals(appId='…')</code></td><td>Graph's (<code>00000003-…</code>) with <code>appRoles</code> holding <code>Sites.Selected</code> = <code>883ea226-…</code> (settable), or the new app's.</td></tr>
+<tr><td><code>PATCH /v1.0/applications(uniqueName='…')</code></td><td>With <code>Prefer: create-if-missing</code>: 201 made or 204 updated; 409 when that <code>uniqueName</code> is in deleted items. Without the header: 404 when missing.</td></tr>
+<tr><td><code>GET /v1.0/applications(uniqueName='…')</code>, <code>/applications/{id}</code>, <code>/applications(appId='…')</code>, <code>/applications?$filter=displayName eq '…'</code></td><td><code>id</code>, <code>appId</code>, <code>uniqueName</code>, <code>passwordCredentials</code> (<code>keyId</code>, <code>displayName</code>, <code>endDateTime</code>; never the secret).</td></tr>
+<tr><td><code>POST /v1.0/servicePrincipals</code>, <code>GET /servicePrincipals/{id}/appRoleAssignments</code>, <code>POST /servicePrincipals/{graph}/appRoleAssignedTo</code></td><td>201 made; 409 when the principal exists.</td></tr>
+<tr><td><code>POST /applications/{id}/addPassword</code>, <code>/removePassword</code></td><td>200 with <code>keyId</code>, <code>secretText</code>, <code>endDateTime</code>; 400 beyond the longest lifetime set; removePassword 204.</td></tr>
+<tr><td><code>GET /v1.0/sites/{host}:/sites/{name}</code>, <code>/sites/{host}</code> with a delegated token; <code>GET</code> and <code>POST /v1.0/sites/{id}/permissions</code></td><td>The site id; the grants (<code>grantedToIdentitiesV2</code> and <code>grantedToIdentities</code>, <code>roles</code>); POST adds a grant for that app id, after which that app's reads of the site work.</td></tr>
+</tbody>
+</table></div>
+<h4>Rules</h4>
+<ul class="band">
+<li>Tokens have a kind: an app token (an app id) or a delegated token (scopes, roles, sites the person belongs to, tid). Directory and permission calls take only delegated tokens; drive and item reads take only app tokens. A wrong kind or a missing scope is 403.</li>
+<li>Roles allowed, from design §4: application, service principal and password calls need <code>GlobalAdmin</code>, <code>CloudAppAdmin</code> or <code>AppAdmin</code>; <code>appRoleAssignedTo</code> needs <code>GlobalAdmin</code> or <code>PrivilegedRoleAdmin</code>; <code>POST /sites/{id}/permissions</code> needs (<code>GlobalAdmin</code> or <code>SharePointAdmin</code>) and membership of the site. Otherwise 403.</li>
+<li>Today's site <code>granted</code> flag becomes a list of app ids. <code>grant(site)</code> and <code>revoke(site)</code> keep working for <code>Config::client_id</code>, so every existing test passes unchanged.</li>
+<li>The request log still holds a method, a path and a status only. It never holds a query string, a header or a body.</li>
+<li><code>cargo xtask fake-graph</code> gains <code>--approve-after N</code>: every device code is approved after N polls, as a Global Administrator of the fake tenant who is a member of every site. It is for browser checks only; tests call <code>approve_device</code>.</li>
+</ul>
+<h4>Interfaces</h4>
+<ul class="band">
+<li>Produces, on <code>FakeGraph</code>:
+<pre><code>pub enum Role { GlobalAdmin, PrivilegedRoleAdmin, CloudAppAdmin, AppAdmin, SharePointAdmin }
+pub struct Admin { pub tid: String, pub name: String, pub roles: Vec&lt;Role&gt;, pub sites: Vec&lt;String&gt; }
+pub enum Lag { Requests(u32), For(Duration), Forever }
+pub enum LagOf { NewObjects, NewSecret, SiteGrant }
+pub enum DirStep { GraphSp, UpsertApp, GetApp, ServicePrincipal, Assign, AddPassword,
+                   RemovePassword, Site, SitePermissions, GrantSite }
+pub struct FakeApp { pub object_id: String, pub app_id: String, pub unique_name: Option&lt;String&gt;,
+  pub display_name: String, pub single_tenant: bool, pub role_ids: Vec&lt;String&gt;,
+  pub passwords: Vec&lt;(String /*key id*/, String /*name*/, String /*end*/)&gt;,
+  pub sites_selected: bool, pub deleted: bool }
+fn set_device_timing(&amp;self, expires_in: u64, interval: u64);
+fn last_user_code(&amp;self) -&gt; Option&lt;String&gt;;
+fn approve_device(&amp;self, user_code: &amp;str, admin: Admin) -&gt; bool;
+fn decline_device(&amp;self, user_code: &amp;str) -&gt; bool;
+fn expire_device(&amp;self, user_code: &amp;str) -&gt; bool;
+fn slow_down_device(&amp;self, user_code: &amp;str) -&gt; bool;          // the next poll answers slow_down
+fn refuse_device(&amp;self, user_code: &amp;str, codes: &amp;[u64]) -&gt; bool;
+fn scopes_asked(&amp;self) -&gt; Vec&lt;String&gt;;                         // every devicecode scope string
+fn polls(&amp;self) -&gt; u64;                                        // device-code token requests
+fn apps(&amp;self) -&gt; Vec&lt;FakeApp&gt;;
+fn add_app_by_hand(&amp;self, display_name: &amp;str) -&gt; (String /*object id*/, String /*app id*/);
+fn add_password_by_hand(&amp;self, object_id: &amp;str, secret: &amp;str) -&gt; Option&lt;String /*key id*/&gt;;
+fn delete_app(&amp;self, object_id: &amp;str) -&gt; bool;                 // to deleted items
+fn set_longest_secret_days(&amp;self, days: Option&lt;u32&gt;);
+fn set_sites_selected_id(&amp;self, id: &amp;str);
+fn lag(&amp;self, of: LagOf, lag: Lag);
+fn fail_directory(&amp;self, step: DirStep, status: u16, times: u32);
+fn site_grants(&amp;self, site: &amp;str) -&gt; Vec&lt;(String /*app id*/, String /*role*/)&gt;;
+fn secrets_issued(&amp;self) -&gt; Vec&lt;String&gt;;                       // for leak scans only
+fn set_approve_after(&amp;self, polls: Option&lt;u32&gt;);              // what --approve-after sets</code></pre></li>
+</ul>
+<ol class="band">
+<li><b>Step 1. Write the failing tests</b> in <code>crates/server/tests/fake_graph_directory.rs</code>, calling the fake with a plain <code>reqwest::Client</code>:
+<ul>
+<li><code>device_code_pends_until_approved</code>: two polls answer <code>authorization_pending</code>; after <code>approve_device</code> the answer has <code>access_token</code> and an <code>id_token</code> whose middle part decodes to the admin's <code>tid</code> and <code>preferred_username</code>, and has no <code>refresh_token</code>.</li>
+<li><code>refresh_token_only_with_offline_access</code>.</li>
+<li><code>declined_expired_slow_down_and_codes</code>: each answers its error word; <code>refuse_device(.., &amp;[53003])</code> answers <code>error_codes: [53003]</code>.</li>
+<li><code>upsert_makes_then_updates_and_refuses_deleted</code>: 201, then 204 for the same <code>uniqueName</code>; after <code>delete_app</code>, 409.</li>
+<li><code>consent_needs_privileged_role</code>: <code>appRoleAssignedTo</code> with only <code>CloudAppAdmin</code> is 403; with <code>PrivilegedRoleAdmin</code> 201.</li>
+<li><code>new_app_signs_in_only_with_consent_and_secret</code>: client credentials fail before the assignment, work after it.</li>
+<li><code>secret_lag_refuses_then_accepts</code>, <code>object_lag_answers_404_for_n_requests</code>, <code>site_grant_lag_answers_403_for_n_requests</code>.</li>
+<li><code>site_grant_needs_sharepoint_admin_and_membership</code>: 403 without membership; then the grant appears in <code>site_grants</code> and the app reads the drive.</li>
+<li><code>app_tokens_cannot_call_the_directory_and_delegated_cannot_read_drives</code>.</li>
+<li><code>secret_lifetime_beyond_policy_is_400</code>.</li>
+<li><code>log_has_no_query_strings_or_codes</code>: no log path holds <code>?</code>, a user code or a key id.</li>
+<li><code>approve_after_approves_on_the_nth_poll</code>: with the setting at 2, the first poll pends and the second answers a token for a Global Administrator.</li>
+</ul></li>
+<li><b>Step 2. Run them and see them fail</b>: <code>cargo xtask test -p server --test fake_graph_directory -- --test-threads=2</code>.</li>
+<li><b>Step 3. Implement</b> in <code>fake_graph_directory.rs</code>, called from <code>answer</code> in <code>fake_graph.rs</code> before today's read-only refusal of non-GET methods.</li>
+<li><b>Step 4. Run the new tests, then today's fake users</b>: <code>graph_client</code>, <code>graph_settings</code>, <code>sharepoint_sync</code>, <code>sharepoint_api</code>, <code>sharepoint_content</code>, each with <code>cargo xtask test -p server --test &lt;name&gt; -- --test-threads=2</code>. All pass.</li>
+<li><b>Step 5. Commit</b>: "SharePoint sign-in: the fake Graph serves device codes, apps, consent and site grants".</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 3: the setup client id and the device-code sign-in</h3>
+<p><b>Files.</b> Create <code>crates/server/src/graph_signin.rs</code>, <code>crates/server/tests/graph_signin.rs</code>. Modify <code>crates/server/src/{config.rs, lib.rs, graph.rs, graph_auth.rs}</code>.</p>
+<h4>Ported from DriveCraft (check the commit first)</h4>
+<div class="scroll"><table>
+<thead><tr><th>DriveCraft <code>src/auth.rs</code></th><th>ShareCraft</th><th>Changes (design §6)</th></tr></thead>
+<tbody>
+<tr><td><code>login_device_code</code></td><td><code>start_device_code</code> and <code>DeviceCode::poll</code></td><td>Split: the start answers the code at once; the run's task owns the loop, so it can read its row between polls. No <code>remember</code>, <code>save_tokens</code> or DPAPI. Interval at least <code>SigninTiming::poll_floor</code>; <code>slow_down</code> adds 5 seconds; expiry capped at <code>code_cap</code>.</td></tr>
+<tr><td><code>DeviceCodeResponse</code>, <code>TokenResponse</code></td><td><code>DeviceCode</code>, a private token reader</td><td>Read from <code>serde_json::Value</code>. <code>error_description</code> is never read. A <code>refresh_token</code> is never read or kept.</td></tr>
+<tr><td><code>token_request</code></td><td>private <code>token_request</code></td><td><code>graph::http_client()</code>; the form body from <code>graph_auth::form</code> (made <code>pub(crate)</code>).</td></tr>
+<tr><td><code>DEFAULT_TENANT</code></td><td><code>DEFAULT_TENANT = "organizations"</code></td><td>The authority is <code>{login base}/organizations/oauth2/v2.0/</code>.</td></tr>
+</tbody>
+</table></div>
+<h4>Interfaces</h4>
+<ul class="band">
+<li>Consumes: <code>GraphBases</code>, <code>http_client</code>, <code>join</code> (Task 2's fake for tests).</li>
+<li>Produces:
+<pre><code>// config.rs
+pub const DEFAULT_SETUP_CLIENT_ID: Option&lt;&amp;str&gt; = None;   // filled in when ThineCraft registers the app
+pub graph_setup_client: Option&lt;String&gt;,                    // on Config; lower-case GUID
+ConfigError::BadGraphSetupClient   // message verbatim from design §5; the value is not repeated
+pub fn graph_setup_client_from(value: Option&lt;&amp;str&gt;) -&gt; Result&lt;Option&lt;String&gt;, ConfigError&gt;;
+  // None -&gt; DEFAULT_SETUP_CLIENT_ID; "off" or "" -&gt; None; a GUID -&gt; Some; else the error
+
+// graph_signin.rs
+pub enum SigninScopes { Setup, SetupWithLibrary, Grant, Renew }
+impl SigninScopes { pub fn scope(self) -&gt; String }   // "openid https://graph.microsoft.com/..." per D89
+pub struct DeviceCode { /* device_code (hidden), user_code, verification_uri: Url,
+                           expires_at: Instant, interval: Duration */ }
+impl DeviceCode {
+  pub fn user_code(&amp;self) -&gt; &amp;str;
+  pub fn verification_uri(&amp;self) -&gt; &amp;Url;
+  pub fn expires_at(&amp;self) -&gt; Instant;
+  pub fn wait(&amp;self) -&gt; Duration;
+  pub fn expired(&amp;self) -&gt; bool;
+  pub async fn poll(&amp;mut self, client: &amp;reqwest::Client, bases: &amp;GraphBases, client_id: &amp;str) -&gt; Poll;
+}
+pub enum Poll { Pending, Done(AdminTokens), Failed(SigninFailure) }
+pub async fn start_device_code(client: &amp;reqwest::Client, bases: &amp;GraphBases, client_id: &amp;str,
+  scopes: SigninScopes, timing: &amp;SigninTiming) -&gt; Result&lt;DeviceCode, SigninFailure&gt;;
+impl AdminTokens {
+  pub fn bearer(&amp;self) -&gt; &amp;str;
+  pub fn tenant_id(&amp;self) -&gt; &amp;str;
+  pub fn account(&amp;self) -&gt; &amp;str;
+  pub fn check_tenant(&amp;self, expected: &amp;str) -&gt; Result&lt;(), SigninFailure&gt;;  // WrongOrganisation
+}
+impl SigninFailure {
+  pub fn sentence(self, organisation: &amp;str, host: &amp;str) -&gt; String;  // design §6 table, verbatim
+  pub fn reason(self) -&gt; &amp;'static str;   // "declined", "expired", "conditional_access", "consent",
+                                          // "unverified", "app_missing", "personal_account",
+                                          // "wrong_organisation", "cancelled", "offline", "other"
+  pub fn opens_manual(self) -&gt; bool;      // ConditionalAccess, UnverifiedBlocked
+}
+pub fn failure_for(error: &amp;str, codes: &amp;[u64]) -&gt; SigninFailure;  // the codes in "Choices"
+pub fn verification_uri_allowed(uri: &amp;Url, loopback: bool) -&gt; bool;
+impl Default for SigninTiming;
+// graph.rs
+impl Graphs { pub fn signin_timing(&amp;self) -&gt; SigninTiming;
+              pub fn set_signin_timing_for_tests(&amp;self, timing: SigninTiming); }</code></pre></li>
+<li><code>AdminTokens</code>, <code>DeviceCode</code>: <code>Debug</code> prints <code>[hidden]</code> for the token, the device code and the user code; no <code>Display</code>, <code>Clone</code> or <code>Serialize</code>. <code>Drop</code> clears the strings (see "Choices").</li>
+<li><code>verification_uri_allowed</code>: with loopback bases, <code>http://127.0.0.1:&lt;port&gt;/…</code>; otherwise <code>https</code> on <code>microsoft.com</code>, a subdomain of it, or <code>login.microsoft.com</code>. A refused URI fails the start before any code is shown (<code>Other</code>).</li>
+<li>The ID token's middle part is decoded with <code>base64::engine::general_purpose::URL_SAFE_NO_PAD</code> (also accept padding); no signature check (design §6). Missing <code>tid</code> is <code>Other</code>.</li>
+</ul>
+<ol class="band">
+<li><b>Step 1. Write the failing tests.</b> Unit tests in <code>config.rs</code>: <code>setup_client_unset_uses_default</code>, <code>setup_client_off_or_empty_hides</code>, <code>setup_client_guid_is_lowercased</code>, <code>setup_client_bad_value_refuses_without_echo</code> (the error text does not contain the value). Unit tests in <code>graph_signin.rs</code>: <code>scopes_per_purpose_never_offline_access</code> (each <code>scope()</code> starts with <code>openid</code>, holds the D89 scopes in full form, and has no <code>offline_access</code>), <code>failure_codes_map_to_sentences</code> (53003 is <code>ConditionalAccess</code> and <code>opens_manual()</code>; 65001 <code>NeedsConsent</code>; 700016 <code>AppMissing</code>; 500200 <code>PersonalAccount</code>; 12345 <code>Other</code>), <code>verification_uri_rules</code>, <code>debug_hides_everything</code>. Integration tests in <code>crates/server/tests/graph_signin.rs</code> against the fake:
+<ul>
+<li><code>device_sign_in_end_to_end</code>: start, two <code>Pending</code>, <code>approve_device</code>, <code>Done</code>; <code>tenant_id()</code> and <code>account()</code> match the admin; <code>scopes_asked()</code> holds no <code>offline_access</code>.</li>
+<li><code>interval_floor_and_slow_down</code>: with the fake's interval 1 and a floor of 50 ms, <code>wait()</code> is 1 s; after <code>slow_down_device</code> and a poll, <code>wait()</code> is 6 s.</li>
+<li><code>expiry_is_capped_and_ends_without_another_poll</code>: <code>expires_in</code> 5000 is capped at <code>code_cap</code>; past it <code>expired()</code> is true.</li>
+<li><code>declined_expired_and_refused_codes</code>: <code>Failed(Declined)</code>, <code>Failed(Expired)</code>, <code>Failed(ConditionalAccess)</code>.</li>
+<li><code>wrong_tenant_is_refused</code>: <code>check_tenant</code> with another tid is <code>Err(WrongOrganisation)</code>.</li>
+<li><code>refresh_token_is_dropped_unread</code>: with the fake told to send one anyway, <code>format!("{tokens:?}")</code> holds no part of it.</li>
+</ul></li>
+<li><b>Step 2. Run them and see them fail</b>: <code>cargo xtask test -p server --test graph_signin -- --test-threads=2</code> and <code>cargo test -p server --lib graph_signin config</code> (with the same target directory).</li>
+<li><b>Step 3. Implement</b> the setting (read in <code>Config::from_env</code>, <code>None</code> in <code>from_values_in</code>'s defaults), the module, and the timing hook on <code>Graphs</code>.</li>
+<li><b>Step 4. Run the tests and see them pass.</b></li>
+<li><b>Step 5. Commit</b>: "SharePoint sign-in: a device-code sign-in ported from DriveCraft, held in memory only".</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 4: the directory client</h3>
+<p><b>Files.</b> Create <code>crates/server/src/graph_directory.rs</code>, <code>crates/server/tests/graph_directory.rs</code>. Modify <code>crates/server/src/{lib.rs, graph.rs, graph_auth.rs}</code> (<code>error_for</code>, <code>retry_after</code>, <code>form</code> become <code>pub(crate)</code>).</p>
+<h4>Interfaces</h4>
+<ul class="band">
+<li>Consumes: <code>AdminTokens</code>, <code>SigninTiming</code> (Task 3); <code>GraphBases</code>, <code>join</code>, <code>retry_after</code>.</li>
+<li>Produces:
+<pre><code>pub const GRAPH_APP_ID: &amp;str = "00000003-0000-0000-c000-000000000000";
+pub const SITES_SELECTED_ROLE: &amp;str = "883ea226-0bf2-4a8f-9f9d-92c9162a727d";
+pub struct Directory { /* client, bases, tokens: AdminTokens, timing: SigninTiming */ }
+pub struct AppInfo { pub object_id: String, pub app_id: String, pub passwords: Vec&lt;PasswordInfo&gt; }
+pub struct PasswordInfo { pub key_id: String, pub display_name: String }
+pub struct NewPassword { pub key_id: String, pub secret: Secret, pub end: Date }  // Debug hides secret
+pub enum Upserted { Made, Found }
+impl Directory {
+  pub fn new(client: reqwest::Client, bases: GraphBases, tokens: AdminTokens, timing: SigninTiming) -&gt; Self;
+  pub fn account(&amp;self) -&gt; &amp;str;
+  pub async fn graph_service_principal(&amp;self) -&gt; Result&lt;String, DirError&gt;;        // step 1
+  pub async fn upsert_app(&amp;self, unique_name: &amp;str, notes: &amp;str) -&gt; Result&lt;Upserted, DirError&gt;;
+  pub async fn app_by_unique_name(&amp;self, unique_name: &amp;str) -&gt; Result&lt;AppInfo, DirError&gt;;
+  pub async fn app_by_object_id(&amp;self, id: &amp;str) -&gt; Result&lt;AppInfo, DirError&gt;;
+  pub async fn app_by_app_id(&amp;self, app_id: &amp;str) -&gt; Result&lt;AppInfo, DirError&gt;;
+  pub async fn another_app_named_sharecraft(&amp;self, unique_name: &amp;str) -&gt; Result&lt;bool, DirError&gt;;
+  pub async fn ensure_service_principal(&amp;self, app_id: &amp;str) -&gt; Result&lt;String, DirError&gt;;   // step 3
+  pub async fn ensure_sites_selected(&amp;self, app_sp: &amp;str, graph_sp: &amp;str) -&gt; Result&lt;String, DirError&gt;; // step 4
+  pub async fn add_password(&amp;self, object_id: &amp;str, name: &amp;str, end: OffsetDateTime)
+    -&gt; Result&lt;NewPassword, DirError&gt;;
+  pub async fn remove_password(&amp;self, object_id: &amp;str, key_id: &amp;str) -&gt; Result&lt;(), DirError&gt;;
+  pub async fn site_id(&amp;self, address: &amp;str) -&gt; Result&lt;String, DirError&gt;;          // design §10 step 2
+  pub async fn site_granted(&amp;self, site_id: &amp;str, client_id: &amp;str) -&gt; Result&lt;bool, DirError&gt;;
+  pub async fn grant_site(&amp;self, site_id: &amp;str, client_id: &amp;str) -&gt; Result&lt;(), DirError&gt;;
+}
+pub fn unique_name(connection: Uuid) -&gt; String;                // "sharecraft-{connection id}"
+pub fn app_notes(public_url: Option&lt;&amp;str&gt;, today: Date) -&gt; String;  // design §7 step 2 text
+pub fn secret_name(public_host: Option&lt;&amp;str&gt;, today: Date) -&gt; String;
+  // "ShareCraft share.example.com 2026-11-27"; with no public address "ShareCraft this PC 2026-11-27"
+pub const NO_SITES_SELECTED: &amp;str;   // design §7 step 1, verbatim</code></pre></li>
+</ul>
+<h4>Rules</h4>
+<ul class="band">
+<li>Requests and bodies are exactly those of design §7 (steps 1 to 5), §10 (steps 2 to 4) and §11 (step 2), against <code>{graph base}v1.0</code>, with <code>bearer_auth(tokens.bearer())</code>. Bodies are built with <code>serde_json::json!</code> and sent as bytes with <code>Content-Type: application/json</code>.</li>
+<li>Send rules, ported from <code>Graph::send</code>: 429, 503 and 509 wait <code>Retry-After</code> up to 60 seconds, then <code>Throttled</code>; 500, 502, 504 back off and give up after the attempts; a send error is <code>Offline</code>. A 401 is <code>Unauthorized</code> with no renewal (there is no refresh token). The log line is the method and path, as in <code>send</code>.</li>
+<li>The object wait: steps 2 (the <code>GET</code> after a 201), 3 and 4 retry 404 and 400 on <code>timing.object_waits</code> within <code>timing.object_bound</code>. A 409 from <code>POST /servicePrincipals</code> reads it again.</li>
+<li><code>site_granted</code> is true when a grant names <code>client_id</code> in <code>grantedToIdentitiesV2</code> or <code>grantedToIdentities</code> with role <code>read</code>, <code>write</code>, <code>owner</code> or <code>fullcontrol</code>.</li>
+<li>A <code>secretText</code> goes straight into <code>Secret</code>; the JSON value holding it is dropped at once.</li>
+<li>No answer text is kept, logged or returned. <code>DirError</code> carries no Graph text.</li>
+</ul>
+<ol class="band">
+<li><b>Step 1. Write the failing tests</b> in <code>crates/server/tests/graph_directory.rs</code>; each gets a <code>Directory</code> from a fake device sign-in with a Global Administrator, and short timing:
+<ul>
+<li><code>graph_sp_and_role_checked</code>: answers Graph's id; after <code>set_sites_selected_id("…other…")</code>, <code>Err(Failed(NO_SITES_SELECTED))</code>.</li>
+<li><code>upsert_is_safe_to_repeat</code>: <code>Made</code> then <code>Found</code>; <code>apps()</code> holds one app with that <code>uniqueName</code>, <code>single_tenant</code>, and only the <code>Sites.Selected</code> role id.</li>
+<li><code>service_principal_found_or_made_through_lag</code>: with <code>lag(NewObjects, Requests(3))</code>, it is made and the call succeeds.</li>
+<li><code>object_lag_beyond_bound_fails</code>: <code>Lag::Forever</code> gives <code>NotFound</code> within the bound.</li>
+<li><code>consent_skipped_when_present</code>: the second call makes no <code>POST</code> (the log shows one <code>appRoleAssignedTo</code>).</li>
+<li><code>consent_refused_is_forbidden</code>: with only <code>CloudAppAdmin</code>, <code>Err(Forbidden)</code>.</li>
+<li><code>password_added_and_removed</code>; <code>password_beyond_policy_is_bad_request</code>.</li>
+<li><code>site_grant_detected_then_made</code>: <code>site_granted</code> false, <code>grant_site</code>, then true; <code>site_grants("team")</code> holds <code>(app id, "read")</code>.</li>
+<li><code>throttled_long_wait_is_throttled</code>: a <code>Retry-After</code> of 120 answers <code>Throttled</code> at once.</li>
+<li><code>no_secret_in_debug_or_errors</code>: <code>format!("{:?}", new_password)</code> and every <code>DirError</code> string hold none of <code>secrets_issued()</code>.</li>
+</ul></li>
+<li><b>Step 2. Run them and see them fail</b>: <code>cargo xtask test -p server --test graph_directory -- --test-threads=2</code>.</li>
+<li><b>Step 3. Implement</b> <code>graph_directory.rs</code>.</li>
+<li><b>Step 4. Run them and see them pass</b>, and <code>graph_client</code> again (the <code>pub(crate)</code> changes).</li>
+<li><b>Step 5. Commit</b>: "SharePoint sign-in: the directory and site-permission calls".</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 5: the setup run and its routes</h3>
+<p><b>Files.</b> Create <code>crates/server/src/api/graph_signin.rs</code>, <code>crates/server/tests/graph_setup.rs</code>. Modify <code>crates/server/src/api/{mod.rs, settings.rs}</code>, <code>crates/server/src/links.rs</code>, <code>crates/server/tests/source_readonly.rs</code>.</p>
+<h4>Routes (all <code>admin_only</code>; others 403)</h4>
+<div class="scroll"><table>
+<thead><tr><th>Route</th><th>Handler</th><th>Guard decision</th></tr></thead>
+<tbody>
+<tr><td><code>POST /api/settings/microsoft365/signins</code></td><td><code>graph_signin::start_signin</code></td><td><code>Allowed("organisation settings")</code></td></tr>
+<tr><td><code>GET /api/settings/microsoft365/signins/{run}</code></td><td><code>graph_signin::signin_status</code></td><td><code>Read</code></td></tr>
+<tr><td><code>DELETE /api/settings/microsoft365/signins/{run}</code></td><td><code>graph_signin::cancel_signin</code></td><td><code>Allowed("organisation settings")</code></td></tr>
+<tr><td><code>POST /api/settings/microsoft365/tenants/{id}/check</code></td><td><code>graph_signin::check_connection</code></td><td><code>Allowed("organisation settings")</code></td></tr>
+</tbody>
+</table></div>
+<p>The guard's count goes from 173 to 177. The answers are those of design §15. Grant and renew (Task 6) use the same start route.</p>
+<h4>Interfaces</h4>
+<ul class="band">
+<li>Consumes: Task 1's run and tenant functions; Task 3's <code>start_device_code</code>, <code>DeviceCode</code>, <code>Poll</code>, <code>SigninFailure</code>, <code>SigninTiming</code>, <code>Config::graph_setup_client</code>; Task 4's <code>Directory</code>; today's <code>read_address</code>, <code>sharepoint_tenant</code>, <code>sharepoint_name</code>, <code>AppTokens</code>, <code>secret_context</code>, <code>Graphs::forget</code>.</li>
+<li>Produces:
+<pre><code>// api/graph_signin.rs
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+pub(crate) struct SigninStart { purpose: String, address: Option&lt;String&gt;, name: Option&lt;String&gt;,
+  library: Option&lt;String&gt;, #[serde(rename = "continue")] continue_run: Option&lt;Uuid&gt;,
+  tenant: Option&lt;Uuid&gt; }
+pub(crate) async fn start_signin(State(state): State&lt;AppState&gt;, signed: Signed,
+  JsonBody(start): JsonBody&lt;SigninStart&gt;) -&gt; Result&lt;Response, ApiError&gt;;            // 202
+pub(crate) async fn signin_status(State(state): State&lt;AppState&gt;, signed: Signed,
+  Path(run): Path&lt;Uuid&gt;) -&gt; Result&lt;Json&lt;Value&gt;, ApiError&gt;;
+pub(crate) async fn cancel_signin(State(state): State&lt;AppState&gt;, signed: Signed,
+  Path(run): Path&lt;Uuid&gt;) -&gt; Result&lt;Json&lt;Value&gt;, ApiError&gt;;
+pub(crate) async fn check_connection(State(state): State&lt;AppState&gt;, signed: Signed,
+  Path(id): Path&lt;Uuid&gt;) -&gt; Result&lt;Json&lt;Value&gt;, ApiError&gt;;                     // {ok, message}
+pub(crate) async fn signin_summary(state: &amp;AppState) -&gt; Result&lt;Value, ApiError&gt;;
+  // {signin_available, active_run, last_run} for GET /api/settings/microsoft365
+// the run's task, used by Task 6 too
+async fn await_sign_in(state: &amp;AppState, run: Uuid, code: DeviceCode, expected_tid: &amp;str)
+  -&gt; Result&lt;AdminTokens, Stop&gt;;
+enum Stop { Failed { step: &amp;'static str, reason: &amp;'static str, message: String }, Cancelled }
+async fn finish(state: &amp;AppState, run: Uuid, actor: UserId, purpose: SigninPurpose, outcome: Result&lt;String, Stop&gt;);
+async fn grant_steps(state: &amp;AppState, run: Uuid, dir: Directory, tenant: &amp;GraphTenant,
+  address: &amp;str, actor: UserId) -&gt; Result&lt;String, Stop&gt;;   // design §10 steps 2 to 5; drops dir
+                                                          // before approving; used by Task 6 too
+// api/settings.rs
+pub(crate) enum Approved { Library(Value), NotGranted { site_id: String } }
+pub(crate) async fn approve_as_app(state: &amp;AppState, tenant: &amp;GraphTenant, address: &amp;str,
+  by: UserId) -&gt; Result&lt;Approved, ApiError&gt;;  // today's approve_library body, which now calls it
+// api/mod.rs: ApiError::SigninUnavailable (404 signin_unavailable), SigninBusy (409 signin_busy,
+// design §13 sentence), SigninFinished (409 signin_finished), AlreadyConnected(String)
+// (409 tenant_exists, design §8 sentence with the host)</code></pre></li>
+</ul>
+<h4>Rules</h4>
+<ul class="band">
+<li><b>Before the sign-in</b>, in this order, each answering at once with no code: administrator; <code>graph_setup_client</code> set (else <code>SigninUnavailable</code>); purpose and fields valid (a name of 1 to 80 characters with no control character, else <code>InvalidName</code>); <code>read_address</code>; no connection with that host (<code>AlreadyConnected</code>); fewer than <code>MAX_GRAPH_TENANTS</code> connections (<code>AccessError::TooMany</code> as <code>put_tenant</code> answers it); a library address, if given, on the same host (<code>TenantSignInFailed</code> with "That library is not on {host}."); <code>sharepoint_tenant</code> finds the tid; <code>begin_signin_run</code> (<code>Exists</code> is <code>SigninBusy</code>). For <code>continue</code>: the old run is a failed or cancelled setup; the new run uses its connection id, host, name and library, with <code>continued_from</code>.</li>
+<li><b>The code.</b> <code>start_device_code</code> with <code>SigninScopes::Setup</code>, or <code>SetupWithLibrary</code> when a library is given. Its failure finishes the run as failed and answers 422 <code>tenant_sign_in_failed</code> with the sentence. Then the task is spawned with <code>tokio::spawn</code>, holding the <code>DeviceCode</code>, and the start answers <code>202 {run, user_code, verification_uri, expires_at}</code>.</li>
+<li><b>Waiting.</b> <code>await_sign_in</code> sleeps <code>code.wait()</code>, then calls <code>set_signin_step(run, Waiting, "signed_in", None)</code>; false means cancelled (stop, no further call). Past <code>expired()</code>, Expired without a poll. On <code>Done</code>, <code>check_tenant(expected)</code>; then event <code>graph_signin.signed_in</code> and <code>set_signin_ids(signed_in_as)</code>.</li>
+<li><b>Setup steps</b>, design §7 steps 1 to 8 in order, each starting with <code>set_signin_step(run, Working, key, Some(waiting sentence of design §9 when it waits))</code>; a false answer stops as Cancelled. Each id is saved with <code>set_signin_ids</code> as soon as it is known. Events <code>graph_setup.app_made</code> (appId, "made" or "found"), <code>graph_setup.consented</code>, <code>graph_setup.completed</code>, plus <code>graph_tenant.saved</code> as <code>put_tenant</code> writes it.</li>
+<li><b>Continue clean-up.</b> On a continued run, after step 2, remove each password whose display name starts <code>"ShareCraft "</code> and whose key id is not the connection's <code>secret_key_id</code> (none when there is no connection yet).</li>
+<li><b>Step 5.</b> Lifetime: 12 months from today; a <code>BadRequest</code> tries 6 months once; a second is the policy sentence (design §7 step 5, verbatim). Then at once <code>secret_store().put(db, secret, &amp;secret_context(connection))</code>. If that fails, <code>remove_password</code>, then the store sentence; if the removal fails too, event <code>graph_setup.secret_left</code> (name and key id) and the "left on the app" sentence of design §8. Then <code>set_signin_ids(new_key_id, new_secret)</code>.</li>
+<li><b>Step 6.</b> <code>put_graph_tenant</code> with <code>setup: Some(SetupIds{..})</code>, <code>check_pending: true</code>, <code>secret_expires</code> = the date of Microsoft's <code>endDateTime</code>. If it fails: <code>forget</code> the secret and <code>remove_password</code> while the token is still held, then fail with "Continue setup" offered.</li>
+<li><b>Step 7</b> (with a library): <code>grant_steps</code> with the setup's <code>Directory</code>, then step 8. <code>grant_steps</code>: <code>site</code> (<code>site_id</code>; 404 is "SharePoint could not find that site."), <code>grant</code> (skip when <code>site_granted</code>; else <code>grant_site</code>; 403 is design §10's sentence, verbatim; event <code>graph_site.granted</code> with connection name, site name, role), then <code>drop(dir)</code>, then <code>approve</code>: <code>approve_as_app</code>, retrying <code>NotGranted</code> on <code>grant_waits</code> within <code>grant_bound</code>. Past the bound, design §9's "Access is granted, but SharePoint has not let ShareCraft in yet. Choose Check in a few minutes." A library approved already counts as done. Approving also clears <code>check_pending</code>.</li>
+<li><b>Step 8.</b> <code>drop(directory)</code>. Then <code>AppTokens::new(.., secret).token(force = true)</code>, retrying <code>Unauthorized</code> on <code>timing.secret_waits</code> within <code>timing.secret_bound</code>. On success <code>set_graph_check_pending(false)</code> and Done with "Connected to {organisation}. ShareCraft signed in as its own app. Approve a library next." Past the bound, Done with design §9's "Set up. Microsoft has not yet accepted the new secret. Choose Check again in a few minutes."</li>
+<li><b>Failures.</b> A 403 at a step gives "Microsoft 365 did not let this account {step}. {roles}. Nothing more was changed." with the roles of design §4 for that step. <code>Throttled</code> gives design §8's slow-down sentence. A deleted app (400 or 409 on the upsert) gives design §8's deleted-items sentence. Each failure: <code>finish_signin_run(Failed, reason, sentence)</code> and event <code>graph_signin.failed</code> (purpose, step, reason). Cancel: event <code>graph_signin.cancelled</code>.</li>
+<li><b>Another app named ShareCraft.</b> After step 2, <code>another_app_named_sharecraft</code>; if true the Done message adds design §8's sentence.</li>
+<li><b>Status.</b> <code>{purpose, state, step, steps: [{key, state: "done"|"current"|"waiting"|"failed"}], message, reason, can_continue, signed_in_as, connection, library}</code>. A run active and older than <code>RUN_STALE_AFTER_MINUTES</code> reads as failed with <code>STOPPED_PART_WAY</code>. A waiting run's message is "A sign-in is waiting. Cancel it and start again to see a new code." Never a user code, device code, key id or secret id.</li>
+<li><b>Cancel.</b> <code>cancel_signin_run</code>; true answers <code>{cancelled: true}</code> and writes the event; false answers <code>SigninFinished</code>. It needs no task.</li>
+<li><b>Check again.</b> Read the tenant's secret through <code>secret_store().get</code> and ask <code>AppTokens::new(..).token(&amp;client, true)</code>, as <code>put_tenant</code> does; then <code>Graphs::forget(id)</code>. Works: clear <code>check_pending</code>, <code>{ok: true, message: "ShareCraft can sign in as its own app."}</code>. Refused: <code>{ok: false, message: "Microsoft has not accepted the secret yet. Try again in a few minutes."}</code>.</li>
+<li><b>Settings answer.</b> <code>microsoft365_out</code> adds <code>signin_summary</code>'s three fields, and <code>set_up_by</code> (<code>"manual"</code>/<code>"signin"</code>) and <code>check_pending</code> per connection. When <code>signin_available</code>, the 30-day warning reads "The client secret stops working on {date}. Choose Renew secret, or make a new one in Microsoft Entra and set it here." (design §11).</li>
+<li><b>Housekeeping.</b> <code>links::sweep_once</code> calls <code>forget_signin_runs_before(now - RUN_KEEP_DAYS)</code>; a failure is logged and skipped.</li>
+<li><b>Logs.</b> The task writes no line per poll. A line names the run id, the purpose and the step only.</li>
+</ul>
+<ol class="band">
+<li><b>Step 1. Write the failing tests</b> in <code>crates/server/tests/graph_setup.rs</code>. The <code>Env</code> follows <code>graph_settings.rs</code> (fake, server with <code>graph_test_bases</code> and <code>graph_setup_client</code> set, an admin and a member), sets short timing through <code>state.graphs().set_signin_timing_for_tests</code>, and has <code>start</code>, <code>approve(Admin)</code> and <code>wait_until_finished(run) -&gt; Value</code> helpers. Every answer's text is kept for the leak scan.
+<ul>
+<li><code>setup_end_to_end</code>: the log shows, in order, the Graph principal, the upsert, the service principal, <code>appRoleAssignedTo</code>, <code>addPassword</code>; the run ends <code>done</code>; the tenant row has <code>set_up_by == Signin</code>, the three ids, <code>client_id == app id</code>, <code>tenant_id == tid</code>, <code>secret_expires</code> = the fake's end date, <code>check_pending == false</code>; <code>secret_store().get</code> opens the fake's secret; <code>scopes_asked()</code> has no <code>offline_access</code>; the events are <code>graph_signin.started</code>, <code>graph_signin.signed_in</code>, <code>graph_setup.app_made</code>, <code>graph_setup.consented</code>, <code>graph_tenant.saved</code>, <code>graph_setup.completed</code>.</li>
+<li><code>setup_run_twice_is_refused_before_any_call</code>: 409 <code>tenant_exists</code> with the design §8 sentence; the fake's <code>polls()</code> and devicecode count did not change.</li>
+<li><code>failure_then_continue_makes_one_app</code>: for each of <code>GraphSp</code>, <code>ServicePrincipal</code>, <code>Assign</code>, <code>AddPassword</code>: <code>fail_directory(step, 403, 1)</code>, the run fails with that step's roles sentence and <code>can_continue</code>; continue, approve again, done; <code>apps()</code> has one app with that <code>uniqueName</code>, with one password.</li>
+<li><code>store_down_removes_the_new_secret</code>: with the provider down (the <code>graph_settings.rs</code> provider), the run fails with the store sentence; the fake app has no password; no tenant row.</li>
+<li><code>left_secret_is_named_when_removal_fails</code>: store down and <code>fail_directory(RemovePassword, 500, 9)</code>; the message names the secret; event <code>graph_setup.secret_left</code> has the name and key id and nothing else.</li>
+<li><code>hand_made_sharecraft_app_is_untouched</code>: <code>add_app_by_hand("ShareCraft")</code>; afterwards that app is unchanged and a second app exists; the done message has the design §8 sentence.</li>
+<li><code>deleted_app_says_restore_it</code>: run 1 fails after step 2; <code>delete_app</code>; continue fails with the deleted-items sentence.</li>
+<li><code>connection_saved_meanwhile_removes_the_new_secret</code>: while the code waits, a connection for the same host is saved with <code>PUT .../tenants/{other}</code>; after approval step 6 fails; the fake app has no password and the run's secret is forgotten; the run offers Continue.</li>
+<li><code>throttled_step_says_slow_down</code>: a 429 with <code>Retry-After: 120</code> on <code>UpsertApp</code> ends with design §8's slow-down sentence and <code>can_continue</code>.</li>
+<li><code>setup_with_first_library_grants_and_approves</code>: one run; the last <code>scopes_asked()</code> entry holds all three scopes; <code>site_grants</code> holds the new app id with <code>read</code>; the library is approved; events <code>graph_site.granted</code> then <code>graph_library.approved</code>.</li>
+<li><code>object_lag_within_and_beyond_bound</code>; <code>secret_lag_within_bound_is_done</code>; <code>secret_lag_beyond_bound_is_done_and_pending</code> (the tenant has <code>check_pending == true</code>; <code>POST .../tenants/{id}/check</code> answers <code>ok: false</code>, and after the lag ends <code>ok: true</code> and clears it).</li>
+<li><code>sign_in_outcomes</code>: declined, expired (fake), expired (own deadline, with <code>polls()</code> unchanged after the deadline), slow down, 53003 (<code>reason == "conditional_access"</code>), 65001, wrong tid; each with design §6's sentence, a <code>graph_signin.failed</code> event, and no directory call in the log.</li>
+<li><code>cancel_while_waiting_and_while_working</code>: after cancel, no further request reaches the fake (log length stable over three intervals); state <code>cancelled</code>; the working case keeps its ids and <code>can_continue</code>.</li>
+<li><code>cancel_works_without_its_task</code>: a run row begun directly with <code>begin_signin_run</code> (no task) is cancelled by the route.</li>
+<li><code>status_never_carries_the_code</code>: the status answers while waiting hold neither the user code nor <code>user_code</code>; the message is the "A sign-in is waiting" sentence.</li>
+<li><code>admin_only_and_one_at_a_time</code>: the member gets 403 on all four routes; a second start gets 409 <code>signin_busy</code>.</li>
+<li><code>sixth_connection_is_refused_before_sign_in</code>; <code>library_on_another_host_is_refused_before_sign_in</code>.</li>
+<li><code>no_setup_client_hides_and_answers_404</code>: <code>signin_available == false</code>; start answers 404 <code>signin_unavailable</code>.</li>
+<li><code>settings_answer_has_the_new_fields</code>: <code>set_up_by</code>, <code>check_pending</code>, <code>active_run</code>, <code>last_run</code>; the warning sentence changes only when sign-in is available.</li>
+<li><code>no_secret_token_or_code_in_any_answer_event_or_log</code>: the child-process pattern of <code>source_api.rs</code> <code>no_secret_in_any_response_event_or_log</code> (an ignored <code>signin_leak_scenario</code> run with <code>--nocapture</code>); its stderr, every answer, and every <code>events.detail</code> hold none of <code>secrets_issued()</code>, the access token, the device code, or the user code (the user code may appear only in the start answer).</li>
+<li><code>old_runs_are_swept</code>: <code>sweep_once</code> with <code>now</code> 31 days on deletes a finished run.</li>
+</ul></li>
+<li><b>Step 2. Add the four routes to <code>ROUTES</code></b> in <code>source_readonly.rs</code> with the decisions above and the count 177. Run <code>cargo xtask test -p server --test source_readonly -- --test-threads=2</code>: it fails (not registered).</li>
+<li><b>Step 3. Run the setup tests and see them fail</b>: <code>cargo xtask test -p server --test graph_setup -- --test-threads=2</code>.</li>
+<li><b>Step 4. Implement</b> the routes, the task, <code>approve_as_app</code>, the <code>ApiError</code> variants and the sweep line.</li>
+<li><b>Step 5. Run</b> <code>graph_setup</code>, <code>source_readonly</code>, <code>graph_settings</code>, and the ignored leak test through its wrapper. All pass.</li>
+<li><b>Step 6. Commit</b>: "SharePoint sign-in: set up a Microsoft 365 connection with one administrator sign-in".</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 6: grant access, renew the secret, and other front ends</h3>
+<p><b>Files.</b> Create <code>crates/server/tests/graph_grant_renew.rs</code>. Modify <code>crates/server/src/api/graph_signin.rs</code>, <code>crates/server/src/{graph.rs, graph_auth.rs, graph_source.rs, external.rs}</code>, <code>crates/server/src/api/sources.rs</code>.</p>
+<h4>Interfaces</h4>
+<ul class="band">
+<li>Consumes: Task 5's <code>start_signin</code>, <code>await_sign_in</code>, <code>Stop</code>, <code>finish</code>, <code>grant_steps</code>, <code>approve_as_app</code>, <code>Approved</code>; Task 4's <code>app_by_object_id</code>, <code>app_by_app_id</code>, <code>add_password</code>, <code>remove_password</code>; Task 1's <code>renew_graph_secret</code>, <code>RenewedSecret</code>.</li>
+<li>Produces:
+<pre><code>// api/graph_signin.rs
+async fn renew_steps(state: &amp;AppState, run: Uuid, dir: Directory, tenant: &amp;GraphTenant,
+  actor: UserId) -&gt; Result&lt;String, Stop&gt;;
+// graph_auth.rs
+impl AppTokens { pub fn refused(&amp;self) -&gt; bool; }   // the last fetch answered Unauthorized
+// graph.rs
+impl Graph { pub fn sign_in_refused(&amp;self) -&gt; bool; }
+// Graphs keeps HashMap&lt;Uuid, (SecretId, Arc&lt;Graph&gt;)&gt;; for_tenant re-reads the row when the
+// cached client's sign_in_refused() is true, and builds a new client when the secret id changed.</code></pre></li>
+</ul>
+<h4>Rules</h4>
+<ul class="band">
+<li><b>Grant</b> (<code>{purpose: "grant", tenant, address}</code>): before the sign-in, the tenant exists (else 404) and the address is on its host; scopes <code>SigninScopes::Grant</code>; expected tid = the tenant's. After the sign-in, Task 5's <code>grant_steps</code>, and the run ends with its sentence.</li>
+<li><b>Renew</b> (<code>{purpose: "renew", tenant}</code>): scopes <code>SigninScopes::Renew</code>. Steps of design §11 in order: <code>app</code> (by <code>app_object_id</code>, else by <code>client_id</code>; the <code>appId</code> must equal <code>client_id</code>), <code>secret</code> (step 5's lifetime and store rule, context <code>secret_context(tenant)</code>), <code>prove</code> (<code>AppTokens</code> with the new secret, <code>secret_waits</code> within <code>secret_bound</code>, the token still held; never accepted: <code>remove_password</code> the new key, <code>forget</code> the new secret, design §11's sentence verbatim), <code>commit</code> (<code>renew_graph_secret</code>; then <code>forget</code> the old secret and <code>Graphs::forget(tenant)</code>; a <code>NotFound</code> removes and forgets the new one and fails with "The connection was removed while the secret was renewed. Nothing was kept."), <code>remove_old</code> (only when <code>old_key_id</code> is <code>Some</code>; for a connection set up by hand, Done with design §11's "The new secret is in use. The old secret you made by hand ..." sentence). Events <code>graph_secret.renewed</code> and <code>graph_secret.old_removed</code> (key ids and dates only).</li>
+<li><b>Other front ends (D98).</b> <code>AppTokens::fetch</code> sets <code>refused</code> on <code>Unauthorized</code> and clears it on success. <code>Graphs::for_tenant</code>: a cached client whose <code>sign_in_refused()</code> is true is checked against the row; a changed secret id builds a new client. At the three callers (<code>graph_source.rs</code> line ~103, <code>external.rs</code> ~1015, <code>api/sources.rs</code> ~1076) a <code>GraphError::Unauthorized</code> calls <code>for_tenant</code> again and, when it answers a different <code>Arc</code> (<code>!Arc::ptr_eq</code>), repeats the call once.</li>
+</ul>
+<ol class="band">
+<li><b>Step 1. Write the failing tests</b> in <code>crates/server/tests/graph_grant_renew.rs</code> (the Env of Task 5, with a connection set up by sign-in first):
+<ul>
+<li><code>grant_makes_the_grant_and_approves</code>: a SharePoint Administrator who is a member; <code>site_grants</code> holds the app id with <code>read</code>; the library is approved; events <code>graph_site.granted</code> then <code>graph_library.approved</code>.</li>
+<li><code>grant_skips_an_existing_grant</code>: no <code>POST .../permissions</code> in the log.</li>
+<li><code>grant_refused_without_membership</code>: design §10's sentence; nothing approved.</li>
+<li><code>grant_lag_within_and_beyond_bound</code>: within, approved; beyond, done with the "Choose Check" sentence and no approval; after the lag ends, <code>POST /api/settings/microsoft365/libraries</code> with the same address approves it.</li>
+<li><code>grant_scopes_are_only_sites_full_control</code>: the last <code>scopes_asked()</code> entry is <code>openid</code> and <code>Sites.FullControl.All</code> only.</li>
+<li><code>renew_uses_new_and_removes_old</code>: the tenant's secret id, key id and date changed; the old store entry is gone; the fake app has only the new password; a forced app token works with the new secret.</li>
+<li><code>renew_never_accepted_keeps_old</code>: <code>lag(NewSecret, Forever)</code>; the row is unchanged; the fake app has only the old password; the new secret is forgotten.</li>
+<li><code>renew_hand_made_connection_leaves_old_secret</code>: a connection saved with <code>put_tenant</code> for a hand-made app; after renew the hand password is still there and the message says so; <code>set_up_by</code> stays <code>Manual</code>.</li>
+<li><code>connection_removed_during_renew_cleans_up</code>: with a secret lag, remove the tenant through the route while <code>prove</code> waits (after its libraries are withdrawn); the run fails with the "removed while" sentence; the fake app has no new password; no secret row from the run remains.</li>
+<li><code>second_front_end_rebuilds_after_renewal</code>: a second <code>Graphs::new()</code> builds a client with the old secret; renew; <code>fake.expire_tokens()</code>; the second's next <code>for_tenant(..)</code> after a refused call answers a new client that reads the drive.</li>
+<li><code>run_state_lives_in_the_row</code>: a waiting run is shown and cancelled through rows written with <code>server.records_db()</code> only (a second front end's view), and the task stops.</li>
+<li><code>sync_survives_a_renewal_on_another_front_end</code>: a connected library's next sync after the secret changed underneath the server's cached client succeeds (no <code>not_connected</code>).</li>
+</ul></li>
+<li><b>Step 2. Run them and see them fail</b>: <code>cargo xtask test -p server --test graph_grant_renew -- --test-threads=2</code>.</li>
+<li><b>Step 3. Implement</b> the grant purpose, renew, and the D98 change.</li>
+<li><b>Step 4. Run</b> <code>graph_grant_renew</code>, <code>graph_setup</code>, <code>graph_client</code>, <code>sharepoint_sync</code>, <code>sharepoint_api</code>, <code>sharepoint_content</code>. All pass.</li>
+<li><b>Step 5. Commit</b>: "SharePoint sign-in: grant a site and renew the secret with a quick sign-in".</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 7: pages</h3>
+<p><b>Files.</b> Modify <code>web/sharepoint.js</code>, <code>web/sharepoint.test.mjs</code>, <code>web/sharing.js</code>, <code>web/sharing.html</code>; if no existing class shows a large monospaced code, one rule <code>.signin-code</code> in the stylesheet <code>sharing.html</code> already loads, with existing colour tokens only.</p>
+<h4>Interfaces</h4>
+<ul class="band">
+<li>Consumes: the routes and answers of Tasks 5 and 6.</li>
+<li>Produces, in <code>web/sharepoint.js</code> (pure, no DOM):
+<pre><code>export const SIGNIN_WHO;        // design §16 "Ready" row, verbatim
+export const SIGNIN_UNVERIFIED; // design §16, verbatim
+export const GRANT_WHO;         // "You sign in as a SharePoint Administrator who is a member of the site."
+export const WAITING_AFTER_RELOAD; // "A sign-in is waiting. Cancel it and start again to see a new code."
+export function minutesLeft(expiresAt, now) -&gt; number;               // whole minutes, never below 0
+export function codeLine(userCode, organisation, minutes) -&gt; string; // design §6 "Waiting", verbatim
+export function stepRows(purpose, steps, signedInAs) -&gt; [{label, state, mark}];
+  // labels: setup per design §16 "Working"; grant: "Found the site", "Gave ShareCraft read access",
+  // "Approved the library"; renew: "Found the app", "Added a new client secret",
+  // "Checked the new secret signs in", "Switched to the new secret", "Removed the old secret";
+  // mark is text: "Done", "Now", "Not yet", "Stopped" (never colour alone)
+export function signinPanel(run) -&gt; 'none'|'waiting'|'working'|'done'|'done_pending'|'failed';
+export function opensManual(run) -&gt; boolean;      // reason conditional_access or unverified
+export function setUpByText(setUpBy) -&gt; string;   // "By sign-in" | "By hand"
+export function removeTenantQuestion(name, setUpBy) -&gt; string;  // adds design §16's Entra sentence
+// microsoftErrorText gains signin_busy, signin_unavailable, signin_finished</code></pre></li>
+</ul>
+<h4>Rules</h4>
+<ul class="band">
+<li>Design §16, state by state. With <code>signin_available</code> false the section is exactly today's. With it true, "Set up with Microsoft" comes first and today's steps and form sit in a closed <code>&lt;details&gt;</code> "Set it up by hand", opened by <code>opensManual</code>.</li>
+<li>The start answer's code is kept in memory only (never storage) and shown in the waiting panel with "Copy code", a link "Open microsoft.com/devicelogin" to the answer's <code>verification_uri</code> (<code>target="_blank" rel="noopener"</code>), the minutes line updated each minute, and Cancel. Focus moves to the code; a status line has <code>role="status"</code>. The page polls the status route every 3 seconds while a run is active.</li>
+<li>After a reload, an <code>active_run</code> in the settings answer shows <code>WAITING_AFTER_RELOAD</code> and Cancel, not a code.</li>
+<li>The connections table gains "Set up" (<code>setUpByText</code>) and "Renew secret" (when sign-in is available), and "Check again" when <code>check_pending</code>. A refused library shows "Grant access" as the main button with <code>GRANT_WHO</code>; today's Graph Explorer request, Copy and Check move under a closed "Or grant it by hand in Graph Explorer".</li>
+<li>375 px: fields and buttons stack full width with a 16 px gutter; the code wraps at its hyphen; tables keep <code>.scroll</code>. Step lists and connection rows are banded.</li>
+</ul>
+<ol class="band">
+<li><b>Step 1. Write the failing tests</b> in <code>web/sharepoint.test.mjs</code>: <code>minutes_left_rounds_down_and_stops_at_zero</code>; <code>code_line_names_code_organisation_and_minutes</code> (equals the design §6 sentence for <code>ABCD-EFGH</code>, <code>contoso</code>, 14); <code>step_rows_mark_done_now_and_not_yet</code> (marks are words); <code>step_rows_for_grant_and_renew</code>; <code>panel_for_each_answer</code> (waiting, working, done, done with <code>check_pending</code>, failed, none); <code>conditional_access_opens_manual</code>; <code>set_up_by_text</code>; <code>remove_question_names_the_entra_app</code>; <code>signin_errors_have_sentences</code>; <code>waiting_after_reload_says_cancel_and_start_again</code>; <code>sharing_page_has_the_signin_parts</code> (reads <code>sharing.html</code>: the card, the waiting panel with <code>role="status"</code>, the closed "Set it up by hand" details).</li>
+<li><b>Step 2. Run them and see them fail</b>: <code>node --test web/sharepoint.test.mjs</code>.</li>
+<li><b>Step 3. Implement</b> the helpers, then the panels in <code>sharing.js</code> and <code>sharing.html</code>.</li>
+<li><b>Step 4. Run</b> <code>node --test web/sharepoint.test.mjs web/share.test.mjs web/share-logins.test.mjs</code>. All pass.</li>
+<li><b>Step 5. Check in a browser.</b> Start <code>cargo xtask fake-graph --port 8210 --approve-after 3</code> (Task 2) and a development server with <code>SHARECRAFT_GRAPH_BASE</code> and <code>SHARECRAFT_GRAPH_LOGIN</code> at it and <code>SHARECRAFT_GRAPH_SETUP_CLIENT_ID</code> at a made-up GUID. Walk the states of design §16, using Cancel and the fake's lag to reach the waiting, working, done-pending and failed panels. At 375 px and at desktop width, in light and dark: no horizontal page scroll, marks readable without colour, focus on the code.</li>
+<li><b>Step 6. Commit</b>: "SharePoint sign-in: the settings section, state by state".</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 8: whole-branch review and one fix wave</h3>
+<ul class="band">
+<li>A reviewer reads the diff from 7aac928 against the design, with these in focus: every path from a token, device code, user code, secret or Graph body to a log, event, error, answer or row; no <code>offline_access</code> anywhere; the order of steps 5 and 6 and each clean-up on failure; that no step adopts or changes an app ShareCraft did not make; the one-active index and the 30-minute rule; cancel stopping all further calls; the D98 rebuild at all three callers; the five Review Focus lines; no <code>unwrap</code> or <code>expect</code> from the port; <code>git diff 7aac928 -- Cargo.lock</code> empty of new packages.</li>
+<li>One fix wave, with the targeted tests of each task touched.</li>
+<li>Then a push for CI, with the owner's yes. CI green on <code>check.yml</code> before Task 9.</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 9 (controller): real check on the owner's tenant</h3>
+<p>Run with the owner. This is Phase 1's Task 11 with the sign-in checks added; do Phase 1's eight steps too (the manual path) if they are not done yet. The owner signs in to Microsoft and types every password and secret himself. Claude never sees a credential, a user code is read only from the ShareCraft page by the owner, and nothing secret goes into chat.</p>
+<ol class="band">
+<li><b>Owner, first.</b> Register "ShareCraft Setup" in ThineCraft's tenant as design §5 says (multi-tenant, public client flows on, no redirect, no secret, the four delegated permissions). Give Claude its client id (not a secret). Rebuild the branch tip and restart the test server at <code>http://127.0.0.1:18788</code> the way it was started, with <code>SHARECRAFT_GRAPH_SETUP_CLIENT_ID</code> set to that id. No <code>SHARECRAFT_GRAPH_BASE</code> or <code>SHARECRAFT_GRAPH_LOGIN</code>.</li>
+<li><b>Set up with a Global Administrator.</b> In Entra: the app "ShareCraft" (single tenant, <code>uniqueName</code> <code>sharecraft-&lt;id&gt;</code>), its service principal, <code>Sites.Selected</code> consented, and one secret whose end date matches the connection. The consent screen shows "unverified" and still allows consent.</li>
+<li><b>Propagation waits.</b> Record how long the new secret took before client credentials worked, and how long a new site grant took before the drive answered, against the bounds of D95 (60 s, 5 min, 5 min). If a real wait passes a bound, note it for a D95 change; do not change it in this task.</li>
+<li><b>Admin roles.</b> Setup with an account that has Cloud Application Administrator but not Privileged Role Administrator: it stops at "give the app its permission" with that sentence, and "Continue setup" with a Global Administrator finishes with one app.</li>
+<li><b>Site membership.</b> Grant access with a SharePoint Administrator: once as a member of the site (works), once not (record Microsoft's answer and confirm the sentence).</li>
+<li><b>AADSTS codes.</b> With a non-administrator account, record the consent refusal's <code>error_codes</code>. With a test Conditional Access policy that blocks device-code flow (switched off afterwards by the owner), record its <code>error_codes</code> and the sentence; "Set it up by hand" opens. With a personal Microsoft account, record its code. Compare with "Choices this plan makes" and list any change.</li>
+<li><b>Renew</b> during a running library sync: no gap, the old secret gone in Entra.</li>
+<li><b>Cancel</b> during the wait; and the code's real lifetime.</li>
+<li><b>The setup app's consent</b> appears under Enterprise applications; removing it there stops the buttons' sign-in and nothing else (existing connections keep reading).</li>
+<li><b>Logs.</b> Search the server's log of the whole session for the access token's first characters, the user codes shown, and the secret's display name prefix with its value: none appear except the display name.</li>
+<li>Record the findings in the ledger for Task 10. Code changes found here (for example AADSTS numbers) are one small commit: "SharePoint sign-in: real-check corrections".</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 10: the records</h3>
+<p>Follow how the share-logins records were done (commit 83262e8 on <code>share-logins</code>). If Phase 1's Task 12 is not done yet, do it in this task too, so D78 to D86 and D87 to D101 land in one version.</p>
+<ul class="band">
+<li><b>Versions first.</b> Read the version lines of <code>scope.html</code> and <code>sequencing.html</code> on <code>main</code>, <code>share-logins</code> and this branch (<code>git show &lt;branch&gt;:scope.html</code>). Take the next number after the highest, so the merges do not collide. Today this branch has scope 0.26 and sequencing 0.25; share-logins has 0.27 and 0.26.</li>
+<li><b>BUILDING.html.</b> A section "SharePoint setup by one admin sign-in" after the SharePoint section: what was built, the setting, the four routes and the count 177, migration 0031 (with the tenant-name fix), the run row and its rules, the three purposes, the waits, what the real check confirmed and what it did not (with the recorded AADSTS codes and waits), and the owner tasks still open (publisher verification, <code>DEFAULT_SETUP_CLIENT_ID</code>).</li>
+<li><b>scope.html.</b> Rows D87 to D101 as the owner approved them, the SC-27 entry updated (setup by sign-in, grant and renew), the version note and footer.</li>
+<li><b>sequencing.html.</b> A progress note dated the day of the build: built on <code>sharepoint-surfacing</code> and not merged, what was checked live, and that the merge waits for the owner and for share-logins on main. The version note and footer.</li>
+<li>Commit: "Records: SharePoint setup by one admin sign-in".</li>
+</ul>
+</div>
+
+<h2>Things I did not verify</h2>
+<ul class="band">
+<li><b>The AADSTS numbers</b> in "Choices" are from general knowledge, as the design says. 500200 and 50020 for a personal account are a guess; Task 9 confirms them.</li>
+<li><b>Microsoft's real <code>verification_uri</code></b> (<code>https://microsoft.com/devicelogin</code> or <code>https://login.microsoft.com/device</code>) is assumed; both pass <code>verification_uri_allowed</code>.</li>
+<li><b>The upsert with a deleted app</b> answering 400 or 409 is from the design's risk list, not tried.</li>
+<li><b>The leak scan's child-process pattern</b> was read in <code>source_api.rs</code>, not run.</li>
+<li><b>The sharing page's stylesheet</b> was not read for a monospaced class; Task 7 checks.</li>
+<li><b>The route guard's count</b> will conflict with any branch that adds routes before this one merges.</li>
+</ul>
+</main>
+</body>
+</html>

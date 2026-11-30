@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint surfacing plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.08rem;margin:0 0 8px}h4{font-size:.98rem;margin:14px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px 12px;overflow-x:auto;font:13px/1.5 Consolas,Menlo,monospace;margin:0 0 12px}
+pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
+.task{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:14px 16px 6px;margin:20px 0}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+.small{font-size:.9rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>SharePoint surfacing, Phase 1: task cards</h1>
+<p class="sub">Implementation plan, 27 November 2026. Branch <code>sharepoint-surfacing</code> in <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, cut from main 2472d85. The design is <a href="2026-11-27-sharepoint-surfacing-design.html">2026-11-27-sharepoint-surfacing-design.html</a>; its decisions D78 to D86 and the nine answers in its section 3 were accepted by the owner on 27 November 2026 ("Accept all nine") and are binding here. Nothing below is built.</p>
+
+<div class="note">
+<p><b>Blocked until the SecretStore is on main.</b> Task 1 starts only after share-logins Tasks 1 and 2 (<code>plans/2026-11-27-share-logins.html</code>, branch <code>share-logins</code>) are merged to main, and this branch is rebased onto that main. Every SharePoint secret goes through <code>AppState::secret_store()</code>. No task here calls <code>seal</code>, <code>unseal</code>, <code>put_secret</code> or <code>get_secret</code> directly.</p>
+</div>
+
+<h2>Contents</h2>
+<div class="scroll"><table>
+<thead><tr><th>Task</th><th>What it builds</th><th>Needs</th></tr></thead>
+<tbody>
+<tr><td>0 (controller)</td><td>Rebase onto main with the SecretStore; confirm migration and decision numbers</td><td>share-logins Tasks 1, 2 merged</td></tr>
+<tr><td>1</td><td>Records: migration 0030, tenants, approved libraries, the Graph item table, <code>remote_id</code></td><td>0</td></tr>
+<tr><td>2</td><td>The fake Graph (<code>xtask/src/fake_graph.rs</code>) and <code>cargo xtask fake-graph</code></td><td>nothing</td></tr>
+<tr><td>3</td><td>The Graph client: the DriveCraft port, app-only tokens, the pacer, QuickXor</td><td>2</td></tr>
+<tr><td>4</td><td>Tenants and approved libraries: settings routes, tenant lookup, secret through SecretStore, access check</td><td>1, 3</td></tr>
+<tr><td>5</td><td>Identity by <code>remote_id</code> in the sync plan (shared engine change)</td><td>1</td></tr>
+<tr><td>6</td><td>The SharePoint source: delta into the item table, the listing, hiding, tags</td><td>1, 3, 5</td></tr>
+<tr><td>7</td><td>Connecting, the source routes, the worker's schedule, rate limits</td><td>4, 6</td></tr>
+<tr><td>8</td><td>Reading files: <code>materialise</code> for SharePoint, download URL checks, hashes, refusals</td><td>6</td></tr>
+<tr><td>9</td><td>Pages: Microsoft 365 settings, connect, the library's source panel</td><td>7, 8</td></tr>
+<tr><td>10</td><td>Whole-branch review and one fix wave</td><td>1 to 9</td></tr>
+<tr><td>11 (controller)</td><td>Real check on the owner's tenant</td><td>10, the owner</td></tr>
+<tr><td>12</td><td>The records: BUILDING.html, scope.html, sequencing.html</td><td>11</td></tr>
+<tr><td>Phase 1b (not in this plan)</td><td>Change notifications, custom columns, certificate credentials</td><td>decided for Phase 1b (owner, 27 November 2026)</td></tr>
+</tbody>
+</table></div>
+
+<h2>Rulings already made (owner decisions, 27 November 2026)</h2>
+<ul class="band">
+<li><b>Read-only.</b> A SharePoint library stores only <code>mode = 'read_only'</code>. Every content-changing route answers <code>409 source_read_only</code>, as for a share.</li>
+<li><b>App-only, client secret, <code>Sites.Selected</code> with <code>read</code>.</b> No delegated sign-in, no refresh token, no certificate in Phase 1.</li>
+<li><b>Access tokens are memory-only</b>, one cache per tenant per process, renewed 5 minutes before expiry or once after a 401.</li>
+<li><b>Fixed hosts.</b> <code>login.microsoftonline.com</code>, <code>graph.microsoft.com</code>, and download hosts equal to the tenant's <code>{name}.sharepoint.com</code> or <code>{name}-my.sharepoint.com</code>. Test bases only on loopback through <code>SHARECRAFT_GRAPH_BASE</code> and <code>SHARECRAFT_GRAPH_LOGIN</code>.</li>
+<li><b>Identity is the driveItem id</b> (<code>source_items.remote_id</code>). Matching by it comes before matching by path.</li>
+<li><b>Tag</b> is <code>q{size}-{quickXorHash}</code>, or <code>m{size}-{mtime_ns}</code> when there is no hash. Never the eTag or cTag.</li>
+<li><b>Hidden and counted:</b> packages (OneNote), <code>malware</code>-flagged items, items with their own SharePoint permissions and everything inside them (unless the administrator turned that off for the library), files over the size limits, <code>~$*</code> lock files, paths over 400 characters.</li>
+<li><b>Polling only</b> in Phase 1: 120 seconds, doubling when quiet, at most 1,800 seconds. No webhook route is added.</li>
+<li><b>No quota</b>; content in <code>source_cache</code> as for shares and S3.</li>
+<li><b>Code from DriveCraft</b> is copied with a provenance line at the top of each ported file: "Ported from DriveCraft &lt;file&gt; at 60d012d (MIT, ThineCraft)".</li>
+</ul>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Rust 2024. Workspace lints deny <code>unwrap_used</code>, <code>expect_used</code>, <code>panic</code> and <code>indexing_slicing</code>; <code>unsafe_code</code> is forbidden. DriveCraft's code uses <code>unwrap</code> and <code>expect</code> (for example <code>GraphClient::url</code> and <code>wait_for_gate</code>); the port removes every one. Test files carry the usual <code>#![allow(...)]</code> line.</li>
+<li>No new crates. <code>git diff &lt;base&gt; -- Cargo.lock</code> shows no added package; no <code>Cargo.toml</code> gains a dependency. The server's reqwest stays <code>native-tls</code> (D64). JSON is read with <code>serde_json::Value</code>, as DriveCraft does; the server's reqwest has no <code>json</code> feature, so bodies are read as bytes and parsed.</li>
+<li>No secret, token, download URL, delta link or Graph response body in a log line, event, error, <code>last_error</code> or API answer. Logs carry the method and path only (DriveCraft's rule in <code>send</code>).</li>
+<li>Migration number 0030 (share-logins takes 0029). LF line endings.</li>
+<li>Decision numbers from D78 (D75 to D77 belong to share-logins).</li>
+<li>Pages pass at 375 px and in dark mode, use the existing settings styles, and band long lists.</li>
+<li>Plain, short sentences in every message a person sees.</li>
+<li>No live Microsoft call in any test or task except Task 11, which the controller runs with the owner.</li>
+<li>Local builds run targeted tests only; the full suite runs on GitHub <code>check.yml</code> after a push, which needs the owner's yes. Never print <code>.env</code>, database URLs or passwords. Use PowerShell, not the Bash tool.</li>
+<li>Commits end with a blank line and <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Merging and pushing wait for the owner.</li>
+</ul>
+
+<h2>File structure</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>crates/records/migrations/0030_sharepoint_sources.sql</code> (new)</td><td>Kind <code>sharepoint</code>, <code>graph_tenants</code>, <code>graph_libraries</code>, <code>source_graph</code>, <code>source_graph_items</code>, <code>source_items.remote_id</code>, the <code>flagged</code> refusal.</td></tr>
+<tr><td><code>crates/records/src/graph_sources.rs</code> (new)</td><td>Records for tenants, approvals, a library's Graph state and its item table.</td></tr>
+<tr><td><code>crates/records/src/sources.rs</code></td><td><code>SourceKind::SharePoint</code>, <code>Unavailable::Flagged</code>, <code>remote_id</code> on <code>SourceItem</code> and the upsert functions.</td></tr>
+<tr><td><code>crates/server/src/graph.rs</code> (new)</td><td>The Graph client: <code>send</code>, throttling, links, errors, item parsing, delta, item and site lookups. Ported.</td></tr>
+<tr><td><code>crates/server/src/graph_auth.rs</code> (new)</td><td>App-only tokens (client credentials), the tenant lookup from an address. Partly ported (<code>site.rs</code>).</td></tr>
+<tr><td><code>crates/server/src/pace.rs</code>, <code>crates/server/src/quickxor.rs</code> (new)</td><td>Ported unchanged with their tests.</td></tr>
+<tr><td><code>crates/server/src/graph_source.rs</code> (new)</td><td><code>GraphSource</code>, the <code>StorageSource</code> for SharePoint.</td></tr>
+<tr><td><code>crates/server/src/source_sync.rs</code></td><td>Identity by <code>remote_id</code>; the <code>SourceKind::SharePoint</code> arms; poll schedule.</td></tr>
+<tr><td><code>crates/server/src/external.rs</code></td><td><code>materialise_graph</code>.</td></tr>
+<tr><td><code>crates/server/src/api/settings.rs</code>, <code>api/sources.rs</code>, <code>api/mod.rs</code></td><td>Microsoft 365 settings routes; <code>POST /api/sites/{id}/libraries/sharepoint</code>; source show, change, sync, disconnect arms.</td></tr>
+<tr><td><code>crates/server/src/config.rs</code></td><td><code>SHARECRAFT_GRAPH_BASE</code>, <code>SHARECRAFT_GRAPH_LOGIN</code> (loopback only).</td></tr>
+<tr><td><code>xtask/src/fake_graph.rs</code> (new), <code>xtask/src/main.rs</code></td><td>The fake Graph and its command.</td></tr>
+<tr><td><code>web/sharing.js</code>, the library settings page script (+ tests)</td><td>Microsoft 365 settings, connect dialog, source panel.</td></tr>
+</tbody>
+</table></div>
+
+<h2>Shared types</h2>
+<pre><code>// records::sources
+pub enum SourceKind { Github, Share, S3, SharePoint }          // "sharepoint"
+pub enum Unavailable { Denied, Gone, TooLarge, Locked, Archived, Flagged }
+pub struct SourceItem { /* existing fields */, pub remote_id: Option&lt;String&gt; }
+
+// records::graph_sources
+pub struct GraphTenant { pub id: Uuid, pub name: String, pub host: String,        // contoso.sharepoint.com
+                         pub tenant_id: String, pub client_id: String,
+                         pub secret: SecretId, pub secret_expires: Option&lt;Date&gt;,
+                         pub set_by: UserId, pub set_at: OffsetDateTime }
+pub struct GraphLibrary { pub id: Uuid, pub tenant: Uuid, pub site_id: String,   // host,siteId,webId
+                          pub drive_id: String, pub name: String, pub web_url: String,
+                          pub approved_by: UserId, pub approved_at: OffsetDateTime }
+pub struct GraphState { pub library: NodeId, pub approval: Uuid, pub folder_id: Option&lt;String&gt;,
+                        pub show_restricted: bool, pub delta_link: Option&lt;String&gt;,
+                        pub cursor: Option&lt;String&gt;, pub resyncing: bool, pub generation: i64 }
+pub struct GraphItem { pub id: String, pub parent_id: Option&lt;String&gt;, pub name: String,
+                       pub kind: GraphKind, pub size: u64, pub etag: Option&lt;String&gt;,
+                       pub quick_xor: Option&lt;String&gt;, pub mtime_ns: Option&lt;i64&gt;,
+                       pub is_root: bool, pub deleted: bool, pub own_permissions: bool,
+                       pub flagged: bool, pub checked_out_by: Option&lt;String&gt;,
+                       pub modified_by: Option&lt;String&gt; }
+pub enum GraphKind { File, Folder, Package }
+
+// server::graph (shape of DriveCraft's remote.rs, renamed)
+pub enum GraphError { Resync, Conflict, NotFound, Unauthorized, Forbidden, Locked,
+                      Throttled { retry_after: Duration }, Offline, Failed(&amp;'static str) }
+pub struct DeltaPage { pub items: Vec&lt;GraphItem&gt;, pub next_link: Option&lt;String&gt;,
+                       pub delta_link: Option&lt;String&gt; }</code></pre>
+<p class="small">Names are a proposal; a helper may adjust them to match neighbouring code, and says so in its report.</p>
+
+<h2>Task cards</h2>
+
+<div class="task">
+<h3>Task 0 (controller): rebase and numbers</h3>
+<ul class="band">
+<li>Confirm share-logins Tasks 1 and 2 are on main: <code>crates/server/src/secret_store.rs</code> exists and <code>AppState::secret_store()</code> is public.</li>
+<li>Rebase <code>sharepoint-surfacing</code> onto that main. Only the two plan files are on this branch, so the rebase is trivial.</li>
+<li>Check the last migration on main (expected 0029) and the last decision (expected D77). If either moved, renumber this plan before Task 1 and say so in the ledger.</li>
+<li>Build target <code>J:\cargo-target\sharecraft-sharepoint</code>.</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 1: records</h3>
+<p><b>Files.</b> Create <code>crates/records/migrations/0030_sharepoint_sources.sql</code>, <code>crates/records/src/graph_sources.rs</code>, <code>crates/records/tests/graph_sources.rs</code>. Modify <code>crates/records/src/{sources.rs, lib.rs, sites.rs}</code>.</p>
+<h4>Migration 0030 (LF endings)</h4>
+<pre><code>alter table library_sources drop constraint library_sources_kind_check;
+alter table library_sources add constraint library_sources_kind_check
+  check (kind in ('github', 'share', 's3', 'sharepoint'));
+-- location stays null for sharepoint; keep kind_location_check as it is.
+alter table library_sources drop constraint library_sources_kind_mode_check;
+alter table library_sources add constraint library_sources_kind_mode_check
+  check (kind in ('share', 's3') or mode = 'read_only');   -- sharepoint is read-only in Phase 1
+
+create table graph_tenants (
+  id uuid primary key,
+  name text not null check (char_length(name) between 1 and 60),
+  host text not null unique check (host ~ '^[a-z0-9-]+\.sharepoint\.com$'),
+  tenant_id text not null check (tenant_id ~ '^[0-9a-f-]{36}$'),
+  client_id text not null check (client_id ~ '^[0-9a-f-]{36}$'),
+  secret uuid not null references secrets(id),
+  secret_expires date,
+  set_by uuid not null references users(id),
+  set_at timestamptz not null default now()
+);
+
+create table graph_libraries (
+  id uuid primary key,
+  tenant uuid not null references graph_tenants(id),
+  site_id text not null check (char_length(site_id) between 1 and 300),
+  drive_id text not null check (char_length(drive_id) between 1 and 300),
+  name text not null check (char_length(name) between 1 and 255),
+  web_url text not null check (char_length(web_url) between 1 and 1000),
+  approved_by uuid not null references users(id),
+  approved_at timestamptz not null default now(),
+  unique (tenant, drive_id)
+);
+
+create table source_graph (
+  library_id uuid primary key references library_sources(library_id) on delete cascade,
+  approval uuid not null references graph_libraries(id),
+  folder_id text check (char_length(folder_id) &lt;= 300),     -- null: the whole library
+  show_restricted boolean not null default false,
+  delta_link text check (char_length(delta_link) &lt;= 4000),
+  cursor text check (char_length(cursor) &lt;= 4000),
+  resyncing boolean not null default false,
+  generation bigint not null default 1,
+  quiet_polls integer not null default 0 check (quiet_polls &gt;= 0)
+);
+
+create table source_graph_items (
+  library_id uuid not null references source_graph(library_id) on delete cascade,
+  id text not null check (char_length(id) between 1 and 300),
+  parent_id text,
+  name text not null check (char_length(name) &lt;= 400),
+  kind text not null check (kind in ('file', 'folder', 'package')),
+  size bigint not null default 0 check (size &gt;= 0),
+  etag text,
+  quick_xor text check (quick_xor is null or char_length(quick_xor) = 28),
+  mtime_ns bigint,
+  is_root boolean not null default false,
+  deleted boolean not null default false,
+  own_permissions boolean not null default false,
+  flagged boolean not null default false,
+  checked_out_by text check (char_length(checked_out_by) &lt;= 256),
+  modified_by text check (char_length(modified_by) &lt;= 256),
+  seen bigint not null,
+  primary key (library_id, id)
+);
+create index source_graph_items_parent on source_graph_items (library_id, parent_id);
+
+alter table source_items add column remote_id text check (char_length(remote_id) &lt;= 300);
+create unique index source_items_remote_id on source_items (library_id, remote_id)
+  where remote_id is not null;
+
+-- 'flagged': SharePoint marked the item as malware; it is never downloaded.
+alter table source_items drop constraint source_items_unavailable_check;
+alter table source_items add constraint source_items_unavailable_check
+  check (unavailable in ('denied', 'gone', 'too_large', 'locked', 'archived', 'flagged'));</code></pre>
+<h4>Interfaces</h4>
+<pre><code>impl Db {
+  pub async fn graph_tenants(&amp;self) -&gt; Result&lt;Vec&lt;GraphTenant&gt;, DbError&gt;;
+  pub async fn graph_tenant(&amp;self, id: Uuid) -&gt; Result&lt;Option&lt;GraphTenant&gt;, DbError&gt;;
+  pub async fn put_graph_tenant(&amp;self, t: &amp;NewGraphTenant) -&gt; Result&lt;Option&lt;SecretId&gt;, DbError&gt;; // replaced secret
+  pub async fn remove_graph_tenant(&amp;self, id: Uuid) -&gt; Result&lt;SecretId, AccessError&gt;;           // refused while used
+  pub async fn graph_libraries(&amp;self) -&gt; Result&lt;Vec&lt;GraphLibrary&gt;, DbError&gt;;
+  pub async fn approve_graph_library(&amp;self, l: &amp;NewGraphLibrary) -&gt; Result&lt;Uuid, AccessError&gt;;
+  pub async fn withdraw_graph_library(&amp;self, id: Uuid) -&gt; Result&lt;Vec&lt;NodeId&gt;, DbError&gt;;     // libraries stopped
+  pub async fn connect_graph_source(&amp;self, s: &amp;NewSource, g: &amp;NewGraphState) -&gt; Result&lt;(), AccessError&gt;;
+  pub async fn graph_state(&amp;self, library: NodeId) -&gt; Result&lt;Option&lt;GraphState&gt;, DbError&gt;;
+  pub async fn apply_graph_page(&amp;self, library: NodeId, generation: i64, items: &amp;[GraphItem],
+                                cursor: Option&lt;&amp;str&gt;, delta_link: Option&lt;&amp;str&gt;) -&gt; Result&lt;bool, DbError&gt;;
+  pub async fn begin_graph_resync(&amp;self, library: NodeId) -&gt; Result&lt;i64, DbError&gt;;          // new generation
+  pub async fn graph_items(&amp;self, library: NodeId) -&gt; Result&lt;Vec&lt;GraphItem&gt;, DbError&gt;;     // not deleted
+}</code></pre>
+<h4>Rules</h4>
+<ul class="band">
+<li><code>apply_graph_page</code> follows DriveCraft's <code>catalog.rs</code> <code>apply_delta_page</code>: upsert live items with <code>seen = generation</code>, mark deleted ones, store the cursor; on a page with a delta link, if resyncing, mark every item with <code>seen &lt; generation</code> deleted, then store the link and clear cursor and resyncing. All in one transaction. It returns false, and writes nothing, when the library's generation moved meanwhile.</li>
+<li><code>begin_graph_resync</code> clears both links, sets resyncing, and adds one to the generation (DriveCraft's <code>begin_resync</code>).</li>
+<li>At most 5 tenants and 50 approved libraries (<code>AccessError::TooMany</code>). A tenant used by an approval cannot be removed; an approval used by a library can be withdrawn, which stops the library as <code>not_connected</code>.</li>
+<li>A site purge removes its libraries' <code>source_graph</code> rows by cascade. Tenants are organisation-wide and are not touched by a purge.</li>
+<li>The secret column holds a <code>SecretId</code> only. Nothing in this crate opens it.</li>
+</ul>
+<h4>Tests</h4>
+<ul class="band">
+<li><code>tenant_round_trip_and_replaced_secret_is_returned</code>, <code>tenant_in_use_cannot_be_removed</code>, <code>approval_limits_and_duplicates</code>.</li>
+<li><code>delta_pages_resume_from_cursor</code>, <code>delta_link_completes_and_clears_cursor</code>, <code>resync_marks_unseen_deleted_only_when_complete</code>, <code>stale_generation_writes_nothing</code>.</li>
+<li><code>remote_id_is_unique_per_library_and_null_for_other_kinds</code>, <code>flagged_is_an_accepted_refusal</code>, <code>sharepoint_cannot_be_read_write</code>.</li>
+<li>The existing records tests for sources, S3 and shares still pass.</li>
+</ul>
+<p>Commit: "SharePoint: records for tenants, approved libraries and the Graph item table".</p>
+</div>
+
+<div class="task">
+<h3>Task 2: the fake Graph</h3>
+<p><b>Files.</b> Create <code>xtask/src/fake_graph.rs</code>. Modify <code>xtask/src/main.rs</code> (the <code>fake-graph</code> command). It is written on <code>tokio</code> and the standard library only, with <code>serde_json</code> for bodies, so the server's tests can include it with <code>#[path = "../../../xtask/src/fake_graph.rs"]</code>, as <code>fake_icap.rs</code> is. It reads HTTP/1.1 with <code>Content-Length</code> bodies only; that is all the client sends.</p>
+<h4>What it serves</h4>
+<div class="scroll"><table>
+<thead><tr><th>Request</th><th>Answer</th></tr></thead>
+<tbody>
+<tr><td><code>POST /{tenant}/oauth2/v2.0/token</code></td><td>Client credentials with the right client id and secret: a token valid for a set time. Wrong secret: 401 <code>invalid_client</code>. Wrong tenant: 400.</td></tr>
+<tr><td><code>GET /_vti_bin/client.svc</code> on the site host</td><td>401 with <code>WWW-Authenticate: Bearer realm="&lt;tenant&gt;"</code>.</td></tr>
+<tr><td><code>GET /v1.0/sites/{host}:/sites/{name}:/drives</code>, <code>/v1.0/drives/{id}</code>, <code>/v1.0/shares/u!…/driveItem</code></td><td>The drive list or drive; 403 when the site is not granted to the app.</td></tr>
+<tr><td><code>GET /v1.0/drives/{id}/root/delta</code> and its links</td><td>Pages of a set size with <code>nextLink</code>, then <code>deltaLink</code>. Supports the <code>deleted</code> facet, repeated items, a renamed folder without its children, <code>package</code>, <code>malware</code>, <code>shared</code> (only when the request sent <code>Prefer: hierarchicalsharing</code>), and a forced 410 with <code>resyncChangesApplyDifferences</code>.</td></tr>
+<tr><td><code>GET /v1.0/drives/{d}/items/{i}</code></td><td>The item with <code>@microsoft.graph.downloadUrl</code> pointing at the second port; 404, 403 or 423 on command.</td></tr>
+<tr><td><code>GET /download/{opaque}</code> on the second port</td><td>The bytes, without needing a token; a token sent here is counted as a fault. Can cut the stream part way or serve bytes that do not match the hash.</td></tr>
+<tr><td>Any request</td><td>On command: 429 or 503 with <code>Retry-After</code>, for the next N requests or for a time.</td></tr>
+</tbody>
+</table></div>
+<ul class="band">
+<li>State is changed through methods on <code>FakeGraph</code>: <code>add_file</code>, <code>add_folder</code>, <code>rename</code>, <code>move_to</code>, <code>delete</code>, <code>grant</code>, <code>revoke</code>, <code>throttle</code>, <code>expire_tokens</code>, <code>force_resync</code>, <code>set_page_size</code>.</li>
+<li>QuickXorHash for each file is computed with the ported <code>quickxor.rs</code> (included by path) so hashes are real.</li>
+<li>A request log of method, path and status. It never records a header value or a query string.</li>
+<li><code>cargo xtask fake-graph --port N [--files N]</code> starts it with a sample library for browser checks and prints the two base addresses and a test client id. It writes the test secret to a file whose path it prints; it never prints the secret.</li>
+</ul>
+<h4>Tests</h4>
+<p>In <code>xtask</code>: <code>token_needs_right_secret</code>, <code>delta_pages_then_link</code>, <code>renamed_folder_reports_only_the_folder</code>, <code>forced_resync_is_410</code>, <code>throttle_sends_retry_after</code>, <code>download_needs_no_token</code>, <code>log_has_no_query_strings</code>.</p>
+<p>Commit: "SharePoint: a fake Graph for tests and development".</p>
+</div>
+
+<div class="task">
+<h3>Task 3: the Graph client</h3>
+<p><b>Files.</b> Create <code>crates/server/src/{graph.rs, graph_auth.rs, pace.rs, quickxor.rs}</code>, <code>crates/server/tests/graph_client.rs</code>. Modify <code>crates/server/src/{lib.rs, config.rs}</code>.</p>
+<h4>Ported from DriveCraft (60d012d)</h4>
+<div class="scroll"><table>
+<thead><tr><th>DriveCraft</th><th>ShareCraft</th><th>Changes</th></tr></thead>
+<tbody>
+<tr><td><code>pace.rs</code> (<code>Pacer</code>)</td><td><code>pace.rs</code></td><td>None beyond lint fixes. Its tests come too.</td></tr>
+<tr><td><code>quickxor.rs</code></td><td><code>quickxor.rs</code></td><td>None beyond lint fixes; drop <code>hash_file</code> if unused.</td></tr>
+<tr><td><code>graph.rs</code>: <code>send</code>, <code>wait_for_gate</code>, <code>hold_off</code>, <code>backoff</code>, <code>trusted_link</code>, <code>get_json</code>, <code>error_for</code>, <code>parse_item</code>, <code>delta</code>, <code>DELTA_PREFER</code>, <code>USER_AGENT</code></td><td><code>graph.rs</code></td><td><code>USER_AGENT</code> becomes <code>ISV|ThineCraft|ShareCraft/&lt;version&gt;</code>. Errors become <code>GraphError</code> with no response text. A 429/503/509 whose wait is over 60 seconds returns <code>Throttled</code> at once instead of sleeping. <code>parse_item</code> also reads <code>malware</code> (flagged), <code>publication.checkedOutBy</code> where present, and <code>lastModifiedBy.user.displayName</code>. No <code>unwrap</code> or <code>expect</code>; a poisoned lock is recovered as in <code>source_sync.rs</code>.</td></tr>
+<tr><td><code>graph.rs</code>: <code>resolve_library</code>, <code>site_of</code>, <code>drive</code>; <code>paths.rs</code>: <code>normalize_library_url</code>, <code>percent_decode</code></td><td><code>graph.rs</code></td><td>Error text becomes ours. The drive list is never echoed back to the page beyond names.</td></tr>
+<tr><td><code>site.rs</code>: <code>read</code>, <code>sharepoint_name</code>, <code>sharepoint_tenant</code>, <code>realm</code>, <code>tenant_in_issuer</code></td><td><code>graph_auth.rs</code></td><td>Only SharePoint hosts are accepted (no ShareCraft service branch). Uses the server's client.</td></tr>
+<tr><td><code>auth.rs</code>: <code>TokenSource</code> shape</td><td><code>graph_auth.rs</code>: <code>AppTokens</code></td><td>New: client credentials, not PKCE. No DPAPI, no file.</td></tr>
+</tbody>
+</table></div>
+<h4>Interfaces</h4>
+<pre><code>pub struct GraphBases { pub graph: Url, pub login: Url }          // production or loopback test bases
+pub struct AppTokens { /* tenant_id, client_id, secret: Secret, cache: Mutex&lt;Option&lt;(String, Instant)&gt;&gt; */ }
+impl AppTokens {
+  pub fn new(bases: &amp;GraphBases, tenant_id: &amp;str, client_id: &amp;str, secret: Secret) -&gt; Self;
+  pub async fn token(&amp;self, client: &amp;reqwest::Client, force: bool) -&gt; Result&lt;String, GraphError&gt;;
+}
+pub struct Graph { /* client, bases, tokens: AppTokens, pacer, gate, counters */ }
+impl Graph {
+  pub async fn drive(&amp;self, drive_id: &amp;str) -&gt; Result&lt;DriveInfo, GraphError&gt;;
+  pub async fn resolve_library(&amp;self, address: &amp;str) -&gt; Result&lt;(DriveInfo, String /*site key*/), GraphError&gt;;
+  pub async fn root(&amp;self, drive_id: &amp;str) -&gt; Result&lt;GraphItem, GraphError&gt;;
+  pub async fn delta(&amp;self, drive_id: &amp;str, link: Option&lt;&amp;str&gt;) -&gt; Result&lt;DeltaPage, GraphError&gt;;
+  pub async fn item(&amp;self, drive_id: &amp;str, id: &amp;str) -&gt; Result&lt;(GraphItem, Option&lt;Url&gt; /*download*/), GraphError&gt;;
+  pub async fn open_download(&amp;self, url: &amp;Url) -&gt; Result&lt;reqwest::Response, GraphError&gt;; // no token
+}
+pub struct Graphs { /* one Graph per tenant id, built on first use */ }
+impl AppState { pub fn graphs(&amp;self) -&gt; &amp;Graphs; }
+impl Graphs {
+  pub async fn for_tenant(&amp;self, state: &amp;AppState, tenant: Uuid) -&gt; Result&lt;Arc&lt;Graph&gt;, GraphError&gt;; // reads the secret via SecretStore
+  pub fn forget(&amp;self, tenant: Uuid);                       // after a secret change or removal
+}
+pub async fn sharepoint_tenant(client: &amp;reqwest::Client, bases: &amp;GraphBases, host: &amp;str) -&gt; Result&lt;String, GraphError&gt;;</code></pre>
+<h4>Rules</h4>
+<ul class="band">
+<li>The HTTP client: reqwest with <code>native-tls</code>, no redirects, no proxy, no cookies, 30-second connect and 120-second read time-outs (DriveCraft's values).</li>
+<li><code>open_download</code> refuses any URL whose scheme is not <code>https</code> or whose host is not the tenant's <code>{name}.sharepoint.com</code> or <code>{name}-my.sharepoint.com</code>, except the configured loopback test base. It sends no <code>Authorization</code> header.</li>
+<li><code>trusted_link</code> applies to every <code>nextLink</code> and <code>deltaLink</code> before the token is attached.</li>
+<li>Tokens: renewed 5 minutes before expiry; a 401 forces one renewal and one retry. A token or secret never reaches a log or error. <code>AppTokens</code>' <code>Debug</code> shows <code>[hidden]</code>.</li>
+<li><code>SHARECRAFT_GRAPH_BASE</code> and <code>SHARECRAFT_GRAPH_LOGIN</code> are read from configuration only and refused at start unless both are <code>http://127.0.0.1:&lt;port&gt;</code> or both unset.</li>
+<li>One <code>Graph</code> per tenant, so the pacer and the hold-off gate cover every request made with that app.</li>
+</ul>
+<h4>Tests (against the fake Graph)</h4>
+<ul class="band">
+<li><code>token_is_cached_and_renewed_before_expiry</code>, <code>unauthorized_renews_once_then_fails</code>, <code>wrong_secret_is_a_plain_error</code>.</li>
+<li><code>retry_after_is_honoured_and_holds_other_requests</code>, <code>long_retry_after_returns_throttled</code>, <code>server_errors_back_off_and_give_up</code>.</li>
+<li><code>foreign_next_link_is_refused</code>, <code>download_url_on_another_host_is_refused</code>, <code>download_sends_no_token</code>.</li>
+<li><code>delta_410_is_resync</code>, <code>parse_item_kinds_flags_and_own_permissions</code> (DriveCraft's <code>reads_files_folders_and_deletions</code> and <code>a_sharing_facet_marks_permissions_of_its_own</code> cases, ported).</li>
+<li><code>tenant_from_realm_and_from_openid</code>, <code>national_clouds_are_refused</code>.</li>
+<li><code>no_secret_or_token_in_errors_or_debug</code>.</li>
+</ul>
+<p>Commit: "SharePoint: a Graph client ported from DriveCraft, with app-only tokens".</p>
+</div>
+
+<div class="task">
+<h3>Task 4: tenants and approved libraries</h3>
+<p><b>Files.</b> Modify <code>crates/server/src/api/{settings.rs, mod.rs}</code>. Tests in <code>crates/server/tests/graph_settings.rs</code>.</p>
+<h4>Routes (administrators only; others 403)</h4>
+<div class="scroll"><table>
+<thead><tr><th>Route</th><th>What</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/settings/microsoft365</code></td><td>Tenants (name, host, tenant id, client id, secret set on, secret expires, libraries using it) and approved libraries (name, site, address, tenant, connected ShareCraft libraries). Never a secret.</td></tr>
+<tr><td><code>PUT /api/settings/microsoft365/tenants/{id}</code></td><td><code>{"name", "address", "client_id", "client_secret"?, "secret_expires"?}</code>. Finds the tenant id from the address, gets a token with the secret, and only then stores the secret through <code>secret_store().put</code> (context <code>graph-client-secret:&lt;id&gt;</code>). A replaced secret is forgotten after the new row commits. A failed sign-in stores nothing and answers 422 <code>tenant_sign_in_failed</code> with a plain sentence.</td></tr>
+<tr><td><code>DELETE /api/settings/microsoft365/tenants/{id}</code></td><td>Refused with 409 <code>tenant_in_use</code> while an approval uses it; otherwise removes it and forgets its secret.</td></tr>
+<tr><td><code>POST /api/settings/microsoft365/libraries</code></td><td><code>{"tenant", "address"}</code>. Resolves the address, reads the drive's root to prove access, stores the approval. A 403 answers 422 <code>library_not_granted</code> with the site id and client id, so the page can show the grant request.</td></tr>
+<tr><td><code>DELETE /api/settings/microsoft365/libraries/{id}</code></td><td>Withdraws; its libraries stop as <code>not_connected</code> with "This SharePoint library is no longer approved for ShareCraft."</td></tr>
+<tr><td><code>POST /api/settings/microsoft365/libraries/{id}/check</code></td><td>Tries the library again and answers what it found, in plain words.</td></tr>
+</tbody>
+</table></div>
+<h4>Rules</h4>
+<ul class="band">
+<li>A secret the store cannot reach answers 503 <code>secret_store_unavailable</code>, as share-logins defines.</li>
+<li>A secret whose expiry date is within 30 days is shown with a warning; past it, the tenant shows "expired" (the sign-in failure is still what stops the libraries).</li>
+<li>Every change is an event with the person and the tenant or library name, never a value.</li>
+<li>The route list guard's count goes up by the number of routes added.</li>
+</ul>
+<h4>Tests</h4>
+<p><code>non_admin_is_refused</code>, <code>bad_secret_stores_nothing</code>, <code>good_secret_is_stored_through_secret_store_only</code>, <code>secret_never_in_answer_or_event</code>, <code>replacing_secret_forgets_old</code>, <code>ungranted_library_is_explained</code>, <code>withdrawing_stops_libraries</code>, <code>tenant_in_use_cannot_be_removed</code>, <code>provider_down_answers_503</code> (with the share-logins fake provider).</p>
+<p>Commit: "SharePoint: administrators add tenants and approve libraries".</p>
+</div>
+
+<div class="task">
+<h3>Task 5: identity by remote id in the sync plan</h3>
+<p><b>Files.</b> Modify <code>crates/server/src/source_sync.rs</code> (<code>Entry</code>, <code>plan_with_repairs</code>, the code that records items), <code>crates/server/src/source.rs</code> (<code>TreeEntry</code> gains <code>remote_id: Option&lt;String&gt;</code>), <code>crates/records/src/sources.rs</code> (upserts carry <code>remote_id</code>). Tests in the unit tests of <code>source_sync.rs</code> and <code>crates/server/tests/source_sync.rs</code>.</p>
+<h4>Rule</h4>
+<ul class="band">
+<li>Before matching by path, entries with a <code>remote_id</code> are matched to known items with the same <code>remote_id</code>. Same id, same path and same tag: unchanged. Same id, other path: a move (rename or re-parent) of the same node, and a change too if the tag differs. Same id, file became folder or the other way: remove and add.</li>
+<li>Folders with a <code>remote_id</code> can move. A folder move moves the node, so everything inside keeps its node. Children whose own path changed only because their folder moved are then unchanged.</li>
+<li>Entries and items without a <code>remote_id</code> follow today's rules exactly (path, then the single-tag move rule).</li>
+<li>Applying a folder move uses the existing <code>move_one</code> and <code>after_rename</code> functions, parents before children, as file moves do.</li>
+</ul>
+<h4>Tests</h4>
+<ul class="band">
+<li>New: <code>same_remote_id_renamed_is_a_move</code>, <code>same_remote_id_moved_and_changed</code>, <code>folder_rename_keeps_folder_and_children</code>, <code>folder_moved_into_sibling</code>, <code>swap_two_names_by_id</code>, <code>remote_id_kind_change_is_remove_and_add</code>.</li>
+<li>Unchanged: every existing <code>plan</code> test, and the GitHub, share and S3 sync suites (<code>source_sync</code>, <code>share_sync</code>, <code>s3_sync</code>, <code>source_worker</code>), run locally for the files touched and on CI in full.</li>
+</ul>
+<p>Commit: "Sources: an item keeps its node when the store says it is the same item".</p>
+</div>
+
+<div class="task">
+<h3>Task 6: the SharePoint source</h3>
+<p><b>Files.</b> Create <code>crates/server/src/graph_source.rs</code>, <code>crates/server/tests/sharepoint_sync.rs</code>. Modify <code>source_sync.rs</code> (dispatch arms, <code>Hidden</code> gains <code>packages</code>, <code>flagged</code> and <code>restricted</code>), <code>lib.rs</code>.</p>
+<h4>Interfaces</h4>
+<pre><code>pub(crate) struct GraphSource;
+pub(crate) struct GraphSeen { pub drive_id: String, pub tenant: Uuid, pub generation: i64 }
+impl StorageSource for GraphSource {
+  type Seen = GraphSeen;
+  fn content(&amp;self) -&gt; ContentMode { ContentMode::External }
+  // look: pull delta pages into source_graph_items until a delta link; Unchanged when the
+  //       pull added nothing and the library holds what the table says.
+  // list: build entries from the table below the connected folder.
+  // caps: the share caps (source_max_files, no byte cap for external content).
+  // fetch: nothing; content is external.
+}</code></pre>
+<h4>Rules</h4>
+<ul class="band">
+<li><b>Pull.</b> Follow <code>pull_remote</code> in DriveCraft's <code>engine.rs</code>: use the cursor, else the delta link, else start. Store each page with <code>apply_graph_page</code>. On <code>GraphError::Resync</code>, <code>begin_graph_resync</code> once and start again. A second resync in one pull fails the sync. A page set that ends with neither link is a failure ("SharePoint's change list ended without a bookmark").</li>
+<li><b>Nothing reaches the tree before the delta link.</b> <code>look</code> returns a listing only after a complete pull.</li>
+<li><b>Paths.</b> Built from parents like DriveCraft's <code>remote_path</code>, in one pass over the table held in memory (a map by id), not one query per parent. An item whose parent chain does not reach the root or the connected folder is skipped. A depth over 100 is hidden as <code>long</code>.</li>
+<li><b>Hidden.</b> <code>package</code> items and everything below them (<code>packages</code>); <code>flagged</code> items (<code>flagged</code>); unless <code>show_restricted</code>, items with <code>own_permissions</code> and everything below them (<code>restricted</code>); names refused by ShareCraft's name rules (<code>names</code>); <code>~$*</code> (<code>system</code>); paths over 400 characters (<code>long</code>); files over the largest file or half the cache (<code>size</code>); the library's file policies (<code>types</code>). The root's own <code>shared</code> facet never counts.</li>
+<li><b>Tag.</b> <code>q{size}-{quick_xor}</code>, else <code>m{size}-{mtime_ns}</code>. Every entry carries <code>remote_id</code>.</li>
+<li><b>Empty is not believed</b>: a complete listing with no entries while the library holds items fails, as for shares ("SharePoint returned nothing; nothing was removed").</li>
+<li><b>Errors.</b> <code>Unauthorized</code>: <code>not_connected</code>, "ShareCraft could not sign in to Microsoft 365. An administrator can check the app's secret." <code>Forbidden</code> on the drive: <code>not_connected</code>, "ShareCraft is no longer allowed to read this SharePoint site." <code>Throttled</code>: <code>rate_limited</code> with <code>retry_at</code>. <code>Offline</code> and others: the usual back-off.</li>
+</ul>
+<h4>Tests (fake Graph, real database)</h4>
+<ul class="band">
+<li><code>first_sync_creates_folders_and_files</code>, <code>interrupted_first_sync_resumes_from_cursor</code>, <code>unchanged_library_costs_one_request</code>.</li>
+<li><code>rename_in_sharepoint_keeps_node_and_link</code>, <code>folder_rename_keeps_children_nodes</code>, <code>move_between_folders_keeps_permissions</code>.</li>
+<li><code>delete_waits_one_grace_then_bins</code>, <code>resync_removes_only_unseen</code>, <code>empty_answer_removes_nothing</code>.</li>
+<li><code>onenote_and_flagged_are_hidden_and_counted</code>, <code>restricted_folder_hidden_by_default_and_shown_when_allowed</code>, <code>subfolder_connection_shows_only_its_subtree</code>.</li>
+<li><code>over_file_limit_is_refused_before_anything_is_created</code>, <code>revoked_grant_is_not_connected</code>, <code>throttled_sync_waits_retry_after</code>.</li>
+</ul>
+<p>Commit: "SharePoint: a library kept in step through delta queries".</p>
+</div>
+
+<div class="task">
+<h3>Task 7: connecting and the source routes</h3>
+<p><b>Files.</b> Modify <code>crates/server/src/api/{sources.rs, mod.rs}</code>, <code>source_sync.rs</code> (poll schedule). Tests in <code>crates/server/tests/sharepoint_api.rs</code>.</p>
+<h4>Routes</h4>
+<ul class="band">
+<li><code>POST /api/sites/{id}/libraries/sharepoint</code> (site managers): <code>{"name", "kind", "approval", "folder"?}</code>. <code>folder</code> is a path inside the library, resolved to an item id at connect. A mode other than <code>read_only</code> is refused. An overlapping connection (same approval, a folder inside or around a connected one) answers 409 <code>source_exists</code>. Then a first sync starts in the background.</li>
+<li><code>GET /api/libraries/{id}/source</code>: for SharePoint adds <code>library_name</code>, <code>site</code>, <code>web_url</code> (shown only to library managers and administrators, as a share's path is), <code>show_restricted</code>, and the hidden counts by reason.</li>
+<li><code>PATCH /api/libraries/{id}/source</code>: <code>poll_seconds</code> (60 to 86,400) by owners; <code>show_restricted</code> by administrators only.</li>
+<li><code>POST .../source/sync</code> and <code>DELETE .../source</code>: as today. Disconnect leaves the items as ordinary empty documents, as a share's do.</li>
+</ul>
+<h4>Schedule</h4>
+<ul class="band">
+<li>Next check after <code>poll_seconds</code> (default 120), doubled for each quiet pull in a row (<code>quiet_polls</code>, kept in the table so a restart keeps it), at most 1,800 seconds or the poll time if larger. "Update now", a settings change and a read that found a changed item reset it.</li>
+<li>Advisory lock per library and <code>MAX_SYNCS</code> as today.</li>
+</ul>
+<h4>Tests</h4>
+<p><code>connect_requires_approval</code>, <code>connect_read_write_is_refused</code>, <code>overlapping_folder_is_refused</code>, <code>web_url_hidden_from_viewers</code>, <code>show_restricted_is_admin_only</code>, <code>content_routes_answer_source_read_only</code>, <code>quiet_polls_back_off_and_reset</code>, <code>disconnect_keeps_items</code>.</p>
+<p>Commit: "SharePoint: connecting a library, its settings and its schedule".</p>
+</div>
+
+<div class="task">
+<h3>Task 8: reading files</h3>
+<p><b>Files.</b> Modify <code>crates/server/src/external.rs</code> (<code>materialise</code> gains a <code>SourceKind::SharePoint</code> arm, <code>materialise_graph</code>), <code>api/mod.rs</code> (<code>source_unavailable_message</code> wording for SharePoint and for <code>flagged</code>). Tests in <code>crates/server/tests/sharepoint_content.rs</code> (with the fake ICAP).</p>
+<h4>Rules</h4>
+<ul class="band">
+<li>Served from the cache when the item's tag still matches and the content is cached, after the scan gate, as <code>serve_cached</code>.</li>
+<li>Otherwise: <code>Graph::item</code>. Deleted or 404: <code>gone</code>, wake the library. 403: <code>denied</code>. 423: <code>locked</code>. <code>malware</code>: <code>flagged</code>, never downloaded. A different QuickXorHash than recorded: the library is woken and this read continues with the new item and records the new tag.</li>
+<li><code>open_download</code> the URL; stream into the content store with SHA-256 and QuickXor together, under the usual <code>READ_WAIT</code>, the per-file limit and four reads at once (<code>SHARE_READS</code>). A broken stream is retried twice (DriveCraft's <code>download</code> tries three times in all). A QuickXor mismatch discards the bytes and answers <code>Failed</code>.</li>
+<li>Then <code>pin_and_record</code>, the scan gate, <code>finish_read</code>, as share and S3 do. <code>content_sha256</code> and <code>read_at</code> are recorded.</li>
+<li>When Graph cannot be reached, <code>cached_while_offline</code> serves the cached copy after its scan.</li>
+<li>The download URL is held only in a local variable for the read; never stored, logged, or sent to a browser.</li>
+</ul>
+<h4>Tests</h4>
+<p><code>first_open_reads_once_then_cache</code>, <code>sha256_matches_bytes</code>, <code>quickxor_mismatch_is_refused_and_not_cached</code>, <code>cut_stream_is_retried</code>, <code>gone_forbidden_locked_flagged_are_remembered</code>, <code>held_by_scanner_answers_423</code>, <code>offline_serves_cached_copy</code>, <code>no_quota_used</code>, <code>download_url_never_logged</code>, <code>changed_item_wakes_library</code>.</p>
+<p>Commit: "SharePoint: files read on first open, checked, scanned and cached".</p>
+</div>
+
+<div class="task">
+<h3>Task 9: pages</h3>
+<p><b>Files.</b> Modify <code>web/sharing.js</code> (a Microsoft 365 part of Sharing settings), the new-library dialog and the library source panel scripts, and their tests.</p>
+<ul class="band">
+<li><b>Microsoft 365 settings.</b> Tenants: name, address, client id, a write-only secret field with "set on" and "expires", and "Replace". Approved libraries: banded list with name, site and connected libraries; "Approve a library" takes an address; "Check" tries again. When a library is not granted, show the Graph Explorer request with the site id and client id filled in, and a "Copy" button, and one sentence on what it does.</li>
+<li><b>Setup help.</b> A short numbered list: create the app registration (single tenant), add the application permission <code>Sites.Selected</code>, grant admin consent, make a client secret, grant the site with the request shown. A warning that a list-level grant breaks the library's inheritance.</li>
+<li><b>Connect.</b> "SharePoint library" beside GitHub, file share and S3: pick an approved library, an optional folder, a name. The sentence: "Everyone you give access to this library in ShareCraft can read its files, whatever SharePoint allows them. Folders with their own SharePoint permissions are left out."</li>
+<li><b>Source panel.</b> State, last check, next check, hidden counts by reason in plain words, "Update now", poll time, and for administrators "Show folders that have their own SharePoint permissions". A file shows "Checked out in SharePoint by …" and "Open in SharePoint" where known.</li>
+<li>375 px and dark mode pass. Long lists are banded.</li>
+</ul>
+<p>Commit: "SharePoint: settings, connect and source pages".</p>
+</div>
+
+<div class="task">
+<h3>Task 10: whole-branch review and one fix wave</h3>
+<ul class="band">
+<li>A reviewer reads the whole diff against the design, with these in focus: no path from a secret, token, download URL or delta link to a log, event or answer; the host checks in <code>open_download</code> and <code>trusted_link</code>; the shared planner change and the other sources' suites; nothing applied before a delta link; the per-tenant pacer really shared; the <code>show_restricted</code> default; and no <code>unwrap</code> left from the port.</li>
+<li>One fix wave, then a push for CI with the owner's yes.</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 11 (controller): real check on the owner's tenant</h3>
+<p>Run with the owner. He creates and enters everything secret; nothing secret is typed into chat.</p>
+<ol class="band">
+<li>The owner makes the test site and library (design section 14), the app registration with <code>Sites.Selected</code> and admin consent, a client secret, and the site grant in Graph Explorer.</li>
+<li>In ShareCraft on the owner's PC: add the tenant (the owner types the secret), approve the library, connect it.</li>
+<li>Check: the tree matches the library; the hidden counts match the OneNote notebook, the restricted folder and the large file; Graph marks the restricted folder under <code>Sites.Selected</code> (or not: record which).</li>
+<li>Open five files; compare each SHA-256 with a copy downloaded from SharePoint in the browser. The data folder grows only by what was opened.</li>
+<li>In SharePoint: rename a file, rename a folder, move a file, delete a file, edit a file. Within the poll time ShareCraft shows each, and a share link made before the rename still opens the file.</li>
+<li>Check out a file in SharePoint; ShareCraft shows who has it and serves the published version.</li>
+<li>Remove the site grant; the library shows the plain refusal and keeps its items. Restore it; "Update now" recovers.</li>
+<li>Record the request count of an unchanged poll, and whether any 429 was seen.</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 12: the records</h3>
+<ul class="band">
+<li>BUILDING.html: a new section "Libraries that show a SharePoint library": what was built, routes, migration 0030, the item table, identity by remote id, the hidden reasons, what was checked live and what was not.</li>
+<li>scope.html: D78 to D86 as the owner accepted them, the SC-27 entry updated with SharePoint, a version note.</li>
+<li>sequencing.html: the SC-27 order note updated (SharePoint as phase A5 and where Azure Blob now sits), a version note.</li>
+<li>Commit: "Records: SharePoint surfacing Phase 1".</li>
+</ul>
+</div>
+
+<h2>Things I did not verify</h2>
+<ul class="band">
+<li><b>SecretStore's final shape.</b> The interfaces here follow the share-logins plan's Task 1 and 2 cards, not merged code.</li>
+<li><b><code>plan_with_repairs</code> callers.</b> I read the function and its matching rules, not every caller that applies a plan. Task 5 must find how folder moves are applied, since today "a folder is never moved".</li>
+<li><b>The server's name rules</b> for SharePoint names were assumed to be the share's; not traced.</li>
+<li><b>Selected scopes for delta and for the <code>shared</code> facet</b> are from Microsoft's documentation and DriveCraft's open questions, not from a call.</li>
+<li><b>Delta's page size</b> (about 200) is from experience, not checked; nothing depends on it.</li>
+<li><b><code>publication.checkedOutBy</code></b> on a driveItem in delta: DriveCraft reads it from list items (<code>checked_out</code>), not from delta. If delta does not carry it, Task 6 falls back to DriveCraft's <code>checked_out</code> query once per sync.</li>
+<li><b>The route count guard</b> and other branches adding routes will conflict on that line.</li>
+</ul>
+</main>
+</body>
+</html>

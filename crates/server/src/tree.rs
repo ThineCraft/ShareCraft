@@ -1106,6 +1106,8 @@ pub(crate) struct ExternalNodeCreate {
     /// The entry's own change tag; None builds it from size and mtime_ns.
     pub tag: Option<String>,
     pub editor: Option<Editor>,
+    /// The identity the store gives the item, recorded with it.
+    pub remote_id: Option<String>,
 }
 
 /// The node ids Git holds at the start of a share apply, after any pending tree repair. A
@@ -1240,6 +1242,7 @@ pub(crate) async fn create_external_nodes(
                 size: create.size,
                 mtime_ns: create.mtime_ns,
                 tag: create.tag.clone(),
+                remote_id: create.remote_id.clone(),
             });
         } else {
             events.push(created_event(actor.id, &record));
@@ -1249,6 +1252,7 @@ pub(crate) async fn create_external_nodes(
                 repository_path: create.repository_path.clone(),
                 blob_sha: None,
                 size: i64::try_from(create.size).unwrap_or(i64::MAX),
+                remote_id: create.remote_id.clone(),
             });
         }
         made.insert(create.id, record.clone());

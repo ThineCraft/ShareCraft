@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint setup by sign-in design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.08rem;margin:0 0 8px}h4{font-size:.98rem;margin:14px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px 12px;overflow-x:auto;font:13px/1.5 Consolas,Menlo,monospace;margin:0 0 12px}
+pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
+.task{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:14px 16px 6px;margin:20px 0}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+.small{font-size:.9rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>SharePoint setup by one admin sign-in: design</h1>
+<p class="sub">Design, 27 November 2026. Branch <code>sharepoint-surfacing</code> in <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, written at 22ab1c1. It builds on the Phase 1 design (<a href="2026-11-27-sharepoint-surfacing-design.html">2026-11-27-sharepoint-surfacing-design.html</a>, D78 to D86). The owner approved the design summary on 27 November 2026 ("Approved, write it up, build it"). This document settles its details as D87 to D101. Nothing here is built. No live Microsoft call was made. The Microsoft facts were read from Microsoft Learn on 27 November 2026 and are linked where they are used.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> Today an administrator must create the app registration, its permission, its consent, its secret and every site grant by hand in Microsoft Entra and Graph Explorer, then copy the ids and the secret into ShareCraft. With this feature the administrator clicks "Set up with Microsoft" in Sharing settings, types a short code at microsoft.com/devicelogin and signs in once. With that sign-in ShareCraft makes the same app registration the manual steps make (single tenant, <code>Sites.Selected</code> application permission only), grants its admin consent, adds a client secret, stores the secret through the <code>SecretStore</code>, and fills in the connection. The administrator's tokens live in memory for the few minutes this takes and are then dropped. There is no refresh token. The same quick sign-in grants a site ("Grant access") and renews the secret ("Renew secret"). ShareCraft itself still reads SharePoint only as its own app with <code>Sites.Selected</code>, exactly as D79 says. The manual path stays for tenants that block device-code sign-in and for administrators who prefer it.</p>
+</div>
+
+<h2>Contents</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Section</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Intent, goals and non-goals</td></tr>
+<tr><td>2</td><td>Decisions at a glance, D87 to D101</td></tr>
+<tr><td>3</td><td>Approaches</td></tr>
+<tr><td>4</td><td>Microsoft facts this design rests on (verified on Microsoft Learn)</td></tr>
+<tr><td>5</td><td>The setup app and its configuration</td></tr>
+<tr><td>6</td><td>The device-code sign-in</td></tr>
+<tr><td>7</td><td>Set up: the Graph calls in order</td></tr>
+<tr><td>8</td><td>Idempotency and partial failure</td></tr>
+<tr><td>9</td><td>Propagation delay</td></tr>
+<tr><td>10</td><td>Grant access to a site</td></tr>
+<tr><td>11</td><td>Renew the secret</td></tr>
+<tr><td>12</td><td>The manual path stays</td></tr>
+<tr><td>13</td><td>Who may do this, audit and logging</td></tr>
+<tr><td>14</td><td>Several front ends</td></tr>
+<tr><td>15</td><td>Records and routes</td></tr>
+<tr><td>16</td><td>The settings section, state by state</td></tr>
+<tr><td>17</td><td>Testing, and the owner's real check</td></tr>
+<tr><td>18</td><td>Where it sits in the order</td></tr>
+<tr><td>19</td><td>Left to the builder</td></tr>
+<tr><td>20</td><td>Risks and things not verified</td></tr>
+</tbody>
+</table></div>
+
+<h2>1. Intent, goals and non-goals</h2>
+<p>The manual setup has nine steps across two Microsoft sites and ShareCraft, with three ids and one secret copied by hand. Each copy is a chance for a mistake. The secret also passes through the administrator's clipboard. This feature removes the copying. It does not change how ShareCraft reads SharePoint.</p>
+<h4>Goals</h4>
+<ul class="band">
+<li>One sign-in sets up a Microsoft 365 connection: app registration, service principal, <code>Sites.Selected</code> consent, client secret, and the connection row.</li>
+<li>Optionally, the same sign-in also grants the first site and approves its library.</li>
+<li>"Grant access" grants a further site with a quick sign-in, instead of a request to paste into Graph Explorer.</li>
+<li>"Renew secret" replaces the client secret with no gap and no copying.</li>
+<li>The administrator's tokens are never stored. There is no refresh token.</li>
+<li>Every secret goes through <code>SecretStore</code> <code>put</code>, <code>get</code> and <code>forget</code>. Nothing secret is built into the executable.</li>
+<li>Safe to repeat. A run that fails half way can be run again and finishes the job without making a second app.</li>
+<li>Testable end to end against the fake Graph, with no live Microsoft call.</li>
+</ul>
+<h4>Non-goals</h4>
+<ul class="band">
+<li>No change to how ShareCraft reads SharePoint (D79): app-only, <code>Sites.Selected</code>, <code>read</code> role per site.</li>
+<li>No list-level grants from the sign-in. The knowing choice of decision 3 of the Phase 1 design stays manual.</li>
+<li>No automatic secret renewal without a person. That would need a stored token or a wider app permission (section 11).</li>
+<li>No deletion of the app in Microsoft when a connection is removed (D100).</li>
+<li>No certificate credentials. D80 still says a client secret in Phase 1.</li>
+<li>No national clouds, as Phase 1.</li>
+</ul>
+<h4>Anti-goals (a failure even if it works)</h4>
+<ul class="band">
+<li>An administrator's access token, ID token, device code or the client secret in a log, an event, an error, an API answer, the database or a backup.</li>
+<li>A refresh token for the administrator, anywhere.</li>
+<li>ShareCraft adopting or changing an app registration it did not make.</li>
+<li>Two app registrations made for one connection because a step was retried.</li>
+<li>A secret that exists in Microsoft but not in ShareCraft, with nobody told.</li>
+</ul>
+
+<h2>2. Decisions at a glance</h2>
+<p>Numbered from D87, after the Phase 1 design's D86. They follow from the summary the owner approved. They go into scope.html with the Phase 1 decisions in that plan's Task 12.</p>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Point</th><th>Decision</th><th>Alternatives not taken</th></tr></thead>
+<tbody>
+<tr><td>D87</td><td>Approach</td><td>The sign-in does the setup (approach A). The manual steps stay as the fallback (approach C kept). ShareCraft never reads SharePoint as a person.</td><td>B: read as the signed-in person, like DriveCraft. C alone: manual only.</td></tr>
+<tr><td>D88</td><td>The setup app</td><td>ThineCraft registers one multi-tenant public client app, "ShareCraft Setup", in its own tenant. No secret. Public client flows allowed. Used only for this sign-in. Its client id is the setting <code>SHARECRAFT_GRAPH_SETUP_CLIENT_ID</code>, with a built-in default. It is not a secret. With no client id, the button is hidden.</td><td>The customer registers the setup app too (back to manual). A ThineCraft confidential app with a secret (a ThineCraft secret in every install, refused by the owner's rule).</td></tr>
+<tr><td>D89</td><td>Delegated scopes</td><td>Each sign-in asks only for what its job needs. Set up: <code>openid</code>, <code>Application.ReadWrite.All</code>, <code>AppRoleAssignment.ReadWrite.All</code>. Grant access: <code>openid</code>, <code>Sites.FullControl.All</code>. Renew: <code>openid</code>, <code>Application.ReadWrite.All</code>. Set up with a first library asks for all three. Never <code>offline_access</code>. The administrator consents for the organisation the first time a scope is asked.</td><td>One sign-in asking for all three every time (wider tokens than needed). <code>AppRegistration.Create</code> (narrower for creating, but the service principal and secret still need <code>Application.ReadWrite.All</code>). <code>Directory.ReadWrite.All</code> (wider).</td></tr>
+<tr><td>D90</td><td>The administrator's tokens</td><td>Held in memory, in the one run that asked for them, and dropped when it ends. The access token is never parsed. The tenant id and the account name come from the ID token. Debug output hides them. No token file, no database row, no refresh token. Device-code code is ported from DriveCraft <code>src/auth.rs</code>.</td><td>Keep a refresh token for later renewals (a stored admin credential, refused). Parse the access token for <code>tid</code> (Microsoft says not to).</td></tr>
+<tr><td>D91</td><td>Which organisation</td><td>The sign-in uses <code>organizations</code>. The administrator types the SharePoint address first. ShareCraft finds its tenant id before the sign-in and refuses a sign-in whose <code>tid</code> differs.</td><td>Use the tenant id as the authority (stricter, but not what was approved). Take the host from <code>GET /sites/root</code> (needs a site scope at setup).</td></tr>
+<tr><td>D92</td><td>Finding the app again</td><td>The app is made by upsert on <code>uniqueName</code> <code>sharecraft-&lt;connection id&gt;</code>. A repeat finds the same app. ShareCraft never adopts an app it did not make, even one named "ShareCraft". The connection row keeps the application object id, the appId, the service principal id and the secret's key id.</td><td>Plain <code>POST /applications</code> and a search by display name or tag (can match the wrong app, and two retries can make two apps).</td></tr>
+<tr><td>D93</td><td>Order and partial failure</td><td>Steps run in a fixed order. Each Microsoft id is saved in the run's row as soon as it is known. The secret is made last and stored at once. If storing fails, the secret is removed in Microsoft while the token is still held. The connection is saved before the app-only check. "Continue setup" resumes.</td><td>Undo everything on failure (needs the token for longer and can fail too). Save the connection only after every check (a secret could exist with no record).</td></tr>
+<tr><td>D94</td><td>Secret lifetime</td><td>12 months. If the organisation's app policy refuses that, 6 months once. The end date is taken from Microsoft's answer. The secret's name is "ShareCraft &lt;public host&gt; &lt;date&gt;".</td><td>Microsoft's default of 2 years (longer exposure). 24 months fixed (refused by many policies).</td></tr>
+<tr><td>D95</td><td>Propagation</td><td>Bounded waits with plain progress messages: up to 60 seconds for a new object to be found, up to 5 minutes for the new secret to sign in, up to 5 minutes for a new site grant to take effect. A connection still waiting after that is saved as "waiting for Microsoft", with "Check again".</td><td>Fail at once (most first runs would fail). Wait without a bound.</td></tr>
+<tr><td>D96</td><td>Grant access</td><td>When a library is refused, "Grant access" runs a quick sign-in, finds the site, checks whether ShareCraft's app already has a grant, and if not makes one with role <code>read</code>. Then it approves the library. The Graph Explorer request stays under "Or do it by hand".</td><td>Ask for <code>Sites.FullControl.All</code> at setup and grant every later site with no sign-in (a stored token, refused).</td></tr>
+<tr><td>D97</td><td>Renew secret</td><td>Sign in, add a new secret, store it, prove it signs in, commit it to the connection, then remove the old secret, but only one ShareCraft made. If the new one never works, it is removed and the old one stays.</td><td>Let the app renew itself with <code>Application.ReadWrite.OwnedBy</code> (a second Graph permission on the customer's app). Remove the old secret first (a gap).</td></tr>
+<tr><td>D98</td><td>Several front ends</td><td>The run's state is a database row, so any front end can show it and cancel it. The device code and tokens stay in the memory of the front end that started the run. Other front ends read the secret through the provider. A front end whose token request is refused re-reads the connection row and rebuilds its client.</td><td>Sticky sessions at the proxy. The run's state in memory only.</td></tr>
+<tr><td>D99</td><td>Who, audit, logs</td><td>ShareCraft administrators only. One run at a time per ShareCraft. Each step is an event. Logs and events never hold a token, a code, a secret or Microsoft's error text.</td><td>Site managers may grant their own sites (they cannot sign in as SharePoint administrators anyway).</td></tr>
+<tr><td>D100</td><td>Removing a connection</td><td>Removes it from ShareCraft only, as today. The page says the app stays in Microsoft Entra and names it.</td><td>Delete the app with a sign-in (a destructive act on the customer's directory; later if asked).</td></tr>
+<tr><td>D101</td><td>Testing</td><td>The fake Graph serves the device-code endpoints and the directory and site-permission calls, with replication and propagation lag on command. No live Microsoft call in any test. One real check on the owner's tenant.</td><td>Record and replay real Microsoft answers (would hold real ids, and goes stale).</td></tr>
+</tbody>
+</table></div>
+
+<h2>3. Approaches</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>What it is</th><th>For</th><th>Against</th><th>Verdict</th></tr></thead>
+<tbody>
+<tr><td>A. The sign-in does the setup</td><td>An administrator signs in once with a device code. With that short-lived delegated token, ShareCraft makes the customer's own single-tenant app, consents <code>Sites.Selected</code>, adds a secret and grants sites. Then it drops the token and reads as the app.</td><td>No copying of ids or secrets. The result is the same app the manual steps make, owned by the customer and revocable by them alone (decision 7 of Phase 1 stands). Least privilege at run time is unchanged.</td><td>Needs a ThineCraft setup app that each tenant consents to once. Until publisher verification, the consent screen says "unverified". Conditional Access can block device-code sign-in. The administrator needs strong Entra roles for one sign-in.</td><td><b>Chosen</b> (D87).</td></tr>
+<tr><td>B. Read as the signed-in person, like DriveCraft</td><td>Keep the administrator's refresh token and read SharePoint as that person.</td><td>Already written in DriveCraft. Never exceeds that person's access.</td><td>Tied to one person: the library breaks when they leave, change password or meet a new Conditional Access rule. ShareCraft would act as one person for everyone. It reverses Phase 1 decision 2 (client secret, app-only) and decision 3 (site grant with <code>Sites.Selected</code>), and it stores a person's credential.</td><td>Rejected.</td></tr>
+<tr><td>C. Manual steps only</td><td>Today's path: Entra admin center, Graph Explorer, copy into ShareCraft.</td><td>Works where device-code sign-in is blocked. Needs no ThineCraft app. Some administrators prefer it.</td><td>Nine steps, three ids and a secret copied by hand.</td><td>Kept as the fallback (section 12).</td></tr>
+</tbody>
+</table></div>
+
+<h2>4. Microsoft facts this design rests on</h2>
+<p>Read from Microsoft Learn on 27 November 2026. None was tried.</p>
+<h4>Ids</h4>
+<div class="scroll"><table>
+<thead><tr><th>What</th><th>Value</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>Microsoft Graph, its appId (the resource in <code>requiredResourceAccess</code>, and the key to find its service principal)</td><td><code>00000003-0000-0000-c000-000000000000</code></td><td><a href="https://learn.microsoft.com/en-us/graph/permissions-reference">Permissions reference</a> (its query for Graph's service principal)</td></tr>
+<tr><td><code>Sites.Selected</code>, application permission (app role) id</td><td><code>883ea226-0bf2-4a8f-9f9d-92c9162a727d</code></td><td><a href="https://learn.microsoft.com/en-us/graph/permissions-reference">Permissions reference</a></td></tr>
+<tr><td><code>Application.ReadWrite.All</code>, delegated id (admin consent required)</td><td><code>bdfbf15f-ee85-4955-8675-146e8e5296b5</code></td><td>same</td></tr>
+<tr><td><code>AppRoleAssignment.ReadWrite.All</code>, delegated id (admin consent required)</td><td><code>84bccea3-f856-4a8a-967b-dbe0a3d53a64</code></td><td>same</td></tr>
+<tr><td><code>Sites.FullControl.All</code>, delegated id (admin consent required)</td><td><code>5a54b8b3-347c-476d-8f8e-42d5c7424d29</code></td><td>same</td></tr>
+</tbody>
+</table></div>
+<p class="small">ShareCraft also checks the <code>Sites.Selected</code> role id against Graph's service principal in the tenant (<code>appRoles</code> where <code>value</code> is <code>Sites.Selected</code>) before it uses it, and stops if they differ (section 7, step 4).</p>
+
+<h4>What each step needs</h4>
+<div class="scroll"><table>
+<thead><tr><th>Step</th><th>Least delegated permission</th><th>Entra roles Microsoft lists for the delegated call</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>Create the app (upsert by <code>uniqueName</code>)</td><td><code>Application.ReadWrite.All</code> (<code>AppRegistration.Create</code> is least for plain <code>POST /applications</code>, not for upsert)</td><td>Default users unless restricted; Application Developer; Cloud Application Administrator; Application Administrator; and others</td><td><a href="https://learn.microsoft.com/en-us/graph/api/application-upsert?view=graph-rest-1.0">Upsert application</a>, <a href="https://learn.microsoft.com/en-us/graph/api/application-post-applications?view=graph-rest-1.0">Create application</a></td></tr>
+<tr><td>Create the service principal</td><td><code>Application.ReadWrite.All</code></td><td>Application Administrator or Cloud Application Administrator (for a single-tenant app, also its owner with Application Developer)</td><td><a href="https://learn.microsoft.com/en-us/graph/api/serviceprincipal-post-serviceprincipals?view=graph-rest-1.0">Create servicePrincipal</a></td></tr>
+<tr><td>Add or remove a secret</td><td><code>Application.ReadWrite.All</code></td><td>Cloud Application Administrator; Application Administrator; owners of the app</td><td><a href="https://learn.microsoft.com/en-us/graph/api/application-addpassword?view=graph-rest-1.0">addPassword</a>, <a href="https://learn.microsoft.com/en-us/graph/api/application-removepassword?view=graph-rest-1.0">removePassword</a></td></tr>
+<tr><td>Grant <code>Sites.Selected</code> (an app role assignment on Graph)</td><td><code>AppRoleAssignment.ReadWrite.All</code> and <code>Application.Read.All</code> (the second is inside <code>Application.ReadWrite.All</code>)</td><td><b>Privileged Role Administrator</b> is the least role for Microsoft Graph app roles. Cloud Application Administrator and Application Administrator cannot grant Graph application permissions.</td><td><a href="https://learn.microsoft.com/en-us/graph/api/serviceprincipal-post-approleassignedto?view=graph-rest-1.0">Grant an appRoleAssignment</a>, <a href="https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/grant-admin-consent">Grant tenant-wide admin consent</a></td></tr>
+<tr><td>Consent to the setup app's delegated scopes for the organisation</td><td>-</td><td>Privileged Role Administrator; or Cloud Application Administrator or Application Administrator (allowed for delegated permissions; only Graph application permissions are excluded)</td><td><a href="https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/grant-admin-consent">Grant tenant-wide admin consent</a></td></tr>
+<tr><td>Grant the app a site (<code>POST /sites/{id}/permissions</code>)</td><td><code>Sites.FullControl.All</code> (nothing narrower)</td><td>An administrator role "such as SharePoint Administrator or higher", <b>and the person must be a member of the target site</b></td><td><a href="https://learn.microsoft.com/en-us/graph/api/site-post-permissions?view=graph-rest-1.0">Create permission (site)</a></td></tr>
+</tbody>
+</table></div>
+<p><b>What this means for the person who signs in.</b> A Global Administrator can do every step. Without Global Administrator, setup needs Privileged Role Administrator together with Cloud Application Administrator (or Application Administrator). Grant access needs SharePoint Administrator and membership of the site. Renew needs Cloud Application Administrator or Application Administrator. The page says this before the sign-in starts (section 16).</p>
+<p><b>Narrower scopes, checked.</b> <code>AppRegistration.Create</code> only creates an application. The service principal, the secret and the upsert all need <code>Application.ReadWrite.All</code>, so it saves nothing. <code>Application.ReadWrite.OwnedBy</code> is an application permission only; it has no delegated form. The app role assignment cannot avoid <code>AppRoleAssignment.ReadWrite.All</code> except by sending the administrator to Microsoft's <code>/adminconsent</code> page in a browser, which needs a redirect address on the customer's app and a second browser step; that is rejected for this feature. Site grants have no permission below <code>Sites.FullControl.All</code>. So D89's three scopes are the least that work.</p>
+
+<h4>Device-code facts</h4>
+<ul class="band">
+<li><code>POST https://login.microsoftonline.com/{tenant}/oauth2/v2.0/devicecode</code> with <code>client_id</code> and <code>scope</code>. The answer has <code>device_code</code>, <code>user_code</code>, <code>verification_uri</code>, <code>expires_in</code> (900 seconds by default), <code>interval</code> and <code>message</code>.</li>
+<li>Poll <code>POST .../oauth2/v2.0/token</code> with <code>grant_type=urn:ietf:params:oauth:grant-type:device_code</code>, <code>client_id</code> and <code>device_code</code>, no sooner than <code>interval</code> seconds apart.</li>
+<li>Errors while polling: <code>authorization_pending</code> (keep polling), <code>authorization_declined</code> (stop), <code>bad_verification_code</code> (stop), <code>expired_token</code> (stop). DriveCraft also handles <code>slow_down</code> (add 5 seconds), from RFC 8628.</li>
+<li>An <code>id_token</code> comes back when <code>openid</code> is asked. A refresh token comes back only when <code>offline_access</code> is asked.</li>
+<li>Microsoft says not to read or validate tokens for APIs one does not own. ShareCraft reads only the ID token, which is issued to the setup app.</li>
+</ul>
+<p class="small">Source: <a href="https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code">OAuth 2.0 device authorization grant</a>.</p>
+
+<h2>5. The setup app and its configuration</h2>
+<h4>What ThineCraft registers, once, in its own tenant</h4>
+<ul class="band">
+<li>Name "ShareCraft Setup". Supported accounts: any organisation's directory (<code>AzureADMultipleOrgs</code>).</li>
+<li>"Allow public client flows": yes (<code>isFallbackPublicClient</code> true). No redirect address. No secret, no certificate.</li>
+<li>Requested Microsoft Graph delegated permissions: <code>openid</code>, <code>Application.ReadWrite.All</code>, <code>AppRoleAssignment.ReadWrite.All</code>, <code>Sites.FullControl.All</code>. No application permissions.</li>
+<li>Publisher domain, logo, privacy statement and terms addresses on thinecraft.io, so the consent screen is as clear as it can be.</li>
+<li>Until publisher verification is done, Microsoft's consent screen marks it "unverified". Administrators can still consent. Publisher verification is an owner task (section 19).</li>
+</ul>
+<p>This is a ThineCraft owner action in the Entra admin center, not code. It has no secret, so nothing about it needs protecting. If it is deleted, existing connections keep working; only the sign-in buttons stop.</p>
+<h4>The setting</h4>
+<div class="scroll"><table>
+<thead><tr><th>Setting</th><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>SHARECRAFT_GRAPH_SETUP_CLIENT_ID</code></td><td>unset</td><td>Use the built-in default, <code>DEFAULT_SETUP_CLIENT_ID</code> in <code>config.rs</code>. Its value is to be filled in when ThineCraft registers the app. Until then the constant is <code>None</code> and the buttons are hidden.</td></tr>
+<tr><td></td><td>a GUID</td><td>Use this client id (a customer's own setup app, or a test app).</td></tr>
+<tr><td></td><td><code>off</code> or empty</td><td>No sign-in. Only the manual path shows.</td></tr>
+<tr><td></td><td>anything else</td><td>Startup fails with "SHARECRAFT_GRAPH_SETUP_CLIENT_ID is not an application id: give a GUID like 00000000-0000-0000-0000-000000000000, or off." The value is not repeated.</td></tr>
+</tbody>
+</table></div>
+<p>The client id is not a secret: it is visible to anyone who signs in. It is stored in <code>Config</code> as <code>graph_setup_client: Option&lt;String&gt;</code>. Test bases stay loopback-only: the device-code and token requests go to <code>SHARECRAFT_GRAPH_LOGIN</code>, the directory and site calls to <code>SHARECRAFT_GRAPH_BASE</code>, and both are refused in production mode, as now. With loopback bases the <code>verification_uri</code> may be <code>http://127.0.0.1:&lt;port&gt;/...</code>; otherwise it must be <code>https://</code> on <code>microsoft.com</code> or <code>login.microsoft.com</code>, or the run fails before the code is shown.</p>
+
+<h2>6. The device-code sign-in</h2>
+<p>A new module <code>crates/server/src/graph_signin.rs</code>, first line <code>// Ported from DriveCraft src/auth.rs at 60d012d (MIT, ThineCraft)</code>. It takes <code>login_device_code</code>, <code>DeviceCodeResponse</code>, <code>TokenResponse</code> and <code>token_request</code>, and changes them as follows.</p>
+<ul class="band">
+<li><b>No storage.</b> DriveCraft's <code>remember</code>, <code>save_tokens</code> and DPAPI are not ported. The result is an <code>AdminTokens</code> value held by the run. Its <code>Debug</code> shows <code>[hidden]</code>. It is dropped when the run ends; the strings are cleared on drop.</li>
+<li><b>The server's client.</b> <code>graph::http_client()</code> (native TLS, no redirects, no proxy), not DriveCraft's <code>net.rs</code>. Form bodies with <code>graph_auth::form</code>.</li>
+<li><b>Authority.</b> <code>{login base}/organizations/oauth2/v2.0/</code>. DriveCraft's <code>DEFAULT_TENANT</code> of <code>organizations</code> (as in <code>home.rs</code> <code>save_app</code>) is kept as the constant.</li>
+<li><b>Scopes.</b> Full names, <code>https://graph.microsoft.com/Application.ReadWrite.All</code> and so on, plus <code>openid</code>. Never <code>offline_access</code>. A token answer that carries a <code>refresh_token</code> anyway has it dropped at once and unread.</li>
+<li><b>Interval.</b> The answer's <code>interval</code>, at least 5 seconds (DriveCraft allows 1; Microsoft says "at least interval"). <code>slow_down</code> adds 5 seconds. A test hook lowers the floor, as <code>set_retries_for_tests</code> does.</li>
+<li><b>Expiry.</b> The answer's <code>expires_in</code>, capped at 900 seconds. Past it, the run ends as <code>expired</code> without another poll.</li>
+<li><b>Cancel.</b> Before each poll the run reads its row. If the row says <code>cancelled</code>, it stops and drops the device code. Microsoft lets the code lapse by itself. A cancelled run makes no further call.</li>
+<li><b>Errors.</b> Read <code>error</code> and the numeric <code>error_codes</code> only. <code>error_description</code> is never kept, logged or shown.</li>
+<li><b>After success.</b> Decode the ID token's middle part (base64url JSON, no signature check: it came straight from the token endpoint over TLS). Take <code>tid</code> and <code>preferred_username</code>. Check <code>tid</code> against the tenant id found from the address (D91). Then drop the ID token.</li>
+</ul>
+<h4>What the administrator is told</h4>
+<div class="scroll"><table>
+<thead><tr><th>Case</th><th>How it is known</th><th>Sentence</th></tr></thead>
+<tbody>
+<tr><td>Waiting</td><td><code>authorization_pending</code></td><td>"Open microsoft.com/devicelogin, enter the code ABCD-EFGH and sign in as an administrator of contoso. The code works for 14 more minutes."</td></tr>
+<tr><td>Declined</td><td><code>authorization_declined</code></td><td>"The sign-in was declined. Nothing was changed in Microsoft 365."</td></tr>
+<tr><td>Expired</td><td><code>expired_token</code>, or the run's own deadline</td><td>"The code ran out before the sign-in finished. Nothing was changed. Choose Set up with Microsoft to get a new code."</td></tr>
+<tr><td>Blocked by Conditional Access</td><td>an <code>error_codes</code> value in 53000 to 53004</td><td>"Your organisation's Conditional Access rules do not allow this kind of sign-in. Set ShareCraft up by hand instead, with the steps below." The manual steps open.</td></tr>
+<tr><td>Not an administrator (consent)</td><td><code>error_codes</code> 65001 or 90094</td><td>"An administrator has to agree to ShareCraft Setup for your organisation first. Sign in with a Global Administrator, a Privileged Role Administrator or a Cloud Application Administrator."</td></tr>
+<tr><td>Not an administrator (a step)</td><td>Graph answers 403 to a step (section 7)</td><td>"Microsoft 365 did not let this account {do the step}. {The roles that step needs.} Nothing more was changed." For example: "Microsoft 365 did not let this account give the app its permission. That needs a Global Administrator or a Privileged Role Administrator."</td></tr>
+<tr><td>Unverified app blocked by the tenant</td><td><code>error_codes</code> 90095, or an <code>access_denied</code> that names consent policy</td><td>"Your organisation does not allow consent to ShareCraft Setup, because its publisher is not verified yet. Ask a Global Administrator to allow it, or set ShareCraft up by hand."</td></tr>
+<tr><td>Setup app missing</td><td><code>error_codes</code> 700016</td><td>"Microsoft could not find the ShareCraft Setup app. Set ShareCraft up by hand, and tell whoever runs this ShareCraft."</td></tr>
+<tr><td>Wrong organisation</td><td><code>tid</code> differs from the address's tenant</td><td>"You signed in to a different organisation from contoso.sharepoint.com. Sign in with an account of that organisation. Nothing was changed."</td></tr>
+<tr><td>Personal account</td><td><code>error_codes</code> that refuse a consumer account</td><td>"That is a personal Microsoft account. Sign in with a work or school account of contoso."</td></tr>
+<tr><td>Cancelled</td><td>the row</td><td>"Cancelled. Nothing more was changed."</td></tr>
+<tr><td>Anything else</td><td>-</td><td>"Microsoft's sign-in service did not complete the sign-in. Nothing was changed. Try again, or set ShareCraft up by hand."</td></tr>
+</tbody>
+</table></div>
+<p class="small">The AADSTS numbers come from general Microsoft knowledge, not from a page read for this design. The real check must confirm at least the Conditional Access and consent ones (section 17). A number not in the table falls to "Anything else", which is still a plain sentence.</p>
+
+<h2>7. Set up: the Graph calls in order</h2>
+<p>Before the sign-in: the person is a ShareCraft administrator; the setup client id is set; no other run is active; the address reads as a SharePoint host (<code>read_address</code>); no connection has that host; and <code>sharepoint_tenant</code> finds its tenant id. Any of these failing answers at once, with no code shown. The run row is written with a new connection id (or the one of the run being continued, section 8).</p>
+<p>After the sign-in, with the delegated token, against <code>https://graph.microsoft.com/v1.0</code>. Each call uses the ported <code>send</code> and <code>backoff</code> rules for 429, 503 and 5xx. Every answer's text is read only for the fields named, never kept.</p>
+
+<div class="task">
+<h3>Step 1. Graph's service principal in this tenant</h3>
+<pre><code>GET /servicePrincipals(appId='00000003-0000-0000-c000-000000000000')?$select=id,appRoles</code></pre>
+<p>Keep <code>id</code> as <code>graphSp</code>. Find the app role whose <code>value</code> is <code>Sites.Selected</code> and whose <code>allowedMemberTypes</code> has <code>Application</code>. Its id must be <code>883ea226-0bf2-4a8f-9f9d-92c9162a727d</code>; if not, stop with "Microsoft Graph in this organisation does not offer the permission ShareCraft needs." This call also proves the token works before anything is changed.</p>
+</div>
+
+<div class="task">
+<h3>Step 2. The app registration</h3>
+<pre><code>PATCH /applications(uniqueName='sharecraft-{connection id}')
+Prefer: create-if-missing
+Content-Type: application/json
+
+{
+  "displayName": "ShareCraft",
+  "signInAudience": "AzureADMyOrg",
+  "notes": "Made by ShareCraft at https://share.example.com on 2026-11-27 for reading SharePoint libraries. It has only Sites.Selected. Sites are granted one by one.",
+  "tags": ["ShareCraft"],
+  "requiredResourceAccess": [{
+    "resourceAppId": "00000003-0000-0000-c000-000000000000",
+    "resourceAccess": [{ "id": "883ea226-0bf2-4a8f-9f9d-92c9162a727d", "type": "Role" }]
+  }]
+}</code></pre>
+<p>201 means made; 204 means it existed and was set to these values (a repeat). Then:</p>
+<pre><code>GET /applications(uniqueName='sharecraft-{connection id}')?$select=id,appId,passwordCredentials</code></pre>
+<p>Save <code>id</code> (the object id) and <code>appId</code> (the client id) in the run row at once. On 404 right after a 201, retry for up to 60 seconds (section 9). The public address in <code>notes</code> comes from <code>SHARECRAFT_PUBLIC_URL</code>; without one it says "on this PC".</p>
+<p class="small">This upsert is the approved "POST /applications" made safe to repeat. Microsoft says <code>uniqueName</code> is set by the upsert and cannot change afterwards.</p>
+</div>
+
+<div class="task">
+<h3>Step 3. Its service principal</h3>
+<pre><code>GET /servicePrincipals(appId='{appId}')?$select=id</code></pre>
+<p>On 404:</p>
+<pre><code>POST /servicePrincipals
+Content-Type: application/json
+
+{ "appId": "{appId}", "tags": ["ShareCraft"] }</code></pre>
+<p>Save <code>id</code> as <code>appSp</code>. A 400 or 404 that says the app is not found yet is retried for up to 60 seconds. A 409 means it was made meanwhile: read it again.</p>
+</div>
+
+<div class="task">
+<h3>Step 4. Admin consent for Sites.Selected</h3>
+<pre><code>GET /servicePrincipals/{appSp}/appRoleAssignments?$select=id,appRoleId,resourceId</code></pre>
+<p>If one has <code>resourceId</code> <code>graphSp</code> and <code>appRoleId</code> <code>883ea226-…</code>, skip. Otherwise:</p>
+<pre><code>POST /servicePrincipals/{graphSp}/appRoleAssignedTo
+Content-Type: application/json
+
+{
+  "principalId": "{appSp}",
+  "resourceId": "{graphSp}",
+  "appRoleId": "883ea226-0bf2-4a8f-9f9d-92c9162a727d"
+}</code></pre>
+<p>201 with the assignment. Save its <code>id</code>. A 400 or 404 saying the principal does not exist yet is retried for up to 60 seconds. A 403 is "not an administrator" for this step (Privileged Role Administrator or Global Administrator). The assignment is made before the secret, so a refusal here leaves no secret behind.</p>
+</div>
+
+<div class="task">
+<h3>Step 5. The client secret</h3>
+<pre><code>POST /applications/{object id}/addPassword
+Content-Type: application/json
+
+{ "passwordCredential": {
+    "displayName": "ShareCraft share.example.com 2026-11-27",
+    "endDateTime": "2027-11-27T00:00:00Z" } }</code></pre>
+<p>200 with <code>keyId</code>, <code>secretText</code> and <code>endDateTime</code>. At once, before any other await that can fail:</p>
+<ol class="band">
+<li><code>SecretStore::put(db, secretText, secret_context(connection id))</code>.</li>
+<li>If that fails: <code>POST /applications/{object id}/removePassword {"keyId": "{keyId}"}</code>, then end with "The secret store could not be reached, so ShareCraft removed the secret it had just made. Nothing else needs undoing. Try again when the store is back."</li>
+<li>Save <code>keyId</code> and the secret's row id in the run row. The <code>secretText</code> string is cleared.</li>
+</ol>
+<p>A 400 from <code>addPassword</code> is taken as the organisation's app policy refusing the lifetime. Try once more with 6 months. A second 400 ends with "Your organisation's app policy refused a client secret of six months. Set the secret by hand, with the end date your policy allows."</p>
+</div>
+
+<div class="task">
+<h3>Step 6. The connection</h3>
+<p><code>put_graph_tenant</code> with the connection id, name, host, <code>tenant_id</code> (the <code>tid</code>), <code>client_id</code> (<code>appId</code>), the secret's row id, <code>secret_expires</code> (the date of <code>endDateTime</code>), and the new columns <code>app_object_id</code>, <code>app_sp_id</code>, <code>secret_key_id</code>, <code>set_up_by = 'signin'</code> and <code>check_pending = true</code>. Event <code>graph_tenant.saved</code> as today, plus <code>graph_setup.completed</code>.</p>
+</div>
+
+<div class="task">
+<h3>Step 7 (optional). The first library</h3>
+<p>If the administrator gave a library address, do section 10's steps with the same token (the sign-in asked for <code>Sites.FullControl.All</code> too).</p>
+</div>
+
+<div class="task">
+<h3>Step 8. Drop the token, then check as the app</h3>
+<p>The run drops <code>AdminTokens</code>. Then, as ShareCraft's own app, <code>AppTokens::token(force = true)</code> with the new secret, retried as section 9 says. When it works, <code>check_pending</code> is cleared and the run ends <code>done</code>. If a first library was given, <code>approve_library</code>'s logic runs too, with its own wait.</p>
+</div>
+
+<h2>8. Idempotency and partial failure</h2>
+<div class="scroll"><table>
+<thead><tr><th>Case</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td>Set up run twice for the same address, after a success</td><td>Refused before the sign-in: "contoso.sharepoint.com is already connected. Use Renew secret, or remove the connection first."</td></tr>
+<tr><td>The app was made but a later step failed</td><td>The run ends <code>failed</code>, keeping the connection id, object id, appId and service principal id in its row. The page offers "Continue setup". It starts a new sign-in with the same connection id, so step 2's upsert finds the same app, and steps 3 and 4 find what exists and skip it.</td></tr>
+<tr><td>The secret was made but storing it failed</td><td>Removed in Microsoft at once (step 5). If that removal fails too, the run says so and names the secret: "A client secret named 'ShareCraft share.example.com 2026-11-27' was left on the app ShareCraft in Microsoft Entra. Delete it there." Event <code>graph_setup.secret_left</code>, with the name and key id only.</td></tr>
+<tr><td>The secret was stored but the connection row failed to commit</td><td>The secret is forgotten in the store and removed in Microsoft, while the token is still held. Then "Continue setup".</td></tr>
+<tr><td>The front end stops in the middle</td><td>The row stays <code>working</code>. Any reader treats a run older than 30 minutes that is not finished as <code>failed</code> ("The sign-in stopped part way, perhaps because ShareCraft restarted. Choose Continue setup."). The saved ids make it resumable. A secret made but not recorded cannot be removed without a token; the next "Continue setup" lists the app's <code>passwordCredentials</code> and removes any whose display name starts "ShareCraft " and whose key id is not the connection's.</td></tr>
+<tr><td>An app called "ShareCraft" already exists, made by hand</td><td>Not used and not changed. Its <code>uniqueName</code> does not match. A second app called ShareCraft is made. The finished page says "Your organisation already has another app called ShareCraft. ShareCraft did not change it." (found by <code>GET /applications?$filter=displayName eq 'ShareCraft'&amp;$select=id,uniqueName</code>, which the same scope allows).</td></tr>
+<tr><td>The app ShareCraft made was deleted in Entra</td><td>Upsert makes a new one with the same <code>uniqueName</code> only if Microsoft has purged the deleted one; otherwise it answers 409 or 400. Then: "The app ShareCraft made earlier is in Microsoft Entra's deleted items. Restore it there, or remove this connection and set up again."</td></tr>
+<tr><td>Cancelled after step 2 or 3</td><td>The same as a failure: kept ids, "Continue setup".</td></tr>
+<tr><td>Throttled (429, 503)</td><td>The ported rules: wait <code>Retry-After</code> up to 60 seconds, then fail the step with "Microsoft asked ShareCraft to slow down. Choose Continue setup in a minute."</td></tr>
+</tbody>
+</table></div>
+
+<h2>9. Propagation delay</h2>
+<p>Entra ID copies new objects between its servers. For a short time a new app, service principal, secret or role can be unknown to the server that answers. ShareCraft waits, within bounds, and says what it is doing.</p>
+<div class="scroll"><table>
+<thead><tr><th>Wait</th><th>Retried on</th><th>Schedule</th><th>Bound</th><th>What the page says meanwhile</th></tr></thead>
+<tbody>
+<tr><td>New object found (steps 2 to 4)</td><td>404, and 400 that says an object is missing</td><td>2, 4, 8, 15, 15, 15 s</td><td>60 s per step</td><td>"Microsoft is still setting up the app. This usually takes a few seconds."</td></tr>
+<tr><td>New secret signs in (step 8, renewal)</td><td>401 and 400 from the token endpoint (a new secret not known yet)</td><td>5, 10, 20, 30, 30, … s</td><td>5 min</td><td>"Waiting for Microsoft to accept the new secret. This can take a few minutes."</td></tr>
+<tr><td>New site grant takes effect</td><td>403 from <code>GET /drives/{id}/root</code> as the app</td><td>5, 10, 20, 30, 30, … s</td><td>5 min</td><td>"Waiting for SharePoint to let ShareCraft in. This can take a few minutes."</td></tr>
+</tbody>
+</table></div>
+<p>After the bound:</p>
+<ul class="band">
+<li><b>Setup:</b> the connection is already saved with <code>check_pending</code>. The run ends <code>done</code> with "Set up. Microsoft has not yet accepted the new secret. Choose Check again in a few minutes." The "Check again" button on the connection row runs the token check and clears <code>check_pending</code>. Approving a library also clears it when its sign-in works.</li>
+<li><b>Grant access:</b> the grant is made but the library is not approved yet. "Access is granted, but SharePoint has not let ShareCraft in yet. Choose Check in a few minutes." The existing "Check" then approves it.</li>
+<li><b>Renew:</b> section 11. The new secret is removed and the old one kept, because a gap is worse than a delay.</li>
+</ul>
+
+<h2>10. Grant access to a site</h2>
+<p>Shown where today's page shows the Graph Explorer request: when approving a library answers <code>library_not_granted</code>, and when "Check" answers <code>not_granted</code>. The button reads "Grant access". It needs the setup client id, like the other buttons.</p>
+<ol class="band">
+<li>The run starts with purpose <code>grant</code>, the connection and the library address. The sign-in asks for <code>openid</code> and <code>Sites.FullControl.All</code>. The <code>tid</code> must be the connection's tenant id.</li>
+<li>The site, from the address (as <code>site_of_address</code> does today): <code>GET /sites/{host}:/sites/{name}?$select=id</code>, or <code>GET /sites/{host}?$select=id</code> for the root site. A 404 ends with "SharePoint could not find that site."</li>
+<li>An existing grant: <code>GET /sites/{site-id}/permissions</code>. If one has the connection's <code>client_id</code> in <code>grantedToIdentitiesV2</code> (or <code>grantedToIdentities</code>) with role <code>read</code> or higher, skip the next step.</li>
+<li>The grant:
+<pre><code>POST /sites/{site-id}/permissions
+Content-Type: application/json
+
+{ "roles": ["read"],
+  "grantedToIdentities": [{ "application": { "id": "{client-id}", "displayName": "ShareCraft" } }] }</code></pre>
+This is exactly the request the page shows today. A 403 ends with "Microsoft 365 did not let this account grant access to the site. That needs a SharePoint Administrator who is also a member of the site."</li>
+<li>Drop the token. Approve the library as the app (today's <code>approve_library</code> logic), waiting as section 9 says.</li>
+</ol>
+<p>Events <code>graph_site.granted</code> (connection name, site name, role) and then <code>graph_library.approved</code> as today. The fallback stays on the page under "Or grant it by hand in Graph Explorer", with the request, Copy and Check, unchanged.</p>
+
+<h2>11. Renew the secret</h2>
+<p>A "Renew secret" button on each connection row, when the setup client id is set. The 30-day warning sentence changes from "Make a new one in Microsoft Entra and set it here" to "Choose Renew secret, or make a new one in Microsoft Entra and set it here."</p>
+<ol class="band">
+<li>The run starts with purpose <code>renew</code> and the connection. The sign-in asks for <code>openid</code> and <code>Application.ReadWrite.All</code>. The <code>tid</code> must match.</li>
+<li>The app: <code>GET /applications/{app_object_id}?$select=id,appId,passwordCredentials</code>, or for a connection set up by hand, <code>GET /applications(appId='{client_id}')?$select=id,appId,passwordCredentials</code>. The <code>appId</code> must be the connection's <code>client_id</code>.</li>
+<li><code>addPassword</code> as in step 5, with the same lifetime rule. Store it at once through <code>SecretStore::put</code>; on failure, remove it and stop.</li>
+<li>Prove it: <code>AppTokens</code> with the new secret, waiting up to 5 minutes. The token is still held meanwhile. If it never works: <code>removePassword</code> the new key, <code>forget</code> the new secret, keep everything as it was, and say "Microsoft did not accept the new secret within five minutes, so ShareCraft removed it and kept the old one. Try again later."</li>
+<li>Commit: the connection row gets the new secret id, key id and end date in one statement. Then <code>forget</code> the old secret and <code>Graphs::forget</code> the client, as <code>put_tenant</code> does.</li>
+<li>Remove the old secret: <code>POST /applications/{id}/removePassword {"keyId": "{old key id}"}</code>, only when the old key id is the one ShareCraft recorded. For a connection set up by hand there is none: "The new secret is in use. The old secret you made by hand is still in Microsoft Entra. Delete it there when you are ready."</li>
+<li>Drop the token. Events <code>graph_secret.renewed</code> and <code>graph_secret.old_removed</code> (key ids and dates only).</li>
+</ol>
+<p>Why not renew without a person: the app could rotate its own secret with the application permission <code>Application.ReadWrite.OwnedBy</code> if it owned itself. That adds a second Graph permission to every customer's app, beyond <code>Sites.Selected</code>. Not done (D97).</p>
+
+<h2>12. The manual path stays</h2>
+<ul class="band">
+<li>The five setup steps, the warning about list grants, the "Add a connection" form and the Graph Explorer request stay as they are, under "Set it up by hand".</li>
+<li>With no setup client id, the section looks exactly as it does today.</li>
+<li>With one, "Set up with Microsoft" comes first and "Set it up by hand" is a closed disclosure below it. A Conditional Access refusal opens it.</li>
+<li>A connection made by hand can still use "Grant access" and "Renew secret" (the app is found by its <code>appId</code>). Its <code>set_up_by</code> stays <code>manual</code>, and an old secret made by hand is never removed.</li>
+<li>"Replace" (typing a secret) stays on every connection.</li>
+</ul>
+
+<h2>13. Who may do this, audit and logging</h2>
+<ul class="band">
+<li><b>Who.</b> ShareCraft administrators only (<code>admin_only</code>), for starting, viewing and cancelling a run. Anyone else gets 403 and sees no buttons.</li>
+<li><b>One at a time.</b> At most one run that is <code>waiting</code> or <code>working</code> in the whole ShareCraft (a partial unique index). A second start answers <code>409 signin_busy</code>: "Another Microsoft sign-in is in progress. Wait for it, or cancel it."</li>
+<li><b>The code.</b> The user code is answered once, to the administrator who started the run, in the start answer. It is not stored, so a reload shows "A sign-in is waiting. Cancel it and start again to see a new code."</li>
+<li><b>Events</b> (<code>tenant_event</code>, actor the ShareCraft administrator):
+<code>graph_signin.started</code> (purpose, host),
+<code>graph_signin.signed_in</code> (purpose, host, the Microsoft account name),
+<code>graph_signin.failed</code> (purpose, step, a reason word),
+<code>graph_signin.cancelled</code>,
+<code>graph_setup.app_made</code> (appId, made or found),
+<code>graph_setup.consented</code>,
+<code>graph_setup.completed</code>,
+<code>graph_setup.secret_left</code>,
+<code>graph_site.granted</code>,
+<code>graph_secret.renewed</code>,
+<code>graph_secret.old_removed</code>.
+None carries a token, a code, a secret, an <code>error_description</code> or a site's file names.</li>
+<li><b>Logs.</b> Method, path without query, and status, as now. Never a header value, a form body or an answer body. The poll loop logs nothing per poll.</li>
+<li><b>Types.</b> <code>AdminTokens</code>, the device code and <code>secretText</code> are wrapped in types whose <code>Debug</code> and <code>Display</code> print <code>[hidden]</code>, like <code>Secret</code> and <code>DatabaseUrl</code>.</li>
+<li><b>Answers.</b> No route answers a token, a device code, a secret or a key id. Status answers carry the account name, which the administrator just typed.</li>
+</ul>
+
+<h2>14. Several front ends</h2>
+<ul class="band">
+<li><b>One runs it.</b> The front end that gets the start request runs the whole run in a task. The device code and tokens never leave its memory.</li>
+<li><b>Any shows it.</b> Status and cancel read and write the run row, so the page works whichever front end answers.</li>
+<li><b>The secret.</b> Stored through <code>SecretStore</code>. With <code>SHARECRAFT_SECRET_PROVIDER</code> set it goes to the outside provider, and every front end reads it there (60-second cache, keyed by the secret's id, so a new secret is never served stale).</li>
+<li><b>After a renewal.</b> Other front ends still hold the old secret in their <code>AppTokens</code>. Their current access tokens keep working until they expire. When their next token request is refused, <code>Graphs::for_tenant</code> re-reads the connection row. If its secret id changed, it builds a new client with the new secret and tries once more. This is a small change to <code>graph.rs</code>: a 401 from the token endpoint drops the cached client.</li>
+<li><b>A front end dies mid-run.</b> Section 8: the row times out after 30 minutes and "Continue setup" resumes from the saved ids.</li>
+</ul>
+
+<h2>15. Records and routes</h2>
+<h4>Migration <code>0031_graph_signin.sql</code></h4>
+<pre><code>alter table graph_tenants
+  add column set_up_by text not null default 'manual' check (set_up_by in ('manual', 'signin')),
+  add column app_object_id text check (app_object_id ~ '^[0-9a-f-]{36}$'),
+  add column app_sp_id text check (app_sp_id ~ '^[0-9a-f-]{36}$'),
+  add column secret_key_id text check (secret_key_id ~ '^[0-9a-f-]{36}$'),
+  add column check_pending boolean not null default false;
+
+create table graph_signin_runs (
+  id uuid primary key,
+  purpose text not null check (purpose in ('setup', 'grant', 'renew')),
+  started_by uuid not null references users(id),
+  started_at timestamptz not null default now(),
+  host text not null check (host ~ '^[a-z0-9-]+\.sharepoint\.com$'),
+  connection uuid not null,               -- the graph_tenants id made or used
+  library_address text check (char_length(library_address) &lt;= 1000),
+  state text not null check (state in ('waiting', 'working', 'done', 'failed', 'cancelled', 'expired')),
+  step text,                              -- the step reached, for the page and for resuming
+  message text check (char_length(message) &lt;= 600),
+  signed_in_as text check (char_length(signed_in_as) &lt;= 256),
+  app_object_id text, app_id text, app_sp_id text, role_assignment_id text,
+  new_key_id text, new_secret uuid references secrets(id),
+  finished_at timestamptz
+);
+create unique index graph_signin_runs_one_active on graph_signin_runs ((true))
+  where state in ('waiting', 'working');</code></pre>
+<p>No column holds a token, a device code, a user code or a secret value. Finished runs are kept for 30 days for the page's "last result" and then deleted (section 19).</p>
+<h4>Routes (all for administrators)</h4>
+<div class="scroll"><table>
+<thead><tr><th>Route</th><th>Does</th><th>Answers</th></tr></thead>
+<tbody>
+<tr><td><code>POST /api/settings/microsoft365/signins</code> <code>{purpose: "setup", address, name?, library?}</code></td><td>Checks, writes the run, asks Microsoft for a code, starts the run's task</td><td><code>202 {run, user_code, verification_uri, expires_at}</code>; <code>404 signin_unavailable</code>; <code>409 signin_busy</code>; <code>409 tenant_exists</code>; <code>422 tenant_sign_in_failed</code> (address); <code>503 microsoft365_unreachable</code></td></tr>
+<tr><td>same, <code>{purpose: "setup", continue: run}</code></td><td>Continues a failed setup with its connection id</td><td>as above</td></tr>
+<tr><td>same, <code>{purpose: "grant", tenant, address}</code></td><td>Grant access, then approve</td><td>as above; <code>404</code> for no such connection</td></tr>
+<tr><td>same, <code>{purpose: "renew", tenant}</code></td><td>Renew the secret</td><td>as above</td></tr>
+<tr><td><code>GET /api/settings/microsoft365/signins/{run}</code></td><td>The run's state</td><td><code>{purpose, state, step, steps: [{key, state}], message, signed_in_as, connection, library?}</code></td></tr>
+<tr><td><code>DELETE /api/settings/microsoft365/signins/{run}</code></td><td>Cancels a run that is waiting or working</td><td><code>{cancelled: true}</code>; <code>409</code> when already finished</td></tr>
+<tr><td><code>POST /api/settings/microsoft365/tenants/{id}/check</code></td><td>Tries the app's sign-in again and clears <code>check_pending</code> when it works</td><td><code>{ok, message}</code></td></tr>
+<tr><td><code>GET /api/settings/microsoft365</code> (changed)</td><td>Adds <code>signin_available</code>, <code>active_run</code>, <code>last_run</code>, and per connection <code>set_up_by</code> and <code>check_pending</code></td><td>Never a secret</td></tr>
+</tbody>
+</table></div>
+<h4>Code placement</h4>
+<ul class="band">
+<li><code>crates/server/src/graph_signin.rs</code>: the device-code sign-in (ported) and <code>AdminTokens</code>.</li>
+<li><code>crates/server/src/graph_directory.rs</code>: the directory and site-permission calls of sections 7, 10 and 11, with the ported <code>send</code> rules.</li>
+<li><code>crates/server/src/api/graph_signin.rs</code>: the routes and the run's task. <code>settings.rs</code> is already 1,800 lines.</li>
+<li><code>records</code>: the run row functions; <code>put_graph_tenant</code> takes the new columns.</li>
+<li><code>web/sharepoint.js</code>: pure helpers (step labels, sentences, the code's display); <code>web/sharing.js</code> and <code>sharing.html</code>: the section.</li>
+</ul>
+
+<h2>16. The settings section, state by state</h2>
+<div class="scroll"><table>
+<thead><tr><th>State</th><th>What Sharing settings → Microsoft 365 shows</th></tr></thead>
+<tbody>
+<tr><td>No setup client id</td><td>Exactly today's section.</td></tr>
+<tr><td>Ready, no connection</td><td>A card "Set up with Microsoft": SharePoint address (required), Name (optional, defaults to the organisation's name), "Also approve this library" address (optional). One sentence on who may sign in: "Sign in as a Global Administrator, or as a Privileged Role Administrator who is also a Cloud Application Administrator. To approve a library in the same step, also be a SharePoint Administrator and a member of its site." One line: "You will see that ShareCraft Setup is unverified. That is expected until ThineCraft finishes Microsoft's publisher check." Button "Set up with Microsoft". Below, closed: "Set it up by hand", holding today's steps and form.</td></tr>
+<tr><td>Waiting for the sign-in</td><td>The code in large monospaced type (for example <code>ABCD-EFGH</code>), with "Copy code". A link "Open microsoft.com/devicelogin" (new tab, <code>rel="noopener"</code>). "The code works for 14 more minutes", updated each minute. "Cancel". Focus moves to the code. A status line with <code>role="status"</code>.</td></tr>
+<tr><td>Working</td><td>A list of steps with a mark and a word each (never colour alone): Signed in as ana@contoso.com; Made the app ShareCraft; Gave it permission to read chosen sites; Added a client secret; Saved the connection; Checking the app can sign in. The current step shows its waiting sentence from section 9. "Cancel" stays.</td></tr>
+<tr><td>Done</td><td>"Connected to contoso. ShareCraft signed in as its own app. Approve a library next." The connection appears in the table. Focus moves to the message.</td></tr>
+<tr><td>Done, waiting for Microsoft</td><td>The section 9 sentence and "Check again" on the connection row.</td></tr>
+<tr><td>Failed</td><td>The sentence from section 6 or 8, what was done (the ticked steps), "Continue setup" when there is anything to continue, "Start again", and "Set it up by hand" opened when the reason is Conditional Access or the app is blocked.</td></tr>
+<tr><td>Connections table</td><td>Columns as today, plus "Set up" (By sign-in, By hand). Actions: Renew secret, Replace, Remove. The remove question adds: "The app ShareCraft in Microsoft Entra stays. Delete it there if you no longer need it."</td></tr>
+<tr><td>Library refused</td><td>The refusal sentence, then "Grant access" as the main button, with "You sign in as a SharePoint Administrator who is a member of the site." Below, closed: "Or grant it by hand in Graph Explorer", with today's request, Copy and Check.</td></tr>
+<tr><td>Grant or renew running</td><td>The same waiting and working panels, in place under the row or the refusal.</td></tr>
+</tbody>
+</table></div>
+<h4>375 px and dark mode</h4>
+<ul class="band">
+<li>At 375 px the card fields and buttons stack full width with a 16 px gutter. The code wraps on its hyphen if it must and never scrolls sideways. The steps list is one column. Tables keep the existing <code>.scroll</code> wrapper. No horizontal page scroll.</li>
+<li>Only the page's existing colour tokens are used, so dark mode follows. The code's box uses the code background token with the text token, which already passes contrast in both themes. Step marks are text and symbol, not colour alone.</li>
+<li>The browser check covers each state at 375 px and at desktop width, in light and dark.</li>
+</ul>
+
+<h2>17. Testing, and the owner's real check</h2>
+<h4>The fake Graph grows (<code>xtask/src/fake_graph.rs</code>)</h4>
+<ul class="band">
+<li><b>Device code.</b> <code>POST /{tenant}/oauth2/v2.0/devicecode</code> answers a device code, a user code, <code>verification_uri</code> on the fake's own port, <code>expires_in</code> and <code>interval</code> (both settable). The token endpoint takes the device-code grant and answers pending until the test calls <code>approve_device(user_code, Admin {tid, name, roles, sites})</code>, <code>decline_device</code>, <code>expire_device</code>, <code>slow_down_device</code> or <code>refuse_device(error_codes)</code>. On approval it answers an opaque access token and an unsigned ID token with <code>tid</code> and <code>preferred_username</code>, and a refresh token only if <code>offline_access</code> was asked, so a test can prove it never is.</li>
+<li><b>Delegated and app tokens kept apart.</b> Directory and site-permission calls accept only a delegated token whose scopes and roles allow them, and answer 403 otherwise. Reads of drives and items accept only app tokens, as now.</li>
+<li><b>Applications.</b> <code>PATCH /v1.0/applications(uniqueName='…')</code> with and without <code>Prefer: create-if-missing</code> (201, 204, 404), <code>GET</code> by <code>uniqueName</code>, by object id, by <code>appId</code>, and by <code>$filter=displayName eq '…'</code>; <code>addPassword</code> (with a settable longest lifetime that answers 400 beyond it) and <code>removePassword</code>.</li>
+<li><b>Service principals.</b> <code>GET</code> by <code>appId</code> (Graph's, with its <code>appRoles</code>, and the new app's), <code>POST /v1.0/servicePrincipals</code>, <code>GET /servicePrincipals/{id}/appRoleAssignments</code>, <code>POST /servicePrincipals/{graph}/appRoleAssignedTo</code>.</li>
+<li><b>Site permissions.</b> <code>GET /v1.0/sites/{host}:/sites/{name}</code> with a delegated token, <code>GET</code> and <code>POST /v1.0/sites/{id}/permissions</code>. A <code>POST</code> grants the site, so the existing app-only reads start to work.</li>
+<li><b>Apps and secrets.</b> The client-credentials grant accepts any live secret of any app the fake knows, and only when the app has the <code>Sites.Selected</code> assignment. The single <code>set_secret</code> stays for the existing tests.</li>
+<li><b>Lag on command.</b> New objects answer 404 for N requests; a new secret is refused for N seconds; a new site grant answers 403 for N requests. Each also with no end, to test the bounds.</li>
+<li><b>Faults.</b> 403 on a chosen step, 429 with <code>Retry-After</code>, a deleted app in "deleted items" (upsert 409).</li>
+<li>The request log still holds a method, a path and a status only.</li>
+</ul>
+<h4>Tests (server)</h4>
+<ol class="band">
+<li>Setup end to end: the calls happen in section 7's order; the connection row has the ids; the secret is in the store and nowhere else; the fake saw no <code>offline_access</code>.</li>
+<li>Setup with a first library: granted and approved in one run.</li>
+<li>Setup run twice after success: refused before any Microsoft call.</li>
+<li>Failure at each step (403, then continue): one app only, steps skipped on the second run, the run ends done.</li>
+<li>Store down at step 5: the fake shows the secret removed; nothing recorded.</li>
+<li>A hand-made app called ShareCraft: untouched; a second app made; the sentence says so.</li>
+<li>Propagation within the bound and beyond it, for each of the three waits.</li>
+<li>Declined, expired, slow down, Conditional Access codes, consent codes, wrong <code>tid</code>, cancel while waiting and while working: the right sentence, the right events, nothing changed after the point stated.</li>
+<li>Grant access: existing grant skipped; new grant made; 403 sentence.</li>
+<li>Renew: new secret used, old removed; new never accepted: new removed, old kept; hand-made connection: old left and the sentence says so.</li>
+<li>Two servers on one database: the second shows and cancels the first's run; after a renewal the second's next token request rebuilds its client.</li>
+<li>Admin only; one run at a time (<code>409 signin_busy</code>).</li>
+<li>No secret, token, device code or user code in the captured log, the events table or any answer except the start answer's user code (a scan of all of them for the fake's values).</li>
+<li>Configuration: unset uses the default; <code>off</code> hides; a bad value refuses to start; a non-HTTPS <code>verification_uri</code> is refused unless the bases are loopback.</li>
+</ol>
+<p>Web helper tests go in <code>web/sharepoint.test.mjs</code> (sentences, step labels, the countdown, which panel shows for which answer). Full runs go to GitHub <code>check.yml</code>; locally only the tests above run. No test calls Microsoft.</p>
+<h4>What the real check must confirm on the owner's tenant</h4>
+<p>Added to the Phase 1 real check (plan Task 11), with the ShareCraft Setup app registered by ThineCraft first.</p>
+<ol class="band">
+<li>Set up with a Global Administrator: the app, service principal, <code>Sites.Selected</code> consent and secret appear in Entra as section 7 says; the secret's end date matches the connection; the consent screen shows "unverified" and still allows consent.</li>
+<li>The new secret's real delay before client credentials work, and the role's real delay, to check the bounds of section 9.</li>
+<li>Grant access with a SharePoint Administrator: once as a member of the site, once not, to confirm Microsoft's membership rule and its error.</li>
+<li>Renew: no gap in a running library sync; the old secret gone in Entra.</li>
+<li>With a non-administrator account: the consent refusal and its <code>error_codes</code>.</li>
+<li>With a Conditional Access policy that blocks device-code flow (a test policy, switched off afterwards): the <code>error_codes</code> and the sentence.</li>
+<li>Cancel during the wait, and the code's real lifetime.</li>
+<li>That the setup app's consent for the organisation appears under Enterprise applications, and that removing it there stops the buttons and nothing else.</li>
+<li>No token, code or secret in ShareCraft's log for the whole session.</li>
+</ol>
+
+<h2>18. Where it sits in the order</h2>
+<p>On the <code>sharepoint-surfacing</code> branch, after the Phase 1 tasks now done (through 22ab1c1) and before plan Task 11, the real check on the owner's tenant. The real check then exercises both the sign-in path and the manual path. Task 12 (the records) takes D87 to D101 as well. The ShareCraft Setup registration is an owner step that must happen before the real check; the code works without it (the buttons hide).</p>
+
+<h2>19. Left to the builder</h2>
+<ul class="band">
+<li>The task plan: tasks, files, test names and their order, from sections 6 to 17.</li>
+<li>The exact list of AADSTS numbers per sentence, starting from section 6's table, refined at the real check.</li>
+<li>How the poll loop and the run task are shut down when the server stops (it should mark the run failed and resumable).</li>
+<li>Whether the 30-day housekeeping of finished runs joins an existing sweep or needs its own.</li>
+<li>The default name when none is typed: the organisation's name from the host (<code>contoso</code>). A builder may read <code>GET /organization</code> instead only if no new scope is needed; it is not.</li>
+<li>A found mismatch to fix on the way: the name field allows 80 characters (<code>MAX_TENANT_NAME</code>, <code>maxlength="80"</code>) but the <code>graph_tenants.name</code> check allows 60.</li>
+<li>Owner tasks, outside the code: register ShareCraft Setup (section 5) and put its client id into <code>DEFAULT_SETUP_CLIENT_ID</code>; start Microsoft's publisher verification for ThineCraft (a Microsoft AI Cloud Partner Program account is needed).</li>
+</ul>
+
+<h2>20. Risks and things not verified</h2>
+<ul class="band">
+<li><b>Strong roles in one sign-in.</b> Setup needs Privileged Role Administrator (or Global Administrator) because Microsoft reserves Graph app roles to it. Many organisations keep that role behind Privileged Identity Management, so the administrator may have to activate it first. The page says which role each step needs.</li>
+<li><b>Site membership for grants.</b> Microsoft says the person making a site grant must be a member of the site. A Global Administrator who is not a member may be refused. The fallback request in Graph Explorer has the same rule. Unverified until the real check.</li>
+<li><b>Conditional Access often blocks device code.</b> Microsoft recommends blocking device-code flow where it is not needed. In such tenants only the manual path works. That is why it stays.</li>
+<li><b>Device-code phishing.</b> Device codes are a known phishing route. Here ShareCraft only ever shows its own code, to a signed-in ShareCraft administrator, and the code is useful only with ShareCraft's device code, which never leaves the server. A cautious tenant may still refuse it.</li>
+<li><b>"Unverified" on the consent screen</b> until publisher verification is done. Some administrators will stop there. Some tenants' consent policies may refuse it.</li>
+<li><b>A ThineCraft app in every customer tenant.</b> Consenting leaves a "ShareCraft Setup" enterprise app with delegated permissions in the tenant. Delegated permissions act only with a signed-in person and their own roles, and the app has no secret, so ThineCraft cannot use it alone. Administrators can remove it after setup; the page could say so.</li>
+<li><b>Powerful tokens, briefly.</b> For a few minutes the server holds a token that can change apps and app role assignments, and in a grant run, full control of every site. It never leaves memory. A memory dump of the server during a run would expose it.</li>
+<li><b>Propagation times</b> are not documented as numbers. The bounds in section 9 are guesses to be checked.</li>
+<li><b>AADSTS codes</b> in section 6 are from general knowledge, not read for this design.</li>
+<li><b>App management policies</b> may refuse secrets entirely (certificate only). Then setup fails at step 5 with a plain sentence, and certificates (D80's follow-up) become the way.</li>
+<li><b>The upsert on <code>uniqueName</code></b> is v1.0 and documented, but has not been tried with a deleted app of the same name.</li>
+<li><b>Microsoft facts were read on 27 November 2026</b> from the pages linked in section 4. None was tried.</li>
+</ul>
+</main>
+</body>
+</html>

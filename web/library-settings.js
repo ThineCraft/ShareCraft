@@ -35,12 +35,14 @@ import {
   modeSwitchText,
   blockedText,
   overwriteNote,
+  relativeTime,
   sourceName,
   sourceSummary,
   sourceWriteErrorText,
   webhookInstructions,
   writeCountsText,
 } from './source-panel.js';
+import { RESTRICTED_NOTE, SOURCE_DISCONNECT, SOURCE_INTRO, sharePointHiddenLines } from './sharepoint.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -295,25 +297,32 @@ function showSource() {
   if (source === null) return;
   const s3 = source.kind === 's3';
   const share = source.kind === 'share';
+  const sharePoint = source.kind === 'sharepoint';
   const writable = s3 && source.mode === 'read_write';
   $('share-source').hidden = !share;
-  $('source-intro').textContent = share
+  $('sharepoint-source').hidden = !sharePoint;
+  $('source-intro').textContent = sharePoint
+    ? SOURCE_INTRO
+    : share
     ? 'This library shows the files in a file share. Files stay on the share and open from it when someone asks for them. In this release the library is read-only.'
     : s3
     ? writable
       ? 'This library shows the files in an S3 bucket. You can add files and folders here, and they are saved to the bucket. Renaming, moving, copying and deleting are not available yet.'
       : 'This library shows the files in an S3 bucket. Its files cannot be changed in ShareCraft.'
     : githubIntro;
-  $('disconnect-text').textContent = share
+  $('disconnect-text').textContent = sharePoint
+    ? SOURCE_DISCONNECT
+    : share
     ? SHARE_DISCONNECT
     : s3
     ? 'Disconnecting stops updates from S3 storage. The files stay in this library. Nothing in the bucket is changed.'
     : githubDisconnect;
-  $('source-disconnect').textContent = s3 || share ? 'Disconnect' : githubDisconnectButton;
-  $('github-repo-line').hidden = s3 || share;
-  $('source-settings').hidden = s3 || share;
-  $('webhook-box').hidden = s3 || share;
+  $('source-disconnect').textContent = s3 || share || sharePoint ? 'Disconnect' : githubDisconnectButton;
+  $('github-repo-line').hidden = s3 || share || sharePoint;
+  $('source-settings').hidden = s3 || share || sharePoint;
+  $('webhook-box').hidden = s3 || share || sharePoint;
   $('s3-source').hidden = !s3;
+  if (sharePoint) return showSharePointSource();
   if (share) return showShareSource();
   if (s3) return showS3Source();
   $('source-repository').textContent = `github.com/${source.repository}`;
@@ -468,6 +477,97 @@ $('share-update').addEventListener('click', async () => {
   if (!result.ok) return showMessage($('share-error'), messageFor(result.error));
   await readShare();
   showMessage($('share-saved'), 'A check has started.');
+});
+
+/** The SharePoint facts, as the server answered them; the address is there for owners only. */
+function showSharePointSource() {
+  const name = sourceName(source);
+  $('sharepoint-library-text').textContent = name;
+  const hasAddress = typeof source.web_url === 'string' && source.web_url !== '';
+  $('sharepoint-address-line').hidden = !hasAddress;
+  $('sharepoint-address-text').textContent = hasAddress ? source.web_url : '';
+  const files = Number(source.files);
+  const bytes = Number(source.bytes);
+  const fileText = Number.isFinite(files) ? `${files.toLocaleString('en-GB')} ${files === 1 ? 'file' : 'files'}` : 'Not counted yet';
+  const sizeText = Number.isFinite(bytes) && bytes > 0 ? `, ${formatSize(bytes)}` : '';
+  $('sharepoint-counts').textContent = Number.isFinite(files) ? `${fileText}${sizeText}` : fileText;
+  const lines = sharePointHiddenLines(source.hidden_by);
+  $('sharepoint-hidden').hidden = lines.length === 0;
+  $('sharepoint-hidden-lines').replaceChildren(...lines.map((line) => h('li', {}, line)));
+  $('sharepoint-state').textContent = sourceSummary(source).headline;
+  $('sharepoint-last').textContent = relativeTime(source.last_checked_at) || 'Not checked yet';
+  $('sharepoint-next').textContent = ['connecting', 'syncing'].includes(source.state)
+    ? 'Being listed now'
+    : nextCheckText(source.next_check_at) || 'Not scheduled';
+  $('sharepoint-poll').value = String(source.poll_seconds);
+  // Administrators only: showing folders with their own SharePoint permissions widens who can read them.
+  const approved = source.approved !== false;
+  $('sharepoint-restricted-box').hidden = !(me.is_admin === true && approved);
+  $('sharepoint-restricted').checked = source.show_restricted === true;
+  $('sharepoint-restricted-note').textContent = RESTRICTED_NOTE;
+}
+
+/** Reads the answer again after a change, so the page shows what the server holds. */
+async function readSharePoint() {
+  const answer = await api('GET', `/libraries/${seg(libraryId)}/source`);
+  if (answer.ok) {
+    source = answer.data;
+    showSource();
+  }
+  return answer;
+}
+
+$('sharepoint-settings').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (source === null || source.kind !== 'sharepoint') return;
+  showMessage($('sharepoint-error'), '');
+  showMessage($('sharepoint-saved'), '');
+  const pollSeconds = Number($('sharepoint-poll').value);
+  if (!Number.isInteger(pollSeconds) || pollSeconds < 60 || pollSeconds > 86_400) {
+    showMessage($('sharepoint-error'), 'Check every must be a whole number from 60 to 86,400 seconds.');
+    $('sharepoint-poll').focus();
+    return;
+  }
+  if (pollSeconds === source.poll_seconds) return showMessage($('sharepoint-saved'), 'Nothing has changed.');
+  const result = await api('PATCH', `/libraries/${seg(libraryId)}/source`, { poll_seconds: pollSeconds });
+  if (!result.ok) {
+    showMessage($('sharepoint-error'), result.error === 'invalid_request' ? 'Check every must be a whole number from 60 to 86,400 seconds.' : messageFor(result.error));
+    return $('sharepoint-error').focus();
+  }
+  source = result.data;
+  showSource();
+  showMessage($('sharepoint-saved'), 'Check interval saved.');
+});
+
+$('sharepoint-update').addEventListener('click', async () => {
+  if (source === null || source.kind !== 'sharepoint') return;
+  showMessage($('sharepoint-error'), '');
+  showMessage($('sharepoint-saved'), '');
+  const result = await api('POST', `/libraries/${seg(libraryId)}/source/sync`);
+  if (!result.ok) return showMessage($('sharepoint-error'), messageFor(result.error));
+  await readSharePoint();
+  showMessage($('sharepoint-saved'), 'A check has started.');
+});
+
+$('sharepoint-restricted').addEventListener('change', async () => {
+  if (source === null || source.kind !== 'sharepoint') return;
+  const box = $('sharepoint-restricted');
+  const wanted = box.checked;
+  showMessage($('sharepoint-restricted-msg'), '');
+  $('sharepoint-restricted-msg').classList.remove('ok');
+  const result = await api('PATCH', `/libraries/${seg(libraryId)}/source`, { show_restricted: wanted });
+  if (!result.ok) {
+    box.checked = !wanted;
+    showMessage($('sharepoint-restricted-msg'), messageFor(result.error));
+    return box.focus();
+  }
+  source = result.data;
+  showSource();
+  showMessage(
+    $('sharepoint-restricted-msg'),
+    wanted ? 'Those folders will be shown after the next check.' : 'Those folders will be left out after the next check.',
+  );
+  $('sharepoint-restricted-msg').classList.add('ok');
 });
 
 /** The S3 storage facts, as the server answered them (the key's last four characters only). */
@@ -649,13 +749,16 @@ $('source-disconnect').addEventListener('click', async () => {
   showMessage($('disconnect-error'), '');
   const s3 = source.kind === 's3';
   const share = source.kind === 'share';
+  const sharePoint = source.kind === 'sharepoint';
   const sure = await confirmDialog(
-    share
+    sharePoint
+      ? SOURCE_DISCONNECT
+      : share
       ? SHARE_DISCONNECT
       : s3
       ? `Disconnect ${sourceName(source)}? Updates from S3 storage stop, but the files stay in this library. Nothing in the bucket is changed.`
       : `Disconnect github.com/${source.repository}? Updates from GitHub stop, but the files stay in this library.`,
-    share ? 'Disconnect file share' : s3 ? 'Disconnect storage' : 'Disconnect repository',
+    sharePoint ? 'Disconnect SharePoint library' : share ? 'Disconnect file share' : s3 ? 'Disconnect storage' : 'Disconnect repository',
   );
   if (!sure) return $('source-disconnect').focus();
   const result = await api('DELETE', `/libraries/${seg(libraryId)}/source`);
@@ -670,7 +773,9 @@ $('source-disconnect').addEventListener('click', async () => {
   showSource();
   showMessage(
     $('saved'),
-    share
+    sharePoint
+      ? 'Disconnected from SharePoint. Its files went to the recycle bin without their content. Nothing in SharePoint was changed.'
+      : share
       ? 'Disconnected from the file share. Its files went to the recycle bin without their content. Nothing on the share was changed.'
       : s3 ? 'Disconnected from S3 storage. The files stay in this library.' : 'Disconnected from GitHub. The files stay in this library.',
   );

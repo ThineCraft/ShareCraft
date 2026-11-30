@@ -74,6 +74,13 @@ impl Secret {
     }
 }
 
+impl Drop for Secret {
+    /// Overwrites the value (best effort, as `graph_signin` describes).
+    fn drop(&mut self) {
+        crate::graph_signin::wipe(&mut self.0);
+    }
+}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[hidden]")

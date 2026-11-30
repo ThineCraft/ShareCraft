@@ -1,4 +1,7 @@
-// Pure wording and validation for libraries connected to a GitHub repository or an S3 bucket.
+// Pure wording and validation for libraries connected to a GitHub repository, an S3 bucket, a file
+// share or a SharePoint library.
+
+import { SHAREPOINT_UNAVAILABLE_TEXT, sharePointSummary } from './sharepoint.js';
 
 const READ_ONLY = 'This library cannot be changed here.';
 const LAST_UPDATE = `Files shown are from the last update. ${READ_ONLY}`;
@@ -7,7 +10,7 @@ const LAST_UPDATE = `Files shown are from the last update. ${READ_ONLY}`;
 export function sourceAccess(result) {
   if (!result?.ok) return result?.status === 404 ? 'none' : 'unknown';
   const source = result.data;
-  if (source !== null && typeof source === 'object' && (source.kind === 's3' || source.kind === 'share')) {
+  if (source !== null && typeof source === 'object' && (source.kind === 's3' || source.kind === 'share' || source.kind === 'sharepoint')) {
     return typeof source.state === 'string' ? 'connected' : 'unknown';
   }
   return source !== null && typeof source === 'object' && typeof source.repository === 'string' &&
@@ -209,6 +212,7 @@ export function sourceSummary(source, now = Date.now()) {
   const state = source?.state;
   if (source?.kind === 's3') return s3Summary(source, now);
   if (source?.kind === 'share') return shareSummary(source, now);
+  if (source?.kind === 'sharepoint') return sharePointSummary(source, relativeTime(source.last_checked_at, now));
   if (state === 'ok') {
     const age = relativeTime(source.last_synced_at, now);
     return {
@@ -256,6 +260,11 @@ export function sourceName(source) {
     // The path is the server's to give (owners only); without one, never a guess.
     return typeof source.path === 'string' && source.path !== '' ? source.path : 'a file share';
   }
+  if (source?.kind === 'sharepoint') {
+    // The library's own name (an approved library, so it names no secret); the address is for owners.
+    const name = typeof source.library_name === 'string' && source.library_name !== '' ? source.library_name : 'a SharePoint library';
+    return typeof source.site === 'string' && source.site !== '' ? `${name} in ${source.site}` : name;
+  }
   if (source?.kind === 's3') {
     if (typeof source.bucket !== 'string' || source.bucket === '') return 'S3 storage';
     const folder = typeof source.prefix === 'string' ? source.prefix.replace(/\/+$/, '') : '';
@@ -285,6 +294,7 @@ const SHARE_UNAVAILABLE_TEXT = {
  * source's kind: `share` for a file share; anything else keeps the bucket wording.
  */
 export function unavailableText(reason, kind) {
+  if (kind === 'sharepoint') return Object.hasOwn(SHAREPOINT_UNAVAILABLE_TEXT, reason) ? SHAREPOINT_UNAVAILABLE_TEXT[reason] : 'Unavailable';
   if (kind === 'share' && Object.hasOwn(SHARE_UNAVAILABLE_TEXT, reason)) return SHARE_UNAVAILABLE_TEXT[reason];
   if (kind !== 'share' && Object.hasOwn(UNAVAILABLE_TEXT, reason)) return UNAVAILABLE_TEXT[reason];
   if (kind === 'share' && (reason === 'archived' || reason === 'budget')) return UNAVAILABLE_TEXT[reason];
