@@ -3,7 +3,8 @@
 //!
 //! It keeps one tenant in memory and answers, on 127.0.0.1 only, the part of Microsoft Graph
 //! (and of the sign-in service) that ShareCraft's SharePoint libraries use. Drives and items are
-//! read-only; the sign-in and directory side (`fake_graph_directory.rs`) also takes writes:
+//! read-write for an app whose site grant is `write`, `owner` or `fullcontrol` (see "writes"
+//! below); the sign-in and directory side (`fake_graph_directory.rs`) also takes writes:
 //!
 //! ```text
 //! graph port
@@ -29,15 +30,36 @@
 //!   POST /v1.0/applications/{id}/addPassword | removePassword
 //!   GET  /v1.0/sites/{host}:/sites/{name} | /sites/{host}   (app tokens too, as above)
 //!   GET | POST /v1.0/sites/{id}/permissions
+//!   PATCH /v1.0/sites/{id}/permissions/{perm}           raises or lowers a grant's role
+//! writes (apps only; 403 unless the site grant is write, owner or fullcontrol; 423 for a
+//! checked-out item; 400 invalidRequest for a name SharePoint forbids; 413 over the set size)
+//!   GET  /v1.0/drives/{d}/items/{i}/versions            newest first, no hash
+//!   GET  /v1.0/drives/{d}/items/{i}/versions/{v}/content   302 to the download port
+//!   GET  /v1.0/drives/{d}/list?$expand=columns          a column is `required` when set
+//!   GET  /v1.0/drives/{d}/items/{i}/listItem?$expand=fields   `_ModerationStatus`
+//!   PUT  /v1.0/drives/{d}/items/{i}/content             If-Match mismatch: 412
+//!   PUT  /v1.0/drives/{d}/items/{p}:/{name}:/content    a taken name (any case) with
+//!                                                       conflictBehavior=fail: 409
+//!   POST /v1.0/drives/{d}/items/{i}/createUploadSession   and  .../{p}:/{name}:/createUploadSession
+//!   POST /v1.0/drives/{d}/items/{p}/children           a folder; 409 on a taken name
+//!   PATCH /v1.0/drives/{d}/items/{i}                    name and/or parentReference.id
+//!   DELETE /v1.0/drives/{d}/items/{i}                   to the recycle bin
+//!   POST /v1.0/drives/{d}/items/{i}/permanentDelete     403 while not allowed
 //! download port (stands in for {name}.sharepoint.com)
 //!   GET  /download/{opaque}                 the bytes; needs no token
+//!   PUT  /upload/{opaque}                   a piece of an upload session, with Content-Range;
+//!                                           202, and 200 or 201 for the last; needs no token
+//!                                           (an Authorization header is counted as a fault)
 //! ```
 //!
 //! State is changed through the methods on [`FakeGraph`]: items are added, renamed, moved and
 //! deleted, a site is granted or revoked, answers are throttled, tokens expire, a resync is
 //! forced, downloads are cut or corrupted; device codes are approved or refused, apps and
 //! secrets are made by hand, and lag and faults are set on the directory. File hashes are real
-//! QuickXorHash values.
+//! QuickXorHash values. Every write adds a version of the file; library settings (check out,
+//! approval, minor versions, a required column) show in what an upload answers; the library
+//! can be made unreachable or throttled (`set_away`), and the answer to a write can be lost
+//! after the write was made (`lose_next_answer`).
 //!
 //! It reads HTTP/1.1 with `Content-Length` bodies only, which is all the client sends, and it
 //! closes every connection after its answer. It uses the standard library and `serde_json`
@@ -72,8 +94,12 @@ pub use directory::{Admin, DirStep, FakeApp, Lag, LagOf, Role};
 const DEFAULT_PORT: u16 = 8210;
 /// The files in the sample library unless `--files` names another number.
 const DEFAULT_FILES: usize = 50;
-/// The longest request head or body accepted.
+/// The longest request head accepted.
 const MAX_REQUEST: usize = 1 << 20;
+/// The longest request body accepted (an upload piece of 10 MiB, and some).
+const MAX_BODY: usize = 32 << 20;
+/// An upload session's pieces, but the last, are a multiple of this many bytes (320 KiB).
+const UPLOAD_MULTIPLE: u64 = 327_680;
 /// How long a connection may sit idle.
 const IDLE: Duration = Duration::from_secs(30);
 /// 2026-01-01T00:00:00Z; an item's modified time is this plus its change number in seconds.
@@ -162,6 +188,28 @@ pub enum DownloadFault {
     WrongBytes,
 }
 
+/// How the whole fake is unwell (`FakeGraph::set_away`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AwayMode {
+    /// Every connection, on both ports, is closed without an answer.
+    Unreachable,
+    /// Every request is answered 503 with `Retry-After` this many seconds.
+    Throttled(u32),
+}
+
+/// A library's settings that make an upload end up unpublished (`set_library_settings`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FakeSettings {
+    /// Files must be checked out to be edited: an upload answers `publication.level` "checkout".
+    pub check_out: bool,
+    /// Content approval: an upload leaves `_ModerationStatus` at 2 (pending).
+    pub approval: bool,
+    /// Minor versions: an upload answers `publication.versionId` "0.1".
+    pub minor_versions: bool,
+    /// A column is required: as `check_out`, an upload answers "checkout".
+    pub required_column: bool,
+}
+
 /// One answered request. A header value or a query string is never recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogEntry {
@@ -212,6 +260,72 @@ struct Item {
     malware: bool,
     fault: Option<ItemFault>,
     download_fault: Option<DownloadFault>,
+    /// Every version of a file, oldest first, the current one last: id ("1.0", "2.0" ...),
+    /// bytes and modified time. Empty for a folder.
+    versions: Vec<(String, Vec<u8>, i64)>,
+    /// `_ModerationStatus` of its list item: 0 approved, 2 pending.
+    moderation: u8,
+}
+
+impl Item {
+    fn new(
+        id: String,
+        parent: Option<String>,
+        name: &str,
+        kind: Kind,
+        bytes: &[u8],
+        seq: u64,
+    ) -> Item {
+        let mtime = BASE_MTIME + i64::try_from(seq).unwrap_or(0);
+        let file = kind == Kind::File;
+        Item {
+            id,
+            parent,
+            name: name.to_owned(),
+            kind,
+            bytes: bytes.to_vec(),
+            hash: file.then(|| quickxor::hash_bytes(bytes)),
+            seq,
+            version: 1,
+            mtime,
+            deleted: false,
+            own_permissions: false,
+            share_seq: 0,
+            checked_out_by: None,
+            malware: false,
+            fault: None,
+            download_fault: None,
+            versions: if file {
+                vec![("1.0".to_owned(), bytes.to_vec(), mtime)]
+            } else {
+                Vec::new()
+            },
+            moderation: 0,
+        }
+    }
+
+    /// New bytes (and so a new hash) and a new version, "2.0" after "1.0".
+    fn replace_bytes(&mut self, bytes: &[u8], mtime: i64) {
+        let major = self
+            .versions
+            .last()
+            .and_then(|(id, _, _)| id.split('.').next()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        self.versions
+            .push((format!("{}.0", major + 1), bytes.to_vec(), mtime));
+        self.hash = Some(quickxor::hash_bytes(bytes));
+        self.bytes = bytes.to_vec();
+    }
+
+    /// Whether a write is refused for it (423): checked out, or made to answer locked.
+    fn locked(&self) -> bool {
+        self.checked_out_by.is_some() || self.fault == Some(ItemFault::Locked)
+    }
+
+    /// The eTag a client sends back in `If-Match`; it changes with every change of the item.
+    fn etag(&self) -> String {
+        format!("\"{{{}}},{}\"", self.id, self.version)
+    }
 }
 
 struct Drive {
@@ -226,6 +340,124 @@ struct Drive {
     seq: u64,
     next_item: u64,
     resync: bool,
+    settings: FakeSettings,
+    /// The ids of what was deleted, not permanently, in order.
+    recycle: Vec<String>,
+}
+
+impl Drive {
+    /// Adds an item under `parent`, counting it as a change, and returns its id.
+    fn insert(&mut self, parent: &str, name: &str, kind: Kind, bytes: &[u8]) -> String {
+        self.next_item += 1;
+        self.seq += 1;
+        let id = format!("01ITEM{:010}", self.next_item);
+        self.items.insert(
+            id.clone(),
+            Item::new(
+                id.clone(),
+                Some(parent.to_owned()),
+                name,
+                kind,
+                bytes,
+                self.seq,
+            ),
+        );
+        id
+    }
+
+    /// Applies `edit` (given the change's modified time) to a live item other than the root,
+    /// counting it as a change.
+    fn touch(&mut self, id: &str, edit: impl FnOnce(&mut Item, i64)) -> bool {
+        if id == self.root {
+            return false;
+        }
+        let next = self.seq + 1;
+        let mtime = BASE_MTIME + i64::try_from(next).unwrap_or(0);
+        match self.items.get_mut(id) {
+            Some(item) if !item.deleted => {
+                edit(item, mtime);
+                item.seq = next;
+                item.version += 1;
+                item.mtime = mtime;
+                self.seq = next;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The live item called `name` (in any case) under `parent`, other than `except`.
+    fn sibling(&self, parent: &str, name: &str, except: &str) -> Option<&Item> {
+        let wanted = name.to_lowercase();
+        self.items.values().find(|i| {
+            !i.deleted
+                && i.id != except
+                && i.parent.as_deref() == Some(parent)
+                && i.name.to_lowercase() == wanted
+        })
+    }
+
+    /// Deletes an item, and everything under it; each is reported with the `deleted` facet.
+    /// With `bin` the item is in the recycle bin afterwards.
+    fn remove(&mut self, id: &str, bin: bool) -> bool {
+        if id == self.root || self.items.get(id).is_none_or(|i| i.deleted) {
+            return false;
+        }
+        let mut doomed = vec![id.to_owned()];
+        let mut at = 0;
+        while let Some(current) = doomed.get(at).cloned() {
+            at += 1;
+            let mut children: Vec<String> = self
+                .items
+                .values()
+                .filter(|i| !i.deleted && i.parent.as_deref() == Some(current.as_str()))
+                .map(|i| i.id.clone())
+                .collect();
+            children.sort();
+            doomed.extend(children);
+        }
+        for doomed_id in doomed {
+            self.seq += 1;
+            let seq = self.seq;
+            if let Some(item) = self.items.get_mut(&doomed_id) {
+                item.deleted = true;
+                item.seq = seq;
+                item.version += 1;
+                item.mtime = BASE_MTIME + i64::try_from(seq).unwrap_or(0);
+            }
+        }
+        if bin {
+            self.recycle.push(id.to_owned());
+        }
+        true
+    }
+}
+
+/// Where the pieces of an upload session end up.
+enum Dest {
+    /// The bytes of this file.
+    Item(String),
+    /// A new file called `name` under `parent`.
+    New { parent: String, name: String },
+}
+
+impl Dest {
+    fn at(&self) -> At<'_> {
+        match self {
+            Dest::Item(id) => At::Item(id),
+            Dest::New { parent, name } => At::New { parent, name },
+        }
+    }
+}
+
+/// An upload session: the pieces so far.
+struct Session {
+    drive: String,
+    dest: Dest,
+    /// A taken name fails (409) instead of being replaced.
+    fail: bool,
+    received: Vec<u8>,
+    total: Option<u64>,
 }
 
 struct Site {
@@ -269,9 +501,21 @@ struct State {
     tokens: HashMap<String, Token>,
     /// The device codes, apps, secrets and faults of the directory side.
     dir: directory::Dir,
-    /// Download paths handed out: the opaque part to the drive and item it serves.
-    downloads: HashMap<String, (String, String)>,
+    /// Download paths handed out: the opaque part to the drive and item it serves, and the
+    /// version of it when it is not the current one.
+    downloads: HashMap<String, (String, String, Option<String>)>,
+    /// Open upload sessions, by the opaque part of their address.
+    sessions: HashMap<String, Session>,
     throttle: Option<Throttle>,
+    away: Option<AwayMode>,
+    /// Whether `permanentDelete` is allowed (it is, to begin with).
+    permanent_delete: bool,
+    /// The largest file a write may make (413 over it).
+    max_file_size: Option<u64>,
+    /// The next write is made, and its answer is lost.
+    lose_next: bool,
+    /// Writes answered 2xx.
+    writes: u64,
     repeat_items: bool,
     /// Whether `/_vti_bin/client.svc` names the tenant in its `WWW-Authenticate` answer.
     realm: bool,
@@ -357,7 +601,13 @@ impl FakeGraph {
                 tokens: HashMap::new(),
                 dir: directory::Dir::new(),
                 downloads: HashMap::new(),
+                sessions: HashMap::new(),
                 throttle: None,
+                away: None,
+                permanent_delete: true,
+                max_file_size: None,
+                lose_next: false,
+                writes: 0,
                 repeat_items: false,
                 realm: true,
                 log: Vec::new(),
@@ -500,24 +750,7 @@ impl FakeGraph {
         let mut items = HashMap::new();
         items.insert(
             root.clone(),
-            Item {
-                id: root.clone(),
-                parent: None,
-                name: "root".to_owned(),
-                kind: Kind::Folder,
-                bytes: Vec::new(),
-                hash: None,
-                seq: 1,
-                version: 1,
-                mtime: BASE_MTIME + 1,
-                deleted: false,
-                own_permissions: false,
-                share_seq: 0,
-                checked_out_by: None,
-                malware: false,
-                fault: None,
-                download_fault: None,
-            },
+            Item::new(root.clone(), None, "root", Kind::Folder, &[], 1),
         );
         let host = st.config.host.clone();
         st.drives.insert(
@@ -532,6 +765,8 @@ impl FakeGraph {
                 seq: 1,
                 next_item: 0,
                 resync: false,
+                settings: FakeSettings::default(),
+                recycle: Vec::new(),
             },
         );
         Some(id)
@@ -573,31 +808,7 @@ impl FakeGraph {
         if under.deleted || under.kind != Kind::Folder {
             return None;
         }
-        drive.next_item += 1;
-        drive.seq += 1;
-        let id = format!("01ITEM{:010}", drive.next_item);
-        drive.items.insert(
-            id.clone(),
-            Item {
-                id: id.clone(),
-                parent: Some(parent.to_owned()),
-                name: name.to_owned(),
-                kind,
-                hash: (kind == Kind::File).then(|| quickxor::hash_bytes(bytes)),
-                bytes: bytes.to_vec(),
-                seq: drive.seq,
-                version: 1,
-                mtime: BASE_MTIME + i64::try_from(drive.seq).unwrap_or(0),
-                deleted: false,
-                own_permissions: false,
-                share_seq: 0,
-                checked_out_by: None,
-                malware: false,
-                fault: None,
-                download_fault: None,
-            },
-        );
-        Some(id)
+        Some(drive.insert(parent, name, kind, bytes))
     }
 
     /// Renames an item. Its children are not reported again, as with SharePoint.
@@ -630,58 +841,25 @@ impl FakeGraph {
         self.change(drive, id, |item| item.parent = Some(parent.to_owned()))
     }
 
-    /// Replaces a file's bytes (and so its hash).
+    /// Replaces a file's bytes (and so its hash), as an edit made in SharePoint does: it adds
+    /// a version.
     pub fn set_content(&self, drive: &str, id: &str, bytes: &[u8]) -> bool {
-        {
-            let st = self.state();
-            let is_file = st
-                .drives
-                .get(drive)
-                .and_then(|d| d.items.get(id))
-                .is_some_and(|i| i.kind == Kind::File);
-            if !is_file {
-                return false;
-            }
-        }
-        self.change(drive, id, |item| {
-            item.bytes = bytes.to_vec();
-            item.hash = Some(quickxor::hash_bytes(bytes));
-        })
-    }
-
-    /// Deletes an item, and everything under it; each is reported with the `deleted` facet.
-    pub fn delete(&self, drive: &str, id: &str) -> bool {
         let mut st = self.state();
         let Some(d) = st.drives.get_mut(drive) else {
             return false;
         };
-        if id == d.root || d.items.get(id).is_none_or(|i| i.deleted) {
+        if !d.items.get(id).is_some_and(|i| i.kind == Kind::File) {
             return false;
         }
-        let mut doomed = vec![id.to_owned()];
-        let mut at = 0;
-        while let Some(current) = doomed.get(at).cloned() {
-            at += 1;
-            let mut children: Vec<String> = d
-                .items
-                .values()
-                .filter(|i| !i.deleted && i.parent.as_deref() == Some(current.as_str()))
-                .map(|i| i.id.clone())
-                .collect();
-            children.sort();
-            doomed.extend(children);
-        }
-        for doomed_id in doomed {
-            d.seq += 1;
-            let seq = d.seq;
-            if let Some(item) = d.items.get_mut(&doomed_id) {
-                item.deleted = true;
-                item.seq = seq;
-                item.version += 1;
-                item.mtime = BASE_MTIME + i64::try_from(seq).unwrap_or(0);
-            }
-        }
-        true
+        d.touch(id, |item, mtime| item.replace_bytes(bytes, mtime))
+    }
+
+    /// Deletes an item, and everything under it; each is reported with the `deleted` facet.
+    pub fn delete(&self, drive: &str, id: &str) -> bool {
+        self.state()
+            .drives
+            .get_mut(drive)
+            .is_some_and(|d| d.remove(id, false))
     }
 
     /// Marks an item as having permissions of its own (the `shared` facet, when asked for).
@@ -744,26 +922,121 @@ impl FakeGraph {
 
     /// Applies `edit` to a live item, counting it as a change.
     fn change(&self, drive: &str, id: &str, edit: impl FnOnce(&mut Item)) -> bool {
-        let mut st = self.state();
-        let Some(d) = st.drives.get_mut(drive) else {
-            return false;
-        };
-        let renaming_root = id == d.root;
-        d.seq += 1;
-        let seq = d.seq;
-        match d.items.get_mut(id) {
-            Some(item) if !item.deleted && !renaming_root => {
-                edit(item);
-                item.seq = seq;
-                item.version += 1;
-                item.mtime = BASE_MTIME + i64::try_from(seq).unwrap_or(0);
+        self.state()
+            .drives
+            .get_mut(drive)
+            .is_some_and(|d| d.touch(id, |item, _| edit(item)))
+    }
+
+    // ---- writes, versions and away -----------------------------------------------------------
+
+    /// Makes the whole fake unreachable or throttled, or (with `None`) well again.
+    pub fn set_away(&self, mode: Option<AwayMode>) {
+        self.state().away = mode;
+    }
+
+    /// Whether `permanentDelete` is allowed; it is, to begin with.
+    pub fn set_permanent_delete(&self, allowed: bool) {
+        self.state().permanent_delete = allowed;
+    }
+
+    /// Sets a library's settings; false when there is no such drive.
+    pub fn set_library_settings(&self, drive: &str, settings: FakeSettings) -> bool {
+        match self.state().drives.get_mut(drive) {
+            Some(d) => {
+                d.settings = settings;
                 true
             }
-            _ => {
-                d.seq -= 1;
-                false
-            }
+            None => false,
         }
+    }
+
+    /// The largest file a write may make; a larger one is refused 413.
+    pub fn set_max_file_size(&self, bytes: u64) {
+        self.state().max_file_size = Some(bytes);
+    }
+
+    /// The next write is made, and then its connection is closed without an answer.
+    pub fn lose_next_answer(&self) {
+        self.state().lose_next = true;
+    }
+
+    /// A live file's bytes.
+    #[must_use]
+    pub fn content(&self, drive: &str, id: &str) -> Option<Vec<u8>> {
+        self.state()
+            .drives
+            .get(drive)?
+            .items
+            .get(id)
+            .filter(|i| !i.deleted && i.kind == Kind::File)
+            .map(|i| i.bytes.clone())
+    }
+
+    /// The id of the live item called `name` (in any case) under `parent`.
+    #[must_use]
+    pub fn child(&self, drive: &str, parent: &str, name: &str) -> Option<String> {
+        self.state()
+            .drives
+            .get(drive)?
+            .sibling(parent, name, "")
+            .map(|i| i.id.clone())
+    }
+
+    /// A file's versions, newest first: id and size.
+    #[must_use]
+    pub fn versions(&self, drive: &str, id: &str) -> Vec<(String, u64)> {
+        self.state()
+            .drives
+            .get(drive)
+            .and_then(|d| d.items.get(id))
+            .map(|i| {
+                i.versions
+                    .iter()
+                    .rev()
+                    .map(|(v, bytes, _)| {
+                        (v.clone(), u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Drops all but the newest `keep` versions of a file (at least the current one stays),
+    /// as SharePoint's version limit does; false when there is no such file.
+    pub fn trim_versions(&self, drive: &str, id: &str, keep: usize) -> bool {
+        let mut st = self.state();
+        let found = st
+            .drives
+            .get_mut(drive)
+            .and_then(|d| d.items.get_mut(id))
+            .filter(|i| !i.deleted && i.kind == Kind::File);
+        match found {
+            Some(item) => {
+                let surplus = item.versions.len().saturating_sub(keep.max(1));
+                item.versions.drain(..surplus);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The ids of what was deleted, not permanently, in order.
+    #[must_use]
+    pub fn recycle_bin(&self, drive: &str) -> Vec<String> {
+        self.state()
+            .drives
+            .get(drive)
+            .map(|d| d.recycle.clone())
+            .unwrap_or_default()
+    }
+
+    /// How many writes have been answered 2xx: a content upload (simple, or the last piece of
+    /// a session), a new folder, a rename or move, a delete. Opening a session and a piece
+    /// that is not the last change nothing and do not count.
+    #[must_use]
+    pub fn writes(&self) -> u64 {
+        self.state().writes
     }
 
     // ---- behaviour -------------------------------------------------------------------------
@@ -1090,7 +1363,7 @@ fn read_request(stream: &TcpStream) -> std::io::Result<Option<Request>> {
             headers.push((name, value));
         }
     }
-    if length > MAX_REQUEST {
+    if length > MAX_BODY {
         return Ok(None);
     }
     let mut body = vec![0u8; length];
@@ -1147,6 +1420,7 @@ fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         302 => "Found",
         400 => "Bad Request",
@@ -1156,6 +1430,9 @@ fn status_text(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         410 => "Gone",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        416 => "Range Not Satisfiable",
         423 => "Locked",
         429 => "Too Many Requests",
         503 => "Service Unavailable",
@@ -1189,22 +1466,43 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: Port) -> std::io::Result<
     let Some(request) = read_request(&stream)? else {
         return Ok(());
     };
-    let response = {
+    let (response, lost) = {
         let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.away == Some(AwayMode::Unreachable) {
+            // Heard, never answered.
+            drop(st);
+            let _ = stream.shutdown(Shutdown::Both);
+            return Ok(());
+        }
+        let wrote = st.writes;
         let response = answer(&mut st, &shared.context, &request, port);
         st.log.push(LogEntry {
             method: request.method.clone(),
             path: request.path().to_owned(),
             status: response.status,
         });
-        response
+        // A write that was made but whose answer never arrives.
+        let lost = st.lose_next && st.writes > wrote;
+        if lost {
+            st.lose_next = false;
+        }
+        (response, lost)
     };
+    if lost {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Ok(());
+    }
     write_response(&mut stream, &response)
 }
 
 // ---- routing ---------------------------------------------------------------------------------
 
 fn answer(st: &mut State, cx: &Context, req: &Request, port: Port) -> Response {
+    if let Some(AwayMode::Throttled(seconds)) = st.away {
+        st.seen.throttled += 1;
+        return Response::error(503, "serviceNotAvailable", "The service is busy.")
+            .with("Retry-After", &seconds.to_string());
+    }
     if let Some(throttled) = throttled(st) {
         return throttled;
     }
@@ -1245,17 +1543,12 @@ fn answer(st: &mut State, cx: &Context, req: &Request, port: Port) -> Response {
                 if let Some(answer) = directory::serve(st, req, rest, &kind) {
                     return answer;
                 }
-                if req.method != "GET" {
-                    return Response::error(
-                        405,
-                        "methodNotAllowed",
-                        "The fake Graph does not take that method here.",
-                    );
-                }
                 match &kind {
-                    TokenKind::App(app) => graph(st, cx, req, rest, app),
-                    // Drives and items are read by apps, not by a person's token.
-                    TokenKind::Delegated(_) => denied(),
+                    TokenKind::App(app) if req.method == "GET" => graph(st, cx, req, rest, app),
+                    TokenKind::App(app) => write(st, cx, req, rest, app),
+                    // Drives and items are read and written by apps, not by a person's token.
+                    TokenKind::Delegated(_) if req.method == "GET" => denied(),
+                    TokenKind::Delegated(_) => not_taken(),
                 }
             }
             _ => Response::error(404, "itemNotFound", "No such route."),
@@ -1433,9 +1726,18 @@ fn openid_configuration(st: &State, domain: &str) -> Response {
 
 /// Whether the query's `$select` names `field`.
 fn selects(query: &str, field: &str) -> bool {
+    names_in(query, "$select", field)
+}
+
+/// Whether the query's `$expand` names `field`.
+fn expands(query: &str, field: &str) -> bool {
+    names_in(query, "$expand", field)
+}
+
+fn names_in(query: &str, parameter: &str, field: &str) -> bool {
     parse_form(query)
         .iter()
-        .filter(|(name, _)| name == "$select")
+        .filter(|(name, _)| name == parameter)
         .any(|(_, value)| {
             value
                 .split(',')
@@ -1502,6 +1804,18 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) 
             }
         }
         ["drives", drive, "items", item] => item_answer(st, cx, drive, item, hierarchical, app),
+        ["drives", drive, "items", item, "versions"] => versions_answer(st, drive, item, app),
+        [
+            "drives",
+            drive,
+            "items",
+            item,
+            "versions",
+            version,
+            "content",
+        ] => version_content(st, cx, drive, item, version, app),
+        ["drives", drive, "list"] => list_answer(st, req, drive, app),
+        ["drives", drive, "items", item, "listItem"] => list_item_answer(st, req, drive, item, app),
         ["shares", share, "driveItem"] => share_answer(st, share, hierarchical, app),
         _ => Response::error(404, "itemNotFound", "No such route."),
     }
@@ -1694,7 +2008,7 @@ fn item_answer(
         st.counter += 1;
         let opaque = format!("{:08x}{}", st.counter, random_hex());
         st.downloads
-            .insert(opaque.clone(), (drive.to_owned(), id.to_owned()));
+            .insert(opaque.clone(), (drive.to_owned(), id.to_owned(), None));
         put(
             &mut value,
             "@microsoft.graph.downloadUrl",
@@ -1826,6 +2140,16 @@ fn parse_skip(text: &str) -> Option<(u64, u64, usize)> {
 }
 
 fn download(st: &mut State, req: &Request, segments: &[&str]) -> Response {
+    if let ["upload", opaque] = segments {
+        if req.method != "PUT" {
+            return Response::error(405, "methodNotAllowed", "Only PUT.");
+        }
+        let response = upload_piece(st, req, opaque);
+        if matches!(response.status, 200 | 201) {
+            st.writes += 1;
+        }
+        return response;
+    }
     let ["download", opaque] = segments else {
         return Response::error(404, "itemNotFound", "No such download.");
     };
@@ -1838,11 +2162,24 @@ fn download(st: &mut State, req: &Request, segments: &[&str]) -> Response {
     let key = st.downloads.get(*opaque).cloned();
     let found = key
         .as_ref()
-        .and_then(|(drive, id)| st.drives.get_mut(drive)?.items.get_mut(id))
+        .and_then(|(drive, id, _)| st.drives.get_mut(drive)?.items.get_mut(id))
         .filter(|i| !i.deleted && i.kind == Kind::File);
     let Some(item) = found else {
         return Response::error(404, "itemNotFound", "The download is gone.");
     };
+    // An older version of the file: its bytes as they were, with no faults.
+    if let Some((_, _, Some(version))) = &key {
+        let old = item
+            .versions
+            .iter()
+            .find(|(id, _, _)| id == version)
+            .map(|(_, bytes, _)| bytes.clone());
+        let Some(bytes) = old else {
+            return Response::error(404, "itemNotFound", "The download is gone.");
+        };
+        st.seen.downloads += 1;
+        return Response::new(200, "application/octet-stream", bytes);
+    }
     let mut body = item.bytes.clone();
     let mut cut_after = None;
     match item.download_fault {
@@ -1877,6 +2214,576 @@ fn download(st: &mut State, req: &Request, segments: &[&str]) -> Response {
     response
 }
 
+// ---- reads that come with writes -------------------------------------------------------------------
+
+fn item_missing() -> Response {
+    Response::error(404, "itemNotFound", "The item was not found.")
+}
+
+/// A live file the application may read, or the answer to give.
+fn live_file<'a>(st: &'a State, drive: &str, id: &str, app: &str) -> Result<&'a Item, Response> {
+    drive_access(st, drive, app)?
+        .items
+        .get(id)
+        .filter(|i| !i.deleted && i.kind == Kind::File)
+        .ok_or_else(item_missing)
+}
+
+/// `GET .../items/{id}/versions`: newest first, with no hash.
+fn versions_answer(st: &State, drive: &str, id: &str, app: &str) -> Response {
+    let item = match live_file(st, drive, id, app) {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
+    let value: Vec<Value> = item
+        .versions
+        .iter()
+        .rev()
+        .map(|(version, bytes, mtime)| {
+            json!({
+                "id": version,
+                "lastModifiedDateTime": rfc3339(*mtime),
+                "lastModifiedBy": { "user": { "displayName": "Fake Editor" } },
+                "size": bytes.len(),
+            })
+        })
+        .collect();
+    Response::json(200, &json!({ "value": value }))
+}
+
+/// `GET .../items/{id}/versions/{version}/content`: a 302 to the download port.
+fn version_content(
+    st: &mut State,
+    cx: &Context,
+    drive: &str,
+    id: &str,
+    version: &str,
+    app: &str,
+) -> Response {
+    let found = match live_file(st, drive, id, app) {
+        Ok(item) => item.versions.iter().any(|(v, _, _)| v == version),
+        Err(response) => return response,
+    };
+    if !found {
+        return item_missing();
+    }
+    st.counter += 1;
+    let opaque = format!("{:08x}{}", st.counter, random_hex());
+    st.downloads.insert(
+        opaque.clone(),
+        (drive.to_owned(), id.to_owned(), Some(version.to_owned())),
+    );
+    Response::new(302, "text/plain", Vec::new()).with(
+        "Location",
+        &format!("{}/download/{opaque}", cx.download_base),
+    )
+}
+
+/// `GET .../drives/{d}/list`: with `$expand=columns`, whether a column is required.
+fn list_answer(st: &State, req: &Request, drive: &str, app: &str) -> Response {
+    let d = match drive_access(st, drive, app) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let mut value = json!({ "id": d.id, "name": d.name, "displayName": d.name });
+    if expands(req.query(), "columns") {
+        put(
+            &mut value,
+            "columns",
+            json!([
+                { "name": "Title", "required": false },
+                { "name": "Department", "required": d.settings.required_column },
+            ]),
+        );
+    }
+    Response::json(200, &value)
+}
+
+/// `GET .../items/{id}/listItem`: with `$expand=fields`, its moderation status.
+fn list_item_answer(st: &State, req: &Request, drive: &str, id: &str, app: &str) -> Response {
+    let item = match live_file(st, drive, id, app) {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
+    let mut value = json!({ "id": item.id });
+    if expands(req.query(), "fields") {
+        put(
+            &mut value,
+            "fields",
+            json!({ "_ModerationStatus": item.moderation }),
+        );
+    }
+    Response::json(200, &value)
+}
+
+// ---- writes -----------------------------------------------------------------------------------------
+
+/// What a write names: an item, or a name to make under a folder.
+#[derive(Clone, Copy)]
+enum At<'a> {
+    Item(&'a str),
+    New { parent: &'a str, name: &'a str },
+}
+
+/// What a content write turned out to be.
+enum Place {
+    Replace(String),
+    Create { parent: String, name: String },
+}
+
+fn invalid(message: &str) -> Response {
+    Response::error(400, "invalidRequest", message)
+}
+
+fn bad_name() -> Response {
+    invalid("That name is not allowed.")
+}
+
+fn locked() -> Response {
+    Response::error(423, "resourceLocked", "The item is checked out.")
+}
+
+fn name_taken() -> Response {
+    Response::error(409, "nameAlreadyExists", "The name is already in use.")
+}
+
+fn too_large() -> Response {
+    Response::error(413, "maxFileSizeExceeded", "The file is too large.")
+}
+
+fn not_taken() -> Response {
+    Response::error(
+        405,
+        "methodNotAllowed",
+        "The fake Graph does not take that method here.",
+    )
+}
+
+/// Names SharePoint refuses: characters it forbids, a trailing dot or space, `.lock`,
+/// `desktop.ini`, anything with `_vti_`, and no name at all.
+fn forbidden_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    name.is_empty()
+        || name
+            .chars()
+            .any(|c| "\"*:<>?/\\|".contains(c) || c.is_control())
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || lower == ".lock"
+        || lower == "desktop.ini"
+        || lower.contains("_vti_")
+}
+
+/// A drive the application may write to (its site grant is `write`, `owner` or
+/// `fullcontrol`), or the answer to give.
+fn writable<'a>(st: &'a mut State, drive: &str, app: &str) -> Result<&'a mut Drive, Response> {
+    let site = drive_access(st, drive, app)?.site.clone();
+    let may = st.sites.iter().any(|s| {
+        s.name == site
+            && s.grants.iter().any(|g| {
+                g.app_id == app && matches!(g.role.as_str(), "write" | "owner" | "fullcontrol")
+            })
+    });
+    if !may {
+        return Err(denied());
+    }
+    st.drives
+        .get_mut(drive)
+        .ok_or_else(|| Response::error(404, "itemNotFound", "The drive was not found."))
+}
+
+/// 412 when the request's `If-Match` is not the item's eTag.
+fn precondition(req: &Request, item: &Item) -> Option<Response> {
+    let wanted = req.header("if-match")?;
+    (wanted != "*" && wanted != item.etag())
+        .then(|| Response::error(412, "preconditionFailed", "The item has changed."))
+}
+
+/// Whether the query asks for a taken name to fail.
+fn fails_on_taken_name(query: &str) -> bool {
+    parse_form(query)
+        .iter()
+        .any(|(n, v)| n == "@microsoft.graph.conflictBehavior" && v == "fail")
+}
+
+/// What a content write to `at` does, or the refusal.
+fn resolve(d: &Drive, at: At<'_>, fail: bool) -> Result<Place, Response> {
+    match at {
+        At::Item(id) => {
+            let item = d
+                .items
+                .get(id)
+                .filter(|i| !i.deleted)
+                .ok_or_else(item_missing)?;
+            if item.kind != Kind::File {
+                return Err(invalid("Only a file takes content."));
+            }
+            if item.locked() {
+                return Err(locked());
+            }
+            Ok(Place::Replace(item.id.clone()))
+        }
+        At::New { parent, name } => {
+            let under = d
+                .items
+                .get(parent)
+                .filter(|i| !i.deleted && i.kind == Kind::Folder)
+                .ok_or_else(item_missing)?;
+            if forbidden_name(name) {
+                return Err(bad_name());
+            }
+            match d.sibling(&under.id, name, "") {
+                None => Ok(Place::Create {
+                    parent: under.id.clone(),
+                    name: name.to_owned(),
+                }),
+                Some(found) if !fail && found.kind == Kind::File => {
+                    if found.locked() {
+                        Err(locked())
+                    } else {
+                        Ok(Place::Replace(found.id.clone()))
+                    }
+                }
+                Some(_) => Err(name_taken()),
+            }
+        }
+    }
+}
+
+/// Puts the bytes in place; the item's id and whether it is new.
+fn store(d: &mut Drive, place: Place, bytes: &[u8]) -> (String, bool) {
+    let moderation = if d.settings.approval { 2 } else { 0 };
+    match place {
+        Place::Replace(id) => {
+            d.touch(&id, |item, mtime| {
+                item.replace_bytes(bytes, mtime);
+                item.moderation = moderation;
+            });
+            (id, false)
+        }
+        Place::Create { parent, name } => {
+            let id = d.insert(&parent, &name, Kind::File, bytes);
+            if let Some(item) = d.items.get_mut(&id) {
+                item.moderation = moderation;
+            }
+            (id, true)
+        }
+    }
+}
+
+/// The `publication` facet of an upload's answer, as the library's settings make it.
+fn publication(item: &Item, settings: FakeSettings) -> Value {
+    let level = if settings.check_out || settings.required_column {
+        "checkout"
+    } else {
+        "published"
+    };
+    let version = if settings.minor_versions {
+        "0.1"
+    } else {
+        item.versions.last().map_or("1.0", |(id, _, _)| id.as_str())
+    };
+    json!({ "level": level, "versionId": version })
+}
+
+/// The answer to an upload: the item as it is now, 201 when it is new.
+fn written(d: &Drive, id: &str, created: bool) -> Response {
+    let Some(item) = d.items.get(id) else {
+        return item_missing();
+    };
+    let mut value = item_json(d, item, false);
+    put(&mut value, "publication", publication(item, d.settings));
+    Response::json(if created { 201 } else { 200 }, &value)
+}
+
+fn write(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) -> Response {
+    let named = |parent: &str, name: &str| parent.ends_with(':') && name.ends_with(':');
+    let response = match (req.method.as_str(), rest) {
+        ("PUT", ["drives", d, "items", id, "content"]) => {
+            put_content(st, req, d, At::Item(id), app)
+        }
+        ("PUT", ["drives", d, "items", p, n, "content"]) if named(p, n) => {
+            let at = At::New {
+                parent: p.trim_end_matches(':'),
+                name: n.trim_end_matches(':'),
+            };
+            put_content(st, req, d, at, app)
+        }
+        ("POST", ["drives", d, "items", id, "createUploadSession"]) => {
+            return open_session(st, cx, req, d, At::Item(id), app);
+        }
+        ("POST", ["drives", d, "items", p, n, "createUploadSession"]) if named(p, n) => {
+            let at = At::New {
+                parent: p.trim_end_matches(':'),
+                name: n.trim_end_matches(':'),
+            };
+            return open_session(st, cx, req, d, at, app);
+        }
+        ("POST", ["drives", d, "items", parent, "children"]) => new_folder(st, req, d, parent, app),
+        ("PATCH", ["drives", d, "items", id]) => patch_item(st, req, d, id, app),
+        ("DELETE", ["drives", d, "items", id]) => delete_item(st, d, id, true, app),
+        ("POST", ["drives", d, "items", id, "permanentDelete"]) => {
+            delete_item(st, d, id, false, app)
+        }
+        _ => not_taken(),
+    };
+    if (200..300).contains(&response.status) {
+        st.writes += 1;
+    }
+    response
+}
+
+fn put_content(st: &mut State, req: &Request, drive: &str, at: At<'_>, app: &str) -> Response {
+    let max = st.max_file_size;
+    let d = match writable(st, drive, app) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let place = match resolve(d, at, fails_on_taken_name(req.query())) {
+        Ok(place) => place,
+        Err(response) => return response,
+    };
+    if let Place::Replace(id) = &place
+        && let Some(item) = d.items.get(id)
+        && let Some(refused) = precondition(req, item)
+    {
+        return refused;
+    }
+    if max.is_some_and(|limit| u64::try_from(req.body.len()).unwrap_or(u64::MAX) > limit) {
+        return too_large();
+    }
+    let (id, created) = store(d, place, &req.body);
+    written(d, &id, created)
+}
+
+fn open_session(
+    st: &mut State,
+    cx: &Context,
+    req: &Request,
+    drive: &str,
+    at: At<'_>,
+    app: &str,
+) -> Response {
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let fail = body
+        .pointer("/item/@microsoft.graph.conflictBehavior")
+        .and_then(Value::as_str)
+        == Some("fail");
+    let d = match writable(st, drive, app) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let dest = match resolve(d, at, fail) {
+        Ok(Place::Replace(id)) => Dest::Item(id),
+        Ok(Place::Create { parent, name }) => Dest::New { parent, name },
+        Err(response) => return response,
+    };
+    st.counter += 1;
+    let opaque = format!("{:08x}{}", st.counter, random_hex());
+    st.sessions.insert(
+        opaque.clone(),
+        Session {
+            drive: drive.to_owned(),
+            dest,
+            fail,
+            received: Vec::new(),
+            total: None,
+        },
+    );
+    Response::json(
+        200,
+        &json!({
+            "uploadUrl": format!(
+                "{}/upload/{opaque}?tempauth={}",
+                cx.download_base,
+                random_hex()
+            ),
+            "expirationDateTime": rfc3339(BASE_MTIME + 7 * 86_400),
+        }),
+    )
+}
+
+/// `bytes {first}-{last}/{total}`.
+fn parse_range(text: &str) -> Option<(u64, u64, u64)> {
+    let (span, total) = text.strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    Some((
+        first.trim().parse().ok()?,
+        last.trim().parse().ok()?,
+        total.trim().parse().ok()?,
+    ))
+}
+
+/// `PUT /upload/{opaque}`: a piece of an upload session. Pieces take no token.
+fn upload_piece(st: &mut State, req: &Request, opaque: &str) -> Response {
+    if req.header("authorization").is_some() {
+        st.seen.download_token_faults += 1;
+    }
+    let max = st.max_file_size;
+    let Some(session) = st.sessions.get_mut(opaque) else {
+        return Response::error(404, "itemNotFound", "The upload session is gone.");
+    };
+    let length = u64::try_from(req.body.len()).unwrap_or(u64::MAX);
+    let Some((first, last, total)) = req.header("content-range").and_then(parse_range) else {
+        return invalid("A Content-Range is needed.");
+    };
+    if last < first || last >= total || last - first + 1 != length {
+        return invalid("The range does not fit the piece.");
+    }
+    if session.total.is_some_and(|known| known != total) {
+        return invalid("The total changed.");
+    }
+    let have = u64::try_from(session.received.len()).unwrap_or(u64::MAX);
+    if first != have {
+        return Response::error(416, "invalidRange", "The piece is not the next one.");
+    }
+    if max.is_some_and(|limit| total > limit) {
+        st.sessions.remove(opaque);
+        return too_large();
+    }
+    let is_last = last + 1 == total;
+    if !is_last && length % UPLOAD_MULTIPLE != 0 {
+        return invalid("A piece must be a multiple of 320 KiB.");
+    }
+    session.total = Some(total);
+    session.received.extend_from_slice(&req.body);
+    if !is_last {
+        return Response::json(
+            202,
+            &json!({
+                "expirationDateTime": rfc3339(BASE_MTIME + 7 * 86_400),
+                "nextExpectedRanges": [format!("{}-", last + 1)],
+            }),
+        );
+    }
+    let Some(done) = st.sessions.remove(opaque) else {
+        return item_missing();
+    };
+    let Some(d) = st.drives.get_mut(&done.drive) else {
+        return Response::error(404, "itemNotFound", "The drive was not found.");
+    };
+    let place = match resolve(d, done.dest.at(), done.fail) {
+        Ok(place) => place,
+        Err(response) => return response,
+    };
+    let (id, created) = store(d, place, &done.received);
+    written(d, &id, created)
+}
+
+fn new_folder(st: &mut State, req: &Request, drive: &str, parent: &str, app: &str) -> Response {
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let d = match writable(st, drive, app) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let Some(under) = d
+        .items
+        .get(parent)
+        .filter(|i| !i.deleted && i.kind == Kind::Folder)
+        .map(|i| i.id.clone())
+    else {
+        return item_missing();
+    };
+    let Some(name) = body.get("name").and_then(Value::as_str) else {
+        return invalid("A name is needed.");
+    };
+    if body.get("folder").is_none() {
+        return invalid("Only folders are made here.");
+    }
+    if forbidden_name(name) {
+        return bad_name();
+    }
+    if d.sibling(&under, name, "").is_some() {
+        return name_taken();
+    }
+    let id = d.insert(&under, name, Kind::Folder, &[]);
+    match d.items.get(&id) {
+        Some(item) => Response::json(201, &item_json(d, item, false)),
+        None => item_missing(),
+    }
+}
+
+/// `PATCH .../items/{id}`: a new name, a new parent, or both. A folder moves whole.
+fn patch_item(st: &mut State, req: &Request, drive: &str, id: &str, app: &str) -> Response {
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let d = match writable(st, drive, app) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let Some(item) = d.items.get(id).filter(|i| !i.deleted && i.id != d.root) else {
+        return item_missing();
+    };
+    if item.locked() {
+        return locked();
+    }
+    if let Some(refused) = precondition(req, item) {
+        return refused;
+    }
+    let new_name = body.get("name").and_then(Value::as_str);
+    let new_parent = body.pointer("/parentReference/id").and_then(Value::as_str);
+    if new_name.is_none() && new_parent.is_none() {
+        return invalid("A name or a parent is needed.");
+    }
+    let name = new_name.unwrap_or(&item.name).to_owned();
+    let parent = new_parent
+        .map(str::to_owned)
+        .or_else(|| item.parent.clone())
+        .unwrap_or_default();
+    if forbidden_name(&name) {
+        return bad_name();
+    }
+    let Some(target) = d
+        .items
+        .get(&parent)
+        .filter(|i| !i.deleted && i.kind == Kind::Folder)
+    else {
+        return item_missing();
+    };
+    // Not into itself or its own descendants.
+    let mut up = Some(target.id.as_str());
+    while let Some(current) = up {
+        if current == id {
+            return invalid("A folder cannot move into itself.");
+        }
+        up = d.items.get(current).and_then(|i| i.parent.as_deref());
+    }
+    // A name that differs from the item's own only in case is not a clash.
+    if d.sibling(&target.id, &name, id).is_some() {
+        return name_taken();
+    }
+    let parent = target.id.clone();
+    d.touch(id, |item, _| {
+        item.name = name;
+        item.parent = Some(parent);
+    });
+    match d.items.get(id) {
+        Some(item) => Response::json(200, &item_json(d, item, false)),
+        None => item_missing(),
+    }
+}
+
+/// `DELETE` (to the recycle bin) and `permanentDelete` (`bin` false).
+fn delete_item(st: &mut State, drive: &str, id: &str, bin: bool, app: &str) -> Response {
+    let permanent_allowed = st.permanent_delete;
+    let d = match writable(st, drive, app) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    if !bin && !permanent_allowed {
+        return denied();
+    }
+    if id == d.root {
+        return invalid("The root cannot be deleted.");
+    }
+    match d.items.get(id).filter(|i| !i.deleted) {
+        None => return item_missing(),
+        Some(item) if item.locked() => return locked(),
+        Some(_) => {}
+    }
+    d.remove(id, bin);
+    Response::new(204, "text/plain", Vec::new())
+}
+
 // ---- Graph's shapes ------------------------------------------------------------------------------
 
 fn put(value: &mut Value, key: &str, entry: Value) {
@@ -1894,7 +2801,7 @@ fn item_json(drive: &Drive, item: &Item, hierarchical: bool) -> Value {
         "id": item.id,
         "name": item.name,
         "size": item.bytes.len(),
-        "eTag": format!("\"{{{}}},{}\"", item.id, item.version),
+        "eTag": item.etag(),
         "cTag": format!("\"c:{{{}}},{}\"", item.id, item.version),
         "createdDateTime": rfc3339(BASE_MTIME),
         "lastModifiedDateTime": stamp,
