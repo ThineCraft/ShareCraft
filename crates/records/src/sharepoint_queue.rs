@@ -620,6 +620,18 @@ impl Db {
         Ok(entries)
     }
 
+    /// Whether an entry (of either kind) is still queued at `seq`.
+    pub async fn entry_queued(&self, seq: i64) -> Result<bool, DbError> {
+        let queued: bool = sqlx::query_scalar(
+            "select exists (select 1 from source_writes where seq = $1) \
+                 or exists (select 1 from sharepoint_ops where seq = $1)",
+        )
+        .bind(seq)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(queued)
+    }
+
     /// Removes the structure change at `seq`: it was sent. Whether there was one. (A content
     /// entry is finished by [`Db::finish_write`].)
     pub async fn finish_op(&self, seq: i64) -> Result<bool, DbError> {

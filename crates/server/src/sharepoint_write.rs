@@ -765,6 +765,25 @@ pub(crate) async fn restore(
     actor: &User,
     entry: NodeId,
 ) -> Result<Restored, ApiError> {
+    restore_with(state, actor, entry, false).await
+}
+
+/// [`restore`] for a caller that already holds the library's source lock (a discard undoing a
+/// queued delete): the lock is not taken again.
+pub(crate) async fn restore_held(
+    state: &AppState,
+    actor: &User,
+    entry: NodeId,
+) -> Result<Restored, ApiError> {
+    restore_with(state, actor, entry, true).await
+}
+
+async fn restore_with(
+    state: &AppState,
+    actor: &User,
+    entry: NodeId,
+    lock_held: bool,
+) -> Result<Restored, ApiError> {
     let db = state.db();
     let library = match writable_place(db, actor.id, entry).await? {
         Place::External(Store::SharePoint(target)) => target.library,
@@ -809,7 +828,11 @@ pub(crate) async fn restore(
     if !parent_live {
         return Err(ApiError::ParentInBin);
     }
-    let lock = lock_source(db, library).await?;
+    let lock = if lock_held {
+        None
+    } else {
+        Some(lock_source(db, library).await?)
+    };
 
     // Every node deleted with the entry, each folder before what is in it.
     let mut members = Vec::new();

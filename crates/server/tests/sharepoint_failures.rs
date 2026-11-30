@@ -361,7 +361,7 @@ async fn four_changes(env: &Env) -> (NodeId, NodeId, NodeId, NodeId) {
     (folder, inside, sub, x)
 }
 
-/// Review Focus: names ShareCraft allows but SharePoint forbids. A new file `notes.lock` and a
+/// Review Focus: names ShareCraft allows but SharePoint forbids. A new file `.lock` and a
 /// rename to a `_vti_` name fail, each with its reason; a later save of the renamed file is held
 /// behind its rename; an unrelated save goes out. A trailing dot is refused by ShareCraft itself,
 /// before anything is queued.
@@ -373,9 +373,7 @@ async fn forbidden_name_fails_only_its_entry_and_dependents() {
     env.sync().await;
     let a = env.child(env.library, "a.txt").await;
 
-    let notes = env
-        .upload(env.library, "notes.lock", b"lock notes", false)
-        .await;
+    let notes = env.upload(env.library, ".lock", b"lock notes", false).await;
     let (status, body) = env
         .call(
             Method::PATCH,
@@ -403,11 +401,7 @@ async fn forbidden_name_fails_only_its_entry_and_dependents() {
         entries_of(&queue, notes),
         [("failed", Some(BAD_NAME.to_owned()))]
     );
-    assert!(
-        env.fake
-            .child(&env.drive, &env.root, "notes.lock")
-            .is_none()
-    );
+    assert!(env.fake.child(&env.drive, &env.root, ".lock").is_none());
     assert_eq!(
         entries_of(&queue, a),
         [("failed", Some(BAD_NAME.to_owned())), ("ready", None)],
@@ -689,4 +683,198 @@ async fn restricted_item_is_held_as_failed() {
     // Never written, however often it is tried.
     env.drain().await;
     assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"before");
+}
+
+// ---- fix round 1: discard under the lock, and each kind of undo ----------------------------
+
+/// A change made inside the failed folder between the question and the confirmation: the
+/// count is judged again under the lock, the answer names the new count, and nothing changes.
+#[tokio::test]
+async fn discard_count_changed_since_the_question_is_asked_again() {
+    let env = Env::new().await;
+    let (folder, _, _, _) = four_changes(&env).await;
+    env.upload(folder, "late.txt", b"late", false).await;
+    let before = env.queue().await;
+    let (status, body) = env
+        .call(
+            Method::DELETE,
+            &format!("{}?dependents=3", env.writes_path(folder)),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "discard_has_dependents", "{body}");
+    assert_eq!(body["count"], 4, "{body}");
+    assert_eq!(env.queue().await, before);
+    assert_eq!(
+        env.names(folder).await,
+        ["Sub", "inside.txt", "late.txt", "x.txt"]
+    );
+}
+
+/// A save that lands while a discard of the file's failed change is deciding restamps the
+/// change: the discard withdraws nothing (404), the file is not deleted, and the newer save is
+/// sent.
+#[tokio::test]
+async fn save_racing_a_discard_is_kept() {
+    let env = Env::new().await;
+    env.sync().await;
+    env.fake.set_max_file_size(10);
+    let node = env
+        .upload(env.library, "n.txt", b"twenty bytes, at least", false)
+        .await;
+    env.drain().await;
+    assert_eq!(
+        entries_of(&env.queue().await, node),
+        [("failed", Some(TOO_LARGE.to_owned()))]
+    );
+
+    let (reached, release) = server::sharepoint_queue::hold_next_discard_for_tests(env.library);
+    let request = env
+        .server
+        .http(Some(&env.admin))
+        .delete(env.server.url(&env.writes_path(node)));
+    let discard = tokio::spawn(async move { request.send().await.unwrap().status() });
+    reached.notified().await;
+    env.upload(env.library, "n.txt", b"newer", true).await;
+    release.notify_one();
+    assert_eq!(discard.await.unwrap(), StatusCode::NOT_FOUND);
+
+    assert_eq!(env.child(env.library, "n.txt").await, node, "not deleted");
+    assert_eq!(entries_of(&env.queue().await, node), [("ready", None)]);
+    env.fake.set_max_file_size(1024 * 1024);
+    env.drain().await;
+    let id = env
+        .fake
+        .child(&env.drive, &env.root, "n.txt")
+        .expect("the newer save went out");
+    assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"newer");
+    assert!(env.queue().await.is_empty());
+}
+
+/// A delete waiting in SharePoint (the file is checked out there) is discarded by restoring the
+/// file from ShareCraft's bin; SharePoint keeps the same item.
+#[tokio::test]
+async fn discard_of_a_delete_restores_it_from_the_bin() {
+    let env = Env::new().await;
+    let id = env.file("d.txt", b"d bytes");
+    env.sync().await;
+    let d = env.child(env.library, "d.txt").await;
+    assert!(env.fake.set_checked_out_by(&env.drive, &id, Some("Sam")));
+    let (status, body) = env
+        .call(Method::DELETE, &format!("/api/nodes/{}", d.0), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    env.drain().await;
+    assert_eq!(entries_of(&env.queue().await, d)[0].0, "waiting");
+    assert!(env.names(env.library).await.is_empty());
+
+    let (status, body) = env.call(Method::DELETE, &env.writes_path(d), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(env.names(env.library).await, ["d.txt"]);
+    assert_eq!(env.child(env.library, "d.txt").await, d);
+    assert!(
+        env.queue().await.iter().all(|e| !matches!(
+            e.what,
+            Queued::Op {
+                kind: records::OpKind::Delete,
+                ..
+            }
+        )),
+        "the delete is withdrawn"
+    );
+    assert!(env.fake.set_checked_out_by(&env.drive, &id, None));
+    env.drain().await;
+    assert_eq!(env.fake.child(&env.drive, &env.root, "d.txt"), Some(id));
+    assert!(env.fake.recycle_bin(&env.drive).is_empty());
+    assert!(env.queue().await.is_empty());
+}
+
+/// A changed file whose save failed shows SharePoint's bytes again, with a new revision.
+#[tokio::test]
+async fn discard_of_a_changed_file_shows_sharepoint_bytes_again() {
+    let env = Env::new().await;
+    let id = env.file("a.txt", b"small");
+    env.sync().await;
+    let a = env.child(env.library, "a.txt").await;
+    env.fake.set_max_file_size(10);
+    env.upload(env.library, "a.txt", b"twenty bytes, at least", true)
+        .await;
+    env.drain().await;
+    let failed_revision = env.doc(a).await["revision"].as_str().unwrap().to_owned();
+
+    let (status, body) = env.call(Method::DELETE, &env.writes_path(a), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(env.queue().await.is_empty());
+    assert!(env.db().pending_write(a).await.unwrap().is_none());
+    let doc = env.doc(a).await;
+    assert_ne!(doc["revision"], failed_revision.as_str(), "{doc}");
+    let response = env
+        .server
+        .http(Some(&env.admin))
+        .get(env.server.url(&format!("/api/docs/{}/content", a.0)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"small");
+    assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"small");
+}
+
+/// A rename SharePoint refused is put back under its old name, tracking included.
+#[tokio::test]
+async fn discard_of_a_rename_puts_the_old_name_back() {
+    let env = Env::new().await;
+    let id = env.file("a.txt", b"a bytes");
+    env.sync().await;
+    let a = env.child(env.library, "a.txt").await;
+    env.patch(a, json!({ "name": "draft_vti_.txt" })).await;
+    env.drain().await;
+    assert_eq!(
+        entries_of(&env.queue().await, a),
+        [("failed", Some(BAD_NAME.to_owned()))]
+    );
+
+    let (status, body) = env.call(Method::DELETE, &env.writes_path(a), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(env.names(env.library).await, ["a.txt"]);
+    let tracked = env.db().source_item_of(a).await.unwrap().unwrap();
+    assert_eq!(tracked.repository_path, "a.txt");
+    assert!(env.queue().await.is_empty());
+    let writes = env.fake.writes();
+    env.drain().await;
+    assert_eq!(env.fake.writes(), writes, "nothing is sent");
+    assert_eq!(env.fake.child(&env.drive, &env.root, "a.txt"), Some(id));
+}
+
+/// An owner may discard a change someone else made.
+#[tokio::test]
+async fn owner_discards_someone_elses_change() {
+    let env = Env::new().await;
+    env.sync().await;
+    let eve = env.person("Eve Editor", "editor").await;
+    env.fake.set_max_file_size(10);
+    let library = env.library.0.to_string();
+    let response = env
+        .server
+        .http(Some(&eve))
+        .post(env.server.url("/api/docs/upload"))
+        .query(&[("parent", library.as_str()), ("name", "eve.bin")])
+        .body(vec![7u8; 11])
+        .send()
+        .await
+        .unwrap();
+    let (status, body) = answer(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let node = NodeId(body["id"].as_str().unwrap().parse().unwrap());
+    env.drain().await;
+    assert_eq!(
+        entries_of(&env.queue().await, node),
+        [("failed", Some(TOO_LARGE.to_owned()))]
+    );
+
+    let (status, body) = env.call(Method::DELETE, &env.writes_path(node), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(env.queue().await.is_empty());
+    assert!(env.names(env.library).await.is_empty(), "the new file went");
 }

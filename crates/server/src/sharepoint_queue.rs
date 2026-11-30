@@ -100,13 +100,34 @@ async fn claim_delete(state: &AppState, library: NodeId, seq: i64) -> Option<Cla
     Some(Claim(library.0, seq))
 }
 
+/// Claims the entry at `seq` of `library` (not a delete: see [`claim_delete`]) for sending, if
+/// it is still queued: a discard deciding meanwhile either withdrew it first, or sees it in
+/// flight and does not touch it.
+async fn claim_entry(state: &AppState, library: NodeId, seq: i64) -> Option<Claim> {
+    let _deciding = DECIDING.lock().await;
+    match state.db().entry_queued(seq).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
+            return None;
+        }
+    }
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((library.0, seq));
+    Some(Claim(library.0, seq))
+}
+
 /// Held by a restore while it reads which deletes are queued and withdraws them, so no delete
 /// is claimed for sending in between.
 pub(crate) async fn deciding() -> tokio::sync::MutexGuard<'static, ()> {
     DECIDING.lock().await
 }
 
-/// Whether the delete at `seq` of `library` is being sent now: a restore takes it as sent.
+/// Whether the entry at `seq` of `library` is being sent now: a restore takes a delete so as
+/// sent, and a discard leaves the library busy.
 pub(crate) fn delete_in_flight(library: NodeId, seq: i64) -> bool {
     IN_FLIGHT
         .lock()
@@ -660,11 +681,29 @@ async fn send_library(state: &AppState, library: NodeId, now: OffsetDateTime) ->
                 break 'turn;
             };
             let op = matches!(entry.what, Queued::Op { .. });
+            // Claimed while it is sent, so a discard never undoes it meanwhile; one withdrawn
+            // since the queue was read is not sent. A delete is claimed by `send_delete`.
+            let is_delete = matches!(
+                entry.what,
+                Queued::Op {
+                    kind: OpKind::Delete,
+                    ..
+                }
+            );
+            let claim = if is_delete {
+                None
+            } else {
+                match claim_entry(state, library, seq).await {
+                    Some(claim) => Some(claim),
+                    None => continue,
+                }
+            };
             let step = if op {
                 send_op(state, conn, entry, now).await
             } else {
                 send_content(state, conn, entry, now).await
             };
+            drop(claim);
             // The try of an away library: SharePoint took it (or refused only that entry), so
             // the library is back and the rest flow; still away, the turn ends. An entry left
             // untouched (still being scanned, say) is no answer: the next one is tried.
@@ -878,7 +917,16 @@ async fn send_row(
         };
     }
     let node = match db.node(row.node).await {
-        Ok(Some(node)) => node,
+        Ok(Some(node)) if !node.deleted => node,
+        // A new file deleted in ShareCraft is never made in SharePoint: its change goes.
+        Ok(Some(_)) => {
+            eprintln!("sharecraft-server: a change of a deleted new file was withdrawn, not sent");
+            if let Err(e) = db.drop_entries(&[seq]).await {
+                eprintln!("sharecraft-server: cannot withdraw a change of a deleted file: {e}");
+                return Step::Untouched;
+            }
+            return Step::Acted;
+        }
         Ok(None) => return Step::Untouched,
         Err(e) => {
             eprintln!("sharecraft-server: cannot read a queued item: {e}");
@@ -1675,6 +1723,14 @@ pub(crate) async fn retry(
 /// library (`404`, `403` as for [`retry`]). With dependents, `confirmed` must be their count,
 /// else `409 discard_has_dependents {count}` and nothing changes. Records
 /// `source.write_discarded {node, count}`; answers how many changes were discarded.
+///
+/// The whole discard runs under the library's source lock (`409 source_busy` after ten
+/// seconds), and the queue is read, counted and judged again under it. Every change but a delete
+/// is withdrawn first, while no entry can be claimed for sending (`409 source_busy` when one of
+/// them is being sent now), and only a change actually withdrawn is undone: a newer save that
+/// restamped a content change meanwhile stays, with its file (`404` when nothing was left to
+/// discard). A delete is undone by a restore, which withdraws it itself; when a name was taken
+/// meanwhile the restore may queue a rename to put the item where it now is (D135).
 pub(crate) async fn discard(
     state: &AppState,
     actor: &User,
@@ -1682,7 +1738,11 @@ pub(crate) async fn discard(
     node: NodeId,
     confirmed: Option<u64>,
 ) -> Result<u64, ApiError> {
+    let db = state.db();
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    own_entry(state, actor, library, node).await?;
+    let lock = crate::source_write::lock_source(db, library).await?;
+    // Read again under the lock: the queue may have changed since.
     let (queue, entry) = own_entry(state, actor, library, node).await?;
     let ancestors = ancestors_of(state, library, &queue)
         .await
@@ -1695,35 +1755,93 @@ pub(crate) async fn discard(
     seqs.push(entry.seq);
     seqs.sort_unstable_by(|a, b| b.cmp(a));
     let by_seq: HashMap<i64, &QueueEntry> = queue.iter().map(|e| (e.seq, e)).collect();
+    let chosen: Vec<&QueueEntry> = seqs
+        .iter()
+        .filter_map(|seq| by_seq.get(seq).copied())
+        .collect();
+    let is_delete = |e: &QueueEntry| {
+        matches!(
+            e.what,
+            Queued::Op {
+                kind: OpKind::Delete,
+                ..
+            }
+        )
+    };
+    // A new file goes with its change: the person must be allowed to delete it, judged before
+    // anything is withdrawn.
+    for e in chosen
+        .iter()
+        .filter(|e| matches!(e.what, Queued::Content(_)))
+    {
+        if db
+            .source_item_of(e.node)
+            .await
+            .map_err(unavailable)?
+            .is_none()
+        {
+            let access = db
+                .effective_access(actor.id, e.node)
+                .await
+                .map_err(unavailable)?
+                .ok_or(ApiError::NotFound)?;
+            crate::tree::require(&access, records::Perms::DELETE)?;
+        }
+    }
+    discard_gate(library).await;
+    // Withdrawn while no entry can be claimed for sending; one being sent now is left alone.
+    let deciding = DECIDING.lock().await;
+    if chosen.iter().any(|e| delete_in_flight(library, e.seq)) {
+        return Err(ApiError::SourceBusy);
+    }
+    let mut withdrawn: HashSet<i64> = HashSet::new();
+    for e in chosen.iter().filter(|e| !is_delete(e)) {
+        if db.drop_entries(&[e.seq]).await.map_err(unavailable)? > 0 {
+            withdrawn.insert(e.seq);
+        }
+    }
+    drop(deciding);
     let mut discarded = 0u64;
-    for seq in seqs {
-        let Some(undone) = by_seq.get(&seq) else {
+    let mut outcome = Ok(());
+    for e in chosen {
+        if !is_delete(e) && !withdrawn.contains(&e.seq) {
             continue;
-        };
-        undo(state, actor, library, undone).await?;
+        }
+        if let Err(error) = undo(state, actor, library, e).await {
+            outcome = Err(error);
+            break;
+        }
         discarded += 1;
     }
-    let document = state
-        .db()
-        .node(node)
-        .await
-        .map_err(unavailable)?
-        .filter(|found| found.kind == records::NodeKind::Document)
-        .map(|_| collab_core::ids::DocId(node.0));
-    state.events().emit(NewEvent {
-        kind: "source.write_discarded",
-        actor: Some(actor.id),
-        subject: None,
-        document,
-        node: Some(library),
-        detail: serde_json::json!({ "node": node.0.to_string(), "count": discarded }),
-    });
+    drop(lock);
+    if discarded > 0 {
+        let document = db
+            .node(node)
+            .await
+            .map_err(unavailable)?
+            .filter(|found| found.kind == records::NodeKind::Document)
+            .map(|_| collab_core::ids::DocId(node.0));
+        state.events().emit(NewEvent {
+            kind: "source.write_discarded",
+            actor: Some(actor.id),
+            subject: None,
+            document,
+            node: Some(library),
+            detail: serde_json::json!({ "node": node.0.to_string(), "count": discarded }),
+        });
+    }
+    outcome?;
+    if discarded == 0 {
+        // A newer change replaced the one the person saw: there was nothing left to discard.
+        return Err(ApiError::NotFound);
+    }
     Ok(discarded)
 }
 
-/// Undoes the queued change `entry` of `library` in ShareCraft and withdraws it (see
-/// [`discard`]). All but a delete run under the library's source lock (`409 source_busy`); a
-/// delete's restore takes it itself.
+/// Undoes the queued change `entry` of `library` in ShareCraft, under the library's source lock
+/// the discard holds (see [`discard`]). Every change but a delete was withdrawn already; a
+/// delete is withdrawn by its restore, and one whose item is no longer in the bin (purged) just
+/// goes.
 async fn undo(
     state: &AppState,
     actor: &User,
@@ -1731,58 +1849,24 @@ async fn undo(
     entry: &QueueEntry,
 ) -> Result<(), ApiError> {
     let db = state.db();
-    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let node = entry.node;
-    if let Queued::Op {
-        kind: OpKind::Delete,
-        ..
-    } = entry.what
-    {
-        // The restore withdraws the queued delete itself; an item no longer in the bin (it
-        // was purged) cannot come back, and its delete just goes.
-        return match crate::sharepoint_write::restore(state, actor, node).await {
+    match &entry.what {
+        Queued::Op {
+            kind: OpKind::Delete,
+            ..
+        } => match crate::sharepoint_write::restore_held(state, actor, node).await {
             Ok(_) | Err(ApiError::NotFound) => {
-                db.drop_entries(&[entry.seq]).await.map_err(unavailable)?;
+                db.drop_entries(&[entry.seq])
+                    .await
+                    .map_err(|e| ApiError::unavailable(&e))?;
                 Ok(())
             }
             Err(e) => Err(e),
-        };
-    }
-    if let Queued::Op {
-        kind: OpKind::Folder,
-        ..
-    } = entry.what
-    {
-        // Withdrawn under the lock; the folder goes after it, as a create that could not be
-        // queued is taken back.
-        let lock = crate::source_write::lock_source(db, library).await?;
-        db.drop_entries(&[entry.seq]).await.map_err(unavailable)?;
-        drop(lock);
-        return crate::sharepoint_write::take_back_folder(state, actor, node).await;
-    }
-    let lock = crate::source_write::lock_source(db, library).await?;
-    match &entry.what {
-        Queued::Content(_) => {
-            let tracked = db
-                .source_item_of(node)
-                .await
-                .map_err(unavailable)?
-                .is_some();
-            if !tracked {
-                // A new file goes with its change: the person must be allowed to delete it,
-                // judged before anything is withdrawn.
-                let access = db
-                    .effective_access(actor.id, node)
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or(ApiError::NotFound)?;
-                crate::tree::require(&access, records::Perms::DELETE)?;
-            }
-            db.drop_entries(&[entry.seq]).await.map_err(unavailable)?;
-            if !tracked {
-                crate::api::nodes::delete_one(state, actor, node).await?;
-            }
-        }
+        },
+        Queued::Op {
+            kind: OpKind::Folder,
+            ..
+        } => crate::sharepoint_write::take_back_folder(state, actor, node).await,
         Queued::Op {
             old_name,
             old_parent,
@@ -1796,12 +1880,50 @@ async fn undo(
                 old_name.as_deref(),
                 *old_parent,
             )
-            .await?;
-            db.drop_entries(&[entry.seq]).await.map_err(unavailable)?;
+            .await
+        }
+        // A changed file shows SharePoint's bytes again (its withdrawal gave it a fresh
+        // revision); a new file goes.
+        Queued::Content(_) => {
+            let tracked = db
+                .source_item_of(node)
+                .await
+                .map_err(|e| ApiError::unavailable(&e))?
+                .is_some();
+            if tracked {
+                Ok(())
+            } else {
+                crate::api::nodes::delete_one(state, actor, node).await
+            }
         }
     }
-    drop(lock);
-    Ok(())
+}
+
+/// Per library, a discard paused once it has judged the queue under the lock (tests only).
+static DISCARD_GATES: LazyLock<Mutex<HashMap<Uuid, Gate>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Pauses the next discard in `library` once it has read and counted the queue under the
+/// library's source lock, before it withdraws anything (tests only). Answers the notice given
+/// when it is reached and the one that lets it go.
+pub fn hold_next_discard_for_tests(library: NodeId) -> (Arc<Notify>, Arc<Notify>) {
+    let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    DISCARD_GATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(library.0, gate.clone());
+    gate
+}
+
+async fn discard_gate(library: NodeId) {
+    let gate = DISCARD_GATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&library.0);
+    if let Some((reached, release)) = gate {
+        reached.notify_one();
+        release.notified().await;
+    }
 }
 
 #[cfg(test)]
