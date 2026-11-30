@@ -55,7 +55,7 @@ use crate::room::credited_name;
 use crate::s3_source::nameable_segment;
 use crate::s3_write::object_key;
 use crate::scan::require_available;
-use crate::source_write::{Place, create_staged, staged_path, writable_place, write_limit};
+use crate::source_write::{Place, Store, create_staged, staged_path, writable_place, write_limit};
 use crate::tree;
 use crate::{AppState, auth::Signed};
 
@@ -1312,11 +1312,11 @@ pub(crate) async fn upload(
     let user = signed.session.user;
     // A replace is a new version of a file in `parent`, so the one check covers both. Into a
     // read-and-write library the file goes to its store.
-    if let Place::External(_) = writable_place(state.db(), user.id, parent).await? {
+    if let Place::External(store) = writable_place(state.db(), user.id, parent).await? {
         return upload_external(
             state,
             user,
-            parent,
+            (parent, store),
             (name, editor, cleaned_from),
             choice,
             request,
@@ -1409,7 +1409,7 @@ pub(crate) async fn upload(
 async fn upload_external(
     state: AppState,
     user: User,
-    parent: NodeId,
+    (parent, store): (NodeId, Store),
     (name, editor, cleaned_from): (String, Editor, Option<String>),
     choice: Option<NameConflict>,
     request: Request,
@@ -1423,15 +1423,19 @@ async fn upload_external(
         .rsplit('/')
         .next()
         .is_some_and(|last| nameable_segment(last) && !records::reserved_name(last));
-    let keyed = match state.s3().target(&state, library).await {
-        Ok(target) => object_key(&target, &path).is_some(),
-        // Not approved, or unreadable: the worker reports it; the name is judged on its own.
-        Err(_) => true,
+    // Only a bucket has keys; SharePoint judges its own names when the change is sent.
+    let keyed = match &store {
+        Store::S3(_) => match state.s3().target(&state, library).await {
+            Ok(target) => object_key(&target, &path).is_some(),
+            // Not approved, or unreadable: the worker reports it; the name is judged on its own.
+            Err(_) => true,
+        },
+        Store::SharePoint(_) => true,
     };
     if !nameable || !keyed {
         return Err(ApiError::InvalidName);
     }
-    let limit = write_limit(&state)
+    let limit = write_limit(&state, &store)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
     let declared = request

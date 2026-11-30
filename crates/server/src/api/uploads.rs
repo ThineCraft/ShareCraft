@@ -76,7 +76,7 @@ use crate::auth::Signed;
 use crate::blobs::{ChannelReader, Held, release};
 use crate::file_room::{FileLink, SaveReply, check_upload, upload_version};
 use crate::source_write::{
-    Place, create_staged, external_path, is_bucket_file, writable_place, write_limit,
+    Place, SavesTo, Store, create_staged, external_path, saves_to, writable_place, write_limit,
 };
 use crate::{AppState, tree};
 
@@ -369,15 +369,15 @@ pub(crate) async fn store_version(
 ) -> SaveReply {
     let blob = held.blob();
     // When the records cannot say which store the file lives in, no session is opened: a
-    // bucket file must never be saved to Git.
-    let Ok(bucket_file) = is_bucket_file(state, doc).await else {
+    // bucket or SharePoint file must never be saved to Git.
+    let Ok(saves) = saves_to(state, doc).await else {
         discard(state, held).await;
         return SaveReply::Failed;
     };
     // A session that ended before taking the upload wrote nothing for it; it is opened again.
     let mut reply = SaveReply::Failed;
     for _ in 0..SESSION_ATTEMPTS {
-        let link = session_of(state, doc, name, bucket_file);
+        let link = session_of(state, doc, name, saves);
         if let Ok(answer) =
             upload_version(&link, user.id, user.name.clone(), base.clone(), blob).await
         {
@@ -406,8 +406,8 @@ pub(crate) async fn start(
     }
     if body.size > state.config().max_file_bytes {
         // Into a bucket the limit is said in words; an ordinary place answers as before.
-        if let Some(Ok(Place::External(_))) = place_asked(&state, user.id, &body).await {
-            let limit = write_limit(&state)
+        if let Some(Ok(Place::External(store))) = place_asked(&state, user.id, &body).await {
+            let limit = write_limit(&state, &store)
                 .await
                 .map_err(|e| ApiError::unavailable(&e))?;
             return Err(ApiError::SourceFileTooLarge(limit));
@@ -431,9 +431,9 @@ pub(crate) async fn start(
             // Into a bucket the name must make a key the bucket takes and the listing shows,
             // and the file must be within the bucket's write limit.
             let external = matches!(place, Place::External(_));
-            if external {
+            if let Place::External(store) = &place {
                 external_path(&state, parent, &name).await?;
-                refuse_over_limit(&state, body.size).await?;
+                refuse_over_limit(&state, store, body.size).await?;
             }
             let size = Some(body.size);
             match tree::check_create_document(&state, &user, parent, &name, editor, size).await {
@@ -460,8 +460,8 @@ pub(crate) async fn start(
                 None => None,
             };
             let name = check_new_version(&state, &user, doc).await?;
-            if external {
-                refuse_over_limit(&state, body.size).await?;
+            if let Place::External(store) = &place {
+                refuse_over_limit(&state, store, body.size).await?;
             }
             tree::check_policies(db, doc.into(), &name, Some(body.size)).await?;
             if let Some(refused) = ask_check(&state, doc, &name, base.clone()).await? {
@@ -561,10 +561,10 @@ async fn check_new_version(state: &AppState, user: &User, doc: DocId) -> Result<
     Ok(document.name)
 }
 
-/// The file session of `doc` (named `name`), opened if needed: for a `bucket_file` (see
-/// [`is_bucket_file`]), one that saves to the bucket.
-fn session_of(state: &AppState, doc: DocId, name: &str, bucket_file: bool) -> FileLink {
-    state.open_file_room(doc, name.to_owned(), bucket_file)
+/// The file session of `doc` (named `name`), opened if needed: one that saves where `saves`
+/// says (see [`saves_to`]).
+fn session_of(state: &AppState, doc: DocId, name: &str, saves: SavesTo) -> FileLink {
+    state.open_file_room(doc, name.to_owned(), saves)
 }
 
 /// Asks `doc`'s file session whether it would take a new version made from `base` now (see
@@ -575,10 +575,10 @@ async fn ask_check(
     name: &str,
     base: Option<RevisionId>,
 ) -> Result<Option<SaveReply>, ApiError> {
-    let bucket_file = is_bucket_file(state, doc).await?;
+    let saves = saves_to(state, doc).await?;
     for _ in 0..SESSION_ATTEMPTS {
         // A session that ended meanwhile is opened again.
-        let link = session_of(state, doc, name, bucket_file);
+        let link = session_of(state, doc, name, saves);
         if let Ok(answer) = check_upload(&link, base.clone()).await {
             return Ok(answer);
         }
@@ -631,10 +631,10 @@ async fn place_asked(
     Some(writable_place(state.db(), user, node).await)
 }
 
-/// `413 source_file_too_large` when a file of `size` bytes is over the write limit of a bucket
+/// `413 source_file_too_large` when a file of `size` bytes is over the write limit of `store`
 /// (see [`write_limit`]): the limit is said in words.
-async fn refuse_over_limit(state: &AppState, size: u64) -> Result<(), ApiError> {
-    let limit = write_limit(state)
+async fn refuse_over_limit(state: &AppState, store: &Store, size: u64) -> Result<(), ApiError> {
+    let limit = write_limit(state, store)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
     if size > limit {

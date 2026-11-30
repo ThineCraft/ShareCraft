@@ -116,6 +116,15 @@ pub(crate) async fn restructure_place(
             return Ok(None);
         }
         Ok(Place::External(Store::S3(target))) => target.library,
+        // A SharePoint library's renames, moves and deletes go through its queue (Task 8); the
+        // library itself is refused as S3's is.
+        Ok(Place::External(Store::SharePoint(target))) => {
+            return Err(if target.library == id {
+                ApiError::SourceReadOnly
+            } else {
+                ApiError::SourceActionUnavailable
+            });
+        }
         Err(ApiError::SourceWriteBlocked) => {
             let library = db
                 .source_library_of(id)
@@ -153,8 +162,9 @@ pub(crate) fn read_only_seat(access: Access) -> Access {
 }
 
 /// Whether the editor of `doc` may get the editing seat: `doc` lies outside every connected
-/// library, or in a read-and-write S3 library whose writes are not blocked. Any other
-/// connected library (GitHub, file share, read-only S3, blocked) gives a read-only seat
+/// library, in a read-and-write S3 library whose writes are not blocked, or in a read-and-write
+/// SharePoint library (away or not: its saves wait in the queue). Any other connected library
+/// (GitHub, file share, read-only S3 or SharePoint, blocked) gives a read-only seat
 /// ([`read_only_seat`]). If it cannot be told, the seat is read-only: the safe side. Read
 /// afresh, so a mode switch or a block narrows or widens open seats at the next re-check.
 pub(crate) async fn seat_may_edit(db: &Db, doc: DocId) -> bool {
@@ -171,12 +181,16 @@ async fn writable_library(db: &Db, doc: DocId) -> Result<bool, records::DbError>
     let Some(library) = db.source_library_of(doc.into()).await? else {
         return Ok(true);
     };
-    let read_write = matches!(
-        db.source_of(library).await?,
-        Some((config, _)) if config.kind == SourceKind::S3 && config.mode == SourceMode::ReadWrite
-    );
-    if !read_write {
+    let Some((config, _)) = db.source_of(library).await? else {
         return Ok(false);
+    };
+    if config.mode != SourceMode::ReadWrite {
+        return Ok(false);
+    }
+    match config.kind {
+        SourceKind::S3 => {}
+        SourceKind::SharePoint => return Ok(true),
+        _ => return Ok(false),
     }
     Ok(!matches!(
         db.write_state(library).await?,
@@ -909,6 +923,8 @@ pub(crate) async fn copy_place(
 ) -> Result<CopyRoute, ApiError> {
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     match writable_place(db, user, parent).await? {
+        // A copy into a SharePoint library is queued there (Task 8).
+        Place::External(Store::SharePoint(_)) => Err(ApiError::SourceActionUnavailable),
         Place::External(Store::S3(target)) => match writable_place(db, user, id).await {
             Ok(Place::External(Store::S3(source))) if source.library == target.library => {
                 Ok(CopyRoute::Within)

@@ -312,8 +312,8 @@ pub(crate) async fn check_read_write(
         .map_err(check_failed)
 }
 
-/// The Graph client, drive and connected folder of `library`'s connection.
-async fn connection_of(
+/// The tenant, Graph client, drive and connected folder of `library`'s connection.
+pub(crate) async fn connection_of(
     state: &AppState,
     library: NodeId,
 ) -> Result<(Uuid, Arc<Graph>, String, Option<String>), ApiError> {

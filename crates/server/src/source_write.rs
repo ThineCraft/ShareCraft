@@ -56,6 +56,30 @@ use crate::tree::{self, TreeOp};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Store {
     S3(S3WriteTarget),
+    /// A read-and-write SharePoint library: changes wait in its queue and the queue worker
+    /// (`sharepoint_queue`) sends them in the order they were made.
+    SharePoint(SharePointTarget),
+}
+
+/// A read-and-write SharePoint library, as a write to it needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SharePointTarget {
+    pub library: NodeId,
+}
+
+/// Where a file's saves go: its Git history, an S3 bucket, or a SharePoint library's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavesTo {
+    Git,
+    Bucket,
+    SharePoint,
+}
+
+impl SavesTo {
+    /// Whether the file's session saves through the [`ExternalCheckpointer`].
+    pub(crate) fn external(self) -> bool {
+        self != SavesTo::Git
+    }
 }
 
 /// A read-and-write S3 library, as a write to it needs it.
@@ -80,11 +104,13 @@ pub(crate) enum Place {
 /// Outside a connected library: [`Place::Ordinary`], whoever asks (the handler judges access).
 /// In one, someone who cannot see `node` is told nothing: `404`, as the other routes answer (a
 /// recycle-bin entry, which nobody has access to as such, is judged by its library). Someone
-/// who can: `409 source_read_only` for a GitHub, file-share or read-only S3 library; `409
-/// source_write_blocked` for a read-and-write S3 library whose writes are blocked; otherwise
-/// [`Place::External`] with what the probe learnt about conditional writes. Whether the
-/// endpoint is still approved is not read here: a write to one no longer approved fails in the
-/// worker and stays queued.
+/// who can: `409 source_read_only` for a GitHub, file-share, read-only S3 or read-only
+/// SharePoint library; `409 source_write_blocked` for a read-and-write S3 library whose writes
+/// are blocked; otherwise [`Place::External`] with what the probe learnt about conditional
+/// writes. Whether the endpoint is still approved is not read here: a write to one no longer
+/// approved fails in the worker and stays queued. A read-and-write SharePoint library is
+/// [`Store::SharePoint`] whatever its state: a library that is away still takes changes, which
+/// wait in its queue.
 ///
 /// The guard belongs in the HTTP handlers, never in `tree::apply` or the upload functions,
 /// which the sync engine calls directly.
@@ -120,8 +146,17 @@ pub(crate) async fn writable_place(db: &Db, user: UserId, node: NodeId) -> Resul
         // Disconnected a moment ago: judged as it now is.
         return Ok(Place::Ordinary);
     };
-    if config.kind != SourceKind::S3 || config.mode != SourceMode::ReadWrite {
+    if config.mode != SourceMode::ReadWrite {
         return Err(ApiError::SourceReadOnly);
+    }
+    match config.kind {
+        SourceKind::S3 => {}
+        SourceKind::SharePoint => {
+            return Ok(Place::External(Store::SharePoint(SharePointTarget {
+                library,
+            })));
+        }
+        _ => return Err(ApiError::SourceReadOnly),
     }
     if let Some((WriteState::Blocked, _)) = db.write_state(library).await.map_err(unavailable)? {
         return Err(ApiError::SourceWriteBlocked);
@@ -334,13 +369,36 @@ pub(crate) enum StageError {
     Failed,
 }
 
-/// The largest file a change to an external library may be: the smallest of 5 GiB (the most
-/// ShareCraft can move inside a bucket afterwards), the server's largest file and half the
-/// external-content cache. Files over one `PUT` are written in parts.
-pub(crate) async fn write_limit(state: &AppState) -> Result<u64, records::DbError> {
+/// The largest file a change to `store` may be: in a bucket, see [`bucket_write_limit`]; in a
+/// read-and-write SharePoint library, the organisation's largest file (the library holds every
+/// file, so half the cache does not limit it).
+pub(crate) async fn write_limit(state: &AppState, store: &Store) -> Result<u64, records::DbError> {
+    match store {
+        Store::S3(_) => bucket_write_limit(state).await,
+        Store::SharePoint(_) => Ok(state.config().max_file_bytes),
+    }
+}
+
+/// The largest file a change to a bucket may be: the smallest of 5 GiB (the most ShareCraft can
+/// move inside a bucket afterwards), the server's largest file and half the external-content
+/// cache. Files over one `PUT` are written in parts.
+pub(crate) async fn bucket_write_limit(state: &AppState) -> Result<u64, records::DbError> {
     let settings = state.db().share_settings().await?;
     let cache = state.shares().cache_max_bytes(settings.cache_max_bytes);
     Ok(COPY_MAX.min(state.config().max_file_bytes).min(cache / 2))
+}
+
+/// [`write_limit`] of the connected library `library`, as its connection says now.
+async fn library_write_limit(state: &AppState, library: NodeId) -> Result<u64, records::DbError> {
+    let sharepoint = matches!(
+        state.db().source_of(library).await?,
+        Some((config, _)) if config.kind == SourceKind::SharePoint
+    );
+    if sharepoint {
+        Ok(state.config().max_file_bytes)
+    } else {
+        bucket_write_limit(state).await
+    }
 }
 
 /// Stages `s`: the content is pinned in the external-content cache and a pending row names it,
@@ -357,7 +415,11 @@ pub(crate) async fn stage(state: &AppState, s: &StageRequest<'_>) -> Result<Stri
     {
         return Err(StageError::Blocked);
     }
-    if s.blob.size > write_limit(state).await.map_err(|e| failed(&e))? {
+    if s.blob.size
+        > library_write_limit(state, s.library)
+            .await
+            .map_err(|e| failed(&e))?
+    {
         return Err(StageError::TooLarge);
     }
     let now = OffsetDateTime::now_utc();
@@ -519,13 +581,20 @@ pub(crate) async fn staged_path(
         .map(|(library, folder)| (library, format!("{folder}{name}"))))
 }
 
-/// Whether `doc` is a file of an S3 library, in either mode: its file session uses the
-/// [`ExternalCheckpointer`].
+/// Where `doc`'s saves go: a file of an S3 library, in either mode, to its bucket; a file of a
+/// SharePoint library, in either mode, to its queue; anything else to Git. A file saved to a
+/// bucket or to SharePoint has its session use the [`ExternalCheckpointer`], which refuses a
+/// save while the library is read-only.
+///
+/// A read-only SharePoint library answers [`SavesTo::SharePoint`] too, as a read-only S3 one
+/// answers [`SavesTo::Bucket`]: a file session opened while the library is read-only stays open
+/// when it is switched to read and write, and its seat may then edit; had it been opened on Git,
+/// its saves would go to Git and never reach the queue.
 ///
 /// # Errors
 /// `503 unavailable` when the records cannot say. The caller opens no session then: a bucket
-/// file's session must never fall back to Git.
-pub(crate) async fn is_bucket_file(state: &AppState, doc: DocId) -> Result<bool, ApiError> {
+/// or SharePoint file's session must never fall back to Git.
+pub(crate) async fn saves_to(state: &AppState, doc: DocId) -> Result<SavesTo, ApiError> {
     if state.writes().bucket_lookup_fails() {
         return Err(ApiError::Unavailable);
     }
@@ -536,12 +605,13 @@ pub(crate) async fn is_bucket_file(state: &AppState, doc: DocId) -> Result<bool,
         .await
         .map_err(unavailable)?
     else {
-        return Ok(false);
+        return Ok(SavesTo::Git);
     };
-    Ok(matches!(
-        db.source_of(library).await.map_err(unavailable)?,
-        Some((config, _)) if config.kind == SourceKind::S3
-    ))
+    Ok(match db.source_of(library).await.map_err(unavailable)? {
+        Some((config, _)) if config.kind == SourceKind::S3 => SavesTo::Bucket,
+        Some((config, _)) if config.kind == SourceKind::SharePoint => SavesTo::SharePoint,
+        _ => SavesTo::Git,
+    })
 }
 
 /// The checkpointer of a bucket file's session: a save is staged for the bucket, never
@@ -660,7 +730,7 @@ impl Checkpointer for ExternalCheckpointer {
             let by = by.ok_or(CheckpointError::InvalidAuthor)?;
             let writable = matches!(
                 db.source_of(library).await.map_err(failure)?,
-                Some((config, _)) if config.kind == SourceKind::S3
+                Some((config, _)) if matches!(config.kind, SourceKind::S3 | SourceKind::SharePoint)
                     && config.mode == SourceMode::ReadWrite
             );
             if !writable {
@@ -792,7 +862,7 @@ pub struct SourceWrites {
     /// When the holding sweep last ran for each library (see [`sweep_holds`]).
     swept: Mutex<HashMap<NodeId, OffsetDateTime>>,
     paused: AtomicBool,
-    /// [`is_bucket_file`] answers a failure, as a database outage would. For tests.
+    /// [`saves_to`] answers a failure, as a database outage would. For tests.
     bucket_lookup_fails: AtomicBool,
     /// How long a finish waits for the source lock, when not [`FINISH_WAIT`]. For tests.
     finish_wait: Mutex<Option<Duration>>,
@@ -815,7 +885,7 @@ impl SourceWrites {
             .unwrap_or(FINISH_WAIT)
     }
 
-    /// Makes [`is_bucket_file`] fail (or work again), as it does when the database cannot be
+    /// Makes [`saves_to`] fail (or work again), as it does when the database cannot be
     /// read. For tests.
     pub fn set_bucket_lookup_fails_for_tests(&self, fails: bool) {
         self.bucket_lookup_fails.store(fails, Ordering::SeqCst);
@@ -884,13 +954,16 @@ impl Drop for Writer {
     }
 }
 
-/// Starts the write worker: [`write_due`] at once, then whenever it is woken and every five
-/// seconds. Pending writes left by an earlier process are picked up so.
+/// Starts the write worker: [`write_due`] (S3) then
+/// [`crate::sharepoint_queue::send_due`] (SharePoint) at once, then whenever it is woken and
+/// every five seconds. Pending writes and queue entries left by an earlier process are picked up
+/// so. One worker sends both, one entry at a time.
 pub(crate) fn start_writer(state: AppState) -> Writer {
     let task = tokio::spawn(async move {
         loop {
             if !state.writes().paused() {
                 write_due(&state, OffsetDateTime::now_utc()).await;
+                crate::sharepoint_queue::send_due(&state, OffsetDateTime::now_utc()).await;
             }
             tokio::select! {
                 () = state.writes().wake.notified() => {}
@@ -1156,7 +1229,7 @@ async fn ready(
 /// The library's source lock for recording what a transfer did, waiting up to
 /// [`FINISH_WAIT`] (as set for tests) for a listing or a structure change to give it up; `None`
 /// after that, or when the records fail.
-async fn finish_lock(state: &AppState, library: NodeId) -> Option<SourceLock> {
+pub(crate) async fn finish_lock(state: &AppState, library: NodeId) -> Option<SourceLock> {
     let deadline = tokio::time::Instant::now() + state.writes().finish_wait();
     loop {
         match state.db().try_lock_source(library).await {
@@ -2136,7 +2209,14 @@ async fn bucket_item(
     let db = state.db();
     let library = match writable_place(db, actor.id, node).await? {
         Place::External(Store::S3(target)) => target.library,
-        Place::Ordinary => return Err(ApiError::SourceActionUnavailable),
+        // A SharePoint library's structure changes go through its queue (Task 8), never
+        // through the bucket's steps. The library itself is refused as S3's is.
+        Place::External(Store::SharePoint(target)) if target.library == node => {
+            return Err(ApiError::SourceReadOnly);
+        }
+        Place::External(Store::SharePoint(_)) | Place::Ordinary => {
+            return Err(ApiError::SourceActionUnavailable);
+        }
     };
     if library == node {
         return Err(ApiError::SourceReadOnly);
@@ -2958,6 +3038,8 @@ async fn across_allowed(
     let bucket = match writable_place(db, actor.id, parent).await? {
         Place::External(Store::S3(target)) => Some(target.library),
         Place::Ordinary => None,
+        // A copy into a SharePoint library is queued there (Task 8), never made here.
+        Place::External(Store::SharePoint(_)) => return Err(ApiError::SourceActionUnavailable),
     };
     if let (AcrossFrom::Bucket(a), Some(b)) = (from, bucket)
         && a == b
@@ -3068,7 +3150,7 @@ async fn across_allowed(
         return Err(AccessError::NameTaken.into());
     }
     let limit = match into {
-        AcrossInto::Bucket(_) => write_limit(state).await.map_err(unavailable)?,
+        AcrossInto::Bucket(_) => bucket_write_limit(state).await.map_err(unavailable)?,
         AcrossInto::Tree { .. } => state.config().max_file_bytes,
     };
     let mut bytes = 0u64;
@@ -3277,7 +3359,7 @@ pub(crate) async fn copy_across(
     let db = state.db();
     let plan = across_allowed(state, actor, node, parent, name).await?;
     let limit = match plan.into {
-        AcrossInto::Bucket(_) => write_limit(state)
+        AcrossInto::Bucket(_) => bucket_write_limit(state)
             .await
             .map_err(|e| ApiError::unavailable(&e))?,
         AcrossInto::Tree { .. } => state.config().max_file_bytes,
@@ -3620,7 +3702,10 @@ async fn restore_allowed(
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let target = match writable_place(db, actor.id, entry).await? {
         Place::External(Store::S3(target)) => target,
-        Place::Ordinary => return Err(ApiError::SourceActionUnavailable),
+        // Nothing of a SharePoint library is held in a bucket's holding folder.
+        Place::External(Store::SharePoint(_)) | Place::Ordinary => {
+            return Err(ApiError::SourceActionUnavailable);
+        }
     };
     let held = db
         .held(entry)

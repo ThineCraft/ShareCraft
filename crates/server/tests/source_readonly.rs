@@ -25,6 +25,10 @@
     clippy::indexing_slicing
 )]
 
+#[path = "../../../xtask/src/fake_graph.rs"]
+#[allow(dead_code)]
+mod fake_graph;
+
 mod common;
 
 use std::collections::{BTreeSet, HashMap};
@@ -35,16 +39,19 @@ use common::fake_github::FakeGithub;
 use common::fake_s3::FakeS3;
 use common::fake_share::FakeShare;
 use common::{FileClient, TestServer, TestUser, spawn_server_config, start_fake_github};
+use fake_graph::FakeGraph;
 use protocol::{FileServerMsg, SeatState};
 use records::{
-    NewPendingWrite, NewSource, NodeKind, Principal, S3_ENDPOINTS, S3Place, SHARE_ROOTS,
-    SourceKind, SourceMode, Tri, Versioning, s3_location,
+    NewGraphState, NewPendingWrite, NewSource, NodeKind, Principal, S3_ENDPOINTS, S3Place,
+    SHARE_ROOTS, SourceKind, SourceMode, Tri, Versioning, s3_location,
 };
 use reqwest::header::CONTENT_RANGE;
 use reqwest::{Method, StatusCode};
 use revisions::BlobRef;
 use serde_json::{Value, json};
 use server::AppState;
+use server::graph::GraphBases;
+use server::sharepoint_queue::send_due;
 use server::source_sync::{sync_once, token_context};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -747,6 +754,13 @@ fn a_route_list_guard() {
             row.act,
             row.route
         );
+        // And what a read-and-write SharePoint library does with it.
+        assert!(
+            row.sprw.is_some(),
+            "{:?} ({}) has no SharePoint read-and-write decision",
+            row.act,
+            row.route
+        );
     }
 }
 
@@ -799,20 +813,23 @@ enum S3rw {
 use S3rw::{Refused, Succeeds};
 
 /// A row: the request, the route it goes to, its status in an ordinary library, and its
-/// decision in a read-and-write S3 library.
+/// decisions in a read-and-write S3 library and in a read-and-write SharePoint library (the
+/// same two answers: `Succeeds` queues the change for SharePoint).
 struct Row {
     act: Act,
     route: &'static str,
     ok: u16,
     s3rw: Option<S3rw>,
+    sprw: Option<S3rw>,
 }
 
-const fn row(act: Act, route: &'static str, ok: u16, s3rw: S3rw) -> Row {
+const fn row(act: Act, route: &'static str, ok: u16, s3rw: S3rw, sprw: S3rw) -> Row {
     Row {
         act,
         route,
         ok,
         s3rw: Some(s3rw),
+        sprw: Some(sprw),
     }
 }
 
@@ -821,48 +838,175 @@ const READ_ONLY: S3rw = Refused("source_read_only");
 
 /// The table: one row per way a guarded route can change a library. Destructive rows (the
 /// folder and the library themselves) come last.
+///
+/// In a read-and-write SharePoint library (Task 7) the content rows (uploads, upload sessions,
+/// saves) are queued for SharePoint and succeed; every structure row is unavailable until the
+/// queue sends structure changes (Task 8). The library itself is refused as read-only, as in S3,
+/// and so are the live checkpoints until a SharePoint file opens in a live room (Task 12).
 const ROWS: &[Row] = &[
     row(
         Act::CreateFolder,
         "POST /api/nodes/{id}/children",
         201,
         Succeeds,
+        UNAVAILABLE,
     ),
     // A blank file has no bytes to store.
-    row(Act::CreateDoc, "POST /api/docs", 201, UNAVAILABLE),
-    row(Act::Upload, "POST /api/docs/upload", 201, Succeeds),
-    row(Act::UploadReplacing, "POST /api/docs/upload", 200, Succeeds),
-    row(Act::StartNewFile, "POST /api/uploads", 201, Succeeds),
-    row(Act::StartNewVersion, "POST /api/uploads", 201, Succeeds),
-    row(Act::Chunk, "PUT /api/uploads/{id}", 200, Succeeds),
-    row(Act::Finish, "POST /api/uploads/{id}/finish", 201, Succeeds),
+    row(
+        Act::CreateDoc,
+        "POST /api/docs",
+        201,
+        UNAVAILABLE,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::Upload,
+        "POST /api/docs/upload",
+        201,
+        Succeeds,
+        Succeeds,
+    ),
+    row(
+        Act::UploadReplacing,
+        "POST /api/docs/upload",
+        200,
+        Succeeds,
+        Succeeds,
+    ),
+    row(
+        Act::StartNewFile,
+        "POST /api/uploads",
+        201,
+        Succeeds,
+        Succeeds,
+    ),
+    row(
+        Act::StartNewVersion,
+        "POST /api/uploads",
+        201,
+        Succeeds,
+        Succeeds,
+    ),
+    row(Act::Chunk, "PUT /api/uploads/{id}", 200, Succeeds, Succeeds),
+    row(
+        Act::Finish,
+        "POST /api/uploads/{id}/finish",
+        201,
+        Succeeds,
+        Succeeds,
+    ),
     // Renames, moves and copies inside the library go through the bucket (slice 2); copies into
     // it go through ShareCraft, their files staged for the worker; moves into or between
     // libraries stay unavailable.
-    row(Act::Rename, "PATCH /api/nodes/{id}", 200, Succeeds),
-    row(Act::MoveWithin, "PATCH /api/nodes/{id}", 200, Succeeds),
-    row(Act::MoveIn, "PATCH /api/nodes/{id}", 200, UNAVAILABLE),
-    row(Act::MoveOut, "PATCH /api/nodes/{id}", 200, UNAVAILABLE),
-    row(Act::CopyIn, "POST /api/nodes/{id}/copy", 201, Succeeds),
-    row(Act::CopyWithin, "POST /api/nodes/{id}/copy", 201, Succeeds),
+    row(
+        Act::Rename,
+        "PATCH /api/nodes/{id}",
+        200,
+        Succeeds,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::MoveWithin,
+        "PATCH /api/nodes/{id}",
+        200,
+        Succeeds,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::MoveIn,
+        "PATCH /api/nodes/{id}",
+        200,
+        UNAVAILABLE,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::MoveOut,
+        "PATCH /api/nodes/{id}",
+        200,
+        UNAVAILABLE,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::CopyIn,
+        "POST /api/nodes/{id}/copy",
+        201,
+        Succeeds,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::CopyWithin,
+        "POST /api/nodes/{id}/copy",
+        201,
+        Succeeds,
+        UNAVAILABLE,
+    ),
     // Deletes move the objects into the library's holding folder (slice 2). The binned files
     // of the fixture were put in the bin by the listing, which holds nothing of them: they
     // cannot come back into the library.
-    row(Act::Delete, "DELETE /api/nodes/{id}", 204, Succeeds),
-    row(Act::Restore, "POST /api/bin/{id}/restore", 200, UNAVAILABLE),
-    row(Act::BulkMove, "POST /api/bulk", 200, Succeeds),
-    row(Act::BulkMoveIn, "POST /api/bulk", 200, UNAVAILABLE),
-    row(Act::BulkMoveOut, "POST /api/bulk", 200, UNAVAILABLE),
-    row(Act::BulkCopyIn, "POST /api/bulk", 200, Succeeds),
-    row(Act::BulkDelete, "POST /api/bulk", 200, Succeeds),
-    row(Act::BulkRestore, "POST /api/bulk", 200, UNAVAILABLE),
+    row(
+        Act::Delete,
+        "DELETE /api/nodes/{id}",
+        204,
+        Succeeds,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::Restore,
+        "POST /api/bin/{id}/restore",
+        200,
+        UNAVAILABLE,
+        UNAVAILABLE,
+    ),
+    row(Act::BulkMove, "POST /api/bulk", 200, Succeeds, UNAVAILABLE),
+    row(
+        Act::BulkMoveIn,
+        "POST /api/bulk",
+        200,
+        UNAVAILABLE,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::BulkMoveOut,
+        "POST /api/bulk",
+        200,
+        UNAVAILABLE,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::BulkCopyIn,
+        "POST /api/bulk",
+        200,
+        Succeeds,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::BulkDelete,
+        "POST /api/bulk",
+        200,
+        Succeeds,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::BulkRestore,
+        "POST /api/bulk",
+        200,
+        UNAVAILABLE,
+        UNAVAILABLE,
+    ),
     row(
         Act::FromTemplate,
         "POST /api/libraries/{id}/from-template",
         201,
         UNAVAILABLE,
+        UNAVAILABLE,
     ),
-    row(Act::Save, "PUT /api/docs/{id}/content", 200, Succeeds),
+    row(
+        Act::Save,
+        "PUT /api/docs/{id}/content",
+        200,
+        Succeeds,
+        Succeeds,
+    ),
     // In an ordinary library these reach the live room's ticket check: the file has no live
     // room here, so no ticket can be held (403). A connected library refuses them first; a
     // bucket file never opens in a live room.
@@ -871,11 +1015,13 @@ const ROWS: &[Row] = &[
         "PUT /api/docs/{id}/live-checkpoint",
         403,
         READ_ONLY,
+        READ_ONLY,
     ),
     row(
         Act::LiveHash,
         "POST /api/docs/{id}/live-checkpoint/hash",
         403,
+        READ_ONLY,
         READ_ONLY,
     ),
     // Through the bucket like a file's rename, but a save below it waits to be written: the
@@ -886,10 +1032,29 @@ const ROWS: &[Row] = &[
         "PATCH /api/nodes/{id}",
         200,
         Refused("source_item_saving"),
+        UNAVAILABLE,
     ),
-    row(Act::RenameLibrary, "PATCH /api/nodes/{id}", 200, READ_ONLY),
-    row(Act::DeleteFolder, "DELETE /api/nodes/{id}", 204, Succeeds),
-    row(Act::DeleteLibrary, "DELETE /api/nodes/{id}", 204, READ_ONLY),
+    row(
+        Act::RenameLibrary,
+        "PATCH /api/nodes/{id}",
+        200,
+        READ_ONLY,
+        READ_ONLY,
+    ),
+    row(
+        Act::DeleteFolder,
+        "DELETE /api/nodes/{id}",
+        204,
+        Succeeds,
+        UNAVAILABLE,
+    ),
+    row(
+        Act::DeleteLibrary,
+        "DELETE /api/nodes/{id}",
+        204,
+        READ_ONLY,
+        READ_ONLY,
+    ),
 ];
 
 /// The files of the fixture's `docs` folder, each for its own row.
@@ -935,6 +1100,9 @@ struct Env {
     fake: FakeGithub,
     share: FakeShare,
     s3: FakeS3,
+    graph: FakeGraph,
+    /// The fake Graph's one drive, `team/Documents`.
+    drive: String,
     state: AppState,
     admin: TestUser,
     olive: TestUser,
@@ -973,7 +1141,15 @@ impl Env {
     async fn new() -> Env {
         let fake = start_fake_github(OWNER, REPO).await;
         let origin = fake.origin();
-        let server = spawn_server_config(|c| c.github_api = origin).await;
+        let graph = FakeGraph::start(fake_graph::Config::default()).unwrap();
+        let drive = graph.add_drive("team", "Documents").unwrap();
+        assert!(graph.set_grant_role("team", "write"));
+        let bases = GraphBases::loopback(&graph.graph_base(), &graph.graph_base()).unwrap();
+        let server = spawn_server_config(|c| {
+            c.github_api = origin;
+            c.graph_test_bases = Some(bases);
+        })
+        .await;
         let admin = server.admin("Ada Admin").await;
         let olive = server.user("Olive Owner").await;
         let bob = server.user("Bob Nobody").await;
@@ -997,6 +1173,8 @@ impl Env {
             fake,
             share,
             s3,
+            graph,
+            drive,
             state,
             admin,
             olive,
@@ -1230,7 +1408,11 @@ impl Env {
                         self.s3.put(S3_BUCKET, path, bytes);
                     }
                 }
-                SourceKind::SharePoint => unreachable!("no SharePoint fake yet"),
+                SourceKind::SharePoint => {
+                    for (path, bytes) in &files {
+                        self.graph_put(path, bytes);
+                    }
+                }
             }
             self.sync(&library).await;
             let top = self.children(&library).await;
@@ -1250,7 +1432,18 @@ impl Env {
                     self.fake.commit("main", &kept);
                     self.sync(&library).await;
                 }
-                SourceKind::SharePoint => unreachable!("no SharePoint fake yet"),
+                SourceKind::SharePoint => {
+                    let drive = self.graph_drive();
+                    for name in BINNED {
+                        let id = self.graph_id(&format!("docs/{name}"));
+                        assert!(self.graph.delete(&drive, &id), "{name}");
+                    }
+                    let library_id = NodeId(library.parse().unwrap());
+                    let missing_at = OffsetDateTime::now_utc();
+                    for at in [missing_at, missing_at + time::Duration::seconds(301)] {
+                        sync_once(&self.state, library_id, at).await.unwrap();
+                    }
+                }
                 SourceKind::Share | SourceKind::S3 => {
                     for name in BINNED {
                         let path = format!("docs/{name}");
@@ -1324,6 +1517,10 @@ impl Env {
     async fn connect(&self, library: &str, kind: SourceKind) {
         if kind == SourceKind::S3 {
             self.connect_s3(library).await;
+            return;
+        }
+        if kind == SourceKind::SharePoint {
+            self.connect_sharepoint(library).await;
             return;
         }
         self.server
@@ -1409,6 +1606,97 @@ impl Env {
         )
         .await
         .unwrap();
+    }
+
+    /// The fake Graph's one drive (`team/Documents`).
+    fn graph_drive(&self) -> String {
+        self.drive.clone()
+    }
+
+    /// The id of the item at `path` (`/`-separated) of the fake Graph's drive.
+    fn graph_id(&self, path: &str) -> String {
+        let drive = self.graph_drive();
+        let mut at = self.graph.root_id(&drive).unwrap();
+        for name in path.split('/') {
+            at = self
+                .graph
+                .child(&drive, &at, name)
+                .unwrap_or_else(|| panic!("{path} is not in the fake Graph"));
+        }
+        at
+    }
+
+    /// A file at `path` of the fake Graph's drive, with the folders on its way.
+    fn graph_put(&self, path: &str, bytes: &[u8]) {
+        let drive = self.graph_drive();
+        let mut at = self.graph.root_id(&drive).unwrap();
+        let mut names: Vec<&str> = path.split('/').collect();
+        let file = names.pop().unwrap();
+        for name in names {
+            at = match self.graph.child(&drive, &at, name) {
+                Some(id) => id,
+                None => self.graph.add_folder(&drive, &at, name).unwrap(),
+            };
+        }
+        self.graph.add_file(&drive, &at, file, bytes).unwrap();
+    }
+
+    /// Connects the empty `library` read-only to the fake Graph's drive, through an approved
+    /// tenant and library as an administrator sets them up.
+    async fn connect_sharepoint(&self, library: &str) {
+        let tenant = Uuid::new_v4();
+        let config = self.graph.config();
+        let (status, answer) = self
+            .call(
+                &self.admin,
+                Method::PUT,
+                &format!("/api/settings/microsoft365/tenants/{tenant}"),
+                Some(json!({
+                    "name": "Fake Org",
+                    "address": "fake.sharepoint.com",
+                    "client_id": config.client_id,
+                    "client_secret": config.secret,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (status, answer) = self
+            .call(
+                &self.admin,
+                Method::POST,
+                "/api/settings/microsoft365/libraries",
+                Some(json!({
+                    "tenant": tenant,
+                    "address": "https://fake.sharepoint.com/sites/team/Documents",
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let approval: Uuid = answer["id"].as_str().unwrap().parse().unwrap();
+        self.server
+            .records_db()
+            .connect_graph_source(
+                &NewSource {
+                    library: NodeId(library.parse().unwrap()),
+                    kind: SourceKind::SharePoint,
+                    owner: String::new(),
+                    repo: String::new(),
+                    branch: String::new(),
+                    folder: String::new(),
+                    location: None,
+                    mode: SourceMode::ReadOnly,
+                    token: None,
+                    poll_seconds: 300,
+                    connected_by: self.admin.id,
+                },
+                &NewGraphState {
+                    approval,
+                    folder_id: None,
+                    show_restricted: false,
+                },
+            )
+            .await
+            .unwrap();
     }
 
     /// The current revision of the document `doc`.
@@ -1967,6 +2255,87 @@ async fn every_guarded_route_follows_its_s3_read_write_decision() {
             "{key}"
         );
     }
+}
+
+/// The table against a read-and-write SharePoint library, for its owner and for an
+/// administrator: a `Refused` row answers its code, and a `Succeeds` row answers as in an
+/// ordinary library, its change queued for SharePoint. Once the queue is sent, SharePoint holds
+/// the uploads, the replaced file and the save, and nothing else changed there.
+#[tokio::test]
+async fn every_write_route_in_a_read_write_sharepoint_library() {
+    let env = Env::new().await;
+    env.state
+        .graphs()
+        .set_retries_for_tests(1, std::time::Duration::from_millis(1));
+    // The queue is sent below, by the test, not by the server's worker meanwhile.
+    env.state.writes().set_paused_for_tests(true);
+    let fx = env
+        .fixture_for(Some(SourceKind::SharePoint), &[&env.olive, &env.admin])
+        .await;
+    env.server
+        .records_db()
+        .set_source_mode(NodeId(fx.library.parse().unwrap()), SourceMode::ReadWrite)
+        .await
+        .unwrap();
+    let writes_before = env.graph.writes();
+    for (user, who) in [
+        (&env.olive, "sharepoint read-write owner"),
+        (&env.admin, "sharepoint read-write administrator"),
+    ] {
+        for row in ROWS {
+            let (status, body) = env.perform(&fx, user, row.act).await;
+            let code = match row.sprw.unwrap() {
+                Succeeds => {
+                    assert_eq!(status.as_u16(), row.ok, "{:?} as {who}: {body}", row.act);
+                    continue;
+                }
+                Refused(code) => code,
+            };
+            if is_bulk(row.act) {
+                assert_eq!(status, StatusCode::OK, "{:?} as {who}: {body}", row.act);
+                assert_eq!(body[0]["ok"], false, "{:?} as {who}: {body}", row.act);
+                assert_eq!(body[0]["error"], code, "{:?} as {who}: {body}", row.act);
+                continue;
+            }
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "{:?} as {who}: {body}",
+                row.act
+            );
+            assert_eq!(body["error"], code, "{:?} as {who}: {body}", row.act);
+            if code == "source_read_only" {
+                assert_eq!(body["message"], MESSAGE, "{:?} as {who}: {body}", row.act);
+            }
+        }
+    }
+    // Nothing reached SharePoint during the requests: changes wait in the queue.
+    assert_eq!(env.graph.writes(), writes_before);
+
+    let later = OffsetDateTime::now_utc() + time::Duration::seconds(60);
+    for _ in 0..5 {
+        send_due(&env.state, later).await;
+    }
+    let drive = env.graph_drive();
+    let content = |path: &str| env.graph.content(&drive, &env.graph_id(path)).unwrap();
+    for user in [&env.olive, &env.admin] {
+        assert_eq!(
+            content(&format!("docs/uploaded-{}.txt", user.id.0)),
+            b"new bytes"
+        );
+        assert_eq!(content(&format!("finish-{}.txt", user.id.0)), b"ab");
+    }
+    assert_eq!(content("docs/replace-me.txt"), b"new bytes");
+    assert_eq!(content("docs/sheet.xlsx"), b"new sheet");
+    // The structure is as it was: nothing renamed, moved, copied or deleted.
+    for name in DOCS_FILES {
+        env.graph_id(&format!("docs/{name}"));
+    }
+    env.graph_id("doomed/inside.txt");
+    env.graph_id("other/kept.txt");
+    // Two new files and one session's file for each person, the replaced file once and the
+    // sheet once: the second save of each waited and went out as one write.
+    assert_eq!(env.graph.writes(), writes_before + 6);
 }
 
 /// The same rows in ordinary libraries, as an owner and as an administrator (each with a

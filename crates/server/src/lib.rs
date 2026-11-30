@@ -54,6 +54,7 @@ pub mod secrets;
 pub mod share;
 pub mod share_login;
 pub mod sharepoint_hold;
+pub mod sharepoint_queue;
 mod sharepoint_switch;
 pub mod sites;
 pub mod source;
@@ -457,12 +458,12 @@ impl AppState {
 
     /// The command channel of `doc`'s file session, opening it if needed; `name` is the
     /// document's name, which a newly opened session stores revisions under. A session opened
-    /// for a `bucket_file` (see [`source_write::is_bucket_file`]) saves through the
-    /// [`source_write::ExternalCheckpointer`], with no content claims and no site usage; any
-    /// other through Git.
-    fn open_file_room(&self, doc: DocId, name: String, bucket_file: bool) -> FileLink {
+    /// for a file that saves to a bucket or to SharePoint (see [`source_write::saves_to`])
+    /// saves through the [`source_write::ExternalCheckpointer`], with no content claims and no
+    /// site usage; any other through Git.
+    fn open_file_room(&self, doc: DocId, name: String, saves: source_write::SavesTo) -> FileLink {
         let git = Arc::clone(&self.shared.checkpointer);
-        let (store, db): (Arc<dyn Checkpointer>, _) = if bucket_file {
+        let (store, db): (Arc<dyn Checkpointer>, _) = if saves.external() {
             (
                 Arc::new(source_write::ExternalCheckpointer::new(self.clone(), git)),
                 None,

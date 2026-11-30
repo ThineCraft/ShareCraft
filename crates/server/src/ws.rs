@@ -29,6 +29,7 @@ use crate::live_room::{LiveCommand, LiveLink};
 use crate::room::{
     AccessChange, Command, ConnId, JoinReply, OUTBOUND_CAPACITY, Outbound, RoomLink,
 };
+use crate::source_write::SavesTo;
 
 /// Largest frame or message accepted from a client; live clients check their frames against the
 /// same constant before sending.
@@ -65,8 +66,9 @@ pub(crate) struct Visitor {
     pub(crate) doc_name: String,
     /// Which mutually exclusive kind of room opens this document.
     pub(crate) kind: RoomKind,
-    /// Whether the document is a file of an S3 library: its file session saves to the bucket.
-    pub(crate) bucket_file: bool,
+    /// Where the document's saves go: a file of an S3 library saves to its bucket, a file of a
+    /// read-and-write SharePoint library to its queue.
+    pub(crate) saves: SavesTo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,18 +92,19 @@ pub(crate) fn room_kind(live_editors: &[Editor], editor: Editor, installed_live:
     }
 }
 
-/// [`room_kind`] for `editor` with this server's settings and installed editors; a
-/// `bucket_file` (see [`crate::source_write::is_bucket_file`]) never opens in a live room, but
-/// in the file session, which saves to its bucket. The document answer and the WebSocket both
-/// use it, so they never disagree about the session kind.
-pub(crate) fn room_kind_for(state: &AppState, editor: Editor, bucket_file: bool) -> RoomKind {
+/// [`room_kind`] for `editor` with this server's settings and installed editors; a file that
+/// saves to a bucket (see [`crate::source_write::saves_to`]) never opens in a live room, but in
+/// the file session, which saves to its bucket. Until SharePoint live rooms come (Task 12), a
+/// file that saves to SharePoint opens in its file session too. The document answer and the
+/// WebSocket both use it, so they never disagree about the session kind.
+pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) -> RoomKind {
     let installed_live = state
         .editors()
         .get(editor.id())
         .and_then(|manifest| manifest.live_format())
         .is_some();
     match room_kind(&state.config().live_editors, editor, installed_live) {
-        RoomKind::Live if bucket_file => RoomKind::File,
+        RoomKind::Live if saves != SavesTo::Git => RoomKind::File,
         kind => kind,
     }
 }
@@ -166,16 +169,16 @@ async fn visitor(
     if let Some(scan) = crate::scan::held_state(state, doc).await? {
         return Err(ApiError::Held(scan));
     }
-    let bucket_file = crate::source_write::is_bucket_file(state, doc).await?;
+    let saves = crate::source_write::saves_to(state, doc).await?;
     Ok(Visitor {
         user: session.user.id,
         session: session.id,
         expires_at: session.expires_at,
         name: session.user.name,
         role,
-        kind: room_kind_for(state, document.editor, bucket_file),
+        kind: room_kind_for(state, document.editor, saves),
         doc_name: document.name,
-        bucket_file,
+        saves,
     })
 }
 
@@ -548,7 +551,7 @@ async fn join_file_room(
     visitor: &Visitor,
 ) -> Option<(FileLink, mpsc::Receiver<Outbound>)> {
     join_with(
-        || state.open_file_room(doc, visitor.doc_name.clone(), visitor.bucket_file),
+        || state.open_file_room(doc, visitor.doc_name.clone(), visitor.saves),
         |room| &room.commands,
         |tx, accepted| FileCommand::Join {
             conn,

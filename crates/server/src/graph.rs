@@ -1101,9 +1101,26 @@ impl Graph {
         parent: &str,
         name: &str,
     ) -> Result<GraphItem, GraphError> {
+        self.child_and_writer(drive, parent, name)
+            .await
+            .map(|(item, _)| item)
+    }
+
+    /// [`Graph::child`], with the application (client) id that last changed the item when
+    /// Graph says an application did (`lastModifiedBy.application.id`).
+    ///
+    /// # Errors
+    /// As [`Graph::child`].
+    pub async fn child_and_writer(
+        &self,
+        drive: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<(GraphItem, Option<String>), GraphError> {
         let url = self.api(&["drives", drive, "items", &format!("{parent}:"), name])?;
         let value = self.get_json(url).await?;
-        parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))
+        let item = parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
+        Ok((item, text(&value, "/lastModifiedBy/application/id")))
     }
 
     // ---- versions and settings ---------------------------------------------------------------

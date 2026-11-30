@@ -2092,6 +2092,48 @@ impl StorageSource for GithubSource {
     }
 }
 
+/// Leaves the queue of the SharePoint library `library` alone in `listing`: each recorded item
+/// with a queue entry, and each recorded item at or below a folder whose create is queued, is
+/// protected (it keeps its recorded entry, and nothing is planned for it); a listed item whose
+/// delete is queued is dropped from the listing, so it is neither added again nor followed to a
+/// new name. The queue is read after the recorded items, inside the sync's locked pass, as the
+/// pending writes are.
+async fn protect_queued<T>(
+    db: &records::Db,
+    library: NodeId,
+    recorded: &[SourceItem],
+    listing: &mut Listing<T>,
+) -> Result<(), SyncError> {
+    let queued = db
+        .sharepoint_queued_nodes(library)
+        .await
+        .map_err(db_failed)?;
+    if queued.nodes.is_empty() && queued.deleted_remote_ids.is_empty() {
+        return Ok(());
+    }
+    // The folders whose create is queued, as `repository_path` prefixes ending in `/`.
+    let new_folders: Vec<String> = recorded
+        .iter()
+        .filter(|item| queued.new_folders.contains(&item.node))
+        .map(|item| format!("{}/", item.repository_path.trim_end_matches('/')))
+        .collect();
+    for item in recorded {
+        let below_new = new_folders
+            .iter()
+            .any(|folder| format!("{}/", item.repository_path).starts_with(folder.as_str()));
+        if queued.nodes.contains(&item.node) || below_new {
+            listing.protected.insert(item.node);
+        }
+    }
+    listing.entries.retain(|entry| {
+        entry
+            .remote_id
+            .as_ref()
+            .is_none_or(|id| !queued.deleted_remote_ids.contains(id))
+    });
+    Ok(())
+}
+
 /// The source-independent sync itself: reads, checks, then applies.
 async fn run<S: StorageSource>(
     source: &S,
@@ -2155,6 +2197,12 @@ async fn run<S: StorageSource>(
         listing.entries.retain(|entry| {
             below(&entry.path, folder).is_none_or(|path| !new_paths.contains(path))
         });
+    }
+    // A read-and-write SharePoint library's queue is left alone in the same way: every item
+    // with an entry, and everything below a folder whose create is queued, keeps its recorded
+    // entry; an item whose delete is queued is not taken from the listing again.
+    if config.kind == SourceKind::SharePoint {
+        protect_queued(db, library, &recorded, &mut listing).await?;
     }
     let protected_paths: HashSet<String> = recorded
         .iter()
