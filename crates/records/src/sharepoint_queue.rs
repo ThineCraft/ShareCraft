@@ -693,6 +693,11 @@ impl Db {
     /// characters), leaving it as it is otherwise: still due, no attempt counted. A library's
     /// strict setting met by a write notes it, so the entry is written again, not taken as sent,
     /// when the library is back.
+    ///
+    /// `waiting` so carries two meanings: why a checked-out entry waits, and this guard. A newer
+    /// save (restamp) or a person's Retry clears it; that is safe, because the draft then no longer
+    /// matches the queued bytes by hash, so it is never adopted as is (it is ShareCraft's own
+    /// write after the first staging, so it is sent again, and its strictness checked again).
     pub async fn note_waiting(&self, seq: i64, why: &str) -> Result<(), DbError> {
         sqlx::query("update source_writes set waiting = $2 where seq = $1")
             .bind(seq)

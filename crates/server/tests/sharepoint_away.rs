@@ -639,6 +639,40 @@ async fn nothing_expires_after_a_week() {
     assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"edited");
 }
 
+type Tree = BTreeMap<String, Option<String>>;
+
+/// The fake's tree of the test drive, its bytes as text.
+fn fake_tree(env: &Env) -> Tree {
+    env.fake
+        .tree(&env.drive)
+        .into_iter()
+        .map(|(path, bytes)| {
+            (
+                path,
+                bytes.map(|b| String::from_utf8_lossy(&b).into_owned()),
+            )
+        })
+        .collect()
+}
+
+/// Each path where `a` and `b` differ, with what each has there.
+/// One path that differs, with what each tree has there.
+type Difference<'t> = (
+    &'t String,
+    Option<&'t Option<String>>,
+    Option<&'t Option<String>>,
+);
+
+fn differences<'t>(a: &'t Tree, b: &'t Tree) -> Vec<Difference<'t>> {
+    let mut paths: Vec<&String> = a.keys().chain(b.keys()).collect();
+    paths.sort();
+    paths.dedup();
+    paths
+        .into_iter()
+        .filter(|path| a.get(*path) != b.get(*path))
+        .map(|path| (path, a.get(path), b.get(path)))
+        .collect()
+}
 /// What a queued entry is, for matching the fake's writes against it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
@@ -783,6 +817,37 @@ async fn week_away_then_drain_in_order_under_throttle() {
         }
     }
 
+    // What ShareCraft means SharePoint to end with, taken while SharePoint is still away (from
+    // ShareCraft's tree and held bytes), so the end state is checked against it before any
+    // listing could bring ShareCraft round to whatever SharePoint has.
+    let intended = env.tree().await;
+    assert!(
+        intended
+            .values()
+            .flatten()
+            .all(|text| !text.starts_with("refused")),
+        "{intended:#?}"
+    );
+    let expect = |path: &str, text: &str| {
+        assert_eq!(
+            intended.get(path),
+            Some(&Some(text.to_owned())),
+            "{path} in {intended:#?}"
+        );
+    };
+    expect("Day0/d0-00.txt", "day 0 file 0");
+    expect("Archive/Day1/d1-15.txt", "day 1 file 15");
+    expect("Archive/Day1/late-2.txt", "late 2");
+    expect("f00.txt", "file 0 edited on day 0");
+    expect("f37.txt", "file 37 edited on day 7");
+    expect("renamed-0.txt", "file 3");
+    expect("Archive/Projects/p3-4.txt", "project 3 4");
+    expect("Archive/Projects/plan.txt", "the plan");
+    assert_eq!(intended.get("f04.txt"), None, "deleted");
+    assert_eq!(intended.get("f03.txt"), None, "renamed");
+    assert_eq!(intended.get("Projects"), None, "moved");
+    assert_eq!(intended.len(), 40 - 8 + 2 + 1 + 8 * 17 + 20 + 3);
+
     // Back, then throttled part way through the drain.
     env.fake.set_away(None);
     env.fake
@@ -801,7 +866,15 @@ async fn week_away_then_drain_in_order_under_throttle() {
     assert_eq!(env.source().await["write_state"], "ok");
     assert_eq!(env.source().await["writes"]["failed"], 0);
 
-    // SharePoint's tree is ShareCraft's.
+    // SharePoint ends with exactly what ShareCraft meant, before any listing.
+    let theirs = fake_tree(&env);
+    let differ = differences(&theirs, &intended);
+    assert!(
+        differ.is_empty(),
+        "SharePoint, then what ShareCraft meant: {differ:#?}"
+    );
+
+    // And after the next listing, ShareCraft's tree is SharePoint's and nothing moved.
     for (_, node, _) in &entries {
         if let Some(item) = env.db().source_item_of(*node).await.unwrap()
             && let Some(id) = item.remote_id
@@ -812,27 +885,13 @@ async fn week_away_then_drain_in_order_under_throttle() {
     // The next listing (the poll after the drain) reads the new items in; it changes nothing.
     env.sync().await;
     let ours = env.tree().await;
-    let theirs: BTreeMap<String, Option<String>> = env
-        .fake
-        .tree(&env.drive)
-        .into_iter()
-        .map(|(path, bytes)| {
-            (
-                path,
-                bytes.map(|b| String::from_utf8_lossy(&b).into_owned()),
-            )
-        })
-        .collect();
-    let differ: Vec<_> = theirs
-        .keys()
-        .chain(ours.keys())
-        .filter(|path| theirs.get(*path) != ours.get(*path))
-        .map(|path| (path, theirs.get(path), ours.get(path)))
-        .collect();
+    let listed = fake_tree(&env);
+    let differ = differences(&listed, &ours);
     assert!(
         differ.is_empty(),
         "SharePoint, then ShareCraft: {differ:#?}"
     );
+    assert_eq!(ours, intended, "the listing changed nothing");
     assert_eq!(theirs.len(), 40 - 8 + 2 + 1 + 8 * 17 + 20 + 3);
     assert!(ours.contains_key("Archive/Day1/late-2.txt"));
     assert!(ours.contains_key("Archive/Projects/p3-4.txt"));
