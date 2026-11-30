@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::NodeId;
 use records::{
@@ -33,6 +33,8 @@ use records::{
 };
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt as _;
+use tokio::sync::Notify;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::graph::{Graph, GraphError, StrictSetting, Target, UploadBody, Written};
@@ -43,6 +45,110 @@ use crate::source_write::{WRITES_AT_ONCE, finish_lock, numbered_name};
 /// The last number a taken name is given in SharePoint: `name (2)` to `name (20)`.
 pub const LAST_NUMBER: u32 = 20;
 const ALL_NAMES_TAKEN: &str = "Every name from (2) to (20) is taken in SharePoint.";
+const NO_FOLDER: &str =
+    "Its folder is not in SharePoint and is not being made there, so it cannot be sent.";
+
+/// Held while a delete is claimed for sending and while a restore decides what SharePoint
+/// still has: the two never interleave (see [`claim_delete`]).
+static DECIDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// The deletes being sent now, by library and place in its queue.
+static IN_FLIGHT: LazyLock<Mutex<HashSet<(Uuid, i64)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Per library, a delete paused before it is sent (tests only): told when one is reached, and
+/// waiting to be released.
+type Gate = (Arc<Notify>, Arc<Notify>);
+static DELETE_GATES: LazyLock<Mutex<HashMap<Uuid, Gate>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A delete claimed for sending; the claim ends when it is dropped.
+struct Claim(Uuid, i64);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(self.0, self.1));
+    }
+}
+
+/// Claims the delete at `seq` of `library` for sending, if it is still queued.
+async fn claim_delete(state: &AppState, library: NodeId, seq: i64) -> Option<Claim> {
+    let _deciding = DECIDING.lock().await;
+    let queued = match state.db().sharepoint_queue(library).await {
+        Ok(queue) => queue.iter().any(|entry| entry.seq == seq),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
+            false
+        }
+    };
+    if !queued {
+        return None;
+    }
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((library.0, seq));
+    Some(Claim(library.0, seq))
+}
+
+/// Held by a restore while it reads which deletes are queued and withdraws them, so no delete
+/// is claimed for sending in between.
+pub(crate) async fn deciding() -> tokio::sync::MutexGuard<'static, ()> {
+    DECIDING.lock().await
+}
+
+/// Whether the delete at `seq` of `library` is being sent now: a restore takes it as sent.
+pub(crate) fn delete_in_flight(library: NodeId, seq: i64) -> bool {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&(library.0, seq))
+}
+
+/// Pauses the next delete of `library` once it is claimed, before it is sent (tests only).
+/// Answers the notice given when it is reached and the one that lets it go.
+pub fn hold_next_delete_for_tests(library: NodeId) -> (Arc<Notify>, Arc<Notify>) {
+    let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    DELETE_GATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(library.0, gate.clone());
+    gate
+}
+
+async fn delete_gate(library: NodeId) {
+    let gate = DELETE_GATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&library.0);
+    if let Some((reached, release)) = gate {
+        reached.notify_one();
+        release.notified().await;
+    }
+}
+
+/// Whether the create of the folder `folder` is queued before `seq` in `library`'s queue.
+async fn folder_coming(
+    state: &AppState,
+    library: NodeId,
+    folder: Option<NodeId>,
+    seq: i64,
+) -> bool {
+    let Some(folder) = folder else {
+        return false;
+    };
+    match state.db().sharepoint_queue(library).await {
+        Ok(queue) => queue
+            .iter()
+            .any(|entry| entry.node == folder && entry.seq < seq && is_folder_op(entry)),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
+            // Read again on the next turn rather than given up.
+            true
+        }
+    }
+}
 
 /// How long an entry is held back when its content is still being scanned, or the library's
 /// source lock could not be had to record what was sent.
@@ -681,9 +787,16 @@ async fn send_folder(
     };
     let parent = match parent_id(state, conn, node.parent).await {
         Ok(Some(parent)) => parent,
-        Ok(None) => {
+        // Its folder's create is queued before it: it waits for it.
+        Ok(None) if folder_coming(state, conn.library, node.parent, seq).await => {
             defer_op(state, seq, now + time::Duration::seconds(HELD_SECONDS)).await;
             return Step::Untouched;
+        }
+        // Its folder is not in SharePoint and nothing before it makes it: it can never go,
+        // so it waits for a person instead of holding the queue back.
+        Ok(None) => {
+            fail(state, seq, NO_FOLDER).await;
+            return Step::Acted;
         }
         Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
     };
@@ -777,11 +890,15 @@ async fn send_rename(
         None => None,
         Some(parent) => match parent_id(state, conn, Some(parent)).await {
             Ok(Some(id)) => Some(id),
-            // Its new folder is not in SharePoint yet: it waits for it.
-            Ok(None) => {
+            // Its new folder's create is queued before it: it waits for it.
+            Ok(None) if folder_coming(state, conn.library, Some(parent), seq).await => {
                 defer_op(state, seq, now + time::Duration::seconds(HELD_SECONDS)).await;
                 return Step::Untouched;
             }
+            // A move into a folder SharePoint will never have before it (deleted here, or
+            // made again only after it): the item has moved on since, by a later change of
+            // its own, so only its name is sent now. It never holds the queue back.
+            Ok(None) => None,
             Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
         },
     };
@@ -850,6 +967,12 @@ async fn send_delete(
             return Step::Untouched;
         }
     };
+    // Claimed while it is sent: a restore made meanwhile takes it as sent (see
+    // [`delete_in_flight`]). One withdrawn before the claim is not sent.
+    let Some(_claim) = claim_delete(state, conn.library, seq).await else {
+        return Step::Untouched;
+    };
+    delete_gate(conn.library).await;
     if let Some(remote) = remote
         && let Err(error) = conn.graph.delete_item(&conn.drive, &remote, false).await
     {

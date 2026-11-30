@@ -706,3 +706,133 @@ async fn taken_name_is_numbered_and_renamed_here() {
     assert_eq!(renamed.name, "Shared (2)");
     assert_eq!(env.queue_len().await, 0);
 }
+
+/// Review I1: a move into a folder that is deleted before the move is sent never holds the
+/// queue back: the item moved out again, so only what still matters goes out.
+#[tokio::test]
+async fn move_into_a_folder_deleted_before_it_is_sent_never_stalls_the_queue() {
+    let env = Env::new().await;
+    let id = env
+        .fake
+        .add_file(&env.drive, &env.root, "x.txt", b"x bytes")
+        .unwrap();
+    env.sync().await;
+    let x = env.child(env.library, "x.txt").await;
+    let folder = env.new_folder(env.library, "F").await;
+    for parent in [folder, env.library] {
+        let (status, body) = env
+            .call(
+                Method::PATCH,
+                &format!("/api/nodes/{}", x.0),
+                Some(json!({ "parent": parent.0.to_string() })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = env
+        .call(Method::DELETE, &format!("/api/nodes/{}", folder.0), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // A structure change made after it must go too.
+    env.new_folder(env.library, "After").await;
+
+    env.drain().await;
+    assert_eq!(env.queue_len().await, 0, "nothing is stuck");
+    assert_eq!(env.fake.child(&env.drive, &env.root, "x.txt"), Some(id));
+    assert!(env.fake.child(&env.drive, &env.root, "F").is_none());
+    assert!(env.fake.child(&env.drive, &env.root, "After").is_some());
+}
+
+/// Review I1, followed by a restore of the folder: its create comes after the move into it,
+/// and both go out.
+#[tokio::test]
+async fn move_into_a_deleted_folder_then_its_restore_both_go_out() {
+    let env = Env::new().await;
+    let id = env
+        .fake
+        .add_file(&env.drive, &env.root, "x.txt", b"x bytes")
+        .unwrap();
+    env.sync().await;
+    let x = env.child(env.library, "x.txt").await;
+    let folder = env.new_folder(env.library, "F").await;
+    for parent in [folder, env.library] {
+        let (status, body) = env
+            .call(
+                Method::PATCH,
+                &format!("/api/nodes/{}", x.0),
+                Some(json!({ "parent": parent.0.to_string() })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = env
+        .call(Method::DELETE, &format!("/api/nodes/{}", folder.0), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = env
+        .call(
+            Method::POST,
+            &format!("/api/bin/{}/restore", folder.0),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    env.drain().await;
+    assert_eq!(env.queue_len().await, 0, "nothing is stuck");
+    assert_eq!(env.fake.child(&env.drive, &env.root, "x.txt"), Some(id));
+    let made = env
+        .fake
+        .child(&env.drive, &env.root, "F")
+        .expect("the restored folder was made");
+    let tracked = env.db().source_item_of(folder).await.unwrap().unwrap();
+    assert_eq!(tracked.remote_id.as_deref(), Some(made.as_str()));
+}
+
+/// Review I2: a restore made while the item's delete is being sent takes the delete as sent,
+/// and the item is made again as a new SharePoint item; the next listing keeps it.
+#[tokio::test]
+async fn restore_while_its_delete_is_being_sent_makes_a_new_item() {
+    let env = Env::new().await;
+    let id = env
+        .fake
+        .add_file(&env.drive, &env.root, "race.txt", b"race bytes")
+        .unwrap();
+    env.sync().await;
+    let node = env.child(env.library, "race.txt").await;
+    env.read(node).await;
+    let (status, body) = env
+        .call(Method::DELETE, &format!("/api/nodes/{}", node.0), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // The delete is claimed and paused just before it is sent.
+    let (reached, release) = server::sharepoint_queue::hold_next_delete_for_tests(env.library);
+    let state = env.state.clone();
+    let later = OffsetDateTime::now_utc() + time::Duration::seconds(60);
+    let sender = tokio::spawn(async move { send_due(&state, later).await });
+    reached.notified().await;
+    let (status, body) = env
+        .call(Method::POST, &format!("/api/bin/{}/restore", node.0), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    release.notify_one();
+    sender.await.unwrap();
+
+    env.drain().await;
+    assert_eq!(env.queue_len().await, 0);
+    assert_eq!(env.fake.recycle_bin(&env.drive), std::slice::from_ref(&id));
+    let new_id = env
+        .fake
+        .child(&env.drive, &env.root, "race.txt")
+        .expect("made again in SharePoint");
+    assert_ne!(new_id, id);
+    assert_eq!(
+        env.fake.content(&env.drive, &new_id).unwrap(),
+        b"race bytes"
+    );
+    let tracked = env.db().source_item_of(node).await.unwrap().unwrap();
+    assert_eq!(tracked.remote_id.as_deref(), Some(new_id.as_str()));
+    env.sync().await;
+    assert_eq!(env.child(env.library, "race.txt").await, node);
+}

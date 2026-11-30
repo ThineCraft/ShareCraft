@@ -72,7 +72,7 @@ async fn library_of(state: &AppState, actor: &User, node: NodeId) -> Result<Node
             Err(ApiError::SourceReadOnly)
         }
         Place::External(Store::SharePoint(target)) => Ok(target.library),
-        _ => Err(ApiError::SourceActionUnavailable),
+        _ => Err(ApiError::SharePointActionUnavailable),
     }
 }
 
@@ -180,7 +180,7 @@ pub(crate) async fn create_folder(
     let lock = lock_source(db, library).await?;
     let (repo, shown) = folder_paths(db, library, parent)
         .await?
-        .ok_or(ApiError::SourceActionUnavailable)?;
+        .ok_or(ApiError::SharePointActionUnavailable)?;
     if !db
         .name_free(parent, &name, None)
         .await
@@ -274,7 +274,7 @@ pub(crate) async fn rename_or_move(
         match writable_place(db, actor.id, destination).await {
             Ok(Place::External(Store::SharePoint(target))) if target.library == library => {}
             Err(ApiError::NotFound) => return Err(ApiError::NotFound),
-            _ => return Err(ApiError::SourceActionUnavailable),
+            _ => return Err(ApiError::SharePointActionUnavailable),
         }
         let (place, place_access) = tree::visible(db, actor, destination).await?;
         if !matches!(place.kind, NodeKind::Library | NodeKind::Folder) {
@@ -666,7 +666,7 @@ pub(crate) async fn restore(
     let db = state.db();
     let library = match writable_place(db, actor.id, entry).await? {
         Place::External(Store::SharePoint(target)) => target.library,
-        _ => return Err(ApiError::SourceActionUnavailable),
+        _ => return Err(ApiError::SharePointActionUnavailable),
     };
     let bin = db
         .bin_state(entry)
@@ -735,6 +735,9 @@ pub(crate) async fn restore(
         .into_iter()
         .map(|row| (row.node, row))
         .collect();
+    // No delete is claimed for sending while the queued ones are read and withdrawn; one being
+    // sent now is taken as sent (SharePoint will not have the item).
+    let deciding = crate::sharepoint_queue::deciding().await;
     let deletes: HashMap<NodeId, i64> = db
         .sharepoint_queue(library)
         .await
@@ -742,6 +745,7 @@ pub(crate) async fn restore(
         .into_iter()
         .filter(|e| {
             ids.contains(&e.node)
+                && !crate::sharepoint_queue::delete_in_flight(library, e.seq)
                 && matches!(
                     e.what,
                     Queued::Op {
@@ -809,6 +813,7 @@ pub(crate) async fn restore(
     if let Err(e) = db.drop_entries(&withdrawn).await {
         eprintln!("sharecraft-server: a withdrawn SharePoint delete stays queued: {e}");
     }
+    drop(deciding);
     if let (Some(row), Some((repo, _))) =
         (rows.get(&entry), folder_paths(db, library, parent).await?)
     {
@@ -875,9 +880,12 @@ pub(crate) async fn restore(
                 continue;
             }
         }
-        let path = rows
-            .get(&current.id)
-            .map_or_else(|| current.name.clone(), |row| row.repository_path.clone());
+        // Where it is now: in its folder, under its name (a tracked file's own row decides).
+        let folder_path = match current.parent {
+            Some(up) => folder_paths(db, library, up).await?.map(|(repo, _)| repo),
+            None => None,
+        };
+        let path = join(&folder_path.unwrap_or_default(), &current.name);
         let request = StageRequest {
             library,
             node: current.id,
@@ -991,7 +999,7 @@ pub(crate) async fn copy_into(
     }
     let library = match writable_place(db, actor.id, parent).await? {
         Place::External(Store::SharePoint(target)) => target.library,
-        _ => return Err(ApiError::SourceActionUnavailable),
+        _ => return Err(ApiError::SharePointActionUnavailable),
     };
     let (place, place_access) = tree::visible(db, actor, parent).await?;
     if !matches!(place.kind, NodeKind::Library | NodeKind::Folder) {
