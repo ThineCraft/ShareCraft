@@ -836,3 +836,74 @@ async fn restore_while_its_delete_is_being_sent_makes_a_new_item() {
     env.sync().await;
     assert_eq!(env.child(env.library, "race.txt").await, node);
 }
+
+/// Re-review: a folder create that fails for good holds back only what goes into it. A move into
+/// it stays queued (held, not failed); an unrelated rename made after it still goes out.
+#[tokio::test]
+async fn failed_folder_create_holds_back_only_what_goes_into_it() {
+    let env = Env::new().await;
+    let x_id = env
+        .fake
+        .add_file(&env.drive, &env.root, "x.txt", b"x bytes")
+        .unwrap();
+    let y_id = env
+        .fake
+        .add_file(&env.drive, &env.root, "y.txt", b"y bytes")
+        .unwrap();
+    env.sync().await;
+    let x = env.child(env.library, "x.txt").await;
+    let y = env.child(env.library, "y.txt").await;
+    // SharePoint refuses names with `_vti_` in them, so this create fails for good.
+    let folder = env.new_folder(env.library, "bad_vti_folder").await;
+    env.drain().await;
+    let failed = |queue: &[records::QueueEntry], node: NodeId| {
+        queue.iter().any(|e| {
+            e.node == node
+                && matches!(
+                    e.what,
+                    records::Queued::Op {
+                        state: records::EntryState::Failed,
+                        ..
+                    }
+                )
+        })
+    };
+    let queue = env.db().sharepoint_queue(env.library).await.unwrap();
+    assert!(failed(&queue, folder), "the folder create failed");
+
+    let (status, body) = env
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{}", x.0),
+            Some(json!({ "parent": folder.0.to_string() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = env
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{}", y.0),
+            Some(json!({ "name": "y renamed.txt" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    env.drain().await;
+    assert_eq!(
+        env.fake.child(&env.drive, &env.root, "y renamed.txt"),
+        Some(y_id),
+        "the unrelated rename went out"
+    );
+    assert_eq!(
+        env.fake.child(&env.drive, &env.root, "x.txt"),
+        Some(x_id),
+        "the move into the failed folder did not"
+    );
+    let queue = env.db().sharepoint_queue(env.library).await.unwrap();
+    assert!(
+        queue.iter().any(|e| e.node == x),
+        "the move is still queued"
+    );
+    assert!(!failed(&queue, x), "the move is held, not failed");
+    assert!(failed(&queue, folder));
+}

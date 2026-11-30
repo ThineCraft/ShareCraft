@@ -806,15 +806,23 @@ fn failed_entry_blocks_only_its_item() {
         (42, &[LIBRARY]),
         (43, &[LIBRARY]),
     ]);
-    // The failed save holds back its own file's rename, and that rename (ready, so structure
-    // keeps its order) the rename after it; the save of another file goes.
+    // The failed save holds back its own file's rename. That rename is held, not ready to go,
+    // so it does not keep the rename of another file waiting; the save of another file goes.
     let queue = vec![
         failed.clone(),
         op(2, 40, OpKind::Rename, EntryState::Ready),
         content(3, 41, true, PendingState::Scanning),
         op(5, 43, OpKind::Rename, EntryState::Ready),
     ];
-    assert_eq!(runnable(&queue, &above, at(1)), vec![3]);
+    assert_eq!(runnable(&queue, &above, at(1)), vec![3, 5]);
+    // A failed folder create holds back what is below it, and only that.
+    let queue = vec![
+        op(6, 44, OpKind::Folder, EntryState::Failed),
+        op(7, 45, OpKind::Rename, EntryState::Ready),
+        op(8, 43, OpKind::Rename, EntryState::Ready),
+    ];
+    let below = ancestors(&[(43, &[LIBRARY]), (44, &[LIBRARY]), (45, &[44, LIBRARY])]);
+    assert_eq!(runnable(&queue, &below, at(1)), vec![8]);
     // A failed delete holds back nothing of another item. Neither failed entry goes by itself.
     let queue = vec![
         failed,

@@ -128,7 +128,8 @@ async fn delete_gate(library: NodeId) {
     }
 }
 
-/// Whether the create of the folder `folder` is queued before `seq` in `library`'s queue.
+/// Whether the create of the folder `folder` is queued before `seq` in `library`'s queue and
+/// has not failed (a failed create comes only when a person retries it).
 async fn folder_coming(
     state: &AppState,
     library: NodeId,
@@ -139,9 +140,18 @@ async fn folder_coming(
         return false;
     };
     match state.db().sharepoint_queue(library).await {
-        Ok(queue) => queue
-            .iter()
-            .any(|entry| entry.node == folder && entry.seq < seq && is_folder_op(entry)),
+        Ok(queue) => queue.iter().any(|entry| {
+            entry.node == folder
+                && entry.seq < seq
+                && is_folder_op(entry)
+                && !matches!(
+                    entry.what,
+                    Queued::Op {
+                        state: EntryState::Failed,
+                        ..
+                    }
+                )
+        }),
         Err(e) => {
             eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
             // Read again on the next turn rather than given up.
@@ -196,6 +206,16 @@ fn due(entry: &QueueEntry, now: OffsetDateTime) -> bool {
     }
 }
 
+/// Whether an entry is failed or waiting: it holds back only its own item and what is below it.
+fn stuck(entry: &QueueEntry) -> bool {
+    match &entry.what {
+        Queued::Content(write) => {
+            matches!(write.state, PendingState::Failed | PendingState::Waiting)
+        }
+        Queued::Op { state, .. } => *state != EntryState::Ready,
+    }
+}
+
 /// The places (`seq`) of the entries of `queue` that may be sent at `now`, in order.
 ///
 /// `ancestors` gives, for each entry's node, the folders above it up to its library, as the
@@ -204,7 +224,8 @@ fn due(entry: &QueueEntry, now: OffsetDateTime) -> bool {
 /// structure change that is ready (structure keeps its order, so a swap of two names works). A
 /// content change is also held back by any folder create above it that is still queued,
 /// whatever its place: a file staged first and moved later into a new folder waits for that
-/// folder. A failed or waiting entry holds back only the entries of its own item and below it.
+/// folder. A failed or waiting entry holds back only the entries of its own item and below it;
+/// those are held too, and a held structure change keeps no other structure change waiting.
 /// That "whatever its place" rule is for content only, on purpose: for structure changes it
 /// would deadlock ("rename X" 3, "folder F" 5, "move X into F" 6 would each wait on the other).
 ///
@@ -227,6 +248,10 @@ pub fn runnable(
     // What the entries before the one looked at hold back.
     let mut earlier_nodes: HashSet<NodeId> = HashSet::new();
     let mut earlier_folders: HashSet<NodeId> = HashSet::new();
+    // What a failed or waiting entry holds back, and what that holds back in turn: such an
+    // entry is held, and a held structure change does not keep later ones waiting.
+    let mut held_nodes: HashSet<NodeId> = HashSet::new();
+    let mut held_folders: HashSet<NodeId> = HashSet::new();
     let mut ready_op_before = false;
     let mut out = Vec::new();
     for entry in sorted {
@@ -239,14 +264,23 @@ pub fn runnable(
         if !blocked && due(entry, now) {
             out.push(entry.seq);
         }
+        let held = held_nodes.contains(&entry.node)
+            || above.iter().any(|folder| held_folders.contains(folder));
+        if held || stuck(entry) {
+            held_nodes.insert(entry.node);
+            if is_folder_op(entry) {
+                held_folders.insert(entry.node);
+            }
+        }
         earlier_nodes.insert(entry.node);
         if is_folder_op(entry) {
             earlier_folders.insert(entry.node);
         }
-        if let Queued::Op {
-            state: EntryState::Ready,
-            ..
-        } = entry.what
+        if !held
+            && let Queued::Op {
+                state: EntryState::Ready,
+                ..
+            } = entry.what
         {
             ready_op_before = true;
         }
