@@ -803,8 +803,12 @@ impl LiveStore for LiveDb {
             return self.commit_checkpoint(doc, write).await;
         };
         // A newer SharePoint version is taken into Git first, so the commit meets it as stale;
-        // the commit and its stage are made under the same lock.
-        let _in_step = stage.before_write(doc).await;
+        // the commit and its stage are made under the same lock. Bytes the queue would refuse
+        // are not stored: the room keeps its changes unsaved.
+        let _in_step = stage
+            .before_write(doc, Some(write.blob))
+            .await
+            .map_err(LiveWriteError::Failed)?;
         let written = self.commit_checkpoint(doc, write).await;
         let by = write
             .authors
@@ -823,8 +827,22 @@ impl LiveStore for LiveDb {
         let Some(stage) = &self.stage else {
             return self.commit_major(doc, write).await;
         };
-        let _in_step = stage.before_write(doc).await;
+        let _in_step = stage
+            .before_write(doc, write.blob)
+            .await
+            .map_err(LiveWriteError::Failed)?;
         let written = self.commit_major(doc, write).await;
+        // The room's state went back on top of SharePoint's version (see `commit_major`): that
+        // version is kept as covered before the queue writes over it.
+        if write.kind == MajorKind::Outside
+            && written.is_ok()
+            && let (Some(outside), Some(room)) = (write.restore, write.blob)
+            && let Ok(Some(info)) = self.describe_live_revision(doc, outside).await
+            && let Some(covered) = info.blob
+            && covered.sha256 != room.sha256
+        {
+            stage.keep_covered(doc, covered).await;
+        }
         stage.stage_git_current(doc, Some(write.person)).await;
         written
     }
@@ -1199,6 +1217,24 @@ impl LiveDb {
             wrote = true;
             copy = Some(written);
         }
+        // In a read-and-write SharePoint library the room's kept state goes back on top of
+        // SharePoint's version (design section 8): it is stored again as current and becomes the
+        // live base, and the queue then writes it over SharePoint's version, which is kept as a
+        // covered version (see `write_live_major`).
+        let back_on_top = match (&kept, write.kind, &self.stage) {
+            (Some(kept), MajorKind::Outside, Some(_)) => Some(kept.to_string()),
+            _ => None,
+        };
+        let (target, target_info, target_blob) = match &back_on_top {
+            Some(kept) => {
+                let (info, blob) = match described(kept.clone()).await {
+                    Ok(found) => found,
+                    Err(error) => return Err(partial(&parent, error)),
+                };
+                (kept.as_str(), info, blob)
+            }
+            None => (target, target_info, target_blob),
+        };
         let ends_on_copy = write.kind == MajorKind::Dispute && write.restore.is_none();
         let current = if ends_on_copy {
             parent.to_string()

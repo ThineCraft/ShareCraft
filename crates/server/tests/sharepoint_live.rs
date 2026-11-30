@@ -28,7 +28,7 @@ use fake_graph::{AwayMode, Config, FakeGraph};
 use protocol::live::{
     LiveBuild, LiveClientMsg, LiveServerMsg, LocalNo, MajorReason, TicketPurpose,
 };
-use records::{NewGraphState, NewSource, SourceKind, SourceMode};
+use records::{NewGraphState, NewSource, SourceKind, SourceMode, VersionReason};
 use reqwest::{Method, StatusCode};
 use revisions::BlobRef;
 use serde_json::{Value, json};
@@ -571,7 +571,8 @@ async fn newer_sharepoint_version_replaces_under_the_room() {
     let (status, body) = upload(&env, doc, &stale, b"book two").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
-    // The outside-replacement recovery keeps the room's state, then SharePoint's on top.
+    // The outside-replacement recovery asks for the room's state and puts it back on top of
+    // SharePoint's version (design section 8).
     let recovery = write_ticket(&mut socket).await;
     assert_eq!(
         (recovery.at, recovery.major),
@@ -581,18 +582,34 @@ async fn newer_sharepoint_version_replaces_under_the_room() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let git = env.git(doc);
     assert_eq!(
-        git[1].blob.unwrap().sha256,
-        BlobRef::of(b"room state at two").sha256,
-        "the room's unsaved change is kept"
-    );
-    assert_eq!(
         git[0].blob.unwrap().sha256,
-        BlobRef::of(b"edited in sharepoint").sha256
+        BlobRef::of(b"room state at two").sha256,
+        "the room's unsaved change is current"
     );
-    // SharePoint's version is not written back to it.
-    assert!(env.pending_blob(doc).await.is_none());
+    assert!(
+        git.iter().any(|info| info
+            .blob
+            .is_some_and(|blob| blob.sha256 == BlobRef::of(b"edited in sharepoint").sha256)),
+        "SharePoint's version is in the room's history below it"
+    );
+    assert_eq!(env.current_bytes(doc).await, b"room state at two");
+    // It is queued as a normal save, and SharePoint's version is kept as covered.
+    assert_eq!(
+        env.pending_blob(doc).await,
+        Some(BlobRef::of(b"room state at two"))
+    );
+    let versions = env.db().versions_of(NodeId(doc.0)).await.unwrap();
+    let covered = versions
+        .iter()
+        .find(|version| version.reason == VersionReason::Covered)
+        .unwrap_or_else(|| panic!("no covered version: {versions:?}"));
+    assert!(covered.covered);
+    assert_eq!(
+        covered.sha256,
+        Some(BlobRef::of(b"edited in sharepoint").sha256)
+    );
 
-    // Everyone loads SharePoint's version and changes go on on top of it, to SharePoint too.
+    // Everyone loads the room's state and changes go on on top of it.
     let current = next_live(&mut socket, |message| match message {
         LiveServerMsg::Catchup {
             base: Seq(2),
@@ -602,10 +619,26 @@ async fn newer_sharepoint_version_replaces_under_the_room() {
         _ => None,
     })
     .await;
+    assert_eq!(env.bytes_at(doc, &current).await, b"room state at two");
     next_live(&mut socket, |message| {
         matches!(message, LiveServerMsg::ChangesResumed).then_some(())
     })
     .await;
+    // The room's change reaches SharePoint; nothing else is covered on the way.
+    let before = env.fake.writes();
+    assert_eq!(env.send_later().await, 1);
+    assert_eq!(env.fake.writes(), before + 1);
+    assert_eq!(env.content("book.xlsx").unwrap(), b"room state at two");
+    let covered = env
+        .db()
+        .versions_of(NodeId(doc.0))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|version| version.reason == VersionReason::Covered)
+        .count();
+    assert_eq!(covered, 1);
+
     send_change(&mut socket, 3, 2).await;
     let next = write_ticket(&mut socket).await;
     assert_eq!(next.base.as_deref(), Some(current.as_str()));
@@ -613,6 +646,99 @@ async fn newer_sharepoint_version_replaces_under_the_room() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(env.send_later().await, 1);
     assert_eq!(env.content("book.xlsx").unwrap(), b"book three");
+}
+
+#[tokio::test]
+async fn a_missed_stage_does_not_revert_the_room() {
+    let env = Env::new().await;
+    let doc = env.held_file("book.xlsx", b"book in sharepoint").await;
+    let (mut socket, _) = join(&env, doc).await;
+    checkpoint(&env, doc, &mut socket, 1, b"book one").await;
+    assert_eq!(env.send_later().await, 1);
+    env.sync().await;
+    hold_due(&env.state).await;
+
+    // A checkpoint whose write is lost from the queue (as a failed stage leaves it): Git holds
+    // it, while the item still holds ShareCraft's own last sent bytes.
+    checkpoint(&env, doc, &mut socket, 2, b"book two").await;
+    assert!(
+        env.db()
+            .drop_write(NodeId(doc.0), &BlobRef::of(b"book two").sha256)
+            .await
+            .unwrap()
+    );
+    let revisions = env.git(doc).len();
+
+    // The room's next checkpoint is not met by its own older save, and the queue catches up.
+    send_change(&mut socket, 3, 2).await;
+    let asked = write_ticket(&mut socket).await;
+    assert_eq!(asked.major, None);
+    let (status, body) = upload(&env, doc, &asked, b"book three").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(env.git(doc).len(), revisions + 1, "nothing adopted");
+    assert_eq!(
+        env.pending_blob(doc).await,
+        Some(BlobRef::of(b"book three"))
+    );
+
+    // Lost again, the write is queued again when the room empties, and sent.
+    assert!(
+        env.db()
+            .drop_write(NodeId(doc.0), &BlobRef::of(b"book three").sha256)
+            .await
+            .unwrap()
+    );
+    send_live(&mut socket, &LiveClientMsg::Leave).await;
+    drop(socket);
+    let mut sent = 0;
+    for _ in 0..100 {
+        sent = send_due(&env.state, OffsetDateTime::now_utc()).await;
+        if sent > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sent, 1);
+    assert_eq!(env.content("book.xlsx").unwrap(), b"book three");
+    assert!(
+        env.db()
+            .events_of_kind("live.checkpoint_stale")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn queued_write_is_not_replaced_by_a_newer_version() {
+    let env = Env::new().await;
+    let doc = env.held_file("book.xlsx", b"book in sharepoint").await;
+    let (mut socket, _) = join(&env, doc).await;
+    checkpoint(&env, doc, &mut socket, 1, b"book one").await;
+    let revisions = env.git(doc).len();
+
+    // SharePoint changes while the room's save waits in the queue.
+    let id = env.fake.child(&env.drive, &env.root, "book.xlsx").unwrap();
+    assert!(env.fake.set_content(&env.drive, &id, b"edited meanwhile"));
+    env.sync().await;
+    hold_due(&env.state).await;
+    assert_eq!(env.git(doc).len(), revisions, "nothing adopted");
+
+    // The room goes on; section 7 applies when the save is sent: SharePoint's version is
+    // covered and ours goes on top.
+    send_change(&mut socket, 2, 1).await;
+    let asked = write_ticket(&mut socket).await;
+    assert_eq!(asked.major, None);
+    let (status, body) = upload(&env, doc, &asked, b"book two").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(env.send_later().await, 1);
+    assert_eq!(env.content("book.xlsx").unwrap(), b"book two");
+    let versions = env.db().versions_of(NodeId(doc.0)).await.unwrap();
+    assert!(
+        versions.iter().any(|version| version.covered
+            && version.sha256 == Some(BlobRef::of(b"edited meanwhile").sha256)),
+        "{versions:?}"
+    );
 }
 
 #[tokio::test]
@@ -628,12 +754,31 @@ async fn own_echo_does_not_replace_the_room() {
     env.sync().await;
     hold_due(&env.state).await;
     assert_eq!(env.git(doc).len(), revisions, "nothing adopted");
+    // The next write's answer names another hash (as when SharePoint rewrites an Office file
+    // on upload): its echo is not taken for a newer version either.
+    checkpoint(&env, doc, &mut socket, 2, b"book two").await;
+    let revisions = env.git(doc).len();
+    env.fake.rewrite_next_upload();
+    assert_eq!(env.send_later().await, 1);
+    env.sync().await;
+    hold_due(&env.state).await;
+    assert_eq!(env.git(doc).len(), revisions, "nothing adopted");
+    // The item's bytes are compared before each checkpoint: with Git's current bytes, which
+    // are the ones sent (see `a_missed_stage_does_not_revert_the_room` for the item holding
+    // an older own write).
+    let item = env
+        .db()
+        .external_item(NodeId(doc.0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.sha256, Some(BlobRef::of(b"book two").sha256));
 
     // The room's next checkpoint goes on as before.
-    send_change(&mut socket, 2, 1).await;
+    send_change(&mut socket, 3, 2).await;
     let asked = write_ticket(&mut socket).await;
     assert_eq!(asked.major, None);
-    let (status, body) = upload(&env, doc, &asked, b"book two").await;
+    let (status, body) = upload(&env, doc, &asked, b"book three").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         env.db()
