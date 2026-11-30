@@ -75,7 +75,8 @@ pub enum SigninScopes {
 }
 
 impl SigninScopes {
-    /// The `scope` form value: `openid profile` (so the ID token names the account) and the Graph\n    /// permissions this job needs.
+    /// The `scope` form value: `openid profile` (so the ID token names the account) and the Graph
+    /// permissions this job needs.
     #[must_use]
     pub fn scope(self) -> String {
         let names: &[&str] = match self {
