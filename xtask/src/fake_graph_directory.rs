@@ -132,6 +132,8 @@ pub struct FakeApp {
     pub passwords: Vec<(String, String, String)>,
     /// Admin consent for `Sites.Selected` has been given.
     pub sites_selected: bool,
+    /// `publicClient.redirectUris`, replaced as a whole by a PATCH that carries them.
+    pub redirect_uris: Vec<String>,
     /// In deleted items.
     pub deleted: bool,
 }
@@ -467,6 +469,7 @@ impl FakeGraph {
             .iter()
             .map(|rec| FakeApp {
                 sites_selected: st.dir.consented(rec),
+                redirect_uris: Vec::new(),
                 ..rec.app.clone()
             })
             .collect()
@@ -487,6 +490,7 @@ impl FakeGraph {
                 role_ids: Vec::new(),
                 passwords: Vec::new(),
                 sites_selected: false,
+                redirect_uris: Vec::new(),
                 deleted: false,
             },
             secrets: Vec::new(),
@@ -1433,6 +1437,7 @@ fn app_json(rec: &AppRec) -> Value {
         "displayName": rec.app.display_name,
         "signInAudience": if rec.app.single_tenant { "AzureADMyOrg" } else { "AzureADMultipleOrgs" },
         "passwordCredentials": passwords,
+        "publicClient": {"redirectUris": rec.app.redirect_uris},
     })
 }
 
@@ -1442,6 +1447,12 @@ fn apply(app: &mut FakeApp, body: &Value) {
     }
     if let Some(audience) = get(body, &["signInAudience"]).as_str() {
         app.single_tenant = audience == "AzureADMyOrg";
+    }
+    if let Some(list) = get(body, &["publicClient", "redirectUris"]).as_array() {
+        app.redirect_uris = list
+            .iter()
+            .filter_map(|u| u.as_str().map(str::to_owned))
+            .collect();
     }
     if let Some(list) = get(body, &["requiredResourceAccess"]).as_array() {
         app.role_ids = list
@@ -1498,6 +1509,7 @@ fn upsert(st: &mut State, req: &Request, who: &Delegated, unique: &str) -> Respo
             role_ids: Vec::new(),
             passwords: Vec::new(),
             sites_selected: false,
+            redirect_uris: Vec::new(),
             deleted: false,
         },
         secrets: Vec::new(),

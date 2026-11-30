@@ -9,13 +9,15 @@
     -ShareCraft and -Code filled in), and a publisher can register one to build in as
     DEFAULT_SETUP_CLIENT_ID. It holds no secret, so its id is safe to share.
 
-    This script signs you in with a device code through Microsoft's own "Microsoft Graph Command
-    Line Tools" public client (used only for this one-off job), then creates the registration,
-    or brings an existing one up to date. Run it again at any time: it never makes a second copy.
+    This script signs you in in your browser (the authorization code flow with PKCE, answered on a
+    short-lived http://localhost address) through Microsoft's own "Microsoft Graph Command Line Tools"
+    public client (used only for this one-off job), then creates the registration, or brings an
+    existing one up to date. Run it again at any time: it never makes a second copy.
 
     The registration it writes:
       - name "ShareCraft Setup", accounts in any organisational directory
-      - public client flows allowed, native redirect URI
+      - public client flows allowed, native redirect URI, plus (with -ShareCraft) that ShareCraft's
+        own sign-in callback address; redirect addresses already on the registration are kept
       - delegated Microsoft Graph permissions: openid, Application.ReadWrite.All,
         AppRoleAssignment.ReadWrite.All, Sites.FullControl.All (no consent granted here;
         each customer's admin consents when they sign in)
@@ -35,10 +37,14 @@
 .PARAMETER ShareCraft
     The address of a ShareCraft server that made a one-time setup command (with -Code). When both
     are given, the script posts the new client id and the organisation id back to that server.
-    ShareCraft serves this script with both already filled in.
+    ShareCraft serves this script with both already filled in. The script registers
+    <ShareCraft>/api/microsoft365/signin-callback as a redirect address and posts it back too.
 
 .PARAMETER Code
     The one-time code of the setup command (with -ShareCraft).
+
+.PARAMETER NoBrowser
+    Print the sign-in address instead of opening the browser (to paste it yourself, or to test).
 
 .EXAMPLE
     .\scripts\register-sharecraft-setup.ps1
@@ -49,7 +55,8 @@ param(
     [string]$LoginBase = 'https://login.microsoftonline.com',
     [string]$GraphBase = 'https://graph.microsoft.com',
     [string]$ShareCraft = '',
-    [string]$Code = ''
+    [string]$Code = '',
+    [switch]$NoBrowser
 )
 
 $ErrorActionPreference = 'Stop'
@@ -121,7 +128,7 @@ function Get-StatusCode {
 
 $ByHandSentence = 'If your organisation blocks this, set ShareCraft up by hand with the steps on the Sharing settings page.'
 
-# True when Microsoft refused in a way that means the Graph CLI app or device-code sign-in is
+# True when Microsoft refused in a way that means the Graph CLI app or the sign-in is
 # blocked for this organisation: Conditional Access, consent, unverified app, app not found.
 function Test-SignInBlocked {
     param($Body)
@@ -131,7 +138,7 @@ function Test-SignInBlocked {
     if ($error_ -eq 'access_denied' -or $error_ -eq 'unauthorized_client') { return $true }
     $text = if ($names -contains 'error_description') { [string]$Body.error_description } else { '' }
     if ($names -contains 'error_codes') { $text += ' ' + (($Body.error_codes | ForEach-Object { "AADSTS$_" }) -join ' ') }
-    return [bool]($text -match 'AADSTS(5300[0-4]|65001|90094|90095|700016)(?!\d)')
+    return [bool]($text -match 'AADSTS(5300[0-4]|530035|65001|90094|90095|700016)(?!\d)')
 }
 
 function Get-SignInFailure {
@@ -143,67 +150,184 @@ function Get-SignInFailure {
     return $message
 }
 
-function Invoke-SetupSignIn {
-    $scope = 'openid https://graph.microsoft.com/Application.ReadWrite.All'
-    try {
-        $device = Invoke-RestMethod -Method Post -Uri "$LoginBase/$Tenant/oauth2/v2.0/devicecode" `
-            -ContentType 'application/x-www-form-urlencoded' `
-            -Body @{ client_id = $GraphCliClientId; scope = $scope }
-    } catch {
-        throw (Get-SignInFailure 'The sign-in could not start' $_)
-    }
-
-    Write-Host ''
-    if ($ShareCraft) {
-        Write-Host 'Sign in as an administrator of your Microsoft organisation (Global Administrator,'
-        Write-Host 'Application Administrator or Cloud Application Administrator):'
-    } else {
-        Write-Host 'Sign in as an administrator of the Microsoft organisation that will own ShareCraft Setup'
-        Write-Host '(Global Administrator, Application Administrator or Cloud Application Administrator):'
-    }
-    Write-Host ''
-    Write-Host "  1. Open  $($device.verification_uri)"
-    Write-Host "  2. Enter $($device.user_code)"
-    Write-Host ''
-    Write-Host 'Microsoft will name the app "Microsoft Graph Command Line Tools"; that is expected.'
-    Write-Host 'Waiting for you to finish...'
-
-    $interval = [Math]::Max([int]$device.interval, 1)
-    $deadline = (Get-Date).AddSeconds([int]$device.expires_in)
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds $interval
-        try {
-            $token = Invoke-RestMethod -Method Post -Uri "$LoginBase/$Tenant/oauth2/v2.0/token" `
-                -ContentType 'application/x-www-form-urlencoded' `
-                -Body @{
-                    grant_type  = 'urn:ietf:params:oauth:grant-type:device_code'
-                    client_id   = $GraphCliClientId
-                    device_code = $device.device_code
-                }
-            return $token
-        } catch {
-            $failure = $_
-            $body = Get-ErrorBody $failure
-            $code = if ($body -and ($body.PSObject.Properties.Name -contains 'error')) { $body.error } else { $null }
-            switch ($code) {
-                'authorization_pending' { continue }
-                'slow_down' { $interval += 5; continue }
-                'authorization_declined' { throw 'The sign-in was declined.' }
-                'expired_token' { throw 'The code expired before the sign-in finished. Run the script again.' }
-                'bad_verification_code' { throw 'Microsoft did not recognise the code. Run the script again.' }
-                default { throw (Get-SignInFailure 'The sign-in failed' $failure) }
-            }
-        }
-    }
-    throw 'The code expired before the sign-in finished. Run the script again.'
+# 32 random bytes, base64url without padding (verifier, state and nonce).
+function New-RandomToken {
+    $bytes = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 }
 
+function Get-Sha256Base64Url {
+    param([string]$Text)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($Text)) } finally { $sha.Dispose() }
+    return [Convert]::ToBase64String($hash).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+# A free local port: bind port 0 on the loopback address, read it, let it go.
+function Get-FreeLoopbackPort {
+    $probe = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
+    try {
+        $probe.Start()
+        return ([Net.IPEndPoint]$probe.LocalEndpoint).Port
+    } finally {
+        $probe.Stop()
+    }
+}
+
+function Open-InBrowser {
+    param([string]$Url)
+    try {
+        if ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows) {
+            Start-Process $Url
+        } elseif ($IsMacOS) {
+            Start-Process 'open' -ArgumentList $Url
+        } else {
+            Start-Process 'xdg-open' -ArgumentList $Url
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Send-BrowserPage {
+    param($Context, [int]$Status, [string]$Sentence)
+    $page = "<!doctype html><html><head><meta charset=`"utf-8`"><title>ShareCraft Setup</title></head><body><p>$Sentence</p></body></html>"
+    $bytes = [Text.Encoding]::UTF8.GetBytes($page)
+    try {
+        $Context.Response.StatusCode = $Status
+        $Context.Response.ContentType = 'text/html; charset=utf-8'
+        $Context.Response.Headers.Add('Cache-Control', 'no-store')
+        $Context.Response.Headers.Add('Referrer-Policy', 'no-referrer')
+        $Context.Response.ContentLength64 = $bytes.Length
+        $Context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    } finally {
+        $Context.Response.Close()
+    }
+}
+
+# Waits for Microsoft's redirect to the loopback address. Returns the code; throws a plain
+# sentence when the sign-in is refused or never arrives. Always stops the listener.
+function Receive-AuthorizationCode {
+    param([string]$Redirect, [string]$State, [string]$Url)
+    $listener = New-Object Net.HttpListener
+    $listener.Prefixes.Add($Redirect)
+    try {
+        $listener.Start()
+        Write-Host ''
+        if ($ShareCraft) {
+            Write-Host 'Sign in as an administrator of your Microsoft organisation (Global Administrator,'
+            Write-Host 'Application Administrator or Cloud Application Administrator).'
+        } else {
+            Write-Host 'Sign in as an administrator of the Microsoft organisation that will own ShareCraft Setup'
+            Write-Host '(Global Administrator, Application Administrator or Cloud Application Administrator).'
+        }
+        Write-Host 'Microsoft will name the app "Microsoft Graph Command Line Tools"; that is expected.'
+        Write-Host ''
+        if ($NoBrowser) {
+            Write-Host 'Open this address in your browser:'
+        } elseif (Open-InBrowser $Url) {
+            Write-Host 'Your browser should open at Microsoft''s sign-in page. If it does not, open this address:'
+        } else {
+            Write-Host 'Could not open a browser. Open this address yourself:'
+        }
+        Write-Host ''
+        Write-Host $Url
+        Write-Host ''
+        Write-Host 'Waiting for you to finish (up to 5 minutes)...'
+
+        $deadline = (Get-Date).AddMinutes(5)
+        $pending = $listener.BeginGetContext($null, $null)
+        while ($true) {
+            # Short slices, so Ctrl+C still works.
+            while (-not $pending.AsyncWaitHandle.WaitOne(300)) {
+                if ((Get-Date) -ge $deadline) {
+                    throw 'No sign-in arrived within 5 minutes. Run the script again.'
+                }
+            }
+            $context = $listener.EndGetContext($pending)
+            $query = $context.Request.QueryString
+            $gotState = $query['state']
+            if ((-not $gotState) -or ($gotState -ne $State) -or (-not ($query['code'] -or $query['error']))) {
+                # A favicon request or a stray visit: not the answer.
+                Send-BrowserPage $context 404 'Nothing here.'
+                $pending = $listener.BeginGetContext($null, $null)
+                continue
+            }
+            if ($query['error']) {
+                Send-BrowserPage $context 200 'The sign-in did not finish. Go back to PowerShell.'
+                $refusal = [pscustomobject]@{ error = [string]$query['error']; error_description = [string]$query['error_description'] }
+                $detail = if ($refusal.error_description) { $refusal.error_description } else { $refusal.error }
+                $message = "The sign-in failed: $detail"
+                if (Test-SignInBlocked $refusal) { $message += " $ByHandSentence" }
+                throw $message
+            }
+            $authCode = [string]$query['code']
+            Send-BrowserPage $context 200 'Signed in. You can close this tab and go back to PowerShell.'
+            return $authCode
+        }
+    } finally {
+        $listener.Stop()
+        $listener.Close()
+    }
+}
+
+function Invoke-SetupSignIn {
+    $scope = 'openid https://graph.microsoft.com/Application.ReadWrite.All'
+    $port = Get-FreeLoopbackPort
+    # Microsoft ignores the port of a localhost address, so any free port matches the registered one.
+    $redirect = "http://localhost:$port/"
+    $verifier = New-RandomToken
+    $state = New-RandomToken
+    $nonce = New-RandomToken
+    $parts = [ordered]@{
+        client_id             = $GraphCliClientId
+        response_type         = 'code'
+        redirect_uri          = $redirect
+        response_mode         = 'query'
+        scope                 = $scope
+        state                 = $state
+        nonce                 = $nonce
+        code_challenge        = (Get-Sha256Base64Url $verifier)
+        code_challenge_method = 'S256'
+        prompt                = 'select_account'
+    }
+    $pairs = foreach ($key in $parts.Keys) { "$key=$([Uri]::EscapeDataString([string]$parts[$key]))" }
+    $url = "$LoginBase/$Tenant/oauth2/v2.0/authorize?" + ($pairs -join '&')
+
+    $authCode = Receive-AuthorizationCode -Redirect $redirect -State $state -Url $url
+
+    try {
+        $token = Invoke-RestMethod -Method Post -Uri "$LoginBase/$Tenant/oauth2/v2.0/token" `
+            -ContentType 'application/x-www-form-urlencoded' `
+            -Body @{
+                grant_type    = 'authorization_code'
+                client_id     = $GraphCliClientId
+                code          = $authCode
+                redirect_uri  = $redirect
+                code_verifier = $verifier
+                scope         = $scope
+            }
+    } catch {
+        throw (Get-SignInFailure 'The sign-in failed' $_)
+    }
+    if ($token.PSObject.Properties.Name -contains 'id_token') {
+        $claims = Get-TokenClaims ([string]$token.id_token)
+        if ($claims -and ($claims.PSObject.Properties.Name -contains 'nonce') -and $claims.nonce -ne $nonce) {
+            throw 'The sign-in answer did not match this run. Run the script again.'
+        }
+    }
+    return $token
+}
 function Invoke-Graph {
     param(
         [string]$Method,
         [string]$Path,
         $Body = $null,
-        [hashtable]$Headers = @{}
+        [hashtable]$Headers = @{},
+        [switch]$NotFoundIsNull
     )
     $all = @{ Authorization = "Bearer $Token" }
     foreach ($key in $Headers.Keys) { $all[$key] = $Headers[$key] }
@@ -216,6 +340,7 @@ function Invoke-Graph {
         return Invoke-RestMethod @arguments
     } catch {
         $status = Get-StatusCode $_
+        if ($NotFoundIsNull -and $status -eq 404) { return $null }
         $body = Get-ErrorBody $_
         $message = if ($body -and ($body.PSObject.Properties.Name -contains 'error')) { $body.error.message } else { $_.Exception.Message }
         if ($status -eq 403) {
@@ -243,11 +368,23 @@ try {
         @{ id = $found[0].id; type = 'Scope' }
     }
 
+    # PATCH replaces the whole redirect list, so read what is registered and send the merged list.
+    $existing = Invoke-Graph -Method Get -Path "applications(uniqueName='$UniqueName')?`$select=id,appId,publicClient" -NotFoundIsNull
+    $redirects = New-Object Collections.Generic.List[string]
+    if ($existing -and ($existing.PSObject.Properties.Name -contains 'publicClient') -and $existing.publicClient `
+            -and ($existing.publicClient.PSObject.Properties.Name -contains 'redirectUris')) {
+        foreach ($uri in @($existing.publicClient.redirectUris)) { if ($uri) { $redirects.Add([string]$uri) } }
+    }
+    $callback = if ($ShareCraft) { "$ShareCraft/api/microsoft365/signin-callback" } else { '' }
+    foreach ($uri in @($NativeRedirect, $callback)) {
+        if ($uri -and -not ($redirects | Where-Object { $_ -ieq $uri })) { $redirects.Add($uri) }
+    }
+
     $registration = @{
         displayName            = $DisplayName
         signInAudience         = 'AzureADMultipleOrgs'
         isFallbackPublicClient = $true
-        publicClient           = @{ redirectUris = @($NativeRedirect) }
+        publicClient           = @{ redirectUris = @($redirects) }
         requiredResourceAccess = @(@{ resourceAppId = $GraphAppId; resourceAccess = @($access) })
     }
 
@@ -263,7 +400,7 @@ try {
 
     if ($ShareCraft) {
         if (-not $TenantId) { throw 'The sign-in did not say which organisation it belongs to.' }
-        $payload = @{ client_id = [string]$app.appId; tenant_id = $TenantId } | ConvertTo-Json -Compress
+        $payload = @{ client_id = [string]$app.appId; tenant_id = $TenantId; redirect_uri = $callback } | ConvertTo-Json -Compress
         try {
             Invoke-RestMethod -Method Post -Uri "$ShareCraft/api/microsoft365/setup-script/$Code" `
                 -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($payload)) | Out-Null
@@ -271,7 +408,9 @@ try {
             if ((Get-StatusCode $_) -eq 410) {
                 throw 'This setup command was already used. Make a new one in ShareCraft.'
             }
-            throw "ShareCraft did not accept the setup client ($(Get-StatusCode $_)). Make a new setup command in ShareCraft."
+            $status = Get-StatusCode $_
+            if ($status -eq 0) { throw "ShareCraft could not be reached at $ShareCraft. Check the address and make a new setup command in ShareCraft." }
+            throw "ShareCraft did not accept the setup client ($status). Make a new setup command in ShareCraft."
         }
         Write-Host ''
         Write-Host 'ShareCraft has the setup client. Go back to your browser.'
