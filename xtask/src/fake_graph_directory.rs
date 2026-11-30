@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! POST /{tenant}/oauth2/v2.0/devicecode      a device code and a user code
-//! POST /{tenant}/oauth2/v2.0/token           (device-code grant, in fake_graph.rs's endpoint)
+//! POST /{tenant}/oauth2/v2.0/token           (device-code and authorization-code grants, in\n//!                                            fake_graph.rs's endpoint)
+//! GET  /{tenant}/oauth2/v2.0/authorize      302 to redirect_uri with a code (PKCE S256) or an error
 //! GET  /v1.0/servicePrincipals(appId='..')   Graph's (with appRoles) or a new app's
 //! POST /v1.0/servicePrincipals               201, or 409 when it exists
 //! GET  /v1.0/servicePrincipals/{id}/appRoleAssignments
@@ -25,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{
     Context, FakeGraph, Request, Response, State, Token, TokenKind, denied, parse_form, random_hex,
@@ -249,6 +251,33 @@ enum DeviceState {
     Used,
 }
 
+/// What `GET /{tenant}/oauth2/v2.0/authorize` was asked. No code or verifier is kept here, only
+/// what the browser sent.
+#[derive(Clone, Debug, Default)]
+pub struct AuthorizeRequest {
+    pub tenant: String,
+    pub client_id: String,
+    pub response_type: String,
+    pub redirect_uri: String,
+    pub scope: String,
+    pub state: String,
+    pub nonce: String,
+    pub code_challenge: String,
+    pub code_challenge_method: String,
+    pub prompt: String,
+}
+
+/// An authorization code the browser flow issued.
+struct AuthCode {
+    code: String,
+    challenge: String,
+    redirect_uri: String,
+    nonce: String,
+    scope: String,
+    admin: Admin,
+    used: bool,
+}
+
 struct Device {
     device_code: String,
     user_code: String,
@@ -266,6 +295,12 @@ impl Device {
 
 pub(super) struct Dir {
     devices: Vec<Device>,
+    codes: Vec<AuthCode>,
+    authorize_log: Vec<AuthorizeRequest>,
+    /// The next authorize answers that refuse: a code and how many are left.
+    authorize_refusals: Option<(u64, u32)>,
+    /// Who the browser sign-in approves as; the fake tenant's administrator when unset.
+    authorize_admin: Option<Admin>,
     scopes_asked: Vec<String>,
     polls: u64,
     expires_in: u64,
@@ -289,6 +324,10 @@ impl Dir {
     pub(super) fn new() -> Dir {
         Dir {
             devices: Vec::new(),
+            codes: Vec::new(),
+            authorize_log: Vec::new(),
+            authorize_refusals: None,
+            authorize_admin: None,
             scopes_asked: Vec::new(),
             polls: 0,
             expires_in: 900,
@@ -539,6 +578,24 @@ impl FakeGraph {
             .unwrap_or_default()
     }
 
+    /// Who the browser sign-in approves as. Without a call, the fake tenant's Global
+    /// Administrator, as `--approve-after` does for the device code.
+    pub fn set_authorize_admin(&self, admin: Admin) {
+        self.state().dir.authorize_admin = Some(admin);
+    }
+
+    /// The next `times` authorize requests redirect back with `error=access_denied` and an
+    /// `AADSTS{code}` description, as Microsoft does when a policy blocks the sign-in.
+    pub fn refuse_authorize(&self, code: u64, times: u32) {
+        self.state().dir.authorize_refusals = Some((code, times));
+    }
+
+    /// What every authorize request asked, in order.
+    #[must_use]
+    pub fn authorize_requests(&self) -> Vec<AuthorizeRequest> {
+        self.state().dir.authorize_log.clone()
+    }
+
     /// Every device code (not the user code) the fake has issued. For scans for leaks only.
     #[must_use]
     pub fn device_codes_issued(&self) -> Vec<String> {
@@ -751,6 +808,50 @@ pub(super) fn device_code(st: &mut State, cx: &Context, req: &Request, tenant: &
     )
 }
 
+/// A delegated token answer for `admin`: the same JSON for every grant. `nonce` goes into the ID
+/// token when the sign-in carried one.
+fn issue_delegated(st: &mut State, admin: Admin, scope: String, nonce: Option<String>) -> Response {
+    let scopes: Vec<String> = scope
+        .split_whitespace()
+        .map(|s| scope_name(s).to_owned())
+        .collect();
+    let offline = st.dir.refresh_anyway || scopes.iter().any(|s| s == "offline_access");
+    st.counter += 1;
+    let access = format!("fake-delegated-{}-{}", st.counter, random_hex());
+    let lifetime = st.config.token_lifetime;
+    let mut claims = json!({"tid": admin.tid, "preferred_username": admin.name});
+    if let (Some(nonce), Value::Object(map)) = (nonce, &mut claims) {
+        map.insert("nonce".to_owned(), Value::String(nonce));
+    }
+    let id_token = format!(
+        "{}.{}.",
+        base64url(br#"{"alg":"none","typ":"JWT"}"#),
+        base64url(claims.to_string().as_bytes())
+    );
+    st.tokens.insert(
+        access.clone(),
+        Token {
+            expires: Instant::now() + lifetime,
+            kind: TokenKind::Delegated(Delegated { admin, scopes }),
+        },
+    );
+    let mut answer = json!({
+        "token_type": "Bearer",
+        "scope": scope,
+        "expires_in": lifetime.as_secs(),
+        "ext_expires_in": lifetime.as_secs(),
+        "access_token": access,
+        "id_token": id_token,
+    });
+    if offline && let Value::Object(map) = &mut answer {
+        map.insert(
+            "refresh_token".to_owned(),
+            Value::String(format!("fake-refresh-{}", random_hex())),
+        );
+    }
+    Response::json(200, &answer)
+}
+
 fn base64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -828,44 +929,162 @@ pub(super) fn device_token(st: &mut State, form: &[(String, String)]) -> Respons
     };
     device.state = DeviceState::Used;
     let scope = device.scope.clone();
-    let scopes: Vec<String> = scope
-        .split_whitespace()
-        .map(|s| scope_name(s).to_owned())
-        .collect();
-    let offline = st.dir.refresh_anyway || scopes.iter().any(|s| s == "offline_access");
-    st.counter += 1;
-    let access = format!("fake-delegated-{}-{}", st.counter, random_hex());
-    let lifetime = st.config.token_lifetime;
-    let claims = json!({"tid": admin.tid, "preferred_username": admin.name});
-    let id_token = format!(
-        "{}.{}.",
-        base64url(br#"{"alg":"none","typ":"JWT"}"#),
-        base64url(claims.to_string().as_bytes())
-    );
-    st.tokens.insert(
-        access.clone(),
-        Token {
-            expires: Instant::now() + lifetime,
-            kind: TokenKind::Delegated(Delegated { admin, scopes }),
-        },
-    );
-    let mut answer = json!({
-        "token_type": "Bearer",
-        "scope": scope,
-        "expires_in": lifetime.as_secs(),
-        "ext_expires_in": lifetime.as_secs(),
-        "access_token": access,
-        "id_token": id_token,
-    });
-    if offline && let Value::Object(map) = &mut answer {
-        map.insert(
-            "refresh_token".to_owned(),
-            Value::String(format!("fake-refresh-{}", random_hex())),
-        );
-    }
-    Response::json(200, &answer)
+    issue_delegated(st, admin, scope, None)
 }
 
+// ---- browser sign-in: authorization code with PKCE ----------------------------------------------
+
+/// A query or form value, percent-encoded.
+fn encode_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// A `302` to `redirect` with `params` added to its query.
+fn redirect_with(redirect: &str, params: &[(&str, &str)]) -> Response {
+    let mut target = redirect.to_owned();
+    for (at, (name, value)) in params.iter().enumerate() {
+        let separator = if at == 0 && !redirect.contains('?') {
+            '?'
+        } else {
+            '&'
+        };
+        target.push(separator);
+        target.push_str(&format!("{name}={}", encode_component(value)));
+    }
+    Response::new(302, "text/plain", Vec::new())
+        .with("Location", &target)
+        .with("Cache-Control", "no-store")
+}
+
+/// `GET /{tenant}/oauth2/v2.0/authorize`: approves at once, as the configured administrator, by
+/// redirecting to `redirect_uri` with a code and the state; or with `error` when told to refuse.
+pub(super) fn authorize(st: &mut State, req: &Request, tenant: &str) -> Response {
+    if !tenant_ok(st, tenant) {
+        return oauth_error(
+            400,
+            "invalid_request",
+            "AADSTS90002: Tenant not found in this directory.",
+        );
+    }
+    let query = parse_form(req.query());
+    let field = |name: &str| {
+        query
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let asked = AuthorizeRequest {
+        tenant: tenant.to_owned(),
+        client_id: field("client_id"),
+        response_type: field("response_type"),
+        redirect_uri: field("redirect_uri"),
+        scope: field("scope"),
+        state: field("state"),
+        nonce: field("nonce"),
+        code_challenge: field("code_challenge"),
+        code_challenge_method: field("code_challenge_method"),
+        prompt: field("prompt"),
+    };
+    st.dir.authorize_log.push(asked.clone());
+    if asked.redirect_uri.is_empty() {
+        return oauth_error(
+            400,
+            "invalid_request",
+            "AADSTS900144: The request body must contain the parameter redirect_uri.",
+        );
+    }
+    let invalid = |description: &str| {
+        redirect_with(
+            &asked.redirect_uri,
+            &[
+                ("error", "invalid_request"),
+                ("error_description", description),
+                ("state", &asked.state),
+            ],
+        )
+    };
+    if asked.client_id.is_empty() {
+        return invalid("AADSTS900144: The request must contain the parameter client_id.");
+    }
+    if asked.response_type != "code" {
+        return invalid("AADSTS70011: The response_type must be code.");
+    }
+    if asked.state.is_empty() {
+        return invalid("The request must contain the parameter state.");
+    }
+    if asked.code_challenge.is_empty() || asked.code_challenge_method != "S256" {
+        return invalid("AADSTS9000411: The request needs a code_challenge, with method S256.");
+    }
+    if let Some((code, left)) = st.dir.authorize_refusals.as_mut()
+        && *left > 0
+    {
+        *left -= 1;
+        let description = format!("AADSTS{code}: The sign-in was refused.");
+        return redirect_with(
+            &asked.redirect_uri,
+            &[
+                ("error", "access_denied"),
+                ("error_description", &description),
+                ("state", &asked.state),
+            ],
+        );
+    }
+    let admin = st
+        .dir
+        .authorize_admin
+        .clone()
+        .unwrap_or_else(|| Dir::default_admin(&st.config.host, &st.config.tenant_id));
+    let code = format!("fake-auth-code-{}", random_hex());
+    st.dir.codes.push(AuthCode {
+        code: code.clone(),
+        challenge: asked.code_challenge,
+        redirect_uri: asked.redirect_uri.clone(),
+        nonce: asked.nonce,
+        scope: asked.scope,
+        admin,
+        used: false,
+    });
+    redirect_with(
+        &asked.redirect_uri,
+        &[("code", &code), ("state", &asked.state)],
+    )
+}
+
+/// The `authorization_code` grant at the token endpoint: a code works once, the verifier must
+/// hash to the challenge and the redirect must be the one the code was issued for.
+pub(super) fn code_token(st: &mut State, form: &[(String, String)]) -> Response {
+    let field = |name: &str| {
+        form.iter()
+            .find(|(n, _)| n == name)
+            .map_or("", |(_, v)| v.as_str())
+    };
+    let grant_error = |description: &str| oauth_error(400, "invalid_grant", description);
+    let Some(entry) = st.dir.codes.iter_mut().find(|c| c.code == field("code")) else {
+        return grant_error("AADSTS70000: The authorization code is not known.");
+    };
+    if entry.used {
+        return grant_error("AADSTS54005: The authorization code was already redeemed.");
+    }
+    if entry.redirect_uri != field("redirect_uri") {
+        return grant_error("AADSTS50011: The redirect_uri does not match the one in the request.");
+    }
+    if base64url(&Sha256::digest(field("code_verifier").as_bytes())) != entry.challenge {
+        return grant_error("AADSTS501481: The code_verifier does not match the code_challenge.");
+    }
+    entry.used = true;
+    let (admin, scope) = (entry.admin.clone(), entry.scope.clone());
+    let nonce = (!entry.nonce.is_empty()).then(|| entry.nonce.clone());
+    issue_delegated(st, admin, scope, nonce)
+}
 /// Whether a client-credentials request from an app the fake knows is accepted: a live secret,
 /// past its lag, and consent for `Sites.Selected`.
 pub(super) fn app_may_sign_in(st: &mut State, app_id: &str, secret: &str) -> bool {

@@ -1146,6 +1146,7 @@ impl Response {
 fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        302 => "Found",
         201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
@@ -1213,6 +1214,9 @@ fn answer(st: &mut State, cx: &Context, req: &Request, port: Port) -> Response {
         Port::Download => download(st, req, &segments),
         Port::Graph => match (req.method.as_str(), segments.as_slice()) {
             ("POST", [tenant, "oauth2", "v2.0", "token"]) => token_endpoint(st, req, tenant),
+            ("GET", [tenant, "oauth2", "v2.0", "authorize"]) => {
+                directory::authorize(st, req, tenant)
+            }
             ("POST", [tenant, "oauth2", "v2.0", "devicecode"]) => {
                 directory::device_code(st, cx, req, tenant)
             }
@@ -1314,10 +1318,9 @@ fn authorised(st: &mut State, req: &Request) -> Option<TokenKind> {
 
 fn token_endpoint(st: &mut State, req: &Request, tenant: &str) -> Response {
     let form = parse_form(&String::from_utf8_lossy(&req.body));
-    if form
-        .iter()
-        .any(|(n, v)| n == "grant_type" && v == "urn:ietf:params:oauth:grant-type:device_code")
-    {
+    let grant = |wanted: &str| form.iter().any(|(n, v)| n == "grant_type" && v == wanted);
+    let device = grant("urn:ietf:params:oauth:grant-type:device_code");
+    if device || grant("authorization_code") {
         let tenant_ok = ["organizations", "common"]
             .iter()
             .any(|t| tenant.eq_ignore_ascii_case(t))
@@ -1331,7 +1334,11 @@ fn token_endpoint(st: &mut State, req: &Request, tenant: &str) -> Response {
                 }),
             );
         }
-        return directory::device_token(st, &form);
+        return if device {
+            directory::device_token(st, &form)
+        } else {
+            directory::code_token(st, &form)
+        };
     }
     st.seen.token_requests += 1;
     let oauth = |status: u16, error: &str, description: &str| {

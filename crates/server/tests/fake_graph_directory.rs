@@ -1087,3 +1087,220 @@ async fn an_admin_of_another_tenant_has_its_own_tid() {
     let claims: Value = serde_json::from_slice(&claims).unwrap();
     assert_eq!(claims["tid"], other.tid);
 }
+
+// ---- browser sign-in (authorization code with PKCE) ---------------------------------------------
+
+const REDIRECT: &str = "https://sharecraft.example/api/microsoft365/signin-callback";
+
+fn challenge_of(verifier: &str) -> String {
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// Asks `/authorize` without following the redirect; returns the status and the `Location`.
+async fn authorize(
+    fake: &FakeGraph,
+    redirect: &str,
+    state: &str,
+    nonce: &str,
+    challenge: &str,
+) -> (u16, String) {
+    let query = [
+        ("client_id", "setup-client"),
+        ("response_type", "code"),
+        ("redirect_uri", redirect),
+        ("scope", ALL_SCOPES),
+        ("state", state),
+        ("nonce", nonce),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+        ("prompt", "select_account"),
+    ]
+    .iter()
+    .map(|(n, v)| format!("{}={}", enc(n), enc(v)))
+    .collect::<Vec<_>>()
+    .join("&");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!(
+            "{}/organizations/oauth2/v2.0/authorize?{query}",
+            fake.graph_base()
+        ))
+        .send()
+        .await
+        .unwrap();
+    let location = response
+        .headers()
+        .get("location")
+        .map(|v| v.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    (response.status().as_u16(), location)
+}
+
+/// The `name` parameter of a redirect's query, decoded.
+fn param(location: &str, name: &str) -> Option<String> {
+    let query = location.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (n, v) = pair.split_once('=')?;
+        (n == name).then(|| {
+            let bytes = v.as_bytes();
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at] == b'%' {
+                    out.push(u8::from_str_radix(&v[at + 1..at + 3], 16).unwrap());
+                    at += 3;
+                } else {
+                    out.push(bytes[at]);
+                    at += 1;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        })
+    })
+}
+
+async fn redeem(fake: &FakeGraph, code: &str, redirect: &str, verifier: &str) -> (u16, Value) {
+    post_form(
+        fake,
+        "/organizations/oauth2/v2.0/token",
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", "setup-client"),
+            ("code", code),
+            ("redirect_uri", redirect),
+            ("code_verifier", verifier),
+            ("scope", ALL_SCOPES),
+        ],
+    )
+    .await
+}
+
+const VERIFIER: &str = "0123456789abcdef0123456789abcdef0123456789a";
+
+#[tokio::test]
+async fn authorize_redirects_with_code_and_state() {
+    let fake = fake();
+    let (status, location) = authorize(
+        &fake,
+        REDIRECT,
+        "state-1",
+        "nonce-1",
+        &challenge_of(VERIFIER),
+    )
+    .await;
+    assert_eq!(status, 302);
+    assert!(location.starts_with(&format!("{REDIRECT}?")), "{location}");
+    assert_eq!(param(&location, "state").as_deref(), Some("state-1"));
+    assert!(!param(&location, "code").unwrap().is_empty());
+    let asked = fake.authorize_requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].redirect_uri, REDIRECT);
+    assert_eq!(asked[0].state, "state-1");
+    assert_eq!(asked[0].nonce, "nonce-1");
+    assert_eq!(asked[0].code_challenge_method, "S256");
+}
+
+#[tokio::test]
+async fn code_needs_the_right_verifier() {
+    let fake = fake();
+    let (_, location) = authorize(&fake, REDIRECT, "s", "n", &challenge_of(VERIFIER)).await;
+    let code = param(&location, "code").unwrap();
+    let (status, body) = redeem(
+        &fake,
+        &code,
+        REDIRECT,
+        "some-other-verifier-value-that-is-long-enough",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "invalid_grant");
+    // A wrong try does not spend the code.
+    let (status, body) = redeem(&fake, &code, REDIRECT, VERIFIER).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn code_works_once() {
+    let fake = fake();
+    let (_, location) = authorize(&fake, REDIRECT, "s", "n", &challenge_of(VERIFIER)).await;
+    let code = param(&location, "code").unwrap();
+    let (first, body) = redeem(&fake, &code, REDIRECT, VERIFIER).await;
+    assert_eq!(first, 200, "{body}");
+    assert!(
+        body["access_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("fake-delegated-")
+    );
+    let (second, body) = redeem(&fake, &code, REDIRECT, VERIFIER).await;
+    assert_eq!(second, 400);
+    assert_eq!(body["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn code_needs_the_same_redirect() {
+    let fake = fake();
+    let (_, location) = authorize(&fake, REDIRECT, "s", "n", &challenge_of(VERIFIER)).await;
+    let code = param(&location, "code").unwrap();
+    let (status, body) = redeem(
+        &fake,
+        &code,
+        "https://elsewhere.example/api/microsoft365/signin-callback",
+        VERIFIER,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn id_token_carries_nonce_and_tid() {
+    let fake = fake();
+    let (_, location) = authorize(&fake, REDIRECT, "s", "the-nonce", &challenge_of(VERIFIER)).await;
+    let code = param(&location, "code").unwrap();
+    let (status, body) = redeem(&fake, &code, REDIRECT, VERIFIER).await;
+    assert_eq!(status, 200, "{body}");
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(
+            body["id_token"]
+                .as_str()
+                .unwrap()
+                .split('.')
+                .nth(1)
+                .unwrap(),
+        )
+        .unwrap();
+    let claims: Value = serde_json::from_slice(&claims).unwrap();
+    assert_eq!(claims["nonce"], "the-nonce");
+    assert_eq!(claims["tid"], fake.config().tenant_id);
+    // The same token JSON as the device grant: scopes, refresh token with offline_access.
+    assert_eq!(body["token_type"], "Bearer");
+    assert!(body["expires_in"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn authorize_can_refuse_with_a_code() {
+    let fake = fake();
+    fake.refuse_authorize(530_035, 1);
+    let (status, location) =
+        authorize(&fake, REDIRECT, "state-9", "n", &challenge_of(VERIFIER)).await;
+    assert_eq!(status, 302);
+    assert!(location.starts_with(&format!("{REDIRECT}?")), "{location}");
+    assert_eq!(param(&location, "error").as_deref(), Some("access_denied"));
+    assert!(
+        param(&location, "error_description")
+            .unwrap()
+            .starts_with("AADSTS530035"),
+        "{location}"
+    );
+    assert_eq!(param(&location, "state").as_deref(), Some("state-9"));
+    assert!(param(&location, "code").is_none());
+    // Only the next `times` answers refuse.
+    let (_, again) = authorize(&fake, REDIRECT, "state-9", "n", &challenge_of(VERIFIER)).await;
+    assert!(param(&again, "code").is_some());
+    assert_eq!(fake.authorize_requests().len(), 2);
+}
