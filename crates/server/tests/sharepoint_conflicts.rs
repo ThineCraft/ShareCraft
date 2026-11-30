@@ -963,3 +963,78 @@ async fn gone_on_the_second_try_is_made_again() {
     assert_eq!(item.remote_id.as_deref(), Some(new_id.as_str()));
     assert_eq!(on_file(&env.events("sharepoint.recreated").await, node), 1);
 }
+
+/// The state of fix round 2: a file with a queued edit is in ShareCraft's bin and gone in
+/// SharePoint, its edit still queued (put back as it was), with or without its delete queued.
+/// Answers the file's node.
+async fn edit_left_in_the_bin(env: &Env, keep_delete: bool) -> NodeId {
+    let id = env
+        .fake
+        .add_file(&env.drive, &env.root, "a.txt", b"original")
+        .unwrap();
+    env.fake
+        .add_file(&env.drive, &env.root, "keep.txt", b"keep")
+        .unwrap();
+    env.sync().await;
+    let node = env.child(env.library, "a.txt").await;
+    env.read(node).await;
+    env.upload(env.library, "a.txt", b"edited here", true).await;
+    let edit = env.queue().await.remove(0);
+    env.delete(node).await;
+    assert!(env.fake.delete(&env.drive, &id));
+    assert!(
+        env.db().requeue(&edit).await.unwrap(),
+        "the edit is put back"
+    );
+    if !keep_delete {
+        let deletes: Vec<i64> = env
+            .queue()
+            .await
+            .iter()
+            .filter(|e| matches!(e.what, Queued::Op { .. }))
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(deletes.len(), 1);
+        env.db().drop_entries(&deletes).await.unwrap();
+    }
+    node
+}
+
+/// Fix round 2: an edit followed by the person's own delete is superseded by it: withdrawn, not
+/// failed, and nothing is made again in SharePoint.
+#[tokio::test]
+async fn edit_of_a_file_deleted_here_goes_with_its_queued_delete() {
+    let env = Env::new().await;
+    let node = edit_left_in_the_bin(&env, true).await;
+    env.drain().await;
+
+    assert!(env.queue().await.is_empty(), "{:?}", env.queue().await);
+    assert!(env.fake.child(&env.drive, &env.root, "a.txt").is_none());
+    assert!(env.binned(node).await);
+    assert!(env.events("sharepoint.recreated").await.is_empty());
+}
+
+/// Fix round 2: an edit of a file binned in ShareCraft with no delete queued (a listing binned
+/// it) is never withdrawn quietly: it fails, for a person to restore the file or discard it.
+#[tokio::test]
+async fn edit_of_a_file_binned_without_a_delete_fails_for_a_person() {
+    let env = Env::new().await;
+    let node = edit_left_in_the_bin(&env, false).await;
+    env.drain().await;
+
+    let queue = env.queue().await;
+    assert_eq!(queue.len(), 1, "{queue:?}");
+    let Queued::Content(write) = &queue[0].what else {
+        panic!("{queue:?}");
+    };
+    assert_eq!(write.node, node);
+    assert_eq!(write.state, records::PendingState::Failed);
+    assert!(
+        write
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("is in the bin")),
+        "{write:?}"
+    );
+    assert!(env.fake.child(&env.drive, &env.root, "a.txt").is_none());
+}

@@ -1194,6 +1194,51 @@ async fn not_kept(
     }
 }
 
+/// Whether a delete of `node`, or of a folder above it (deleted ones included), is queued in
+/// `library`; `None` when that cannot be read now.
+async fn delete_queued_above(state: &AppState, library: NodeId, node: NodeId) -> Option<bool> {
+    let db = state.db();
+    let queue = match db.sharepoint_queue(library).await {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
+            return None;
+        }
+    };
+    let deleting: HashSet<NodeId> = queue
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.what,
+                Queued::Op {
+                    kind: OpKind::Delete,
+                    ..
+                }
+            )
+        })
+        .map(|entry| entry.node)
+        .collect();
+    let mut seen = HashSet::new();
+    let mut at = node;
+    while at != library && seen.insert(at) {
+        if deleting.contains(&at) {
+            return Some(true);
+        }
+        match db.node(at).await {
+            Ok(Some(found)) => match found.parent {
+                Some(parent) => at = parent,
+                None => break,
+            },
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read a queued item: {e}");
+                return None;
+            }
+        }
+    }
+    Some(false)
+}
+
 /// Sends the bytes of `row` (the entry at `seq`) as a new file, in its folder as it is now. A
 /// folder SharePoint no longer has is made again first, with any folder above it gone too.
 async fn send_new(
@@ -1207,12 +1252,33 @@ async fn send_new(
     let db = state.db();
     let node = match db.node(row.node).await {
         Ok(Some(node)) if !node.deleted => node,
-        // A file SharePoint had, in ShareCraft's bin with its change still queued (a person's
-        // delete withdraws the change itself): never withdrawn quietly; it fails, for a person
-        // to restore the file or discard the change.
+        // A file SharePoint had, in ShareCraft's bin with its change still queued. When a delete
+        // of it (or of a folder above it) is queued, a person deleted it here after the change:
+        // the delete supersedes the change, which goes. Otherwise something else binned it (a
+        // listing): the change is never withdrawn quietly; it fails, for a person to restore
+        // the file or discard the change.
         Ok(Some(_)) if matches!(db.source_item_of(row.node).await, Ok(Some(_)) | Err(_)) => {
-            eprintln!("sharecraft-server: a change of a file in the bin was held, not sent");
-            fail(state, seq, IN_BIN).await;
+            match delete_queued_above(state, row.library, row.node).await {
+                Some(true) => {
+                    eprintln!(
+                        "sharecraft-server: a change of a file deleted here was withdrawn; its \
+                         delete is queued"
+                    );
+                    if let Err(e) = db.drop_entries(&[seq]).await {
+                        eprintln!(
+                            "sharecraft-server: cannot withdraw a change of a deleted file: {e}"
+                        );
+                        return Step::Untouched;
+                    }
+                }
+                Some(false) => {
+                    eprintln!(
+                        "sharecraft-server: a change of a file in the bin was held, not sent"
+                    );
+                    fail(state, seq, IN_BIN).await;
+                }
+                None => return Step::Untouched,
+            }
             return Step::Acted;
         }
         // A new file deleted in ShareCraft is never made in SharePoint: its change goes.
