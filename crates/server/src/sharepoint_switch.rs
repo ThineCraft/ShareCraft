@@ -404,15 +404,30 @@ pub(crate) async fn made_read_write(
 }
 
 /// Switches `library` back to read-only. The records refuse while changes wait
-/// (`SourceWritesPending`).
+/// (`SourceWritesPending`); so does this while a live room on a file of the library is open,
+/// since its checkpoints would be refused from then on and its changes would stay in the live
+/// log only (`SharePointRoomOpen`).
 ///
 /// # Errors
-/// `SourceWritesPending` while entries wait.
+/// `SourceWritesPending` while entries wait; `SharePointRoomOpen` while a live room is open.
 pub(crate) async fn to_read_only(
     state: &AppState,
     actor: &User,
     library: NodeId,
 ) -> Result<(), ApiError> {
+    for doc in state.rooms().open_documents() {
+        if state.rooms().live_link(doc).is_none() {
+            continue;
+        }
+        let of = state
+            .db()
+            .source_library_of(NodeId(doc.0))
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        if of == Some(library) {
+            return Err(ApiError::SharePointRoomOpen);
+        }
+    }
     let changed = state
         .db()
         .set_source_mode(library, SourceMode::ReadOnly)

@@ -71,6 +71,10 @@ const SHAREPOINT_ACTION_UNAVAILABLE: &str =
 const SOURCE_ITEM_NOT_HELD: &str =
     "ShareCraft does not hold this file's content, so it cannot be copied or restored now.";
 
+/// The `message` of `409 sharepoint_room_open`.
+const SHAREPOINT_ROOM_OPEN: &str =
+    "Someone is editing a file in this library. Try again when they have closed it.";
+
 /// The `message` of `409 source_item_saving`.
 const SOURCE_ITEM_SAVING: &str = "This is still being saved to the storage. Try again when saving has finished, or discard the save that failed.";
 
@@ -558,6 +562,9 @@ pub(crate) enum ApiError {
     /// ShareCraft does not hold them (a copy while the library is away, a restore of a file
     /// whose delete was sent and whose bytes were never kept).
     SourceItemNotHeld,
+    /// 409: a read-and-write SharePoint library is not switched to read-only while a live room
+    /// on a file in it is open: its checkpoints would be refused from then on.
+    SharePointRoomOpen,
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -845,6 +852,7 @@ impl ApiError {
                 (StatusCode::CONFLICT, "source_action_unavailable")
             }
             ApiError::SourceItemNotHeld => (StatusCode::CONFLICT, "source_item_not_held"),
+            ApiError::SharePointRoomOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
@@ -1251,6 +1259,9 @@ impl IntoResponse for ApiError {
             }
             ApiError::SourceItemNotHeld => {
                 json!({ "error": code, "message": SOURCE_ITEM_NOT_HELD })
+            }
+            ApiError::SharePointRoomOpen => {
+                json!({ "error": code, "message": SHAREPOINT_ROOM_OPEN })
             }
             ApiError::SourceTooLargeToMove => {
                 json!({ "error": code, "message": SOURCE_TOO_LARGE_TO_MOVE })

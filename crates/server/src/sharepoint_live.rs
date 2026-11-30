@@ -45,9 +45,23 @@ const SHAREPOINT_AUTHOR: &str = "sharepoint";
 struct Held {
     blob: BlobRef,
     by: Option<UserId>,
-    /// They are a queued write's, not the item's.
-    queued: bool,
+    /// For the item's bytes, what SharePoint says of the item: `None` for a queued write's.
+    item: Option<ItemMark>,
 }
+
+/// The item as SharePoint last described it: its tag, and the size and modification time the
+/// echo check compares with ShareCraft's sent versions.
+struct ItemMark {
+    tag: String,
+    size: u64,
+    mtime_ns: i64,
+}
+
+/// The Git field naming the item tag a version taken from SharePoint had.
+const TAG_FIELD: &str = "sharepoint_tag";
+
+/// The Git field naming the item's modified time (nanoseconds) when that version was taken.
+const MTIME_FIELD: &str = "sharepoint_mtime_ns";
 
 /// The bytes the file holds now without asking SharePoint: its queued write's, else the item's
 /// when they are in the content store. `None` when they are not held.
@@ -57,7 +71,7 @@ async fn held_current(state: &AppState, node: NodeId) -> Result<Option<Held>, St
         return Ok(Some(Held {
             blob: pending.blob,
             by: Some(pending.by),
-            queued: true,
+            item: None,
         }));
     }
     let Some(item) = db.external_item(node).await.map_err(|e| e.to_string())? else {
@@ -73,7 +87,11 @@ async fn held_current(state: &AppState, node: NodeId) -> Result<Option<Held>, St
     Ok(state.blobs().hold_stored(blob).await.map(|_| Held {
         blob,
         by: None,
-        queued: false,
+        item: Some(ItemMark {
+            tag: item.tag.clone(),
+            size: item.size,
+            mtime_ns: item.mtime_ns,
+        }),
     }))
 }
 
@@ -161,21 +179,23 @@ async fn step_for(
         Some((_, Some(blob))) if blob.sha256 == held.blob.sha256 => Ok(Step::Done),
         None if only_after_git => Ok(Step::Done),
         None => Ok(Step::Commit),
-        // A queued write the room's history holds is an older save of the room.
-        Some(_) if held.queued && known_to_git(state, doc, held.blob.sha256).await? => {
-            Ok(Step::Restage)
-        }
-        Some(_) if !held.queued && unchanged_item(state, doc, held.blob.sha256).await? => {
-            Ok(Step::Restage)
-        }
-        Some(_) => Ok(Step::Commit),
+        Some(_) => match &held.item {
+            // A queued write the room's history holds is an older save of the room.
+            None if known_to_git(state, doc, held.blob.sha256).await? => Ok(Step::Restage),
+            None => Ok(Step::Commit),
+            // An item SharePoint has not changed since: nothing new to take in.
+            Some(mark) if unchanged_item(state, doc, mark).await? => Ok(Step::Restage),
+            Some(_) => Ok(Step::Commit),
+        },
     }
 }
 
-/// Whether the item's bytes `sha256` are what it held when the room's history last took it in:
-/// ShareCraft's own last sent write, or the last version taken from SharePoint (the newest Git
-/// revision the room did not write). Anything else is a version SharePoint changed to since.
-async fn unchanged_item(state: &AppState, doc: DocId, sha256: [u8; 32]) -> Result<bool, String> {
+/// Whether the item is as it was when the room's history last took it in, judged by what
+/// SharePoint says of it, never by its bytes: ShareCraft's own last sent write (its size and
+/// modification time, as the echo check compares), or the last version taken from SharePoint
+/// (the tag recorded on the newest Git revision the room did not write). A new tag with nothing
+/// queued is a change made in SharePoint, even back to bytes the room had before.
+async fn unchanged_item(state: &AppState, doc: DocId, mark: &ItemMark) -> Result<bool, String> {
     let versions = state
         .db()
         .versions_of(NodeId(doc.0))
@@ -184,9 +204,10 @@ async fn unchanged_item(state: &AppState, doc: DocId, sha256: [u8; 32]) -> Resul
     let last_sent = versions
         .iter()
         .filter(|version| version.reason == VersionReason::Sent)
-        .max_by_key(|version| version.recorded_at)
-        .and_then(|version| version.sha256);
-    if last_sent == Some(sha256) {
+        .max_by_key(|version| version.recorded_at);
+    if last_sent
+        .is_some_and(|sent| sent.size == mark.size && sent.modified_ns == Some(mark.mtime_ns))
+    {
         return Ok(true);
     }
     let store = Arc::clone(state.checkpointer());
@@ -194,12 +215,23 @@ async fn unchanged_item(state: &AppState, doc: DocId, sha256: [u8; 32]) -> Resul
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    Ok(history
+    // A tag alone is not enough: a restore in SharePoint can give back an older version's tag
+    // (Graph's tag follows the content), so the item's modified time must match as well.
+    let taken = history
         .iter()
         .rev()
-        .find(|info| !crate::live_store::written_by_room(info))
-        .and_then(|info| info.blob)
-        .is_some_and(|blob| blob.sha256 == sha256))
+        .find(|info| !crate::live_store::written_by_room(info));
+    Ok(taken.is_some_and(|info| {
+        info.fields
+            .get(TAG_FIELD)
+            .and_then(serde_json::Value::as_str)
+            == Some(mark.tag.as_str())
+            && info
+                .fields
+                .get(MTIME_FIELD)
+                .and_then(serde_json::Value::as_i64)
+                == Some(mark.mtime_ns)
+    }))
 }
 
 /// Commits `held` on top of Git's current revision of `doc`. The caller holds
@@ -234,6 +266,19 @@ async fn commit_on_top(state: &AppState, doc: DocId, held: &Held) -> Result<(), 
     let blob = held.blob;
     let store = Arc::clone(state.checkpointer());
     let commit_base = base.clone();
+    // A version taken from SharePoint names the item's tag, so a later check can tell whether
+    // SharePoint changed the item since (see `unchanged_item`).
+    let mut fields = Map::new();
+    if let Some(mark) = &held.item {
+        fields.insert(
+            TAG_FIELD.to_owned(),
+            serde_json::Value::from(mark.tag.clone()),
+        );
+        fields.insert(
+            MTIME_FIELD.to_owned(),
+            serde_json::Value::from(mark.mtime_ns),
+        );
+    }
     let outcome = write_claimed(
         state.blobs(),
         Some(db),
@@ -248,7 +293,7 @@ async fn commit_on_top(state: &AppState, doc: DocId, held: &Held) -> Result<(), 
                 blob,
                 base: commit_base.as_ref(),
                 authors: std::slice::from_ref(&author),
-                fields: &Map::new(),
+                fields: &fields,
             })
         },
     )
@@ -282,7 +327,7 @@ async fn bring_in_step(
         Step::Done => Ok(()),
         Step::Commit => {
             commit_on_top(state, doc, held).await?;
-            if !held.queued {
+            if held.item.is_some() {
                 eprintln!(
                     "sharecraft-server: a newer SharePoint version of document {} was taken into \
                      its live history",
@@ -326,15 +371,15 @@ pub(crate) async fn align_base(state: &AppState, doc: DocId) -> Result<(), ApiEr
         .map_err(|e| ApiError::unavailable(&e))
 }
 
-/// A newer SharePoint version of `doc`, `blob`, is held: with nothing queued for the file, it is
-/// committed on top of Git (for a file a live room has stored in Git), and the room's next
-/// checkpoint meets it as an outside replacement. With a write queued nothing is adopted: the
-/// queue covers SharePoint's version when it sends (design section 7). Bytes Git already had,
-/// such as ShareCraft's own write coming back, are never adopted. A failure is logged: the next
-/// room open or checkpoint looks again.
-pub(crate) async fn adopt_outside(state: &AppState, doc: DocId, blob: BlobRef) {
+/// The holder has just held SharePoint's current version of `doc`: with nothing queued for the
+/// file, a version SharePoint changed to is committed on top of Git (for a file a live room has
+/// stored in Git), and the room's next checkpoint meets it as an outside replacement. With a
+/// write queued nothing is adopted: the queue covers SharePoint's version when it sends (design
+/// section 7). ShareCraft's own write coming back is never adopted (see `unchanged_item`). A
+/// failure is logged: the next room open or checkpoint looks again.
+pub(crate) async fn adopt_outside(state: &AppState, doc: DocId) {
     let _aligned = state.live_aligns().lock().await;
-    if let Err(error) = adopt_locked(state, doc, Some(blob)).await {
+    if let Err(error) = adopt_locked(state, doc).await {
         eprintln!(
             "sharecraft-server: a newer SharePoint version of document {} was not taken into \
              its live history yet: {error}",
@@ -343,30 +388,25 @@ pub(crate) async fn adopt_outside(state: &AppState, doc: DocId, blob: BlobRef) {
     }
 }
 
-/// [`adopt_outside`] under the lock; with `blob` `None`, the item's held bytes.
-async fn adopt_locked(state: &AppState, doc: DocId, blob: Option<BlobRef>) -> Result<(), String> {
-    let node = NodeId(doc.0);
-    if state
-        .db()
-        .pending_write(node)
-        .await
-        .map_err(|e| e.to_string())?
-        .is_some()
-    {
+/// Before a room's last save is flushed, under the lock: a queued write older than the room's
+/// history (a stage was missed) has Git's current bytes queued again; otherwise as
+/// [`adopt_locked`].
+async fn in_step_locked(state: &AppState, doc: DocId) -> Result<(), String> {
+    match held_current(state, NodeId(doc.0)).await? {
+        Some(held) => bring_in_step(state, doc, &held, true).await,
+        None => Ok(()),
+    }
+}
+
+/// [`adopt_outside`] under the lock, for the item's held bytes.
+async fn adopt_locked(state: &AppState, doc: DocId) -> Result<(), String> {
+    let Some(held) = held_current(state, NodeId(doc.0)).await? else {
+        return Ok(());
+    };
+    // A queued write: the queue covers SharePoint's version when it sends.
+    if held.item.is_none() {
         return Ok(());
     }
-    let blob = match blob {
-        Some(blob) => blob,
-        None => match held_current(state, node).await? {
-            Some(held) => held.blob,
-            None => return Ok(()),
-        },
-    };
-    let held = Held {
-        blob,
-        by: None,
-        queued: false,
-    };
     bring_in_step(state, doc, &held, true).await
 }
 
@@ -403,7 +443,7 @@ impl LiveStager {
         }
         let _ = fetch_unheld(&self.state, NodeId(doc.0)).await;
         let guard = self.state.live_aligns().lock().await;
-        if let Err(error) = adopt_locked(&self.state, doc, None).await {
+        if let Err(error) = adopt_locked(&self.state, doc).await {
             eprintln!(
                 "sharecraft-server: a live checkpoint of document {} could not check for a newer \
                  SharePoint version: {error}",
@@ -581,7 +621,7 @@ impl LiveStager {
             // Item bytes of the room's own history (a stage was missed) have Git's current
             // bytes queued again; a newer SharePoint version is taken into Git as on any check.
             let _in_step = self.state.live_aligns().lock().await;
-            if let Err(error) = adopt_locked(&self.state, doc, None).await {
+            if let Err(error) = in_step_locked(&self.state, doc).await {
                 self.stage_failed(doc, &error);
             }
         }

@@ -62,6 +62,7 @@ impl Env {
             common::enable_live_gridcraft(config);
             config.live_heartbeat = Duration::from_secs(1);
             config.live_checkpoint_quiet = Duration::from_millis(50);
+            config.room_grace = common::SHORT_GRACE;
         })
         .await;
         let admin = server.admin("Ada Admin").await;
@@ -225,6 +226,24 @@ impl Env {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         response.bytes().await.unwrap().to_vec()
+    }
+
+    /// The bytes of Git's current revision of `doc`, as the records name it.
+    async fn git_current(&self, doc: DocId) -> [u8; 32] {
+        let current = self
+            .db()
+            .document(doc)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision
+            .unwrap();
+        self.git(doc)
+            .into_iter()
+            .find(|info| info.revision.to_string() == current)
+            .and_then(|info| info.blob)
+            .unwrap()
+            .sha256
     }
 
     /// The Git history of `doc`, newest first.
@@ -818,4 +837,87 @@ async fn git_history_not_in_history() {
             .any(|version| version.sha256 == Some(BlobRef::of(b"book 3").sha256)),
         "{versions:?}"
     );
+}
+
+#[tokio::test]
+async fn sharepoint_restore_to_an_older_version_is_taken_in() {
+    let env = Env::new().await;
+    // V: the version the room opened on, taken in from SharePoint.
+    let doc = env.held_file("book.xlsx", b"version v").await;
+    let (mut socket, _) = join(&env, doc).await;
+    // W: the room's save, sent.
+    checkpoint(&env, doc, &mut socket, 1, b"version w").await;
+    assert_eq!(env.send_later().await, 1);
+    env.sync().await;
+    hold_due(&env.state).await;
+    assert_eq!(env.git_current(doc).await, BlobRef::of(b"version w").sha256);
+
+    // Someone in SharePoint restores V: a new tag, with bytes the room had before.
+    let id = env.fake.child(&env.drive, &env.root, "book.xlsx").unwrap();
+    assert!(env.fake.set_content(&env.drive, &id, b"version v"));
+    env.sync().await;
+    hold_due(&env.state).await;
+
+    // It is taken in as SharePoint's newer version, not undone.
+    assert_eq!(env.git_current(doc).await, BlobRef::of(b"version v").sha256);
+    assert!(
+        env.pending_blob(doc).await.is_none(),
+        "W is not queued again"
+    );
+    assert_eq!(env.current_bytes(doc).await, b"version v");
+    // The room's next checkpoint meets it as an outside replacement.
+    send_change(&mut socket, 2, 1).await;
+    let asked = write_ticket(&mut socket).await;
+    let (status, body) = upload(&env, doc, &asked, b"version x").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+#[tokio::test]
+async fn read_only_switch_waits_for_open_rooms() {
+    let env = Env::new().await;
+    let doc = env.held_file("book.xlsx", b"book in sharepoint").await;
+    let (mut socket, _) = join(&env, doc).await;
+    checkpoint(&env, doc, &mut socket, 1, b"book one").await;
+    assert_eq!(env.send_later().await, 1);
+    let route = format!("/api/libraries/{}/source", env.library.0);
+
+    let (status, body) = call(
+        &env.server,
+        &env.admin,
+        Method::PATCH,
+        &route,
+        Some(json!({ "mode": "read_only" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "sharepoint_room_open");
+    assert_eq!(
+        body["message"],
+        "Someone is editing a file in this library. Try again when they have closed it."
+    );
+    let (config, _) = env.db().source_of(env.library).await.unwrap().unwrap();
+    assert_eq!(config.mode, SourceMode::ReadWrite);
+
+    // Once the room has closed (and its last save is sent), the switch is made.
+    send_live(&mut socket, &LiveClientMsg::Leave).await;
+    drop(socket);
+    let mut answer = (StatusCode::CONFLICT, Value::Null);
+    for _ in 0..100 {
+        send_due(&env.state, OffsetDateTime::now_utc()).await;
+        answer = call(
+            &env.server,
+            &env.admin,
+            Method::PATCH,
+            &route,
+            Some(json!({ "mode": "read_only" })),
+        )
+        .await;
+        if answer.0 == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+    let (config, _) = env.db().source_of(env.library).await.unwrap().unwrap();
+    assert_eq!(config.mode, SourceMode::ReadOnly);
 }
