@@ -2111,6 +2111,37 @@ async fn protect_queued<T>(
     if queued.nodes.is_empty() && queued.deleted_remote_ids.is_empty() {
         return Ok(());
     }
+    // A folder SharePoint no longer lists that holds a queued change (of a file it holds, or a
+    // new file in it) stays too: an edit beats a delete, and the worker makes the folder again
+    // for it. A folder still listed is not held back, so its renames there still come.
+    let listed: HashSet<&str> = listing
+        .entries
+        .iter()
+        .filter_map(|entry| entry.remote_id.as_deref())
+        .collect();
+    let mut queued_paths: Vec<String> = recorded
+        .iter()
+        .filter(|item| queued.nodes.contains(&item.node))
+        .map(|item| item.repository_path.clone())
+        .collect();
+    queued_paths.extend(
+        db.pending_writes_of(library)
+            .await
+            .map_err(db_failed)?
+            .into_iter()
+            .filter(|row| row.seq.is_some())
+            .map(|row| row.path),
+    );
+    for item in recorded.iter().filter(|item| item.blob_sha.is_none()) {
+        let gone = item
+            .remote_id
+            .as_deref()
+            .is_some_and(|id| !listed.contains(id));
+        let prefix = format!("{}/", item.repository_path.trim_end_matches('/'));
+        if gone && queued_paths.iter().any(|path| path.starts_with(&prefix)) {
+            listing.protected.insert(item.node);
+        }
+    }
     // The folders with a queued change (a create, or a rename or move SharePoint has not had
     // yet), as `repository_path` prefixes ending in `/`: everything below them is where
     // ShareCraft put it, not where the listing still has it.

@@ -523,6 +523,9 @@ struct State {
     rewrite_next: bool,
     /// A status every content write onto an existing file is answered with instead.
     replace_status: Option<u16>,
+    /// One-time answers for the next content writes onto an existing file, in order; a 404 also
+    /// deletes the item first, as when it is deleted there between a read and the write.
+    replace_answers: std::collections::VecDeque<u16>,
     /// A status every delete is answered with instead.
     delete_status: Option<u16>,
     /// Writes answered 2xx.
@@ -622,6 +625,7 @@ impl FakeGraph {
                 lose_next: false,
                 rewrite_next: false,
                 replace_status: None,
+                replace_answers: std::collections::VecDeque::new(),
                 delete_status: None,
                 writes: 0,
                 written: Vec::new(),
@@ -1002,6 +1006,15 @@ impl FakeGraph {
     /// or, with `None`, as usual.
     pub fn fail_replaces(&self, status: Option<u16>) {
         self.state().replace_status = status;
+    }
+
+    /// Answers the next content writes onto an existing file with these statuses, one each, in
+    /// order (412: changed meanwhile; 404: the item is deleted, then the write answered); the
+    /// writes after them as usual.
+    pub fn answer_next_replaces(&self, statuses: &[u16]) {
+        self.state()
+            .replace_answers
+            .extend(statuses.iter().copied());
     }
 
     /// Answers every delete, to the recycle bin or for good, with this status (for example
@@ -2690,6 +2703,17 @@ fn answered_id(response: &Response) -> Option<String> {
 fn put_content(st: &mut State, req: &Request, drive: &str, at: At<'_>, app: &str) -> Response {
     let max = st.max_file_size;
     if let (Some(status), At::Item(_)) = (st.replace_status, &at) {
+        return Response::error(status, "generalException", "The write was refused.");
+    }
+    if let At::Item(id) = &at
+        && let Some(status) = st.replace_answers.pop_front()
+    {
+        if status == 404
+            && let Some(d) = st.drives.get_mut(drive)
+        {
+            d.remove(id, true);
+            return item_missing();
+        }
         return Response::error(status, "generalException", "The write was refused.");
     }
     let d = match writable(st, drive, app) {

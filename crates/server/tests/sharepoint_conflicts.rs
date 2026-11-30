@@ -145,6 +145,24 @@ impl Env {
             .unwrap();
     }
 
+    /// `hours` listings, one per hour from now: past any grace a delete there waits.
+    async fn syncs_over(&self, hours: i64) {
+        let now = OffsetDateTime::now_utc();
+        for hour in 1..=hours {
+            let at = now + time::Duration::hours(hour);
+            let _ = sync_once(&self.state, self.library, at).await.unwrap();
+        }
+    }
+
+    /// Whether `node` is in ShareCraft's bin.
+    async fn binned(&self, node: NodeId) -> bool {
+        self.db()
+            .node(node)
+            .await
+            .unwrap()
+            .is_none_or(|n| n.deleted)
+    }
+
     /// The live child of `parent` called `name`.
     async fn child(&self, parent: NodeId, name: &str) -> NodeId {
         self.find(parent, name)
@@ -575,6 +593,10 @@ async fn rename_of_item_deleted_there_is_dropped() {
         .fake
         .add_file(&env.drive, &env.root, "a.txt", b"bytes")
         .unwrap();
+    // A listing that finds nothing at all changes nothing: another file keeps it honest.
+    env.fake
+        .add_file(&env.drive, &env.root, "keep.txt", b"keep")
+        .unwrap();
     env.sync().await;
     let node = env.child(env.library, "a.txt").await;
 
@@ -590,7 +612,9 @@ async fn rename_of_item_deleted_there_is_dropped() {
         on_file(&env.events("sharepoint.rename_dropped").await, node),
         1
     );
-    // The listing takes the delete from here (after its grace, as for any delete there).
+    // The listing takes the delete from here, after its grace, as for any delete there.
+    env.syncs_over(3).await;
+    assert!(env.binned(node).await);
 }
 
 #[tokio::test]
@@ -816,4 +840,126 @@ async fn rename_and_delete_of_a_restricted_item_are_held() {
                 .is_some_and(|e| e.contains("its own permissions"))
         );
     }
+}
+
+/// Review I1: SharePoint deletes a folder holding a file with a queued edit, and listings run
+/// past their grace before the edit goes out. The folder is kept in ShareCraft, nothing goes to
+/// its bin, and the edit makes the folder and the file again in SharePoint.
+#[tokio::test]
+async fn edited_file_survives_listings_after_its_folder_is_deleted_there() {
+    let env = Env::new().await;
+    let docs = env.fake.add_folder(&env.drive, &env.root, "Docs").unwrap();
+    env.fake
+        .add_file(&env.drive, &docs, "a.txt", b"original")
+        .unwrap();
+    env.fake
+        .add_file(&env.drive, &env.root, "keep.txt", b"keep")
+        .unwrap();
+    env.sync().await;
+    let docs_node = env.child(env.library, "Docs").await;
+    let node = env.child(docs_node, "a.txt").await;
+    env.read(node).await;
+
+    env.upload(docs_node, "a.txt", b"edited here", true).await;
+    assert!(env.fake.delete(&env.drive, &docs));
+    env.syncs_over(3).await;
+    assert!(!env.binned(docs_node).await, "the folder stays");
+    assert!(!env.binned(node).await, "the edited file stays");
+    assert!(env.queue().await.len() == 1, "{:?}", env.queue().await);
+
+    env.drain().await;
+    let new_docs = env
+        .fake
+        .child(&env.drive, &env.root, "Docs")
+        .expect("the folder was made again");
+    let id = env
+        .fake
+        .child(&env.drive, &new_docs, "a.txt")
+        .expect("the file was made again");
+    assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"edited here");
+    assert!(env.queue().await.is_empty(), "{:?}", env.queue().await);
+    assert_eq!(on_file(&env.events("sharepoint.recreated").await, node), 1);
+    env.syncs_over(2).await;
+    assert!(!env.binned(docs_node).await);
+    assert_eq!(env.child(docs_node, "a.txt").await, node);
+    assert_eq!(env.read(node).await, b"edited here");
+}
+
+/// Review I2: a write refused once with 412 (changed between the read and the write) starts
+/// again from the top and goes.
+#[tokio::test]
+async fn one_412_is_tried_again_from_the_top() {
+    let env = Env::new().await;
+    let id = env
+        .fake
+        .add_file(&env.drive, &env.root, "a.txt", b"original")
+        .unwrap();
+    env.sync().await;
+    let node = env.child(env.library, "a.txt").await;
+    env.upload(env.library, "a.txt", b"ours", true).await;
+    env.fake.answer_next_replaces(&[412]);
+    send_due(&env.state, OffsetDateTime::now_utc()).await;
+
+    assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"ours");
+    assert!(env.queue().await.is_empty(), "{:?}", env.queue().await);
+    assert!(env.db().pending_write(node).await.unwrap().is_none());
+}
+
+/// Review I2: a second 412 in a row defers the entry 30 seconds; it is not failed.
+#[tokio::test]
+async fn two_412s_defer_the_entry_thirty_seconds() {
+    let env = Env::new().await;
+    let id = env
+        .fake
+        .add_file(&env.drive, &env.root, "a.txt", b"original")
+        .unwrap();
+    env.sync().await;
+    env.upload(env.library, "a.txt", b"ours", true).await;
+    env.fake.answer_next_replaces(&[412, 412]);
+    let now = OffsetDateTime::now_utc();
+    send_due(&env.state, now).await;
+
+    assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"original");
+    let queue = env.queue().await;
+    let Queued::Content(write) = &queue[0].what else {
+        panic!("{queue:?}");
+    };
+    assert_ne!(write.state, records::PendingState::Failed, "{write:?}");
+    let next = write.next_try_at.expect("deferred");
+    assert!(next >= now + time::Duration::seconds(29), "{next} {now}");
+    assert!(next <= now + time::Duration::seconds(31), "{next} {now}");
+    // Not before then; then it goes.
+    send_due(&env.state, now + time::Duration::seconds(20)).await;
+    assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"original");
+    send_due(&env.state, now + time::Duration::seconds(31)).await;
+    assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"ours");
+    assert!(env.queue().await.is_empty());
+}
+
+/// Review I2: an item deleted between the second read and its write is made again, as when it
+/// was gone at the first read, not failed.
+#[tokio::test]
+async fn gone_on_the_second_try_is_made_again() {
+    let env = Env::new().await;
+    let id = env
+        .fake
+        .add_file(&env.drive, &env.root, "a.txt", b"original")
+        .unwrap();
+    env.sync().await;
+    let node = env.child(env.library, "a.txt").await;
+    env.upload(env.library, "a.txt", b"ours", true).await;
+    env.fake.answer_next_replaces(&[412, 404]);
+    send_due(&env.state, OffsetDateTime::now_utc()).await;
+
+    assert!(env.fake.content(&env.drive, &id).is_none(), "deleted there");
+    let new_id = env
+        .fake
+        .child(&env.drive, &env.root, "a.txt")
+        .expect("made again");
+    assert_ne!(new_id, id);
+    assert_eq!(env.fake.content(&env.drive, &new_id).unwrap(), b"ours");
+    assert!(env.queue().await.is_empty(), "{:?}", env.queue().await);
+    let item = env.db().source_item_of(node).await.unwrap().unwrap();
+    assert_eq!(item.remote_id.as_deref(), Some(new_id.as_str()));
+    assert_eq!(on_file(&env.events("sharepoint.recreated").await, node), 1);
 }

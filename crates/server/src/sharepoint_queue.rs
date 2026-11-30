@@ -270,6 +270,8 @@ pub(crate) const DELETE_DROPPED: &str = "sharepoint.delete_dropped";
 pub(crate) const RENAME_DROPPED: &str = "sharepoint.rename_dropped";
 const NOT_RESTORED: &str = "SharePoint changed this file after it was deleted here, and \
                             ShareCraft could not bring it back. Restore it from the bin.";
+const IN_BIN: &str = "This file is in the bin, so its change was not sent. Restore the file, or \
+                      discard the change.";
 const FLAGGED_COVERED: &str = "SharePoint marked its newer version of this file as malware, so \
                                ShareCraft did not write over it.";
 
@@ -1152,6 +1154,8 @@ async fn send_to_item(
             Ok(written) => return Some(record_sent(state, row, &written, false, now).await),
             // Changed (or gone) between the read and the write: once more from the top.
             Err(GraphError::Conflict | GraphError::NotFound) if attempt == 0 => {}
+            // Gone between the second read and its write: made again, as when it was gone.
+            Err(GraphError::NotFound) => return None,
             Err(GraphError::Conflict) => {
                 defer(state, row, now + time::Duration::seconds(RETRY_SECONDS)).await;
                 return Some(Step::Untouched);
@@ -1203,6 +1207,14 @@ async fn send_new(
     let db = state.db();
     let node = match db.node(row.node).await {
         Ok(Some(node)) if !node.deleted => node,
+        // A file SharePoint had, in ShareCraft's bin with its change still queued (a person's
+        // delete withdraws the change itself): never withdrawn quietly; it fails, for a person
+        // to restore the file or discard the change.
+        Ok(Some(_)) if matches!(db.source_item_of(row.node).await, Ok(Some(_)) | Err(_)) => {
+            eprintln!("sharecraft-server: a change of a file in the bin was held, not sent");
+            fail(state, seq, IN_BIN).await;
+            return Step::Acted;
+        }
         // A new file deleted in ShareCraft is never made in SharePoint: its change goes.
         Ok(Some(_)) => {
             eprintln!("sharecraft-server: a change of a deleted new file was withdrawn, not sent");
@@ -1905,7 +1917,12 @@ async fn judge_delete(
         None => return Ok(Some(Step::Untouched)),
     }
     let edited = edited
-        || (seen.kind == GraphKind::Folder && changed_below(state, conn, entry.node).await?);
+        || (seen.kind == GraphKind::Folder
+            && match changed_below(state, conn, entry.node).await? {
+                Some(changed) => changed,
+                // Not known now: nothing is deleted on a guess; looked at again later.
+                None => return Ok(Some(Step::Untouched)),
+            });
     if !edited {
         return Ok(None);
     }
@@ -1913,23 +1930,29 @@ async fn judge_delete(
 }
 
 /// Whether a file deleted here with the folder `folder` changed in SharePoint since: its tag
-/// there is not the one it had when it was deleted, and is not ShareCraft's own write.
+/// there is not the one it had when it was deleted, and is not ShareCraft's own write. None
+/// when what was deleted with it cannot be read now.
 async fn changed_below(
     state: &AppState,
     conn: &Connection,
     folder: NodeId,
-) -> Result<bool, GraphError> {
+) -> Result<Option<bool>, GraphError> {
     let db = state.db();
     let members = match db.binned_with(folder).await {
         Ok(members) => members,
         Err(e) => {
             eprintln!("sharecraft-server: cannot read what was deleted with a folder: {e}");
-            return Ok(false);
+            return Ok(None);
         }
     };
     for member in members.into_iter().filter(|member| *member != folder) {
-        let Ok(Some(row)) = db.source_item_of(member).await else {
-            continue;
+        let row = match db.source_item_of(member).await {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read what was deleted with a folder: {e}");
+                return Ok(None);
+            }
         };
         let (Some(remote), Some(tag)) = (row.remote_id, row.blob_sha) else {
             continue;
@@ -1939,10 +1962,10 @@ async fn changed_below(
             && graph_tag(&item) != tag
             && !known_version(state, member, &item).await
         {
-            return Ok(true);
+            return Ok(Some(true));
         }
     }
-    Ok(false)
+    Ok(Some(false))
 }
 
 /// The queued delete `entry` is dropped, because SharePoint changed what it would delete (an
