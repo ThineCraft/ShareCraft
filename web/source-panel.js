@@ -212,7 +212,7 @@ export function sourceSummary(source, now = Date.now()) {
   const state = source?.state;
   if (source?.kind === 's3') return s3Summary(source, now);
   if (source?.kind === 'share') return shareSummary(source, now);
-  if (source?.kind === 'sharepoint') return sharePointSummary(source, relativeTime(source.last_checked_at, now));
+  if (source?.kind === 'sharepoint') return sharePointSummary(source, relativeTime(source.last_checked_at, now), now);
   if (state === 'ok') {
     const age = relativeTime(source.last_synced_at, now);
     return {

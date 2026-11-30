@@ -506,11 +506,71 @@ export function sharePointHolding(holding) {
   return `Holding files: ${held.toLocaleString('en-GB')} of ${files.toLocaleString('en-GB')} (${sizeIn(bytesHeld, unit)} of ${sizeIn(bytes, unit)} ${SIZE_UNITS[unit]})`;
 }
 
-/** The headline, supporting sentence and tone of a SharePoint library; `age` is the check's age text. */
-export function sharePointSummary(source, age = '') {
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const twoDigits = (n) => String(n).padStart(2, '0');
+
+/**
+ * When a library went away, in local time: "Tue 14:02" within the last six days, else
+ * "20 Nov 07:00". Empty for a time that does not parse.
+ */
+export function awayWhen(iso, now = Date.now()) {
+  const at = new Date(typeof iso === 'string' ? iso : NaN);
+  const current = new Date(now);
+  if (!Number.isFinite(at.getTime()) || !Number.isFinite(current.getTime())) return '';
+  const clock = `${twoDigits(at.getHours())}:${twoDigits(at.getMinutes())}`;
+  const days = (current.getTime() - at.getTime()) / 86_400_000;
+  return days < 6 ? `${WEEKDAYS[at.getDay()]} ${clock}` : `${at.getDate()} ${MONTHS[at.getMonth()]} ${clock}`;
+}
+
+/** The first sentence of an away library, by why SharePoint stopped taking its changes. */
+const AWAY_WORDS = {
+  unreachable: "SharePoint can't be reached",
+  throttled: 'SharePoint asked ShareCraft to slow down',
+  sign_in: "Microsoft 365 stopped accepting ShareCraft's sign-in",
+  forbidden: "ShareCraft's app lost its write access to this site",
+};
+
+/**
+ * What a read-and-write library says while SharePoint does not take its changes: why and since
+ * when, how many changes wait, and that editing carries on. A strict setting turned on in
+ * SharePoint has the server's own sentence, which says what to do. Empty when it is not away.
+ */
+export function awayText(source, now = Date.now()) {
+  if (source?.mode !== 'read_write' || source.write_state !== 'away') return '';
+  const count = Number(source.writes?.saving);
+  const waiting = Number.isFinite(count) && count > 0 ? `${count.toLocaleString('en-GB')} ${count === 1 ? 'change' : 'changes'} waiting.` : '';
+  const strict = typeof source.write_error === 'string' ? source.write_error.trim() : '';
+  if (!Object.hasOwn(AWAY_WORDS, source.away_reason) && strict !== '') return [strict, waiting].filter(Boolean).join(' ');
+  const why = AWAY_WORDS[source.away_reason] ?? AWAY_WORDS.unreachable;
+  const when = awayWhen(source.away_since, now);
+  return [`${why}${when ? ` since ${when}` : ''}.`, waiting, 'Editing carries on.'].filter(Boolean).join(' ');
+}
+
+/**
+ * What a SharePoint file with a change queued for SharePoint says: "Waiting to go to SharePoint",
+ * with SharePoint's reason when it gave one (who has the file checked out). Empty when nothing
+ * waits, or when the change failed (the failed banner says that).
+ */
+export function fileWaitingText(external) {
+  if (external?.waiting !== true) return '';
+  if (typeof external.failed === 'string' && external.failed.trim() !== '') return '';
+  const why = typeof external.waiting_reason === 'string' ? external.waiting_reason.trim() : '';
+  return why ? `Waiting to go to SharePoint. ${why}` : 'Waiting to go to SharePoint';
+}
+
+/**
+ * The headline, supporting sentence and tone of a SharePoint library; `age` is the check's age
+ * text. A read-and-write library never says it cannot be changed; while SharePoint does not take
+ * its changes it leads with that (awayText).
+ */
+export function sharePointSummary(source, age = '', now = Date.now()) {
   const state = source?.state;
   const why = typeof source?.last_error === 'string' ? source.last_error.trim() : '';
   const sentence = why !== '' && /[.!?]$/.test(why);
+  const writable = source?.mode === 'read_write';
+  const readOnly = writable ? '' : ` ${READ_ONLY}`;
+  const lastUpdate = writable ? 'Files shown are from the last update.' : LAST_UPDATE;
   if (source?.approved === false) {
     return { headline: WITHDRAWN, detail: LAST_UPDATE, tone: 'attention' };
   }
@@ -519,8 +579,13 @@ export function sharePointSummary(source, age = '') {
   if (state === 'not_connected') {
     return { headline: sentence ? why : NOT_CONNECTED, detail: LAST_UPDATE, tone: 'attention' };
   }
+  const away = awayText(source, now);
+  if (away !== '') {
+    const holding = sharePointHolding(source.holding);
+    return { headline: away, detail: holding || lastUpdate, tone: 'attention' };
+  }
   if (state === 'ok') {
-    const holding = source.mode === 'read_write' ? sharePointHolding(source.holding) : '';
+    const holding = writable ? sharePointHolding(source.holding) : '';
     if (holding !== '') {
       // Holding never blocks editing: the library is open while it fills.
       return {
@@ -531,18 +596,20 @@ export function sharePointSummary(source, age = '') {
     }
     return {
       headline: `Shows the files in ${source.library_name ?? 'a SharePoint library'}.`,
-      detail: `${age ? `Checked ${age}. ` : ''}Files open from SharePoint when you ask for them. ${READ_ONLY}`,
+      detail: writable
+        ? `${age ? `Checked ${age}. ` : ''}Changes you make here are saved to SharePoint.`
+        : `${age ? `Checked ${age}. ` : ''}Files open from SharePoint when you ask for them.${readOnly}`,
       tone: 'ok',
     };
   }
   if (state === 'connecting') {
-    return { headline: 'Connecting…', detail: `Files will appear after the first listing. ${READ_ONLY}`, tone: 'working' };
+    return { headline: 'Connecting…', detail: `Files will appear after the first listing.${readOnly}`, tone: 'working' };
   }
-  if (state === 'syncing') return { headline: 'Updating…', detail: LAST_UPDATE, tone: 'working' };
+  if (state === 'syncing') return { headline: 'Updating…', detail: lastUpdate, tone: 'working' };
   if (state === 'rate_limited') {
-    return { headline: 'Waiting for SharePoint. It asked ShareCraft to slow down.', detail: LAST_UPDATE, tone: 'attention' };
+    return { headline: 'Waiting for SharePoint. It asked ShareCraft to slow down.', detail: lastUpdate, tone: 'attention' };
   }
-  return { headline: sentence ? why : UNREACHABLE, detail: LAST_UPDATE, tone: 'attention' };
+  return { headline: sentence ? why : UNREACHABLE, detail: lastUpdate, tone: 'attention' };
 }
 
 /**

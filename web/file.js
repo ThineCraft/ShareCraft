@@ -39,7 +39,7 @@ import {
   siteChrome,
 } from './common.js';
 import { forgetOpened, rememberOpened } from './start.js';
-import { sharePointFileNote } from './sharepoint.js';
+import { fileWaitingText, sharePointFileNote } from './sharepoint.js';
 import { activityPanel } from './activity.js';
 import { downloadNote, liveLook, liveStatus, setupEditorFrame } from './editor-frame.js';
 import { connectLive, liveNotice, onlyEditor, pickBanner, shownBanner, trackUnsaved, warnOnLeave } from './live-host.js';
@@ -242,14 +242,18 @@ function showWrites(note = '') {
   const box = $('write-banner');
   const writes = doc?.writes;
   if (!writes) {
+    // A rename or move of a SharePoint file waiting to go there says so too.
+    const text = [note, fileWaitingText(doc?.external)].filter(Boolean).join(' ');
     box.classList.add('idle');
-    $('write-text').textContent = note;
+    $('write-text').textContent = text;
     $('write-actions').replaceChildren();
-    if (note) box.classList.remove('idle');
+    if (text) box.classList.remove('idle');
     return;
   }
   const failed = writes.state === 'failed';
-  const text = savingMark({ saving: failed ? 'failed' : 'saving' }, writes.error);
+  // A SharePoint file's change says it waits to go there, and why when SharePoint said.
+  const waiting = failed ? '' : fileWaitingText(doc.external);
+  const text = waiting || savingMark({ saving: failed ? 'failed' : 'saving' }, writes.error);
   box.classList.remove('idle');
   $('write-text').textContent = note ? `${text} ${note}` : text;
   const mayAct = failed && mayResolve(writes);
@@ -267,11 +271,13 @@ function showWrites(note = '') {
 }
 
 /** Reads the file's save state again; says `done` once nothing is waiting. */
-async function readWrites(done = 'Saved to the bucket.') {
+async function readWrites(doneText) {
   if (removed) return;
   const result = await api('GET', `/docs/${seg(docId)}`);
   if (!result.ok) return showWrites(result.status === 0 ? '' : messageFor(result.error));
   const was = doc.writes;
+  const sharePoint = doc.external?.waiting === true;
+  const done = doneText ?? (sharePoint ? 'Sent to SharePoint.' : 'Saved to the bucket.');
   doc = { ...doc, writes: result.data.writes, external: result.data.external ?? doc.external };
   if (was && !doc.writes) {
     showWrites(done);
@@ -318,7 +324,7 @@ async function discardWrite() {
     location.assign(folder ? pageFor(folder.kind, folder.id) : '/');
     return;
   }
-  await readWrites('Discarded. The file shows what is in the bucket.');
+  await readWrites(doc.external?.waiting === true ? 'Discarded. The file shows what is in SharePoint.' : 'Discarded. The file shows what is in the bucket.');
   $('write-text').focus();
 }
 

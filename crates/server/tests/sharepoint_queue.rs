@@ -462,8 +462,9 @@ async fn lost_create_answer_is_adopted_not_duplicated() {
         .expect("the write was made");
     assert!(env.pending(node).await.is_some(), "nothing is lost");
 
-    send_due(&env.state, now + seconds(120)).await;
-    send_due(&env.state, now + seconds(240)).await;
+    // The lost answer looked like SharePoint going away: tried again five minutes on.
+    send_due(&env.state, now + seconds(300)).await;
+    send_due(&env.state, now + seconds(600)).await;
     assert!(env.pending(node).await.is_none(), "the entry is finished");
     let item = env.db().source_item_of(node).await.unwrap().unwrap();
     assert_eq!(item.remote_id.as_deref(), Some(id.as_str()));

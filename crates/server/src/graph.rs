@@ -73,7 +73,7 @@ const DRIVE_SELECT: &str = "$select=id,name,webUrl,driveType,sharePointIds";
 const BAD_BASE: &str = "The Microsoft Graph address could not be used.";
 const NO_CLIENT: &str = "The HTTPS client could not be set up.";
 const UNEXPECTED: &str = "SharePoint gave an answer ShareCraft could not read.";
-const SERVER_TROUBLE: &str = "SharePoint is having trouble. Try again later.";
+pub(crate) const SERVER_TROUBLE: &str = "SharePoint is having trouble. Try again later.";
 const REFUSED: &str = "SharePoint refused the request.";
 const OUT_OF_SPACE: &str = "The SharePoint library is out of space.";
 const FOREIGN_LINK: &str = "A link from SharePoint pointed at another server, so it was not used.";

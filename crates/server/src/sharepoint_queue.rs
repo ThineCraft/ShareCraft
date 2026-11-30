@@ -9,10 +9,16 @@
 //!
 //! **Nothing is lost.** An entry leaves the queue only once SharePoint has answered for it and
 //! the answer is recorded, under the library's source lock, so a listing never sees the entry
-//! gone without its recorded tag. A failure that may pass (SharePoint cannot be reached, asks
-//! for a wait, refuses the sign-in) leaves the entry as it is, to be tried again; a failure that
-//! will not pass by itself fails the entry, which then waits for a person. An answer that never
-//! came is found again: a new file whose name is taken by what is, by its size and
+//! gone without its recorded tag. What each refusal means is decided in one place,
+//! [`disposition`]. A failure of the whole library (SharePoint cannot be reached, asks for a long
+//! wait, refuses the sign-in or the write role) takes the library away: its entries stay as they
+//! are, editing carries on, and the library is tried again every [`REPROBE_EVERY`] (one entry,
+//! the first that may go), or at once when a sync succeeds ([`back`]). A strict setting turned
+//! on in SharePoint after the switch takes it away too, for that setting. Nothing expires and no
+//! count of attempts gives up. A file checked out in SharePoint holds back only its own entries
+//! and what depends on them, naming who has it, and is tried again every five minutes. A failure
+//! that will not pass by itself fails the entry, which then waits for a person. An answer that
+//! never came is found again: a new file whose name is taken by what is, by its size and
 //! QuickXorHash, the file sent is adopted as it, never made a second time (see [`adopt`]).
 //!
 //! **One at a time.** The write worker calls [`send_due`] after the S3 writes
@@ -37,10 +43,11 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::graph::{Graph, GraphError, StrictSetting, Target, UploadBody, Written};
+use crate::graph::{Graph, GraphError, SERVER_TROUBLE, StrictSetting, Target, UploadBody, Written};
 use crate::quickxor::QuickXor;
+use crate::sharepoint_switch::strict_sentence;
 use crate::sharepoint_write::renamed_by_sharepoint;
-use crate::source_write::{WRITES_AT_ONCE, finish_lock, numbered_name};
+use crate::source_write::{REPROBE_EVERY, WRITES_AT_ONCE, finish_lock, numbered_name};
 
 /// The last number a taken name is given in SharePoint: `name (2)` to `name (20)`.
 pub const LAST_NUMBER: u32 = 20;
@@ -163,8 +170,8 @@ async fn folder_coming(
 /// How long an entry is held back when its content is still being scanned, or the library's
 /// source lock could not be had to record what was sent.
 const HELD_SECONDS: i64 = 5;
-/// How long an entry waits when SharePoint could not be reached or refused the sign-in, or a
-/// short wait it asked for: the library is looked at again then (away comes with Task 9).
+/// How long an entry waits when SharePoint answered that its item changed meanwhile: it is
+/// tried again then.
 const RETRY_SECONDS: i64 = 30;
 /// How long an entry waits when its file is checked out or locked in SharePoint, or its name is
 /// taken by a file that is not this one.
@@ -175,6 +182,154 @@ const SCAN_TOO_LARGE: &str =
     "The file is too large for the malware scanner, so it is not sent to SharePoint.";
 const LOCKED: &str = "The file is checked out or locked in SharePoint. It is sent when it is free.";
 const NAME_TAKEN: &str = "A file with this name is already in SharePoint. It is sent again later.";
+/// What the library page adds to a strict setting's own sentence when one stopped the queue.
+pub(crate) const STRICT_WAY_OUT: &str = "Turn the setting off in SharePoint, or discard the \
+                                         waiting changes and switch the library back to \
+                                         read-only.";
+
+/// What a refused or failed write to SharePoint comes to (design section 6, "Waiting").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Disposition {
+    /// SharePoint cannot take any change of the library now: it is away, its entries stay as
+    /// they are, and it is tried again every five minutes.
+    Away(AwayReason),
+    /// The item cannot take this change now (it is checked out or locked): the entry and what
+    /// depends on it wait, and are tried again every five minutes. The sentence says why; a
+    /// checked-out file's names who has it once that is asked.
+    Wait(String),
+    /// It will not pass by itself: the entry fails, for a person to retry or discard.
+    Fail(String),
+    /// The name is taken in SharePoint: a new item goes out as `name (2)` … `name (20)`.
+    Numbered,
+    /// The item changed in SharePoint meanwhile.
+    Conflict,
+}
+
+/// What `error`, the answer to a write, means for the entry and its library: the one mapping
+/// of design section 6. A wait SharePoint asks for reaches here only when it is longer than the
+/// client waits by itself (the hold-off gate paces the shorter ones), so it is away.
+pub(crate) fn disposition(error: &GraphError) -> Disposition {
+    match error {
+        GraphError::Offline => Disposition::Away(AwayReason::Unreachable),
+        GraphError::Failed(why) if *why == SERVER_TROUBLE => {
+            Disposition::Away(AwayReason::Unreachable)
+        }
+        GraphError::Throttled { .. } => Disposition::Away(AwayReason::Throttled),
+        GraphError::Unauthorized => Disposition::Away(AwayReason::SignIn),
+        GraphError::Forbidden => Disposition::Away(AwayReason::Forbidden),
+        GraphError::Locked => Disposition::Wait(LOCKED.to_owned()),
+        GraphError::NameTaken => Disposition::Numbered,
+        GraphError::Conflict | GraphError::Resync => Disposition::Conflict,
+        GraphError::NotFound
+        | GraphError::BadName
+        | GraphError::TooLarge
+        | GraphError::Failed(_) => Disposition::Fail(error.to_string()),
+    }
+}
+
+/// The strict setting an away reason stands for, if it is one.
+fn strict_of(reason: AwayReason) -> Option<StrictSetting> {
+    match reason {
+        AwayReason::CheckOut => Some(StrictSetting::CheckOut),
+        AwayReason::Approval => Some(StrictSetting::Approval),
+        AwayReason::MinorVersions => Some(StrictSetting::MinorVersions),
+        AwayReason::RequiredColumns => Some(StrictSetting::RequiredColumns),
+        AwayReason::Unreachable
+        | AwayReason::Throttled
+        | AwayReason::SignIn
+        | AwayReason::Forbidden => None,
+    }
+}
+
+/// What the library page says of a library away for `reason` beyond its first sentence: for a
+/// strict setting, the setting's own sentence and the way out; nothing for the others (the page
+/// words those itself).
+#[must_use]
+pub(crate) fn away_sentence(reason: AwayReason) -> Option<String> {
+    strict_of(reason).map(|setting| format!("{} {STRICT_WAY_OUT}", strict_sentence(setting)))
+}
+
+/// Takes `library` away for `reason` at `now` (a library away already keeps its start and takes
+/// the new reason), logs and records `sharepoint.away` when it went away just now. Its turn ends.
+async fn go_away(
+    state: &AppState,
+    library: NodeId,
+    reason: AwayReason,
+    now: OffsetDateTime,
+) -> Step {
+    match state.db().set_away(library, reason, now).await {
+        Ok(true) => {
+            eprintln!(
+                "sharecraft-server: SharePoint library {} is away ({}); its changes wait",
+                library.0,
+                reason.as_str()
+            );
+            state.events().emit(NewEvent {
+                kind: "sharepoint.away",
+                actor: None,
+                subject: None,
+                document: None,
+                node: Some(library),
+                detail: serde_json::json!({ "reason": reason.as_str() }),
+            });
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("sharecraft-server: cannot record that a library is away: {e}"),
+    }
+    Step::Stop
+}
+
+/// Brings `library` back from away: logs and records `sharepoint.back`, and wakes the write
+/// worker and the holder so its changes flow and its files are fetched at once. Nothing when it
+/// was not away.
+pub(crate) async fn back(state: &AppState, library: NodeId) {
+    match state.db().clear_away(library).await {
+        Ok(true) => {
+            eprintln!(
+                "sharecraft-server: SharePoint library {} is back; its changes are sent",
+                library.0
+            );
+            state.events().emit(NewEvent {
+                kind: "sharepoint.back",
+                actor: None,
+                subject: None,
+                document: None,
+                node: Some(library),
+                detail: serde_json::json!({}),
+            });
+            state.writes().wake();
+            state.holder().wake(library);
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("sharecraft-server: cannot record that a library is back: {e}"),
+    }
+}
+
+/// A sync of `library` read SharePoint through: a library away because SharePoint could not be
+/// reached, asked for a wait or refused the sign-in is back at once. One away for its write role
+/// or a strict setting is not: a read says nothing of those, so it waits for its next try.
+pub(crate) async fn back_after_sync(state: &AppState, library: NodeId) {
+    match state.db().away(library).await {
+        Ok(Some(away))
+            if matches!(
+                away.reason,
+                AwayReason::Unreachable | AwayReason::Throttled | AwayReason::SignIn
+            ) =>
+        {
+            back(state, library).await;
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("sharecraft-server: cannot read whether a library is away: {e}"),
+    }
+}
+
+/// "Checked out in SharePoint by {name}." for the item `remote`, when SharePoint names who has
+/// it; `None` when it does not, or cannot be asked.
+async fn checked_out_sentence(conn: &Connection, remote: Option<&str>) -> Option<String> {
+    let (item, _) = conn.graph.item(&conn.drive, remote?).await.ok()?;
+    let who = item.checked_out_by?.trim().to_owned();
+    (!who.is_empty()).then(|| format!("Checked out in SharePoint by {who}."))
+}
 
 /// Whether a queue entry is a structure change that makes a folder.
 fn is_folder_op(entry: &QueueEntry) -> bool {
@@ -351,9 +506,10 @@ enum Step {
 }
 
 /// Sends the entries of every read-and-write SharePoint library that may go at `now` (see
-/// [`runnable`]), one after another, up to [`WRITES_AT_ONCE`] per library; a library that is
-/// away is left until it is back. Answers how many entries were acted on: sent, failed or set
-/// waiting.
+/// [`runnable`]), one after another, up to [`WRITES_AT_ONCE`] per library. A library that is
+/// away sends nothing until [`REPROBE_EVERY`] has passed since it went away or was last tried;
+/// then the first entry that may go is tried, and when SharePoint takes it the library is back
+/// and the rest flow. Answers how many entries were acted on: sent, failed or set waiting.
 pub async fn send_due(state: &AppState, now: OffsetDateTime) -> usize {
     let libraries = match state.db().read_write_sharepoint_libraries().await {
         Ok(libraries) => libraries,
@@ -371,15 +527,26 @@ pub async fn send_due(state: &AppState, now: OffsetDateTime) -> usize {
 
 async fn send_library(state: &AppState, library: NodeId, now: OffsetDateTime) -> usize {
     let db = state.db();
-    match db.away(library).await {
-        Ok(None) => {}
-        // Away: sent when it is back.
-        Ok(Some(_)) => return 0,
+    // Away: tried again once its five minutes are up, with one entry.
+    let mut probing = match db.away(library).await {
+        Ok(None) => false,
+        Ok(Some(away)) => {
+            let every =
+                time::Duration::seconds(i64::try_from(REPROBE_EVERY.as_secs()).unwrap_or(300));
+            if away.checked_at.unwrap_or(away.since) + every > now {
+                return 0;
+            }
+            if let Err(e) = db.note_away_checked(library, now).await {
+                eprintln!("sharecraft-server: cannot record a try of an away library: {e}");
+                return 0;
+            }
+            true
+        }
         Err(e) => {
             eprintln!("sharecraft-server: cannot read whether a library is away: {e}");
             return 0;
         }
-    }
+    };
     let mut connection: Option<Connection> = None;
     let mut acted = 0;
     let mut taken = 0;
@@ -429,6 +596,19 @@ async fn send_library(state: &AppState, library: NodeId, now: OffsetDateTime) ->
             } else {
                 send_content(state, conn, entry, now).await
             };
+            // The try of an away library: SharePoint took it (or refused only that entry), so
+            // the library is back and the rest flow; still away, the turn ends. An entry left
+            // untouched (still being scanned, say) is no answer: the next one is tried.
+            if probing {
+                match step {
+                    Step::Stop => break 'turn,
+                    Step::Acted => {
+                        probing = false;
+                        back(state, library).await;
+                    }
+                    Step::Untouched => {}
+                }
+            }
             match step {
                 Step::Acted => {
                     acted += 1;
@@ -616,7 +796,7 @@ async fn send_row(
             .await
         {
             Ok(written) => record_sent(state, row, &written, false, now).await,
-            Err(error) => failed(state, row, seq, &error, now).await,
+            Err(error) => failed(state, conn, row, seq, Some(&id), &error, now).await,
         };
     }
     let node = match db.node(row.node).await {
@@ -634,7 +814,7 @@ async fn send_row(
             defer(state, row, now + time::Duration::seconds(HELD_SECONDS)).await;
             return Step::Untouched;
         }
-        Err(error) => return failed(state, row, seq, &error, now).await,
+        Err(error) => return failed(state, conn, row, seq, None, &error, now).await,
     };
     let target = Target::New {
         parent: &parent,
@@ -649,7 +829,7 @@ async fn send_row(
         Err(GraphError::NameTaken) => {
             taken(state, conn, row, seq, body, (&parent, &node.name), now).await
         }
-        Err(error) => failed(state, row, seq, &error, now).await,
+        Err(error) => failed(state, conn, row, seq, None, &error, now).await,
     }
 }
 
@@ -699,7 +879,7 @@ async fn taken(
         Ok(found) => found,
         // Gone again meanwhile: the next turn makes it.
         Err(GraphError::NotFound) => return Step::Untouched,
-        Err(error) => return failed(state, row, seq, &error, now).await,
+        Err(error) => return failed(state, conn, row, seq, None, &error, now).await,
     };
     let found = (
         item.size,
@@ -708,7 +888,13 @@ async fn taken(
         item.mtime_ns,
     );
     let queued = (body.size, body.quick_xor.as_str());
-    match adopt(found, queued, &conn.client_id, row.first_staged_at) {
+    let mut adopted = adopt(found, queued, &conn.client_id, row.first_staged_at);
+    // A file found as sent while the entry was noted waiting (a strict setting left it
+    // unpublished, say) may still be a draft: it is written again, never taken as sent.
+    if adopted == Adopt::AsIs && row.waiting.is_some() {
+        adopted = Adopt::SendAgain;
+    }
+    match adopted {
         Adopt::AsIs => {
             let written = Written {
                 item,
@@ -723,7 +909,7 @@ async fn taken(
             .await
         {
             Ok(written) => record_sent(state, row, &written, true, now).await,
-            Err(error) => failed(state, row, seq, &error, now).await,
+            Err(error) => failed(state, conn, row, seq, Some(&item.id), &error, now).await,
         },
         // Someone else's file: ours goes out under the first free numbered name, and takes
         // that name here too.
@@ -748,7 +934,7 @@ async fn taken(
                         return record_sent(state, &moved, &written, true, now).await;
                     }
                     Err(GraphError::NameTaken) => {}
-                    Err(error) => return failed(state, row, seq, &error, now).await,
+                    Err(error) => return failed(state, conn, row, seq, None, &error, now).await,
                 }
             }
             fail(state, seq, ALL_NAMES_TAKEN).await;
@@ -832,7 +1018,7 @@ async fn send_folder(
             fail(state, seq, NO_FOLDER).await;
             return Step::Acted;
         }
-        Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
+        Err(error) => return op_failed(state, conn, seq, None, &error, now).await,
     };
     for n in 1..=LAST_NUMBER {
         let name = crate::sharepoint_write::nth_name(&node.name, true, n);
@@ -861,7 +1047,7 @@ async fn send_folder(
                 }
             }
             Err(GraphError::NameTaken) => {}
-            Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
+            Err(error) => return op_failed(state, conn, seq, None, &error, now).await,
         }
     }
     fail(state, seq, ALL_NAMES_TAKEN).await;
@@ -933,7 +1119,7 @@ async fn send_rename(
             // made again only after it): the item has moved on since, by a later change of
             // its own, so only its name is sent now. It never holds the queue back.
             Ok(None) => None,
-            Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
+            Err(error) => return op_failed(state, conn, seq, Some(&remote), &error, now).await,
         },
     };
     if name.is_none() && parent_remote.is_none() {
@@ -977,7 +1163,7 @@ async fn send_rename(
                 });
                 return finish(state, seq).await;
             }
-            Err(error) => return op_failed(state, conn.library, seq, &error, now).await,
+            Err(error) => return op_failed(state, conn, seq, Some(&remote), &error, now).await,
         }
     }
     fail(state, seq, ALL_NAMES_TAKEN).await;
@@ -1010,7 +1196,7 @@ async fn send_delete(
     if let Some(remote) = remote
         && let Err(error) = conn.graph.delete_item(&conn.drive, &remote, false).await
     {
-        return op_failed(state, conn.library, seq, &error, now).await;
+        return op_failed(state, conn, seq, Some(&remote), &error, now).await;
     }
     let step = finish(state, seq).await;
     if let Err(e) = db.forget_purged_item(entry.node).await {
@@ -1019,59 +1205,41 @@ async fn send_delete(
     step
 }
 
-/// What a refused or failed send of the structure change at `seq` means for it: as
-/// [`failed`] for a content change, but a change that may pass by itself stays ready, held
-/// back, so the structure changes after it keep their order.
+/// What a refused or failed send of the structure change at `seq` (of the item `remote` in
+/// SharePoint, if it has one there) means for it, by [`disposition`]: as [`failed`] for a
+/// content change, but one that may pass by itself stays ready, held back, so the structure
+/// changes after it keep their order.
 async fn op_failed(
     state: &AppState,
-    library: NodeId,
+    conn: &Connection,
     seq: i64,
+    remote: Option<&str>,
     error: &GraphError,
     now: OffsetDateTime,
 ) -> Step {
-    match error {
-        GraphError::Offline | GraphError::Unauthorized | GraphError::Forbidden => {
-            eprintln!(
-                "sharecraft-server: the changes of SharePoint library {} wait: {error}",
-                library.0
-            );
-            defer_op(state, seq, now + time::Duration::seconds(RETRY_SECONDS)).await;
-            Step::Stop
-        }
-        GraphError::Throttled { retry_after } => {
-            eprintln!(
-                "sharecraft-server: the changes of SharePoint library {} wait: {error}",
-                library.0
-            );
-            let asked = i64::try_from(retry_after.as_secs()).unwrap_or(i64::MAX);
-            let wait = asked.max(RETRY_SECONDS);
-            defer_op(state, seq, now + time::Duration::seconds(wait)).await;
-            Step::Stop
-        }
-        GraphError::Locked => {
+    match disposition(error) {
+        Disposition::Away(reason) => go_away(state, conn.library, reason, now).await,
+        Disposition::Wait(why) => {
+            let why = checked_out_sentence(conn, remote).await.unwrap_or(why);
             wait(
                 state,
                 seq,
-                LOCKED,
+                &why,
                 now + time::Duration::seconds(WAITING_SECONDS),
             )
             .await;
             Step::Acted
         }
-        GraphError::Conflict | GraphError::Resync | GraphError::NameTaken => {
+        Disposition::Numbered | Disposition::Conflict => {
             defer_op(state, seq, now + time::Duration::seconds(RETRY_SECONDS)).await;
             Step::Untouched
         }
-        GraphError::NotFound
-        | GraphError::BadName
-        | GraphError::TooLarge
-        | GraphError::Failed(_) => {
-            fail(state, seq, &error.to_string()).await;
+        Disposition::Fail(why) => {
+            fail(state, seq, &why).await;
             Step::Acted
         }
     }
 }
-
 /// The structure change at `seq` is held back until `until`, still ready.
 async fn defer_op(state: &AppState, seq: i64, until: OffsetDateTime) {
     if let Err(e) = state.db().defer_op(seq, until).await {
@@ -1106,10 +1274,14 @@ async fn record_sent(
 ) -> Step {
     let db = state.db();
     if let Some(setting) = written.strict {
-        if let Err(e) = db.set_away(row.library, away_reason(setting), now).await {
-            eprintln!("sharecraft-server: cannot record that a library is away: {e}");
+        // Noted on the entry, so a new file found at its name next time is written again (it
+        // may be an unpublished draft), not adopted as sent.
+        if let Some(seq) = row.seq
+            && let Err(e) = db.note_waiting(seq, strict_sentence(setting)).await
+        {
+            eprintln!("sharecraft-server: cannot note why a change waits: {e}");
         }
-        return Step::Stop;
+        return go_away(state, row.library, away_reason(setting), now).await;
     }
     let Some(lock) = finish_lock(state, row.library).await else {
         // Sent but not recorded: the next attempt sends to the item again (a new one is found
@@ -1176,46 +1348,35 @@ async fn record_sent(
     Step::Acted
 }
 
-/// What a refused or failed send of the entry at `seq` (`row`) means for it.
+/// What a refused or failed send of the entry at `seq` (`row`, to the item `remote` in
+/// SharePoint when it has one there) means for it, by [`disposition`].
 async fn failed(
     state: &AppState,
+    conn: &Connection,
     row: &PendingWrite,
     seq: i64,
+    remote: Option<&str>,
     error: &GraphError,
     now: OffsetDateTime,
 ) -> Step {
-    match error {
-        // May pass by itself: the entry stays as it is, and the library's turn ends.
-        GraphError::Offline | GraphError::Unauthorized | GraphError::Forbidden => {
-            eprintln!(
-                "sharecraft-server: the changes of SharePoint library {} wait: {error}",
-                row.library.0
-            );
-            defer(state, row, now + time::Duration::seconds(RETRY_SECONDS)).await;
-            Step::Stop
-        }
-        GraphError::Throttled { retry_after } => {
-            eprintln!(
-                "sharecraft-server: the changes of SharePoint library {} wait: {error}",
-                row.library.0
-            );
-            let asked = i64::try_from(retry_after.as_secs()).unwrap_or(i64::MAX);
-            let wait = asked.max(RETRY_SECONDS);
-            defer(state, row, now + time::Duration::seconds(wait)).await;
-            Step::Stop
-        }
-        // The file is checked out or locked there: it waits, and the others go.
-        GraphError::Locked => {
+    match disposition(error) {
+        // The library cannot take changes now: the entry stays as it is, and its turn ends.
+        Disposition::Away(reason) => go_away(state, row.library, reason, now).await,
+        // The file is checked out or locked there: it waits, naming who has it, and the
+        // others go.
+        Disposition::Wait(why) => {
+            let why = checked_out_sentence(conn, remote).await.unwrap_or(why);
             wait(
                 state,
                 seq,
-                LOCKED,
+                &why,
                 now + time::Duration::seconds(WAITING_SECONDS),
             )
             .await;
             Step::Acted
         }
-        GraphError::NameTaken => {
+        // A write to an item by its id is not refused for its name; one that is waits.
+        Disposition::Numbered => {
             wait(
                 state,
                 seq,
@@ -1226,21 +1387,17 @@ async fn failed(
             Step::Acted
         }
         // Only a write based on a tag is refused so, and none is here: tried again later.
-        GraphError::Conflict | GraphError::Resync => {
+        Disposition::Conflict => {
             defer(state, row, now + time::Duration::seconds(RETRY_SECONDS)).await;
             Step::Untouched
         }
         // Will not pass by itself: a person retries or discards it.
-        GraphError::NotFound
-        | GraphError::BadName
-        | GraphError::TooLarge
-        | GraphError::Failed(_) => {
-            fail(state, seq, &error.to_string()).await;
+        Disposition::Fail(why) => {
+            fail(state, seq, &why).await;
             Step::Acted
         }
     }
 }
-
 /// The entry at `seq` failed with `why`: it stays until a person retries or discards it.
 async fn fail(state: &AppState, seq: i64, why: &str) {
     if let Err(e) = state.db().fail_entry(seq, why).await {
@@ -1263,5 +1420,63 @@ async fn defer(state: &AppState, row: &PendingWrite, until: OffsetDateTime) {
         .await
     {
         eprintln!("sharecraft-server: cannot hold a queued change back: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn disposition_maps_every_answer() {
+        let away = Disposition::Away;
+        assert_eq!(
+            disposition(&GraphError::Offline),
+            away(AwayReason::Unreachable)
+        );
+        assert_eq!(
+            disposition(&GraphError::Failed(SERVER_TROUBLE)),
+            away(AwayReason::Unreachable)
+        );
+        assert_eq!(
+            disposition(&GraphError::Throttled {
+                retry_after: Duration::from_secs(120)
+            }),
+            away(AwayReason::Throttled)
+        );
+        assert_eq!(
+            disposition(&GraphError::Unauthorized),
+            away(AwayReason::SignIn)
+        );
+        assert_eq!(
+            disposition(&GraphError::Forbidden),
+            away(AwayReason::Forbidden)
+        );
+        assert_eq!(
+            disposition(&GraphError::Locked),
+            Disposition::Wait(LOCKED.to_owned())
+        );
+        assert_eq!(disposition(&GraphError::NameTaken), Disposition::Numbered);
+        assert_eq!(disposition(&GraphError::Conflict), Disposition::Conflict);
+        for error in [
+            GraphError::BadName,
+            GraphError::TooLarge,
+            GraphError::NotFound,
+            GraphError::Failed("SharePoint refused the request."),
+            GraphError::Failed("The SharePoint library is out of space."),
+        ] {
+            assert_eq!(disposition(&error), Disposition::Fail(error.to_string()));
+        }
+    }
+
+    #[test]
+    fn only_a_strict_setting_has_its_own_sentence() {
+        let sentence = away_sentence(AwayReason::CheckOut).unwrap_or_default();
+        assert!(sentence.starts_with("This library requires files to be checked out"));
+        assert!(sentence.ends_with(STRICT_WAY_OUT));
+        assert_eq!(away_sentence(AwayReason::Unreachable), None);
+        assert_eq!(away_sentence(AwayReason::Forbidden), None);
     }
 }

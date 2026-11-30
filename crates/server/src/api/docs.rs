@@ -185,6 +185,65 @@ struct ExternalDetail {
     /// The file's page in SharePoint: for the library's owners only, as the library's address is.
     #[serde(skip_serializing_if = "Option::is_none")]
     sharepoint_url: Option<String>,
+    /// For a file of a read-and-write SharePoint library with changes queued for SharePoint.
+    #[serde(flatten)]
+    queued: Option<QueuedMark>,
+}
+
+/// Where the changes of a SharePoint file queued for SharePoint stand.
+#[derive(Serialize)]
+struct QueuedMark {
+    /// Always `true`: a change waits to go to SharePoint.
+    waiting: bool,
+    /// Why it has not gone yet, when SharePoint said (who has it checked out, say).
+    waiting_reason: Option<String>,
+    /// Why sending it failed, for its author and the library's owners: it waits for them.
+    failed: Option<String>,
+}
+
+/// The [`QueuedMark`] of `node`, whose content change (if any) is `pending`; `None` when
+/// nothing of it is queued for SharePoint. Its `failed` is for the caller to keep from those who
+/// may not read it.
+async fn queued_mark(
+    state: &AppState,
+    node: NodeId,
+    pending: Option<&records::PendingWrite>,
+) -> Result<Option<QueuedMark>, ApiError> {
+    let mut reasons: Vec<(bool, Option<String>)> = Vec::new();
+    if let Some(write) = pending.filter(|write| write.seq.is_some()) {
+        match write.state {
+            records::PendingState::Failed => reasons.push((true, write.error.clone())),
+            _ => reasons.push((false, write.waiting.clone())),
+        }
+    }
+    let ops = state
+        .db()
+        .queued_ops_of(node)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    for (entry, error) in ops {
+        match entry {
+            records::EntryState::Failed => reasons.push((true, error)),
+            records::EntryState::Waiting => reasons.push((false, error)),
+            records::EntryState::Ready => reasons.push((false, None)),
+        }
+    }
+    if reasons.is_empty() {
+        return Ok(None);
+    }
+    let failed = reasons
+        .iter()
+        .find(|(failed, _)| *failed)
+        .and_then(|(_, why)| why.clone());
+    let waiting_reason = reasons
+        .iter()
+        .filter(|(failed, _)| !*failed)
+        .find_map(|(_, why)| why.clone());
+    Ok(Some(QueuedMark {
+        waiting: true,
+        waiting_reason,
+        failed,
+    }))
 }
 
 /// What a SharePoint library's walk knows of its item `remote_id` for the file details: who has
@@ -312,6 +371,30 @@ pub(crate) async fn open(
         Some(item) => sharepoint_facts(&state, &signed, item).await?,
         None => (None, None),
     };
+    // Only a SharePoint file has entries in a SharePoint queue.
+    let sharepoint = pending.as_ref().is_some_and(|write| write.seq.is_some())
+        || external
+            .as_ref()
+            .is_some_and(|item| item.kind == records::SourceKind::SharePoint);
+    let mut queued = if sharepoint {
+        queued_mark(&state, NodeId(doc.0), pending.as_ref()).await?
+    } else {
+        None
+    };
+    // Why a change failed is for its author and the library's owners.
+    if let Some(mark) = queued.as_mut()
+        && mark.failed.is_some()
+    {
+        let may_see = writes.as_ref().is_some_and(|mark| mark.may_resolve)
+            || db
+                .effective_access(signed.session.user.id, NodeId(doc.0))
+                .await
+                .map_err(|e| ApiError::unavailable(&e))?
+                .is_some_and(|held| held.can_manage_access());
+        if !may_see {
+            mark.failed = None;
+        }
+    }
     let external = match (external, staged_bytes) {
         (None, Some(bytes)) => Some(ExternalDetail {
             bytes,
@@ -321,8 +404,10 @@ pub(crate) async fn open(
             storage_class_archived: None,
             checked_out_by: None,
             sharepoint_url: None,
+            queued,
         }),
         (external, _) => external.map(|item| ExternalDetail {
+            queued,
             checked_out_by,
             sharepoint_url,
             bytes: staged_bytes.unwrap_or(item.size),

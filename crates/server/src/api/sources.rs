@@ -1321,10 +1321,26 @@ async fn sharepoint_out(
     } else {
         Value::Null
     };
+    // Whether SharePoint takes the library's changes now, and what waits to go there.
+    let away = db
+        .away(config.library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let (saving, failed) = db
+        .queue_counts(config.library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
     Ok(json!({
         "kind": "sharepoint",
         "mode": config.mode.as_str(),
         "holding": holding,
+        "write_state": if away.is_some() { "away" } else { "ok" },
+        "away_since": rfc3339(away.as_ref().map(|a| a.since)),
+        "away_reason": away.as_ref().map(|a| a.reason.as_str()),
+        "write_error": away
+            .as_ref()
+            .and_then(|a| crate::sharepoint_queue::away_sentence(a.reason)),
+        "writes": { "saving": saving, "failed": failed },
         "library_name": approved.as_ref().map(|a| a.name.clone()),
         "site": approved.as_ref().map(|a| site_of(&a.web_url)),
         "web_url": if reveal_path { approved.as_ref().map(|a| a.web_url.clone()) } else { None },
@@ -1847,13 +1863,25 @@ pub(crate) async fn sync_now(
     {
         return Err(ApiError::NotFound);
     }
-    // "Update now" starts a SharePoint library's count of quiet reads over.
+    // "Update now" starts a SharePoint library's count of quiet reads over. A library that is
+    // away is tried again at once, without waiting out its five minutes: the sync it starts
+    // brings it back when SharePoint answers, and the write worker tries its queue now (for a
+    // lost write role or a strict setting, which a read cannot tell are fixed).
     if config.kind == SourceKind::SharePoint {
         state
             .db()
             .reset_graph_quiet(library)
             .await
             .map_err(|e| ApiError::unavailable(&e))?;
+        let every = time::Duration::seconds(
+            i64::try_from(source_write::REPROBE_EVERY.as_secs()).unwrap_or(300),
+        );
+        state
+            .db()
+            .note_away_checked(library, time::OffsetDateTime::now_utc() - every)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        state.writes().wake();
     }
     if matches!(
         status.state,

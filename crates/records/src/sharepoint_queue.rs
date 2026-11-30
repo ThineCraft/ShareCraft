@@ -689,6 +689,40 @@ impl Db {
         Ok(())
     }
 
+    /// Notes why the content entry at `seq` has not gone out yet (`why`, cut to 300
+    /// characters), leaving it as it is otherwise: still due, no attempt counted. A library's
+    /// strict setting met by a write notes it, so the entry is written again, not taken as sent,
+    /// when the library is back.
+    pub async fn note_waiting(&self, seq: i64, why: &str) -> Result<(), DbError> {
+        sqlx::query("update source_writes set waiting = $2 where seq = $1")
+            .bind(seq)
+            .bind(cut(why))
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// The structure changes of `node` still queued, in order: each one's state and its reason
+    /// (why it waits, or why it failed).
+    pub async fn queued_ops_of(
+        &self,
+        node: NodeId,
+    ) -> Result<Vec<(EntryState, Option<String>)>, DbError> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "select state, error from sharepoint_ops where node_id = $1 order by seq",
+        )
+        .bind(node.0)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter()
+            .map(|(state, error)| {
+                let state = EntryState::parse(&state)
+                    .ok_or_else(|| DbError::new(format!("unknown entry state {state:?}")))?;
+                Ok((state, error))
+            })
+            .collect()
+    }
+
     /// Makes the entries of `node` in `library` due at `now`, as a person's Retry does: a
     /// content entry is scanning again and flushed, a structure change ready; each keeps its
     /// last error until it is sent. Whether there was an entry.

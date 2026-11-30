@@ -233,6 +233,8 @@ pub struct Seen {
     pub download_token_faults: u64,
     /// Requests answered 429 or 503 because of a throttle.
     pub throttled: u64,
+    /// Connections closed unanswered while the fake is unreachable.
+    pub unanswered: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -525,6 +527,8 @@ struct State {
     delete_status: Option<u16>,
     /// Writes answered 2xx.
     writes: u64,
+    /// Each write answered 2xx, in order: its method and the id of the item it made or touched.
+    written: Vec<(String, String)>,
     repeat_items: bool,
     /// Whether `/_vti_bin/client.svc` names the tenant in its `WWW-Authenticate` answer.
     realm: bool,
@@ -620,6 +624,7 @@ impl FakeGraph {
                 replace_status: None,
                 delete_status: None,
                 writes: 0,
+                written: Vec::new(),
                 repeat_items: false,
                 realm: true,
                 log: Vec::new(),
@@ -1083,6 +1088,52 @@ impl FakeGraph {
         self.state().writes
     }
 
+    /// Each write answered 2xx, in order: its method (`PUT`, `POST`, `PATCH`, `DELETE`) and the
+    /// id of the item it made or touched.
+    #[must_use]
+    pub fn written(&self) -> Vec<(String, String)> {
+        self.state().written.clone()
+    }
+
+    /// Every live item of a drive below its top folder, by its path of names (`a/b.txt`), with a
+    /// file's bytes (`None` for a folder), in path order.
+    #[must_use]
+    pub fn tree(&self, drive: &str) -> Vec<(String, Option<Vec<u8>>)> {
+        let st = self.state();
+        let Some(d) = st.drives.get(drive) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in d.items.values() {
+            if item.deleted || item.id == d.root {
+                continue;
+            }
+            let mut names = vec![item.name.clone()];
+            let mut parent = item.parent.as_deref();
+            let mut live = true;
+            while let Some(id) = parent.filter(|id| *id != d.root) {
+                match d.items.get(id) {
+                    Some(up) if !up.deleted => {
+                        names.push(up.name.clone());
+                        parent = up.parent.as_deref();
+                    }
+                    _ => {
+                        live = false;
+                        break;
+                    }
+                }
+            }
+            if !live {
+                continue;
+            }
+            names.reverse();
+            let bytes = (item.kind == Kind::File).then(|| item.bytes.clone());
+            out.push((names.join("/"), bytes));
+        }
+        out.sort();
+        out
+    }
+
     // ---- behaviour -------------------------------------------------------------------------
 
     /// Answers every request `status` (429 or 503) with `Retry-After: retry_after`, for the
@@ -1514,6 +1565,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: Port) -> std::io::Result<
         let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.away == Some(AwayMode::Unreachable) {
             // Heard, never answered.
+            st.seen.unanswered += 1;
             drop(st);
             let _ = stream.shutdown(Shutdown::Both);
             return Ok(());
@@ -2215,6 +2267,9 @@ fn download(st: &mut State, req: &Request, segments: &[&str]) -> Response {
         let response = upload_piece(st, req, opaque);
         if matches!(response.status, 200 | 201) {
             st.writes += 1;
+            if let Some(id) = answered_id(&response) {
+                st.written.push(("PUT".to_owned(), id));
+            }
         }
         return response;
     }
@@ -2601,6 +2656,15 @@ fn write(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) 
     let mut response = response;
     if (200..300).contains(&response.status) {
         st.writes += 1;
+        // A delete answers no item: its id is in the path.
+        let id = match rest {
+            ["drives", _, "items", id] if req.method == "DELETE" => Some((*id).to_owned()),
+            ["drives", _, "items", id, "permanentDelete"] => Some((*id).to_owned()),
+            _ => answered_id(&response),
+        };
+        if let Some(id) = id {
+            st.written.push((req.method.clone(), id));
+        }
         if st.rewrite_next && req.method == "PUT" {
             st.rewrite_next = false;
             if let Ok(mut value) = serde_json::from_slice::<Value>(&response.body)
@@ -2612,6 +2676,15 @@ fn write(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) 
         }
     }
     response
+}
+
+/// The `id` of the item a write answered, if its answer is one.
+fn answered_id(response: &Response) -> Option<String> {
+    serde_json::from_slice::<Value>(&response.body)
+        .ok()?
+        .get("id")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn put_content(st: &mut State, req: &Request, drive: &str, at: At<'_>, app: &str) -> Response {
