@@ -149,7 +149,12 @@ impl Env {
     }
 
     /// `POST /api/sites/{id}/libraries/sharepoint` with a mode, as `user`.
-    async fn connect_with_mode(&self, user: &TestUser, name: &str, mode: &str) -> (StatusCode, Value) {
+    async fn connect_with_mode(
+        &self,
+        user: &TestUser,
+        name: &str,
+        mode: &str,
+    ) -> (StatusCode, Value) {
         self.call(
             user,
             Method::POST,
@@ -171,9 +176,13 @@ impl Env {
     }
 
     async fn sync(&self, library: NodeId) {
-        sync_once(&self.state, library, self.start + time::Duration::seconds(5))
-            .await
-            .unwrap();
+        sync_once(
+            &self.state,
+            library,
+            self.start + time::Duration::seconds(5),
+        )
+        .await
+        .unwrap();
     }
 
     async fn mode_of(&self, library: NodeId) -> String {
@@ -264,7 +273,9 @@ async fn only_administrators_switch() {
     assert!(env.check_names().is_empty());
 
     // Connecting read and write is the same: refused before anything is made.
-    let (status, answer) = env.connect_with_mode(&env.manager, "Writable", "read_write").await;
+    let (status, answer) = env
+        .connect_with_mode(&env.manager, "Writable", "read_write")
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
     assert_eq!(answer["error"], "read_write_admin_only");
     assert_eq!(env.libraries().await, 1);
@@ -294,9 +305,21 @@ async fn read_role_is_refused_naming_the_role() {
         answer["message"],
         "ShareCraft's app may only read this site. Run Grant access again and choose Read and write."
     );
-    assert!(answer["message"].as_str().unwrap().contains("Read and write"));
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("Read and write")
+    );
     assert_eq!(env.mode_of(library).await, "read_only");
-    assert!(env.server.records_db().events_of_kind("source.mode_changed").await.unwrap().is_empty());
+    assert!(
+        env.server
+            .records_db()
+            .events_of_kind("source.mode_changed")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -400,7 +423,14 @@ async fn a_failed_delete_leaves_the_file_and_the_library_read_only() {
     let names = env.check_names();
     assert_eq!(names.len(), 1);
     assert!(env.fake.child(&env.drive, &env.root, &names[0]).is_some());
-    assert!(env.server.records_db().events_of_kind("source.mode_changed").await.unwrap().is_empty());
+    assert!(
+        env.server
+            .records_db()
+            .events_of_kind("source.mode_changed")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Well again, the switch is tried again and the new check leaves nothing of its own.
     env.fake.fail_deletes(None);
@@ -446,7 +476,12 @@ async fn not_enough_disk_names_both_numbers() {
     let library = env.connected("Team").await;
     env.sync(library).await;
     assert_eq!(
-        env.server.records_db().holding(library).await.unwrap().bytes,
+        env.server
+            .records_db()
+            .holding(library)
+            .await
+            .unwrap()
+            .bytes,
         1000
     );
     env.state.set_free_bytes_for_tests(Some(1000));
@@ -478,8 +513,14 @@ async fn write_check_leaves_nothing() {
     assert!(env.fake.recycle_bin(&env.drive).is_empty());
     // The check wrote, rewrote and deleted one file.
     assert_eq!(env.check_names().len(), 1);
-    assert_eq!(env.event("source.mode_changed").await, json!({ "mode": "read_write" }));
-    assert_eq!(env.event("sharepoint.write_check").await, json!({ "recycle_bin": false }));
+    assert_eq!(
+        env.event("source.mode_changed").await,
+        json!({ "mode": "read_write" })
+    );
+    assert_eq!(
+        env.event("sharepoint.write_check").await,
+        json!({ "recycle_bin": false })
+    );
     // Asked for again, nothing changes and nothing is written.
     let writes = env.fake.writes();
     let (status, answer) = env.switch(&env.admin, library, "read_write").await;
@@ -498,7 +539,10 @@ async fn permanent_delete_refused_leaves_one_in_recycle_bin() {
     assert_eq!(answer["write_check"], "recycle_bin");
     assert_no_check_file(&env);
     assert_eq!(env.fake.recycle_bin(&env.drive).len(), 1);
-    assert_eq!(env.event("sharepoint.write_check").await, json!({ "recycle_bin": true }));
+    assert_eq!(
+        env.event("sharepoint.write_check").await,
+        json!({ "recycle_bin": true })
+    );
 }
 
 #[tokio::test]
@@ -509,7 +553,9 @@ async fn connect_read_write_checks_quota() {
         .unwrap();
     // Nothing is listed yet at connect: the drive's own used space stands for the size.
     env.state.set_free_bytes_for_tests(Some(1000));
-    let (status, answer) = env.connect_with_mode(&env.admin, "Writable", "read_write").await;
+    let (status, answer) = env
+        .connect_with_mode(&env.admin, "Writable", "read_write")
+        .await;
     assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{answer}");
     assert_eq!(answer["error"], "not_enough_disk");
     assert_eq!(answer["needed"], 1100);
@@ -518,13 +564,18 @@ async fn connect_read_write_checks_quota() {
     assert_eq!(env.fake.writes(), 0);
 
     env.state.set_free_bytes_for_tests(Some(5000));
-    let (status, answer) = env.connect_with_mode(&env.admin, "Writable", "read_write").await;
+    let (status, answer) = env
+        .connect_with_mode(&env.admin, "Writable", "read_write")
+        .await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
     assert_eq!(answer["source"]["mode"], "read_write");
     assert_eq!(answer["source"]["write_check"], "clean");
     assert_eq!(env.libraries().await, 1);
     assert_no_check_file(&env);
-    assert_eq!(env.event("source.mode_changed").await, json!({ "mode": "read_write" }));
+    assert_eq!(
+        env.event("source.mode_changed").await,
+        json!({ "mode": "read_write" })
+    );
 }
 
 #[tokio::test]
@@ -611,11 +662,19 @@ async fn check_file_is_hidden_as_system() {
         ),
         item("F1", "report.docx", GraphKind::File, false),
         // Only the name ShareCraft's check makes is hidden.
-        item("F2", ".sharecraft-write-check-notes.txt", GraphKind::File, false),
+        item(
+            "F2",
+            ".sharecraft-write-check-notes.txt",
+            GraphKind::File,
+            false,
+        ),
     ];
     let built = server::graph_source::entries_of(&items, None, false).unwrap();
     let shown: Vec<&str> = built.entries.iter().map(|e| e.path.as_str()).collect();
-    assert_eq!(shown, vec![".sharecraft-write-check-notes.txt", "report.docx"]);
+    assert_eq!(
+        shown,
+        vec![".sharecraft-write-check-notes.txt", "report.docx"]
+    );
     assert_eq!(built.hidden.system, 1);
 }
 
