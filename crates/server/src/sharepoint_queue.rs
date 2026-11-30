@@ -21,6 +21,15 @@
 //! never came is found again: a new file whose name is taken by what is, by its size and
 //! QuickXorHash, the file sent is adopted as it, never made a second time (see [`adopt`]).
 //!
+//! **When both sides changed** (design section 7). Before an entry for an item SharePoint has
+//! is sent, the item is read afresh and [`decide`] says what to do: ShareCraft's change goes on
+//! top, after the version it covers is fetched and kept (`sharepoint_hold::keep_covered`); an
+//! edit beats a delete in either direction (a file gone there is made again, a delete of a file
+//! changed there is dropped and the file restored here); a rename of an item gone there is
+//! dropped; a folder gone there is made again for what is new in it; and nothing is written to
+//! an item ShareCraft may not show. A tag ShareCraft wrote itself (a `sent` version, by size and
+//! modified time) is never taken for a change made there.
+//!
 //! **One at a time.** The write worker calls [`send_due`] after the S3 writes
 //! (`source_write::start_writer`); each library's entries are sent one after another, up to
 //! [`WRITES_AT_ONCE`] in one turn.
@@ -34,8 +43,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::{NodeId, UserId};
 use records::{
-    AwayReason, COALESCE, EntryState, GraphKind, NewEvent, NewVersion, OpKind, PendingState,
-    PendingWrite, QueueEntry, Queued, ScanState, User, VersionReason, graph_tag,
+    AwayReason, COALESCE, EntryState, GraphItem, GraphKind, NewEvent, NewVersion, OpKind,
+    PendingState, PendingWrite, QueueEntry, Queued, ScanState, User, VersionReason, graph_tag,
 };
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt as _;
@@ -44,7 +53,9 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::ApiError;
-use crate::graph::{Graph, GraphError, SERVER_TROUBLE, StrictSetting, Target, UploadBody, Written};
+use crate::graph::{
+    DownloadUrl, Graph, GraphError, SERVER_TROUBLE, StrictSetting, Target, UploadBody, Written,
+};
 use crate::quickxor::QuickXor;
 use crate::sharepoint_switch::strict_sentence;
 use crate::sharepoint_write::renamed_by_sharepoint;
@@ -250,6 +261,84 @@ pub(crate) fn disposition(error: &GraphError) -> Disposition {
         | GraphError::BadName
         | GraphError::TooLarge
         | GraphError::Failed(_) => Disposition::Fail(error.to_string()),
+    }
+}
+
+/// The event of a queued delete dropped because SharePoint changed the file meanwhile.
+pub(crate) const DELETE_DROPPED: &str = "sharepoint.delete_dropped";
+/// The event of a queued rename or move dropped because SharePoint deleted the item meanwhile.
+pub(crate) const RENAME_DROPPED: &str = "sharepoint.rename_dropped";
+const NOT_RESTORED: &str = "SharePoint changed this file after it was deleted here, and \
+                            ShareCraft could not bring it back. Restore it from the bin.";
+const FLAGGED_COVERED: &str = "SharePoint marked its newer version of this file as malware, so \
+                               ShareCraft did not write over it.";
+
+/// What to do with a queued entry before it is sent, by what SharePoint has now (design section
+/// 7, "When both sides changed"; see [`decide`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Before {
+    /// Send it, based on `if_match` (the eTag just read; `None`: on no tag). With `cover`,
+    /// SharePoint's file was changed there since the change was made: the version it covers is
+    /// fetched and kept first (`sharepoint_hold::keep_covered`), unless it is ShareCraft's own.
+    Send {
+        if_match: Option<String>,
+        cover: bool,
+    },
+    /// The item is gone there: a file is made again at its place (with its folders), a folder to
+    /// hold what is new in it.
+    Recreate,
+    /// Not sent: the change is dropped, and this event recorded.
+    Drop(&'static str),
+    /// Not sent: held as failed, for this sentence.
+    Hold(String),
+}
+
+/// The one table of design section 7: what to do with `entry` given `seen`, its item as Graph
+/// answered just now (`None` when SharePoint no longer has it), and whether the library shows
+/// items with permissions of their own. Folders above the item, the files below a folder being
+/// deleted, and whether a changed tag is ShareCraft's own write are the worker's to look at.
+///
+/// - A content change: gone there, made again; given its own permissions, held; else sent on
+///   the item's eTag, covering when its tag is not the one the change was based on.
+/// - A delete: of a file changed there since, dropped (an edit beats a delete); gone there
+///   already, done; else sent.
+/// - A rename or move: gone there, dropped; else ShareCraft's name and place go on top.
+/// - A new folder whose folder is gone: made again.
+#[must_use]
+pub(crate) fn decide(entry: &Queued, seen: Option<&GraphItem>, show_restricted: bool) -> Before {
+    let seen = seen.filter(|item| !item.deleted);
+    let hidden = seen.is_some_and(|item| item.own_permissions && !show_restricted);
+    let send = Before::Send {
+        if_match: None,
+        cover: false,
+    };
+    match entry {
+        Queued::Content(write) => match seen {
+            None => Before::Recreate,
+            Some(_) if hidden => Before::Hold(RESTRICTED.to_owned()),
+            Some(item) => Before::Send {
+                if_match: item.etag.clone(),
+                cover: write.base_tag.as_deref() != Some(graph_tag(item).as_str()),
+            },
+        },
+        Queued::Op { kind, base_tag, .. } => match (kind, seen) {
+            (OpKind::Folder, None) => Before::Recreate,
+            (OpKind::Folder, Some(_)) => send,
+            (_, Some(_)) if hidden => Before::Hold(RESTRICTED.to_owned()),
+            (OpKind::Rename, None) => Before::Drop(RENAME_DROPPED),
+            (OpKind::Rename, Some(_)) | (OpKind::Delete, None) => send,
+            (OpKind::Delete, Some(item)) => {
+                let edited = item.kind == GraphKind::File
+                    && base_tag
+                        .as_deref()
+                        .is_some_and(|tag| tag != graph_tag(item));
+                if edited {
+                    Before::Drop(DELETE_DROPPED)
+                } else {
+                    send
+                }
+            }
+        },
     }
 }
 
@@ -897,25 +986,221 @@ async fn send_row(
             return Step::Untouched;
         }
     };
-    if let Some(id) = remote {
-        // Never written to an item ShareCraft may not show (design section 7, last row).
-        match restricted(state, row.library, &id).await {
+    let recreate = match remote {
+        Some(id) => match send_to_item(state, conn, row, seq, body, &id, now).await {
+            Some(step) => return step,
+            // Gone in SharePoint: an edit beats a delete, so the file is made again.
+            None => true,
+        },
+        None => false,
+    };
+    if recreate && let Err(e) = db.clear_remote_ids(&[row.node]).await {
+        eprintln!("sharecraft-server: cannot forget the SharePoint id of a file made again: {e}");
+        return Step::Untouched;
+    }
+    let step = send_new(state, conn, row, seq, body, now).await;
+    if recreate
+        && db
+            .source_item_of(row.node)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|item| item.remote_id.is_some())
+    {
+        recreated(state, conn.library, row.node, true);
+    }
+    step
+}
+
+/// Records `sharepoint.recreated` on `node` of `library`, made again in SharePoint because it
+/// was gone there while ShareCraft had a change for it (`file`: a file, else a folder).
+fn recreated(state: &AppState, library: NodeId, node: NodeId, file: bool) {
+    eprintln!("sharecraft-server: an item SharePoint no longer had was made again");
+    state.events().emit(NewEvent {
+        kind: "sharepoint.recreated",
+        actor: None,
+        subject: None,
+        document: file.then_some(collab_core::ids::DocId(node.0)),
+        node: Some(node),
+        detail: serde_json::json!({ "library": library.0.to_string() }),
+    });
+}
+
+/// Whether the library `library` shows items with permissions of their own; `None` when that
+/// cannot be read now.
+async fn shows_restricted(state: &AppState, library: NodeId) -> Option<bool> {
+    match state.db().graph_state(library).await {
+        Ok(found) => Some(found.is_some_and(|graph| graph.show_restricted)),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a SharePoint library's settings: {e}");
+            None
+        }
+    }
+}
+
+/// The item `id` as Graph has it now: `Ok(None)` when SharePoint no longer has it.
+async fn item_now(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(GraphItem, Option<DownloadUrl>)>, GraphError> {
+    match conn.graph.item(&conn.drive, id).await {
+        Ok((item, _)) if item.deleted => Ok(None),
+        Ok(found) => Ok(Some(found)),
+        Err(GraphError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `seen` is a version ShareCraft knows already: one it sent (its own write echoed
+/// back) or kept as covered, by its size and modified time.
+async fn known_version(state: &AppState, node: NodeId, seen: &GraphItem) -> bool {
+    let Some(modified) = seen.mtime_ns else {
+        return false;
+    };
+    match state.db().versions_of(node).await {
+        Ok(versions) => versions.iter().any(|v| {
+            matches!(v.reason, VersionReason::Sent | VersionReason::Covered)
+                && v.size == seen.size
+                && v.modified_ns == Some(modified)
+        }),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read the versions of a SharePoint file: {e}");
+            false
+        }
+    }
+}
+
+/// Sends the bytes of `row` (the entry at `seq`) to its SharePoint item `id`, as [`decide`]
+/// says, read afresh just before: on the item's eTag, after the version it covers is kept when
+/// SharePoint changed the file meanwhile; held when the file now has permissions of its own. A
+/// `412` (changed between the read and the write) starts again once; a second waits 30 seconds.
+/// `None` when the item is gone there: the caller makes it again.
+async fn send_to_item(
+    state: &AppState,
+    conn: &Connection,
+    row: &PendingWrite,
+    seq: i64,
+    body: &UploadBody,
+    id: &str,
+    now: OffsetDateTime,
+) -> Option<Step> {
+    let Some(show) = shows_restricted(state, row.library).await else {
+        return Some(Step::Untouched);
+    };
+    let entry = Queued::Content(row.clone());
+    for attempt in 0..2 {
+        let (seen, url) = match item_now(conn, id).await {
+            Ok(Some((seen, url))) => (Some(seen), url),
+            Ok(None) => (None, None),
+            Err(error) => return Some(failed(state, conn, row, seq, Some(id), &error, now).await),
+        };
+        let (if_match, cover) = match decide(&entry, seen.as_ref(), show) {
+            Before::Send { if_match, cover } => (if_match, cover),
+            Before::Hold(why) => {
+                held_restricted(state, row.library, row.node, seq, &why).await;
+                return Some(Step::Acted);
+            }
+            Before::Recreate | Before::Drop(_) => return None,
+        };
+        let seen = seen?;
+        // Never written to an item ShareCraft may not show, also for a folder above it.
+        match restricted_above(state, conn, &seen).await {
             Some(false) => {}
             Some(true) => {
-                held_restricted(state, row, seq).await;
-                return Step::Acted;
+                held_restricted(state, row.library, row.node, seq, RESTRICTED).await;
+                return Some(Step::Acted);
             }
-            None => return Step::Untouched,
+            None => return Some(Step::Untouched),
         }
-        return match conn
+        if cover {
+            // These very bytes: ShareCraft's own write, whose answer was lost.
+            let same = seen.size == body.size
+                && seen.quick_xor.as_deref() == Some(body.quick_xor.as_str());
+            if same && row.waiting.is_none() {
+                let written = Written {
+                    item: seen,
+                    strict: None,
+                    sent_hash_matched: Some(true),
+                };
+                return Some(record_sent(state, row, &written, false, now).await);
+            }
+            if !known_version(state, row.node, &seen).await {
+                let kept = match &url {
+                    Some(url) => {
+                        crate::sharepoint_hold::keep_covered(
+                            state,
+                            &conn.graph,
+                            row.library,
+                            row.node,
+                            &seen,
+                            url,
+                        )
+                        .await
+                    }
+                    None => Err(crate::external::ExternalError::Failed),
+                };
+                if let Err(error) = kept {
+                    return Some(not_kept(state, row, seq, error, now).await);
+                }
+            }
+        }
+        match conn
             .graph
-            .put_content(&conn.drive, Target::Item(&id), body, None)
+            .put_content(&conn.drive, Target::Item(id), body, if_match.as_deref())
             .await
         {
-            Ok(written) => record_sent(state, row, &written, false, now).await,
-            Err(error) => failed(state, conn, row, seq, Some(&id), &error, now).await,
-        };
+            Ok(written) => return Some(record_sent(state, row, &written, false, now).await),
+            // Changed (or gone) between the read and the write: once more from the top.
+            Err(GraphError::Conflict | GraphError::NotFound) if attempt == 0 => {}
+            Err(GraphError::Conflict) => {
+                defer(state, row, now + time::Duration::seconds(RETRY_SECONDS)).await;
+                return Some(Step::Untouched);
+            }
+            Err(error) => return Some(failed(state, conn, row, seq, Some(id), &error, now).await),
+        }
     }
+    Some(Step::Untouched)
+}
+
+/// The version a write would cover could not be kept, for `error`: the write waits, for
+/// SharePoint to be reachable again, or a little; a version SharePoint marked as malware is
+/// never fetched, and the change fails for a person to decide.
+async fn not_kept(
+    state: &AppState,
+    row: &PendingWrite,
+    seq: i64,
+    error: crate::external::ExternalError,
+    now: OffsetDateTime,
+) -> Step {
+    use crate::external::ExternalError;
+    match error {
+        ExternalError::Offline => go_away(state, row.library, AwayReason::Unreachable, now).await,
+        ExternalError::Flagged => {
+            fail(state, seq, FLAGGED_COVERED).await;
+            Step::Acted
+        }
+        _ => {
+            eprintln!(
+                "sharecraft-server: the SharePoint version a change covers could not be kept; \
+                 the change waits"
+            );
+            defer(state, row, now + time::Duration::seconds(RETRY_SECONDS)).await;
+            Step::Untouched
+        }
+    }
+}
+
+/// Sends the bytes of `row` (the entry at `seq`) as a new file, in its folder as it is now. A
+/// folder SharePoint no longer has is made again first, with any folder above it gone too.
+async fn send_new(
+    state: &AppState,
+    conn: &mut Connection,
+    row: &PendingWrite,
+    seq: i64,
+    body: &UploadBody,
+    now: OffsetDateTime,
+) -> Step {
+    let db = state.db();
     let node = match db.node(row.node).await {
         Ok(Some(node)) if !node.deleted => node,
         // A new file deleted in ShareCraft is never made in SharePoint: its change goes.
@@ -933,7 +1218,7 @@ async fn send_row(
             return Step::Untouched;
         }
     };
-    let parent = match parent_id(state, conn, node.parent).await {
+    let mut parent = match parent_id(state, conn, node.parent).await {
         Ok(Some(parent)) => parent,
         // Its folder is not in SharePoint yet: it waits for it.
         Ok(None) => {
@@ -942,66 +1227,211 @@ async fn send_row(
         }
         Err(error) => return failed(state, conn, row, seq, None, &error, now).await,
     };
-    let target = Target::New {
-        parent: &parent,
-        name: &node.name,
-    };
-    match conn
-        .graph
-        .put_content(&conn.drive, target, body, None)
-        .await
-    {
-        Ok(written) => record_sent(state, row, &written, true, now).await,
-        Err(GraphError::NameTaken) => {
-            taken(state, conn, row, seq, body, (&parent, &node.name), now).await
+    for attempt in 0..2 {
+        let target = Target::New {
+            parent: &parent,
+            name: &node.name,
+        };
+        match conn
+            .graph
+            .put_content(&conn.drive, target, body, None)
+            .await
+        {
+            Ok(written) => return record_sent(state, row, &written, true, now).await,
+            Err(GraphError::NameTaken) => {
+                return taken(state, conn, row, seq, body, (&parent, &node.name), now).await;
+            }
+            // Its folder is gone in SharePoint: it is made again to hold the file.
+            Err(GraphError::NotFound) if attempt == 0 => {
+                match remake_folders(state, conn, node.parent, row.by).await {
+                    Ok(Some(made)) => parent = made,
+                    Ok(None) => {
+                        defer(state, row, now + time::Duration::seconds(HELD_SECONDS)).await;
+                        return Step::Untouched;
+                    }
+                    Err(error) => return failed(state, conn, row, seq, None, &error, now).await,
+                }
+            }
+            Err(error) => return failed(state, conn, row, seq, None, &error, now).await,
         }
-        Err(error) => failed(state, conn, row, seq, None, &error, now).await,
     }
+    Step::Untouched
 }
 
-/// Whether the item `remote` of `library` is hidden as restricted, by the library's last
-/// listing: it, or a folder above it, has permissions of its own in SharePoint, and the library
-/// does not show restricted items. `None` when that cannot be read now.
-async fn restricted(state: &AppState, library: NodeId, remote: &str) -> Option<bool> {
+/// The SharePoint id of the folder `folder`, made again in SharePoint when it is gone there,
+/// with every folder above it that is gone too, each in the one above it as ShareCraft has it
+/// (`by` made the change that needs it). A name taken there by a folder is that folder; one
+/// taken by a file is numbered `(2)` to `(20)`, and the folder renamed here to match. Records
+/// `sharepoint.recreated` for each folder made again. `Ok(None)` when a folder on the way is
+/// not in SharePoint and not gone from it either (its create is still queued).
+async fn remake_folders(
+    state: &AppState,
+    conn: &mut Connection,
+    folder: Option<NodeId>,
+    by: UserId,
+) -> Result<Option<String>, GraphError> {
     let db = state.db();
-    let shown = match db.graph_state(library).await {
-        Ok(found) => found.is_some_and(|graph| graph.show_restricted),
-        Err(e) => {
-            eprintln!("sharecraft-server: cannot read a SharePoint library's settings: {e}");
-            return None;
-        }
+    let Some(folder) = folder else {
+        return Ok(None);
     };
-    if shown {
+    // The folders from the one below the library down to `folder`.
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut at = folder;
+    while at != conn.library && seen.insert(at) {
+        chain.push(at);
+        match db.node(at).await {
+            Ok(Some(node)) => match node.parent {
+                Some(parent) => at = parent,
+                None => return Ok(None),
+            },
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read a folder to make again: {e}");
+                return Ok(None);
+            }
+        }
+    }
+    chain.reverse();
+    let Some(mut parent) = parent_id(state, conn, Some(conn.library)).await? else {
+        return Ok(None);
+    };
+    for folder in chain {
+        let (remote, node) = match (db.source_item_of(folder).await, db.node(folder).await) {
+            (Ok(item), Ok(Some(node))) => (item.and_then(|item| item.remote_id), node),
+            _ => return Ok(None),
+        };
+        let Some(remote) = remote else {
+            return Ok(None);
+        };
+        match item_now(conn, &remote).await? {
+            Some((item, _)) if item.kind == GraphKind::Folder => {
+                parent = remote;
+                continue;
+            }
+            Some(_) | None => {}
+        }
+        let made = make_folder_again(state, conn, &node, &parent, by).await?;
+        if let Err(e) = db.set_remote_id(folder, &made).await {
+            eprintln!("sharecraft-server: cannot record a folder made again: {e}");
+            return Ok(None);
+        }
+        recreated(state, conn.library, folder, false);
+        parent = made;
+    }
+    Ok(Some(parent))
+}
+
+/// Makes the folder `node` again in SharePoint, in `parent`: its id.
+async fn make_folder_again(
+    state: &AppState,
+    conn: &Connection,
+    node: &records::Node,
+    parent: &str,
+    by: UserId,
+) -> Result<String, GraphError> {
+    for n in 1..=LAST_NUMBER {
+        let name = crate::sharepoint_write::nth_name(&node.name, true, n);
+        match conn.graph.create_folder(&conn.drive, parent, &name).await {
+            Ok(item) => {
+                if n > 1 {
+                    renamed_by_sharepoint(state, conn.library, node.id, by, &name).await;
+                }
+                return Ok(item.id);
+            }
+            Err(GraphError::NameTaken) if n == 1 => {
+                if let Ok(found) = conn.graph.child(&conn.drive, parent, &name).await
+                    && found.kind == GraphKind::Folder
+                {
+                    return Ok(found.id);
+                }
+            }
+            Err(GraphError::NameTaken) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(GraphError::NameTaken)
+}
+
+/// Whether `seen` (an item as Graph answered just now) sits below a folder with permissions of
+/// its own in SharePoint while the library does not show such items, by the library's last
+/// listing (the item itself too) and by the folders above it now. The folders are read from the
+/// listing where it has them, else from Graph. As the listing judges, a chain that cannot be
+/// followed to the library's top folder counts as restricted. `None` when that cannot be read
+/// now.
+async fn restricted_above(state: &AppState, conn: &Connection, seen: &GraphItem) -> Option<bool> {
+    let db = state.db();
+    if shows_restricted(state, conn.library).await? {
         return Some(false);
     }
-    match db.graph_chain(library, remote).await {
-        Ok(chain) => Some(
-            chain
+    if seen.own_permissions {
+        return Some(true);
+    }
+    match db.graph_chain(conn.library, &seen.id).await {
+        Ok(chain)
+            if chain
                 .iter()
-                .any(|item| !item.is_root && item.own_permissions),
-        ),
+                .any(|item| !item.is_root && item.own_permissions) =>
+        {
+            return Some(true);
+        }
+        Ok(_) => {}
         Err(e) => {
             eprintln!("sharecraft-server: cannot read where a SharePoint item is: {e}");
-            None
+            return None;
         }
+    }
+    let mut steps: HashSet<String> = HashSet::new();
+    let mut at = seen.parent_id.clone();
+    loop {
+        let Some(id) = at else {
+            return Some(true);
+        };
+        // The connected folder: the listing hides everything when it is restricted.
+        if conn.folder.as_deref() == Some(id.as_str()) {
+            return Some(false);
+        }
+        if !steps.insert(id.clone()) || steps.len() > 500 {
+            return Some(true);
+        }
+        let item = match db.graph_item(conn.library, &id).await {
+            Ok(Some(item)) => item,
+            Ok(None) => match item_now(conn, &id).await {
+                Ok(Some((item, _))) => item,
+                Ok(None) => return Some(true),
+                Err(_) => return None,
+            },
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read where a SharePoint item is: {e}");
+                return None;
+            }
+        };
+        if item.is_root {
+            return Some(false);
+        }
+        if item.own_permissions {
+            return Some(true);
+        }
+        at = item.parent_id;
     }
 }
 
-/// The content change `row` (at `seq`) is for an item now restricted in SharePoint: it fails,
-/// for an owner to discard or save elsewhere, and `sharepoint.restricted` is recorded.
-async fn held_restricted(state: &AppState, row: &PendingWrite, seq: i64) {
-    fail(state, seq, RESTRICTED).await;
+/// The change at `seq` of `node` in `library` is for an item now restricted in SharePoint: it
+/// fails with `why`, for an owner to discard or save elsewhere, and `sharepoint.restricted` is
+/// recorded.
+async fn held_restricted(state: &AppState, library: NodeId, node: NodeId, seq: i64, why: &str) {
+    fail(state, seq, why).await;
     eprintln!(
-        "sharecraft-server: a change of a file with its own permissions in SharePoint was not \
-         written"
+        "sharecraft-server: a change of an item with its own permissions in SharePoint was not \
+         sent"
     );
     state.events().emit(NewEvent {
         kind: "sharepoint.restricted",
         actor: None,
         subject: None,
-        document: Some(collab_core::ids::DocId(row.node.0)),
-        node: Some(row.library),
-        detail: serde_json::json!({ "node": row.node.0.to_string() }),
+        document: Some(collab_core::ids::DocId(node.0)),
+        node: Some(library),
+        detail: serde_json::json!({ "node": node.0.to_string() }),
     });
 }
 
@@ -1177,7 +1607,7 @@ async fn send_folder(
             return Step::Untouched;
         }
     };
-    let parent = match parent_id(state, conn, node.parent).await {
+    let mut parent = match parent_id(state, conn, node.parent).await {
         Ok(Some(parent)) => parent,
         // Its folder's create is queued before it: it waits for it.
         Ok(None) if folder_coming(state, conn.library, node.parent, seq).await => {
@@ -1192,7 +1622,9 @@ async fn send_folder(
         }
         Err(error) => return op_failed(state, conn, seq, None, &error, now).await,
     };
-    for n in 1..=LAST_NUMBER {
+    let mut remade = false;
+    let mut n = 1;
+    while n <= LAST_NUMBER {
         let name = crate::sharepoint_write::nth_name(&node.name, true, n);
         match conn.graph.create_folder(&conn.drive, &parent, &name).await {
             Ok(item) => {
@@ -1219,8 +1651,22 @@ async fn send_folder(
                 }
             }
             Err(GraphError::NameTaken) => {}
+            // Its folder is gone in SharePoint: it is made again to hold this one (once).
+            Err(GraphError::NotFound) if !remade => {
+                remade = true;
+                match remake_folders(state, conn, node.parent, entry.by).await {
+                    Ok(Some(made)) => parent = made,
+                    Ok(None) => {
+                        defer_op(state, seq, now + time::Duration::seconds(HELD_SECONDS)).await;
+                        return Step::Untouched;
+                    }
+                    Err(error) => return op_failed(state, conn, seq, None, &error, now).await,
+                }
+                continue;
+            }
             Err(error) => return op_failed(state, conn, seq, None, &error, now).await,
         }
+        n += 1;
     }
     fail(state, seq, ALL_NAMES_TAKEN).await;
     Step::Acted
@@ -1298,6 +1744,35 @@ async fn send_rename(
         return finish(state, seq).await;
     }
     let folder = node.kind == records::NodeKind::Folder;
+    // As SharePoint has it now: gone there, the rename is dropped; restricted, it is held.
+    let Some(show) = shows_restricted(state, conn.library).await else {
+        return Step::Untouched;
+    };
+    let seen = match item_now(conn, &remote).await {
+        Ok(found) => found.map(|(item, _)| item),
+        Err(error) => return op_failed(state, conn, seq, Some(&remote), &error, now).await,
+    };
+    match decide(&entry.what, seen.as_ref(), show) {
+        Before::Hold(why) => {
+            held_restricted(state, conn.library, entry.node, seq, &why).await;
+            return Step::Acted;
+        }
+        Before::Drop(_) | Before::Recreate => {
+            rename_dropped(state, entry.node, folder);
+            return finish(state, seq).await;
+        }
+        Before::Send { .. } => {}
+    }
+    if let Some(seen) = &seen {
+        match restricted_above(state, conn, seen).await {
+            Some(false) => {}
+            Some(true) => {
+                held_restricted(state, conn.library, entry.node, seq, RESTRICTED).await;
+                return Step::Acted;
+            }
+            None => return Step::Untouched,
+        }
+    }
     let base = name.map_or_else(|| node.name.clone(), str::to_owned);
     for n in 1..=LAST_NUMBER {
         let tried = (n > 1).then(|| crate::sharepoint_write::nth_name(&base, folder, n));
@@ -1321,18 +1796,9 @@ async fn send_rename(
                 return finish(state, seq).await;
             }
             Err(GraphError::NameTaken) => {}
+            // Deleted there since it was read.
             Err(GraphError::NotFound) => {
-                eprintln!(
-                    "sharecraft-server: a rename of an item SharePoint no longer has was dropped"
-                );
-                state.events().emit(NewEvent {
-                    kind: "sharepoint.rename_dropped",
-                    actor: None,
-                    subject: None,
-                    document: None,
-                    node: Some(conn.library),
-                    detail: serde_json::json!({ "node": entry.node.0.to_string() }),
-                });
+                rename_dropped(state, entry.node, folder);
                 return finish(state, seq).await;
             }
             Err(error) => return op_failed(state, conn, seq, Some(&remote), &error, now).await,
@@ -1340,6 +1806,20 @@ async fn send_rename(
     }
     fail(state, seq, ALL_NAMES_TAKEN).await;
     Step::Acted
+}
+
+/// Logs and records [`RENAME_DROPPED`] on `node` (a folder when `folder`): its rename or move
+/// was not sent, because SharePoint no longer has the item. Nothing is made again for a rename.
+fn rename_dropped(state: &AppState, node: NodeId, folder: bool) {
+    eprintln!("sharecraft-server: a rename of an item SharePoint no longer has was dropped");
+    state.events().emit(NewEvent {
+        kind: RENAME_DROPPED,
+        actor: None,
+        subject: None,
+        document: (!folder).then_some(collab_core::ids::DocId(node.0)),
+        node: Some(node),
+        detail: serde_json::json!({ "node": node.0.to_string() }),
+    });
 }
 
 /// Deletes the item of `entry` in SharePoint, into its recycle bin; one already gone is done.
@@ -1359,6 +1839,16 @@ async fn send_delete(
             return Step::Untouched;
         }
     };
+    // As SharePoint has it now: an edit made there beats this delete; a restricted item is
+    // never deleted. Judged before the claim, so a restore that drops it is not taken for one
+    // being sent.
+    if let Some(remote) = &remote {
+        match judge_delete(state, conn, entry, remote).await {
+            Ok(None) => {}
+            Ok(Some(step)) => return step,
+            Err(error) => return op_failed(state, conn, seq, Some(remote), &error, now).await,
+        }
+    }
     // Claimed while it is sent: a restore made meanwhile takes it as sent (see
     // [`delete_in_flight`]). One withdrawn before the claim is not sent.
     let Some(_claim) = claim_delete(state, conn.library, seq).await else {
@@ -1375,6 +1865,159 @@ async fn send_delete(
         eprintln!("sharecraft-server: cannot forget a purged item: {e}");
     }
     step
+}
+
+/// What the queued delete `entry` of the SharePoint item `remote` comes to before it is sent, by
+/// [`decide`] on the item as Graph has it now: `None` to send it; held when the item now has
+/// permissions of its own (or a folder above it has); dropped, the item restored here, when the
+/// file was changed there since it was deleted here (not by ShareCraft's own write), or for a
+/// folder, when any file below it was.
+async fn judge_delete(
+    state: &AppState,
+    conn: &Connection,
+    entry: &QueueEntry,
+    remote: &str,
+) -> Result<Option<Step>, GraphError> {
+    let Some(show) = shows_restricted(state, conn.library).await else {
+        return Ok(Some(Step::Untouched));
+    };
+    let seen = item_now(conn, remote).await?.map(|(item, _)| item);
+    let edited = match decide(&entry.what, seen.as_ref(), show) {
+        Before::Hold(why) => {
+            held_restricted(state, conn.library, entry.node, entry.seq, &why).await;
+            return Ok(Some(Step::Acted));
+        }
+        Before::Drop(_) => match &seen {
+            Some(seen) => !known_version(state, entry.node, seen).await,
+            None => false,
+        },
+        Before::Send { .. } | Before::Recreate => false,
+    };
+    let Some(seen) = seen else {
+        return Ok(None);
+    };
+    match restricted_above(state, conn, &seen).await {
+        Some(false) => {}
+        Some(true) => {
+            held_restricted(state, conn.library, entry.node, entry.seq, RESTRICTED).await;
+            return Ok(Some(Step::Acted));
+        }
+        None => return Ok(Some(Step::Untouched)),
+    }
+    let edited = edited
+        || (seen.kind == GraphKind::Folder && changed_below(state, conn, entry.node).await?);
+    if !edited {
+        return Ok(None);
+    }
+    Ok(Some(drop_delete(state, conn, entry).await))
+}
+
+/// Whether a file deleted here with the folder `folder` changed in SharePoint since: its tag
+/// there is not the one it had when it was deleted, and is not ShareCraft's own write.
+async fn changed_below(
+    state: &AppState,
+    conn: &Connection,
+    folder: NodeId,
+) -> Result<bool, GraphError> {
+    let db = state.db();
+    let members = match db.binned_with(folder).await {
+        Ok(members) => members,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read what was deleted with a folder: {e}");
+            return Ok(false);
+        }
+    };
+    for member in members.into_iter().filter(|member| *member != folder) {
+        let Ok(Some(row)) = db.source_item_of(member).await else {
+            continue;
+        };
+        let (Some(remote), Some(tag)) = (row.remote_id, row.blob_sha) else {
+            continue;
+        };
+        if let Some((item, _)) = item_now(conn, &remote).await?
+            && item.kind == GraphKind::File
+            && graph_tag(&item) != tag
+            && !known_version(state, member, &item).await
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The queued delete `entry` is dropped, because SharePoint changed what it would delete (an
+/// edit beats a delete): the item is restored from ShareCraft's bin (as the person who deleted
+/// it, else as the one who connected the library), and the listing then brings SharePoint's
+/// version. Records [`DELETE_DROPPED`] on it. When it cannot be restored, the delete fails for a
+/// person to look at; nothing is deleted in SharePoint.
+async fn drop_delete(state: &AppState, conn: &Connection, entry: &QueueEntry) -> Step {
+    let db = state.db();
+    let mut actors = Vec::new();
+    if let Ok(Some(user)) = db.user(entry.by).await {
+        actors.push(user);
+    }
+    if let Ok(Some((config, _))) = db.source_of(conn.library).await
+        && let Ok(Some(user)) = db.user(config.connected_by).await
+    {
+        actors.push(user);
+    }
+    let mut restored = None;
+    for actor in actors.iter().filter(|user| !user.disabled) {
+        match crate::sharepoint_write::restore(state, actor, entry.node).await {
+            Ok(done) => {
+                restored = Some(done);
+                break;
+            }
+            Err(e) => eprintln!(
+                "sharecraft-server: an item whose delete was dropped could not be restored: {e:?}"
+            ),
+        }
+    }
+    let Some(restored) = restored else {
+        fail(state, entry.seq, NOT_RESTORED).await;
+        return Step::Acted;
+    };
+    // Back under its own name, SharePoint still has it where it is: nothing to send for it.
+    if restored.renamed.is_none() {
+        match db.sharepoint_queue(conn.library).await {
+            Ok(queue) => {
+                let renames: Vec<i64> = queue
+                    .iter()
+                    .filter(|e| {
+                        e.node == entry.node
+                            && matches!(
+                                e.what,
+                                Queued::Op {
+                                    kind: OpKind::Rename,
+                                    ..
+                                }
+                            )
+                    })
+                    .map(|e| e.seq)
+                    .collect();
+                if let Err(e) = db.drop_entries(&renames).await {
+                    eprintln!("sharecraft-server: a restored item's rename stays queued: {e}");
+                }
+            }
+            Err(e) => eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}"),
+        }
+    }
+    let document = match db.node(entry.node).await {
+        Ok(Some(node)) if node.kind == records::NodeKind::Document => {
+            Some(collab_core::ids::DocId(entry.node.0))
+        }
+        _ => None,
+    };
+    eprintln!("sharecraft-server: a delete of an item SharePoint changed meanwhile was dropped");
+    state.events().emit(NewEvent {
+        kind: DELETE_DROPPED,
+        actor: None,
+        subject: None,
+        document,
+        node: Some(entry.node),
+        detail: serde_json::json!({ "library": conn.library.0.to_string() }),
+    });
+    Step::Acted
 }
 
 /// What a refused or failed send of the structure change at `seq` (of the item `remote` in
@@ -1558,7 +2201,8 @@ async fn failed(
             .await;
             Step::Acted
         }
-        // Only a write based on a tag is refused so, and none is here: tried again later.
+        // Only a write based on a tag is refused so; one changed twice while it was sent (see
+        // `send_to_item`) is tried again later.
         Disposition::Conflict => {
             defer(state, row, now + time::Duration::seconds(RETRY_SECONDS)).await;
             Step::Untouched
@@ -2162,6 +2806,134 @@ mod tests {
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
         assert_eq!(runnable(&queue, &ancestors, now), [1, 8, 13]);
         assert_eq!(below_of(&ancestors), below);
+    }
+
+    fn seen(tag_bytes: &str) -> GraphItem {
+        GraphItem {
+            id: "01ITEM".to_owned(),
+            parent_id: Some("01ROOT".to_owned()),
+            name: "a.txt".to_owned(),
+            kind: GraphKind::File,
+            size: 5,
+            etag: Some("\"{01ITEM},3\"".to_owned()),
+            quick_xor: Some(tag_bytes.to_owned()),
+            mtime_ns: Some(1),
+            is_root: false,
+            deleted: false,
+            own_permissions: false,
+            flagged: false,
+            checked_out_by: None,
+            modified_by: None,
+            web_url: None,
+        }
+    }
+
+    fn with_base(mut entry: QueueEntry, base: Option<&str>) -> Queued {
+        match &mut entry.what {
+            Queued::Content(write) => write.base_tag = base.map(str::to_owned),
+            Queued::Op { base_tag, .. } => *base_tag = base.map(str::to_owned),
+        }
+        entry.what
+    }
+
+    #[test]
+    fn decide_table() {
+        let etag = Some("\"{01ITEM},3\"".to_owned());
+        let same = seen("HASH");
+        let tag = graph_tag(&same);
+        let content = with_base(content(1, 2, PendingState::Ready), Some(&tag));
+        // Content, same tag: sent on its tag.
+        assert_eq!(
+            decide(&content, Some(&same), false),
+            Before::Send {
+                if_match: etag.clone(),
+                cover: false
+            }
+        );
+        // Content, edited there: sent on its new tag, after the covered version is kept.
+        let edited = seen("OTHER");
+        assert_eq!(
+            decide(&content, Some(&edited), false),
+            Before::Send {
+                if_match: etag.clone(),
+                cover: true
+            }
+        );
+        // Content, renamed or moved there: sent by id, nothing to cover.
+        let mut moved = seen("HASH");
+        moved.name = "b.txt".to_owned();
+        moved.parent_id = Some("01ELSEWHERE".to_owned());
+        assert_eq!(
+            decide(&content, Some(&moved), false),
+            Before::Send {
+                if_match: etag.clone(),
+                cover: false
+            }
+        );
+        // Content, gone: made again.
+        assert_eq!(decide(&content, None, false), Before::Recreate);
+        let mut deleted = seen("HASH");
+        deleted.deleted = true;
+        assert_eq!(decide(&content, Some(&deleted), false), Before::Recreate);
+        // Content, given its own permissions and so hidden: held as failed.
+        let mut restricted = seen("HASH");
+        restricted.own_permissions = true;
+        assert_eq!(
+            decide(&content, Some(&restricted), false),
+            Before::Hold(RESTRICTED.to_owned())
+        );
+        // ... unless the library shows restricted items.
+        assert!(matches!(
+            decide(&content, Some(&restricted), true),
+            Before::Send { .. }
+        ));
+        // Delete, edited there: dropped.
+        let delete = with_base(op(3, 2, OpKind::Delete, EntryState::Ready), Some(&tag));
+        assert_eq!(
+            decide(&delete, Some(&edited), false),
+            Before::Drop(DELETE_DROPPED)
+        );
+        assert_eq!(
+            decide(&delete, Some(&same), false),
+            Before::Send {
+                if_match: None,
+                cover: false
+            }
+        );
+        // A folder's delete has no tag of its own: the files below are looked at by the worker.
+        let folder_delete = with_base(op(4, 3, OpKind::Delete, EntryState::Ready), None);
+        let mut folder = seen("HASH");
+        folder.kind = GraphKind::Folder;
+        folder.quick_xor = None;
+        assert!(matches!(
+            decide(&folder_delete, Some(&folder), false),
+            Before::Send { .. }
+        ));
+        // Deleted on both sides: nothing to drop, the delete is done.
+        assert!(matches!(decide(&delete, None, false), Before::Send { .. }));
+        assert_eq!(
+            decide(&delete, Some(&restricted), false),
+            Before::Hold(RESTRICTED.to_owned())
+        );
+        // Rename, renamed or moved there: ours on top, on no tag.
+        let rename = with_base(op(5, 2, OpKind::Rename, EntryState::Ready), None);
+        assert_eq!(
+            decide(&rename, Some(&moved), false),
+            Before::Send {
+                if_match: None,
+                cover: false
+            }
+        );
+        // Rename, gone: dropped.
+        assert_eq!(decide(&rename, None, false), Before::Drop(RENAME_DROPPED));
+        assert_eq!(
+            decide(&rename, Some(&restricted), false),
+            Before::Hold(RESTRICTED.to_owned())
+        );
+        // A new file or folder in a folder that is gone: the folder is made again (the entry
+        // has no item of its own yet).
+        let new_folder = with_base(op(6, 7, OpKind::Folder, EntryState::Ready), None);
+        assert_eq!(decide(&new_folder, None, false), Before::Recreate);
     }
 
     #[test]

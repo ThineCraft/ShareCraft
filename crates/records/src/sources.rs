@@ -1838,6 +1838,12 @@ impl Db {
         let archived = tag_unavailable(&tag, e.size);
         let revision = new_external_revision();
         let mut tx = self.pool().begin().await?;
+        // ShareCraft's own write, listed with another tag than SharePoint answered it with, is
+        // not a change: the item takes the listed tag and keeps what it holds.
+        if e.remote_id.is_some() {
+            crate::sharepoint_queue::retag_own_echo(&mut tx, e.node, &tag, e.size, e.mtime_ns)
+                .await?;
+        }
         // A read-and-write SharePoint library keeps the bytes it holds of an item the sync is
         // about to change as a version of it (as `upsert_source_items` does).
         crate::sharepoint_queue::record_replaced_by_items(
@@ -2110,9 +2116,17 @@ impl Db {
         let modified = OffsetDateTime::from_unix_timestamp_nanos(i128::from(mtime_ns))
             .map_err(DbError::new)?;
         let mut tx = self.pool().begin().await?;
-        // The bytes a read-and-write SharePoint library held for the old tag are kept as a
-        // version before the update forgets them, in the same transaction.
         if old_tag != new_tag {
+            // ShareCraft's own write, seen with another tag than SharePoint answered it with,
+            // is not a change: the item takes the tag and keeps what it holds.
+            if crate::sharepoint_queue::retag_own_echo(&mut tx, node, new_tag, size, mtime_ns)
+                .await?
+            {
+                tx.commit().await?;
+                return Ok(true);
+            }
+            // The bytes a read-and-write SharePoint library held for the old tag are kept as a
+            // version before the update forgets them, in the same transaction.
             crate::sharepoint_queue::record_replaced(&mut tx, node, old_tag).await?;
         }
         let done = sqlx::query(

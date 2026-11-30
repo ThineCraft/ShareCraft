@@ -442,6 +442,38 @@ async fn pin_recorded(conn: &mut PgConnection, revisions: &[String]) -> Result<(
     Ok(())
 }
 
+/// ShareCraft's own write echoed back (design section 7, "Echo"): when SharePoint now shows the
+/// item of `node` as `new_tag`, a file of `size` bytes last modified at `mtime_ns`, and that is
+/// the size and modified time of a `sent` version whose bytes the item holds now, the change is
+/// ShareCraft's own write (SharePoint answered it with another tag than it lists, as when it
+/// rewrites an Office file): the item takes `new_tag` and keeps its content and revision, so
+/// nothing is fetched again and nothing is kept as `replaced`. Whether it was such an echo. The
+/// caller's transaction carries it.
+pub(crate) async fn retag_own_echo(
+    conn: &mut PgConnection,
+    node: NodeId,
+    new_tag: &str,
+    size: u64,
+    mtime_ns: i64,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "update source_items i set blob_sha = $2 \
+         where i.node_id = $1 and i.blob_sha is distinct from $2 \
+           and i.content_sha256 is not null \
+           and exists (select 1 from sharepoint_versions v \
+                       where v.node_id = i.node_id and v.reason = 'sent' \
+                         and v.sha256 = i.content_sha256 and v.size = $3 \
+                         and v.modified_ns = $4)",
+    )
+    .bind(node.0)
+    .bind(new_tag)
+    .bind(column(size))
+    .bind(mtime_ns)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Before the item of `node` moves off `old_tag`: when its library is read and write and the
 /// item holds bytes for that tag, records them as a `replaced` version (the old size, and the
 /// old modification time as `modified_ns`), pinned in the cache. The caller's transaction

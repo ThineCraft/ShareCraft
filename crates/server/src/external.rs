@@ -869,6 +869,32 @@ async fn materialise_graph(
     }
 }
 
+/// Downloads the bytes of `seen`, the SharePoint item of the file `node` as Graph answered it
+/// just now, from `url` (the address that answer gave) into the content store, as a read does:
+/// in its turn with the other reads, and checked against `seen`'s size and QuickXorHash. The
+/// stored content, held; nothing is recorded on the item. For the version the queue worker keeps
+/// before it writes over it (`sharepoint_hold::keep_covered`).
+pub(crate) async fn download_seen(
+    state: &AppState,
+    graph: &Graph,
+    node: NodeId,
+    seen: &records::GraphItem,
+    url: &crate::graph::DownloadUrl,
+) -> Result<Held, ExternalError> {
+    let mut item = current_item(state, node).await?;
+    item.tag = graph_tag(seen);
+    item.size = seen.size;
+    let permit = state
+        .shares()
+        .read_turn()
+        .await
+        .ok_or(ExternalError::Busy)?;
+    let mut stale = false;
+    let held = download_checked(state, graph, &item, url, &mut stale).await;
+    drop(permit);
+    held
+}
+
 /// Downloads `item` from `url` into the content store, checked against the size and the
 /// QuickXorHash its tag names. A stream that breaks is started again, three tries in all.
 /// Bytes that do not check out are removed again and the answer is `Failed`.

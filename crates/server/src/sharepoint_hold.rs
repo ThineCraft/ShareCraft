@@ -13,12 +13,15 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use collab_core::ids::NodeId;
+use collab_core::ids::{DocId, NodeId};
+use records::{GraphItem, NewEvent, NewVersion, VersionReason};
+use time::OffsetDateTime;
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::AppState;
-use crate::external::{ExternalError, materialise};
+use crate::external::{ExternalError, download_seen, materialise};
+use crate::graph::{DownloadUrl, Graph};
 
 /// How long the holder waits for a wake before it looks again.
 const HOLD_EVERY: Duration = Duration::from_secs(60);
@@ -144,6 +147,62 @@ async fn hold_library(state: &AppState, library: NodeId) -> usize {
             return fetched;
         }
     }
+}
+
+/// Before ShareCraft writes over a file SharePoint changed meanwhile (design section 7): fetches
+/// the version it covers, `seen` (the item as Graph answered just now, with `url` its download
+/// address), into the content store and keeps it as a `covered` version of `node`, marked
+/// covered, pinned and held like any other kept version. Records `sharepoint.covered` on the
+/// file. The write must wait when this fails: nothing SharePoint holds is written over unkept.
+///
+/// # Errors
+/// As a read of the file: `Offline`, `Busy`, `Failed` (the bytes did not check out, or could
+/// not be recorded), and so on.
+pub(crate) async fn keep_covered(
+    state: &AppState,
+    graph: &Graph,
+    library: NodeId,
+    node: NodeId,
+    seen: &GraphItem,
+    url: &DownloadUrl,
+) -> Result<(), ExternalError> {
+    if seen.flagged {
+        return Err(ExternalError::Flagged);
+    }
+    let held = download_seen(state, graph, node, seen, url).await?;
+    let version = NewVersion {
+        library,
+        node,
+        graph_version: None,
+        label: None,
+        size: seen.size,
+        modified_ns: seen.mtime_ns,
+        modified_by: seen.modified_by.as_deref(),
+        by_user: None,
+        blob: Some(held.blob()),
+        reason: VersionReason::Covered,
+        covered: true,
+        now: OffsetDateTime::now_utc(),
+    };
+    let recorded = state.db().record_version(&version).await;
+    drop(held);
+    if let Err(e) = recorded {
+        eprintln!("sharecraft-server: a covered SharePoint version could not be kept: {e}");
+        return Err(ExternalError::Failed);
+    }
+    eprintln!("sharecraft-server: a SharePoint version was kept before ShareCraft wrote over it");
+    state.events().emit(NewEvent {
+        kind: "sharepoint.covered",
+        actor: None,
+        subject: None,
+        document: Some(DocId(node.0)),
+        node: Some(node),
+        detail: serde_json::json!({
+            "library": library.0.to_string(),
+            "size": seen.size,
+        }),
+    });
+    Ok(())
 }
 
 /// Reads one file into the cache, as an open would.
