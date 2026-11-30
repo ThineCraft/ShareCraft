@@ -12,7 +12,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
 use axum::http::header::HOST;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -1818,6 +1819,12 @@ pub(crate) async fn retry_write(
     Ok(StatusCode::ACCEPTED.into_response())
 }
 
+/// The query of a Discard: how many dependent changes the person agreed to discard with it.
+#[derive(Deserialize)]
+pub(crate) struct DiscardQuery {
+    dependents: Option<u64>,
+}
+
 /// `DELETE /api/libraries/{id}/source/writes/{node}`: Discard of a change to the library's
 /// store that was accepted and not yet written, for the change's author and the library's
 /// owners. A file the store has shows the store's content again; a new file is deleted. A
@@ -1826,16 +1833,22 @@ pub(crate) async fn retry_write(
 /// [`crate::source_write::discard_write`]). `204`; `404` and `403` as for Retry; `409
 /// source_busy` while a listing or a structure change holds the library for more than ten
 /// seconds. Recorded as `source.write_discarded`.
+///
+/// In a SharePoint library the change goes with every queued change that depends on it, each
+/// undone here too: with any, `?dependents=<count>` must give their count, else `409
+/// discard_has_dependents {count}` and nothing changes.
 pub(crate) async fn discard_write(
     State(state): State<AppState>,
     signed: Signed,
     Path((id, node)): Path<(String, String)>,
+    query: Result<Query<DiscardQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let library = node_id(&id)?;
     let node = node_id(&node)?;
+    let confirmed = super::content::query_of(query)?.dependents;
     let actor = signed.session.user;
     to_completion(async move {
-        crate::source_write::discard_write(&state, &actor, library, node).await?;
+        crate::source_write::discard_write(&state, &actor, library, node, confirmed).await?;
         Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await

@@ -356,6 +356,108 @@ pub(crate) async fn rename_or_move(
     Ok(unchanged)
 }
 
+/// Puts `node` of `library` back under `name` in `parent` (each `None`: as it is now), in
+/// ShareCraft only, as the discard of its queued rename or move does: its tracking rows and the
+/// paths of the changes waiting below it follow, and nothing is queued. An item no longer live
+/// is left. The name, taken meanwhile there by another item, becomes `name (2)` and on up to
+/// `(20)`.
+///
+/// # Errors
+/// As [`tree::apply`] judges the rename and the move for `actor`; `409 name_taken` when all
+/// twenty names are taken.
+pub(crate) async fn put_back(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    node: NodeId,
+    name: Option<&str>,
+    parent: Option<NodeId>,
+) -> Result<(), ApiError> {
+    let db = state.db();
+    let Some(item) = db.node(node).await.map_err(unavailable)? else {
+        return Ok(());
+    };
+    let Some(current) = item.parent.filter(|_| !item.deleted) else {
+        return Ok(());
+    };
+    let destination = parent.unwrap_or(current);
+    let wanted = name.unwrap_or(&item.name);
+    if wanted == item.name && destination == current {
+        return Ok(());
+    }
+    let folder = item.kind == NodeKind::Folder;
+    let mut free = None;
+    for n in 1..=LAST_NUMBER {
+        let tried = nth_name(wanted, folder, n);
+        if tried == item.name && destination == current {
+            return Ok(());
+        }
+        if db
+            .name_free(destination, &tried, Some(node))
+            .await
+            .map_err(unavailable)?
+        {
+            free = Some(tried);
+            break;
+        }
+    }
+    let new_name = free.ok_or(AccessError::NameTaken)?;
+    renamed_in_tree(state, actor, &item, &new_name, destination).await?;
+    let from = match db.source_item_of(node).await.map_err(unavailable)? {
+        Some(row) => Some(row.repository_path),
+        None => db
+            .pending_write(node)
+            .await
+            .map_err(unavailable)?
+            .map(|w| w.path),
+    };
+    if let (Some(from), Some((repo, _))) = (from, folder_paths(db, library, destination).await?) {
+        move_rows(db, library, &from, &join(&repo, &new_name), folder).await;
+    }
+    if item.kind == NodeKind::Document && new_name != item.name {
+        crate::api::nodes::after_rename(state, DocId(node.0)).await;
+    }
+    Ok(())
+}
+
+/// Removes the folder `folder`, made in ShareCraft and never in SharePoint, as the discard of
+/// its queued create does: to ShareCraft's bin, and purged at once with its tracking row when
+/// nothing is left in it (anything still inside stays in the bin with it, to be restored).
+///
+/// # Errors
+/// As [`tree::apply`] judges a delete for `actor`.
+pub(crate) async fn take_back_folder(
+    state: &AppState,
+    actor: &User,
+    folder: NodeId,
+) -> Result<(), ApiError> {
+    let db = state.db();
+    let live = db
+        .node(folder)
+        .await
+        .map_err(unavailable)?
+        .is_some_and(|node| !node.deleted);
+    if !live {
+        return Ok(());
+    }
+    let empty = db
+        .live_children(folder)
+        .await
+        .map_err(unavailable)?
+        .is_empty();
+    crate::api::nodes::delete_one(state, actor, folder).await?;
+    if empty {
+        if let Err(e) = tree::purge_now(state, folder).await {
+            eprintln!("sharecraft-server: a discarded SharePoint folder was not purged: {e}");
+            return Ok(());
+        }
+        if let Err(e) = db.forget_purged_item(folder).await {
+            eprintln!("sharecraft-server: the tracking of a discarded folder stays: {e}");
+        }
+    }
+    Ok(())
+}
+
 /// The tree's half of a rename or move: the rename, then the move. A move refused after the
 /// rename takes the rename back. The open files below a moved node are re-checked.
 async fn renamed_in_tree(

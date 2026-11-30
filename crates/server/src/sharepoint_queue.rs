@@ -32,10 +32,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use collab_core::ids::NodeId;
+use collab_core::ids::{NodeId, UserId};
 use records::{
     AwayReason, COALESCE, EntryState, GraphKind, NewEvent, NewVersion, OpKind, PendingState,
-    PendingWrite, QueueEntry, Queued, ScanState, VersionReason, graph_tag,
+    PendingWrite, QueueEntry, Queued, ScanState, User, VersionReason, graph_tag,
 };
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt as _;
@@ -43,6 +43,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::api::ApiError;
 use crate::graph::{Graph, GraphError, SERVER_TROUBLE, StrictSetting, Target, UploadBody, Written};
 use crate::quickxor::QuickXor;
 use crate::sharepoint_switch::strict_sentence;
@@ -182,6 +183,10 @@ const SCAN_TOO_LARGE: &str =
     "The file is too large for the malware scanner, so it is not sent to SharePoint.";
 const LOCKED: &str = "The file is checked out or locked in SharePoint. It is sent when it is free.";
 const NAME_TAKEN: &str = "A file with this name is already in SharePoint. It is sent again later.";
+/// Why a change of a file given permissions of its own in SharePoint (and so hidden) failed.
+pub(crate) const RESTRICTED: &str = "This file now has its own permissions in SharePoint, so \
+                                     ShareCraft did not write to it. An owner can discard the \
+                                     change or save it elsewhere.";
 /// What the library page adds to a strict setting's own sentence when one stopped the queue.
 pub(crate) const STRICT_WAY_OUT: &str = "Turn the setting off in SharePoint, or discard the \
                                          waiting changes and switch the library back to \
@@ -400,13 +405,16 @@ pub fn runnable(
         .map(|entry| entry.node)
         .collect();
     let none = Vec::new();
+    // What a failed or waiting entry holds back, and what that holds back in turn: such an
+    // entry is held, and a held structure change does not keep later ones waiting.
+    let held = held_back(&sorted, stuck, |node, folder| {
+        ancestors
+            .get(&node)
+            .is_some_and(|above| above.contains(&folder))
+    });
     // What the entries before the one looked at hold back.
     let mut earlier_nodes: HashSet<NodeId> = HashSet::new();
     let mut earlier_folders: HashSet<NodeId> = HashSet::new();
-    // What a failed or waiting entry holds back, and what that holds back in turn: such an
-    // entry is held, and a held structure change does not keep later ones waiting.
-    let mut held_nodes: HashSet<NodeId> = HashSet::new();
-    let mut held_folders: HashSet<NodeId> = HashSet::new();
     let mut ready_op_before = false;
     let mut out = Vec::new();
     for entry in sorted {
@@ -419,14 +427,7 @@ pub fn runnable(
         if !blocked && due(entry, now) {
             out.push(entry.seq);
         }
-        let held = held_nodes.contains(&entry.node)
-            || above.iter().any(|folder| held_folders.contains(folder));
-        if held || stuck(entry) {
-            held_nodes.insert(entry.node);
-            if is_folder_op(entry) {
-                held_folders.insert(entry.node);
-            }
-        }
+        let held = held.contains(&entry.seq);
         earlier_nodes.insert(entry.node);
         if is_folder_op(entry) {
             earlier_folders.insert(entry.node);
@@ -441,6 +442,74 @@ pub fn runnable(
         }
     }
     out
+}
+
+/// The one notion of "depends on", for [`runnable`] and [`dependents`]: the places of the
+/// entries of `sorted` (in queue order) held back by an earlier entry that `starts` a hold, or
+/// by an earlier entry held in turn. An entry holds back the later entries of its own item and,
+/// when it makes a folder, the later entries of every item below that folder (`below(node,
+/// folder)`), transitively.
+fn held_back(
+    sorted: &[&QueueEntry],
+    starts: impl Fn(&QueueEntry) -> bool,
+    below: impl Fn(NodeId, NodeId) -> bool,
+) -> HashSet<i64> {
+    let mut held_nodes: HashSet<NodeId> = HashSet::new();
+    let mut held_folders: HashSet<NodeId> = HashSet::new();
+    let mut out = HashSet::new();
+    for entry in sorted {
+        let held = held_nodes.contains(&entry.node)
+            || held_folders.iter().any(|folder| below(entry.node, *folder));
+        if held {
+            out.insert(entry.seq);
+        }
+        if held || starts(entry) {
+            held_nodes.insert(entry.node);
+            if is_folder_op(entry) {
+                held_folders.insert(entry.node);
+            }
+        }
+    }
+    out
+}
+
+/// The places (`seq`, in order) of the entries of `queue` that depend on the entry at `failed`:
+/// the later entries of the same item and, when it makes a folder, every later entry of an item
+/// below that folder (`below` gives, for each folder, the items below it), transitively. The
+/// same rule by which [`runnable`] holds them back while it is failed or waiting.
+#[must_use]
+pub(crate) fn dependents(
+    queue: &[QueueEntry],
+    failed: i64,
+    below: &HashMap<NodeId, HashSet<NodeId>>,
+) -> Vec<i64> {
+    let mut sorted: Vec<&QueueEntry> = queue.iter().collect();
+    sorted.sort_by_key(|entry| entry.seq);
+    let held = held_back(
+        &sorted,
+        |entry| entry.seq == failed,
+        |node, folder| {
+            below
+                .get(&folder)
+                .is_some_and(|inside| inside.contains(&node))
+        },
+    );
+    sorted
+        .iter()
+        .map(|entry| entry.seq)
+        .filter(|seq| held.contains(seq))
+        .collect()
+}
+
+/// For each folder of `ancestors` (the folders above each node), the nodes below it.
+fn below_of(ancestors: &HashMap<NodeId, Vec<NodeId>>) -> HashMap<NodeId, HashSet<NodeId>> {
+    let mut below: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
+    for (node, above) in ancestors {
+        for folder in above {
+            below.entry(*folder).or_default().insert(*node);
+        }
+    }
+    below
 }
 
 /// What to make of a file found at the name a new file was sent to, when SharePoint answered
@@ -790,6 +859,15 @@ async fn send_row(
         }
     };
     if let Some(id) = remote {
+        // Never written to an item ShareCraft may not show (design section 7, last row).
+        match restricted(state, row.library, &id).await {
+            Some(false) => {}
+            Some(true) => {
+                held_restricted(state, row, seq).await;
+                return Step::Acted;
+            }
+            None => return Step::Untouched,
+        }
         return match conn
             .graph
             .put_content(&conn.drive, Target::Item(&id), body, None)
@@ -831,6 +909,52 @@ async fn send_row(
         }
         Err(error) => failed(state, conn, row, seq, None, &error, now).await,
     }
+}
+
+/// Whether the item `remote` of `library` is hidden as restricted, by the library's last
+/// listing: it, or a folder above it, has permissions of its own in SharePoint, and the library
+/// does not show restricted items. `None` when that cannot be read now.
+async fn restricted(state: &AppState, library: NodeId, remote: &str) -> Option<bool> {
+    let db = state.db();
+    let shown = match db.graph_state(library).await {
+        Ok(found) => found.is_some_and(|graph| graph.show_restricted),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a SharePoint library's settings: {e}");
+            return None;
+        }
+    };
+    if shown {
+        return Some(false);
+    }
+    match db.graph_chain(library, remote).await {
+        Ok(chain) => Some(
+            chain
+                .iter()
+                .any(|item| !item.is_root && item.own_permissions),
+        ),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read where a SharePoint item is: {e}");
+            None
+        }
+    }
+}
+
+/// The content change `row` (at `seq`) is for an item now restricted in SharePoint: it fails,
+/// for an owner to discard or save elsewhere, and `sharepoint.restricted` is recorded.
+async fn held_restricted(state: &AppState, row: &PendingWrite, seq: i64) {
+    fail(state, seq, RESTRICTED).await;
+    eprintln!(
+        "sharecraft-server: a change of a file with its own permissions in SharePoint was not \
+         written"
+    );
+    state.events().emit(NewEvent {
+        kind: "sharepoint.restricted",
+        actor: None,
+        subject: None,
+        document: Some(collab_core::ids::DocId(row.node.0)),
+        node: Some(row.library),
+        detail: serde_json::json!({ "node": row.node.0.to_string() }),
+    });
 }
 
 /// The SharePoint id of the folder `parent`: the connected folder (or the library's top folder)
@@ -1423,6 +1547,263 @@ async fn defer(state: &AppState, row: &PendingWrite, until: OffsetDateTime) {
     }
 }
 
+// ---- a person's Retry and Discard ------------------------------------------------------------
+
+/// The entry of `node` a person's Retry or Discard is about: its first failed or waiting entry,
+/// else its first; with the whole queue of `library`. `None` when nothing of it is queued.
+async fn chosen_entry(
+    state: &AppState,
+    library: NodeId,
+    node: NodeId,
+) -> Result<Option<(Vec<QueueEntry>, QueueEntry)>, records::DbError> {
+    let queue = state.db().sharepoint_queue(library).await?;
+    let mut own = queue.iter().filter(|entry| entry.node == node);
+    let chosen = own
+        .clone()
+        .find(|entry| stuck(entry))
+        .or_else(|| own.next())
+        .cloned();
+    Ok(chosen.map(|entry| (queue, entry)))
+}
+
+/// Whether `actor` may retry or discard a change made by `by` in `library`: its author, or one
+/// who may manage access to the library (an owner).
+async fn may_resolve(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    by: UserId,
+) -> Result<bool, records::DbError> {
+    if by == actor.id {
+        return Ok(true);
+    }
+    Ok(state
+        .db()
+        .effective_access(actor.id, library)
+        .await?
+        .is_some_and(|held| held.can_manage_access()))
+}
+
+/// The queued change of `node` in `library` that `actor` may retry or discard, with the whole
+/// queue: `404` when the person cannot see the node (live, or in the bin) or nothing of it is
+/// queued; `403` unless the person made the change or is an owner of the library.
+async fn own_entry(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    node: NodeId,
+) -> Result<(Vec<QueueEntry>, QueueEntry), ApiError> {
+    let db = state.db();
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let sees = match db
+        .effective_access(actor.id, node)
+        .await
+        .map_err(unavailable)?
+    {
+        Some(_) => true,
+        // A deleted item whose delete failed is in the bin.
+        None => db
+            .access_as_if_live(actor.id, node)
+            .await
+            .map_err(unavailable)?
+            .is_some(),
+    };
+    if !sees {
+        return Err(ApiError::NotFound);
+    }
+    let (queue, entry) = chosen_entry(state, library, node)
+        .await
+        .map_err(unavailable)?
+        .ok_or(ApiError::NotFound)?;
+    if !may_resolve(state, actor, library, entry.by)
+        .await
+        .map_err(unavailable)?
+    {
+        return Err(ApiError::Forbidden);
+    }
+    Ok((queue, entry))
+}
+
+/// What the file page offers for the queued changes of `node` in `library`: whether `actor`
+/// may retry or discard them, and, when so, how many queued changes depend on the one a
+/// Discard is about. `None` when nothing of it is queued.
+pub(crate) async fn resolve_mark(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    node: NodeId,
+) -> Result<Option<(bool, Option<u64>)>, records::DbError> {
+    let Some((queue, entry)) = chosen_entry(state, library, node).await? else {
+        return Ok(None);
+    };
+    if !may_resolve(state, actor, library, entry.by).await? {
+        return Ok(Some((false, None)));
+    }
+    let below = below_of(&ancestors_of(state, library, &queue).await?);
+    let count = dependents(&queue, entry.seq, &below).len();
+    Ok(Some((true, Some(u64::try_from(count).unwrap_or(u64::MAX)))))
+}
+
+/// Retry: the queued changes of `node` in `library` are made due now (a failed one ready again,
+/// its attempts counted from 0), and the worker is woken. What depends on them was never failed:
+/// it goes once they have gone. For the change's author or an owner of the library: `404` when
+/// nothing of it is queued (or the person cannot see it), `403` for anyone else.
+pub(crate) async fn retry(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    node: NodeId,
+) -> Result<(), ApiError> {
+    own_entry(state, actor, library, node).await?;
+    let found = state
+        .db()
+        .retry_entries(library, node, OffsetDateTime::now_utc())
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    if !found {
+        return Err(ApiError::NotFound);
+    }
+    state.writes().wake();
+    Ok(())
+}
+
+/// Discard: withdraws the change of `node` in `library` (its first failed or waiting change)
+/// and every queued change that depends on it ([`dependents`]), each undone in ShareCraft, newest
+/// first: a new file's content deletes it, a changed file's content shows SharePoint's bytes
+/// again, a folder create removes the folder, a rename or move puts it back, a delete restores
+/// it from the bin. Nothing is sent to SharePoint. For the change's author or an owner of the
+/// library (`404`, `403` as for [`retry`]). With dependents, `confirmed` must be their count,
+/// else `409 discard_has_dependents {count}` and nothing changes. Records
+/// `source.write_discarded {node, count}`; answers how many changes were discarded.
+pub(crate) async fn discard(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    node: NodeId,
+    confirmed: Option<u64>,
+) -> Result<u64, ApiError> {
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let (queue, entry) = own_entry(state, actor, library, node).await?;
+    let ancestors = ancestors_of(state, library, &queue)
+        .await
+        .map_err(unavailable)?;
+    let mut seqs = dependents(&queue, entry.seq, &below_of(&ancestors));
+    let count = u64::try_from(seqs.len()).unwrap_or(u64::MAX);
+    if count > 0 && confirmed != Some(count) {
+        return Err(ApiError::DiscardHasDependents(count));
+    }
+    seqs.push(entry.seq);
+    seqs.sort_unstable_by(|a, b| b.cmp(a));
+    let by_seq: HashMap<i64, &QueueEntry> = queue.iter().map(|e| (e.seq, e)).collect();
+    let mut discarded = 0u64;
+    for seq in seqs {
+        let Some(undone) = by_seq.get(&seq) else {
+            continue;
+        };
+        undo(state, actor, library, undone).await?;
+        discarded += 1;
+    }
+    let document = state
+        .db()
+        .node(node)
+        .await
+        .map_err(unavailable)?
+        .filter(|found| found.kind == records::NodeKind::Document)
+        .map(|_| collab_core::ids::DocId(node.0));
+    state.events().emit(NewEvent {
+        kind: "source.write_discarded",
+        actor: Some(actor.id),
+        subject: None,
+        document,
+        node: Some(library),
+        detail: serde_json::json!({ "node": node.0.to_string(), "count": discarded }),
+    });
+    Ok(discarded)
+}
+
+/// Undoes the queued change `entry` of `library` in ShareCraft and withdraws it (see
+/// [`discard`]). All but a delete run under the library's source lock (`409 source_busy`); a
+/// delete's restore takes it itself.
+async fn undo(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    entry: &QueueEntry,
+) -> Result<(), ApiError> {
+    let db = state.db();
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let node = entry.node;
+    if let Queued::Op {
+        kind: OpKind::Delete,
+        ..
+    } = entry.what
+    {
+        // The restore withdraws the queued delete itself; an item no longer in the bin (it
+        // was purged) cannot come back, and its delete just goes.
+        return match crate::sharepoint_write::restore(state, actor, node).await {
+            Ok(_) | Err(ApiError::NotFound) => {
+                db.drop_entries(&[entry.seq]).await.map_err(unavailable)?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+    }
+    if let Queued::Op {
+        kind: OpKind::Folder,
+        ..
+    } = entry.what
+    {
+        // Withdrawn under the lock; the folder goes after it, as a create that could not be
+        // queued is taken back.
+        let lock = crate::source_write::lock_source(db, library).await?;
+        db.drop_entries(&[entry.seq]).await.map_err(unavailable)?;
+        drop(lock);
+        return crate::sharepoint_write::take_back_folder(state, actor, node).await;
+    }
+    let lock = crate::source_write::lock_source(db, library).await?;
+    match &entry.what {
+        Queued::Content(_) => {
+            let tracked = db
+                .source_item_of(node)
+                .await
+                .map_err(unavailable)?
+                .is_some();
+            if !tracked {
+                // A new file goes with its change: the person must be allowed to delete it,
+                // judged before anything is withdrawn.
+                let access = db
+                    .effective_access(actor.id, node)
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or(ApiError::NotFound)?;
+                crate::tree::require(&access, records::Perms::DELETE)?;
+            }
+            db.drop_entries(&[entry.seq]).await.map_err(unavailable)?;
+            if !tracked {
+                crate::api::nodes::delete_one(state, actor, node).await?;
+            }
+        }
+        Queued::Op {
+            old_name,
+            old_parent,
+            ..
+        } => {
+            crate::sharepoint_write::put_back(
+                state,
+                actor,
+                library,
+                node,
+                old_name.as_deref(),
+                *old_parent,
+            )
+            .await?;
+            db.drop_entries(&[entry.seq]).await.map_err(unavailable)?;
+        }
+    }
+    drop(lock);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1469,6 +1850,117 @@ mod tests {
         ] {
             assert_eq!(disposition(&error), Disposition::Fail(error.to_string()));
         }
+    }
+
+    fn node(n: u128) -> NodeId {
+        NodeId(Uuid::from_u128(n))
+    }
+
+    fn entry(seq: i64, of: u128, what: Queued) -> QueueEntry {
+        QueueEntry {
+            seq,
+            library: node(1000),
+            node: node(of),
+            by: collab_core::ids::UserId(Uuid::from_u128(7)),
+            made_at: OffsetDateTime::UNIX_EPOCH,
+            what,
+        }
+    }
+
+    fn op(seq: i64, of: u128, kind: OpKind, state: EntryState) -> QueueEntry {
+        entry(
+            seq,
+            of,
+            Queued::Op {
+                kind,
+                name: None,
+                parent: None,
+                old_name: None,
+                old_parent: None,
+                base_tag: None,
+                state,
+                error: None,
+                attempts: 0,
+                next_try_at: None,
+            },
+        )
+    }
+
+    fn content(seq: i64, of: u128, state: PendingState) -> QueueEntry {
+        entry(
+            seq,
+            of,
+            Queued::Content(PendingWrite {
+                node: node(of),
+                library: node(1000),
+                path: format!("file-{of}"),
+                blob: revisions::BlobRef::of(b"bytes"),
+                revision: "0".repeat(40),
+                base_tag: None,
+                by: collab_core::ids::UserId(Uuid::from_u128(7)),
+                state,
+                error: None,
+                attempts: 0,
+                next_try_at: None,
+                flush: true,
+                first_staged_at: OffsetDateTime::UNIX_EPOCH,
+                staged_at: OffsetDateTime::UNIX_EPOCH,
+                seq: Some(seq),
+                waiting: None,
+            }),
+        )
+    }
+
+    #[test]
+    fn dependents_rule() {
+        use EntryState::{Failed, Ready};
+        // A folder 10 whose create failed; 12 a folder in it, 11 and 13 files in them; 14 and
+        // 15 outside; 20 a file whose save failed; 30 a folder whose rename failed, 31 in it.
+        let queue = vec![
+            content(1, 14, PendingState::Ready),
+            op(2, 10, OpKind::Folder, Failed),
+            content(3, 11, PendingState::Ready),
+            op(4, 12, OpKind::Folder, Ready),
+            content(5, 13, PendingState::Ready),
+            op(6, 14, OpKind::Rename, Ready),
+            op(7, 10, OpKind::Rename, Ready),
+            content(8, 15, PendingState::Ready),
+            content(9, 20, PendingState::Failed),
+            op(10, 20, OpKind::Rename, Ready),
+            content(11, 20, PendingState::Ready),
+            op(12, 30, OpKind::Rename, Failed),
+            content(13, 31, PendingState::Ready),
+        ];
+        let below: HashMap<NodeId, HashSet<NodeId>> = [
+            (
+                node(10),
+                [node(11), node(12), node(13)].into_iter().collect(),
+            ),
+            (node(12), std::iter::once(node(13)).collect()),
+            (node(30), std::iter::once(node(31)).collect()),
+        ]
+        .into_iter()
+        .collect();
+        // Later entries of the same item, and what is below a folder whose create failed.
+        assert_eq!(dependents(&queue, 2, &below), [3, 4, 5, 7]);
+        assert_eq!(dependents(&queue, 9, &below), [10, 11]);
+        // A failed rename of a folder holds back only the folder's own later entries.
+        assert_eq!(dependents(&queue, 12, &below), Vec::<i64>::new());
+        // An entry with nothing after it, and a place not in the queue.
+        assert_eq!(dependents(&queue, 8, &below), Vec::<i64>::new());
+        assert_eq!(dependents(&queue, 99, &below), Vec::<i64>::new());
+        // The same notion as `runnable`: what a stuck entry holds back is what depends on it.
+        let ancestors: HashMap<NodeId, Vec<NodeId>> = [
+            (node(11), vec![node(10)]),
+            (node(12), vec![node(10)]),
+            (node(13), vec![node(12), node(10)]),
+            (node(31), vec![node(30)]),
+        ]
+        .into_iter()
+        .collect();
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        assert_eq!(runnable(&queue, &ancestors, now), [1, 8, 13]);
+        assert_eq!(below_of(&ancestors), below);
     }
 
     #[test]

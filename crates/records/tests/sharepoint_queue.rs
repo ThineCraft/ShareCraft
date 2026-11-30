@@ -1263,6 +1263,7 @@ async fn entries_wait_fail_retry_and_drop() {
     let retried = f.test.db.pending_write(node).await.unwrap().unwrap();
     assert_ne!(retried.state, PendingState::Failed);
     assert_eq!(retried.next_try_at, Some(later));
+    assert_eq!(retried.attempts, 0, "a person's Retry counts from 0 again");
     assert_eq!(f.test.db.queue_counts(f.library).await.unwrap(), (1, 1));
     assert!(
         f.test

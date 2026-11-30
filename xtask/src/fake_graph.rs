@@ -2485,8 +2485,8 @@ fn not_taken() -> Response {
     )
 }
 
-/// Names SharePoint refuses: characters it forbids, a trailing dot or space, `.lock`,
-/// `desktop.ini`, anything with `_vti_`, and no name at all.
+/// Names SharePoint refuses: characters it forbids, a trailing dot or space, `.lock` (as a
+/// name or an extension), `desktop.ini`, anything with `_vti_`, and no name at all.
 fn forbidden_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     name.is_empty()
@@ -2495,7 +2495,7 @@ fn forbidden_name(name: &str) -> bool {
             .any(|c| "\"*:<>?/\\|".contains(c) || c.is_control())
         || name.ends_with('.')
         || name.ends_with(' ')
-        || lower == ".lock"
+        || lower.ends_with(".lock")
         || lower == "desktop.ini"
         || lower.contains("_vti_")
 }

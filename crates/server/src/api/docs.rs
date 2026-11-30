@@ -199,13 +199,21 @@ struct QueuedMark {
     waiting_reason: Option<String>,
     /// Why sending it failed, for its author and the library's owners: it waits for them.
     failed: Option<String>,
+    /// Whether the caller may Retry or Discard it: the author of the change it is about, or an
+    /// owner of the library.
+    may_resolve: bool,
+    /// How many queued changes depend on it, and go with it on a Discard: for those who may.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependents: Option<u64>,
 }
 
-/// The [`QueuedMark`] of `node`, whose content change (if any) is `pending`; `None` when
-/// nothing of it is queued for SharePoint. Its `failed` is for the caller to keep from those who
-/// may not read it.
+/// The [`QueuedMark`] of `node` in `library`, whose content change (if any) is `pending`, as
+/// `caller` sees it; `None` when nothing of it is queued for SharePoint. Its `failed` is for the
+/// caller to keep from those who may not read it.
 async fn queued_mark(
     state: &AppState,
+    caller: &records::User,
+    library: Option<NodeId>,
     node: NodeId,
     pending: Option<&records::PendingWrite>,
 ) -> Result<Option<QueuedMark>, ApiError> {
@@ -239,10 +247,19 @@ async fn queued_mark(
         .iter()
         .filter(|(failed, _)| !*failed)
         .find_map(|(_, why)| why.clone());
+    let resolve = match library {
+        Some(library) => crate::sharepoint_queue::resolve_mark(state, caller, library, node)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?,
+        None => None,
+    };
+    let (may_resolve, dependents) = resolve.unwrap_or((false, None));
     Ok(Some(QueuedMark {
         waiting: true,
         waiting_reason,
         failed,
+        may_resolve,
+        dependents,
     }))
 }
 
@@ -377,7 +394,18 @@ pub(crate) async fn open(
             .as_ref()
             .is_some_and(|item| item.kind == records::SourceKind::SharePoint);
     let mut queued = if sharepoint {
-        queued_mark(&state, NodeId(doc.0), pending.as_ref()).await?
+        let library = pending
+            .as_ref()
+            .map(|write| write.library)
+            .or_else(|| external.as_ref().map(|item| item.library));
+        queued_mark(
+            &state,
+            &signed.session.user,
+            library,
+            NodeId(doc.0),
+            pending.as_ref(),
+        )
+        .await?
     } else {
         None
     };
@@ -385,7 +413,8 @@ pub(crate) async fn open(
     if let Some(mark) = queued.as_mut()
         && mark.failed.is_some()
     {
-        let may_see = writes.as_ref().is_some_and(|mark| mark.may_resolve)
+        let may_see = mark.may_resolve
+            || writes.as_ref().is_some_and(|mark| mark.may_resolve)
             || db
                 .effective_access(signed.session.user.id, NodeId(doc.0))
                 .await

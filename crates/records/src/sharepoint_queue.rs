@@ -729,8 +729,9 @@ impl Db {
     }
 
     /// Makes the entries of `node` in `library` due at `now`, as a person's Retry does: a
-    /// content entry is scanning again and flushed, a structure change ready; each keeps its
-    /// last error until it is sent. Whether there was an entry.
+    /// content entry is scanning again and flushed, a structure change ready, each with its
+    /// attempts counted from 0 again; each keeps its last error until it is sent. Whether there
+    /// was an entry.
     pub async fn retry_entries(
         &self,
         library: NodeId,
@@ -739,7 +740,7 @@ impl Db {
     ) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         let ops = sqlx::query(
-            "update sharepoint_ops set state = 'ready', next_try_at = $3 \
+            "update sharepoint_ops set state = 'ready', next_try_at = $3, attempts = 0 \
              where library_id = $1 and node_id = $2",
         )
         .bind(library.0)
@@ -750,7 +751,7 @@ impl Db {
         .rows_affected();
         let writes = sqlx::query(
             "update source_writes set state = 'scanning', next_try_at = $3, flush = true, \
-                 waiting = null \
+                 waiting = null, attempts = 0 \
              where library_id = $1 and node_id = $2 and seq is not null",
         )
         .bind(library.0)

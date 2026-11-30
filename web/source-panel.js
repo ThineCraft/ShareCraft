@@ -453,8 +453,16 @@ export function savingMark(item, reason = '') {
   return '';
 }
 
-/** What Discard asks first; a file that was never in the bucket is deleted by it. */
+/**
+ * What Discard asks first; a file that was never in the bucket is deleted by it. Given a count,
+ * the SharePoint question: that many queued changes depend on this one and go with it.
+ */
 export function discardQuestion(isNew) {
+  if (typeof isNew === 'number') {
+    return isNew === 1
+      ? 'Discard this change and the 1 change that depends on it? It is undone here too.'
+      : `Discard this change and the ${isNew} changes that depend on it? They are undone here too.`;
+  }
   return isNew
     ? 'Discard this file? It was never saved to the bucket.'
     : 'Discard this change? The file goes back to what is in the bucket.';

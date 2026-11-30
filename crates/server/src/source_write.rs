@@ -4145,6 +4145,17 @@ async fn own_write(
     Ok(row)
 }
 
+/// Whether `library` is connected to a SharePoint library: its changes are queue entries, retried
+/// and discarded by [`crate::sharepoint_queue`].
+async fn is_sharepoint(state: &AppState, library: NodeId) -> Result<bool, ApiError> {
+    Ok(state
+        .db()
+        .source_of(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .is_some_and(|(config, _)| config.kind == SourceKind::SharePoint))
+}
+
 /// Retry: makes the pending write of `node` due now and wakes the writer, for its author or an
 /// owner of `library`. `404` without a pending change (or for a person who cannot see it),
 /// `403` for anyone else.
@@ -4154,6 +4165,9 @@ pub(crate) async fn retry(
     library: NodeId,
     node: NodeId,
 ) -> Result<(), ApiError> {
+    if is_sharepoint(state, library).await? {
+        return crate::sharepoint_queue::retry(state, actor, library, node).await;
+    }
     own_write(state, actor, library, node).await?;
     let found = state
         .db()
@@ -4180,12 +4194,22 @@ pub(crate) async fn retry(
 /// the store: a tracked file takes it as its content (it is the person's own content, and the
 /// file's history keeps what it had), a new file appears again from the store. Nothing is
 /// overwritten and nothing is left half recorded. Records `source.write_discarded {node}`.
+///
+/// In a SharePoint library the change and what depends on it are discarded together
+/// ([`crate::sharepoint_queue::discard`]); `confirmed` is the count of dependents the person
+/// agreed to. A bucket's change has none, and `confirmed` is not used.
 pub(crate) async fn discard_write(
     state: &AppState,
     actor: &User,
     library: NodeId,
     node: NodeId,
+    confirmed: Option<u64>,
 ) -> Result<(), ApiError> {
+    if is_sharepoint(state, library).await? {
+        return crate::sharepoint_queue::discard(state, actor, library, node, confirmed)
+            .await
+            .map(|_| ());
+    }
     own_write(state, actor, library, node).await?;
     let db = state.db();
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);

@@ -1051,6 +1051,7 @@ fn forbidden_names_are_400_too_large_is_413_and_checked_out_is_423() {
         "dot.",
         "space%20",
         ".lock",
+        "notes.lock",
         "x_vti_y",
         "Desktop.ini",
     ] {

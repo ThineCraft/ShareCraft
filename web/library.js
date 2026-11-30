@@ -726,7 +726,18 @@ async function discardWrite(item) {
     focusWriteButton(item.id, 'discard');
     return;
   }
-  const result = await api('DELETE', `/libraries/${seg(libraryStep.id)}/source/writes/${seg(item.id)}`);
+  let result = await api('DELETE', `/libraries/${seg(libraryStep.id)}/source/writes/${seg(item.id)}`);
+  // A SharePoint change that other queued changes depend on: asked again with their count.
+  for (let asked = null; !result.ok && result.error === 'discard_has_dependents'; ) {
+    const count = result.data?.count;
+    if (!Number.isInteger(count) || count === asked) break;
+    if (!(await confirmDialog(discardQuestion(count), 'Discard'))) {
+      focusWriteButton(item.id, 'discard');
+      return;
+    }
+    asked = count;
+    result = await api('DELETE', `/libraries/${seg(libraryStep.id)}/source/writes/${seg(item.id)}?dependents=${count}`);
+  }
   if (!result.ok) {
     showToast(errorText(result), { kind: 'error' });
     focusWriteButton(item.id, 'discard');

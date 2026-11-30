@@ -363,6 +363,11 @@ test('savingMark is text for a saving or failed row and empty for any other', ()
   assert.equal(savingMark(null), '');
 });
 
+test('discardQuestion names the changes that depend on a SharePoint change', () => {
+  assert.equal(discardQuestion(3), 'Discard this change and the 3 changes that depend on it? They are undone here too.');
+  assert.equal(discardQuestion(1), 'Discard this change and the 1 change that depends on it? It is undone here too.');
+});
+
 test('discardQuestion asks differently for a new file', () => {
   assert.equal(discardQuestion(false), 'Discard this change? The file goes back to what is in the bucket.');
   assert.equal(discardQuestion(true), 'Discard this file? It was never saved to the bucket.');

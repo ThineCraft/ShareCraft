@@ -607,6 +607,9 @@ pub(crate) enum ApiError {
     /// 409: a sync of the library is running, so its connection cannot be removed now; the
     /// answer's `message` says so in words.
     SourceBusy,
+    /// 409: a Discard of a SharePoint change that this many queued changes depend on, not
+    /// confirmed with that count (`?dependents=`); the answer's `count` says how many.
+    DiscardHasDependents(u64),
     /// 422: the name does not keep its editor's extension, or a file no editor opens would
     /// take an editor's extension.
     WrongExtension,
@@ -865,6 +868,7 @@ impl ApiError {
             ApiError::TokenRejected => (StatusCode::UNPROCESSABLE_ENTITY, "token_rejected"),
             ApiError::BranchNotFound => (StatusCode::UNPROCESSABLE_ENTITY, "branch_not_found"),
             ApiError::SourceBusy => (StatusCode::CONFLICT, "source_busy"),
+            ApiError::DiscardHasDependents(_) => (StatusCode::CONFLICT, "discard_has_dependents"),
             ApiError::RepositoryTooLarge => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "repository_too_large")
             }
@@ -1212,6 +1216,7 @@ impl IntoResponse for ApiError {
             }),
             ApiError::Held(scan) => json!({ "error": code, "scan": scan }),
             ApiError::TooMany(limit) => json!({ "error": code, "limit": limit }),
+            ApiError::DiscardHasDependents(count) => json!({ "error": code, "count": count }),
             ApiError::SourceReadOnly => json!({ "error": code, "message": SOURCE_READ_ONLY }),
             ApiError::SourceWritesPending => {
                 json!({ "error": code, "message": SOURCE_WRITES_PENDING })

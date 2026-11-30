@@ -240,7 +240,11 @@ async function main() {
 function showWrites(note = '') {
   clearTimeout(writeTimer);
   const box = $('write-banner');
-  const writes = doc?.writes;
+  const external = doc?.external;
+  // A SharePoint change with no content of its own (a rename, say) that failed shows as a
+  // failed save does: its reason, with Retry and Discard for those the server offers them to.
+  const queuedFailed = typeof external?.failed === 'string' && external.failed.trim() !== '';
+  const writes = doc?.writes ?? (queuedFailed ? { state: 'failed', error: external.failed, may_resolve: external.may_resolve } : null);
   if (!writes) {
     // A rename or move of a SharePoint file waiting to go there says so too.
     const text = [note, fileWaitingText(doc?.external)].filter(Boolean).join(' ');
@@ -250,13 +254,14 @@ function showWrites(note = '') {
     if (text) box.classList.remove('idle');
     return;
   }
-  const failed = writes.state === 'failed';
+  const failed = writes.state === 'failed' || queuedFailed;
   // A SharePoint file's change says it waits to go there, and why when SharePoint said.
-  const waiting = failed ? '' : fileWaitingText(doc.external);
-  const text = waiting || savingMark({ saving: failed ? 'failed' : 'saving' }, writes.error);
+  const waiting = failed ? '' : fileWaitingText(external);
+  const reason = writes.state === 'failed' ? writes.error : external.failed;
+  const text = waiting || savingMark({ saving: failed ? 'failed' : 'saving' }, reason);
   box.classList.remove('idle');
   $('write-text').textContent = note ? `${text} ${note}` : text;
-  const mayAct = failed && mayResolve(writes);
+  const mayAct = failed && (mayResolve(writes) || mayResolve(external));
   $('write-actions').replaceChildren(
     ...(mayAct
       ? [
@@ -308,11 +313,22 @@ async function discardWrite() {
   const library = writeLibrary();
   if (!library) return;
   const isNew = doc.external?.modified_at == null;
-  if (!(await confirmDialog(discardQuestion(isNew), 'Discard'))) {
-    $('write-actions').querySelector('[data-write=discard]')?.focus();
-    return;
+  // A SharePoint change that other queued changes depend on asks with their count, and says so
+  // to the server; a count that changed meanwhile is asked again.
+  let dependents = Number.isInteger(doc.external?.dependents) ? doc.external.dependents : 0;
+  let result;
+  for (;;) {
+    const question = dependents > 0 ? discardQuestion(dependents) : discardQuestion(isNew);
+    if (!(await confirmDialog(question, 'Discard'))) {
+      $('write-actions').querySelector('[data-write=discard]')?.focus();
+      return;
+    }
+    const query = dependents > 0 ? `?dependents=${dependents}` : '';
+    result = await api('DELETE', `/libraries/${seg(library)}/source/writes/${seg(docId)}${query}`);
+    const count = result.data?.count;
+    if (result.ok || result.error !== 'discard_has_dependents' || !Number.isInteger(count) || count === dependents) break;
+    dependents = count;
   }
-  const result = await api('DELETE', `/libraries/${seg(library)}/source/writes/${seg(docId)}`);
   if (!result.ok) {
     showWrites(sourceWriteErrorText(result.error, result.data) || messageFor(result.error));
     $('write-actions').querySelector('[data-write=discard]')?.focus();
