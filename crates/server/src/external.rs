@@ -9,7 +9,7 @@ use std::time::Duration;
 use collab_core::ids::{DocId, NodeId};
 use records::{
     ExternalItem, GraphKind, GraphState, GraphTag, NewEvent, ScanState, SharePath, SourceKind,
-    Unavailable, approved_root, external_tag, graph_tag, graph_tag_parts, object_tag,
+    SourceMode, Unavailable, approved_root, external_tag, graph_tag, graph_tag_parts, object_tag,
 };
 use revisions::{BlobError, BlobRef};
 use serde_json::json;
@@ -764,7 +764,15 @@ async fn materialise_graph(
         }
 
         let cache_max = cache_max_bytes(state).await?;
-        if item.size > state.config().max_file_bytes || item.size > cache_max / 2 {
+        // A library connected read and write holds every file, so the cache's size does not
+        // limit a file there: the organisation's largest file does.
+        let read_write = state
+            .db()
+            .source_of(item.library)
+            .await
+            .map_err(database_failed)?
+            .is_some_and(|(config, _)| config.mode == SourceMode::ReadWrite);
+        if item.size > state.config().max_file_bytes || (!read_write && item.size > cache_max / 2) {
             state
                 .db()
                 .set_external_unavailable(node, &item.tag, Some(Unavailable::TooLarge))

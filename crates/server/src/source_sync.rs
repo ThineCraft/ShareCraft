@@ -41,9 +41,9 @@ use futures_util::{StreamExt, TryStreamExt};
 use records::{
     DEFAULT_SOURCE_MAX_BYTES, DEFAULT_SOURCE_MAX_FILES, Editor, ExternalEntry, GraphTag, NewEvent,
     Node, NodeKind, SOURCE_MAX_BYTES, SOURCE_MAX_FILES, SourceConfig, SourceItem, SourceKind,
-    SourceLock, SourceState, SourceStatus, SourceSyncTransition, UploadTarget, User, check_name,
-    check_size, external_tag_parts, graph_tag_parts, is_format_char, validate_document_name,
-    validate_node_name,
+    SourceLock, SourceMode, SourceState, SourceStatus, SourceSyncTransition, UploadTarget, User,
+    check_name, check_size, external_tag_parts, graph_tag_parts, is_format_char,
+    validate_document_name, validate_node_name,
 };
 use revisions::RevisionId;
 use serde_json::json;
@@ -1912,6 +1912,10 @@ async fn finish(
             library.0
         );
     }
+    // A SharePoint sync that changed files: the holder fetches what is new.
+    if graph && matches!(answer, Ok(Some(_))) {
+        state.holder().wake(library);
+    }
     answer
 }
 
@@ -2168,7 +2172,10 @@ async fn run<S: StorageSource>(
         failed("The library's file policies could not be read, so nothing was changed.")
     })?;
     let mut largest = state.config().max_file_bytes;
-    if matches!(source.content(), ContentMode::External) {
+    // A SharePoint library connected read and write holds every file: the organisation's
+    // largest file limits one there, not half the cache.
+    let holds_all = config.kind == SourceKind::SharePoint && config.mode == SourceMode::ReadWrite;
+    if matches!(source.content(), ContentMode::External) && !holds_all {
         let settings = db.share_settings().await.map_err(db_failed)?;
         largest = largest.min(settings.cache_max_bytes / 2);
     }

@@ -462,6 +462,50 @@ const UNREACHABLE = 'SharePoint could not be reached. Files already opened still
 const NOT_CONNECTED = 'This library has stopped reading from SharePoint. Ask an administrator.';
 const WITHDRAWN ='This library is no longer approved, so its files cannot be opened. Ask an administrator.';
 
+const SIZE_UNITS = ['B', 'kB', 'MB', 'GB', 'TB'];
+
+/** The unit (an index into SIZE_UNITS) that `bytes` is best said in. */
+function sizeUnit(bytes) {
+  let unit = 0;
+  let value = bytes;
+  while (value >= 1000 && unit < SIZE_UNITS.length - 1) {
+    value /= 1000;
+    unit += 1;
+  }
+  return unit;
+}
+
+/** `bytes` in `unit`, with one decimal below ten and none above: "4.0", "52". */
+function sizeIn(bytes, unit) {
+  const value = bytes / 1000 ** unit;
+  return unit === 0 || value >= 10 ? String(Math.round(value)) : value.toFixed(1);
+}
+
+/** Bytes in plain words, as "4.0 GB" or "52 MB". */
+function sizeText(bytes) {
+  const unit = sizeUnit(bytes);
+  return `${sizeIn(bytes, unit)} ${SIZE_UNITS[unit]}`;
+}
+
+/**
+ * What a read-and-write library says of holding its files: progress until every file is held,
+ * then that it is ready for an outage. Empty when the server did not count (read only).
+ */
+export function sharePointHolding(holding) {
+  if (holding === null || typeof holding !== 'object') return '';
+  const files = Number(holding.files);
+  const held = Number(holding.files_held);
+  const bytes = Number(holding.bytes);
+  const bytesHeld = Number(holding.bytes_held);
+  const versions = Number(holding.version_bytes);
+  if (![files, held, bytes, bytesHeld, versions].every(Number.isFinite)) return '';
+  if (holding.ready === true || held >= files) {
+    return `Ready for an outage. Files ${sizeText(bytes)}, versions ${sizeText(versions)}.`;
+  }
+  const unit = sizeUnit(bytes);
+  return `Holding files: ${held.toLocaleString('en-GB')} of ${files.toLocaleString('en-GB')} (${sizeIn(bytesHeld, unit)} of ${sizeIn(bytes, unit)} ${SIZE_UNITS[unit]})`;
+}
+
 /** The headline, supporting sentence and tone of a SharePoint library; `age` is the check's age text. */
 export function sharePointSummary(source, age = '') {
   const state = source?.state;
@@ -476,6 +520,15 @@ export function sharePointSummary(source, age = '') {
     return { headline: sentence ? why : NOT_CONNECTED, detail: LAST_UPDATE, tone: 'attention' };
   }
   if (state === 'ok') {
+    const holding = source.mode === 'read_write' ? sharePointHolding(source.holding) : '';
+    if (holding !== '') {
+      // Holding never blocks editing: the library is open while it fills.
+      return {
+        headline: `Shows the files in ${source.library_name ?? 'a SharePoint library'}.`,
+        detail: `${age ? `Checked ${age}. ` : ''}${holding}`,
+        tone: 'ok',
+      };
+    }
     return {
       headline: `Shows the files in ${source.library_name ?? 'a SharePoint library'}.`,
       detail: `${age ? `Checked ${age}. ` : ''}Files open from SharePoint when you ask for them. ${READ_ONLY}`,

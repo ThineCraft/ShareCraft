@@ -198,7 +198,15 @@ async fn check_in(
     body: &UploadBody,
 ) -> Result<CheckDone, CheckRefused> {
     let written = graph
-        .put_content(drive, Target::New { parent: folder, name }, body, None)
+        .put_content(
+            drive,
+            Target::New {
+                parent: folder,
+                name,
+            },
+            body,
+            None,
+        )
         .await
         .map_err(refused)?;
     let id = written.item.id.clone();
@@ -234,7 +242,9 @@ fn read_failed(error: GraphError) -> ApiError {
 fn check_failed(refusal: CheckRefused) -> ApiError {
     match refusal {
         CheckRefused::Role => ApiError::SharePointWriteCheckFailed(ROLE_SENTENCE.to_owned()),
-        CheckRefused::Strict(setting) => ApiError::SharePointStrictLibrary(strict_sentence(setting)),
+        CheckRefused::Strict(setting) => {
+            ApiError::SharePointStrictLibrary(strict_sentence(setting))
+        }
         CheckRefused::Graph(GraphError::Unauthorized) => {
             ApiError::TenantSignInFailed(SIGN_IN.to_owned())
         }
@@ -329,7 +339,12 @@ async fn connection_of(
             GraphError::Failed(crate::graph::NO_SECRET) => ApiError::SecretStoreUnavailable,
             _ => ApiError::Unavailable,
         })?;
-    Ok((approved.tenant, graph, approved.drive_id, graph_state.folder_id))
+    Ok((
+        approved.tenant,
+        graph,
+        approved.drive_id,
+        graph_state.folder_id,
+    ))
 }
 
 /// Switches the SharePoint library `library` to read and write, after the checks. `size` is
@@ -345,7 +360,8 @@ pub(crate) async fn to_read_write(
     size: u64,
 ) -> Result<CheckDone, ApiError> {
     let (tenant, graph, drive, folder) = connection_of(state, library).await?;
-    let done = check_read_write(state, tenant, graph, &drive, folder.as_deref(), Some(size)).await?;
+    let done =
+        check_read_write(state, tenant, graph, &drive, folder.as_deref(), Some(size)).await?;
     made_read_write(state, actor, library, done).await?;
     Ok(done)
 }
@@ -383,7 +399,7 @@ pub(crate) async fn made_read_write(
         library,
         json!({ "recycle_bin": done == CheckDone::LeftInRecycleBin }),
     );
-    // Task 6: wake the holder here
+    state.holder().wake(library);
     Ok(())
 }
 
@@ -444,7 +460,10 @@ mod tests {
 
     #[test]
     fn the_four_sentences_are_the_designs() {
-        assert!(strict_sentence(StrictSetting::CheckOut).starts_with("This library requires files to be checked out"));
+        assert!(
+            strict_sentence(StrictSetting::CheckOut)
+                .starts_with("This library requires files to be checked out")
+        );
         assert!(strict_sentence(StrictSetting::Approval).contains("content approval"));
         assert!(strict_sentence(StrictSetting::MinorVersions).contains("draft (minor) versions"));
         assert!(strict_sentence(StrictSetting::RequiredColumns).contains("required columns"));

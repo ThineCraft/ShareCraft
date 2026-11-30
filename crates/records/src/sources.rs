@@ -1838,6 +1838,21 @@ impl Db {
         let archived = tag_unavailable(&tag, e.size);
         let revision = new_external_revision();
         let mut tx = self.pool().begin().await?;
+        // A read-and-write SharePoint library keeps the bytes it holds of an item the sync is
+        // about to change as a version of it (as `upsert_source_items` does).
+        crate::sharepoint_queue::record_replaced_by_items(
+            &mut tx,
+            library,
+            &[SourceItem {
+                node: e.node,
+                path: e.path.clone(),
+                repository_path: e.repository_path.clone(),
+                blob_sha: Some(tag.clone()),
+                size,
+                remote_id: e.remote_id.clone(),
+            }],
+        )
+        .await?;
         sqlx::query(
             "delete from source_items where library_id = $1 and node_id = $2 \
              and repository_path <> $3",

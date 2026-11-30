@@ -53,6 +53,7 @@ pub mod secret_store;
 pub mod secrets;
 pub mod share;
 pub mod share_login;
+pub mod sharepoint_hold;
 mod sharepoint_switch;
 pub mod sites;
 pub mod source;
@@ -176,6 +177,8 @@ struct Shared {
     sources: source_sync::Sources,
     /// The write worker's wake and the blocked libraries it probes again.
     writes: source_write::SourceWrites,
+    /// The wake of the holder that fetches every file of read-and-write SharePoint libraries.
+    holder: sharepoint_hold::HolderWake,
     /// What the free-disk check is told the data folder's disk has, instead of asking it. For
     /// tests.
     free_bytes_for_tests: std::sync::Mutex<Option<u64>>,
@@ -242,6 +245,7 @@ impl AppState {
                 pending_signins: graph_signin::PendingSignins::default(),
                 sources: source_sync::Sources::default(),
                 writes: source_write::SourceWrites::default(),
+                holder: sharepoint_hold::HolderWake::default(),
                 free_bytes_for_tests: std::sync::Mutex::new(None),
             }),
         })
@@ -259,6 +263,13 @@ impl AppState {
     #[must_use]
     pub fn writes(&self) -> &source_write::SourceWrites {
         &self.shared.writes
+    }
+
+    /// The holder of read-and-write SharePoint libraries:
+    /// [`sharepoint_hold::HolderWake::wake`] asks it to fetch their unheld files at once.
+    #[must_use]
+    pub fn holder(&self) -> &sharepoint_hold::HolderWake {
+        &self.shared.holder
     }
 
     /// Where the secrets of connected libraries are put, read and forgotten.
@@ -873,6 +884,8 @@ pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Res
     let _syncer = source_sync::start_worker(state.clone());
     // Pending writes left by an earlier process are written from the first step.
     let _writer = source_write::start_writer(state.clone());
+    // Read-and-write SharePoint libraries hold every file, from the first step.
+    let _holder = sharepoint_hold::start_holder(state.clone());
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),

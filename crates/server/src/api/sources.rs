@@ -1304,9 +1304,27 @@ async fn sharepoint_out(
             .find(|approved| approved.id == graph.approval),
         None => None,
     };
+    // What a read-and-write library has fetched of its files, and holds of their versions.
+    let holding = if config.mode == SourceMode::ReadWrite {
+        let held = db
+            .holding(config.library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        json!({
+            "files": held.files,
+            "files_held": held.files_held,
+            "bytes": held.bytes,
+            "bytes_held": held.bytes_held,
+            "version_bytes": held.version_bytes,
+            "ready": held.files_held == held.files,
+        })
+    } else {
+        Value::Null
+    };
     Ok(json!({
         "kind": "sharepoint",
         "mode": config.mode.as_str(),
+        "holding": holding,
         "library_name": approved.as_ref().map(|a| a.name.clone()),
         "site": approved.as_ref().map(|a| site_of(&a.web_url)),
         "web_url": if reveal_path { approved.as_ref().map(|a| a.web_url.clone()) } else { None },

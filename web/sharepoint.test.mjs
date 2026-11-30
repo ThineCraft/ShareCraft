@@ -206,6 +206,22 @@ test('the source summary follows the state', () => {
   assert.match(sharePointSummary({ state: 'ok', approved: false }).headline, /no longer approved/);
 });
 
+test('summary says holding then ready', () => {
+  const holding = { files: 1450, files_held: 1203, bytes: 4000000000, bytes_held: 3100000000, version_bytes: 52000000, ready: false };
+  const busy = sharePointSummary({ state: 'ok', mode: 'read_write', library_name: 'Documents', holding }, '2 minutes ago');
+  assert.equal(busy.tone, 'ok');
+  assert.match(busy.detail, /Holding files: 1,203 of 1,450 \(3\.1 of 4\.0 GB\)/);
+  const done = sharePointSummary({ state: 'ok', mode: 'read_write', library_name: 'Documents', holding: { ...holding, files_held: 1450, bytes_held: 4000000000, ready: true } });
+  assert.match(done.detail, /Ready for an outage\. Files 4\.0 GB, versions 52 MB\./);
+  assert.doesNotMatch(done.detail, /Holding files/);
+  // A read-only library, or one the server has not counted, says neither.
+  assert.doesNotMatch(sharePointSummary({ state: 'ok', mode: 'read_only', holding: null }).detail, /Holding|Ready for/);
+  assert.doesNotMatch(sharePointSummary({ state: 'ok' }).detail, /Holding|Ready for/);
+  // A small library is said in small units.
+  const small = sharePointSummary({ state: 'ok', mode: 'read_write', holding: { files: 3, files_held: 1, bytes: 2500, bytes_held: 900, version_bytes: 0, ready: false } });
+  assert.match(small.detail, /Holding files: 1 of 3 \(0\.9 of 2\.5 kB\)/);
+});
+
 test('a stopped library says the server\'s own reason', () => {
   const stopped = (last_error) => sharePointSummary({ state: 'not_connected', last_error });
   const reasons = [
