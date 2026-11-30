@@ -392,13 +392,27 @@ async fn no_store(request: Request, next: Next) -> Response {
 
 /// Refuses requests from other origins, and requests that change something without `Origin`.
 async fn require_same_origin(request: Request, next: Next) -> Response {
-    let origin_needed = request.method() != Method::GET;
+    // The setup script posts its answer from PowerShell, which sends no `Origin`, and it has no
+    // cookie session: the one-time code in the path is the proof, so a page on another site
+    // gains nothing by sending this request. Exactly this route is exempt.
+    let origin_needed = request.method() != Method::GET && !is_setup_script_post(&request);
     if !SameOrigin::of(request.extensions())
         || (origin_needed && !request.headers().contains_key(ORIGIN))
     {
         return ApiError::Forbidden.into_response();
     }
     next.run(request).await
+}
+
+/// `POST /api/microsoft365/setup-script/{code}`, as the router sees it (nested under `/api`, so
+/// the prefix may or may not be stripped).
+fn is_setup_script_post(request: &Request) -> bool {
+    let path = request.uri().path();
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    request.method() == Method::POST
+        && path
+            .strip_prefix("/microsoft365/setup-script/")
+            .is_some_and(|code| !code.is_empty() && !code.contains('/'))
 }
 
 /// An API failure, answered as `{"error": "<code>"}`.

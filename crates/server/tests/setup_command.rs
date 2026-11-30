@@ -373,3 +373,37 @@ async fn a_newer_command_voids_the_older() {
     )));
     assert_eq!(post(&server, new, &ids()).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn posting_without_origin_is_accepted() {
+    let server = server().await;
+    let admin = server.admin("Setup admin").await;
+    let (_, answer) = make(&server, &admin, ORIGIN).await;
+    let code = answer["code"].as_str().unwrap();
+    // PowerShell sends no Origin header and no cookie.
+    let response = reqwest::Client::new()
+        .post(server.url(&format!("/api/microsoft365/setup-script/{code}")))
+        .json(&ids())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({ "saved": true })
+    );
+}
+
+#[tokio::test]
+async fn other_posts_without_origin_are_still_refused() {
+    let server = server().await;
+    let admin = server.admin("Setup admin").await;
+    let response = reqwest::Client::new()
+        .post(server.url("/api/settings/microsoft365/setup-commands"))
+        .header("cookie", admin.cookie.clone())
+        .json(&json!({ "origin": ORIGIN }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}

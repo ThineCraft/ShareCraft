@@ -137,7 +137,14 @@ fn hash_of(code: &str) -> [u8; 32] {
 
 /// `text` as the inside of a single-quoted PowerShell string: quotes doubled.
 fn quoted(text: &str) -> String {
-    text.replace('\'', "''")
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The served script: the helper in a script block, called with the origin and the code.
@@ -293,6 +300,9 @@ pub(crate) async fn save_client(
     Path(code): Path<String>,
     JsonBody(ids): JsonBody<ClientIds>,
 ) -> Result<Json<Value>, ApiError> {
+    if !setup_command_allowed(&state) {
+        return Err(ApiError::NotFound);
+    }
     let (Some(client_id), Some(tenant_id)) = (guid(&ids.client_id), guid(&ids.tenant_id)) else {
         return Err(ApiError::BadRequest);
     };
@@ -372,5 +382,9 @@ mod tests {
     #[test]
     fn quotes_are_doubled() {
         assert_eq!(quoted("a'b"), "a''b");
+        assert_eq!(
+            quoted("\u{2018}\u{2019}\u{201A}\u{201B}x"),
+            "\u{2018}\u{2018}\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}x"
+        );
     }
 }
