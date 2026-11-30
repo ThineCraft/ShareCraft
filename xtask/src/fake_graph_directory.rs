@@ -469,7 +469,6 @@ impl FakeGraph {
             .iter()
             .map(|rec| FakeApp {
                 sites_selected: st.dir.consented(rec),
-                redirect_uris: Vec::new(),
                 ..rec.app.clone()
             })
             .collect()

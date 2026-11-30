@@ -373,6 +373,33 @@ async fn declined_expired_slow_down_and_codes() {
 }
 
 #[tokio::test]
+async fn upsert_keeps_and_reports_redirect_uris() {
+    let fake = fake();
+    let token = sign_in(&fake, ALL_SCOPES, admin(&fake, &[Role::CloudAppAdmin], &[])).await;
+    let mut body = upsert_body();
+    body["publicClient"] = json!({"redirectUris": ["https://a.example/cb", "http://localhost/"]});
+    let path = "/v1.0/applications(uniqueName='uris')";
+    let (status, _) = send(
+        &fake,
+        "PATCH",
+        path,
+        Some(&token),
+        &[("Prefer", "create-if-missing")],
+        Some(body.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let expected = vec![
+        "https://a.example/cb".to_owned(),
+        "http://localhost/".to_owned(),
+    ];
+    assert_eq!(fake.apps().remove(0).redirect_uris, expected);
+    let (status, app) = call(&fake, "GET", path, &token, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(app["publicClient"]["redirectUris"], json!(expected));
+}
+#[tokio::test]
 async fn upsert_makes_then_updates_and_refuses_deleted() {
     let fake = fake();
     let token = sign_in(&fake, ALL_SCOPES, admin(&fake, &[Role::CloudAppAdmin], &[])).await;

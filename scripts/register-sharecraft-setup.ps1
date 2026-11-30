@@ -99,7 +99,7 @@ function Get-TokenClaims {
 # ID token when the access token is not a readable one.
 function Get-TenantId {
     param($TokenAnswer)
-    foreach ($name in @('access_token', 'id_token')) {
+    foreach ($name in @('id_token', 'access_token')) {
         if ($TokenAnswer.PSObject.Properties.Name -notcontains $name) { continue }
         $claims = Get-TokenClaims ([string]$TokenAnswer.$name)
         if ($claims -and ($claims.PSObject.Properties.Name -contains 'tid') -and $claims.tid) {
@@ -196,6 +196,7 @@ function Send-BrowserPage {
     param($Context, [int]$Status, [string]$Sentence)
     $page = "<!doctype html><html><head><meta charset=`"utf-8`"><title>ShareCraft Setup</title></head><body><p>$Sentence</p></body></html>"
     $bytes = [Text.Encoding]::UTF8.GetBytes($page)
+    # A browser that already hung up (favicon abort, closed tab) must not end the sign-in.
     try {
         $Context.Response.StatusCode = $Status
         $Context.Response.ContentType = 'text/html; charset=utf-8'
@@ -203,11 +204,11 @@ function Send-BrowserPage {
         $Context.Response.Headers.Add('Referrer-Policy', 'no-referrer')
         $Context.Response.ContentLength64 = $bytes.Length
         $Context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
-    } finally {
-        $Context.Response.Close()
+    } catch {
+        $null = $_
     }
+    try { $Context.Response.Close() } catch { $null = $_ }
 }
-
 # Waits for Microsoft's redirect to the loopback address. Returns the code; throws a plain
 # sentence when the sign-in is refused or never arrives. Always stops the listener.
 function Receive-AuthorizationCode {
@@ -247,10 +248,11 @@ function Receive-AuthorizationCode {
                     throw 'No sign-in arrived within 5 minutes. Run the script again.'
                 }
             }
+            if ((Get-Date) -ge $deadline) { throw 'No sign-in arrived within 5 minutes. Run the script again.' }
             $context = $listener.EndGetContext($pending)
             $query = $context.Request.QueryString
             $gotState = $query['state']
-            if ((-not $gotState) -or ($gotState -ne $State) -or (-not ($query['code'] -or $query['error']))) {
+            if ((-not $gotState) -or ($gotState -cne $State) -or (-not ($query['code'] -or $query['error']))) {
                 # A favicon request or a stray visit: not the answer.
                 Send-BrowserPage $context 404 'Nothing here.'
                 $pending = $listener.BeginGetContext($null, $null)
@@ -315,7 +317,7 @@ function Invoke-SetupSignIn {
     }
     if ($token.PSObject.Properties.Name -contains 'id_token') {
         $claims = Get-TokenClaims ([string]$token.id_token)
-        if ($claims -and ($claims.PSObject.Properties.Name -contains 'nonce') -and $claims.nonce -ne $nonce) {
+        if (-not $claims -or -not ($claims.PSObject.Properties.Name -contains 'nonce') -or $claims.nonce -cne $nonce) {
             throw 'The sign-in answer did not match this run. Run the script again.'
         }
     }
