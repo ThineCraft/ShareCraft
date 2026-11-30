@@ -153,9 +153,69 @@ const S3_FIELD = {
 const S3_FIELDS = ['name', 'url', 'region', 'style', 'allow'];
 
 
+// The four tabs. The hash names the tab (#general, #safety, #storage, #navigation) or an element
+// inside a panel (#m365, #s3, ...): that panel is shown and the element scrolled to. Panels are only
+// hidden, never removed, so every field keeps what was typed in it when another tab is chosen.
+const TAB_NAMES = ['general', 'safety', 'storage', 'navigation'];
+const tabList = $('settings-tabs');
+const tabButtons = [...tabList.querySelectorAll('[role=tab]')];
+
+function hashTarget() {
+  let id = '';
+  try {
+    id = decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return { tab: 'general', element: null };
+  }
+  if (TAB_NAMES.includes(id)) return { tab: id, element: null };
+  const element = id ? document.getElementById(id) : null;
+  const panel = element?.closest('[role=tabpanel]');
+  return panel ? { tab: panel.id.replace(/^panel-/, ''), element } : { tab: 'general', element: null };
+}
+
+function selectTab(name) {
+  for (const button of tabButtons) {
+    const on = button.dataset.tab === name;
+    button.setAttribute('aria-selected', String(on));
+    button.tabIndex = on ? 0 : -1;
+    $(button.getAttribute('aria-controls')).hidden = !on;
+    if (on) button.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
+}
+
+/** Shows the tab the hash asks for; with `scroll`, brings an element the hash names into view. */
+function applyHash(scroll = false) {
+  const { tab, element } = hashTarget();
+  selectTab(tab);
+  if (scroll && element && !element.hidden) element.scrollIntoView?.({ block: 'start' });
+}
+
+function chooseTab(name) {
+  if (location.hash === `#${name}`) applyHash();
+  else location.hash = name; // a new history entry, so Back returns to the tab before
+}
+
+tabList.addEventListener('click', (event) => {
+  const button = event.target.closest('[role=tab]');
+  if (button) chooseTab(button.dataset.tab);
+});
+tabList.addEventListener('keydown', (event) => {
+  const at = tabButtons.indexOf(event.target.closest('[role=tab]'));
+  if (at < 0) return;
+  const last = tabButtons.length - 1;
+  const to = { ArrowLeft: at === 0 ? last : at - 1, ArrowRight: at === last ? 0 : at + 1, Home: 0, End: last }[event.key];
+  if (to === undefined) return;
+  event.preventDefault();
+  tabButtons[to].focus();
+  chooseTab(tabButtons[to].dataset.tab);
+});
+addEventListener('hashchange', () => applyHash(true));
+applyHash();
+
 if (!me.is_admin) {
   status.textContent = 'Only administrators can change the organisation settings.';
 } else {
+  tabList.hidden = false;
   const result = await api('GET', '/settings/sharing');
   if (result.ok) {
     show(result.data);
@@ -171,6 +231,7 @@ if (!me.is_admin) {
   await showShares();
   await showMicrosoft365();
   await showGlobal();
+  applyHash(true); // sections appear as they load: an element the hash names can be scrolled to now
 }
 
 function show(settings) {
