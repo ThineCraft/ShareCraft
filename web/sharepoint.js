@@ -200,6 +200,26 @@ export const SIGNIN_UNVERIFIED =
 /** Who may sign in to grant access to a site. */
 export const GRANT_WHO = 'You sign in as a SharePoint Administrator who is a member of the site.';
 
+/** Said under "Read and write" in Grant access and setup. */
+export const ACCESS_WRITE_NOTE =
+  'ShareCraft will be able to change files in this site. Each library is still read-only until an administrator switches it.';
+
+/** What the access choice is sent as: `read_write`, or `read` for anything else. */
+const accessOf = (access) => (access === 'read_write' ? 'read_write' : 'read');
+
+/** The body that starts a Grant access run. */
+export function grantBody(tenant, address, access = 'read') {
+  return { purpose: 'grant', tenant, address, access: accessOf(access) };
+}
+
+/** The body that starts a setup run; empty fields are left out. */
+export function setupBody({ address, name = '', library = '', access = 'read' }) {
+  const body = { purpose: 'setup', address, access: accessOf(access) };
+  if (name) body.name = name;
+  if (library) body.library = library;
+  return body;
+}
+
 /** What a waiting run says; the server says the same (D120). */
 export const SIGNIN_WAITING = 'Waiting for you to sign in to Microsoft in the other tab.';
 

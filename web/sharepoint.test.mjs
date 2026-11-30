@@ -34,6 +34,9 @@ import {
   dateParts,
   expiryOf,
   graphExplorerRequest,
+  grantBody,
+  setupBody,
+  ACCESS_WRITE_NOTE,
   libraryRows,
   microsoftErrorText,
   minutesLeft,
@@ -59,6 +62,35 @@ import { sourceAccess, sourceName, sourceSummary, unavailableText } from './sour
 
 const CLIENT = '11111111-2222-3333-4444-555555555555';
 const SITE = 'contoso.sharepoint.com,aaaa,bbbb';
+
+test('grantBody includes access', () => {
+  assert.deepEqual(grantBody('t1', 'contoso.sharepoint.com/sites/team', 'read_write'), {
+    purpose: 'grant',
+    tenant: 't1',
+    address: 'contoso.sharepoint.com/sites/team',
+    access: 'read_write',
+  });
+  assert.equal(grantBody('t1', 'a').access, 'read');
+  assert.equal(grantBody('t1', 'a', 'anything else').access, 'read');
+});
+
+test('setupBody includes access and leaves out empty fields', () => {
+  assert.deepEqual(setupBody({ address: 'a', name: '', library: '' }), { purpose: 'setup', address: 'a', access: 'read' });
+  assert.deepEqual(setupBody({ address: 'a', name: 'N', library: 'L', access: 'read_write' }), {
+    purpose: 'setup',
+    address: 'a',
+    name: 'N',
+    library: 'L',
+    access: 'read_write',
+  });
+});
+
+test('the read and write note says what changes and what does not', () => {
+  assert.equal(
+    ACCESS_WRITE_NOTE,
+    'ShareCraft will be able to change files in this site. Each library is still read-only until an administrator switches it.',
+  );
+});
 
 test('the setup help is a numbered list of five steps and a warning about inheritance', () => {
   assert.equal(SETUP_STEPS.length, 5);

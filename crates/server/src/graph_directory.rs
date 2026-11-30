@@ -70,6 +70,39 @@ const SECRET_ROOM: usize = 16 * 1024;
 const DISPLAY_NAME: &str = "ShareCraft";
 const TAG: &str = "ShareCraft";
 
+/// What the app may do on a site through `Sites.Selected`. Ordered: `Read` is below `Write`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SiteRole {
+    Read,
+    Write,
+}
+
+impl SiteRole {
+    /// The role as Graph and the stored run write it: `read` or `write`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SiteRole::Read => "read",
+            SiteRole::Write => "write",
+        }
+    }
+
+    /// The role of a Graph role word; `owner` and `fullcontrol` count as `Write`.
+    #[must_use]
+    pub fn of_graph(word: &str) -> Option<SiteRole> {
+        if word.eq_ignore_ascii_case("read") {
+            Some(SiteRole::Read)
+        } else if ["write", "owner", "fullcontrol"]
+            .iter()
+            .any(|known| word.eq_ignore_ascii_case(known))
+        {
+            Some(SiteRole::Write)
+        } else {
+            None
+        }
+    }
+}
+
 /// Why a directory call did not give what was asked. Never carries a word of Graph's answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DirError {
@@ -551,12 +584,17 @@ impl Directory {
         string_at(&reply.value, "/id").ok_or(DirError::Failed(UNEXPECTED))
     }
 
-    /// Whether the app already has a permission on the site: a grant naming `client_id` with
-    /// the role `read`, `write`, `owner` or `fullcontrol`.
+    /// The app's permission on the site: the id of the grant naming `client_id`, and its role
+    /// (`owner` and `fullcontrol` count as [`SiteRole::Write`]). `None` when there is no grant
+    /// with a role Graph knows. When several grants name the app, the strongest is the answer.
     ///
     /// # Errors
     /// As any call.
-    pub async fn site_granted(&self, site_id: &str, client_id: &str) -> Result<bool, DirError> {
+    pub async fn site_role(
+        &self,
+        site_id: &str,
+        client_id: &str,
+    ) -> Result<Option<(String, SiteRole)>, DirError> {
         let reply = self
             .send(
                 Method::GET,
@@ -568,38 +606,70 @@ impl Directory {
             .pointer("/value")
             .and_then(Value::as_array)
             .ok_or(DirError::Failed(UNEXPECTED))?;
-        Ok(grants.iter().any(|grant| {
-            let role_ok = grant
+        let mut found: Option<(String, SiteRole)> = None;
+        for grant in grants {
+            let names_app = ["grantedToIdentitiesV2", "grantedToIdentities"]
+                .iter()
+                .filter_map(|key| grant.get(*key).and_then(Value::as_array))
+                .flatten()
+                .any(|identity| {
+                    identity
+                        .pointer("/application/id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.eq_ignore_ascii_case(client_id))
+                });
+            let role = grant
                 .get("roles")
                 .and_then(Value::as_array)
-                .is_some_and(|roles| {
-                    roles.iter().filter_map(Value::as_str).any(|role| {
-                        ["read", "write", "owner", "fullcontrol"]
-                            .iter()
-                            .any(|known| role.eq_ignore_ascii_case(known))
-                    })
-                });
-            role_ok
-                && ["grantedToIdentitiesV2", "grantedToIdentities"]
-                    .iter()
-                    .filter_map(|key| grant.get(*key).and_then(Value::as_array))
-                    .flatten()
-                    .any(|identity| {
-                        identity
-                            .pointer("/application/id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| id.eq_ignore_ascii_case(client_id))
-                    })
-        }))
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter_map(SiteRole::of_graph)
+                .max();
+            let (Some(role), true, Some(id)) = (role, names_app, string_at(grant, "/id")) else {
+                continue;
+            };
+            if found.as_ref().is_none_or(|(_, best)| role > *best) {
+                found = Some((id, role));
+            }
+        }
+        Ok(found)
     }
 
-    /// Gives the app `read` on the site.
+    /// Raises the app's grant to `role`: `PATCH /sites/{id}/permissions/{permission}`.
+    ///
+    /// # Errors
+    /// `Forbidden` for an account that may not change grants on this site; as any call.
+    pub async fn raise_site(
+        &self,
+        site_id: &str,
+        permission: &str,
+        role: SiteRole,
+    ) -> Result<(), DirError> {
+        let body = json!({ "roles": [role.as_str()] });
+        let request = Request {
+            method: Method::PATCH,
+            url: self.url(&["sites", site_id, "permissions", permission], None)?,
+            prefer: None,
+            body: Some(&body),
+            room: 0,
+            once: false,
+        };
+        self.send_with(&request).await.map(|_| ())
+    }
+
+    /// Gives the app `role` on the site.
     ///
     /// # Errors
     /// `Forbidden` for an account that may not grant on this site; as any call.
-    pub async fn grant_site(&self, site_id: &str, client_id: &str) -> Result<(), DirError> {
+    pub async fn grant_site(
+        &self,
+        site_id: &str,
+        client_id: &str,
+        role: SiteRole,
+    ) -> Result<(), DirError> {
         let body = json!({
-            "roles": ["read"],
+            "roles": [role.as_str()],
             "grantedToIdentities": [{
                 "application": { "id": client_id, "displayName": DISPLAY_NAME },
             }],
