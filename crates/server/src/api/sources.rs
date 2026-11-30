@@ -1376,6 +1376,20 @@ async fn change_sharepoint(
         return Err(ApiError::Forbidden);
     }
     let admin = actor.is_admin;
+    // What else is asked is judged before the mode changes, so a refusal changes nothing.
+    let current = state
+        .db()
+        .graph_state(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let poll_seconds = body.poll_seconds.filter(|s| *s != config.poll_seconds);
+    let show = match body.show_restricted {
+        Some(show) => {
+            let current = current.as_ref().ok_or(ApiError::SharePointNotApproved)?;
+            (show != current.show_restricted).then_some(show)
+        }
+        None => None,
+    };
     // A mode the library has already changes nothing.
     let mode = mode.filter(|mode| *mode != config.mode);
     // First, so that a refusal (a check, or changes still to be written) changes nothing else.
@@ -1405,19 +1419,6 @@ async fn change_sharepoint(
         }
         None => {}
     }
-    let current = state
-        .db()
-        .graph_state(library)
-        .await
-        .map_err(|e| ApiError::unavailable(&e))?;
-    let poll_seconds = body.poll_seconds.filter(|s| *s != config.poll_seconds);
-    let show = match body.show_restricted {
-        Some(show) => {
-            let current = current.as_ref().ok_or(ApiError::SharePointNotApproved)?;
-            (show != current.show_restricted).then_some(show)
-        }
-        None => None,
-    };
     if poll_seconds.is_some() || show.is_some() {
         let mut fields: Vec<&str> = Vec::new();
         if poll_seconds.is_some() {

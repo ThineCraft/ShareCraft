@@ -315,8 +315,11 @@ async fn check_out_library_is_refused_with_the_sentence() {
     assert_eq!(answer["error"], "sharepoint_library_strict");
     assert_eq!(answer["message"], CHECK_OUT);
     assert_eq!(env.mode_of(library).await, "read_only");
-    // The check file is deleted again.
+    // Graph cannot say this setting, so the write check made a file and found it out from the
+    // answer; the file is deleted again.
+    assert_eq!(env.check_names().len(), 1, "the write check was reached");
     assert_no_check_file(&env);
+    assert!(env.fake.recycle_bin(&env.drive).is_empty());
 }
 
 #[tokio::test]
@@ -346,15 +349,92 @@ async fn approval_minor_and_required_are_refused() {
             REQUIRED,
         ),
     ];
-    for (settings, sentence) in cases {
+    for (at, (settings, sentence)) in cases.into_iter().enumerate() {
         env.fake.set_library_settings(&env.drive, settings);
         let (status, answer) = env.switch(&env.admin, library, "read_write").await;
         assert_eq!(status, StatusCode::CONFLICT, "{settings:?}: {answer}");
         assert_eq!(answer["error"], "sharepoint_library_strict");
         assert_eq!(answer["message"], sentence, "{settings:?}");
         assert_eq!(env.mode_of(library).await, "read_only");
+        // Approval and minor versions are found out from the write answer (a file was made and
+        // deleted again); required columns are in the library's list, so nothing is written.
+        let reached = if at < 2 { at + 1 } else { 2 };
+        assert_eq!(env.check_names().len(), reached, "{settings:?}");
         assert_no_check_file(&env);
+        assert!(env.fake.recycle_bin(&env.drive).is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_failed_second_write_deletes_the_check_file() {
+    let env = Env::new().await;
+    env.fake.fail_replaces(Some(412));
+    let library = env.connected("Team").await;
+    let (status, answer) = env.switch(&env.admin, library, "read_write").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"], "sharepoint_write_check_failed");
+    assert_eq!(
+        answer["message"],
+        "The item changed in SharePoint meanwhile."
+    );
+    assert_eq!(env.mode_of(library).await, "read_only");
+    assert_eq!(env.check_names().len(), 1, "the file was made");
+    assert_no_check_file(&env);
+    assert!(env.fake.recycle_bin(&env.drive).is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_delete_leaves_the_file_and_the_library_read_only() {
+    let env = Env::new().await;
+    env.fake.fail_deletes(Some(423));
+    let library = env.connected("Team").await;
+    let (status, answer) = env.switch(&env.admin, library, "read_write").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"], "sharepoint_write_check_failed");
+    assert_eq!(
+        answer["message"],
+        "The file is locked or checked out in SharePoint."
+    );
+    assert_eq!(env.mode_of(library).await, "read_only");
+    // The check file could not be removed: it stays in the library (hidden from listings).
+    let names = env.check_names();
+    assert_eq!(names.len(), 1);
+    assert!(env.fake.child(&env.drive, &env.root, &names[0]).is_some());
+    assert!(env.server.records_db().events_of_kind("source.mode_changed").await.unwrap().is_empty());
+
+    // Well again, the switch is tried again and the new check leaves nothing of its own.
+    env.fake.fail_deletes(None);
+    let (status, answer) = env.switch(&env.admin, library, "read_write").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(env.check_names().len(), 2);
+}
+
+#[tokio::test]
+async fn a_refused_request_changes_nothing_else() {
+    let env = Env::new().await;
+    let library = env.connected("Team").await;
+    let (status, answer) = env.switch(&env.admin, library, "read_write").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, _) = env
+        .call(
+            &env.admin,
+            Method::DELETE,
+            &format!("/api/settings/microsoft365/libraries/{}", env.approval),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, answer) = env
+        .call(
+            &env.admin,
+            Method::PATCH,
+            &source_route(library),
+            Some(json!({ "mode": "read_only", "show_restricted": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"], "sharepoint_not_approved");
+    assert_eq!(env.mode_of(library).await, "read_write");
 }
 
 #[tokio::test]

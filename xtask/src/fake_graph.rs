@@ -519,6 +519,10 @@ struct State {
     /// The next simple write's answer carries another QuickXorHash, as when SharePoint rewrites
     /// the file on upload.
     rewrite_next: bool,
+    /// A status every content write onto an existing file is answered with instead.
+    replace_status: Option<u16>,
+    /// A status every delete is answered with instead.
+    delete_status: Option<u16>,
     /// Writes answered 2xx.
     writes: u64,
     repeat_items: bool,
@@ -613,6 +617,8 @@ impl FakeGraph {
                 max_file_size: None,
                 lose_next: false,
                 rewrite_next: false,
+                replace_status: None,
+                delete_status: None,
                 writes: 0,
                 repeat_items: false,
                 realm: true,
@@ -985,6 +991,18 @@ impl FakeGraph {
     /// as when SharePoint rewrites an Office file on upload.
     pub fn rewrite_next_upload(&self) {
         self.state().rewrite_next = true;
+    }
+
+    /// Answers every content write onto an existing file with this status (for example 412),
+    /// or, with `None`, as usual.
+    pub fn fail_replaces(&self, status: Option<u16>) {
+        self.state().replace_status = status;
+    }
+
+    /// Answers every delete, to the recycle bin or for good, with this status (for example
+    /// 423), or, with `None`, as usual.
+    pub fn fail_deletes(&self, status: Option<u16>) {
+        self.state().delete_status = status;
     }
 
     /// A live file's bytes.
@@ -2598,6 +2616,9 @@ fn write(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) 
 
 fn put_content(st: &mut State, req: &Request, drive: &str, at: At<'_>, app: &str) -> Response {
     let max = st.max_file_size;
+    if let (Some(status), At::Item(_)) = (st.replace_status, &at) {
+        return Response::error(status, "generalException", "The write was refused.");
+    }
     let d = match writable(st, drive, app) {
         Ok(d) => d,
         Err(response) => return response,
@@ -2836,6 +2857,9 @@ fn patch_item(st: &mut State, req: &Request, drive: &str, id: &str, app: &str) -
 /// `DELETE` (to the recycle bin) and `permanentDelete` (`bin` false).
 fn delete_item(st: &mut State, drive: &str, id: &str, bin: bool, app: &str) -> Response {
     let permanent_allowed = st.permanent_delete;
+    if let Some(status) = st.delete_status {
+        return Response::error(status, "generalException", "The delete was refused.");
+    }
     let d = match writable(st, drive, app) {
         Ok(d) => d,
         Err(response) => return response,

@@ -36,6 +36,7 @@ fn free_bytes_of(path: &Path) -> io::Result<u64> {
 fn windows_free(wide: &[u16]) -> io::Result<u64> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
+    debug_assert_eq!(wide.last(), Some(&0), "the path must end with a NUL");
     let mut available: u64 = 0;
     // SAFETY: `wide` is NUL-ended (the caller adds the NUL) and outlives the call; the first
     // output points at a live `u64` and the other two are null, which the function allows.
