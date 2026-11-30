@@ -52,6 +52,7 @@ import {
   signinStartErrorText,
   signinView,
   SETUP_COMMAND_INTRO,
+  SIGNIN_START_PENDING,
   SETUP_ONE_LINE_NOTE,
   SETUP_POLICY_NOTE,
   SETUP_SAVED_LINES,
@@ -100,7 +101,7 @@ let signinPolling = false; // whether a run is being followed (the timers rest w
 let signinPollSeq = 0; // each poll takes a number; an answer with an old number is ignored
 let signinFailures = 0; // polls that failed in a row
 let signinFailSince = null; // when the failures began
-let signinArranged = false; // whether "Set it up by hand" is arranged for this page load
+let signinArranged = null; // whether sign-in was available when "Set it up by hand" is arranged for this page load
 let cmdRun = null; // the setup command on show: {expiresAt, state}
 let cmdTimer = null; // the next poll of its state
 let cmdClock = null; // the tick that keeps its minutes right
@@ -977,14 +978,22 @@ function signinAvailable() {
   return m365Answer?.signin_available === true;
 }
 
-/** Once per page load: with no sign-in available the manual parts show as they always did. */
+/**
+ * With no sign-in available the manual parts show open, as they always did; with one they fold
+ * under "Set it up by hand". Runs on every answer, so the parts fold once a setup command has
+ * made Set up with Microsoft available.
+ */
 function arrangeSignin() {
-  if (signinArranged) return;
-  signinArranged = true;
-  if (signinAvailable()) return;
+  const available = signinAvailable();
+  if (signinArranged === available) return;
+  const first = signinArranged === null;
+  signinArranged = available;
   for (const id of ['m365-manual', 'm365-grant-manual']) {
     const details = $(id);
-    details.replaceWith(...[...details.childNodes].filter((node) => node.nodeName !== 'SUMMARY'));
+    const summary = details.querySelector(':scope > summary');
+    if (summary) summary.hidden = !available;
+    if (!available) details.open = true;
+    else if (!first) details.open = false;
   }
 }
 
@@ -1204,8 +1213,39 @@ $('m365-signin-form').addEventListener('submit', async (event) => {
   const library = $('m365-signin-library').value.trim();
   if (name) body.name = name;
   if (library) body.library = library;
-  await startSignin(body, organisationOf(address));
+  const start = $('m365-signin-start');
+  start.disabled = true;
+  showStartPending();
+  try {
+    await startSignin(body, organisationOf(address));
+  } finally {
+    // Any answer ends the wait; renderSignin draws the run if one began, else the note goes.
+    if (signinRun) renderSignin(signinLast, true);
+    else {
+      $('m365-signin-panel').hidden = true;
+      signinShown = null;
+      start.disabled = false;
+    }
+  }
 });
+
+/** The first Set up with Microsoft after a command can wait about a minute: say so, in the status area. */
+function showStartPending() {
+  const panel = $('m365-signin-panel');
+  const host = $(PANEL_HOSTS.setup);
+  if (panel.parentElement !== host) host.append(panel);
+  panel.hidden = false;
+  $('m365-signin-title').textContent = '';
+  const line = $('m365-signin-status');
+  line.classList.add('ok');
+  line.setAttribute('role', 'status');
+  line.textContent = SIGNIN_START_PENDING;
+  $('m365-signin-codebox').hidden = true;
+  $('m365-signin-steps').hidden = true;
+  $('m365-signin-actions').replaceChildren();
+  $('m365-signin-actions').dataset.key = '';
+  signinShown = 'pending';
+}
 
 $('m365-signin-copy').addEventListener('click', async () => {
   const text = signinRun?.code?.userCode;
@@ -1347,15 +1387,20 @@ async function pollCommand() {
   }
   cmdFailures = 0;
   cmdFailSince = null;
-  // A newer command (made elsewhere) leaves this page's code void; the server then reports no state.
-  const view = drawCommand(result.data?.state === null ? { state: 'expired' } : result.data, false);
+  // /current answers with the newest live command. Another one (made in another tab or window),
+  // or none, means this page's code is void: its lines would serve an expired script.
+  const current = result.data ?? {};
+  const mine = current.state !== null && typeof current.state === 'string'
+    && new Date(current.expires_at).getTime() === new Date(cmdRun.expiresAt).getTime();
+  const view = drawCommand(mine ? current : { state: current.state === null ? 'expired' : 'replaced' }, false);
   if (view.polling) return armCommandPolling(SIGNIN_POLL_MS);
   stopCommandPolling();
   if (view.state === 'done') {
+    // Set up with Microsoft is now available. The command card goes back to "registered in ..."
+    // with Make a new setup client, and the manual parts fold away.
+    cmdRun = null;
+    $('m365-command-panel').hidden = true;
     await showMicrosoft365();
-    // The panel is drawn again with "Set up with Microsoft"; this sentence stays until the next command.
-    $('m365-command-panel').hidden = false;
-    $('m365-command-lines').hidden = true;
   }
 }
 
@@ -1377,7 +1422,14 @@ document.addEventListener('visibilitychange', () => {
 
 async function makeCommand() {
   noteIn('m365-command-msg', '');
-  const result = await api('POST', '/settings/microsoft365/setup-commands', { origin: location.origin });
+  const buttons = [$('m365-command-make'), $('m365-command-again')];
+  for (const button of buttons) button.disabled = true;
+  let result;
+  try {
+    result = await api('POST', '/settings/microsoft365/setup-commands', { origin: location.origin });
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
   if (!result.ok) {
     noteIn('m365-command-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
     return $('m365-command-msg').focus();

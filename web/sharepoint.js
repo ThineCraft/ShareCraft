@@ -494,12 +494,17 @@ export const SETUP_POLICY_NOTE =
 export const SETUP_ONE_LINE_NOTE = "The one-line command above is not stopped by PowerShell's script policy.";
 
 export const SETUP_COMMAND_EXPIRED = 'This setup command expired. Make a new one.';
+/** Shown when another command (made in another tab or window) took the place of this page's. */
+export const SETUP_COMMAND_REPLACED = 'This setup command was replaced. Make a new one.';
+/** Shown while Set up with Microsoft waits for the server (a brand-new setup client can take a minute). */
+export const SIGNIN_START_PENDING = 'Starting the sign-in. With a new ShareCraft Setup this can take a minute.';
 
 const SETUP_COMMAND_STATES = {
   waiting: 'Waiting for the command',
   fetched: 'The script was fetched. Finish the Microsoft sign-in.',
   done: 'ShareCraft Setup is ready.',
   expired: SETUP_COMMAND_EXPIRED,
+  replaced: SETUP_COMMAND_REPLACED,
 };
 
 /** "5 minutes left" for the command's code; empty once it has run out. */
@@ -524,7 +529,7 @@ export function setupCommandView(answer, expiresAt, now = Date.now()) {
     status: SETUP_COMMAND_STATES[state],
     showLines: state === 'waiting' || state === 'fetched',
     polling: state === 'waiting' || state === 'fetched',
-    ok: state !== 'expired',
+    ok: state !== 'expired' && state !== 'replaced',
     minutes: state === 'waiting' || state === 'fetched' ? commandMinutesText(expiresAt, now) : '',
   };
 }

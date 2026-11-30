@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import {
   APPROVE_AGAIN_NOTE,
   SETUP_COMMAND_EXPIRED,
+  SETUP_COMMAND_REPLACED,
+  SIGNIN_START_PENDING,
   SETUP_ONE_LINE_NOTE,
   SETUP_POLICY_NOTE,
   SETUP_SAVED_LINES,
@@ -550,4 +552,21 @@ test('the settings page offers the setup command and sends the origin like other
   assert.doesNotMatch(js, /(localStorage|sessionStorage|history\.(push|replace)State)[^\n]*cmd/);
   const css = read('style.css');
   assert.match(css, /\.cmd\{[^}]*overflow:auto/);
+});
+
+test('a_replaced_setup_command_says_so_and_stops_polling', () => {
+  const view = setupCommandView({ state: 'replaced' }, '2099-01-01T00:00:00Z');
+  assert.equal(view.status, 'This setup command was replaced. Make a new one.');
+  assert.equal(SETUP_COMMAND_REPLACED, view.status);
+  assert.equal(view.polling, false);
+  assert.equal(view.showLines, false);
+  assert.equal(view.ok, false);
+});
+
+test('the_pending_start_note_and_the_buttons_that_wait_for_their_post', () => {
+  assert.equal(SIGNIN_START_PENDING, 'Starting the sign-in. With a new ShareCraft Setup this can take a minute.');
+  const js = read('sharing.js');
+  assert.match(js, /start\.disabled = true;\s*showStartPending\(\)/);
+  assert.match(js, /for \(const button of buttons\) button\.disabled = true;/);
+  assert.match(js, /arrangeSignin\(\);/);
 });

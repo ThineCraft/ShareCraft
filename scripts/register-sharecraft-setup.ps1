@@ -1,12 +1,13 @@
 <#
 .SYNOPSIS
-    Creates or updates ThineCraft's "ShareCraft Setup" app registration after one admin sign-in.
+    Creates or updates a "ShareCraft Setup" app registration after one admin sign-in.
 
 .DESCRIPTION
-    ShareCraft Setup is the public client every customer's admin signs in through when they click
-    "Set up with Microsoft". ThineCraft registers it once, in ThineCraft's own tenant, and its
-    application (client) id is built into ShareCraft as DEFAULT_SETUP_CLIENT_ID. It holds no
-    secret, so the id is safe to ship.
+    ShareCraft Setup is the public client an admin signs in through when they click "Set up with
+    Microsoft". It is registered in the Microsoft organisation that will own it: each ShareCraft
+    installation can register its own through its setup command (which serves this script with
+    -ShareCraft and -Code filled in), and a publisher can register one to build in as
+    DEFAULT_SETUP_CLIENT_ID. It holds no secret, so its id is safe to share.
 
     This script signs you in with a device code through Microsoft's own "Microsoft Graph Command
     Line Tools" public client (used only for this one-off job), then creates the registration,
@@ -23,7 +24,7 @@
 
 .PARAMETER Tenant
     The tenant to sign in to: "organizations" (default) for your work account's home tenant, or
-    ThineCraft's tenant id or domain if your account belongs to several.
+    the tenant id or domain of the organisation that will own ShareCraft Setup if your account belongs to several.
 
 .PARAMETER LoginBase
     The sign-in service. Change it only to test against `cargo xtask fake-graph`.
@@ -54,7 +55,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ([bool]$ShareCraft -ne [bool]$Code) {
-    throw 'Give both -ShareCraft and -Code, or neither.'
+    Write-Warning 'Give both -ShareCraft and -Code, or neither.'
+    return
 }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -117,15 +119,48 @@ function Get-StatusCode {
     return 0
 }
 
+$ByHandSentence = 'If your organisation blocks this, set ShareCraft up by hand with the steps on the Sharing settings page.'
+
+# True when Microsoft refused in a way that means the Graph CLI app or device-code sign-in is
+# blocked for this organisation: Conditional Access, consent, unverified app, app not found.
+function Test-SignInBlocked {
+    param($Body)
+    if (-not $Body) { return $false }
+    $names = $Body.PSObject.Properties.Name
+    $error_ = if ($names -contains 'error') { [string]$Body.error } else { '' }
+    if ($error_ -eq 'access_denied' -or $error_ -eq 'unauthorized_client') { return $true }
+    $text = if ($names -contains 'error_description') { [string]$Body.error_description } else { '' }
+    if ($names -contains 'error_codes') { $text += ' ' + (($Body.error_codes | ForEach-Object { "AADSTS$_" }) -join ' ') }
+    return [bool]($text -match 'AADSTS(5300[0-4]|65001|90094|90095|700016)(?!\d)')
+}
+
+function Get-SignInFailure {
+    param([string]$Prefix, $ErrorRecord)
+    $body = Get-ErrorBody $ErrorRecord
+    $detail = if ($body -and ($body.PSObject.Properties.Name -contains 'error_description')) { $body.error_description } else { $ErrorRecord.Exception.Message }
+    $message = "${Prefix}: $detail"
+    if (Test-SignInBlocked $body) { $message += " $ByHandSentence" }
+    return $message
+}
+
 function Invoke-SetupSignIn {
     $scope = 'openid https://graph.microsoft.com/Application.ReadWrite.All'
-    $device = Invoke-RestMethod -Method Post -Uri "$LoginBase/$Tenant/oauth2/v2.0/devicecode" `
-        -ContentType 'application/x-www-form-urlencoded' `
-        -Body @{ client_id = $GraphCliClientId; scope = $scope }
+    try {
+        $device = Invoke-RestMethod -Method Post -Uri "$LoginBase/$Tenant/oauth2/v2.0/devicecode" `
+            -ContentType 'application/x-www-form-urlencoded' `
+            -Body @{ client_id = $GraphCliClientId; scope = $scope }
+    } catch {
+        throw (Get-SignInFailure 'The sign-in could not start' $_)
+    }
 
     Write-Host ''
-    Write-Host "Sign in as an admin of ThineCraft's tenant (Global Administrator, or Application"
-    Write-Host 'Administrator / Cloud Application Administrator):'
+    if ($ShareCraft) {
+        Write-Host 'Sign in as an administrator of your Microsoft organisation (Global Administrator,'
+        Write-Host 'Application Administrator or Cloud Application Administrator):'
+    } else {
+        Write-Host 'Sign in as an administrator of the Microsoft organisation that will own ShareCraft Setup'
+        Write-Host '(Global Administrator, Application Administrator or Cloud Application Administrator):'
+    }
     Write-Host ''
     Write-Host "  1. Open  $($device.verification_uri)"
     Write-Host "  2. Enter $($device.user_code)"
@@ -147,7 +182,8 @@ function Invoke-SetupSignIn {
                 }
             return $token
         } catch {
-            $body = Get-ErrorBody $_
+            $failure = $_
+            $body = Get-ErrorBody $failure
             $code = if ($body -and ($body.PSObject.Properties.Name -contains 'error')) { $body.error } else { $null }
             switch ($code) {
                 'authorization_pending' { continue }
@@ -155,10 +191,7 @@ function Invoke-SetupSignIn {
                 'authorization_declined' { throw 'The sign-in was declined.' }
                 'expired_token' { throw 'The code expired before the sign-in finished. Run the script again.' }
                 'bad_verification_code' { throw 'Microsoft did not recognise the code. Run the script again.' }
-                default {
-                    $detail = if ($body -and ($body.PSObject.Properties.Name -contains 'error_description')) { $body.error_description } else { $_.Exception.Message }
-                    throw "The sign-in failed: $detail"
-                }
+                default { throw (Get-SignInFailure 'The sign-in failed' $failure) }
             }
         }
     }
@@ -250,6 +283,9 @@ try {
         Write-Host '(crates/server/src/config.rs), or set SHARECRAFT_GRAPH_SETUP_CLIENT_ID to try it first.'
         Write-Host 'Microsoft can take a few minutes to make a new registration usable everywhere.'
     }
+} catch {
+    # Plain words, no red error record: under `irm | iex` that would show script positions.
+    Write-Warning $_.Exception.Message
 } finally {
     $Token = $null
     $TenantId = $null
