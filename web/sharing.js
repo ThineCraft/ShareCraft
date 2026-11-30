@@ -99,7 +99,6 @@ let m365Grant = null; // what "Check" under the grant request asks again
 let signinRun = null; // {id, purpose, organisation, openUrl: string | null}
 let signinLast = null; // the last status answer for that run
 let signinTimer = null; // the next poll
-let signinClock = null; // unused since the device code went; kept so that stopPolling stays simple
 let signinBusy = false; // a start is being answered, or a run is waiting or working
 let publishTimer = null; // the one-second tick of the ShareCraft Setup publishing countdown
 let signinShown = null; // the kind of panel on show, so that focus moves only when it changes
@@ -1173,9 +1172,7 @@ function renderSignin(run, quiet = false) {
 
 function stopPolling() {
   clearTimeout(signinTimer);
-  clearInterval(signinClock);
   signinTimer = null;
-  signinClock = null;
   signinPolling = false;
   signinPollSeq += 1; // an answer still on its way is ignored
   signinFailures = 0;
@@ -1185,12 +1182,9 @@ function stopPolling() {
 /** Sets the timer and the clock going; nothing runs while the page is hidden. */
 function armPolling(delay) {
   clearTimeout(signinTimer);
-  clearInterval(signinClock);
   signinTimer = null;
-  signinClock = null;
   if (!signinPolling || document.hidden) return;
   signinTimer = setTimeout(pollSignin, delay);
-
 }
 
 function beginPolling() {
@@ -1203,9 +1197,7 @@ document.addEventListener('visibilitychange', () => {
   if (!signinPolling || !signinRun) return;
   if (document.hidden) {
     clearTimeout(signinTimer);
-    clearInterval(signinClock);
     signinTimer = null;
-    signinClock = null;
     signinPollSeq += 1;
     // Time spent hidden never counts toward giving up.
     signinFailures = 0;
@@ -1300,13 +1292,19 @@ function closeSigninTab(tab) {
 }
 
 /**
- * Starts a run, sends the tab opened in the click to Microsoft, and follows the run. 	ab is that
+ * Starts a run, sends the tab opened in the click to Microsoft, and follows the run. "tab" is that
  * blank tab, or null when the browser refused it: the link "Open the Microsoft sign-in" shows then.
  */
 async function startSignin(body, organisation, tab = null) {
   noteIn('m365-msg', '');
   $('m365-command-unregistered').hidden = true;
-  const result = await api('POST', '/settings/microsoft365/signins', { ...body, origin: location.origin });
+  let result;
+  try {
+    result = await api('POST', '/settings/microsoft365/signins', { ...body, origin: location.origin });
+  } catch (error) {
+    closeSigninTab(tab);
+    throw error;
+  }
   if (!result.ok) {
     closeSigninTab(tab);
     if (result.error === 'address_not_registered') {

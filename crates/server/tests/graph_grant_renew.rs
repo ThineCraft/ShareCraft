@@ -454,7 +454,8 @@ async fn grant_scopes_are_only_sites_full_control() {
     assert_eq!(run["state"], "done", "{run}");
     let asked = env.fake.authorize_requests();
     let last: Vec<&str> = asked.last().unwrap().scope.split_whitespace().collect();
-    assert_eq!(last.len(), 2, "{last:?}");
+    assert_eq!(last.len(), 3, "{last:?}");
+    assert!(last.contains(&"profile"), "{last:?}");
     assert!(last.contains(&"openid"), "{last:?}");
     assert!(
         last.iter().any(|s| s.ends_with("/Sites.FullControl.All")),

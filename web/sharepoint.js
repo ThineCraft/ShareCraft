@@ -228,7 +228,7 @@ export function originAllowsMicrosoftSignin(origin) {
 /** How long a brand-new ShareCraft Setup needs before Microsoft knows it (D122). */
 export const PUBLISH_SECONDS = 90;
 
-/** Whole seconds until Microsoft has published ShareCraft Setup, registered at egisteredAt; 0 once it has, or when unknown. */
+/** Whole seconds until Microsoft has published ShareCraft Setup, registered at registeredAt; 0 once it has, or when unknown. */
 export function publishSecondsLeft(registeredAt, now = Date.now()) {
   if (typeof registeredAt !== 'string' || registeredAt === '') return 0;
   const start = new Date(registeredAt).getTime();

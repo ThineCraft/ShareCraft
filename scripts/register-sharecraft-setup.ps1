@@ -39,6 +39,8 @@
     are given, the script posts the new client id and the organisation id back to that server.
     ShareCraft serves this script with both already filled in. The script registers
     <ShareCraft>/api/microsoft365/signin-callback as a redirect address and posts it back too.
+    With -ShareCraft alone (no -Code) it only registers that redirect address and posts nothing;
+    use this for a ShareCraft whose setup client is fixed by SHARECRAFT_GRAPH_SETUP_CLIENT_ID.
 
 .PARAMETER Code
     The one-time code of the setup command (with -ShareCraft).
@@ -48,6 +50,12 @@
 
 .EXAMPLE
     .\scripts\register-sharecraft-setup.ps1
+    Registers the client for a publisher (then register each ShareCraft address, as below).
+
+.EXAMPLE
+    .\scripts\register-sharecraft-setup.ps1 -ShareCraft https://sharecraft.example.com
+    Also registers that ShareCraft's sign-in callback; prints the client id to set as
+    SHARECRAFT_GRAPH_SETUP_CLIENT_ID on that ShareCraft.
 #>
 [CmdletBinding()]
 param(
@@ -61,8 +69,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if ([bool]$ShareCraft -ne [bool]$Code) {
-    Write-Warning 'Give both -ShareCraft and -Code, or neither.'
+if ($Code -and -not $ShareCraft) {
+    Write-Warning 'Give -ShareCraft with -Code.'
     return
 }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -277,7 +285,7 @@ function Receive-AuthorizationCode {
 }
 
 function Invoke-SetupSignIn {
-    $scope = 'openid https://graph.microsoft.com/Application.ReadWrite.All'
+    $scope = 'openid profile https://graph.microsoft.com/Application.ReadWrite.All'
     $port = Get-FreeLoopbackPort
     # Microsoft ignores the port of a localhost address, so any free port matches the registered one.
     $redirect = "http://localhost:$port/"
@@ -400,7 +408,7 @@ try {
         Write-Host "Updated the existing '$DisplayName' registration."
     }
 
-    if ($ShareCraft) {
+    if ($ShareCraft -and $Code) {
         if (-not $TenantId) { throw 'The sign-in did not say which organisation it belongs to.' }
         $payload = @{ client_id = [string]$app.appId; tenant_id = $TenantId; redirect_uri = $callback } | ConvertTo-Json -Compress
         try {
@@ -420,8 +428,15 @@ try {
         Write-Host ''
         Write-Host "Application (client) id: $($app.appId)"
         Write-Host ''
-        Write-Host 'This id is not secret. Put it into ShareCraft as DEFAULT_SETUP_CLIENT_ID'
-        Write-Host '(crates/server/src/config.rs), or set SHARECRAFT_GRAPH_SETUP_CLIENT_ID to try it first.'
+        if ($ShareCraft) {
+            Write-Host "Registered the ShareCraft address $callback. Set SHARECRAFT_GRAPH_SETUP_CLIENT_ID=$($app.appId) on that ShareCraft."
+        } else {
+            Write-Host 'This id is not secret. Put it into ShareCraft as DEFAULT_SETUP_CLIENT_ID'
+            Write-Host '(crates/server/src/config.rs), or set SHARECRAFT_GRAPH_SETUP_CLIENT_ID to try it first.'
+            Write-Host 'ShareCraft''s own sign-in also needs its address registered: run this again with'
+            Write-Host '-ShareCraft <address>, or add <address>/api/microsoft365/signin-callback under'
+            Write-Host 'Mobile and desktop applications on the registration.'
+        }
         Write-Host 'Microsoft can take a few minutes to make a new registration usable everywhere.'
     }
 } catch {

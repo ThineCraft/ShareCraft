@@ -75,7 +75,7 @@ pub enum SigninScopes {
 }
 
 impl SigninScopes {
-    /// The `scope` form value: `openid` and the Graph permissions this job needs.
+    /// The `scope` form value: `openid profile` (so the ID token names the account) and the Graph\n    /// permissions this job needs.
     #[must_use]
     pub fn scope(self) -> String {
         let names: &[&str] = match self {
@@ -91,7 +91,7 @@ impl SigninScopes {
             SigninScopes::Grant => &["Sites.FullControl.All"],
             SigninScopes::Renew => &["Application.ReadWrite.All"],
         };
-        let mut scope = "openid".to_owned();
+        let mut scope = "openid profile".to_owned();
         for name in names {
             scope.push(' ');
             scope.push_str(GRAPH);
@@ -810,7 +810,8 @@ mod tests {
             assert!(scope.starts_with("openid"), "{scope}");
             assert!(!scope.contains("offline_access"), "{scope}");
             let parts: Vec<&str> = scope.split(' ').collect();
-            assert_eq!(parts.len(), wanted.len() + 1, "{scope}");
+            assert_eq!(parts.len(), wanted.len() + 2, "{scope}");
+            assert!(scope.starts_with("openid profile"), "{scope}");
             for name in wanted {
                 assert!(parts.contains(&name), "{scope}");
             }
