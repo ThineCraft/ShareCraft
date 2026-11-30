@@ -872,6 +872,177 @@ async fn sharepoint_restore_to_an_older_version_is_taken_in() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
+/// Discard of a live room's queued save: refused while the room is open (its next checkpoint
+/// would queue the bytes again), and once it has closed the discard sticks. Neither a live-base
+/// read nor opening the room again queues the discarded bytes, and the room opens on SharePoint's.
+#[tokio::test]
+async fn discarded_live_change_stays_discarded() {
+    let env = Env::new().await;
+    let doc = env.held_file("book.xlsx", b"book in sharepoint").await;
+    let (mut socket, _) = join(&env, doc).await;
+    checkpoint(&env, doc, &mut socket, 1, b"book one").await;
+    assert_eq!(env.pending_blob(doc).await, Some(BlobRef::of(b"book one")));
+    let route = format!("/api/libraries/{}/source/writes/{}", env.library.0, doc.0);
+
+    // While the room is open the discard is refused, and the save stays queued.
+    let (status, body) = call(&env.server, &env.admin, Method::DELETE, &route, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "sharepoint_room_open");
+    assert_eq!(env.pending_blob(doc).await, Some(BlobRef::of(b"book one")));
+
+    // Once the room has closed, the discard is made.
+    send_live(&mut socket, &LiveClientMsg::Leave).await;
+    drop(socket);
+    let mut answer = (StatusCode::CONFLICT, Value::Null);
+    for _ in 0..100 {
+        answer = call(&env.server, &env.admin, Method::DELETE, &route, None).await;
+        if answer.0 != StatusCode::CONFLICT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(answer.0, StatusCode::NO_CONTENT, "{}", answer.1);
+    assert!(env.pending_blob(doc).await.is_none());
+
+    // A live-base read does not queue the discarded bytes again.
+    let response = env
+        .server
+        .http(Some(&env.admin))
+        .get(env.server.url(&format!("/api/docs/{}/live-base", doc.0)))
+        .query(&[("at", "0")])
+        .send()
+        .await
+        .unwrap();
+    // The held bytes are brought in step before the position is judged, whatever the answer.
+    assert_ne!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(env.pending_blob(doc).await.is_none(), "queued again");
+    assert_eq!(
+        env.git_current(doc).await,
+        BlobRef::of(b"book in sharepoint").sha256
+    );
+
+    // Nor does opening the room: it opens on SharePoint's bytes.
+    let (mut socket, revision) = join(&env, doc).await;
+    let revision = revision.expect("the room opens on the held bytes");
+    assert_eq!(env.bytes_at(doc, &revision).await, b"book in sharepoint");
+    assert!(env.pending_blob(doc).await.is_none(), "queued again");
+    send_live(&mut socket, &LiveClientMsg::Leave).await;
+    drop(socket);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(env.pending_blob(doc).await.is_none(), "queued again");
+    assert_eq!(env.send_later().await, 0);
+    assert_eq!(env.content("book.xlsx").unwrap(), b"book in sharepoint");
+}
+
+/// A room's edits after its last saved checkpoint (the room emptied before saving them) reach
+/// the queue only when the file opens again: switching to read-only meanwhile would strand them,
+/// so it is refused.
+#[tokio::test]
+async fn read_only_switch_waits_for_an_unsaved_tail() {
+    let env = Env::new().await;
+    let doc = env.held_file("book.xlsx", b"book in sharepoint").await;
+    let (mut socket, _) = join(&env, doc).await;
+    checkpoint(&env, doc, &mut socket, 1, b"book one").await;
+    assert_eq!(env.send_later().await, 1);
+    // A change the room never saves: its checkpoint ticket is not answered.
+    send_change(&mut socket, 2, 1).await;
+    write_ticket(&mut socket).await;
+    send_live(&mut socket, &LiveClientMsg::Leave).await;
+    drop(socket);
+    let route = format!("/api/libraries/{}/source", env.library.0);
+    let mut answer = (StatusCode::CONFLICT, Value::Null);
+    for _ in 0..100 {
+        send_due(&env.state, OffsetDateTime::now_utc()).await;
+        answer = call(
+            &env.server,
+            &env.admin,
+            Method::PATCH,
+            &route,
+            Some(json!({ "mode": "read_only" })),
+        )
+        .await;
+        if answer.1["error"] != "sharepoint_room_open" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(answer.0, StatusCode::CONFLICT, "{}", answer.1);
+    assert_eq!(
+        answer.1["error"], "sharepoint_unsaved_edits",
+        "{}",
+        answer.1
+    );
+    let (config, _) = env.db().source_of(env.library).await.unwrap().unwrap();
+    assert_eq!(config.mode, SourceMode::ReadWrite);
+}
+
+/// A room that opens while the switch to read-only is being made: it waits for the switch, and
+/// then opens as the read-only file it now is, never as a live room whose saves are refused.
+#[tokio::test]
+async fn no_live_room_opens_during_the_read_only_switch() {
+    let env = Env::new().await;
+    let doc = env.held_file("book.xlsx", b"book in sharepoint").await;
+    let (reached, release) = server::sharepoint_switch::hold_next_read_only_for_tests(env.library);
+    let route = format!("/api/libraries/{}/source", env.library.0);
+    let request = env
+        .server
+        .http(Some(&env.admin))
+        .patch(env.server.url(&route))
+        .json(&json!({ "mode": "read_only" }));
+    let switch = tokio::spawn(async move { request.send().await.unwrap().status() });
+    reached.notified().await;
+
+    // Someone opens the file while the switch has looked for open rooms and found none.
+    let addr = env.server.addr;
+    let cookie_user = env.admin.clone();
+    let opening = tokio::spawn(async move {
+        let mut socket = common::open_socket(addr, doc, &cookie_user).await;
+        send_live(
+            &mut socket,
+            &LiveClientMsg::LiveJoin {
+                client: ClientId(Uuid::new_v4()),
+                protocol: protocol::live::LIVE_PROTOCOL,
+                format: FORMAT.to_owned(),
+                resume: None,
+                seen: None,
+                can_checkpoint: true,
+                build: LiveBuild::Browser,
+                returning_through: None,
+            },
+        )
+        .await;
+        // A live room answers `live_joined`; a file session closes on a live join.
+        use futures_util::StreamExt;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                        if matches!(
+                            serde_json::from_str::<LiveServerMsg>(&text),
+                            Ok(LiveServerMsg::LiveJoined { .. })
+                        ) {
+                            return true;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    _ => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release.notify_one();
+    assert_eq!(switch.await.unwrap(), StatusCode::OK);
+    assert!(
+        !opening.await.unwrap(),
+        "a live room opened on a read-only file"
+    );
+    let (config, _) = env.db().source_of(env.library).await.unwrap().unwrap();
+    assert_eq!(config.mode, SourceMode::ReadOnly);
+}
+
 #[tokio::test]
 async fn read_only_switch_waits_for_open_rooms() {
     let env = Env::new().await;

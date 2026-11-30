@@ -719,10 +719,10 @@ async function retryWrite(item) {
   focusRow(item.id);
 }
 
-/** Discard: asks first; a new file is deleted, a changed one shows what the bucket has. */
+/** Discard: asks first; a new file is deleted, a changed one shows what the bucket (or SharePoint) has. */
 async function discardWrite(item) {
   const isNew = item.external !== true;
-  if (!(await confirmDialog(discardQuestion(isNew), 'Discard'))) {
+  if (!(await confirmDialog(discardQuestion(isNew, source?.kind), 'Discard'))) {
     focusWriteButton(item.id, 'discard');
     return;
   }

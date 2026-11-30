@@ -560,29 +560,49 @@ pub fn runnable(
 /// entries of `sorted` (in queue order) held back by an earlier entry that `starts` a hold, or
 /// by an earlier entry held in turn. An entry holds back the later entries of its own item and,
 /// when it makes a folder, the later entries of every item below that folder (`below(node,
-/// folder)`), transitively.
+/// folder)`), transitively. A content change below such a folder is held whatever its place, as
+/// [`runnable`] holds it behind any queued folder create above it (a file saved first and moved
+/// later into the new folder), and then holds the later entries of its own item too.
 fn held_back(
     sorted: &[&QueueEntry],
     starts: impl Fn(&QueueEntry) -> bool,
     below: impl Fn(NodeId, NodeId) -> bool,
 ) -> HashSet<i64> {
-    let mut held_nodes: HashSet<NodeId> = HashSet::new();
-    let mut held_folders: HashSet<NodeId> = HashSet::new();
-    let mut out = HashSet::new();
-    for entry in sorted {
-        let held = held_nodes.contains(&entry.node)
-            || held_folders.iter().any(|folder| below(entry.node, *folder));
-        if held {
-            out.insert(entry.seq);
-        }
-        if held || starts(entry) {
-            held_nodes.insert(entry.node);
-            if is_folder_op(entry) {
-                held_folders.insert(entry.node);
+    // Content changes held whatever their place; grows until nothing more is found.
+    let mut early: HashSet<i64> = HashSet::new();
+    loop {
+        let mut held_nodes: HashSet<NodeId> = HashSet::new();
+        let mut held_folders: HashSet<NodeId> = HashSet::new();
+        let mut out = HashSet::new();
+        for entry in sorted {
+            let held = early.contains(&entry.seq)
+                || held_nodes.contains(&entry.node)
+                || held_folders.iter().any(|folder| below(entry.node, *folder));
+            if held {
+                out.insert(entry.seq);
+            }
+            if held || starts(entry) {
+                held_nodes.insert(entry.node);
+                if is_folder_op(entry) {
+                    held_folders.insert(entry.node);
+                }
             }
         }
+        let more: Vec<i64> = sorted
+            .iter()
+            .filter(|entry| {
+                matches!(entry.what, Queued::Content(_))
+                    && !out.contains(&entry.seq)
+                    && !starts(entry)
+                    && held_folders.iter().any(|folder| below(entry.node, *folder))
+            })
+            .map(|entry| entry.seq)
+            .collect();
+        if more.is_empty() {
+            return out;
+        }
+        early.extend(more);
     }
-    out
 }
 
 /// The places (`seq`, in order) of the entries of `queue` that depend on the entry at `failed`:
@@ -2598,6 +2618,10 @@ async fn check_undo(state: &AppState, actor: &User, entry: &QueueEntry) -> Resul
                 .await
                 .map_err(|e| ApiError::unavailable(&e))?
                 .is_some();
+            // A live room's next checkpoint would queue the discarded bytes again.
+            if crate::sharepoint_live::live_room_open(state, collab_core::ids::DocId(node.0)) {
+                return Err(ApiError::SharePointFileOpen);
+            }
             if !tracked {
                 let access = db
                     .effective_access(actor.id, node)
@@ -2677,7 +2701,7 @@ async fn undo(
             .await
         }
         // A changed file shows SharePoint's bytes again (its withdrawal gave it a fresh
-        // revision); a new file goes.
+        // revision), also in a live room's history so they stay; a new file goes.
         Queued::Content(_) => {
             let tracked = db
                 .source_item_of(node)
@@ -2685,7 +2709,7 @@ async fn undo(
                 .map_err(|e| ApiError::unavailable(&e))?
                 .is_some();
             if tracked {
-                Ok(())
+                crate::sharepoint_live::after_discard(state, collab_core::ids::DocId(node.0)).await
             } else {
                 crate::api::nodes::delete_one(state, actor, node).await
             }
@@ -2895,6 +2919,27 @@ mod tests {
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
         assert_eq!(runnable(&queue, &ancestors, now), [1, 8, 13]);
         assert_eq!(below_of(&ancestors), below);
+    }
+
+    /// A file's save staged before the folder it was later moved into: `runnable` holds it back
+    /// behind that folder's create whatever its place, so a failed create counts it as one of
+    /// its dependents too.
+    #[test]
+    fn content_staged_before_its_folder_depends_on_it() {
+        use EntryState::{Failed, Ready};
+        // 16 a file saved first, then moved into 10, a folder whose create failed.
+        let queue = vec![
+            content(1, 16, PendingState::Ready),
+            op(2, 10, OpKind::Folder, Failed),
+            op(3, 16, OpKind::Rename, Ready),
+            content(4, 17, PendingState::Ready),
+        ];
+        let ancestors: HashMap<NodeId, Vec<NodeId>> =
+            std::iter::once((node(16), vec![node(10)])).collect();
+        let below = below_of(&ancestors);
+        assert_eq!(dependents(&queue, 2, &below), [1, 3]);
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        assert_eq!(runnable(&queue, &ancestors, now), [4]);
     }
 
     fn seen(tag_bytes: &str) -> GraphItem {

@@ -379,6 +379,27 @@ test('a discard that stopped part way says what is still waiting', () => {
 test('discardQuestion asks differently for a new file', () => {
   assert.equal(discardQuestion(false), 'Discard this change? The file goes back to what is in the bucket.');
   assert.equal(discardQuestion(true), 'Discard this file? It was never saved to the bucket.');
+  assert.equal(discardQuestion(false, 's3'), 'Discard this change? The file goes back to what is in the bucket.');
+  assert.equal(discardQuestion(true, 's3'), 'Discard this file? It was never saved to the bucket.');
+});
+
+test('discardQuestion speaks of SharePoint in a SharePoint library', () => {
+  assert.equal(
+    discardQuestion(false, 'sharepoint'),
+    'Discard this change? It was never sent to SharePoint. The file goes back to what is in SharePoint.',
+  );
+  assert.equal(discardQuestion(true, 'sharepoint'), 'Discard this file? It was never sent to SharePoint.');
+  // The count question is the same in both.
+  assert.equal(discardQuestion(2, 'sharepoint'), 'Discard this change and the 2 changes that depend on it? They are undone here too.');
+});
+
+test('the library and file pages ask Discard by the library kind', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const library = await readFile(new URL('./library.js', import.meta.url), 'utf8');
+  const file = await readFile(new URL('./file.js', import.meta.url), 'utf8');
+  assert.match(library, /discardQuestion\(isNew, source\?\.kind\)/);
+  assert.match(file, /discardQuestion\(isNew, sharePoint \? 'sharepoint' : 's3'\)/);
+  assert.doesNotMatch(file, /discardQuestion\(isNew\)/);
 });
 
 test('the write error texts are plain sentences', () => {

@@ -345,12 +345,14 @@ async function discardWrite() {
   const library = writeLibrary();
   if (!library) return;
   const isNew = doc.external?.modified_at == null;
+  // Only a SharePoint file's change waits in a queue (see showWrites).
+  const sharePoint = doc.external?.waiting === true;
   // A SharePoint change that other queued changes depend on asks with their count, and says so
   // to the server; a count that changed meanwhile is asked again.
   let dependents = Number.isInteger(doc.external?.dependents) ? doc.external.dependents : 0;
   let result;
   for (;;) {
-    const question = dependents > 0 ? discardQuestion(dependents) : discardQuestion(isNew);
+    const question = dependents > 0 ? discardQuestion(dependents) : discardQuestion(isNew, sharePoint ? 'sharepoint' : 's3');
     if (!(await confirmDialog(question, 'Discard'))) {
       $('write-actions').querySelector('[data-write=discard]')?.focus();
       return;
@@ -372,7 +374,7 @@ async function discardWrite() {
     location.assign(folder ? pageFor(folder.kind, folder.id) : '/');
     return;
   }
-  await readWrites(doc.external?.waiting === true ? 'Discarded. The file shows what is in SharePoint.' : 'Discarded. The file shows what is in the bucket.');
+  await readWrites(sharePoint ? 'Discarded. The file shows what is in SharePoint.' : 'Discarded. The file shows what is in the bucket.');
   $('write-text').focus();
 }
 

@@ -10,11 +10,13 @@
 //! No token, address or word of Graph's answer reaches an error or an event: every message
 //! here is a sentence of ours.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::NodeId;
 use records::{NewEvent, SourceMode, User};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -406,15 +408,26 @@ pub(crate) async fn made_read_write(
 /// Switches `library` back to read-only. The records refuse while changes wait
 /// (`SourceWritesPending`); so does this while a live room on a file of the library is open,
 /// since its checkpoints would be refused from then on and its changes would stay in the live
-/// log only (`SharePointRoomOpen`).
+/// log only (`SharePointRoomOpen`), and while a file of it has live edits after its last saved
+/// checkpoint, which reach the queue only when the file opens again, as a live room
+/// (`SharePointUnsavedEdits`).
+///
+/// The library's gate is held exclusively from the look at its rooms until the mode has
+/// changed; a live room being opened holds it shared until it is registered (see
+/// [`AppState::library_gate`]), so none opens unseen in between. A room being opened now is
+/// answered as an open one.
 ///
 /// # Errors
-/// `SourceWritesPending` while entries wait; `SharePointRoomOpen` while a live room is open.
+/// `SourceWritesPending` while entries wait; `SharePointRoomOpen` while a live room is open or
+/// being opened; `SharePointUnsavedEdits` while live edits are unsaved.
 pub(crate) async fn to_read_only(
     state: &AppState,
     actor: &User,
     library: NodeId,
 ) -> Result<(), ApiError> {
+    let Ok(_switching) = state.library_gate(library).try_write_owned() else {
+        return Err(ApiError::SharePointRoomOpen);
+    };
     for doc in state.rooms().open_documents() {
         if state.rooms().live_link(doc).is_none() {
             continue;
@@ -428,6 +441,15 @@ pub(crate) async fn to_read_only(
             return Err(ApiError::SharePointRoomOpen);
         }
     }
+    if state
+        .db()
+        .live_behind_below(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+    {
+        return Err(ApiError::SharePointUnsavedEdits);
+    }
+    read_only_gate(library).await;
     let changed = state
         .db()
         .set_source_mode(library, SourceMode::ReadOnly)
@@ -444,6 +466,39 @@ pub(crate) async fn to_read_only(
         recheck_below(state, library).await;
     }
     Ok(())
+}
+
+/// A pause of a switch to read-only: the notice given when it is reached and the one that lets
+/// it go.
+type Gate = (Arc<Notify>, Arc<Notify>);
+
+/// Per library, a switch to read-only paused once it has judged the library's rooms, before the
+/// mode changes (tests only).
+static READ_ONLY_GATES: LazyLock<Mutex<HashMap<Uuid, Gate>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Pauses the next switch of `library` to read-only once it has looked for open rooms and
+/// unsaved edits, before the mode changes (tests only). Answers the notice given when it is
+/// reached and the one that lets it go.
+pub fn hold_next_read_only_for_tests(library: NodeId) -> (Arc<Notify>, Arc<Notify>) {
+    let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    READ_ONLY_GATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(library.0, gate.clone());
+    gate
+}
+
+/// Waits at `library`'s read-only gate, if a test set one.
+async fn read_only_gate(library: NodeId) {
+    let gate = READ_ONLY_GATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&library.0);
+    if let Some((reached, release)) = gate {
+        reached.notify_one();
+        release.notified().await;
+    }
 }
 
 fn event(state: &AppState, kind: &'static str, actor: &User, library: NodeId, detail: Value) {

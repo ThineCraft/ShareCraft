@@ -918,6 +918,91 @@ async fn discard_of_a_changed_file_shows_sharepoint_bytes_again() {
     assert_eq!(env.fake.content(&env.drive, &id).unwrap(), b"small");
 }
 
+/// A send that ends after a newer save was queued: the file still knows what SharePoint holds now
+/// (the sent bytes), so a discard of the newer save shows them without asking SharePoint.
+#[tokio::test]
+async fn newer_save_during_a_send_keeps_the_sent_bytes_held() {
+    let env = Env::new().await;
+    env.file("a.txt", b"small");
+    env.sync().await;
+    let a = env.child(env.library, "a.txt").await;
+    env.upload(env.library, "a.txt", b"first save", true).await;
+    env.upload(env.library, "a.txt", b"second save", true).await;
+    // The send of the first save ends now, as when the second landed while it was on its way.
+    let sent_at = OffsetDateTime::now_utc();
+    let tag = format!("m10-{}", sent_at.unix_timestamp_nanos());
+    let finished = env
+        .db()
+        .finish_write_as(
+            a,
+            &revisions::BlobRef::of(b"first save").sha256,
+            &tag,
+            10,
+            sent_at,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!finished, "the newer save stays queued");
+    let item = env.db().external_item(a).await.unwrap().unwrap();
+    assert_eq!(
+        item.sha256,
+        Some(revisions::BlobRef::of(b"first save").sha256),
+        "SharePoint holds the sent bytes, and ShareCraft knows it"
+    );
+}
+
+/// A change held as failed for a file in ShareCraft's bin never expires with the bin: the
+/// scheduled purge leaves the file until a person retries or discards the change.
+#[tokio::test]
+async fn scheduled_purge_keeps_a_queued_change() {
+    let env = Env::new().await;
+    env.file("a.txt", b"small");
+    env.sync().await;
+    let a = env.child(env.library, "a.txt").await;
+    env.upload(env.library, "a.txt", b"a change", true).await;
+    // The file went to the bin long ago with its change still queued (as when a listing binned
+    // it: no delete of it is queued, and its change is held as failed, "in the bin").
+    let id = a.0;
+    // A uuid of the test's own, so nothing here comes from outside.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create table saved_writes as select * from source_writes where node_id = '{id}'"
+    )))
+    .execute(env.db().test_pool())
+    .await
+    .unwrap();
+    let (status, body) = env
+        .call(Method::DELETE, &format!("/api/nodes/{id}"), None)
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    for statement in [
+        "delete from sharepoint_ops where node_id = $1",
+        "delete from source_writes where node_id = $1",
+        "insert into source_writes select * from saved_writes where node_id = $1",
+        "update source_writes set state = 'failed', error = 'in the bin' where node_id = $1",
+        "update nodes set deleted_at = deleted_at - interval '100 days' where id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(id)
+            .execute(env.db().test_pool())
+            .await
+            .unwrap();
+    }
+    assert!(env.db().pending_write(a).await.unwrap().is_some());
+    server::tree::purge_due(&env.state, OffsetDateTime::now_utc()).await;
+    assert!(
+        env.db().pending_write(a).await.unwrap().is_some(),
+        "the queued change is kept"
+    );
+    let purged: Option<OffsetDateTime> =
+        sqlx::query_scalar("select purged_at from nodes where id = $1")
+            .bind(a.0)
+            .fetch_one(env.db().test_pool())
+            .await
+            .unwrap();
+    assert!(purged.is_none(), "the file stays in the bin");
+}
+
 /// A rename SharePoint refused is put back under its old name, tracking included.
 #[tokio::test]
 async fn discard_of_a_rename_puts_the_old_name_back() {

@@ -410,6 +410,48 @@ async fn adopt_locked(state: &AppState, doc: DocId) -> Result<(), String> {
     bring_in_step(state, doc, &held, true).await
 }
 
+/// Whether a live room on `doc` is open, also one nobody is in any more that waits out its grace.
+pub(crate) fn live_room_open(state: &AppState, doc: DocId) -> bool {
+    state.rooms().live_link(doc).is_some()
+}
+
+/// Discard of `doc`'s queued save (design section 6), once the save is withdrawn: the file shows
+/// SharePoint's bytes again, and they must stay. Under the lock that keeps Git and the queue in
+/// step:
+/// - refused while a live room on the file is open: its next checkpoint would queue the
+///   discarded bytes again;
+/// - for a file a live room has kept a history of, the item's held bytes are committed on top of
+///   Git as SharePoint's, naming the item's tag and modified time. Git's current bytes are
+///   otherwise the discarded ones, and with the item unchanged since [`align_base`] (any open or
+///   live-base read) would take them for a missed stage and queue them again.
+///
+/// Nothing is done when the item's bytes are not held (SharePoint changed the file since: the
+/// next open takes its version in as newer), or when a newer save is queued meanwhile.
+///
+/// # Errors
+/// `409 sharepoint_room_open` while a live room on the file is open; `503` when Git or the
+/// records fail.
+pub(crate) async fn after_discard(state: &AppState, doc: DocId) -> Result<(), ApiError> {
+    let unavailable = |e: String| ApiError::unavailable(&e);
+    let _aligned = state.live_aligns().lock().await;
+    if live_room_open(state, doc) {
+        return Err(ApiError::SharePointFileOpen);
+    }
+    let Some((_, current)) = git_current(state, doc).await.map_err(unavailable)? else {
+        return Ok(());
+    };
+    let Some(held) = held_current(state, NodeId(doc.0))
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    if held.item.is_none() || current.map(|blob| blob.sha256) == Some(held.blob.sha256) {
+        return Ok(());
+    }
+    commit_on_top(state, doc, &held).await.map_err(unavailable)
+}
+
 /// History's restore (design section 9): `blob`, the bytes of an older version of `doc` (a file of
 /// the read-and-write SharePoint library `library`), restored by `by`, is queued as a new save,
 /// flushed so it goes as soon as the library takes it. Answers the file's new revision.

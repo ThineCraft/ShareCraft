@@ -56,7 +56,7 @@ pub mod share_login;
 pub mod sharepoint_hold;
 mod sharepoint_live;
 pub mod sharepoint_queue;
-mod sharepoint_switch;
+pub mod sharepoint_switch;
 mod sharepoint_write;
 pub mod sites;
 pub mod source;
@@ -185,6 +185,11 @@ struct Shared {
     /// Held while a live room's Git history and a SharePoint file's held bytes are compared and
     /// brought in step (see [`sharepoint_live`]).
     live_aligns: tokio::sync::Mutex<()>,
+    /// Per read-and-write SharePoint library, held shared while a live room on a file of it is
+    /// being opened (from reading where the file saves to until the room is registered), and
+    /// exclusively while the library is switched to read-only, so no room opens in between.
+    library_gates:
+        std::sync::Mutex<std::collections::HashMap<NodeId, Arc<tokio::sync::RwLock<()>>>>,
     /// What the free-disk check is told the data folder's disk has, instead of asking it. For
     /// tests.
     free_bytes_for_tests: std::sync::Mutex<Option<u64>>,
@@ -253,6 +258,7 @@ impl AppState {
                 writes: source_write::SourceWrites::default(),
                 holder: sharepoint_hold::HolderWake::default(),
                 live_aligns: tokio::sync::Mutex::new(()),
+                library_gates: std::sync::Mutex::new(std::collections::HashMap::new()),
                 free_bytes_for_tests: std::sync::Mutex::new(None),
             }),
         })
@@ -355,6 +361,19 @@ impl AppState {
     /// The lock a SharePoint file's live history is brought in step with its held bytes under.
     fn live_aligns(&self) -> &tokio::sync::Mutex<()> {
         &self.shared.live_aligns
+    }
+
+    /// The gate a live room's opening and a switch to read-only of `library` take (see
+    /// [`Shared::library_gates`]).
+    fn library_gate(&self, library: NodeId) -> Arc<tokio::sync::RwLock<()>> {
+        Arc::clone(
+            self.shared
+                .library_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(library)
+                .or_default(),
+        )
     }
 
     fn uploads(&self) -> &Arc<Uploads> {

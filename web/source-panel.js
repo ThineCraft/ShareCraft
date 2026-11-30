@@ -454,14 +454,21 @@ export function savingMark(item, reason = '') {
 }
 
 /**
- * What Discard asks first; a file that was never in the bucket is deleted by it. Given a count,
- * the SharePoint question: that many queued changes depend on this one and go with it.
+ * What Discard asks first; a file that was never in the bucket (or in SharePoint) is deleted by
+ * it. `kind` is the library's source kind: 'sharepoint' speaks of SharePoint, anything else of
+ * the bucket. Given a count, the SharePoint question: that many queued changes depend on this
+ * one and go with it.
  */
-export function discardQuestion(isNew) {
+export function discardQuestion(isNew, kind = 's3') {
   if (typeof isNew === 'number') {
     return isNew === 1
       ? 'Discard this change and the 1 change that depends on it? It is undone here too.'
       : `Discard this change and the ${isNew} changes that depend on it? They are undone here too.`;
+  }
+  if (kind === 'sharepoint') {
+    return isNew
+      ? 'Discard this file? It was never sent to SharePoint.'
+      : 'Discard this change? It was never sent to SharePoint. The file goes back to what is in SharePoint.';
   }
   return isNew
     ? 'Discard this file? It was never saved to the bucket.'

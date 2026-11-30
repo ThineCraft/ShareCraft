@@ -76,7 +76,11 @@ const SOURCE_ITEM_NOT_HELD: &str =
 const SHAREPOINT_ROOM_OPEN: &str =
     "Someone is editing a file in this library. Try again when they have closed it.";
 
-/// The `message` of `409 sharepoint_room_open` for one file (History's restore).
+/// The `message` of `409 sharepoint_unsaved_edits`.
+const SHAREPOINT_UNSAVED_EDITS: &str = "A file in this library has edits that are not saved to \
+     SharePoint yet. Open the file so they are saved, then try again.";
+
+/// The `message` of `409 sharepoint_room_open` for one file (History's restore, Discard).
 const SHAREPOINT_FILE_OPEN: &str = "This file is open for editing, or was a moment ago. Try again in a minute, once it has closed.";
 
 /// The `message` of `409 source_item_saving`.
@@ -573,7 +577,13 @@ pub(crate) enum ApiError {
     SharePointRoomOpen,
     /// 409 `sharepoint_room_open`, said of one file: History's restore waits while a room on the
     /// file is open: it holds the old bytes, and its next save would go on top of the restore.
+    /// Discard of the file's queued save waits while a live room on it is open: its next
+    /// checkpoint would queue the discarded bytes again.
     SharePointFileOpen,
+    /// 409 `sharepoint_unsaved_edits`: a read-and-write SharePoint library is not switched to
+    /// read-only while a file in it has live edits after its last saved checkpoint (the room
+    /// emptied before saving them): they reach the queue only when the file opens again.
+    SharePointUnsavedEdits,
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -863,6 +873,7 @@ impl ApiError {
             ApiError::SourceItemNotHeld => (StatusCode::CONFLICT, "source_item_not_held"),
             ApiError::SharePointRoomOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SharePointFileOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
+            ApiError::SharePointUnsavedEdits => (StatusCode::CONFLICT, "sharepoint_unsaved_edits"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
@@ -1275,6 +1286,9 @@ impl IntoResponse for ApiError {
             }
             ApiError::SharePointFileOpen => {
                 json!({ "error": code, "message": SHAREPOINT_FILE_OPEN })
+            }
+            ApiError::SharePointUnsavedEdits => {
+                json!({ "error": code, "message": SHAREPOINT_UNSAVED_EDITS })
             }
             ApiError::SourceTooLargeToMove => {
                 json!({ "error": code, "message": SOURCE_TOO_LARGE_TO_MOVE })

@@ -541,7 +541,8 @@ impl Db {
     /// takes the content as read now, forgets what made it unavailable and the object version
     /// read, keeps the row's revision, and the row is deleted (`true`). A new file gets its
     /// item, with the path and revision of the row. If a newer stage arrived meanwhile, the row
-    /// stays, its base tag becomes `tag` (the store holds that now), and the answer is `false`.
+    /// stays, its base tag becomes `tag` (the store holds that now), and the answer is `false`;
+    /// a bucket's item then forgets its content, a SharePoint item takes `sha256` as read.
     pub async fn finish_write(
         &self,
         node: NodeId,
@@ -624,14 +625,36 @@ impl Db {
                 .await?;
         }
         if !current {
-            // The item's content is the old one no longer: forget it, so a read fetches the
-            // bucket's, also if the newer stage is withdrawn.
-            sqlx::query(
-                "update source_items set content_sha256 = null, read_at = null where node_id = $1",
+            // The item's content is the old one no longer. A bucket's is forgotten, so a read
+            // fetches it, also if the newer stage is withdrawn. SharePoint now holds exactly the
+            // bytes sent (kept as a `sent` version), so a SharePoint item takes them as read now:
+            // a discard of the newer stage while the library is away still shows them.
+            let sharepoint: bool = sqlx::query_scalar(
+                "select exists (select 1 from library_sources \
+                                where library_id = $1 and kind = 'sharepoint')",
             )
-            .bind(node.0)
-            .execute(&mut *tx)
+            .bind(library)
+            .fetch_one(&mut *tx)
             .await?;
+            if sharepoint {
+                sqlx::query(
+                    "update source_items set content_sha256 = $2, read_at = now(), \
+                         unavailable = null, missing_since = null \
+                     where node_id = $1",
+                )
+                .bind(node.0)
+                .bind(hex(sha256))
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "update source_items set content_sha256 = null, read_at = null \
+                     where node_id = $1",
+                )
+                .bind(node.0)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query("update source_writes set base_tag = $2 where node_id = $1")
                 .bind(node.0)
                 .bind(tag)
