@@ -5,6 +5,7 @@
 
 import { countText } from './admin-shell.js';
 import { securityChecks, securityScore } from './admin-insights.js';
+import { kindOf, sourceHealth } from './storage-view.js';
 
 const yesNo = (value) => (value ? 'Yes' : 'No');
 
@@ -82,4 +83,21 @@ export function reportGroups(groups) {
     .map((group) => ({ name: group.name, place: group.site ? group.site.name : 'Organisation', members: Number(group.member_count) || 0, org: !group.site }))
     .sort((a, b) => Number(b.org) - Number(a.org) || a.place.localeCompare(b.place) || a.name.localeCompare(b.name))
     .map(({ org, ...group }) => group);
+}
+
+/**
+ * The connected libraries, by site then library: `[{ library, site, storage, place, mode,
+ * health }]`. `place` names where it reads from (never a secret); `health` is in words.
+ */
+export function reportStorage(libraries, now = Date.now()) {
+  return (Array.isArray(libraries) ? libraries : [])
+    .map((row) => ({
+      library: row.library?.name ?? '',
+      site: row.site?.name ?? '',
+      storage: kindOf(row.kind).label,
+      place: row.via ? `${row.via}: ${row.place}` : String(row.place ?? ''),
+      mode: row.mode === 'read_write' ? 'Read and write' : 'Read-only',
+      health: sourceHealth(row, now).label,
+    }))
+    .sort((a, b) => a.site.localeCompare(b.site) || a.library.localeCompare(b.library));
 }

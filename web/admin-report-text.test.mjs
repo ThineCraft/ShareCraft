@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reportAdmins, reportFacts, reportGroups, reportSites } from './admin-report-text.js';
+import { reportStorage, reportAdmins, reportFacts, reportGroups, reportSites } from './admin-report-text.js';
 
 const users = [
   { name: 'Zoe', email: 'z@x.test', is_admin: true, disabled: true, last_sign_in: null },
@@ -56,4 +56,16 @@ test('reportGroups: organisation groups first, then by site and name', () => {
     { name: 'Eng Members', place: 'Eng', members: 0 },
     { name: 'Sales Owners', place: 'Sales', members: 1 },
   ]);
+});
+
+test('reportStorage lists connected libraries by site, with health in words and no secret', () => {
+  const rows = reportStorage([
+    { library: { name: 'Photos' }, site: { name: 'Marketing', archived: false }, kind: 's3', via: 'Wasabi', place: 'photos/2026', mode: 'read_write', state: 'ok', write_state: 'ok' },
+    { library: { name: 'Handbook' }, site: { name: 'Engineering', archived: false }, kind: 'share', place: '\\\\srv\\hb', mode: 'read_only', state: 'failed', write_state: 'ok' },
+  ]);
+  assert.deepEqual(rows.map((r) => [r.library, r.storage, r.place, r.mode, r.health]), [
+    ['Handbook', 'File share', '\\\\srv\\hb', 'Read-only', 'Sync failed'],
+    ['Photos', 'S3 storage', 'Wasabi: photos/2026', 'Read and write', 'In step'],
+  ]);
+  assert.deepEqual(reportStorage(undefined), []);
 });
