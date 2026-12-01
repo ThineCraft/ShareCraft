@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agoText, bulkTargets, generatePassword, peopleCsv, lastSeenText, PASSWORD_ALPHABET, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
+import { agoText, bulkTargets, presenceText, generatePassword, peopleCsv, lastSeenText, PASSWORD_ALPHABET, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const daysAgo = (n) => new Date(NOW - n * 86400000).toISOString();
 const people = [
-  { id: '1', name: 'Zoë', email: 'z@x', is_admin: true, disabled: false, created_at: daysAgo(400), last_sign_in: daysAgo(0.01) },
-  { id: '2', name: 'Bob', email: 'b@x', is_admin: false, disabled: true, created_at: daysAgo(30), last_sign_in: daysAgo(10) },
+  { id: '1', name: 'Zoë', email: 'z@x', is_admin: true, disabled: false, created_at: daysAgo(400), last_sign_in: daysAgo(0.01), sessions: 2 },
+  { id: '2', name: 'Bob', email: 'b@x', is_admin: false, disabled: true, created_at: daysAgo(30), last_sign_in: daysAgo(10), sessions: 1 },
   { id: '3', name: 'ann', email: 'a@x', is_admin: false, disabled: false, created_at: daysAgo(1), last_sign_in: null },
   { id: '4', name: 'Cy', email: 'c@x', is_admin: false, disabled: false, created_at: daysAgo(200), last_sign_in: daysAgo(120) },
 ];
@@ -18,7 +18,8 @@ test('views pick the right people', () => {
   assert.deepEqual(ids(peopleIn(people, { view: 'disabled', now: NOW })), ['2']);
   assert.deepEqual(ids(peopleIn(people, { view: 'never', now: NOW })), ['3']);
   assert.deepEqual(ids(peopleIn(people, { view: 'inactive', now: NOW })), ['4']);
-  assert.deepEqual(viewCounts(people, NOW), { all: 4, admins: 1, disabled: 1, never: 1, inactive: 1 });
+  assert.deepEqual(ids(peopleIn(people, { view: 'online', now: NOW })), ['1'], 'a disabled account is not counted as signed in');
+  assert.deepEqual(viewCounts(people, NOW), { all: 4, admins: 1, online: 1, disabled: 1, never: 1, inactive: 1 });
   assert.equal(viewOf('nope').key, 'all');
   assert.equal(new Set(PEOPLE_VIEWS.map((v) => v.key)).size, PEOPLE_VIEWS.length);
 });
@@ -70,4 +71,11 @@ test('bulkTargets leaves out yourself and those already as asked', () => {
   assert.deepEqual(off.skip.map((s) => [s.person.id, s.why]), [['me', 'that is you'], ['b', 'already disabled']]);
   assert.deepEqual(bulkTargets('enable', list, 'me').act.map((p) => p.id), ['b']);
   assert.deepEqual(bulkTargets('sign-out', list, 'me').act.map((p) => p.id), ['a', 'b']);
+});
+
+test('presenceText says where someone is signed in, and nothing for none or the disabled', () => {
+  assert.equal(presenceText({ sessions: 1 }), 'Signed in on 1 device or browser');
+  assert.equal(presenceText({ sessions: 3 }), 'Signed in on 3 devices or browsers');
+  assert.equal(presenceText({ sessions: 0 }), '');
+  assert.equal(presenceText({ sessions: 2, disabled: true }), '');
 });

@@ -9,7 +9,7 @@ import { setupMenu } from './menu.js';
 import { listFilter, mountAdminShell, passwordCheck, peopleSummary, refreshBadges } from './admin-shell.js';
 import { openPersonSheet } from './person-sheet.js';
 import { openImportDialog } from './people-import-dialog.js';
-import { bulkTargets, generatePassword, lastSeenText, peopleCsv, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
+import { bulkTargets, presenceText, generatePassword, lastSeenText, peopleCsv, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
 import { showToast } from './toast.js';
 import { settleAll } from './skeleton.js';
 
@@ -260,13 +260,14 @@ function personRow(person) {
     'li',
     { class: person.disabled ? 'person disabled' : 'person' },
     box,
-    avatarOf(person),
+    presenceAvatar(person),
     h(
       'span',
       { class: 'grow person-text' },
       personOpener(person, name),
       h('small', { class: 'person-email' }, person.email),
       h('small', { class: person.last_sign_in ? 'person-seen' : 'person-seen never', title: joinedTitle(person) }, lastSeenText(person)),
+      presenceText(person) ? h('small', { class: 'person-online' }, presenceText(person)) : null,
     ),
     h(
       'span',
@@ -277,6 +278,13 @@ function personRow(person) {
     ),
     h('span', { class: 'menu-wrap' }, button, menu),
   );
+}
+
+/** The avatar, with a green dot when the person has an open session somewhere. */
+function presenceAvatar(person) {
+  const avatar = avatarOf(person);
+  if (!presenceText(person)) return avatar;
+  return h('span', { class: 'presence', title: presenceText(person) }, avatar, h('span', { class: 'presence-dot', 'aria-hidden': 'true' }));
 }
 
 /** The person's name as a button that opens their sheet. */

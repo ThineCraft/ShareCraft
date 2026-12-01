@@ -2444,3 +2444,9 @@ td.heat{display:table-cell}
  .report-table tbody tr:nth-child(even){-webkit-print-color-adjust:exact;print-color-adjust:exact}
  .report-section{break-inside:avoid}
 }
+/* Who is signed in now (admin iteration 23): a green dot on the avatar and a line in words */
+.presence{position:relative;display:inline-flex;flex:none}
+.presence-dot{position:absolute;right:-1px;bottom:-1px;width:11px;height:11px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 2px var(--paper)}
+.people-list li:nth-child(even) .presence-dot{box-shadow:0 0 0 2px var(--band)}
+.person-online{display:block;color:var(--ok);font-size:var(--text-xs)}
+@media (forced-colors:active){.presence-dot{background:Highlight;forced-color-adjust:none}}

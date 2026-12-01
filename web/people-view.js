@@ -10,6 +10,7 @@ const DAY = 24 * 60 * 60 * 1000;
 export const PEOPLE_VIEWS = Object.freeze([
   { key: 'all', label: 'Everyone', test: () => true },
   { key: 'admins', label: 'Administrators', test: (p) => p.is_admin },
+  { key: 'online', label: 'Signed in now', test: (p) => !p.disabled && Number(p.sessions) > 0 },
   { key: 'disabled', label: 'Disabled', test: (p) => p.disabled },
   { key: 'never', label: 'Never signed in', test: (p) => !p.disabled && !p.last_sign_in },
   {
@@ -131,4 +132,11 @@ export function bulkTargets(action, people, meId) {
     else act.push(person);
   }
   return { act, skip };
+}
+
+/** Where a person is signed in, in words: "Signed in on 2 devices or browsers", or '' for none. */
+export function presenceText(person) {
+  const count = Number(person?.sessions) || 0;
+  if (person?.disabled || count === 0) return '';
+  return `Signed in on ${count} ${count === 1 ? 'device or browser' : 'devices or browsers'}`;
 }
