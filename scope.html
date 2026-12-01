@@ -174,6 +174,7 @@
 <tr><td>D135</td><td>Restoring from ShareCraft&rsquo;s recycle bin creates a new SharePoint item from the held bytes.</td><td>Designer&rsquo;s call (Graph limit, to confirm). Approved 30 November 2026.</td></tr>
 <tr><td>D136</td><td>ShareCraft writes to SharePoint as its own app; SharePoint shows ShareCraft as the editor, ShareCraft&rsquo;s History shows the person, and ShareCraft&rsquo;s permissions decide who may edit.</td><td>Owner (&ldquo;Yes, ShareCraft made the change&rdquo;), 30 November 2026.</td></tr>
 <tr><td>D137</td><td>A library that requires check out can only be read-only, and the page says why. Content approval, draft (minor) versions and required columns are treated the same way.</td><td>Owner for check out; the other three the designer&rsquo;s call. Approved 30 November 2026.</td></tr>
+<tr><td>D152</td><td>Multidimensional document navigation (SC-28) is part of the product direction: metadata-generated hierarchies beside folders, shown in ShareCraft and as ordinary folders by DriveCraft, with icons per metadata entry. Recorded for the metadata design; not yet designed.</td><td>Owner&rsquo;s brief, 1 December 2026.</td></tr>
 </tbody></table></div>
 <p class="small">Version 0.29 (30 November 2026) records editable SharePoint libraries (Phase 2), built on the branch <code>sharepoint-editing</code> and not merged, and adds D126 to D137 as approved. D78&rsquo;s &ldquo;writes come later&rdquo; is now built. The build also settled rulings R1 to R9 (BUILDING.html, section 41), among them that switching to read-only is refused while a live room is open. <strong>Not checked:</strong> the owner&rsquo;s real-tenant check on test server 18788 (twelve items), the GitHub check on the branch and the pages in a browser. What comes next is in <a href="sequencing.html">sequencing.html</a>.</p>
 <p class="small">Version 0.28 (30 November 2026) records SharePoint libraries, built on the branch <code>sharepoint-surfacing</code> and merged into <code>main</code> (<code>a8c2aa6</code>), and adds D78 to D125: surfacing (D78 to D86), setup by one administrator sign-in (D87 to D101), the per-installation setup command (D102 to D113) and the browser sign-in that replaces the device code (D114 to D125). D88 and D112 are marked as replaced, and D87 notes that its device code became a browser sign-in. It was tried end to end on the owner&rsquo;s real Microsoft tenant on 30 November 2026. <strong>Not checked:</strong> the setup command through Cloudflare on the production address. What comes next is in <a href="sequencing.html">sequencing.html</a>.</p>
@@ -334,6 +335,28 @@
 <li><strong>Approval record:</strong> on 16 November 2026 the owner replied &ldquo;Approve plan&rdquo; to plan 5, approving its nine proposals: read-only first; mirroring Git bytes with caps; keeping source settings in PostgreSQL and events; allowing site library creators to connect with a write-only token; the named dependencies; connector attribution until account mapping exists; recycle-bin removals; keeping files on disconnect; and hiding and counting symbolic links and submodules.</li>
 </ul></article>
 
+<article class="module" id="sc28"><span class="tag">Owner vision · Recorded 1 December 2026 · Not yet designed</span><h3>SC-28 · Multidimensional document navigation</h3>
+<p><strong>One document. Many perspectives. No unnecessary duplication.</strong> A document&rsquo;s location should not dictate how it can be discovered: the hierarchy becomes a perspective of the information rather than a constraint imposed upon it. Recorded from the owner&rsquo;s brief so that it shapes the metadata work (SC-04, SC-05, SC-06, D26) when that is designed; nothing here is built or designed yet.</p>
+<ul class="band">
+<li><strong>Concept:</strong> a traditional filesystem makes a document live in one folder, although it may belong to several classifications. ShareCraft lets people navigate a library through hierarchies generated from metadata, alongside its ordinary folders.</li>
+<li><strong>Several hierarchies over the same documents</strong>, none duplicating them. Examples from the brief: <em>By Customer</em> (Customer &rarr; Project &rarr; Document Type); <em>By Finance</em> (Financial Year &rarr; Department &rarr; Document Type); <em>By Workflow</em> (Approval Status &rarr; Department &rarr; Project); <em>By Project</em> (Project &rarr; Discipline &rarr; Document Type).</li>
+<li><strong>Desktop-native (DriveCraft):</strong> DriveCraft presents these hierarchies in the operating system&rsquo;s own file browser as ordinary folders.</li>
+<li><strong>Visual metadata identity:</strong> each metadata entry can carry a Font Awesome icon, shown in ShareCraft&rsquo;s web pages and, where the operating system supports it, on DriveCraft&rsquo;s virtual folders, so a folder communicates its meaning by sight, not only by name.</li>
+<li><strong>File operations manage metadata:</strong> saving a document into a virtual folder assigns that folder&rsquo;s metadata; moving a document between virtual folders changes its classification, subject to permissions and business rules; editing it through any hierarchy edits the one underlying document; locally cached metadata keeps navigation and access working offline.</li>
+<li><strong>Existing desktop applications benefit without changes</strong> or special integrations, because they only ever see folders and files.</li>
+<li><strong>Why it matters:</strong> conventional document systems surface metadata through browser filters and grouped views; DriveCraft brings metadata-driven navigation into the native file system, where people already work.</li>
+<li><strong>Constraints already recorded that apply:</strong> Windows features must not need per-machine administrator work; deeper file-manager integration waits for Zoron OS where Windows cannot do it per user.</li>
+</ul>
+<div class="table-wrap"><table><thead><tr><th>Metadata entry (example)</th><th>Font Awesome icon</th></tr></thead><tbody>
+<tr><td>Customers</td><td><code>fa-building</code></td></tr>
+<tr><td>Engineering</td><td><code>fa-gears</code></td></tr>
+<tr><td>Finance</td><td><code>fa-coins</code></td></tr>
+<tr><td>Contracts</td><td><code>fa-file-contract</code></td></tr>
+<tr><td>Approved</td><td><code>fa-circle-check</code></td></tr>
+<tr><td>Pending</td><td><code>fa-clock</code></td></tr>
+</tbody></table></div>
+<p class="small">Questions for its design, not yet answered: how a hierarchy is defined (by whom, per library or per site), what a document missing a level&rsquo;s value shows under, what moving between virtual folders does when a field allows several values, which rules may refuse a move, and how DriveCraft shows virtual folders on Windows without administrator rights.</p>
+</article>
 </div></section>
 <section id="ecosystem"><h2>05 / Application boundaries</h2><div class="table-wrap"><table><thead><tr><th>Application</th><th>Primary responsibility</th><th>ShareCraft integration boundary</th></tr></thead><tbody>
 <tr><td>ShareCraft</td><td>Sites, shared content, metadata, governance, publishing and collaboration infrastructure.</td><td>Canonical record identity, permissions, history, search and content APIs.</td></tr>
