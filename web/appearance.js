@@ -147,12 +147,31 @@
       if (!transition) return;
       transition.ready.catch(function () {});
       transition.finished.catch(function () {});
-      if (motionNow() === 'off') transition.skipTransition();
-      else if (direction && transition.types) transition.types.add(direction);
+      if (motionNow() === 'off') return transition.skipTransition();
+      // Back and Forward in the browser: back comes in from the left, forward from the right.
+      // The stored side is for the first arrival only; a page shown again from memory goes by
+      // whether it was reached with Back or Forward.
+      var side = direction;
+      direction = null;
+      var nav = globalThis.navigation;
+      if (!side && nav) side = traverseDirection(nav.activation, nav.currentEntry ? nav.currentEntry.index : -1);
+      if (side && transition.types) transition.types.add(side);
     });
   }
 
-  globalThis.sharecraftMotion = { KEY: MOTION_KEY, CHOICES: MOTIONS.slice(), get: motionNow, set: setMotion };
+  /**
+   * The side a page reached with Back or Forward comes in from ('up' for back, 'deeper' for
+   * forward), from the Navigation API's activation; null for any other arrival.
+   */
+  function traverseDirection(activation, currentIndex) {
+    if (!activation || activation.navigationType !== 'traverse' || !activation.from) return null;
+    // The arrival's own entry may read -1; the current entry is the same place.
+    var to = activation.entry && activation.entry.index >= 0 ? activation.entry.index : currentIndex;
+    if (!(activation.from.index >= 0) || !(to >= 0)) return null;
+    return activation.from.index > to ? 'up' : 'deeper';
+  }
+
+  globalThis.sharecraftMotion = { KEY: MOTION_KEY, CHOICES: MOTIONS.slice(), get: motionNow, set: setMotion, traverseDirection: traverseDirection };
 
   globalThis.sharecraftAppearance = {
     KEY: KEY,
