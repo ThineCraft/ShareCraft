@@ -35,7 +35,28 @@ export function attentionItems(overview) {
       action: 'See the sign-ins',
     });
   }
-  const requests = Number(o.requests_open) || 0;
+  const failing = Number(o.sources?.failing) || 0;
+  if (failing > 0) {
+    items.push({
+      key: 'sources-failing',
+      tone: 'stop',
+      title: `${countText(failing, ['connected library is', 'connected libraries are'])} not in step`,
+      text: 'A sync failed, the storage refused the connection, or changes could not be written to it.',
+      href: '/storage.html?show=attention',
+      action: 'See which',
+    });
+  }
+  const waitingSources = Number(o.sources?.waiting) || 0;
+  if (waitingSources > 0) {
+    items.push({
+      key: 'sources-waiting',
+      tone: 'warn',
+      title: countText(waitingSources, ['connected library waits on its storage', 'connected libraries wait on their storage']),
+      text: 'The storage cannot be reached, asked ShareCraft to slow down, or does not accept changes for now. Files can still be opened.',
+      href: '/storage.html?show=attention',
+      action: 'See which',
+    });
+  }  const requests = Number(o.requests_open) || 0;
   if (requests > 0) {
     items.push({
       key: 'requests',

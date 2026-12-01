@@ -207,7 +207,7 @@ export async function mountAdminShell({ me, current, brandManager } = {}) {
 
 /**
  * The counts shown beside sections in the nav, from the overview's figures and its attention
- * items: { overview, quarantine, requests }, each { count, tone, label } or absent for none.
+ * items: { overview, quarantine, requests, storage }, each { count, tone, label } or absent for none.
  */
 export function navBadges(overview, attention = []) {
   const badges = {};
@@ -217,7 +217,10 @@ export function navBadges(overview, attention = []) {
   }
   const held = Number(overview?.quarantine) || 0;
   if (held > 0) badges.quarantine = { count: held, tone: 'stop', label: countText(held, ['file', 'files']) + ' held' };
-  const waiting = Number(overview?.requests_open) || 0;
+  const failing = Number(overview?.sources?.failing) || 0;
+  const slowed = Number(overview?.sources?.waiting) || 0;
+  if (failing > 0) badges.storage = { count: failing, tone: 'stop', label: countText(failing, ['library', 'libraries']) + ' not in step' };
+  else if (slowed > 0) badges.storage = { count: slowed, tone: 'warn', label: countText(slowed, ['library waits', 'libraries wait']) + ' on storage' };  const waiting = Number(overview?.requests_open) || 0;
   if (waiting > 0) badges.requests = { count: waiting, tone: 'warn', label: countText(waiting, ['request', 'requests']) + ' waiting' };
   return badges;
 }

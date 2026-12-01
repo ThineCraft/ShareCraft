@@ -109,6 +109,10 @@ async fn the_overview_counts_people_sites_and_sign_ins() {
     assert_eq!(again["people"]["stale_admins"], 1);
     assert_eq!(body["quarantine"], 0);
     assert_eq!(body["scanner"], false);
+    assert_eq!(
+        body["sources"],
+        json!({ "total": 0, "failing": 0, "waiting": 0 })
+    );
     assert_eq!(body["sharing"]["anyone_links"], false);
     assert!(body["sites"]["active"].as_u64().is_some());
     assert!(body["sites"]["top"].as_array().unwrap().len() <= 5);

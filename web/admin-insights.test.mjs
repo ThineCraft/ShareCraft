@@ -106,3 +106,13 @@ test('setupSteps: a new organisation has everything to do; a set-up one nothing'
   assert.ok(ready.every((step) => step.done));
   assert.ok(setupSteps(null).every((step) => step.href.startsWith('/')));
 });
+
+test('attentionItems: connected libraries out of step are urgent; waiting ones a check', () => {
+  const items = attentionItems({ scanner: true, sources: { total: 5, failing: 1, waiting: 2 } });
+  const failing = items.find((item) => item.key === 'sources-failing');
+  assert.equal(failing.tone, 'stop');
+  assert.equal(failing.title, '1 connected library is not in step');
+  assert.equal(failing.href, '/storage.html?show=attention');
+  assert.equal(items.find((item) => item.key === 'sources-waiting').title, '2 connected libraries wait on their storage');
+  assert.equal(attentionItems({ scanner: true, sources: { total: 3, failing: 0, waiting: 0 } }).some((item) => item.key.startsWith('sources')), false);
+});

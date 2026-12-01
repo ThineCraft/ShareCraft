@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use collab_core::ids::{NodeId, UserId};
-use records::{AdminSite, BIN_DAYS, NewUser};
+use records::{AdminSite, BIN_DAYS, NewUser, SourceState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -456,7 +456,8 @@ const OVERVIEW_TOP_SITES: usize = 5;
 /// bytes used, live or archived, as `{id, name, used, quota}`), `quarantine` (files held),
 /// `sharing` (`anyone_links`, `anyone_link_max_days`), `scanner` (whether one is set) and
 /// `sign_ins`: one row per day for the last fourteen days, oldest first, as `{day, sign_ins,
-/// failed, locked}`. Administrators only.
+/// failed, locked}`, and `sources`: `{total, failing, waiting}` for the connected libraries in live
+/// sites. Administrators only.
 pub(crate) async fn overview(
     State(state): State<AppState>,
     signed: Signed,
@@ -496,6 +497,21 @@ pub(crate) async fn overview(
         .sign_in_days(today, OVERVIEW_DAYS)
         .await
         .map_err(unavailable)?;
+
+    // Connected libraries: how many, and how many need someone (refused, failed or with
+    // changes that could not be written) or wait on their storage. Archived sites are paused.
+    let connected = db.connected_libraries().await.map_err(unavailable)?;
+    let live_sources = connected.iter().filter(|c| !c.site_archived);
+    let failing = live_sources
+        .clone()
+        .filter(|c| {
+            matches!(c.state, SourceState::NotConnected | SourceState::Failed)
+                || c.writes_failed > 0
+        })
+        .count();
+    let waiting = live_sources
+        .filter(|c| c.state == SourceState::RateLimited || c.write_state != "ok")
+        .count();
 
     let count = |wanted: &str| sites.iter().filter(|site| site.state == wanted).count();
     let mut live: Vec<&SiteRow> = sites
@@ -545,6 +561,7 @@ pub(crate) async fn overview(
         },
         "scanner": scanner.url.is_some(),
         "sign_ins": sign_ins,
+        "sources": { "total": connected.len(), "failing": failing, "waiting": waiting },
     })))
 }
 

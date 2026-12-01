@@ -125,6 +125,21 @@ async fn administrators_see_every_connected_library() {
     assert_eq!(found["writes_failed"], 0);
     assert_eq!(found["write_state"], "ok");
 
+    // The overview counts it, and nothing is failing yet.
+    let (status, overview) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/overview",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(
+        overview["sources"],
+        json!({ "total": 1, "failing": 0, "waiting": 0 })
+    );
+
     // Not for anyone else.
     let (status, _) = call(&server, Some(&bob), Method::GET, "/api/admin/sources", None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

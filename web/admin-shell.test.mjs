@@ -158,3 +158,9 @@ test('shortcutTarget: G then a section letter goes there, once per letter', () =
   assert.equal(new Set(letters).size, letters.length, 'every section has its own letter');
   assert.equal(shortcutTarget('g', 'p', ADMIN_SECTIONS.filter((s) => s.key !== 'people')), null);
 });
+
+test('navBadges: connected libraries that fail are red; ones that wait are amber', () => {
+  assert.deepEqual(navBadges({ sources: { failing: 2, waiting: 1 } }, []).storage, { count: 2, tone: 'stop', label: '2 libraries not in step' });
+  assert.deepEqual(navBadges({ sources: { failing: 0, waiting: 1 } }, []).storage, { count: 1, tone: 'warn', label: '1 library waits on storage' });
+  assert.equal(navBadges({ sources: { failing: 0, waiting: 0 } }, []).storage, undefined);
+});
