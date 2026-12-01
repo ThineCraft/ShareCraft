@@ -2382,3 +2382,25 @@ td.heat{display:table-cell}
 .matrix-no{color:var(--muted)}
 .role-matrix tbody tr:hover{background:var(--soft)}
 @media (forced-colors:active){.matrix-yes{color:CanvasText}}
+/* Groups fold to one line each (admin iteration 18): name, where it belongs, count and faces */
+.group-card{margin:0 0 var(--space-2);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper);box-shadow:var(--shadow-1)}
+.group-card[open]{border-color:color-mix(in srgb,var(--accent-ink) 45%,var(--line))}
+.group-summary{display:flex;align-items:center;justify-content:space-between;gap:var(--space-3);padding:var(--space-3) var(--space-4);cursor:pointer;list-style:none;border-radius:var(--radius-md)}
+.group-summary::-webkit-details-marker{display:none}
+.group-summary::before{content:"";flex:none;width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform var(--dur) var(--ease)}
+.group-card[open]>.group-summary::before{transform:rotate(45deg)}
+.group-summary:hover{background:var(--soft)}
+.group-summary:focus-visible{outline:2px solid var(--accent-ink);outline-offset:-2px}
+.group-title{display:flex;flex-direction:column;flex:1;min-width:0}
+.group-title strong{overflow-wrap:anywhere}
+.group-title .meta{font-size:var(--text-sm)}
+.group-card.empty .group-title .meta{color:var(--warn-ink)}
+.group-faces{display:flex;align-items:center;flex:none}
+.group-face{width:28px;height:28px;margin-inline-start:-8px;border:2px solid var(--paper);font-size:var(--text-xs)}
+.group-faces>:first-child{margin-inline-start:0}
+.group-more{margin-inline-start:var(--space-1);color:var(--muted);font-size:var(--text-xs);font-weight:600}
+.group-body{padding:0 var(--space-4) var(--space-3);border-top:1px solid var(--line)}
+@media (prefers-reduced-motion:reduce){.group-summary::before{transition:none}}
+#groups>section:has(>.group-card){padding:0;border-bottom:0;background:none}
+#groups:has(.group-card){border-top:0}
+.group-card:not(.empty) .group-title strong{color:var(--text)}

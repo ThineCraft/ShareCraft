@@ -19,6 +19,8 @@ import {
   siteChrome,
 } from './common.js';
 import { listFilter, mountAdminShell } from './admin-shell.js';
+import { avatarColour, initials } from './account.js';
+import { groupSummary } from './groups-view.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -28,6 +30,8 @@ setupTopbar(me, error);
 const siteId = queryId(location.search, 'site');
 const groupId = queryId(location.search, 'id');
 const MISSING = 'These groups do not exist, or you cannot see them.';
+/** On the list of every group, the ones opened: kept while the list is drawn again. */
+const openGroups = new Set();
 // A site's own groups belong to that site, so its pages' chrome; every other view is the Admin centre.
 if (siteId) {
   $('admin-nav').hidden = true;
@@ -89,8 +93,8 @@ async function load() {
     if (!result.ok) return failed(result);
     list = result.data;
   }
-  const sections = [];
-  for (const group of list) sections.push(await section(group));
+  // Each group's members are asked for at once, not one after another.
+  const sections = await Promise.all(list.map(section));
   if (siteId || groupId) {
     // One site's three groups, or one group: nothing to search.
     filter.element.hidden = true;
@@ -141,7 +145,33 @@ async function section(group) {
     remove.addEventListener('click', () => deleteGroup(group));
     parts.push(h('p', {}, remove));
   }
-  return h('section', { 'aria-label': groupLabel(group) }, ...parts);
+  if (siteId || groupId) return h('section', { 'aria-label': groupLabel(group) }, ...parts);
+  // The list of every group: each folds to one line, opened as needed.
+  const summary = groupSummary(group, group.can_manage ? members : undefined);
+  const faces = h('span', { class: 'group-faces', 'aria-hidden': 'true' }, ...summary.faces.map(faceOf),
+    summary.more ? h('span', { class: 'group-more' }, `+${summary.more}`) : null);
+  const card = h('details', { class: `group-card${summary.empty ? ' empty' : ''}`, 'data-id': group.id },
+    h('summary', { class: 'group-summary' },
+      h('span', { class: 'group-title' }, h('strong', {}, group.name), h('span', { class: 'meta' }, `${summary.kind} · ${summary.count}`)),
+      faces),
+    h('div', { class: 'group-body' }, ...parts.slice(2)));
+  card.open = openGroups.has(group.id) || group.id === location.hash.slice(1);
+  card.addEventListener('toggle', () => {
+    if (card.open) openGroups.add(group.id);
+    else openGroups.delete(group.id);
+  });
+  return h('section', { 'aria-label': groupLabel(group) }, card);
+}
+
+/** A small round face with initials, coloured by the person. */
+function faceOf(person) {
+  const colour = avatarColour(person.id ?? person.email);
+  const face = h('span', { class: 'avatar group-face', title: person.name || person.email }, initials(person.name || person.email));
+  face.style.setProperty('--avatar-light-bg', colour.light.bg);
+  face.style.setProperty('--avatar-light-ink', colour.light.ink);
+  face.style.setProperty('--avatar-dark-bg', colour.dark.bg);
+  face.style.setProperty('--avatar-dark-ink', colour.dark.ink);
+  return face;
 }
 
 function memberRow(group, member) {
