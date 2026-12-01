@@ -1357,6 +1357,12 @@ async function deleteItems(list) {
  * some failed, or names had to change, every item is listed under the bar.
  */
 async function runBulk(op, list, place, from = nodeId) {
+  // A move or copy sends the rows flying into the folder in the tree, when it is on screen.
+  if (place && op !== 'delete') {
+    const folder = [...document.querySelectorAll('li[role=treeitem]')].find((li) => li.dataset.id === place.id);
+    const name = folder?.querySelector('.tree-name');
+    if (name?.offsetParent) flyTo(list.map((item) => document.querySelector(`#file-rows tr[data-id="${CSS.escape(item.id)}"], #items [data-id="${CSS.escape(item.id)}"]`)), name);
+  }
   note('', false);
   $('bulk-results-box').hidden = true;
   $('bulk-results').hidden = true;
