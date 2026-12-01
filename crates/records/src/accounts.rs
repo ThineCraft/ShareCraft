@@ -1,5 +1,6 @@
 //! Accounts, password sign-in and sessions.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -327,6 +328,16 @@ fn session_from_row(row: &PgRow) -> Result<Session, DbError> {
 }
 
 /// Fails with `Forbidden` unless `actor` is an enabled administrator.
+/// Ends every open session of `id` on `conn`, answering their ids.
+async fn end_sessions(conn: &mut PgConnection, id: UserId) -> Result<Vec<SessionId>, sqlx::Error> {
+    let ended: Vec<Uuid> = sqlx::query_scalar(
+        "update sessions set ended_at = now() where user_id = $1 and ended_at is null returning id",
+    )
+    .bind(id.0)
+    .fetch_all(conn)
+    .await?;
+    Ok(ended.into_iter().map(SessionId).collect())
+}
 async fn require_admin(conn: &mut PgConnection, actor: UserId) -> Result<(), AccountError> {
     let allowed: Option<bool> =
         sqlx::query_scalar("select is_admin and disabled_at is null from users where id = $1")
@@ -568,6 +579,91 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Sets a new password for an account on an administrator's word, ending every session it
+    /// has, recorded as `user.password_set` (the password is never recorded). `WeakPassword` for
+    /// a password out of the rule, `NotFound` for no such account. `actor` must be an enabled
+    /// administrator. Answers the sessions ended.
+    pub async fn set_password(
+        &self,
+        actor: UserId,
+        id: UserId,
+        password: &str,
+    ) -> Result<Vec<SessionId>, AccountError> {
+        validate_password(password)?;
+        let hash = hash_password(password).await?;
+        let mut tx = self.pool().begin().await?;
+        require_admin(&mut tx, actor).await?;
+        let updated = sqlx::query("update users set password_hash = $2 where id = $1")
+            .bind(id.0)
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if updated == 0 {
+            return Err(AccountError::NotFound);
+        }
+        let ended = end_sessions(&mut tx, id).await?;
+        record(
+            &mut tx,
+            NewEvent {
+                kind: "user.password_set",
+                actor: Some(actor),
+                subject: Some(id),
+                document: None,
+                node: None,
+                detail: json!({ "sessions_ended": ended.len() }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ended)
+    }
+
+    /// Ends every session of an account on an administrator's word, recorded as
+    /// `user.signed_out`. `NotFound` for no such account; `actor` must be an enabled
+    /// administrator. Answers the sessions ended.
+    pub async fn sign_out_everywhere(
+        &self,
+        actor: UserId,
+        id: UserId,
+    ) -> Result<Vec<SessionId>, AccountError> {
+        let mut tx = self.pool().begin().await?;
+        require_admin(&mut tx, actor).await?;
+        let exists: Option<Uuid> = sqlx::query_scalar("select id from users where id = $1")
+            .bind(id.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if exists.is_none() {
+            return Err(AccountError::NotFound);
+        }
+        let ended = end_sessions(&mut tx, id).await?;
+        record(
+            &mut tx,
+            NewEvent {
+                kind: "user.signed_out",
+                actor: Some(actor),
+                subject: Some(id),
+                document: None,
+                node: None,
+                detail: json!({ "sessions_ended": ended.len() }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ended)
+    }
+
+    /// How many sessions each account has open now, by account.
+    pub async fn open_session_counts(&self) -> Result<HashMap<UserId, i64>, DbError> {
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            "select user_id, count(*) from sessions \
+             where ended_at is null and expires_at > now() group by user_id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.into_iter().map(|(id, n)| (UserId(id), n)).collect())
     }
 
     /// Checks an email and password and starts a session, recording a failure for a known

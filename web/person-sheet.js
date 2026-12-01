@@ -39,7 +39,8 @@ export async function openPersonSheet({ person, avatar, actions = [], me }) {
   const facts = h('dl', { class: 'facts' },
     h('dt', {}, 'Email'), h('dd', {}, person.email),
     h('dt', {}, 'Joined'), h('dd', {}, person.created_at ? dateFormat.format(new Date(person.created_at)) : '—'),
-    h('dt', {}, 'Last sign-in'), h('dd', {}, person.last_sign_in ? `${timeFormat.format(new Date(person.last_sign_in))} (${agoText(person.last_sign_in)})` : 'Never'));
+    h('dt', {}, 'Last sign-in'), h('dd', {}, person.last_sign_in ? `${timeFormat.format(new Date(person.last_sign_in))} (${agoText(person.last_sign_in)})` : 'Never'),
+    h('dt', {}, 'Signed in now'), h('dd', {}, !person.sessions ? 'Nowhere' : `On ${person.sessions} ${person.sessions === 1 ? 'device or browser' : 'devices or browsers'}`));
   const buttons = h('div', { class: 'row sheet-actions' }, ...actions.map((action) => {
     const button = h('button', { type: 'button', class: action.danger ? 'danger' : 'plain' }, action.label);
     button.addEventListener('click', () => {

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::nodes::rfc3339;
-use super::{ApiError, JsonBody, after_account_disabled, parse_id, to_completion};
+use super::{ApiError, JsonBody, after_account_disabled, after_sign_out, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::tree;
@@ -36,6 +36,8 @@ pub(crate) struct Person {
     created_at: Option<String>,
     /// When it last signed in; `null` if it never has.
     last_sign_in: Option<String>,
+    /// How many sessions it has open now (devices or browsers signed in).
+    sessions: i64,
 }
 
 /// `GET /api/admin/users`: every account, with when it was made and last signed in.
@@ -54,6 +56,11 @@ pub(crate) async fn users(
         .account_times()
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
+    let sessions = state
+        .db()
+        .open_session_counts()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
     Ok(Json(
         users
             .into_iter()
@@ -67,6 +74,7 @@ pub(crate) async fn users(
                     disabled: user.disabled,
                     created_at: rfc3339(created),
                     last_sign_in: rfc3339(last.flatten()),
+                    sessions: sessions.get(&user.id).copied().unwrap_or(0),
                 }
             })
             .collect(),
@@ -161,6 +169,55 @@ pub(crate) async fn set_admin(
         .set_admin(signed.session.user.id, user, flag.is_admin)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+/// The body of `POST /api/admin/users/{id}/password`. No `Debug`: it holds a password.
+#[derive(Deserialize)]
+pub(crate) struct NewPassword {
+    password: String,
+}
+
+/// `POST /api/admin/users/{id}/password {password}`: sets a new password for the account and
+/// signs it out everywhere (`422 weak_password` outside the rule). Answers
+/// `{sessions_ended}`. Administrators only.
+pub(crate) async fn set_password(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+    JsonBody(new): JsonBody<NewPassword>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&signed)?;
+    let user = UserId(parse_id(&id)?);
+    let actor = signed.session.user.id;
+    let ended = to_completion(async move {
+        let ended = state.db().set_password(actor, user, &new.password).await?;
+        for session in &ended {
+            after_sign_out(&state, *session);
+        }
+        Ok(ended)
+    })
+    .await?;
+    Ok(Json(json!({ "sessions_ended": ended.len() })))
+}
+
+/// `POST /api/admin/users/{id}/sign-out`: ends every session of the account, wherever it is
+/// signed in. Answers `{sessions_ended}`. Administrators only.
+pub(crate) async fn sign_out(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&signed)?;
+    let user = UserId(parse_id(&id)?);
+    let actor = signed.session.user.id;
+    let ended = to_completion(async move {
+        let ended = state.db().sign_out_everywhere(actor, user).await?;
+        for session in &ended {
+            after_sign_out(&state, *session);
+        }
+        Ok(ended)
+    })
+    .await?;
+    Ok(Json(json!({ "sessions_ended": ended.len() })))
 }
 /// One row of `GET /api/admin/sites`.
 #[derive(Serialize)]

@@ -461,6 +461,8 @@ const ROUTES: &[(&str, Decision)] = &[
     ("POST /api/admin/users/{id}/disable", Allowed("accounts")),
     ("POST /api/admin/users/{id}/enable", Allowed("accounts")),
     ("POST /api/admin/users/{id}/admin", Allowed("accounts")),
+    ("POST /api/admin/users/{id}/password", Allowed("accounts")),
+    ("POST /api/admin/users/{id}/sign-out", Allowed("accounts")),
     ("POST /api/admin/looks/apply", Allowed("sites' looks")),
     ("GET /api/admin/sites", Read),
     // Ruling: a lifecycle exception; the purge removes the connection, its items and secrets.
@@ -726,7 +728,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 187, "the number of registered routes changed");
+    assert_eq!(routes.len(), 189, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

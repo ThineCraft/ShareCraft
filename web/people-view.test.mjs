@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agoText, lastSeenText, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
+import { agoText, generatePassword, lastSeenText, PASSWORD_ALPHABET, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const daysAgo = (n) => new Date(NOW - n * 86400000).toISOString();
@@ -42,4 +42,19 @@ test('agoText and lastSeenText speak plainly', () => {
   assert.equal(agoText(null, NOW), '');
   assert.equal(lastSeenText(people[2], NOW), 'Never signed in');
   assert.equal(lastSeenText(people[1], NOW), 'Last signed in 10 days ago');
+});
+
+test('generatePassword: four groups of five unambiguous characters, unbiased', () => {
+  const password = generatePassword();
+  assert.match(password, /^[a-km-np-zA-HJ-NP-Z2-9]{5}(-[a-km-np-zA-HJ-NP-Z2-9]{5}){3}$/);
+  assert.notEqual(generatePassword(), password);
+  // Bytes at or over the cut-off are skipped, not folded onto the first characters.
+  let calls = 0;
+  const fixed = (n) => {
+    calls += 1;
+    return Uint8Array.from({ length: n }, (_, i) => (calls === 1 && i % 2 === 0 ? 255 : i % PASSWORD_ALPHABET.length));
+  };
+  const made = generatePassword(fixed);
+  assert.equal(made.length, 23);
+  assert.ok(!made.includes('undefined'));
 });

@@ -8,7 +8,7 @@ import { avatarColour, initials } from './account.js';
 import { setupMenu } from './menu.js';
 import { listFilter, mountAdminShell, passwordCheck, peopleSummary, refreshBadges } from './admin-shell.js';
 import { openPersonSheet } from './person-sheet.js';
-import { lastSeenText, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
+import { generatePassword, lastSeenText, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
 import { showToast } from './toast.js';
 import { settleAll } from './skeleton.js';
 
@@ -16,6 +16,8 @@ const $ = (id) => document.getElementById(id);
 const error = $('error');
 const status = $('status');
 const dialog = $('add-dialog');
+const resetDialog = $('reset-dialog');
+let resetting = null; // the person whose password the reset dialog sets
 
 const passwordInput = $('password');
 const toggle = $('password-toggle');
@@ -130,12 +132,18 @@ function personRow(person) {
   toggle.addEventListener('click', () => change(person, person.disabled ? 'enable' : 'disable'));
   const copy = h('button', { type: 'button', role: 'menuitem' }, 'Copy email address');
   copy.addEventListener('click', () => copyEmail(person));
+  const reset = h('button', { type: 'button', role: 'menuitem' }, 'Set a new password…');
+  reset.addEventListener('click', () => openReset(person));
+  const signOut = h('button', { type: 'button', role: 'menuitem' }, 'Sign out everywhere');
+  signOut.addEventListener('click', () => signOutEverywhere(person));
   const role = h('button', { type: 'button', role: 'menuitem' }, person.is_admin ? 'Remove as administrator' : 'Make administrator');
   role.addEventListener('click', () => setAdmin(person, !person.is_admin));
   const menu = h(
     'ul',
     { id: menuId, class: 'menu end', 'aria-label': `Actions for ${name}` },
     h('li', { role: 'none' }, role),
+    h('li', { role: 'none' }, reset),
+    h('li', { role: 'none' }, signOut),
     h('li', { role: 'none' }, toggle),
     h('li', { role: 'none' }, copy),
   );
@@ -174,6 +182,8 @@ function sheetActions(person) {
   return [
     { label: person.disabled ? 'Enable' : 'Disable', danger: !person.disabled, run: () => change(person, person.disabled ? 'enable' : 'disable') },
     { label: person.is_admin ? 'Remove as administrator' : 'Make administrator', run: () => setAdmin(person, !person.is_admin) },
+    { label: 'Set a new password…', run: () => openReset(person) },
+    { label: 'Sign out everywhere', run: () => signOutEverywhere(person) },
     { label: 'Copy email address', run: () => copyEmail(person) },
   ];
 }
@@ -234,6 +244,85 @@ async function setAdmin(person, isAdmin, { undoing = false } = {}) {
   showToast(done, undoing ? {} : { action: { label: 'Undo', run: () => setAdmin({ ...person, is_admin: isAdmin }, !isAdmin, { undoing: true }) } });
 }
 
+// ---- Account recovery: a new password, or signing someone out everywhere ----
+
+function showResetHint() {
+  const check = passwordCheck($('reset-password').value);
+  $('reset-hint').textContent = check.text;
+  $('reset-hint').classList.toggle('ok', check.ok);
+}
+
+function openReset(person) {
+  resetting = person;
+  $('reset').reset();
+  $('reset-text').textContent = `For ${person.name || person.email} (${person.email}).`;
+  $('reset-password').value = generatePassword();
+  showResetHint();
+  showMessage($('reset-error'), '');
+  $('reset-submit').disabled = false;
+  resetDialog.showModal();
+  $('reset-password').select();
+}
+
+$('reset-password').addEventListener('input', showResetHint);
+$('reset-generate').addEventListener('click', () => {
+  $('reset-password').value = generatePassword();
+  showResetHint();
+  $('reset-password').select();
+});
+$('reset-copy').addEventListener('click', () => copyText($('reset-password').value, 'Copied the password'));
+$('reset-cancel').addEventListener('click', () => resetDialog.close());
+$('reset').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const person = resetting;
+  if (!person) return;
+  const check = passwordCheck($('reset-password').value);
+  if (!check.ok) {
+    showMessage($('reset-error'), `The password needs ${check.text.charAt(0).toLowerCase()}${check.text.slice(1)}`);
+    $('reset-password').focus();
+    return;
+  }
+  $('reset-submit').disabled = true;
+  const result = await api('POST', `/admin/users/${seg(person.id)}/password`, { password: $('reset-password').value });
+  $('reset-submit').disabled = false;
+  if (!result.ok) {
+    showMessage($('reset-error'), messageFor(result.error));
+    return;
+  }
+  $('reset-password').value = '';
+  resetDialog.close();
+  await showUsers({ changed: true });
+  showToast(`New password set for ${person.name || person.email}. ${signedOutText(result.data.sessions_ended)}`);
+});
+
+/** "Signed out of 2 sessions.", or that there was none. */
+function signedOutText(count) {
+  if (!count) return 'They were not signed in anywhere.';
+  return `Signed out of ${count} ${count === 1 ? 'session' : 'sessions'}.`;
+}
+
+async function signOutEverywhere(person) {
+  const name = person.name || person.email;
+  const where = person.sessions ? `They are signed in on ${person.sessions} ${person.sessions === 1 ? 'device or browser' : 'devices or browsers'}.` : 'They are not signed in anywhere now.';
+  if (!(await confirmDialog(`Sign ${name} out everywhere? ${where} Their password stays the same, so they can sign in again.`, 'Sign out everywhere'))) return;
+  const result = await api('POST', `/admin/users/${seg(person.id)}/sign-out`);
+  if (!result.ok) {
+    showToast(`Could not sign ${name} out. ${messageFor(result.error)}`, { kind: 'error' });
+    return;
+  }
+  await showUsers();
+  showToast(`Signed ${name} out everywhere. ${signedOutText(result.data.sessions_ended)}`);
+}
+
+async function copyText(text, done) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(done);
+  } catch {
+    showToast('Could not copy. Select the text and copy it instead.', { kind: 'error' });
+  }
+}
+
 async function copyEmail(person) {
   try {
     await navigator.clipboard.writeText(person.email);
@@ -272,6 +361,15 @@ toggle.addEventListener('click', () => {
   toggle.setAttribute('aria-label', showing ? 'Show password' : 'Hide password');
 });
 passwordInput.addEventListener('input', showHint);
+$('password-generate').addEventListener('click', () => {
+  passwordInput.value = generatePassword();
+  passwordInput.type = 'text';
+  toggle.textContent = 'Hide';
+  toggle.setAttribute('aria-pressed', 'true');
+  toggle.setAttribute('aria-label', 'Hide password');
+  showHint();
+  passwordInput.select();
+});
 
 // The buttons act on their own click: a dialog's close event may never come in a hidden tab.
 $('add-cancel').addEventListener('click', () => dialog.close());

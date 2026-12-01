@@ -475,7 +475,7 @@ async fn admin_adds_and_disables_a_person() {
     row.as_object_mut().unwrap().remove("created_at");
     assert_eq!(
         row,
-        json!({ "id": dee, "email": "dee@test.invalid", "name": "Dee", "is_admin": false, "disabled": false, "last_sign_in": null })
+        json!({ "id": dee, "email": "dee@test.invalid", "name": "Dee", "is_admin": false, "disabled": false, "last_sign_in": null, "sessions": 0 })
     );
 
     // Dee signs in, is disabled, and her session stops working.

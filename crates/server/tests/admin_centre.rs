@@ -301,3 +301,130 @@ async fn administrators_are_made_and_unmade_but_one_always_stays() {
         .collect();
     assert_eq!(kinds, ["user.admin_revoked", "user.admin_granted"]);
 }
+
+#[tokio::test]
+async fn an_administrator_sets_a_new_password_and_signs_people_out() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let bob = server.user("bob").await;
+    let cy = server.user("cy").await;
+
+    // Open sessions are counted per person.
+    let (_, users) = call(&server, Some(&root), Method::GET, "/api/admin/users", None).await;
+    let row = |users: &Value, who: &TestUser| {
+        users
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == who.id.0.to_string())
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row(&users, &bob)["sessions"], 1);
+
+    // Too short a password is refused, and bob is still signed in.
+    let path = format!("/api/admin/users/{}/password", bob.id.0);
+    let (status, body) = call(
+        &server,
+        Some(&root),
+        Method::POST,
+        &path,
+        Some(json!({ "password": "short" })),
+    )
+    .await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "error": "weak_password" })
+        )
+    );
+    assert_eq!(
+        call(&server, Some(&bob), Method::GET, "/api/me", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    // A new password signs bob out everywhere; the new one works.
+    let (status, body) = call(
+        &server,
+        Some(&root),
+        Method::POST,
+        &path,
+        Some(json!({ "password": "a brand new password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sessions_ended"], 1);
+    assert_eq!(
+        call(&server, Some(&bob), Method::GET, "/api/me", None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let signed_in = server
+        .http(None)
+        .post(server.url("/api/session"))
+        .json(&json!({ "email": bob.email, "password": "a brand new password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_in.status(), StatusCode::NO_CONTENT);
+
+    // Signing cy out everywhere ends cy's session; cy cannot do it to others.
+    let (status, _) = call(
+        &server,
+        Some(&cy),
+        Method::POST,
+        &format!("/api/admin/users/{}/sign-out", bob.id.0),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = call(
+        &server,
+        Some(&root),
+        Method::POST,
+        &format!("/api/admin/users/{}/sign-out", cy.id.0),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, body["sessions_ended"].clone()),
+        (StatusCode::OK, json!(1))
+    );
+    assert_eq!(
+        call(&server, Some(&cy), Method::GET, "/api/me", None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (_, users) = call(&server, Some(&root), Method::GET, "/api/admin/users", None).await;
+    assert_eq!(row(&users, &cy)["sessions"], 0);
+
+    // An unknown account is 404; both changes are in the log without the password.
+    let (status, _) = call(
+        &server,
+        Some(&root),
+        Method::POST,
+        &format!("/api/admin/users/{}/sign-out", uuid::Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, page) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/events?kinds=user.password_set,user.signed_out",
+        None,
+    )
+    .await;
+    let text = page.to_string();
+    assert!(
+        text.contains("user.password_set") && text.contains("user.signed_out"),
+        "{text}"
+    );
+    assert!(!text.contains("a brand new password"));
+}

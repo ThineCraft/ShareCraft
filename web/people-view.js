@@ -81,3 +81,23 @@ export function lastSeenText(person, now = Date.now()) {
   if (!person?.last_sign_in) return 'Never signed in';
   return `Last signed in ${agoText(person.last_sign_in, now)}`;
 }
+
+/** Letters and digits that cannot be mistaken for each other when read aloud or copied by hand. */
+export const PASSWORD_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/**
+ * A new password of four groups of five characters from PASSWORD_ALPHABET joined by hyphens
+ * ("Hk7pq-2mZtw-…", 23 characters, about 115 bits). `random(n)` gives `n` random bytes
+ * (crypto.getRandomValues by default); bytes that would bias the choice are drawn again.
+ */
+export function generatePassword(random = (n) => crypto.getRandomValues(new Uint8Array(n))) {
+  const size = PASSWORD_ALPHABET.length;
+  const limit = 256 - (256 % size);
+  const chars = [];
+  while (chars.length < 20) {
+    for (const byte of random(32)) {
+      if (byte < limit && chars.length < 20) chars.push(PASSWORD_ALPHABET[byte % size]);
+    }
+  }
+  return [0, 5, 10, 15].map((at) => chars.slice(at, at + 5).join('')).join('-');
+}
