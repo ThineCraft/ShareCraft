@@ -2428,3 +2428,19 @@ td.heat{display:table-cell}
 .calm-recent{list-style:none;margin:0 0 var(--space-2);padding:0;font-size:var(--text-sm)}
 .calm-recent li{display:flex;justify-content:space-between;gap:var(--space-3);padding:var(--space-1) var(--space-2);border-radius:var(--radius-sm)}
 .calm-recent li:nth-child(even){background:var(--band)}
+/* The configuration report (admin iteration 22): banded tables, and a clean page when printed */
+.report-section{margin:0 0 var(--space-5);break-inside:avoid}
+.report-section h2{margin:var(--space-4) 0 var(--space-2);font-size:var(--text-md)}
+.report-table{border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper)}
+.report-table tbody th{color:var(--text);font-weight:600;width:34%}
+.report-table tbody tr:nth-child(even){background:var(--band)}
+.report-table .num{text-align:end;font-variant-numeric:tabular-nums}
+.report-link{font-size:var(--text-sm);font-weight:600}
+@media print{
+ :root{color-scheme:light}
+ .topbar,.admin-nav,#print,.report-link,.skip-link{display:none!important}
+ .admin-layout{display:block}
+ .report-table{box-shadow:none}
+ .report-table tbody tr:nth-child(even){-webkit-print-color-adjust:exact;print-color-adjust:exact}
+ .report-section{break-inside:avoid}
+}
