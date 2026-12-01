@@ -289,3 +289,66 @@ async fn a_library_lists_its_waiting_changes_failed_first() {
     .await;
     assert!(status.is_client_error(), "{status}");
 }
+
+#[tokio::test]
+async fn a_connection_not_checked_for_long_counts_as_waiting() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let (_, library) = site_and_library(&server, &root, "Docs site").await;
+    server
+        .db
+        .db
+        .connect_source(&NewSource {
+            library,
+            kind: SourceKind::Github,
+            owner: "octo".to_owned(),
+            repo: "handbook".to_owned(),
+            branch: "main".to_owned(),
+            folder: String::new(),
+            location: None,
+            mode: SourceMode::ReadOnly,
+            token: None,
+            poll_seconds: 300,
+            connected_by: root.id,
+        })
+        .await
+        .unwrap();
+    let records = server.records_db();
+    let set_checked = |minutes: i32| {
+        sqlx::query(
+            "update library_sources set state = 'ok', next_check_at = now() + interval '1 day', \
+             last_checked_at = now() - make_interval(mins => $2) where library_id = $1",
+        )
+        .bind(library.0)
+        .bind(minutes)
+        .execute(records.test_pool())
+    };
+    set_checked(10).await.unwrap();
+    let (_, overview) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/overview",
+        None,
+    )
+    .await;
+    assert_eq!(overview["sources"]["waiting"], 0, "{overview}");
+    set_checked(60).await.unwrap();
+    let (_, overview) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/overview",
+        None,
+    )
+    .await;
+    let (_, listed) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/sources",
+        None,
+    )
+    .await;
+    assert_eq!(overview["sources"]["waiting"], 1, "{listed}");
+}

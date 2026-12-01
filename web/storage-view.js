@@ -52,6 +52,10 @@ export function sourceHealth(row, now = Date.now()) {
   if (r.write_state === 'away') return { tone: 'warn', label: 'Unreachable', detail: r.write_error || 'The storage cannot be reached; changes wait until it can.' };
   if (r.write_state === 'blocked') return { tone: 'warn', label: 'Read-only for now', detail: r.write_error || 'The storage does not accept changes at the moment.' };
   if (r.state === 'connecting') return { tone: 'info', label: 'Connecting', detail: 'Not read yet.' };
+  const quiet = overdueSince(r, now);
+  if (quiet) {
+    return { tone: 'warn', label: 'Overdue', detail: `Not checked since ${when(r.last_checked_at, now)}, though it should look ${everyText(r.poll_seconds)}. The server may be too busy, or stopped syncing.` };
+  }
   if (r.state === 'syncing') return { tone: 'info', label: 'Syncing', detail: 'Reading the storage now.' };
   const synced = r.last_synced_at ? `Last in step at ${when(r.last_synced_at, now)}.` : '';
   const waiting = Number(r.writes_pending) > 0 ? ` ${plural(Number(r.writes_pending), 'change is', 'changes are')} on the way.` : '';
@@ -276,4 +280,21 @@ export function changeWords(change, time = (iso) => iso ?? '') {
   }
   const next = c.next_try_at ? ` Next try ${time(c.next_try_at)}.` : '';
   return { what, tone: 'info', status: `Waiting to be written.${next}`.trim() };
+}
+
+/** How many intervals may pass without a check before a connection counts as overdue. */
+export const OVERDUE_INTERVALS = 3;
+
+/**
+ * When `row` was last checked if that is longer ago than three of its intervals (and at least
+ * 15 minutes), else null. Only an `ok` or `syncing` connection can be overdue: the others wait on
+ * purpose or have a problem of their own.
+ */
+export function overdueSince(row, now = Date.now()) {
+  const r = row ?? {};
+  if (r.site?.archived || !['ok', 'syncing'].includes(r.state) || !r.last_checked_at) return null;
+  const checked = Date.parse(r.last_checked_at);
+  if (Number.isNaN(checked)) return null;
+  const allowed = Math.max(OVERDUE_INTERVALS * (Number(r.poll_seconds) || 300), 900) * 1000;
+  return now - checked > allowed ? r.last_checked_at : null;
 }

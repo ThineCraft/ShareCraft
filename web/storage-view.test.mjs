@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { changeWords, connectionFacts, disconnectWords, everyText, pollChoices, storageCsv, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
+import { overdueSince, changeWords, connectionFacts, disconnectWords, everyText, pollChoices, storageCsv, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const row = (patch = {}) => ({
@@ -40,7 +40,7 @@ test('every kind has a label', () => {
 
 test('storageIn: views keep the right rows; health order puts trouble first', () => {
   const rows = [
-    row({ library: { name: 'B' }, site: { name: 'Eng', archived: false }, bytes: 5, last_checked_at: '2026-12-01T11:00:00Z' }),
+    row({ library: { name: 'B' }, site: { name: 'Eng', archived: false }, bytes: 5, last_checked_at: '2026-12-01T11:55:00Z' }),
     row({ library: { name: 'A' }, site: { name: 'Eng', archived: false }, kind: 's3', state: 'failed', bytes: 50, mode: 'read_write', last_checked_at: '2026-12-01T10:00:00Z' }),
     row({ library: { name: 'C' }, site: { name: 'Art', archived: false }, write_state: 'away', bytes: 20 }),
   ];
@@ -130,4 +130,17 @@ test('changeWords: failed changes say why and how often; waiting ones when next'
   assert.equal(changeWords({ what: 'file', state: 'failed', attempts: 1 }).status, 'It could not be written. Tried 1 time.');
   assert.equal(changeWords({ what: 'delete', state: 'saving', next_try_at: 'T' }, (t) => `at ${t}`).status, 'Waiting to be written. Next try at T.');
   assert.equal(changeWords({ what: 'folder', state: 'saving' }).what, 'New folder');
+});
+
+test('overdueSince: a quiet connection is overdue after three intervals, never under 15 minutes', () => {
+  const at = (minutes) => new Date(NOW - minutes * 60000).toISOString();
+  assert.equal(overdueSince(row({ poll_seconds: 300, last_checked_at: at(14) }), NOW), null, 'the 15-minute floor');
+  assert.equal(overdueSince(row({ poll_seconds: 300, last_checked_at: at(16) }), NOW), at(16));
+  assert.equal(overdueSince(row({ poll_seconds: 3600, last_checked_at: at(120) }), NOW), null);
+  assert.equal(overdueSince(row({ poll_seconds: 300, state: 'failed', last_checked_at: at(600) }), NOW), null);
+  assert.equal(overdueSince(row({ poll_seconds: 300, site: { archived: true }, last_checked_at: at(600) }), NOW), null);
+  const health = sourceHealth(row({ poll_seconds: 300, last_checked_at: at(60) }), NOW);
+  assert.equal(health.label, 'Overdue');
+  assert.equal(health.tone, 'warn');
+  assert.match(health.detail, /should look every 5 minutes/);
 });

@@ -516,8 +516,18 @@ pub(crate) async fn overview(
                 || c.writes_failed > 0
         })
         .count();
+    // Overdue: in step or syncing, yet not checked for three of its intervals (at least 15
+    // minutes), as the Connected libraries page judges it.
+    let now = time::OffsetDateTime::now_utc();
+    let overdue = |c: &records::ConnectedLibrary| {
+        matches!(c.state, SourceState::Ok | SourceState::Syncing)
+            && c.last_checked_at.is_some_and(|checked| {
+                let allowed = (3 * i64::from(c.poll_seconds)).max(900);
+                now - checked > time::Duration::seconds(allowed)
+            })
+    };
     let waiting = live_sources
-        .filter(|c| c.state == SourceState::RateLimited || c.write_state != "ok")
+        .filter(|c| c.state == SourceState::RateLimited || c.write_state != "ok" || overdue(c))
         .count();
 
     // Microsoft 365 connections whose client secret has run out or soon will.
