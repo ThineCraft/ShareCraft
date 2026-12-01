@@ -2187,3 +2187,27 @@ tr.flash>*{animation:row-flash 1.2s var(--ease)}
 .storage-fill{display:block;height:100%;border-radius:var(--radius-pill);background:var(--accent-ink)}
 @media (prefers-reduced-motion:reduce){.stat-tile:hover{transform:none}}
 @media (forced-colors:active){.chart-fill,.storage-fill{fill:CanvasText;background:CanvasText}.chart-flag{fill:Highlight}.stat-tile,.attention{border-color:CanvasText}}
+/* Activity log (admin iteration 2): filter chips that are radio buttons, then the event log as a
+   timeline grouped by day, banded, refusals and lock-outs marked */
+.activity-filters{display:grid;gap:var(--space-3);margin:var(--space-3) 0}
+.chip-set{border:0;margin:0;padding:0;min-width:0}
+.chip-set .chip{position:relative;cursor:pointer;min-height:var(--control-sm);padding:var(--space-1) var(--space-3);font-weight:600;transition:background-color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease),color var(--dur-fast) var(--ease)}
+.chip-set .chip input{position:absolute;opacity:0;inset:0;margin:0;cursor:pointer}
+.chip-set .chip:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));color:var(--text)}
+.chip-set .chip:has(input:checked){background:var(--soft);border-color:var(--accent-ink);color:var(--accent-ink)}
+.chip-set .chip:has(input:checked)::before{content:"\2713" / "";font-size:var(--text-xs)}
+.chip-set .chip:has(input:focus-visible){outline:2px solid var(--accent-ink);outline-offset:2px}
+.activity-pickers{flex-wrap:wrap;gap:var(--space-3)}
+.activity-day{margin-bottom:var(--space-4)}
+.activity-day-heading{position:sticky;top:0;z-index:1;margin:0;padding:var(--space-2) 0;background:var(--bg);font-size:var(--text-md);color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.activity-list{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper);overflow:hidden;box-shadow:var(--shadow-1)}
+.activity-row{display:grid;grid-template-columns:5.5em 10px minmax(0,1fr) auto;align-items:center;gap:var(--space-3);padding:var(--space-2) var(--space-4)}
+.activity-row:nth-child(even){background:var(--band)}
+.activity-time{color:var(--muted);font-size:var(--text-sm);font-variant-numeric:tabular-nums}
+.activity-dot{width:10px;height:10px;border-radius:50%;background:color-mix(in srgb,var(--accent-ink) 55%,var(--paper))}
+.activity-row.warn .activity-dot{background:var(--warn-ink)}
+.activity-row.stop .activity-dot{background:var(--stop-ink)}
+.activity-row.stop .activity-text{font-weight:600}
+.activity-kind{color:var(--muted);font-size:var(--text-xs);background:transparent}
+@media (max-width:640px){.activity-row{grid-template-columns:auto 10px minmax(0,1fr)}.activity-kind{display:none}}
+@media (forced-colors:active){.activity-dot{background:CanvasText}.chip-set .chip:has(input:checked){outline:2px solid Highlight}}

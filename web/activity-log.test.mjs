@@ -1,0 +1,56 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ACTIVITY_FILTERS, eventSentence, eventsCsv, eventsQuery, eventTone, filterOf, groupByDay, settingName } from './activity-log-text.js';
+
+const ann = { id: 'a', name: 'Ann' };
+const bob = { id: 'b', name: 'Bob' };
+
+test('filters: unique keys, Everything first, prefixes end with a dot', () => {
+  assert.equal(ACTIVITY_FILTERS[0].key, 'all');
+  assert.equal(new Set(ACTIVITY_FILTERS.map((f) => f.key)).size, ACTIVITY_FILTERS.length);
+  for (const filter of ACTIVITY_FILTERS) for (const kind of filter.kinds) assert.match(kind, /^[a-z_]+\.$/);
+  assert.equal(filterOf('nonsense').key, 'all');
+  assert.equal(filterOf('sign_in').label, 'Sign-ins');
+});
+
+test('eventSentence: people, sign-ins, settings and a fallback', () => {
+  assert.equal(eventSentence({ kind: 'session.started', subject: ann }), 'Ann signed in');
+  assert.equal(eventSentence({ kind: 'sign_in.failed', subject: ann, detail: { reason: 'wrong_password' } }), 'A sign-in as Ann was refused: wrong password');
+  assert.equal(eventSentence({ kind: 'sign_in.failed', subject: ann, detail: { reason: 'disabled' } }), 'Ann tried to sign in, but the account is disabled');
+  assert.equal(eventSentence({ kind: 'sign_in.locked', detail: { by: 'address', address: '10.0.0.9' } }), 'Sign-ins from 10.0.0.9 were locked for a while after too many failures');
+  assert.equal(eventSentence({ kind: 'user.created', actor: ann, subject: bob, detail: { is_admin: true } }), 'Ann added Bob as an administrator');
+  assert.equal(eventSentence({ kind: 'user.created', actor: null, subject: bob, detail: {} }), 'ShareCraft added Bob');
+  assert.equal(eventSentence({ kind: 'user.disabled', actor: ann, subject: bob }), 'Ann disabled Bob');
+  assert.equal(eventSentence({ kind: 'setting.changed', actor: ann, detail: { key: 'anyone_links' } }), 'Ann changed whether links for anyone are allowed');
+  assert.equal(eventSentence({ kind: 'node.binned', actor: ann, node: { name: 'Plan.docx' } }), 'Ann put “Plan.docx” in the recycle bin');
+  assert.equal(eventSentence({ kind: 'live.session_started', actor: ann, node: { name: 'Book' } }), 'Ann: live session started (“Book”)');
+  assert.equal(settingName('odd_key'), 'the setting “odd key”');
+  assert.equal(settingName(undefined), 'a setting');
+});
+
+test('eventTone marks lock-outs and refusals', () => {
+  assert.equal(eventTone('sign_in.locked'), 'stop');
+  assert.equal(eventTone('sign_in.failed'), 'warn');
+  assert.equal(eventTone('session.started'), '');
+});
+
+test('eventsCsv quotes every cell and never starts one with a formula', () => {
+  const csv = eventsCsv([{ at: '2026-12-01T10:00:00Z', kind: 'node.created', actor: { name: '=cmd' }, node: { name: 'say "hi"' } }]);
+  const lines = csv.split('\r\n');
+  assert.equal(lines[0], '"Time","Kind","By","About","Item","What happened"');
+  assert.equal(lines[1], `"2026-12-01T10:00:00Z","node.created","'=cmd","","say ""hi""","'=cmd created “say ""hi""”"`);
+  assert.equal(lines[2], '');
+});
+
+test('groupByDay: today, yesterday, then dates, keeping the order', () => {
+  const now = new Date(2026, 11, 1, 15, 0);
+  const at = (d, h) => new Date(2026, 11, d, h).toISOString();
+  const groups = groupByDay([{ at: at(1, 14) }, { at: at(1, 9) }, { at: at(30 - 30 + 0, 12) }, { at: at(-1, 8) }], now, 'en-GB');
+  assert.deepEqual(groups.map((g) => [g.heading, g.events.length]).slice(0, 2), [['Today', 2], ['Yesterday', 1]]);
+  assert.match(groups[2].heading, /29 November 2026/);
+});
+
+test('eventsQuery: kinds from the filter, only what is set', () => {
+  assert.equal(eventsQuery({ filter: 'all' }), 'limit=50');
+  assert.equal(eventsQuery({ filter: 'sign_in', person: 'p', days: '7', before: 99 }), 'kinds=session.%2Csign_in.&person=p&days=7&before=99&limit=50');
+});

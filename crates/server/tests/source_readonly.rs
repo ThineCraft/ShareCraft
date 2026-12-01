@@ -455,6 +455,7 @@ const ROUTES: &[(&str, Decision)] = &[
         Allowed("access: changes who sees the file, not the file"),
     ),
     ("GET /api/admin/overview", Read),
+    ("GET /api/admin/events", Read),
     ("GET /api/admin/users", Read),
     ("POST /api/admin/users", Allowed("accounts")),
     ("POST /api/admin/users/{id}/disable", Allowed("accounts")),

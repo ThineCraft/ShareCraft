@@ -33,7 +33,125 @@ pub struct SignInDay {
     pub locked: i64,
 }
 
+/// The most events one page of the activity log holds.
+pub const EVENT_PAGE_MAX: i64 = 200;
+
+/// What the activity log shows: newest first, before `before` (an event id) when given.
+#[derive(Clone, Debug, Default)]
+pub struct EventQuery {
+    /// Kinds starting with any of these (such as `sign_in.`); every kind when empty.
+    pub kinds: Vec<String>,
+    /// Events this account did or that were done to it.
+    pub person: Option<UserId>,
+    pub before: Option<i64>,
+    /// Events at or after this time.
+    pub since: Option<OffsetDateTime>,
+    pub limit: i64,
+}
+
+/// One row of the activity log, with the names it mentions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoggedEvent {
+    pub id: i64,
+    pub at: OffsetDateTime,
+    pub kind: String,
+    /// `(id, name)` of whoever did it.
+    pub actor: Option<(UserId, String)>,
+    /// `(id, name)` of the account acted on.
+    pub subject: Option<(UserId, String)>,
+    /// `(id, name, kind)` of the node it is about.
+    pub node: Option<(Uuid, String, String)>,
+    pub detail: serde_json::Value,
+}
+
+/// A `like` pattern matching what starts with `prefix`, its `\`, `%` and `_` taken literally.
+fn like_prefix(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 2);
+    for c in prefix.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
 impl Db {
+    /// A page of the event log for the activity log, newest first: at most `query.limit`
+    /// (1 to one more than [`EVENT_PAGE_MAX`], so a caller can tell whether more follow) events
+    /// matching the query.
+    pub async fn event_page(&self, query: &EventQuery) -> Result<Vec<LoggedEvent>, DbError> {
+        let patterns: Vec<String> = query.kinds.iter().map(|k| like_prefix(k)).collect();
+        type Row = (
+            i64,
+            OffsetDateTime,
+            String,
+            Option<Uuid>,
+            Option<String>,
+            Option<Uuid>,
+            Option<String>,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+            serde_json::Value,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "select e.id, e.at, e.kind, e.actor, a.name, e.subject, s.name, \
+                    n.id, n.name, n.kind, e.detail \
+             from events e \
+             left join users a on a.id = e.actor \
+             left join users s on s.id = e.subject \
+             left join nodes n on n.id = e.node_id \
+             where (cardinality($1::text[]) = 0 or e.kind like any($1)) \
+               and ($2::uuid is null or e.actor = $2 or e.subject = $2) \
+               and ($3::bigint is null or e.id < $3) \
+               and ($4::timestamptz is null or e.at >= $4) \
+             order by e.id desc limit $5",
+        )
+        .bind(&patterns)
+        .bind(query.person.map(|p| p.0))
+        .bind(query.before)
+        .bind(query.since)
+        .bind(query.limit.clamp(1, EVENT_PAGE_MAX + 1))
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    id,
+                    at,
+                    kind,
+                    actor,
+                    actor_name,
+                    subject,
+                    subject_name,
+                    node,
+                    node_name,
+                    node_kind,
+                    detail,
+                )| {
+                    LoggedEvent {
+                        id,
+                        at,
+                        kind,
+                        actor: actor.map(|a| (UserId(a), actor_name.unwrap_or_default())),
+                        subject: subject.map(|s| (UserId(s), subject_name.unwrap_or_default())),
+                        node: node.map(|n| {
+                            (
+                                n,
+                                node_name.unwrap_or_default(),
+                                node_kind.unwrap_or_default(),
+                            )
+                        }),
+                        detail,
+                    }
+                },
+            )
+            .collect())
+    }
+
     /// The accounts counted, and the open requests for access.
     pub async fn account_figures(&self) -> Result<AccountFigures, DbError> {
         let (people, admins, disabled, never, open): (i64, i64, i64, i64, i64) = sqlx::query_as(

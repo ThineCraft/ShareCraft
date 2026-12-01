@@ -122,3 +122,120 @@ async fn only_administrators_see_the_overview() {
     let (status, _) = call(&server, None, Method::GET, "/api/admin/overview", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn the_activity_log_pages_and_filters_the_event_log() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let bob = server.user("bob").await;
+    for _ in 0..3 {
+        let (status, _) = call(
+            &server,
+            Some(&root),
+            Method::POST,
+            &format!("/api/admin/users/{}/disable", bob.id.0),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(
+            &server,
+            Some(&root),
+            Method::POST,
+            &format!("/api/admin/users/{}/enable", bob.id.0),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    // Only the people events, two at a time, newest first, with names.
+    let (status, page) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/events?kinds=user.&limit=2",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["kind"], "user.enabled");
+    assert_eq!(events[1]["kind"], "user.disabled");
+    assert_eq!(events[0]["actor"]["id"], root.id.0.to_string());
+    assert_eq!(events[0]["subject"]["id"], bob.id.0.to_string());
+    assert!(events[0]["actor"]["name"].is_string());
+    assert!(events[0]["at"].as_str().unwrap().ends_with('Z'));
+    assert!(events[0]["id"].as_i64().unwrap() > events[1]["id"].as_i64().unwrap());
+
+    // Following `next` to the end: every user event once, then `next` is null.
+    let mut seen = 2;
+    let mut next = page["next"].clone();
+    while let Some(before) = next.as_i64() {
+        let (_, page) = call(
+            &server,
+            Some(&root),
+            Method::GET,
+            &format!("/api/admin/events?kinds=user.&limit=2&before={before}"),
+            None,
+        )
+        .await;
+        seen += page["events"].as_array().unwrap().len();
+        next = page["next"].clone();
+    }
+    // root's and bob's creation, three disables and three enables.
+    assert_eq!(seen, 8);
+
+    // A person's own events: what they did and what was done to them.
+    let (_, mine) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        &format!("/api/admin/events?person={}&kinds=session.", bob.id.0),
+        None,
+    )
+    .await;
+    let kinds: Vec<&str> = mine["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"session.started"), "{kinds:?}");
+    assert!(
+        mine["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["subject"]["id"] == bob.id.0.to_string())
+    );
+
+    // A wildcard in a prefix is refused, not matched.
+    for bad in [
+        "kinds=user%25",
+        "kinds=USER.",
+        "limit=0",
+        "limit=201",
+        "days=0",
+        "before=0",
+        "person=nope",
+    ] {
+        let (status, _) = call(
+            &server,
+            Some(&root),
+            Method::GET,
+            &format!("/api/admin/events?{bad}"),
+            None,
+        )
+        .await;
+        assert!(
+            status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::BAD_REQUEST,
+            "{bad}: {status}"
+        );
+    }
+    // bob's session ended when he was disabled; another person is refused.
+    let cy = server.user("cy").await;
+    let (status, _) = call(&server, Some(&cy), Method::GET, "/api/admin/events", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

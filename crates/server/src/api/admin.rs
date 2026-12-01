@@ -207,6 +207,114 @@ pub(crate) async fn sites(
     Ok(Json(site_rows(&state).await?))
 }
 
+/// The query of `GET /api/admin/events`.
+#[derive(Deserialize)]
+pub(crate) struct EventsQuery {
+    /// Comma-separated kind prefixes, such as `session.,sign_in.`.
+    kinds: Option<String>,
+    /// An account id: events it did or that were done to it.
+    person: Option<String>,
+    /// The `next` of the previous page.
+    before: Option<i64>,
+    /// Only events from the last this many days (1 to 3650).
+    days: Option<i64>,
+    /// 1 to 200; 50 when absent.
+    limit: Option<i64>,
+}
+
+/// At most this many kind prefixes in one query.
+const MAX_KIND_PREFIXES: usize = 16;
+
+/// The kind prefixes of `text`: each 1 to 40 of `a-z`, `_` and `.`; `None` for any other.
+fn kind_prefixes(text: Option<&str>) -> Option<Vec<String>> {
+    let Some(text) = text.filter(|t| !t.is_empty()) else {
+        return Some(Vec::new());
+    };
+    let prefixes: Vec<String> = text.split(',').map(str::to_owned).collect();
+    let fits = |p: &String| {
+        (1..=40).contains(&p.len())
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'.')
+    };
+    (prefixes.len() <= MAX_KIND_PREFIXES && prefixes.iter().all(fits)).then_some(prefixes)
+}
+
+/// `{id, name}` of an account named in an event.
+fn party(party: Option<(UserId, String)>) -> Value {
+    party.map_or(
+        Value::Null,
+        |(id, name)| json!({ "id": id.0.to_string(), "name": name }),
+    )
+}
+
+/// `GET /api/admin/events?kinds=&person=&before=&days=&limit=`: a page of the event log for the
+/// activity log, newest first: `{events, next}`, each event `{id, at, kind, actor, subject,
+/// node, detail}` (`actor` and `subject` as `{id, name}`, `node` as `{id, name, kind}`, any of
+/// them `null`). `next` is the `before` of the following page, `null` after the last.
+/// `422 invalid_request` for a query out of range. Administrators only.
+pub(crate) async fn events(
+    State(state): State<AppState>,
+    signed: Signed,
+    query: Result<axum::extract::Query<EventsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&signed)?;
+    let axum::extract::Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(50);
+    let kinds = kind_prefixes(query.kinds.as_deref()).ok_or(ApiError::InvalidRequest)?;
+    let person = match query.person.as_deref().filter(|p| !p.is_empty()) {
+        Some(id) => Some(UserId(parse_id(id)?)),
+        None => None,
+    };
+    let days_ok = query.days.is_none_or(|d| (1..=3650).contains(&d));
+    if !(1..=records::EVENT_PAGE_MAX).contains(&limit)
+        || !days_ok
+        || query.before.is_some_and(|b| b < 1)
+    {
+        return Err(ApiError::InvalidRequest);
+    }
+    let since = query
+        .days
+        .map(|d| time::OffsetDateTime::now_utc() - time::Duration::days(d));
+    let page = state
+        .db()
+        .event_page(&records::EventQuery {
+            kinds,
+            person,
+            before: query.before,
+            since,
+            limit: limit + 1,
+        })
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let more = page.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+    let shown: Vec<records::LoggedEvent> = page
+        .into_iter()
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .collect();
+    let next = if more {
+        shown.last().map(|e| e.id)
+    } else {
+        None
+    };
+    let events: Vec<Value> = shown
+        .into_iter()
+        .map(|event| {
+            json!({
+                "id": event.id,
+                "at": rfc3339(Some(event.at)),
+                "kind": event.kind,
+                "actor": party(event.actor),
+                "subject": party(event.subject),
+                "node": event.node.map_or(Value::Null, |(id, name, kind)| {
+                    json!({ "id": id.to_string(), "name": name, "kind": kind })
+                }),
+                "detail": event.detail,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "events": events, "next": next })))
+}
+
 /// How many days of sign-in activity the overview shows.
 const OVERVIEW_DAYS: u16 = 14;
 /// How many of the largest sites the overview names.

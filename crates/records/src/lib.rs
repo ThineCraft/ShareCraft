@@ -72,7 +72,7 @@ pub use graph_sources::{
     RenewedSecret, SetUpBy, SetupIds, graph_tag, graph_tag_parts,
 };
 pub use groups::{Group, SiteGroup};
-pub use insights::{AccountFigures, SignInDay};
+pub use insights::{AccountFigures, EVENT_PAGE_MAX, EventQuery, LoggedEvent, SignInDay};
 pub use libraries::{
     IMAGE_TYPES, LibraryChange, LibraryKind, LibrarySettings, MAX_LIBRARY_TYPES, TemplateFile,
     is_extension, validate_library_fields, validate_library_settings,

@@ -380,6 +380,7 @@ pub(crate) fn router() -> Router<AppState> {
             delete(nodes::unshare),
         )
         .route("/admin/overview", get(admin::overview))
+        .route("/admin/events", get(admin::events))
         .route("/admin/users", get(admin::users).post(admin::create))
         .route("/admin/users/{id}/disable", post(admin::disable))
         .route("/admin/users/{id}/enable", post(admin::enable))
