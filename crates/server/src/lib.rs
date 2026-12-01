@@ -29,6 +29,7 @@ pub mod graph_signin;
 pub mod graph_source;
 pub mod icap;
 pub mod libraries;
+mod library_events;
 mod links;
 mod live_cancel;
 mod live_presence;
@@ -178,6 +179,8 @@ struct Shared {
     pending_signins: graph_signin::PendingSignins,
     /// The sync worker's wakes, turns and back-off.
     sources: source_sync::Sources,
+    /// The per-library event hub that live library pages watch.
+    library_events: library_events::LibraryEvents,
     /// The write worker's wake and the blocked libraries it probes again.
     writes: source_write::SourceWrites,
     /// The wake of the holder that fetches every file of read-and-write SharePoint libraries.
@@ -255,6 +258,7 @@ impl AppState {
                 graphs,
                 pending_signins: graph_signin::PendingSignins::default(),
                 sources: source_sync::Sources::default(),
+                library_events: library_events::LibraryEvents::default(),
                 writes: source_write::SourceWrites::default(),
                 holder: sharepoint_hold::HolderWake::default(),
                 live_aligns: tokio::sync::Mutex::new(()),
@@ -271,7 +275,13 @@ impl AppState {
         &self.shared.sources
     }
 
-    /// The write worker of read-and-write libraries: [`source_write::SourceWrites::wake`] asks it
+    /// The hub of library events: [`library_events::LibraryEvents::watch`] listens to a library.
+    #[must_use]
+    pub fn library_events(&self) -> &library_events::LibraryEvents {
+        &self.shared.library_events
+    }
+
+    /// The write worker of read-and-write libraries:[`source_write::SourceWrites::wake`] asks it
     /// to look for due writes at once.
     #[must_use]
     pub fn writes(&self) -> &source_write::SourceWrites {
