@@ -843,7 +843,7 @@ function showApproved() {
     ...rows.map((row) =>
       h(
         'tr',
-        {},
+        { 'data-approval': row.id },
         h('th', { scope: 'row' }, row.name),
         h('td', {}, row.site),
         h('td', {}, connectedText(row.connected)),
@@ -982,6 +982,19 @@ async function approveLibrary(tenant, address) {
   showGrant(null, null);
   noteIn('m365-approve-msg', microsoftErrorText(result.error, result.data) || messageFor(result.error));
   $('m365-approve-msg').focus();
+  if (result.error === 'library_already_approved') flashRow(result.data?.approval);
+}
+
+/** Flashes the row of the approval `id` in Approved libraries twice, to show which one it is. */
+function flashRow(id) {
+  if (typeof id !== 'string') return;
+  const row = [...$('m365-libraries').querySelectorAll('tr[data-approval]')].find((tr) => tr.dataset.approval === id);
+  if (!row) return;
+  row.classList.remove('flash');
+  void row.offsetWidth; // restarts the animation when asked again
+  row.classList.add('flash');
+  row.scrollIntoView({ block: 'nearest' });
+  setTimeout(() => row.classList.remove('flash'), 1500);
 }
 
 $('m365-approve').addEventListener('submit', async (event) => {

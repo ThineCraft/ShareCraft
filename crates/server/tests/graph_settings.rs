@@ -577,9 +577,12 @@ async fn ungranted_library_is_explained() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["name"], "Documents");
     assert_eq!(env.count("select count(*) from graph_libraries").await, 1);
-    // The same library twice is refused.
+    let approved = answer["id"].clone();
+    // The same library twice is refused, naming the approval that has it.
     let (status, answer) = env.approve(tenant, &address).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"], "library_already_approved");
+    assert_eq!(answer["approval"], approved);
 
     // The check says so when the grant is taken away.
     env.fake.revoke("team");

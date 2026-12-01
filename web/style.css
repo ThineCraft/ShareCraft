@@ -2139,3 +2139,10 @@ dialog p,.msg{overflow-wrap:anywhere}
 .page .settings-panel>section{margin-top:var(--space-6);padding-top:var(--space-5);border-top:1px solid var(--line)}
 .page .settings-panel>section:first-child{margin-top:0;padding-top:0;border-top:0}
 .page .settings-panel>section:first-child>h3:first-child{margin-top:0}
+
+/* An approved library asked for again: its row in Approved libraries flashes twice (sharing.js
+   flashRow); held still once under reduced motion */
+@keyframes row-flash{0%,50%,100%{background-color:transparent}25%,75%{background-color:color-mix(in srgb,var(--accent) 30%,var(--paper))}}
+tr.flash>*{animation:row-flash 1.2s var(--ease)}
+@media (prefers-reduced-motion:reduce){tr.flash>*{animation:none;background-color:var(--soft)}}
+@media (forced-colors:active){tr.flash>*{animation:none;outline:2px solid Highlight;outline-offset:-2px}}

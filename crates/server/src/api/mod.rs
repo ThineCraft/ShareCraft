@@ -738,8 +738,8 @@ pub(crate) enum ApiError {
     /// 422: the address is not a SharePoint document library the app can use; the sentence
     /// says why. (library_not_granted, which carries the site, is answered by the route.)
     LibraryNotFound(&'static str),
-    /// 409: that library is approved already.
-    LibraryApproved,
+    /// 409: that library is approved already, by this approval when known.
+    LibraryApproved(Option<Uuid>),
     /// 422: the SharePoint library is not (or no longer) approved by an administrator.
     SharePointNotApproved,
     /// 422: the folder is not in the SharePoint library, or is not a folder.
@@ -956,7 +956,7 @@ impl ApiError {
             ApiError::TenantInUse => (StatusCode::CONFLICT, "tenant_in_use"),
             ApiError::TenantExists => (StatusCode::CONFLICT, "tenant_exists"),
             ApiError::LibraryNotFound(_) => (StatusCode::UNPROCESSABLE_ENTITY, "library_not_found"),
-            ApiError::LibraryApproved => (StatusCode::CONFLICT, "library_already_approved"),
+            ApiError::LibraryApproved(_) => (StatusCode::CONFLICT, "library_already_approved"),
             ApiError::SharePointNotApproved => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "sharepoint_not_approved")
             }
@@ -1405,9 +1405,10 @@ impl IntoResponse for ApiError {
                 "error": code,
                 "message": "A Microsoft 365 connection for that SharePoint address exists already.",
             }),
-            ApiError::LibraryApproved => json!({
+            ApiError::LibraryApproved(approval) => json!({
                 "error": code,
                 "message": "That library is approved already.",
+                "approval": approval,
             }),
             ApiError::SharePointNotApproved => json!({
                 "error": code,

@@ -522,8 +522,14 @@ impl Graph {
                     tokio::time::sleep(self.backoff(attempt)).await;
                 }
                 code if rule == Rule::Write => {
-                    let named = refusal_code(response).await;
+                    let (named, message) = refusal_of(response).await;
+                    log_refusal(code, &what, named.as_deref(), message.as_deref());
                     return Err(write_refusal(code, named.as_deref()));
+                }
+                code if logged_refusal(code) => {
+                    let (named, message) = refusal_of(response).await;
+                    log_refusal(code, &what, named.as_deref(), message.as_deref());
+                    return Err(error_for(code));
                 }
                 code => return Err(error_for(code)),
             }
@@ -1098,8 +1104,13 @@ impl Graph {
     ) -> Result<(), GraphError> {
         let result = if permanent {
             let url = self.api(&["drives", drive, "items", id, "permanentDelete"])?;
-            self.send_as(Auth::Token, Rule::Write, |c| c.post(url.clone()))
-                .await
+            // No body, but a stated length of 0: SharePoint refuses a POST without one (411).
+            self.send_as(Auth::Token, Rule::Write, |c| {
+                c.post(url.clone())
+                    .header(reqwest::header::CONTENT_LENGTH, "0")
+                    .body(Vec::<u8>::new())
+            })
+            .await
         } else {
             let url = self.api(&["drives", drive, "items", id])?;
             self.send_as(Auth::Token, Rule::Write, |c| c.delete(url.clone()))
@@ -1430,7 +1441,7 @@ const REFUSAL_BODY_MAX: usize = 64 * 1024;
 
 /// The `error.code` of a refusal's body, when it has one; no more than [`REFUSAL_BODY_MAX`]
 /// bytes of the body are read.
-async fn refusal_code(mut response: reqwest::Response) -> Option<String> {
+async fn refusal_of(mut response: reqwest::Response) -> (Option<String>, Option<String>) {
     let mut bytes = Vec::new();
     while bytes.len() < REFUSAL_BODY_MAX {
         match response.chunk().await {
@@ -1438,8 +1449,34 @@ async fn refusal_code(mut response: reqwest::Response) -> Option<String> {
             _ => break,
         }
     }
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    text(&value, "/error/code")
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) => (text(&value, "/error/code"), text(&value, "/error/message")),
+        Err(_) => (None, None),
+    }
+}
+
+/// Whether a refusal with this status is written to the log: every 4xx but those a caller
+/// expects in the ordinary course (a missing item, a conflict, a changed delta, a lock).
+fn logged_refusal(status: u16) -> bool {
+    (400..=499).contains(&status) && !matches!(status, 404 | 409 | 410 | 412 | 423)
+}
+
+/// Writes a refusal to the log: the status, what was asked (method and path) and Graph's own
+/// error code and message, one line, so a refusal shown as a plain sentence can be traced.
+fn log_refusal(status: u16, what: &str, code: Option<&str>, message: Option<&str>) {
+    if !logged_refusal(status) {
+        return;
+    }
+    let message: String = message
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect();
+    eprintln!(
+        "sharecraft-server: Graph answered {status} to {what}: {} {message}",
+        code.unwrap_or("(no code)")
+    );
 }
 
 /// Which library setting an item just written shows: `item` is the answer to the write (its
@@ -1896,6 +1933,16 @@ mod tests {
         assert_eq!(percent_decode("Shared%20Documents"), "Shared Documents");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    #[test]
+    fn refusals_logged_by_status() {
+        for status in [400, 401, 403, 405, 413, 422] {
+            assert!(logged_refusal(status), "{status}");
+        }
+        for status in [200, 404, 409, 410, 412, 423, 500] {
+            assert!(!logged_refusal(status), "{status}");
+        }
     }
 
     #[test]

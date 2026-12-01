@@ -1738,7 +1738,8 @@ pub(crate) async fn approve_as_app(
         Err(GraphError::Forbidden) => return Ok(Approved::NotGranted { site_id }),
         Err(e) => return Err(library_failed(e)),
     }
-    let id = db
+    let drive_id = drive.id.clone();
+    let approved = db
         .approve_graph_library(&NewGraphLibrary {
             tenant: tenant.id,
             site_id,
@@ -1747,11 +1748,21 @@ pub(crate) async fn approve_as_app(
             web_url: drive.web_url,
             approved_by: by,
         })
-        .await
-        .map_err(|e| match e {
-            AccessError::Exists => ApiError::LibraryApproved,
-            other => other.into(),
-        })?;
+        .await;
+    let id = match approved {
+        Ok(id) => id,
+        // The approval that has it already, for the page to point at.
+        Err(AccessError::Exists) => {
+            let existing = db.graph_libraries().await.ok().and_then(|libraries| {
+                libraries
+                    .into_iter()
+                    .find(|l| l.tenant == tenant.id && l.drive_id == drive_id)
+                    .map(|l| l.id)
+            });
+            return Err(ApiError::LibraryApproved(existing));
+        }
+        Err(other) => return Err(other.into()),
+    };
     if tenant.check_pending
         && let Err(e) = db.set_graph_check_pending(tenant.id, false).await
     {

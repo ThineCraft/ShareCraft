@@ -1994,7 +1994,7 @@ async fn approve_first_library(
         job.timing.grant_bound,
         || async move {
             Ok(match approve_as_app(state, tenant, address, actor).await {
-                Ok(Approved::Library(_)) | Err(ApiError::LibraryApproved) => {
+                Ok(Approved::Library(_)) | Err(ApiError::LibraryApproved(_)) => {
                     Some(Library::Approved)
                 }
                 Ok(Approved::NotGranted { .. }) => None,

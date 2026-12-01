@@ -45,6 +45,7 @@
 //!   PATCH /v1.0/drives/{d}/items/{i}                    name and/or parentReference.id
 //!   DELETE /v1.0/drives/{d}/items/{i}                   to the recycle bin
 //!   POST /v1.0/drives/{d}/items/{i}/permanentDelete     403 while not allowed
+//!   (any write POST without Content-Length or Transfer-Encoding: 411, as SharePoint)
 //! download port (stands in for {name}.sharepoint.com)
 //!   GET  /download/{opaque}                 the bytes; needs no token
 //!   PUT  /upload/{opaque}                   a piece of an upload session, with Content-Range;
@@ -2653,6 +2654,13 @@ fn written(d: &Drive, id: &str, created: bool) -> Response {
 
 fn write(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) -> Response {
     let named = |parent: &str, name: &str| parent.ends_with(':') && name.ends_with(':');
+    // As SharePoint: a POST that states no length, not even 0, is refused.
+    if req.method == "POST"
+        && req.header("content-length").is_none()
+        && req.header("transfer-encoding").is_none()
+    {
+        return Response::new(411, "text/html", b"Length Required".to_vec());
+    }
     let response = match (req.method.as_str(), rest) {
         ("PUT", ["drives", d, "items", id, "content"]) => {
             put_content(st, req, d, At::Item(id), app)
