@@ -2,12 +2,27 @@
 // across all sites (GET /api/admin/sources), with its health in plain words.
 
 import { api, formatSize, h, messageFor, organisationChrome, pageFor, requireMe, setupTopbar, showMessage } from './common.js';
-import { countText, mountAdminShell } from './admin-shell.js';
+import { countText, listFilter, mountAdminShell } from './admin-shell.js';
 import { agoText } from './people-view.js';
-import { kindOf, sourceHealth, storageSummary } from './storage-view.js';
+import { kindOf, sourceHealth, STORAGE_SORTS, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf } from './storage-view.js';
 
 const $ = (id) => document.getElementById(id);
-const state = { rows: [] };
+const params = new URLSearchParams(location.search);
+const state = { rows: [], view: storageViewOf(params.get('show')).key, sort: storageSortOf(params.get('sort')).key };
+const filter = listFilter({
+  id: 'find-library',
+  label: 'Find a library, site or place',
+  nouns: ['library', 'libraries'],
+  fields: [(row) => row.library.name, (row) => row.site.name, 'place', 'via', (row) => kindOf(row.kind).label, (row) => sourceHealth(row).label],
+  list: document.getElementById('storage-list'),
+  empty: 'No library in this view.',
+});
+const chips = h('div', { class: 'chips storage-views', role: 'group', 'aria-label': 'Show' });
+const sortSelect = h('select', { id: 'storage-sort' }, ...STORAGE_SORTS.map((sort) => h('option', { value: sort.key }, sort.label)));
+sortSelect.value = state.sort;
+const toolbar = h('div', { class: 'storage-toolbar' }, chips, h('div', { class: 'field people-sort' }, h('label', { for: 'storage-sort' }, 'Sort by'), sortSelect));
+document.getElementById('storage-list').before(filter.element, toolbar);
+sortSelect.addEventListener('change', () => setView({ sort: sortSelect.value }));
 
 const me = await requireMe();
 setupTopbar(me, $('error'));
@@ -47,9 +62,29 @@ function draw() {
     tile('Need attention', String(summary.problems), summary.problems ? 'Failed or refused' : 'Nothing failing', summary.problems ? 'stop' : ''),
     tile('Changes on the way', String(summary.writes), summary.attention ? `${countText(summary.attention, ['library waits', 'libraries wait'])} on the storage` : 'Saved as they are made', summary.attention ? 'warn' : ''),
   );
-  $('storage-list').replaceChildren(...state.rows.map((row) => item(row, now, language)));
-  $('storage-list').hidden = state.rows.length === 0;
-  $('storage-empty').hidden = state.rows.length > 0;
+  const counts = storageViewCounts(state.rows, now);
+  chips.replaceChildren(...STORAGE_VIEWS.filter((view) => view.key === 'all' || view.key === state.view || counts[view.key] > 0).map((view) => {
+    const chip = h('button', { type: 'button', class: 'chip chip-toggle', 'aria-pressed': String(view.key === state.view) }, view.label, ' ', h('span', { class: 'chip-count' }, String(counts[view.key])));
+    chip.addEventListener('click', () => setView({ show: view.key }));
+    return chip;
+  }));
+  filter.set(storageIn(state.rows, { view: state.view, sort: state.sort, now }).map((row) => ({ row, element: item(row, now, language) })));
+  const none = state.rows.length === 0;
+  toolbar.hidden = none;
+  filter.element.hidden = none;
+  $('storage-empty').hidden = !none;
+  if (none) $('storage-list').hidden = true;
+}
+
+/** Changes the view or the order, and keeps them in the address. */
+function setView({ show = state.view, sort = state.sort }) {
+  state.view = storageViewOf(show).key;
+  state.sort = storageSortOf(sort).key;
+  const next = new URLSearchParams();
+  if (state.view !== 'all') next.set('show', state.view);
+  if (state.sort !== 'health') next.set('sort', state.sort);
+  history.replaceState(null, '', next.size ? `?${next}` : location.pathname);
+  draw();
 }
 
 function item(row, now, language) {

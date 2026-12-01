@@ -81,3 +81,52 @@ export function storageSummary(rows, now = Date.now()) {
   }
   return { total: list.length, bytes, files, problems, attention, writes, byKind };
 }
+
+const TONE_RANK = { stop: 0, warn: 1, info: 2, ok: 3 };
+
+/** The quick views above the list. */
+export const STORAGE_VIEWS = Object.freeze([
+  { key: 'all', label: 'All', test: () => true },
+  { key: 'attention', label: 'Needs attention', test: (row, now) => ['stop', 'warn'].includes(sourceHealth(row, now).tone) },
+  ...KINDS.map((kind) => ({ key: kind.key, label: kind.label, test: (row) => row.kind === kind.key })),
+  { key: 'writable', label: 'Read and write', test: (row) => row.mode === 'read_write' },
+]);
+
+/** The orders the list can take. */
+export const STORAGE_SORTS = Object.freeze([
+  { key: 'health', label: 'Needs attention first' },
+  { key: 'site', label: 'Site and library' },
+  { key: 'size', label: 'Largest first' },
+  { key: 'checked', label: 'Longest since checked' },
+]);
+
+/** The view named `key`, or All. */
+export function storageViewOf(key) {
+  return STORAGE_VIEWS.find((view) => view.key === key) ?? STORAGE_VIEWS[0];
+}
+
+/** The sort named `key`, or the health order. */
+export function storageSortOf(key) {
+  return STORAGE_SORTS.find((sort) => sort.key === key) ?? STORAGE_SORTS[0];
+}
+
+/** How many each view would show: `{ all: n, attention: n, … }`. */
+export function storageViewCounts(rows, now = Date.now()) {
+  const list = Array.isArray(rows) ? rows : [];
+  return Object.fromEntries(STORAGE_VIEWS.map((view) => [view.key, list.filter((row) => view.test(row, now)).length]));
+}
+
+/** The rows `view` keeps, in the order `sort` gives (ties by site then library name). */
+export function storageIn(rows, { view = 'all', sort = 'health', now = Date.now() } = {}) {
+  const chosen = storageViewOf(view);
+  const name = (row) => `${row.site?.name ?? ''}\u0000${row.library?.name ?? ''}`.toLocaleLowerCase();
+  const byName = (a, b) => name(a).localeCompare(name(b));
+  const checked = (row) => (row.last_checked_at ? Date.parse(row.last_checked_at) : -Infinity);
+  const order = {
+    health: (a, b) => TONE_RANK[sourceHealth(a, now).tone] - TONE_RANK[sourceHealth(b, now).tone] || byName(a, b),
+    site: byName,
+    size: (a, b) => (Number(b.bytes) || 0) - (Number(a.bytes) || 0) || byName(a, b),
+    checked: (a, b) => checked(a) - checked(b) || byName(a, b),
+  }[storageSortOf(sort).key];
+  return (Array.isArray(rows) ? rows : []).filter((row) => chosen.test(row, now)).sort(order);
+}

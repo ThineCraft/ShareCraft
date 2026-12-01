@@ -2491,3 +2491,7 @@ td.heat{display:table-cell}
 .storage-figures{display:flex;flex-direction:column;gap:2px;font-size:var(--text-xs);text-align:end}
 @media (max-width:900px){.storage-row{grid-template-columns:auto minmax(0,1fr)}.storage-health,.storage-figures{grid-column:2;text-align:start}}
 @media (forced-colors:active){.storage-row.stop,.storage-row.warn{border-inline-start:3px solid Highlight}.storage-chip{border:1px solid CanvasText}}
+/* Connected libraries: views, search and sort (connected storage iteration 27) */
+.storage-toolbar{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:var(--space-2) var(--space-4);margin:0 0 var(--space-3)}
+.storage-toolbar .field{margin:0}
+.chip-count{color:var(--muted);font-variant-numeric:tabular-nums}
