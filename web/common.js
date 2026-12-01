@@ -10,6 +10,7 @@ import { connection } from './connection.js';
 import { rememberChrome } from './skeleton.js';
 import './flee.js';
 import './quests.js';
+import './tips.js';
 import { showBleed } from './bleed.js';
 import { applyHeroFrame, showHero } from './hero.js';
 
