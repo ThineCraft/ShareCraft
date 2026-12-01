@@ -2614,3 +2614,20 @@ html[data-motion=off] .tour-bubble{transition:none}
 .tour-buttons{display:flex;gap:var(--space-2);justify-content:flex-end}
 .tour-buttons .plain:first-child{margin-right:auto}
 @media (forced-colors:active){.tour-window{outline:3px solid Highlight;box-shadow:none}}
+/* menus pop out of their button, their items arriving one after another */
+@keyframes menu-pop{from{opacity:0;transform:scale(.9) translateY(-6px)}}
+@keyframes menu-item{from{opacity:0;transform:translateX(-8px)}}
+@keyframes menu-fade{from{opacity:0}}
+@media (prefers-reduced-motion:no-preference){
+ html:not([data-motion=off]) .menu:not([hidden]):not(.as-sheet){transform-origin:top left;animation:menu-pop .2s cubic-bezier(.2,.8,.3,1.25)}
+ html:not([data-motion=off]) .menu.end:not([hidden]):not(.as-sheet){transform-origin:top right}
+ html[data-motion=lively] .menu:not([hidden]):not(.as-sheet)>li{animation:menu-item .26s cubic-bezier(.2,.8,.3,1) backwards}
+ html[data-motion=lively] .menu:not([hidden])>li:nth-child(2){animation-delay:20ms}
+ html[data-motion=lively] .menu:not([hidden])>li:nth-child(3){animation-delay:40ms}
+ html[data-motion=lively] .menu:not([hidden])>li:nth-child(4){animation-delay:60ms}
+ html[data-motion=lively] .menu:not([hidden])>li:nth-child(5){animation-delay:80ms}
+ html[data-motion=lively] .menu:not([hidden])>li:nth-child(6){animation-delay:100ms}
+ html[data-motion=lively] .menu:not([hidden])>li:nth-child(7){animation-delay:120ms}
+ html[data-motion=lively] .menu:not([hidden])>li:nth-child(n+8){animation-delay:140ms}
+ html[data-motion=calm] .menu:not([hidden]):not(.as-sheet){animation:menu-fade .14s ease-out}
+}
