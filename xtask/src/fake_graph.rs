@@ -2277,7 +2277,8 @@ fn delta(
         .take(page_size)
         .map(|i| {
             let mut json = item_json(d, i, hierarchical);
-            if sharing && in_range(i.share_seq) {
+            // As SharePoint: a listing from the start marks every item.
+            if sharing && (from == 0 || in_range(i.share_seq)) {
                 put(&mut json, "@microsoft.graph.sharedChanged", json!("True"));
             }
             json

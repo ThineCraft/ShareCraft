@@ -266,6 +266,10 @@ async fn pull(
 ) -> Result<Pulled, SyncError> {
     let db = state.db();
     let mut generation = graph_state.generation;
+    // A walk from the start (no delta link yet, or a resync) lists every item, and SharePoint
+    // marks every one of them as having changed permissions; its `shared` facet there is the
+    // truth, so nothing is read again item by item (which would cost a request per file).
+    let mut from_start = graph_state.delta_link.is_none();
     let mut link = graph_state.cursor.or(graph_state.delta_link);
     let mut resynced = false;
     let mut items = 0_usize;
@@ -281,6 +285,7 @@ async fn pull(
                     return Err(SyncError::Failed(RESYNC_TWICE.to_owned()));
                 }
                 resynced = true;
+                from_start = true;
                 // The state may have gone with a withdrawn approval meanwhile.
                 if db
                     .graph_state(library)
@@ -307,10 +312,10 @@ async fn pull(
         }
         // Graph may name an item more than once in a round: the last word about it stands.
         let mut page_items = last_of_each(page.items);
-        // An item whose permissions changed says nothing of them in the change feed that can
-        // be trusted: its permissions are read again, one item at a time.
+        // An item whose permissions changed since the last listing says nothing of them in the
+        // change feed that can be trusted: its permissions are read again, one item at a time.
         for item in &mut page_items {
-            if item.deleted || !page.shared_changed.contains(&item.id) {
+            if from_start || item.deleted || !page.shared_changed.contains(&item.id) {
                 continue;
             }
             match graph.item(drive, &item.id).await {

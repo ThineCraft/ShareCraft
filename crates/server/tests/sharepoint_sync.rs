@@ -781,6 +781,15 @@ async fn a_folder_restricted_after_the_first_sync_is_hidden_at_the_next() {
         ["Payroll", "Payroll/march.txt", "public.txt"]
     );
     let march = env.item("Payroll/march.txt").await.node;
+    // The first listing marks every item as changed in permissions, and is trusted as it is:
+    // nothing is read again one item at a time.
+    assert!(
+        !env.fake
+            .log()
+            .iter()
+            .any(|entry| entry.method == "GET" && entry.path.ends_with("/permissions")),
+        "the first listing read no item again"
+    );
 
     // Only its permissions change: the folder's and the file's content tags stay as they were,
     // so the change list names the folder only because the request asked for sharing changes.
