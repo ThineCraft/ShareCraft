@@ -2502,3 +2502,8 @@ td.heat{display:table-cell}
 .storage-name.person-open{justify-content:flex-start;padding:0;min-height:0;border:0;background:none;color:var(--accent-ink);font:inherit;font-weight:600;text-align:start;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
 .storage-sheet-health{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);font-size:var(--text-sm)}
 #storage-sheet .facts dd{overflow-wrap:anywhere}
+/* Storage settings know their libraries (connected storage iteration 32) */
+.storage-banner{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-2);margin:var(--space-2) 0 var(--space-4);padding:var(--space-2) var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--soft);font-size:var(--text-sm)}
+.storage-banner.stop{border-color:color-mix(in srgb,var(--stop-ink) 45%,var(--line));background:var(--stop-bg);color:var(--stop-ink)}
+.root-text{display:flex;flex-direction:column;gap:2px;min-width:0;overflow-wrap:anywhere}
+.used-by{font-size:var(--text-xs)}

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { connectionFacts, everyText, KINDS, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
+import { connectionFacts, everyText, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const row = (patch = {}) => ({
@@ -90,4 +90,14 @@ test('everyText says how often', () => {
   assert.equal(everyText(7200), 'every 2 hours');
   assert.equal(everyText(90), 'every 90 seconds');
   assert.equal(everyText(0), '');
+});
+
+test('rootUsers finds the share libraries in a folder, ignoring case and slashes, not look-alikes', () => {
+  const lib = (name, place, kind = 'share') => row({ kind, place, library: { name }, site: { name: 'Eng', archived: false } });
+  const rows = [lib('A', 'J:\\Share\\Handbook'), lib('B', 'j:/share'), lib('C', 'J:\\Shared\\X'), lib('D', 'J:\\Share\\Y', 's3')];
+  assert.deepEqual(rootUsers('J:\\Share\\', rows).map((r) => r.library.name), ['A', 'B']);
+  assert.deepEqual(rootUsers('', rows), []);
+  assert.equal(libraryNames(rootUsers('J:\\Share', rows)), 'A (Eng) and B (Eng)');
+  assert.equal(libraryNames([...rows, ...rows].slice(0, 5), 3), 'A (Eng), B (Eng), C (Eng) and 2 more');
+  assert.equal(libraryNames([rows[0]]), 'A (Eng)');
 });

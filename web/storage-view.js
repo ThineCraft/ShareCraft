@@ -180,3 +180,29 @@ export function connectionFacts(row, time = (iso) => iso ?? '') {
   ];
   return facts.filter((fact) => fact.value !== '' && fact.value !== null && fact.value !== undefined);
 }
+
+/** A path for comparing: forward slashes, no trailing slash, lower case (Windows paths ignore case). */
+function pathKey(path) {
+  return String(path ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLocaleLowerCase();
+}
+
+/** The file-share libraries of `rows` that read from `root` or a folder inside it. */
+export function rootUsers(root, rows) {
+  const base = pathKey(root);
+  if (!base) return [];
+  return (Array.isArray(rows) ? rows : []).filter((row) => {
+    if (row.kind !== 'share') return false;
+    const place = pathKey(row.place);
+    return place === base || place.startsWith(`${base}/`);
+  });
+}
+
+/** "Handbook (Engineering), Archive (Marketing hub) and 2 more", for up to `max` names. */
+export function libraryNames(rows, max = 3) {
+  const list = Array.isArray(rows) ? rows : [];
+  const names = list.slice(0, max).map((row) => `${row.library.name} (${row.site.name})`);
+  const more = list.length - names.length;
+  if (more > 0) return `${names.join(', ')} and ${more} more`;
+  if (names.length <= 1) return names.join('');
+  return `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+}

@@ -22,6 +22,7 @@ import {
 } from './common.js';
 import { mountAdminShell } from './admin-shell.js';
 import { changedLine, lastChanges, SETTING_SECTIONS } from './settings-history.js';
+import { libraryNames, rootUsers, storageSummary } from './storage-view.js';
 import { navigationBody, navigationEditor, placePicker } from './navigation.js';
 import { validSharePath } from './source-panel.js';
 import { LOGIN_HELP, loginErrorText, loginRows, loginServers, removeLoginQuestion, runsAsLoginLine } from './share-logins.js';
@@ -94,6 +95,8 @@ let scanner = null; // the scanner settings as the server last answered them
 // ---- S3 storage state and wording (declared before the first call that can reach it) ----
 
 let s3Answer = null; // the S3 settings as the server last answered them: endpoints and in_use
+/** Every connected library (GET /api/admin/sources), to say which use each approved storage. */
+let connectedRows = [];
 let sharesAnswer = null; // the file-share settings as the server last answered them
 let m365Answer = null; // the Microsoft 365 tenants and approved libraries as the server last answered them
 let m365Editing = null; // the tenant whose secret is being replaced, or null when adding
@@ -263,6 +266,7 @@ if (!me.is_admin) {
   await showShares();
   await showMicrosoft365();
   await showGlobal();
+  await showConnectedSummary();
   applyHash(true); // sections appear as they load: an element the hash names can be scrolled to now
   await showHistory();
   // After any save, the lines catch up (the saves themselves stay as they are).
@@ -485,7 +489,7 @@ function showS3Rows(answer) {
       h('td', {}, endpoint.region),
       h('td', {}, endpoint.path_style ? 'Path style' : 'Virtual-hosted style'),
       h('td', {}, endpoint.allow.length > 0 ? endpoint.allow.join(', ') : 'None'),
-      h('td', {}, String(answer.in_use?.[endpoint.name] ?? 0)),
+      h('td', {}, (answer.in_use?.[endpoint.name] ?? 0) > 0 ? h('a', { href: '/storage.html?show=s3' }, String(answer.in_use[endpoint.name])) : '0'),
       h(
         'td',
         {},
@@ -598,7 +602,7 @@ function showShareSettings(answer) {
       h(
         'li',
         {},
-        h('span', {}, root),
+        h('span', { class: 'root-text' }, h('span', {}, root), usedLine(rootUsers(root, connectedRows), 'share')),
         h('button', { type: 'button', class: 'plain', 'data-index': String(index), 'aria-label': `Remove ${root}` }, 'Remove'),
       ),
     ),
@@ -748,7 +752,7 @@ $('shares-roots').addEventListener('click', async (event) => {
   const root = sharesAnswer.roots[Number(button.dataset.index)];
   if (root === undefined) return;
   const sure = await confirmDialog(
-    `Stop approving ${root}? Libraries that read from it stop opening files at once, and their next check shows that the folder is no longer approved. Nothing on the share is changed.`,
+    `Stop approving ${root}?${rootUsers(root, connectedRows).length ? ` ${libraryNames(rootUsers(root, connectedRows))} ${rootUsers(root, connectedRows).length === 1 ? 'reads' : 'read'} from it.` : ''} Libraries that read from it stop opening files at once, and their next check shows that the folder is no longer approved. Nothing on the share is changed.`,
     'Remove folder',
   );
   if (!sure) return button.focus();
@@ -1697,3 +1701,24 @@ $('scan-existing').addEventListener('click', async () => {
   const queued = result.data?.queued ?? 0;
   noteIn('scan-existing-msg', `${queued} ${queued === 1 ? 'file was' : 'files were'} queued for the scanner.`, true);
 });
+
+/** "Used by Handbook (Engineering)" linking to Connected libraries, or "Not used by any library". */
+function usedLine(rows, kind) {
+  if (rows.length === 0) return h('small', { class: 'meta used-by' }, 'Not used by any library yet.');
+  return h('small', { class: 'meta used-by' }, 'Used by ', h('a', { href: `/storage.html?show=${kind}` }, libraryNames(rows)), '.');
+}
+
+/** Reads the connected libraries, then a line at the top of Connected storage sums them up. */
+async function showConnectedSummary() {
+  const result = await api('GET', '/admin/sources');
+  if (!result.ok) return;
+  connectedRows = result.data.libraries;
+  if (sharesAnswer) showShareSettings(sharesAnswer);
+  const summary = storageSummary(connectedRows);
+  const panel = $('panel-storage');
+  panel.querySelector('.storage-banner')?.remove();
+  const trouble = summary.problems ? ` ${summary.problems === 1 ? '1 is' : `${summary.problems} are`} not in step.` : '';
+  panel.prepend(h('p', { class: `storage-banner${summary.problems ? ' stop' : ''}` },
+    summary.total === 0 ? 'No library is connected to outside storage yet.' : `${summary.total === 1 ? '1 library is' : `${summary.total} libraries are`} connected to outside storage.${trouble}`,
+    ' ', h('a', { href: summary.problems ? '/storage.html?show=attention' : '/storage.html' }, 'See Connected libraries')));
+}
