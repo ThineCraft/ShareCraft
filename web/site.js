@@ -33,6 +33,7 @@ import { relativeTime } from './files.js';
 import { libraryCardModel, libraryIcon, ownerChip, recentAcrossLibraries, recentIcon } from './site-home.js';
 import { checklistModel, readWelcome, showChecklist, unsetParts, unsetText, writeWelcome } from './new-site.js';
 import { settle, settleAll } from './skeleton.js';
+import { setupTour } from './tour.js';
 import {
   overwriteNote,
   shareConnectErrorText,
@@ -884,3 +885,6 @@ function fail(text) {
   showMessage(error, text);
   throw new Error(text);
 }
+
+// The tour of a site, the first time (tour.js).
+setupTour();

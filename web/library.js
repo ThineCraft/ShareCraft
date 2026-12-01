@@ -62,6 +62,7 @@ import { extendSelection, moveIndex, selectionText, toggleSelection } from './se
 import { settleAll, softly } from './skeleton.js';
 import { learn } from './quests.js';
 import { flyTo } from './flee.js';
+import { setupTour } from './tour.js';
 import { createPhotoView } from './photo-view.js';
 import { createPhotoViewer } from './photo-viewer.js';
 import {
@@ -263,6 +264,7 @@ setInterval(refreshTimes, 60_000);
 await setupTemplates();
 setupNewMenu();
 // The command palette offers the same uploads and New folder as the New menu, for people who may add.
+setupTour();
 addPaletteActions(() => {
   if (!canAdd) return [];
   const actions = [{ key: 'upload-files', label: 'Upload files', detail: `To ${self.name}`, keywords: 'add files', run: () => $('pick-files').click() }];
