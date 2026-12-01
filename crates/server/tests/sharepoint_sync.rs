@@ -790,7 +790,7 @@ async fn a_folder_restricted_after_the_first_sync_is_hidden_at_the_next() {
     assert!(env.in_bin(march).await, "restricted: no grace");
     assert_eq!(env.status().await.hidden_detail["restricted"], 1);
     // The sync read the folder's permissions again.
-    let again = format!("/items/{payroll}");
+    let again = format!("/items/{payroll}/permissions");
     assert!(
         env.fake
             .log()

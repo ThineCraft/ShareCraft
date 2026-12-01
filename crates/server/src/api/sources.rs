@@ -950,7 +950,7 @@ async fn folder_chain(
         let Some(id) = above.take() else {
             break;
         };
-        let (parent, _) = graph.item(drive, &id).await?;
+        let parent = graph.item_place(drive, &id).await?;
         top = parent.is_root;
         above = parent.parent_id.clone();
         chain.push(parent.id);
@@ -998,8 +998,8 @@ async fn overlaps_connection(
         let Some(new_id) = chain.first() else {
             continue;
         };
-        match graph.item(drive, &other).await {
-            Ok((item, _)) => {
+        match graph.item_place(drive, &other).await {
+            Ok(item) => {
                 if folder_chain(graph, drive, item)
                     .await
                     .map_err(|e| graph_refused(e, false))?

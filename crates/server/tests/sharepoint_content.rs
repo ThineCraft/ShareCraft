@@ -221,7 +221,11 @@ impl Env {
         self.fake
             .log()
             .iter()
-            .filter(|entry| entry.method == "GET" && entry.path.contains("/items/"))
+            .filter(|entry| {
+                entry.method == "GET"
+                    && entry.path.contains("/items/")
+                    && !entry.path.ends_with("/permissions")
+            })
             .count()
     }
 

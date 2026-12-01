@@ -788,20 +788,53 @@ impl Graph {
         drive_id: &str,
         id: &str,
     ) -> Result<(GraphItem, Option<DownloadUrl>), GraphError> {
-        let url = self.api(&["drives", drive_id, "items", id])?;
-        // Sharing information, as in the change feed: a file with permissions of its own says so.
-        let response = self
-            .send(Auth::Token, |c| {
-                c.get(url.clone()).header("Prefer", "hierarchicalsharing")
-            })
+        let value = self
+            .get_json(self.api(&["drives", drive_id, "items", id])?)
             .await?;
-        let value = read_json(response).await?;
-        let item = parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
+        let mut item = parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
+        // SharePoint marks every item asked for by itself as shared, even with
+        // `Prefer: hierarchicalsharing` (only the change feed honours that), so the `shared` facet
+        // says nothing here: the item's permission list tells.
+        if !item.is_root {
+            item.own_permissions = self.own_permissions(drive_id, &item.id).await?;
+        }
         let download = value
             .get("@microsoft.graph.downloadUrl")
             .and_then(Value::as_str)
             .and_then(DownloadUrl::parse);
         Ok((item, download))
+    }
+
+    /// Where one item is: its id, name, folder and whether it is the top folder, for walking up
+    /// a library. Its `own_permissions` is not read here (SharePoint's answer marks every item
+    /// so): use [`Graph::item`] for anything that hides or holds by permissions.
+    ///
+    /// # Errors
+    /// As any request; `Failed` for an answer that is not an item.
+    pub async fn item_place(&self, drive_id: &str, id: &str) -> Result<GraphItem, GraphError> {
+        let value = self
+            .get_json(self.api(&["drives", drive_id, "items", id])?)
+            .await?;
+        let mut item = parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
+        item.own_permissions = false;
+        Ok(item)
+    }
+
+    /// Whether an item has permissions of its own: any permission it does not inherit (one
+    /// without `inheritedFrom`, a sharing link given to it alone among them).
+    ///
+    /// # Errors
+    /// As any request; `Failed` for an answer that is not a permission list.
+    async fn own_permissions(&self, drive_id: &str, id: &str) -> Result<bool, GraphError> {
+        let url = self.api(&["drives", drive_id, "items", id, "permissions"])?;
+        let value = self.get_json(url).await?;
+        let list = value
+            .get("value")
+            .and_then(Value::as_array)
+            .ok_or(GraphError::Failed(UNEXPECTED))?;
+        Ok(list
+            .iter()
+            .any(|p| p.get("inheritedFrom").is_none_or(Value::is_null)))
     }
 
     /// The item at `path` (names joined by `/`, below the library's top folder).

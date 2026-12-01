@@ -1951,6 +1951,7 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) 
             }
         }
         ["drives", drive, "items", item, "versions"] => versions_answer(st, drive, item, app),
+        ["drives", drive, "items", item, "permissions"] => permissions_answer(st, drive, item, app),
         [
             "drives",
             drive,
@@ -2073,6 +2074,38 @@ fn sharepoint_ids(st: &State, drive: &Drive) -> Value {
     })
 }
 
+/// An item's permissions, as SharePoint lists them: those it inherits name where from in
+/// `inheritedFrom`; an item with permissions of its own lists them without it.
+fn permissions_answer(st: &mut State, drive: &str, id: &str, app: &str) -> Response {
+    let d = match drive_access(st, drive, app) {
+        Ok(d) => d,
+        Err(response) => return response,
+    };
+    let Some(item) = d.items.get(id).filter(|i| !i.deleted) else {
+        return Response::error(404, "itemNotFound", "The item was not found.");
+    };
+    match item.fault {
+        Some(ItemFault::NotFound) => {
+            return Response::error(404, "itemNotFound", "The item was not found.");
+        }
+        Some(ItemFault::Forbidden) => return denied(),
+        _ => {}
+    }
+    let value = if item.own_permissions || item.id == d.root {
+        json!([
+            { "id": "owners", "roles": ["owner"] },
+            { "id": "members", "roles": ["write"] },
+        ])
+    } else {
+        let from = json!({ "driveId": drive, "id": item.parent.clone().unwrap_or_default() });
+        json!([
+            { "id": "owners", "roles": ["owner"], "inheritedFrom": from },
+            { "id": "members", "roles": ["write"], "inheritedFrom": from },
+        ])
+    };
+    Response::json(200, &json!({ "value": value }))
+}
+
 fn share_answer(st: &State, share: &str, hierarchical: bool, app: &str) -> Response {
     let Some(encoded) = share.strip_prefix("u!") else {
         return Response::error(400, "invalidRequest", "Not a sharing token.");
@@ -2145,6 +2178,16 @@ fn item_answer(
             None => {}
         }
         let mut value = item_json(d, item, hierarchical);
+        // As SharePoint: an item asked for by itself is marked shared whether or not it has
+        // permissions of its own (`Prefer: hierarchicalsharing` changes nothing here); only its
+        // permission list tells.
+        if item.id != d.root {
+            put(
+                &mut value,
+                "shared",
+                json!({ "scope": "users", "effectiveRoles": ["write"] }),
+            );
+        }
         // As Graph: a folder's size is the bytes of the live files anywhere under it. Only a
         // folder asked for by itself carries it here; listings leave folders at 0, as walking
         // the drive for every folder listed would slow the fake down.
