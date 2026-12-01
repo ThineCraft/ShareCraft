@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { KINDS, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf } from './storage-view.js';
+import { KINDS, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const row = (patch = {}) => ({
@@ -56,4 +56,16 @@ test('storageIn: views keep the right rows; health order puts trouble first', ()
   assert.equal(storageViewOf('nope').key, 'all');
   assert.equal(storageSortOf('nope').key, 'health');
   assert.equal(new Set(STORAGE_VIEWS.map((v) => v.key)).size, STORAGE_VIEWS.length);
+});
+
+test('syncTargets leaves out archived, syncing and rate-limited libraries, saying why', () => {
+  const { sync, skip } = syncTargets([
+    row({ library: { name: 'A' } }),
+    row({ library: { name: 'B' }, site: { archived: true } }),
+    row({ library: { name: 'C' }, state: 'syncing' }),
+    row({ library: { name: 'D' }, state: 'rate_limited' }),
+    row({ library: { name: 'E' }, state: 'failed' }),
+  ]);
+  assert.deepEqual(sync.map((r) => r.library.name), ['A', 'E']);
+  assert.deepEqual(skip.map((s) => [s.row.library.name, s.why]), [['B', 'its site is archived'], ['C', 'already syncing'], ['D', 'waiting out a rate limit']]);
 });

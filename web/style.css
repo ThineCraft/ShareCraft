@@ -2495,3 +2495,6 @@ td.heat{display:table-cell}
 .storage-toolbar{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:var(--space-2) var(--space-4);margin:0 0 var(--space-3)}
 .storage-toolbar .field{margin:0}
 .chip-count{color:var(--muted);font-variant-numeric:tabular-nums}
+/* Sync now (connected storage iteration 28) */
+.storage-tools{display:flex;align-items:flex-end;gap:var(--space-3)}
+.storage-sync{align-self:flex-end;margin-top:var(--space-1)}

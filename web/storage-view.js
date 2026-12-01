@@ -130,3 +130,19 @@ export function storageIn(rows, { view = 'all', sort = 'health', now = Date.now(
   }[storageSortOf(sort).key];
   return (Array.isArray(rows) ? rows : []).filter((row) => chosen.test(row, now)).sort(order);
 }
+
+/**
+ * Which of `rows` "Sync now" can wake: `{ sync, skip: [{ row, why }] }`. A library in an
+ * archived site is not synced, one already syncing needs nothing, and a rate limit is waited out.
+ */
+export function syncTargets(rows) {
+  const sync = [];
+  const skip = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row.site?.archived) skip.push({ row, why: 'its site is archived' });
+    else if (row.state === 'syncing') skip.push({ row, why: 'already syncing' });
+    else if (row.state === 'rate_limited') skip.push({ row, why: 'waiting out a rate limit' });
+    else sync.push(row);
+  }
+  return { sync, skip };
+}

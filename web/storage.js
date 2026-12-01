@@ -1,10 +1,11 @@
 // Connected libraries, for administrators: every library kept in step with outside storage,
 // across all sites (GET /api/admin/sources), with its health in plain words.
 
-import { api, formatSize, h, messageFor, organisationChrome, pageFor, requireMe, setupTopbar, showMessage } from './common.js';
+import { api, confirmDialog, formatSize, h, messageFor, seg, organisationChrome, pageFor, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, listFilter, mountAdminShell } from './admin-shell.js';
 import { agoText } from './people-view.js';
-import { kindOf, sourceHealth, STORAGE_SORTS, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf } from './storage-view.js';
+import { kindOf, sourceHealth, STORAGE_SORTS, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
+import { showToast } from './toast.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -20,9 +21,11 @@ const filter = listFilter({
 const chips = h('div', { class: 'chips storage-views', role: 'group', 'aria-label': 'Show' });
 const sortSelect = h('select', { id: 'storage-sort' }, ...STORAGE_SORTS.map((sort) => h('option', { value: sort.key }, sort.label)));
 sortSelect.value = state.sort;
-const toolbar = h('div', { class: 'storage-toolbar' }, chips, h('div', { class: 'field people-sort' }, h('label', { for: 'storage-sort' }, 'Sort by'), sortSelect));
+const syncAll = h('button', { type: 'button', class: 'plain' }, 'Sync all shown');
+const toolbar = h('div', { class: 'storage-toolbar' }, chips, h('div', { class: 'storage-tools' }, syncAll, h('div', { class: 'field people-sort' }, h('label', { for: 'storage-sort' }, 'Sort by'), sortSelect)));
 document.getElementById('storage-list').before(filter.element, toolbar);
 sortSelect.addEventListener('change', () => setView({ sort: sortSelect.value }));
+syncAll.addEventListener('click', () => syncMany(storageIn(state.rows, { view: state.view, sort: state.sort }).filter((row) => filter.input.value.trim() === '' || document.querySelector(`#storage-list [data-library="${row.library.id}"]`))));
 
 const me = await requireMe();
 setupTopbar(me, $('error'));
@@ -90,7 +93,10 @@ function setView({ show = state.view, sort = state.sort }) {
 function item(row, now, language) {
   const health = sourceHealth(row, now);
   const kind = kindOf(row.kind);
-  return h('li', { class: `storage-row ${health.tone}`, 'data-kind': row.kind },
+  const sync = h('button', { type: 'button', class: 'ghost small storage-sync', 'aria-label': `Sync ${row.library.name} now` }, 'Sync now');
+  sync.disabled = syncTargets([row]).sync.length === 0;
+  sync.addEventListener('click', () => syncMany([row], { ask: false }));
+  return h('li', { class: `storage-row ${health.tone}`, 'data-kind': row.kind, 'data-library': row.library.id },
     h('span', { class: `storage-kind kind-${row.kind}`, title: kind.label }, kind.short),
     h('span', { class: 'storage-main' },
       h('a', { href: pageFor('library', row.library.id), class: 'storage-name' }, row.library.name),
@@ -103,5 +109,28 @@ function item(row, now, language) {
       h('span', {}, countText(Number(row.files) || 0, ['file', 'files'])),
       h('span', {}, formatSize(Number(row.bytes) || 0, language)),
       h('span', {}, row.mode === 'read_write' ? 'Read and write' : 'Read-only'),
-      row.last_checked_at ? h('span', { title: row.last_checked_at }, `Checked ${agoText(row.last_checked_at, now)}`) : null));
+      row.last_checked_at ? h('span', { title: row.last_checked_at }, `Checked ${agoText(row.last_checked_at, now)}`) : null,
+      sync));
+}
+
+/** Asks the storage of `rows` to be read again now, then shows how it went. */
+async function syncMany(rows, { ask = true } = {}) {
+  const { sync, skip } = syncTargets(rows);
+  if (sync.length === 0) {
+    showToast(skip.length ? `Nothing to sync: ${skip.map((s) => `${s.row.library.name}, ${s.why}`).join('; ')}.` : 'Nothing to sync.');
+    return;
+  }
+  const left = skip.length ? ` (${countText(skip.length, ['is', 'are'])} left out: ${skip.map((s) => `${s.row.library.name}, ${s.why}`).join('; ')})` : '';
+  if (ask && !(await confirmDialog(`Read ${countText(sync.length, ['library', 'libraries'])} from their storage again now?${left}`, `Sync ${countText(sync.length, ['library', 'libraries'])}`))) return;
+  syncAll.disabled = true;
+  const failed = [];
+  for (const row of sync) {
+    const result = await api('POST', `/libraries/${seg(row.library.id)}/source/sync`);
+    if (!result.ok) failed.push(`${row.library.name}: ${messageFor(result.error)}`);
+  }
+  syncAll.disabled = false;
+  showToast(failed.length ? `${sync.length - failed.length} started; ${failed.join('; ')}` : `Syncing ${countText(sync.length, ['library', 'libraries'])}. The list updates as they finish.`, failed.length ? { kind: 'error' } : {});
+  // The syncs run in the background: look again shortly, and once more.
+  setTimeout(load, 1500);
+  setTimeout(load, 6000);
 }
