@@ -489,6 +489,7 @@ function takePage(result) {
 
 function render() {
   $('empty').hidden = items.length > 0;
+  if (items.length === 0) showEmpty();
   $('more').hidden = !next;
   watcher?.disconnect();
   watcher = null;
@@ -1004,6 +1005,28 @@ function lastVisitOf(id) {
     visits.set(id, before);
   }
   return visits.get(id);
+}
+
+/**
+ * What an empty folder says: to someone who may add, an open invitation to drop files here (or
+ * pick them), with an arrow bobbing towards it; to anyone else, that there is nothing yet.
+ */
+function showEmpty() {
+  const box = $('empty');
+  const invite = canAdd && structureOk();
+  box.classList.toggle('drop-invite', invite);
+  if (!invite) {
+    box.replaceChildren('There is nothing here yet.');
+    return;
+  }
+  const pick = h('button', { type: 'button', class: 'plain' }, 'Choose files');
+  pick.addEventListener('click', () => $('pick-files').click());
+  box.replaceChildren(
+    h('span', { class: 'drop-arrow', 'aria-hidden': 'true' }, '↓'),
+    h('strong', {}, 'Nothing here yet'),
+    h('span', {}, 'Drop files anywhere on this page to put them here, or '),
+    pick,
+  );
 }
 
 /** The Modified cell: "5 minutes ago", with the exact time in its title and for screen readers. */

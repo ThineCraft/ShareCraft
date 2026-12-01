@@ -2668,3 +2668,10 @@ html[data-motion=off] .toast-time{animation:none;display:none}
 .changed-dot{display:inline-block;width:8px;height:8px;margin-right:var(--space-2);border-radius:50%;background:var(--accent-ink);vertical-align:middle}
 @media (prefers-reduced-motion:no-preference){html[data-motion=lively] .changed-dot{animation:skill-pop .6s cubic-bezier(.2,.8,.3,1.4) .4s backwards}}
 @media (forced-colors:active){.changed-dot{background:Highlight}}
+/* an empty folder invites files in (library.js showEmpty) */
+.drop-invite{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:var(--space-1) var(--space-2);margin:var(--space-4) 0;padding:var(--space-6) var(--space-4);border:2px dashed var(--line);border-radius:var(--radius-md);text-align:center}
+.drop-invite[hidden]{display:none}
+.drop-invite strong{flex-basis:100%}
+.drop-arrow{flex-basis:100%;font-size:var(--text-2xl);color:var(--accent-ink)}
+@keyframes drop-bob{0%,100%{transform:translateY(-4px)}50%{transform:translateY(6px)}}
+@media (prefers-reduced-motion:no-preference){html[data-motion=lively] .drop-arrow{animation:drop-bob 1.4s ease-in-out infinite}}
