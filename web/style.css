@@ -2664,3 +2664,7 @@ html[data-motion=off] .toast-time{animation:none;display:none}
  html[data-motion=lively] .signin .field:nth-of-type(2){animation-delay:160ms}
  html[data-motion=lively] .signin #submit{animation-delay:240ms}
 }
+/* a file changed since the last visit to its library: a small accent dot before the time */
+.changed-dot{display:inline-block;width:8px;height:8px;margin-right:var(--space-2);border-radius:50%;background:var(--accent-ink);vertical-align:middle}
+@media (prefers-reduced-motion:no-preference){html[data-motion=lively] .changed-dot{animation:skill-pop .6s cubic-bezier(.2,.8,.3,1.4) .4s backwards}}
+@media (forced-colors:active){.changed-dot{background:Highlight}}

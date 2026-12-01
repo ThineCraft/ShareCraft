@@ -262,3 +262,15 @@ export function fileIcon(kind, doc = globalThis.document) {
   for (const [role, tag, attributes] of SHAPES[which]) svg.append(make(tag, { ...attributes, class: role }));
   return svg;
 }
+
+/**
+ * Whether something revised at `revisedAt` changed after `lastVisit` (ISO times): false when
+ * either is missing or unreadable, so a first visit marks nothing.
+ */
+export function changedSince(revisedAt, lastVisit) {
+  if (!revisedAt || !lastVisit) return false;
+  const revised = Date.parse(revisedAt);
+  const visited = Date.parse(lastVisit);
+  if (Number.isNaN(revised) || Number.isNaN(visited)) return false;
+  return revised > visited;
+}

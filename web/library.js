@@ -56,7 +56,7 @@ import {
   mountFolderTree,
   parseCut,
 } from './tree.js';
-import { childrenQuery, fileIcon, fileKind, nextSort, parseSort, relativeTime, sortDescription, splitName, typeLabel } from './files.js';
+import { changedSince, childrenQuery, fileIcon, fileKind, nextSort, parseSort, relativeTime, sortDescription, splitName, typeLabel } from './files.js';
 import { addShortcut, isMacPlatform } from './shortcuts.js';
 import { extendSelection, moveIndex, selectionText, toggleSelection } from './selection.js';
 import { settleAll, softly } from './skeleton.js';
@@ -99,6 +99,7 @@ const me = await requireMe();
 setupTopbar(me, error);
 // The folder shown. While uploads run, another folder of the same library is opened in this
 // page (see switchTo), so these change; everything else about the library stays.
+const visits = new Map(); // library id -> when it was last opened before this visit (lastVisitOf)
 let shownCount = 0; // the selection count last shown, to pop it when it changes
 let nodeId = queryId(location.search);
 if (!nodeId) fail(MISSING);
@@ -986,14 +987,35 @@ function row(item) {
   return tr;
 }
 
+/**
+ * When this person last opened library `id` in this browser, before this visit (null the first
+ * time); this visit is remembered for the next one.
+ */
+function lastVisitOf(id) {
+  if (!visits.has(id)) {
+    const key = `sharecraft-library-visit:${id}`;
+    let before = null;
+    try {
+      before = globalThis.localStorage.getItem(key);
+      globalThis.localStorage.setItem(key, new Date().toISOString());
+    } catch {
+      before = null;
+    }
+    visits.set(id, before);
+  }
+  return visits.get(id);
+}
+
 /** The Modified cell: "5 minutes ago", with the exact time in its title and for screen readers. */
 function modifiedCell(item) {
   if (item.kind !== 'document') return { nodes: [h('span', { class: 'none', 'aria-hidden': 'true' }, '—')], short: '' };
   if (!item.revised_at) return { nodes: [h('span', { class: 'meta' }, 'Not saved yet')], short: 'Not saved yet' };
   const exact = formatDate(item.revised_at);
   const words = relativeTime(item.revised_at);
+  const fresh = libraryStep && changedSince(item.revised_at, lastVisitOf(libraryStep.id));
   return {
     nodes: [
+      fresh ? h('span', { class: 'changed-dot', title: 'Changed since your last visit' }, h('span', { class: 'visually-hidden' }, 'Changed since your last visit. ')) : null,
       h('time', { datetime: item.revised_at, title: exact, 'data-at': item.revised_at }, words),
       h('span', { class: 'visually-hidden' }, ` (${exact})`),
     ],
