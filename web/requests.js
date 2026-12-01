@@ -16,11 +16,22 @@ import {
   showMessage,
   organisationChrome,
 } from './common.js';
-import { mountAdminShell } from './admin-shell.js';
+import { listFilter, mountAdminShell } from './admin-shell.js';
+import { requestsInOrder, requestsSummary, waitedDays, waitedLong } from './requests-view.js';
 import { fillEmpty } from './calm-empty.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
+const summary = h('p', { class: 'requests-summary', role: 'status' });
+const filter = listFilter({
+  id: 'find-request',
+  label: 'Find a person or item',
+  nouns: ['request', 'requests'],
+  fields: [(r) => r.requester.name, (r) => r.node.name, (r) => r.path.map((step) => step.name).join(' '), 'message'],
+  list: $('requests'),
+  empty: 'No open requests.',
+});
+$('requests').before(summary, filter.element);
 
 const me = await requireMe();
 setupTopbar(me, error);
@@ -41,7 +52,10 @@ async function refresh() {
   if (!result.ok) return note(messageFor(result.error), true);
   $('empty').hidden = result.data.length > 0;
   if (result.data.length === 0) fillEmpty($('empty'), 'requests', { isAdmin: me.is_admin });
-  $('requests').replaceChildren(...result.data.map(requestRow));
+  summary.textContent = requestsSummary(result.data);
+  summary.hidden = result.data.length === 0;
+  filter.set(requestsInOrder(result.data).map((request) => ({ row: request, element: requestRow(request) })));
+  if (result.data.length === 0) $('requests').hidden = true;
 }
 
 function requestRow(request) {
@@ -105,8 +119,9 @@ function requestRow(request) {
 
   return h(
     'li',
-    { class: 'role' },
-    h('p', { class: 'kind' }, `${request.requester.name} asked ${ageText(request.created_at)}`),
+    { class: `role${waitedLong(request) ? ' waited-long' : ''}` },
+    h('p', { class: 'kind' }, `${request.requester.name} asked ${ageText(request.created_at)}`,
+      waitedLong(request) ? h('span', { class: 'storage-chip warn' }, `Waiting ${waitedDays(request)} days`) : null),
     trail,
     message,
     h(

@@ -2524,3 +2524,8 @@ td.heat{display:table-cell}
 /* Why files are left out (connected storage iteration 39) */
 .sheet-left-out{margin:var(--space-2) 0;font-size:var(--text-sm)}
 .sheet-left-out ul{margin:var(--space-1) 0;padding-left:var(--space-4)}
+
+/* Access requests: summary and long waits (admin iteration 41) */
+.requests-summary{margin:0 0 var(--space-2);font-size:var(--text-sm)}
+.role.waited-long{border-left:3px solid var(--warn-ink)}
+.role .kind .storage-chip{margin-left:var(--space-2)}
