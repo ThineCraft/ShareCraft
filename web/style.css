@@ -2631,3 +2631,12 @@ html[data-motion=off] .tour-bubble{transition:none}
  html[data-motion=lively] .menu:not([hidden])>li:nth-child(n+8){animation-delay:140ms}
  html[data-motion=calm] .menu:not([hidden]):not(.as-sheet){animation:menu-fade .14s ease-out}
 }
+/* a toast springs in, and a thin bar shows the time it has left (held while pointed at) */
+.toast{position:relative;overflow:hidden}
+.toast-time{position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--accent-ink);opacity:.7;transform-origin:left;animation:toast-time var(--toast-ms,8000ms) linear forwards}
+.toast.error .toast-time{background:var(--stop-ink)}
+.toasts.paused .toast-time{animation-play-state:paused}
+@keyframes toast-time{to{transform:scaleX(0)}}
+@keyframes toast-spring{0%{opacity:0;transform:translateX(-32px) scale(.94)}60%{opacity:1;transform:translateX(4px) scale(1.01)}100%{transform:none}}
+@media (prefers-reduced-motion:no-preference){html[data-motion=lively] .toast{animation:toast-spring .45s cubic-bezier(.2,.8,.3,1)}}
+html[data-motion=off] .toast-time{animation:none;display:none}

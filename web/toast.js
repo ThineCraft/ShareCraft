@@ -138,14 +138,24 @@ function setup() {
   stack.addEventListener('mouseenter', () => {
     hovered = true;
     queue.pause();
+    stack.classList.add('paused');
   });
   stack.addEventListener('mouseleave', () => {
     hovered = false;
-    if (!stack.contains(document.activeElement)) queue.resume();
+    if (!stack.contains(document.activeElement)) {
+      queue.resume();
+      stack.classList.remove('paused');
+    }
   });
-  stack.addEventListener('focusin', () => queue.pause());
+  stack.addEventListener('focusin', () => {
+    queue.pause();
+    stack.classList.add('paused');
+  });
   stack.addEventListener('focusout', (event) => {
-    if (!hovered && !stack.contains(event.relatedTarget)) queue.resume();
+    if (!hovered && !stack.contains(event.relatedTarget)) {
+      queue.resume();
+      stack.classList.remove('paused');
+    }
   });
 
   function draw(toasts) {
@@ -182,12 +192,18 @@ function toastItem(toast) {
     action = el('button', { type: 'button', class: 'toast-action plain' }, toast.action.label);
     action.addEventListener('click', () => runAction(toast));
   }
+  // A thin bar that shrinks over the toast's time, and holds while the stack is paused.
+  const time = el('span', { class: 'toast-time', 'aria-hidden': 'true' });
+  const left = ui.queue.remaining(toast.id);
+  if (Number.isFinite(left)) time.style.setProperty('--toast-ms', `${Math.max(0, left)}ms`);
+  else time.hidden = true;
   return el(
     'li',
     { class: `toast${toast.kind === 'error' ? ' error' : ''}`, 'data-id': toast.id },
     el('p', { class: 'toast-text' }, toast.message),
     action,
     close,
+    time,
   );
 }
 
