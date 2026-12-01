@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -29,7 +29,7 @@ code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code)
 <body>
 <main>
 <h1>Live SharePoint updates: design</h1>
-<p class="sub">Design, 1 December 2026. Branch <code>sharepoint-live</code>, from <code>main</code> at <code>0e17e14</code>. Decisions D138 to D150. The owner chose approach C below on 1 December 2026 (&ldquo;Fast checks, then webhooks&rdquo;). Graph details marked <em>to confirm</em> must be checked against Microsoft Learn, or on the owner&rsquo;s tenant, before they are built on.</p>
+<p class="sub">Design, 1 December 2026. Branch <code>sharepoint-live</code>, from <code>main</code> at <code>0e17e14</code>. Decisions D138 to D151. The owner chose approach C below on 1 December 2026 (&ldquo;Fast checks, then webhooks&rdquo;). Graph details marked <em>to confirm</em> must be checked against Microsoft Learn, or on the owner&rsquo;s tenant, before they are built on.</p>
 
 <div class="note">
 <p><b>In one paragraph.</b> When someone edits a file in SharePoint, the people looking at that library in ShareCraft see the change within seconds, without reloading. Three parts, built in this order. <b>Part 1:</b> an open library page keeps a one-way live connection to the server and refreshes its list when the server says the library changed, whatever changed it (a SharePoint check or another ShareCraft user). <b>Part 2:</b> while anyone has a SharePoint library open, the server asks SharePoint for that library&rsquo;s changes every 3 seconds, instead of every 2 to 30 minutes. <b>Part 3:</b> SharePoint webhooks tell ShareCraft when a library changes, so libraries nobody is watching stay current too, with fewer requests; Part 2 stays as the safety net because webhooks can arrive late.</p>
@@ -70,6 +70,7 @@ code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code)
 <tr><td>D140</td><td><b>Where events come from.</b> (1) A sync of the library that applied changes (any kind of library). (2) A change made through ShareCraft in that library: upload, saved edit, rename, move, delete, restore, new folder, permission change on an item. (3) A change of the library&rsquo;s status (syncing, away, back). The builder finds one central place per kind rather than one call per route.</td></tr>
 <tr><td>D141</td><td><b>One process.</b> Events travel inside the server process (a broadcast per library). ShareCraft already runs one server process per database (the queue claim and the S3 writer rely on it); several processes would need a database notification instead, which is left out until then.</td></tr>
 <tr><td>D142</td><td><b>The page.</b> The library page opens the stream for the library shown while the tab is visible, closes it when hidden, and reopens it when visible again. On <code>changed</code> it refreshes the list and the banner as it does today after its own actions (<code>reload({preserve: true})</code>), keeping scroll, selection, sort and open folders. While a rename is being typed, a dialog is open or an upload runs, the refresh waits until that ends. After the stream reconnects it refreshes once, since events may have been missed.</td></tr>
+<tr><td>D151</td><td><b>Update under way, shown.</b> The owner asked (1 December 2026) for &ldquo;a glyph that animates out from behind the update now button since we have the space, then retreats behind the button&rdquo;. While an update runs, a two-arrow circling glyph slides out to the left from behind &ldquo;Update now&rdquo; and turns; when the update ends it slides back behind the button. It shows after &ldquo;Update now&rdquo; is clicked until that check ends, and while a sync brings changes in (the library&rsquo;s state is syncing), on every open page, through the event stream. Quiet fast checks (D144) do not show it, or it would never rest, and an update that ends within half a second does not show it at all, so it never flickers. With reduced motion it appears and disappears without sliding or turning; under forced colours it uses system colours. Screen readers hear &ldquo;Updating&rdquo; once, politely, and nothing when it ends unless the list changed. (Glyph, timing and motion: Claude&rsquo;s call.)</td></tr>
 </tbody>
 </table></div>
 
