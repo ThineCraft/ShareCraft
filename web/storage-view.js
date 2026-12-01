@@ -226,3 +226,37 @@ export function storageCsv(rows, now = Date.now()) {
   }
   return lines.map((line) => line.map(cell).join(',')).join('\r\n') + '\r\n';
 }
+
+/** How often a library may look for changes, in seconds: the choices the sheet offers. */
+export const POLL_CHOICES = Object.freeze([60, 300, 900, 1800, 3600, 21600, 86400]);
+
+/** The choices for `current` as `[{ value, label }]`, keeping an unusual current value in order. */
+export function pollChoices(current) {
+  const values = new Set(POLL_CHOICES);
+  const now = Number(current) || 0;
+  if (now > 0) values.add(now);
+  return [...values].sort((a, b) => a - b).map((value) => {
+    const words = everyText(value);
+    return { value, label: words.charAt(0).toUpperCase() + words.slice(1) };
+  });
+}
+
+/**
+ * What disconnecting `row` means, in the words the library's own settings use: `{ question,
+ * button, done }`. A file share or SharePoint library loses its files to the recycle bin (without
+ * content); S3 and GitHub libraries keep them. The storage itself is never changed.
+ */
+export function disconnectWords(row) {
+  const r = row ?? {};
+  const name = `“${r.library?.name ?? 'this library'}”`;
+  switch (r.kind) {
+    case 'share':
+      return { question: `Disconnect ${name} from the file share? Its files leave the library and go to the recycle bin without their content. Nothing on the share is changed.`, button: 'Disconnect file share', done: `${name} is disconnected; its files went to the recycle bin. Nothing on the share was changed.` };
+    case 'sharepoint':
+      return { question: `Disconnect ${name} from SharePoint? Its files leave the library and go to the recycle bin without their content. Nothing in SharePoint is changed.`, button: 'Disconnect SharePoint library', done: `${name} is disconnected; its files went to the recycle bin. Nothing in SharePoint was changed.` };
+    case 's3':
+      return { question: `Disconnect ${name} from S3 storage? Updates stop, but the files stay in the library. Nothing in the bucket is changed.`, button: 'Disconnect storage', done: `${name} is disconnected. Its files stay in the library.` };
+    default:
+      return { question: `Disconnect ${name} from GitHub? Updates stop, but the files stay in the library.`, button: 'Disconnect repository', done: `${name} is disconnected. Its files stay in the library.` };
+  }
+}

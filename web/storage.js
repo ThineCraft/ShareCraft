@@ -141,7 +141,7 @@ async function syncMany(rows, { ask = true } = {}) {
 /** The library's name as a button that opens its sheet. */
 function opener(row) {
   const button = h('button', { type: 'button', class: 'storage-name person-open', 'aria-haspopup': 'dialog' }, row.library.name);
-  button.addEventListener('click', () => openStorageSheet(row, { sync: () => syncMany([row], { ask: false }) }));
+  button.addEventListener('click', () => openStorageSheet(row, { sync: () => syncMany([row], { ask: false }), changed: load }));
   return button;
 }
 

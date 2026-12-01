@@ -2,10 +2,11 @@
 // the side with everything known about the connection, what can be done (Sync now, open the
 // library) and its recent history from the event log. One sheet, refilled for each library.
 
-import { api, h, messageFor, pageFor } from './common.js';
+import { api, confirmDialog, h, messageFor, pageFor, seg } from './common.js';
 import { eventSentence, eventTone } from './activity-log-text.js';
 import { agoText } from './people-view.js';
-import { connectionFacts, kindOf, sourceHealth } from './storage-view.js';
+import { connectionFacts, disconnectWords, kindOf, pollChoices, sourceHealth } from './storage-view.js';
+import { showToast } from './toast.js';
 
 const timeFormat = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 
@@ -28,8 +29,11 @@ function timeWords(iso) {
   return `${timeFormat.format(at)} (${agoText(iso)})`;
 }
 
-/** Opens the sheet for `row` (a row of GET /api/admin/sources); `sync()` runs Sync now. */
-export async function openStorageSheet(row, { sync }) {
+/**
+ * Opens the sheet for `row` (a row of GET /api/admin/sources); `sync()` runs Sync now and
+ * `changed()` is called after the connection is changed or ended here.
+ */
+export async function openStorageSheet(row, { sync, changed = () => {} }) {
   const dialog = ensureSheet();
   const health = sourceHealth(row);
   const close = h('button', { type: 'button', class: 'plain sheet-close', 'aria-label': 'Close' }, '✕');
@@ -39,6 +43,7 @@ export async function openStorageSheet(row, { sync }) {
     dialog.close();
     sync();
   });
+  const manage = manageSection(row, dialog, changed);
   const history = h('ol', { class: 'sheet-activity', 'aria-busy': 'true' }, h('li', { class: 'meta' }, 'Loading…'));
   dialog.replaceChildren(
     h('header', { class: 'sheet-head' },
@@ -50,6 +55,7 @@ export async function openStorageSheet(row, { sync }) {
     h('p', { class: 'storage-sheet-health' }, h('span', { class: `storage-chip ${health.tone}` }, health.label), ' ', h('span', {}, health.detail)),
     h('dl', { class: 'facts' }, ...connectionFacts(row, timeWords).flatMap((fact) => [h('dt', {}, fact.label), h('dd', {}, fact.value)])),
     h('div', { class: 'row sheet-actions' }, syncButton, h('a', { class: 'button plain', href: pageFor('library', row.library.id) }, 'Open the library')),
+    manage,
     h('h3', {}, 'Recent history'),
     history,
     h('p', {}, h('a', { href: `/activity-log.html?filter=storage&days=` }, 'All connected-storage activity')));
@@ -67,4 +73,54 @@ export async function openStorageSheet(row, { sync }) {
     ? events.map((event) => h('li', { class: eventTone(event.kind) || '' },
       h('span', {}, eventSentence(event)), h('time', { datetime: event.at, class: 'meta' }, agoText(event.at))))
     : [h('li', { class: 'meta' }, 'Nothing recorded yet.')]));
+}
+
+/** How often it looks for changes, and Disconnect: the two things changed from here. */
+function manageSection(row, dialog, changed) {
+  const message = h('p', { class: 'msg', role: 'alert' });
+  const select = h('select', { id: 'storage-sheet-poll' }, ...pollChoices(row.poll_seconds).map((choice) => h('option', { value: String(choice.value) }, choice.label)));
+  select.value = String(row.poll_seconds);
+  const save = h('button', { type: 'button', class: 'ghost small' }, 'Save');
+  save.disabled = true;
+  select.addEventListener('change', () => {
+    save.disabled = select.value === String(row.poll_seconds);
+  });
+  save.addEventListener('click', async () => {
+    save.disabled = true;
+    const result = await api('PATCH', `/libraries/${seg(row.library.id)}/source`, { poll_seconds: Number(select.value) });
+    if (!result.ok) {
+      message.textContent = messageFor(result.error);
+      save.disabled = false;
+      return;
+    }
+    row.poll_seconds = Number(select.value);
+    message.textContent = '';
+    showToast(`“${row.library.name}” now looks for changes ${select.selectedOptions[0].textContent.toLocaleLowerCase()}.`);
+    changed();
+  });
+  const words = disconnectWords(row);
+  const disconnect = h('button', { type: 'button', class: 'danger plain' }, 'Disconnect…');
+  disconnect.addEventListener('click', async () => {
+    message.textContent = '';
+    if (!(await confirmDialog(words.question, words.button))) return;
+    disconnect.disabled = true;
+    const result = await api('DELETE', `/libraries/${seg(row.library.id)}/source`);
+    disconnect.disabled = false;
+    if (!result.ok) {
+      message.textContent = result.error === 'source_writes_pending'
+        ? 'Changes made in ShareCraft are still waiting to be written to the storage. Retry or discard them first.'
+        : messageFor(result.error);
+      return;
+    }
+    dialog.close();
+    showToast(words.done);
+    changed();
+  });
+  return h('section', { class: 'sheet-manage', 'aria-labelledby': 'storage-sheet-manage' },
+    h('h3', { id: 'storage-sheet-manage' }, 'Manage'),
+    h('div', { class: 'field' },
+      h('label', { for: 'storage-sheet-poll' }, 'Look for changes'),
+      h('div', { class: 'row' }, select, save)),
+    h('div', { class: 'row' }, disconnect),
+    message);
 }

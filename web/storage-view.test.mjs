@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { connectionFacts, everyText, storageCsv, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
+import { connectionFacts, disconnectWords, everyText, pollChoices, storageCsv, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const row = (patch = {}) => ({
@@ -110,4 +110,17 @@ test('storageCsv: a header, one line per library, health in words, formulas quot
   assert.match(lines[1], /^"'=Sum","Eng ""A""","File share","","J:\\Share","read-only","Sync failed","Gone\.","10","1000"/);
   assert.match(lines[1], /"every 5 minutes",""$/);
   assert.equal(storageCsv([]).split('\r\n').length, 2);
+});
+
+test('pollChoices offers the usual intervals and keeps an unusual current one', () => {
+  assert.deepEqual(pollChoices(300).map((c) => c.value), [60, 300, 900, 1800, 3600, 21600, 86400]);
+  assert.equal(pollChoices(300)[1].label, 'Every 5 minutes');
+  assert.deepEqual(pollChoices(120).map((c) => c.value).slice(0, 3), [60, 120, 300]);
+});
+
+test('disconnectWords: share and SharePoint files go to the bin; S3 and GitHub keep them', () => {
+  assert.match(disconnectWords(row({ library: { name: 'H' } })).question, /^Disconnect “H” from the file share\? .*recycle bin/);
+  assert.match(disconnectWords(row({ kind: 'sharepoint' })).done, /Nothing in SharePoint/);
+  assert.match(disconnectWords(row({ kind: 's3' })).question, /files stay in the library/);
+  assert.equal(disconnectWords(row({ kind: 'github' })).button, 'Disconnect repository');
 });
