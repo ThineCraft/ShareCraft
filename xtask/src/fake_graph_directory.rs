@@ -11,7 +11,10 @@
 //! POST /v1.0/servicePrincipals               201, or 409 when it exists
 //! GET  /v1.0/servicePrincipals/{id}/appRoleAssignments
 //! POST /v1.0/servicePrincipals/{graph}/appRoleAssignedTo
-//! PATCH /v1.0/applications(uniqueName='..')  with Prefer: create-if-missing, 201 or 204 or 409
+//! PATCH /v1.0/applications(uniqueName='..')  with Prefer: create-if-missing, 201 or 204, or 400
+//!                                            when a deleted app holds the name
+//! GET  /v1.0/directory/deletedItems/microsoft.graph.application
+//! POST /v1.0/directory/deletedItems/{id}/restore
 //! GET  /v1.0/applications(uniqueName='..') | (appId='..') | /{id} | ?$filter=displayName eq '..'
 //! POST /v1.0/applications/{id}/addPassword | removePassword
 //! GET  /v1.0/sites/{host}:/sites/{name} | /sites/{host}          with a delegated token
@@ -1141,6 +1144,8 @@ enum Route<'a> {
     AppByAppId(&'a str),
     AppList,
     AppById(&'a str),
+    DeletedApps,
+    Restore(&'a str),
     AddPassword(&'a str),
     RemovePassword(&'a str),
     SiteLookup(&'a str, &'a str),
@@ -1156,6 +1161,10 @@ fn route<'a>(method: &str, rest: &[&'a str]) -> Option<Route<'a>> {
         ("POST", ["servicePrincipals", id, "appRoleAssignedTo"]) => Some(Route::Assign(id)),
         ("GET", ["applications"]) => Some(Route::AppList),
         ("GET", ["applications", id]) => Some(Route::AppById(id)),
+        ("GET", ["directory", "deletedItems", "microsoft.graph.application"]) => {
+            Some(Route::DeletedApps)
+        }
+        ("POST", ["directory", "deletedItems", id, "restore"]) => Some(Route::Restore(id)),
         ("POST", ["applications", id, "addPassword"]) => Some(Route::AddPassword(id)),
         ("POST", ["applications", id, "removePassword"]) => Some(Route::RemovePassword(id)),
         ("GET", ["sites", host, "sites", name]) if host.ends_with(':') => Some(Route::SiteLookup(
@@ -1204,6 +1213,8 @@ pub(super) fn serve(
         Route::AppByAppId(id) => app_get(st, who, |a| a.app_id == id),
         Route::AppById(id) => app_get(st, who, |a| a.object_id == id),
         Route::AppList => app_list(st, req, who),
+        Route::DeletedApps => deleted_list(st, who),
+        Route::Restore(id) => restore(st, who, id),
         Route::AddPassword(id) => add_password(st, req, who, id),
         Route::RemovePassword(id) => remove_password(st, req, who, id),
         Route::SiteLookup(host, name) => site_lookup(st, who, host, name),
@@ -1487,10 +1498,11 @@ fn upsert(st: &mut State, req: &Request, who: &Delegated, unique: &str) -> Respo
     if let Some(rec) = existing {
         if rec.app.deleted {
             return if create {
+                // What Microsoft answers: a 400 naming the clash with the deleted copy.
                 Response::error(
-                    409,
+                    400,
                     "Request_BadRequest",
-                    "An app with that unique name is in deleted items.",
+                    "Another object with the same value for property uniqueName already exists.",
                 )
             } else {
                 not_found("The application was not found.")
@@ -1543,6 +1555,46 @@ fn app_get(st: &mut State, who: &Delegated, wanted: impl Fn(&FakeApp) -> bool) -
     {
         Some(rec) if !rec.app_lag.blocks() => Response::json(200, &app_json(rec)),
         _ => not_found("The application was not found."),
+    }
+}
+
+/// `GET /directory/deletedItems/microsoft.graph.application`: the apps in deleted items.
+fn deleted_list(st: &mut State, who: &Delegated) -> Response {
+    if !allowed(who, APP_SCOPE, &[]) {
+        return denied();
+    }
+    if let Some(response) = fault(st, DirStep::GetApp) {
+        return response;
+    }
+    let value: Vec<Value> = st
+        .dir
+        .apps
+        .iter()
+        .filter(|a| a.app.deleted)
+        .map(app_json)
+        .collect();
+    Response::json(200, &json!({ "value": value }))
+}
+
+/// `POST /directory/deletedItems/{id}/restore`: brings an app back from deleted items.
+fn restore(st: &mut State, who: &Delegated, object_id: &str) -> Response {
+    if !allowed(who, APP_SCOPE, APP_ADMINS) {
+        return denied();
+    }
+    if let Some(response) = fault(st, DirStep::UpsertApp) {
+        return response;
+    }
+    match st
+        .dir
+        .apps
+        .iter_mut()
+        .find(|a| a.app.object_id == object_id && a.app.deleted)
+    {
+        Some(rec) => {
+            rec.app.deleted = false;
+            Response::json(200, &app_json(rec))
+        }
+        None => not_found("The deleted item was not found."),
     }
 }
 

@@ -431,8 +431,30 @@ async fn upsert_makes_then_updates_and_refuses_deleted() {
 
     assert!(fake.delete_app(&app.object_id));
     let (status, _) = upsert(&fake, &token, "sharecraft-one").await;
-    assert_eq!(status, 409);
+    assert_eq!(status, 400);
     assert!(fake.apps().iter().all(|a| a.deleted));
+
+    // Deleted items list it, and restoring it lets the upsert update it again.
+    let (status, list) = call(
+        &fake,
+        "GET",
+        "/v1.0/directory/deletedItems/microsoft.graph.application?$select=id,uniqueName&$top=999",
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(list["value"][0]["id"], app.object_id);
+    assert_eq!(list["value"][0]["uniqueName"], "sharecraft-one");
+    let restore = format!("/v1.0/directory/deletedItems/{}/restore", app.object_id);
+    let (status, back) = call(&fake, "POST", &restore, &token, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(back["appId"], app.app_id);
+    let (status, _) = call(&fake, "POST", &restore, &token, None).await;
+    assert_eq!(status, 404, "nothing left to restore");
+    let (status, _) = upsert(&fake, &token, "sharecraft-one").await;
+    assert_eq!(status, 204);
+    assert!(fake.apps().iter().all(|a| !a.deleted));
 }
 
 #[tokio::test]

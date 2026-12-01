@@ -12,7 +12,9 @@
     This script signs you in in your browser (the authorization code flow with PKCE, answered on a
     short-lived http://localhost address) through Microsoft's own "Microsoft Graph Command Line Tools"
     public client (used only for this one-off job), then creates the registration, or brings an
-    existing one up to date. Run it again at any time: it never makes a second copy.
+    existing one up to date. Run it again at any time: it never makes a second copy. A
+    registration deleted in the last 30 days is brought back from deleted items, because Microsoft
+    keeps its name and will not make a new one under it.
 
     The registration it writes:
       - name "ShareCraft Setup", accounts in any organisational directory
@@ -122,6 +124,17 @@ function Get-ErrorBody {
     $text = $null
     if ($ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) {
         $text = $ErrorRecord.ErrorDetails.Message
+    }
+    # Windows PowerShell 5 sometimes leaves ErrorDetails empty; read the answer itself then.
+    if (-not $text) {
+        try {
+            $response = $ErrorRecord.Exception.Response
+            if ($response -and ($response.PSObject.Methods.Name -contains 'GetResponseStream')) {
+                $stream = $response.GetResponseStream()
+                if ($stream.CanSeek) { $stream.Position = 0 }
+                $text = (New-Object IO.StreamReader($stream)).ReadToEnd()
+            }
+        } catch { $text = $null }
     }
     if (-not $text) { return $null }
     try { return $text | ConvertFrom-Json } catch { return $null }
@@ -380,6 +393,27 @@ try {
 
     # PATCH replaces the whole redirect list, so read what is registered and send the merged list.
     $existing = Invoke-Graph -Method Get -Path "applications(uniqueName='$UniqueName')?`$select=id,appId,publicClient" -NotFoundIsNull
+    $restored = $null
+    if (-not $existing) {
+        # A registration deleted in the last 30 days still holds its unique name, and Microsoft
+        # refuses to make a new one under it. Bring the deleted one back and bring it up to date.
+        $next = "directory/deletedItems/microsoft.graph.application?`$select=id,appId,uniqueName,publicClient&`$top=999"
+        while ($next -and -not $existing) {
+            $page = Invoke-Graph -Method Get -Path $next
+            $existing = @($page.value | Where-Object {
+                ($_.PSObject.Properties.Name -contains 'uniqueName') -and $_.uniqueName -eq $UniqueName
+            }) | Select-Object -First 1
+            $next = $null
+            if ($page.PSObject.Properties.Name -contains '@odata.nextLink') {
+                $next = ([string]$page.'@odata.nextLink').Substring("$GraphBase/v1.0/".Length)
+            }
+        }
+        if ($existing) {
+            Invoke-Graph -Method Post -Path "directory/deletedItems/$($existing.id)/restore" | Out-Null
+            $restored = $existing
+            Write-Host "Brought back the '$DisplayName' registration from deleted items (Microsoft keeps a deleted registration's name for 30 days)."
+        }
+    }
     $redirects = New-Object Collections.Generic.List[string]
     if ($existing -and ($existing.PSObject.Properties.Name -contains 'publicClient') -and $existing.publicClient `
             -and ($existing.publicClient.PSObject.Properties.Name -contains 'redirectUris')) {
@@ -398,13 +432,25 @@ try {
         requiredResourceAccess = @(@{ resourceAppId = $GraphAppId; resourceAccess = @($access) })
     }
 
-    $created = Invoke-Graph -Method Patch -Path "applications(uniqueName='$UniqueName')" `
-        -Body $registration -Headers @{ Prefer = 'create-if-missing' }
+    # A registration just brought back can take a few seconds to be writable everywhere.
+    $tries = if ($restored) { 6 } else { 1 }
+    for ($try = 1; ; $try++) {
+        try {
+            $created = Invoke-Graph -Method Patch -Path "applications(uniqueName='$UniqueName')" `
+                -Body $registration -Headers @{ Prefer = 'create-if-missing' }
+            break
+        } catch {
+            if ($try -ge $tries) { throw }
+            Start-Sleep -Seconds 5
+        }
+    }
     if ($created -and ($created.PSObject.Properties.Name -contains 'appId')) {
         $app = $created
         Write-Host "Created the '$DisplayName' registration."
     } else {
-        $app = Invoke-Graph -Method Get -Path "applications(uniqueName='$UniqueName')?`$select=id,appId,displayName"
+        $app = Invoke-Graph -Method Get -Path "applications(uniqueName='$UniqueName')?`$select=id,appId,displayName" -NotFoundIsNull
+        if (-not $app -and $restored) { $app = $restored }
+        if (-not $app) { throw "Microsoft did not return the '$DisplayName' registration. Run this again in a minute." }
         Write-Host "Updated the existing '$DisplayName' registration."
     }
 
