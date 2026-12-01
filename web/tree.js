@@ -10,6 +10,7 @@
 
 import { api, can, h, messageFor, pageFor, seg } from './common.js';
 import { fileIcon } from './files.js';
+import { motionNow } from './flee.js';
 import { isTextField } from './palette.js';
 
 /** The type an item drag carries, so that a drop can tell it from files dragged in from the desktop. */
@@ -293,12 +294,33 @@ export function mountFolderTree({ list, root, path, currentId, onDraw = () => {}
     return { ok: true, items: listed, stale: requests.get(id) !== ask };
   }
 
+  /** The ids of the rows in the tree now. */
+  const shownIds = () => new Set([...list.querySelectorAll('li[role=treeitem]')].map((li) => li.dataset.id));
+
+  /** The rows that were not in `before` unfold one after another (lively motion only). */
+  function unfold(before) {
+    if (motionNow() !== 'lively') return;
+    const fresh = [...list.querySelectorAll('li[role=treeitem]')].filter((li) => !before.has(li.dataset.id)).slice(0, 30);
+    fresh.forEach((li, index) =>
+      li.animate([{ opacity: 0, transform: 'translateX(-10px)' }, { opacity: 1, transform: 'none' }], {
+        duration: 240,
+        delay: index * 35,
+        easing: 'cubic-bezier(.2,.8,.3,1)',
+        fill: 'backwards',
+      }),
+    );
+  }
+
   async function expand(id, { draw: redraw = true } = {}) {
     if (!model.nodes[id]) return;
+    const before = shownIds();
     if (!needsLoad(model, id)) {
       model = setExpanded(model, id, true);
       remember();
-      if (redraw) draw();
+      if (redraw) {
+        draw();
+        unfold(before);
+      }
       return;
     }
     model = setExpanded(model, id, true, { loading: true });
@@ -313,7 +335,10 @@ export function mountFolderTree({ list, root, path, currentId, onDraw = () => {}
       model = setExpanded(model, id, true);
     }
     remember();
-    if (redraw) draw();
+    if (redraw) {
+      draw();
+      unfold(before);
+    }
   }
 
   function collapse(id) {
