@@ -164,3 +164,9 @@ test('navBadges: connected libraries that fail are red; ones that wait are amber
   assert.deepEqual(navBadges({ sources: { failing: 0, waiting: 1 } }, []).storage, { count: 1, tone: 'warn', label: '1 library waits on storage' });
   assert.equal(navBadges({ sources: { failing: 0, waiting: 0 } }, []).storage, undefined);
 });
+
+test('navBadges: Microsoft 365 secrets put a count on Sharing settings', () => {
+  assert.equal(navBadges({}).settings, undefined);
+  assert.deepEqual(navBadges({ secrets: [{ status: 'expires_soon' }] }).settings, { count: 1, tone: 'warn', label: '1 Microsoft 365 secret runs out soon' });
+  assert.equal(navBadges({ secrets: [{ status: 'expires_soon' }, { status: 'expired' }] }).settings.tone, 'stop');
+});

@@ -220,7 +220,13 @@ export function navBadges(overview, attention = []) {
   const failing = Number(overview?.sources?.failing) || 0;
   const slowed = Number(overview?.sources?.waiting) || 0;
   if (failing > 0) badges.storage = { count: failing, tone: 'stop', label: countText(failing, ['library', 'libraries']) + ' not in step' };
-  else if (slowed > 0) badges.storage = { count: slowed, tone: 'warn', label: countText(slowed, ['library waits', 'libraries wait']) + ' on storage' };  const waiting = Number(overview?.requests_open) || 0;
+  else if (slowed > 0) badges.storage = { count: slowed, tone: 'warn', label: countText(slowed, ['library waits', 'libraries wait']) + ' on storage' };
+  const secrets = Array.isArray(overview?.secrets) ? overview.secrets : [];
+  if (secrets.length > 0) {
+    const expired = secrets.some((secret) => secret.status === 'expired');
+    badges.settings = { count: secrets.length, tone: expired ? 'stop' : 'warn', label: countText(secrets.length, expired ? ['Microsoft 365 secret has run out', 'Microsoft 365 secrets have run out or soon will'] : ['Microsoft 365 secret runs out soon', 'Microsoft 365 secrets run out soon']) };
+  }
+  const waiting = Number(overview?.requests_open) || 0;
   if (waiting > 0) badges.requests = { count: waiting, tone: 'warn', label: countText(waiting, ['request', 'requests']) + ' waiting' };
   return badges;
 }
