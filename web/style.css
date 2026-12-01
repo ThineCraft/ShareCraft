@@ -2353,3 +2353,16 @@ td.heat{display:table-cell}
 .activity-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-bottom:var(--space-1)}
 .activity-row:has(.activity-more[open]){align-items:start}
 @media (prefers-reduced-motion:reduce){.activity-more>summary::after{transition:none}}
+/* Import people from CSV (admin iteration 16) */
+.admin-head-actions{gap:var(--space-2)}
+.import-dialog{width:min(760px,calc(100vw - 2 * var(--space-4)))}
+.import-summary{font-weight:600}
+.import-summary:empty{display:none}
+.import-table{max-height:min(46vh,420px);overflow:auto;border:1px solid var(--line);border-radius:var(--radius-md)}
+.import-table:empty{display:none}
+.import-rows{width:100%;border-collapse:collapse;font-size:var(--text-sm)}
+.import-rows th{position:sticky;top:0;background:var(--paper);text-align:start;padding:var(--space-1) var(--space-3);border-bottom:1px solid var(--line)}
+.import-rows td{padding:var(--space-1) var(--space-3);overflow-wrap:anywhere}
+.import-rows tbody tr:nth-child(even){background:var(--band)}
+.import-rows tr.skip td{color:var(--muted)}
+.import-rows tr.skip td:last-child{color:var(--warn-ink)}

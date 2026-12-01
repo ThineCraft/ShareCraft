@@ -8,6 +8,7 @@ import { avatarColour, initials } from './account.js';
 import { setupMenu } from './menu.js';
 import { listFilter, mountAdminShell, passwordCheck, peopleSummary, refreshBadges } from './admin-shell.js';
 import { openPersonSheet } from './person-sheet.js';
+import { openImportDialog } from './people-import-dialog.js';
 import { bulkTargets, generatePassword, lastSeenText, peopleCsv, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
 import { showToast } from './toast.js';
 import { settleAll } from './skeleton.js';
@@ -100,6 +101,8 @@ if (!me.is_admin) {
   $('content').hidden = false;
   $('add-button').hidden = false;
   $('add-button').addEventListener('click', openAdd);
+  $('import-button').hidden = false;
+  $('import-button').addEventListener('click', () => openImportDialog({ existing: () => view.people.map((person) => person.email), done: () => showUsers({ changed: true }) }));
   await showUsers();
 }
 settleAll(); // what could not be drawn is put back as it was (skeleton.js)
