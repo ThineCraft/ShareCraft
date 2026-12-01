@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, weekCompare } from './admin-insights.js';
+import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
 
 const calm = {
   people: { total: 4, admins: 2, disabled: 0, never_signed_in: 0 },
@@ -96,4 +96,13 @@ test('weekCompare: the last seven days against the seven before', () => {
   const quieter = weekCompare([...Array.from({ length: 7 }, () => day(4)), ...Array.from({ length: 7 }, () => day(1))]);
   assert.equal(quieter[0].words, 'down 75% on last week');
   assert.equal(weekCompare([])[0].now, 0);
+});
+
+test('setupSteps: a new organisation has everything to do; a set-up one nothing', () => {
+  const fresh = setupSteps({ sites: { active: 0, archived: 0 }, people: { total: 1, admins: 1 } });
+  assert.deepEqual(fresh.map((step) => step.done), [false, false, false, false, false]);
+  assert.equal(new Set(fresh.map((step) => step.key)).size, fresh.length);
+  const ready = setupSteps({ sites: { active: 0, archived: 1 }, people: { total: 5, admins: 2 } }, { regionalChanged: true, branded: true });
+  assert.ok(ready.every((step) => step.done));
+  assert.ok(setupSteps(null).every((step) => step.href.startsWith('/')));
 });

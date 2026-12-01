@@ -260,3 +260,22 @@ export function weekCompare(days) {
     return { key, label, now: a, before: b, trend, words, tone: bad && trend === 'up' ? 'warn' : '' };
   });
 }
+
+/**
+ * The first-run guide on the Overview: `[{ key, title, detail, done, href }]` from the overview's
+ * figures and `extra`: `{ regionalChanged, branded }` (whether the language or time zone was ever
+ * set, and whether a theme or icon of the organisation's own exists).
+ */
+export function setupSteps(overview, extra = {}) {
+  const o = overview ?? {};
+  const sites = (Number(o.sites?.active) || 0) + (Number(o.sites?.archived) || 0);
+  const people = Number(o.people?.total) || 0;
+  const admins = Number(o.people?.admins) || 0;
+  return [
+    { key: 'site', title: 'Create the first site', detail: 'A site holds a team’s libraries, pages and groups.', done: sites > 0, href: '/admin-sites.html' },
+    { key: 'people', title: 'Add the people who will use it', detail: 'One at a time, or many at once from a CSV file.', done: people > 1, href: '/people.html' },
+    { key: 'admins', title: 'Make a second administrator', detail: 'So nobody is locked out when one is away.', done: admins >= 2, href: '/people.html?show=admins' },
+    { key: 'regional', title: 'Choose the language and time zone', detail: 'Used by new sites and in every date shown.', done: Boolean(extra.regionalChanged), href: '/sharing.html#regional' },
+    { key: 'brand', title: 'Make it look like yours', detail: 'Add a theme or an icon in the Brand centre.', done: Boolean(extra.branded), href: '/brand-centre.html' },
+  ];
+}

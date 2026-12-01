@@ -4,11 +4,14 @@
 
 import { api, formatSize, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, mountAdminShell, updateBadges } from './admin-shell.js';
-import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, weekCompare } from './admin-insights.js';
+import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
+import { lastChanges } from './settings-history.js';
 
 const $ = (id) => document.getElementById(id);
 const SVG = 'http://www.w3.org/2000/svg';
 const TONE_WORD = { stop: 'Urgent', warn: 'Check', info: 'Note' };
+/** Where hiding the first-run guide is remembered, in this browser. */
+const SETUP_KEY = 'sharecraft.admin.setup-hidden';
 
 const me = await requireMe();
 setupTopbar(me, $('error'));
@@ -27,6 +30,7 @@ if (!me.is_admin) {
     draw(result.data);
     $('content').hidden = false;
     updateBadges(result.data);
+    showSetup(result.data);
   }
 }
 
@@ -187,4 +191,43 @@ function drawStorage(sites) {
       h('span', { class: 'storage-track', 'aria-hidden': 'true' }, fill));
   }));
   if (top.length === 0) $('storage-bars').replaceChildren(h('li', { class: 'meta' }, 'No sites yet.'));
+}
+
+/** The first-run guide: shown until every step is done or it is hidden. */
+async function showSetup(o) {
+  try {
+    if (localStorage.getItem(SETUP_KEY) === '1') return;
+  } catch {
+    // storage off: the guide shows until done
+  }
+  const [events, brand] = await Promise.all([api('GET', '/admin/events?kinds=setting.&limit=200'), api('GET', '/brand')]);
+  const changes = events.ok ? lastChanges(events.data.events) : new Map();
+  const branded = brand.ok && (Boolean(brand.data.default_icon) || (brand.data.themes ?? []).some((theme) => !theme.builtin));
+  const steps = setupSteps(o, { regionalChanged: changes.has('default_language') || changes.has('default_time_zone'), branded });
+  const done = steps.filter((step) => step.done).length;
+  if (done === steps.length) return;
+  const hide = h('button', { type: 'button', class: 'ghost small' }, 'Hide this guide');
+  const bar = h('span', { class: 'setup-bar-fill' });
+  bar.style.inlineSize = `${Math.round((done / steps.length) * 100)}%`;
+  const section = $('setup');
+  section.replaceChildren(
+    h('div', { class: 'setup-head' },
+      h('div', {}, h('h2', { id: 'setup-heading' }, 'Getting started'), h('p', { class: 'meta' }, `${done} of ${steps.length} done.`)),
+      hide),
+    h('span', { class: 'setup-bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(steps.length), 'aria-valuenow': String(done), 'aria-label': 'Setup done' }, bar),
+    h('ol', { class: 'setup-steps' }, ...steps.map((step) => h('li', { class: step.done ? 'done' : '' },
+      h('span', { class: 'setup-mark', 'aria-hidden': 'true' }),
+      h('span', { class: 'setup-text' },
+        step.done ? h('strong', {}, step.title) : h('a', { href: step.href }, h('strong', {}, step.title)),
+        h('span', { class: 'meta' }, step.done ? 'Done.' : step.detail)),
+      h('span', { class: 'visually-hidden' }, step.done ? ' (done)' : ' (to do)')))));
+  section.hidden = false;
+  hide.addEventListener('click', () => {
+    try {
+      localStorage.setItem(SETUP_KEY, '1');
+    } catch {
+      // not kept; hidden for now
+    }
+    section.hidden = true;
+  });
 }
