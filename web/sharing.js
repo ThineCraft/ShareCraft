@@ -21,6 +21,7 @@ import {
   timeZoneChoices,
 } from './common.js';
 import { mountAdminShell } from './admin-shell.js';
+import { changedLine, lastChanges, SETTING_SECTIONS } from './settings-history.js';
 import { navigationBody, navigationEditor, placePicker } from './navigation.js';
 import { validSharePath } from './source-panel.js';
 import { LOGIN_HELP, loginErrorText, loginRows, loginServers, removeLoginQuestion, runsAsLoginLine } from './share-logins.js';
@@ -263,6 +264,25 @@ if (!me.is_admin) {
   await showMicrosoft365();
   await showGlobal();
   applyHash(true); // sections appear as they load: an element the hash names can be scrolled to now
+  await showHistory();
+  // After any save, the lines catch up (the saves themselves stay as they are).
+  document.addEventListener('submit', () => setTimeout(showHistory, 800));
+  $('save-global')?.addEventListener('click', () => setTimeout(showHistory, 800));
+}
+
+/** Under each heading: who last changed what it holds, and when, with a link to the history. */
+async function showHistory() {
+  const result = await api('GET', '/admin/events?kinds=setting.&limit=200');
+  if (!result.ok) return;
+  const changes = lastChanges(result.data.events);
+  for (const section of SETTING_SECTIONS) {
+    const heading = $(section.heading);
+    if (!heading) continue;
+    heading.parentElement.querySelector(`.changed-by[data-for="${section.heading}"]`)?.remove();
+    const line = changedLine(changes, section.keys);
+    if (!line) continue;
+    heading.after(h('p', { class: 'changed-by', 'data-for': section.heading }, line, ' · ', h('a', { href: '/activity-log.html?filter=settings' }, 'History')));
+  }
 }
 
 function show(settings) {
