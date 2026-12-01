@@ -2642,3 +2642,8 @@ html[data-motion=off] .tour-bubble{transition:none}
 html[data-motion=off] .toast-time{animation:none;display:none}
 /* a Get started step done since the last look pops its tick */
 @media (prefers-reduced-motion:no-preference){html:not([data-motion=off]) .gs-item.just-done .gs-tick{animation:skill-pop .6s cubic-bezier(.2,.8,.3,1.4) .3s backwards}}
+/* the gliding ring over the card grids (glide.js) */
+.glide-ring{position:absolute;z-index:5;box-sizing:border-box;border:2px solid var(--accent-ink);border-radius:calc(var(--radius-md) + 4px);box-shadow:0 0 0 4px rgb(80 110 220/.15);pointer-events:none;opacity:0;transition:left .22s cubic-bezier(.2,.8,.3,1),top .22s cubic-bezier(.2,.8,.3,1),width .22s cubic-bezier(.2,.8,.3,1),height .22s cubic-bezier(.2,.8,.3,1),opacity .15s}
+.glide-ring.shown{opacity:1}
+.glide-ring.placing{transition:none}
+@media (forced-colors:active){.glide-ring{display:none}}
