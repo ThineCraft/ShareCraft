@@ -588,3 +588,50 @@ pub(crate) async fn purge_site(
     to_completion(async move { Ok(tree::purge_site(&state, Some(&actor), site).await?) }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// `GET /api/admin/sources`: every connected library in a live site, by site and then library,
+/// as `{libraries: [{library: {id, name}, site: {id, name, archived}, kind, mode, state, place,
+/// via, last_checked_at, last_synced_at, last_error, retry_at, next_check_at, files, bytes,
+/// hidden, poll_seconds, write_state, write_error, connected_by, writes_pending,
+/// writes_failed}]}`. `place` says where it reads from and never holds a secret. Administrators
+/// only.
+pub(crate) async fn sources(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&signed)?;
+    let libraries = state
+        .db()
+        .connected_libraries()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let libraries: Vec<Value> = libraries
+        .iter()
+        .map(|c| {
+            json!({
+                "library": { "id": c.library.0.to_string(), "name": c.library_name },
+                "site": { "id": c.site.0.to_string(), "name": c.site_name, "archived": c.site_archived },
+                "kind": c.kind.as_str(),
+                "mode": c.mode.as_str(),
+                "state": c.state.as_str(),
+                "place": c.place,
+                "via": c.via,
+                "last_checked_at": rfc3339(c.last_checked_at),
+                "last_synced_at": rfc3339(c.last_synced_at),
+                "last_error": c.last_error,
+                "retry_at": rfc3339(c.retry_at),
+                "next_check_at": rfc3339(c.next_check_at),
+                "files": c.files,
+                "bytes": c.bytes,
+                "hidden": c.hidden,
+                "poll_seconds": c.poll_seconds,
+                "write_state": c.write_state,
+                "write_error": c.write_error,
+                "connected_by": c.connected_by,
+                "writes_pending": c.writes_pending,
+                "writes_failed": c.writes_failed,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "libraries": libraries })))
+}

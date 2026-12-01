@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShareCraft — Connected libraries</title>
+<script src="./appearance.js"></script>
+<link rel="stylesheet" href="./style.css">
+<link rel="icon" href="/favicon.svg">
+</head>
+<body>
+<div class="page admin-page">
+ <nav class="topbar" aria-label="Account">
+  <a class="wordmark" href="/" aria-label="ShareCraft, all sites"><span class="wordmark-word">ShareCraft</span></a>
+  <span class="spacer"></span>
+ </nav>
+ <div class="admin-layout">
+  <nav id="admin-nav" class="admin-nav" aria-label="Admin centre"></nav>
+  <main class="admin-main">
+   <div class="admin-head">
+    <h1>Connected libraries</h1>
+    <a class="report-link" href="/sharing.html#s3">Storage settings</a>
+   </div>
+   <p class="admin-summary">Every library kept in step with a file share, S3 storage, SharePoint or GitHub, across all sites: where it reads from, how its last sync went and what is waiting to be written.</p>
+   <p id="status" role="status" aria-live="polite" class="meta"></p>
+   <p id="error" role="alert" class="msg"></p>
+   <div id="content" hidden>
+    <ul id="storage-tiles" class="stat-tiles" aria-label="At a glance"></ul>
+    <ul id="storage-list" class="storage-list" aria-label="Connected libraries"></ul>
+    <div id="storage-empty" class="calm-empty" hidden>
+     <p class="calm-title">No library is connected to outside storage yet.</p>
+     <div class="calm-more"><p class="calm-advice ok">A site owner connects a library from the library's settings, once an administrator has approved the storage under <a href="/sharing.html#s3">Storage settings</a>.</p></div>
+    </div>
+   </div>
+  </main>
+ </div>
+</div>
+<script type="module" src="./storage.js"></script>
+</body>
+</html>

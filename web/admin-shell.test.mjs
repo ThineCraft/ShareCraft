@@ -23,6 +23,7 @@ test('adminSections: administrators see every section, in order', () => {
     'groups',
     'roles',
     'sites',
+    'storage',
     'templates',
     'settings',
     'brand',
@@ -118,7 +119,7 @@ test('passwordCheck follows the server rule of 10 to 256 characters', () => {
 });
 
 test('the admin pages use the shared layout and no longer have the link row', () => {
-  const pages = ['people', 'groups', 'roles', 'admin-sites', 'templates', 'sharing', 'brand-centre', 'quarantine', 'requests'];
+  const pages = ['people', 'groups', 'roles', 'admin-sites', 'storage', 'templates', 'sharing', 'brand-centre', 'quarantine', 'requests'];
   for (const page of pages) {
     const html = readFileSync(new URL(`./${page}.html`, import.meta.url), 'utf8');
     assert.match(html, /<nav id="admin-nav" class="admin-nav" aria-label="Admin centre"><\/nav>/, page);

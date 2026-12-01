@@ -1,4 +1,4 @@
-// The Admin centre: one layout shared by the administration pages (Overview, People, Groups, Roles, Sites,
+// The Admin centre: one layout shared by the administration pages (Overview, People, Groups, Roles, Sites, Connected libraries,
 // Templates, Sharing settings, Brand centre, Quarantine, Access requests). On wide screens a left
 // column lists the sections with icons; below 800 pixels a "Section" menu (round 1's menu.js)
 // takes its place. Each section is shown only to those who may use it; the current one carries
@@ -25,6 +25,7 @@ export const ADMIN_SECTIONS = Object.freeze([
   { key: 'groups', shortcut: 'g', label: 'Groups', href: '/groups.html', who: 'anyone' },
   { key: 'roles', shortcut: 'r', label: 'Roles', href: '/roles.html', who: 'admin' },
   { key: 'sites', shortcut: 's', label: 'Sites', href: '/admin-sites.html', who: 'admin' },
+  { key: 'storage', shortcut: 'c', label: 'Connected libraries', href: '/storage.html', who: 'admin' },
   { key: 'templates', shortcut: 't', label: 'Templates', href: '/templates.html', who: 'admin' },
   { key: 'settings', shortcut: 'h', label: 'Sharing settings', href: '/sharing.html', who: 'admin' },
   { key: 'brand', shortcut: 'b', label: 'Brand centre', href: '/brand-centre.html', who: 'brand' },
@@ -147,6 +148,7 @@ const ICONS = {
   groups: ['M12 10a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2z', 'M6 19.5a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2z', 'M18 19.5a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2z', 'M10.6 9.8 7.4 14.6M13.4 9.8l3.2 4.8M8.6 17h6.8'],
   roles: ['M12 3l7 3v5c0 4.6-3 8.2-7 10-4-1.8-7-5.4-7-10V6z', 'M9 12l2 2 4-4'],
   sites: ['M4 5h16v14H4z', 'M4 9h16', 'M8 13h4M8 16h7'],
+  storage: ['M5 6c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3z', 'M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6', 'M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3'],
   templates: ['M4 4h16v6H4z', 'M4 14h7v6H4z', 'M14 14h6v6h-6z'],
   settings: ['M4 7h9M17 7h3', 'M15 5v4', 'M4 17h3M11 17h9', 'M9 15v4'],
   brand: ['M12 3.5s6 6.4 6 10.7a6 6 0 0 1-12 0C6 9.9 12 3.5 12 3.5z', 'M9.5 15a2.5 2.5 0 0 0 2.5 2.5'],
