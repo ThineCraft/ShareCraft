@@ -221,6 +221,54 @@ export function arrive(elements) {
   }
 }
 
+/**
+ * The path a flying thing takes from rom to 	o (rectangles): how far its centre moves and
+ * how much it shrinks to end the size of the target, at most a fifth and at least a twentieth.
+ */
+export function flightPath(from, to) {
+  const x = to.left + to.width / 2 - (from.left + from.width / 2);
+  const y = to.top + to.height / 2 - (from.top + from.height / 2);
+  const scale = Math.min(0.2, Math.max(0.05, to.width / Math.max(1, from.width)));
+  return { x: Math.round(x), y: Math.round(y), scale: Math.round(scale * 100) / 100 };
+}
+
+/**
+ * Sends a copy of each of elements (the first eight) flying into 	arget, which gives a
+ * little bounce as they land: a deleted file into the recycle bin, a restored one back to its
+ * library. The copies are plain boxes with the element's name; the elements themselves do not
+ * move. Answers when the flight is over (at most about 0.8 s).
+ */
+export async function flyTo(elements, target, nameOf = (element) => element.querySelector('a')?.textContent ?? element.textContent) {
+  if (!browser || !target || motionNow() !== 'lively' || typeof Element.prototype.animate !== 'function') return;
+  const to = target.getBoundingClientRect();
+  if (to.width === 0) return;
+  const flights = [...elements].filter(Boolean).slice(0, 8).map((element, index) => {
+    const from = element.getBoundingClientRect();
+    const ghost = document.createElement('div');
+    ghost.className = 'fly-ghost';
+    ghost.setAttribute('aria-hidden', 'true');
+    ghost.textContent = (nameOf(element) ?? '').trim().slice(0, 60);
+    ghost.style.setProperty('left', `${from.left}px`);
+    ghost.style.setProperty('top', `${from.top}px`);
+    ghost.style.setProperty('width', `${from.width}px`);
+    ghost.style.setProperty('height', `${from.height}px`);
+    document.body.append(ghost);
+    const path = flightPath(from, to);
+    const animation = ghost.animate(
+      [
+        { transform: 'none', opacity: 1 },
+        { transform: `translate(${Math.round(path.x * 0.3)}px, ${Math.round(path.y * 0.3) - 40}px) scale(.6)`, opacity: 0.9, offset: 0.45 },
+        { transform: `translate(${path.x}px, ${path.y}px) scale(${path.scale})`, opacity: 0.2 },
+      ],
+      { duration: 560, delay: index * 50, easing: 'cubic-bezier(.45,0,.55,1)', fill: 'forwards' },
+    );
+    return animation.finished.catch(() => {}).finally(() => ghost.remove());
+  });
+  await Promise.race([Promise.all(flights), new Promise((resolve) => setTimeout(resolve, 1200))]);
+  document.querySelectorAll('.fly-ghost').forEach((ghost) => ghost.remove());
+  target.animate([{ transform: 'none' }, { transform: 'scale(1.18)' }, { transform: 'scale(.95)' }, { transform: 'none' }], { duration: 420, easing: 'ease-out' });
+}
+
 // For a short while after a view comes in, cards and rows the page draws arrive one by one.
 let watchUntil = 0;
 let queued = [];

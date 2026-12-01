@@ -56,3 +56,12 @@ test('a new page comes in from the side its depth says', async () => {
   assert.equal(directionOf('/library.html', '/library.html', { up: true }), 'up');
   assert.equal(directionOf('/', '/admin.html'), 'across');
 });
+
+test('a flight ends on the target, shrunk to its size within bounds', async () => {
+  const { flightPath } = await import('./flee.js');
+  const row = { left: 0, top: 100, width: 600, height: 40 };
+  const bin = { left: 700, top: 20, width: 60, height: 30 };
+  assert.deepEqual(flightPath(row, bin), { x: 430, y: -85, scale: 0.1 });
+  assert.equal(flightPath({ left: 0, top: 0, width: 100, height: 10 }, bin).scale, 0.2);
+  assert.equal(flightPath({ left: 0, top: 0, width: 5000, height: 10 }, bin).scale, 0.05);
+});
