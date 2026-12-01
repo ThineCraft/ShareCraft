@@ -33,7 +33,8 @@ import {
   templateLookCard,
 } from './look-cards.js';
 import { showToast } from './toast.js';
-import { SITE_SORTS, SITE_VIEWS, siteSortOf, siteViewCounts, siteViewOf, sitesIn, usageMeter } from './sites-view.js';
+import { SITE_SORTS, SITE_VIEWS, siteSortOf, siteViewCounts, siteViewOf, sitesIn, usageMeter, withConnections } from './sites-view.js';
+import { sourceHealth } from './storage-view.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -145,6 +146,10 @@ if (!me.is_admin) {
 function siteRow(site, largest = 0) {
   const row = adminSiteRow(site, act);
   row.querySelector('.grow')?.append(meterOf(site, largest));
+  if (site.connected > 0) {
+    row.querySelector('.grow')?.append(h('a', { class: `site-connected${site.failing ? ' stop' : ''}`, href: `/storage.html?q=${encodeURIComponent(site.name)}` },
+      `${site.connected === 1 ? '1 connected library' : `${site.connected} connected libraries`}${site.failing ? `, ${site.failing} not in step` : ''}`));
+  }
   if (site.state === 'deleted') return row;
   const box = h('input', { type: 'checkbox', class: 'select-site', 'aria-label': `Select ${site.name}` });
   box.checked = selected.has(site.id);
@@ -172,9 +177,10 @@ $('clear-selection').addEventListener('click', () => {
 });
 
 async function showSites() {
-  const result = await api('GET', '/admin/sites');
+  const [result, sources] = await Promise.all([api('GET', '/admin/sites'), api('GET', '/admin/sources')]);
   if (!result.ok) return showMessage(error, messageFor(result.error));
-  sites = result.data;
+  // Connected libraries are counted per site; without them the sites still show.
+  sites = withConnections(result.data, sources.ok ? sources.data.libraries : [], (row) => sourceHealth(row).tone === 'stop');
   // A site deleted since it was selected is no longer selected.
   for (const id of [...selected]) if (!sites.some((site) => site.id === id && site.state !== 'deleted')) selected.delete(id);
   drawSites();

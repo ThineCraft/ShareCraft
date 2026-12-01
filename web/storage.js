@@ -26,6 +26,7 @@ const syncAll = h('button', { type: 'button', class: 'plain' }, 'Sync all shown'
 const exportCsv = h('button', { type: 'button', class: 'plain' }, 'Download CSV');
 const toolbar = h('div', { class: 'storage-toolbar' }, chips, h('div', { class: 'storage-tools' }, syncAll, exportCsv, h('div', { class: 'field people-sort' }, h('label', { for: 'storage-sort' }, 'Sort by'), sortSelect)));
 document.getElementById('storage-list').before(filter.element, toolbar);
+if (params.get('q')) filter.input.value = params.get('q');
 exportCsv.addEventListener('click', () => downloadCsv(shownRows()));
 sortSelect.addEventListener('change', () => setView({ sort: sortSelect.value }));
 syncAll.addEventListener('click', () => syncMany(shownRows()));

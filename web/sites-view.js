@@ -15,6 +15,7 @@ export const SITE_VIEWS = Object.freeze([
   { key: 'hubs', label: 'Hubs', test: (s) => s.is_hub && s.state !== 'deleted' },
   { key: 'ownerless', label: 'No enabled owner', test: (s) => s.state !== 'deleted' && s.owners === 0 },
   { key: 'near', label: 'Near their quota', test: (s) => s.state !== 'deleted' && (full(s) ?? 0) >= NEAR_QUOTA },
+  { key: 'connected', label: 'Connected storage', test: (s) => s.state !== 'deleted' && (Number(s.connected) || 0) > 0 },
 ]);
 
 const byName = (a, b) => String(a.name).localeCompare(String(b.name), undefined, { sensitivity: 'base' });
@@ -57,4 +58,20 @@ export function usageMeter(site, largest) {
   }
   const fraction = largest > 0 ? Math.min(1, site.used / largest) : 0;
   return { fraction, relative: true, tone: '', percent: null };
+}
+
+/**
+ * `sites` with each one's connected libraries counted from `libraries` (rows of GET
+ * /api/admin/sources): `connected`, and `failing` for those out of step.
+ */
+export function withConnections(sites, libraries, isFailing = () => false) {
+  const counts = new Map();
+  for (const row of Array.isArray(libraries) ? libraries : []) {
+    const id = row.site?.id;
+    const entry = counts.get(id) ?? { connected: 0, failing: 0 };
+    entry.connected += 1;
+    if (isFailing(row)) entry.failing += 1;
+    counts.set(id, entry);
+  }
+  return (Array.isArray(sites) ? sites : []).map((site) => ({ ...site, ...(counts.get(site.id) ?? { connected: 0, failing: 0 }) }));
 }

@@ -2529,3 +2529,7 @@ td.heat{display:table-cell}
 .requests-summary{margin:0 0 var(--space-2);font-size:var(--text-sm)}
 .role.waited-long{border-left:3px solid var(--warn-ink)}
 .role .kind .storage-chip{margin-left:var(--space-2)}
+
+/* Sites: connected libraries per site (admin iteration 47) */
+.site-connected{display:inline-block;margin-top:var(--space-1);font-size:var(--text-xs)}
+.site-connected.stop{color:var(--stop-ink)}

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SITE_VIEWS, siteViewCounts, sitesIn, usageMeter } from './sites-view.js';
+import { withConnections, SITE_VIEWS, siteViewCounts, sitesIn, usageMeter } from './sites-view.js';
 
 const sites = [
   { id: 'a', name: 'Alpha', state: 'active', is_hub: true, owners: 2, used: 50, quota: 100 },
@@ -11,7 +11,7 @@ const sites = [
 const ids = (list) => list.map((s) => s.id);
 
 test('site views and counts', () => {
-  assert.deepEqual(siteViewCounts(sites), { all: 4, active: 2, archived: 1, deleted: 1, hubs: 1, ownerless: 1, near: 1 });
+  assert.deepEqual(siteViewCounts(sites), { all: 4, active: 2, archived: 1, deleted: 1, hubs: 1, ownerless: 1, near: 1, connected: 0 });
   assert.deepEqual(ids(sitesIn(sites, { view: 'near' })), ['b']);
   assert.deepEqual(ids(sitesIn(sites, { view: 'hubs' })), ['a']);
   assert.equal(new Set(SITE_VIEWS.map((v) => v.key)).size, SITE_VIEWS.length);
@@ -29,4 +29,12 @@ test('usageMeter: against the quota with tones, else against the largest', () =>
   assert.deepEqual(usageMeter(sites[3], 300), { fraction: 1, relative: false, tone: 'stop', percent: 200 });
   assert.deepEqual(usageMeter(sites[2], 300), { fraction: 1, relative: true, tone: '', percent: null });
   assert.equal(usageMeter({ used: 0, quota: null }, 0).fraction, 0);
+});
+
+test('withConnections counts each site’s connected libraries and the failing ones', () => {
+  const sites = [{ id: 'a', name: 'A', state: 'active' }, { id: 'b', name: 'B', state: 'active' }];
+  const rows = [{ site: { id: 'a' }, state: 'ok' }, { site: { id: 'a' }, state: 'failed' }];
+  const out = withConnections(sites, rows, (row) => row.state === 'failed');
+  assert.deepEqual(out.map((s) => [s.id, s.connected, s.failing]), [['a', 2, 1], ['b', 0, 0]]);
+  assert.deepEqual(sitesIn(out, { view: 'connected' }).map((s) => s.id), ['a']);
 });
