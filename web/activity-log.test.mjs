@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ACTIVITY_FILTERS, eventSentence, eventsCsv, eventsQuery, eventTone, filterOf, groupByDay, settingName } from './activity-log-text.js';
+import { ACTIVITY_FILTERS, eventFacts, eventSentence, eventsCsv, eventsQuery, eventTone, filterOf, fieldLabel, fieldValue, groupByDay, settingName } from './activity-log-text.js';
 
 const ann = { id: 'a', name: 'Ann' };
 const bob = { id: 'b', name: 'Bob' };
@@ -54,4 +54,23 @@ test('eventsQuery: kinds from the filter, only what is set', () => {
   assert.equal(eventsQuery({ filter: 'all' }), 'limit=50');
   assert.equal(eventsQuery({ filter: 'people', after: 7 }), 'kinds=user.%2Cgroup.&after=7&limit=50');
   assert.equal(eventsQuery({ filter: 'sign_in', person: 'p', days: '7', before: 99 }), 'kinds=session.%2Csign_in.&person=p&days=7&before=99&limit=50');
+});
+
+test('eventFacts lists when, each detail field in words, the item and the event', () => {
+  const event = { id: 42, kind: 'setting.changed', node: { id: 'n', name: 'Sales', kind: 'site' }, detail: { key: 'anyone_links', old_value: true, newValue: false, types: ['exe', 'js'], extra: { a: 1 }, gone: null } };
+  assert.deepEqual(eventFacts(event, 'Tuesday 1 December 2026, 13:29:26'), [
+    { label: 'When', value: 'Tuesday 1 December 2026, 13:29:26' },
+    { label: 'Key', value: 'anyone_links' },
+    { label: 'Old value', value: 'yes' },
+    { label: 'New value', value: 'no' },
+    { label: 'Types', value: 'exe, js' },
+    { label: 'Extra', value: '{"a":1}' },
+    { label: 'Gone', value: 'none' },
+    { label: 'Site', value: 'Sales' },
+    { label: 'Event', value: '#42 (setting.changed)' },
+  ]);
+  assert.deepEqual(eventFacts({ id: 1, kind: 'x', detail: null }), [{ label: 'Event', value: '#1 (x)' }]);
+  assert.equal(fieldLabel('sign_in.locked'), 'Sign in locked');
+  assert.equal(fieldValue([]), 'none');
+  assert.equal(fieldValue(0), '0');
 });

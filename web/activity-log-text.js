@@ -193,3 +193,36 @@ export function eventsQuery({ filter, person, days, before, after, limit = 50 })
   params.set('limit', String(limit));
   return params.toString();
 }
+
+/** "old_value" or "oldValue" as "Old value". */
+export function fieldLabel(key) {
+  const words = String(key ?? '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.-]+/g, ' ').trim().toLowerCase();
+  return words ? words[0].toUpperCase() + words.slice(1) : '';
+}
+
+/** A detail value in words: yes/no, lists joined, nested objects as compact JSON, none as "none". */
+export function fieldValue(value) {
+  if (value === null || value === undefined || value === '') return 'none';
+  if (typeof value === 'boolean') return value ? 'yes' : 'no';
+  if (Array.isArray(value)) return value.length === 0 ? 'none' : value.map(fieldValue).join(', ');
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+/**
+ * What an event's expanded view lists, `[{ label, value }]`: when exactly (`when`, already in
+ * words), each field of its detail in order, then the event's number and kind.
+ */
+export function eventFacts(event, when = '') {
+  const facts = [];
+  if (when) facts.push({ label: 'When', value: when });
+  const detail = event?.detail;
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    for (const [key, value] of Object.entries(detail)) facts.push({ label: fieldLabel(key), value: fieldValue(value) });
+  } else if (detail !== null && detail !== undefined) {
+    facts.push({ label: 'Detail', value: fieldValue(detail) });
+  }
+  if (event?.node?.name) facts.push({ label: event.node.kind === 'site' ? 'Site' : 'Item', value: event.node.name });
+  facts.push({ label: 'Event', value: `#${event?.id ?? '?'} (${event?.kind ?? 'unknown'})` });
+  return facts;
+}

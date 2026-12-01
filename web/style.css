@@ -2340,3 +2340,16 @@ td.heat{display:table-cell}
  .nav-folded .admin-fold .admin-fold-mark{transform:scaleX(-1)}
 }
 @media (prefers-reduced-motion:reduce){.admin-layout{transition:none}}
+/* Activity log event details (admin iteration 15): the sentence opens to what the event recorded */
+.activity-more>summary{cursor:pointer;list-style:none;border-radius:var(--radius-sm)}
+.activity-more>summary::-webkit-details-marker{display:none}
+.activity-more>summary::after{content:"";display:inline-block;width:6px;height:6px;margin-inline-start:var(--space-2);border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:translateY(-2px) rotate(45deg);transition:transform var(--dur) var(--ease)}
+.activity-more[open]>summary::after{transform:translateY(1px) rotate(-135deg)}
+.activity-more>summary:hover{color:var(--accent-ink)}
+.activity-more>summary:focus-visible{outline:2px solid var(--accent-ink);outline-offset:2px}
+.activity-facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px var(--space-4);margin:var(--space-2) 0 var(--space-2);padding:var(--space-2) var(--space-3);border-inline-start:2px solid var(--line);font-size:var(--text-sm)}
+.activity-facts dt{color:var(--muted)}
+.activity-facts dd{margin:0;overflow-wrap:anywhere}
+.activity-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-bottom:var(--space-1)}
+.activity-row:has(.activity-more[open]){align-items:start}
+@media (prefers-reduced-motion:reduce){.activity-more>summary::after{transition:none}}

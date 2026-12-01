@@ -6,7 +6,7 @@
 
 import { api, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, mountAdminShell } from './admin-shell.js';
-import { ACTIVITY_FILTERS, eventSentence, eventsCsv, eventTone, eventsQuery, filterOf, groupByDay } from './activity-log-text.js';
+import { ACTIVITY_FILTERS, eventFacts, eventSentence, eventsCsv, eventTone, eventsQuery, filterOf, groupByDay } from './activity-log-text.js';
 import { drawHeatmap } from './sign-in-heatmap.js';
 
 const $ = (id) => document.getElementById(id);
@@ -15,6 +15,7 @@ const state = { filter: 'all', person: '', days: '30', next: null, events: [], f
 const LIVE_SECONDS = 8;
 const live = { on: false, timer: null };
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const fullFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'medium' });
 /** Weekday names in the reader's language, Monday first (2024-01-01 was a Monday). */
 const weekdayNames = (style) => Array.from({ length: 7 }, (_, i) => new Intl.DateTimeFormat(undefined, { weekday: style, timeZone: 'UTC' }).format(Date.UTC(2024, 0, 1 + i)));
 /** The heatmap is fetched once, the first time the Sign-ins view is shown. */
@@ -175,9 +176,42 @@ function row(event) {
     { class: `activity-row${tone ? ` ${tone}` : ''}${state.fresh.has(event.id) ? ' fresh' : ''}` },
     h('time', { datetime: event.at, class: 'activity-time' }, Number.isNaN(at.getTime()) ? '' : timeFormat.format(at)),
     h('span', { class: 'activity-dot', 'aria-hidden': 'true' }),
-    h('span', { class: 'activity-text' }, eventSentence(event)),
+    eventDetails(event, at),
     h('code', { class: 'activity-kind' }, event.kind),
   );
+}
+
+/**
+ * The sentence, which opens to everything the event recorded: the exact time, each detail field,
+ * the item, and buttons to see only what involved the people in it, or to copy it as JSON.
+ */
+function eventDetails(event, at) {
+  const facts = eventFacts(event, Number.isNaN(at.getTime()) ? '' : fullFormat.format(at));
+  const people = [event.actor, event.subject].filter((party, index, all) => party?.id && all.findIndex((p) => p?.id === party.id) === index);
+  const actions = h('div', { class: 'activity-actions' }, ...people.map((party) => {
+    const button = h('button', { type: 'button', class: 'plain small' }, `Only ${party.name || party.email || 'this person'}`);
+    button.disabled = state.person === party.id;
+    button.addEventListener('click', () => {
+      $('person').value = party.id;
+      change({ person: party.id });
+    });
+    return button;
+  }));
+  const copy = h('button', { type: 'button', class: 'ghost small' }, 'Copy as JSON');
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(event, null, 2));
+      copy.textContent = 'Copied';
+    } catch {
+      copy.textContent = 'Could not copy';
+    }
+    setTimeout(() => { copy.textContent = 'Copy as JSON'; }, 1600);
+  });
+  actions.append(copy);
+  return h('details', { class: 'activity-text activity-more' },
+    h('summary', {}, eventSentence(event)),
+    h('dl', { class: 'activity-facts' }, ...facts.flatMap((fact) => [h('dt', {}, fact.label), h('dd', {}, fact.value)])),
+    actions);
 }
 
 function download() {
