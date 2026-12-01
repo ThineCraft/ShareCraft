@@ -46,6 +46,30 @@ export function attentionItems(overview) {
       action: 'See which',
     });
   }
+  const secrets = Array.isArray(o.secrets) ? o.secrets : [];
+  const expired = secrets.filter((s) => s.status === 'expired');
+  const soon = secrets.filter((s) => s.status === 'expires_soon');
+  if (expired.length > 0) {
+    items.push({
+      key: 'secret-expired',
+      tone: 'stop',
+      title: expired.length === 1 ? `The Microsoft 365 secret for ${expired[0].name} has run out` : `${expired.length} Microsoft 365 secrets have run out`,
+      text: 'SharePoint libraries on that connection can no longer be read or written. Make a new secret and set it under Storage settings.',
+      href: '/sharing.html#m365',
+      action: 'Renew it',
+    });
+  }
+  if (soon.length > 0) {
+    const first = soon.map((s) => s.expires).filter(Boolean).sort()[0];
+    items.push({
+      key: 'secret-soon',
+      tone: 'warn',
+      title: soon.length === 1 ? `The Microsoft 365 secret for ${soon[0].name} runs out soon` : `${soon.length} Microsoft 365 secrets run out soon`,
+      text: `${first ? `The first stops working on ${first}. ` : ''}Renew it before then so SharePoint libraries keep working.`,
+      href: '/sharing.html#m365',
+      action: 'Renew it',
+    });
+  }
   const waitingSources = Number(o.sources?.waiting) || 0;
   if (waitingSources > 0) {
     items.push({

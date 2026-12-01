@@ -829,3 +829,25 @@ async fn secret_expiry_is_flagged() {
     let (status, _) = env.put_tenant(Uuid::new_v4(), body).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[tokio::test]
+async fn the_overview_names_secrets_that_run_out() {
+    let env = Env::new().await;
+    let (_, overview) = env
+        .call(&env.admin, Method::GET, "/api/admin/overview", None)
+        .await;
+    assert_eq!(overview["secrets"], json!([]), "{overview}");
+    let soon = OffsetDateTime::now_utc().date() + Duration::days(10);
+    let mut body = env.tenant_body(Some(&env.secret));
+    body["secret_expires"] = json!(soon.to_string());
+    let (status, answer) = env.put_tenant(Uuid::new_v4(), body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (_, overview) = env
+        .call(&env.admin, Method::GET, "/api/admin/overview", None)
+        .await;
+    assert_eq!(
+        overview["secrets"],
+        json!([{ "name": answer["name"], "expires": soon.to_string(), "status": "expires_soon" }]),
+        "{overview}"
+    );
+}

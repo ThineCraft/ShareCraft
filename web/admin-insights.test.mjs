@@ -116,3 +116,19 @@ test('attentionItems: connected libraries out of step are urgent; waiting ones a
   assert.equal(items.find((item) => item.key === 'sources-waiting').title, '2 connected libraries wait on their storage');
   assert.equal(attentionItems({ scanner: true, sources: { total: 3, failing: 0, waiting: 0 } }).some((item) => item.key.startsWith('sources')), false);
 });
+
+test('attentionItems: Microsoft 365 secrets that ran out are urgent; ones running out a check', () => {
+  const items = attentionItems({ scanner: true, secrets: [
+    { name: 'Contoso', expires: '2026-11-30', status: 'expired' },
+    { name: 'Fabrikam', expires: '2026-12-20', status: 'expires_soon' },
+    { name: 'Tailspin', expires: '2026-12-10', status: 'expires_soon' },
+  ] });
+  const expired = items.find((item) => item.key === 'secret-expired');
+  assert.equal(expired.tone, 'stop');
+  assert.equal(expired.title, 'The Microsoft 365 secret for Contoso has run out');
+  assert.equal(expired.href, '/sharing.html#m365');
+  const soon = items.find((item) => item.key === 'secret-soon');
+  assert.equal(soon.title, '2 Microsoft 365 secrets run out soon');
+  assert.match(soon.text, /^The first stops working on 2026-12-10\./);
+  assert.equal(attentionItems({ scanner: true, secrets: [] }).some((item) => item.key.startsWith('secret')), false);
+});

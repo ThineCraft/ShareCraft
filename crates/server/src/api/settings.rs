@@ -1298,7 +1298,7 @@ fn rfc3339(at: OffsetDateTime) -> Option<String> {
 ///
 /// With `signin` (the administrator can sign in to Microsoft from here), the warning offers
 /// "Renew secret" first.
-fn secret_standing(
+pub(super) fn secret_standing(
     expires: Option<Date>,
     today: Date,
     signin: bool,

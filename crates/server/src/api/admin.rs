@@ -520,6 +520,24 @@ pub(crate) async fn overview(
         .filter(|c| c.state == SourceState::RateLimited || c.write_state != "ok")
         .count();
 
+    // Microsoft 365 connections whose client secret has run out or soon will.
+    let secrets: Vec<Value> = db
+        .graph_tenants()
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .filter_map(|tenant| {
+            let (status, _) = super::settings::secret_standing(tenant.secret_expires, today, false);
+            matches!(status, "expired" | "expires_soon").then(|| {
+                json!({
+                    "name": tenant.name,
+                    "expires": tenant.secret_expires.map(|date| date.to_string()),
+                    "status": status,
+                })
+            })
+        })
+        .collect();
+
     let count = |wanted: &str| sites.iter().filter(|site| site.state == wanted).count();
     let mut live: Vec<&SiteRow> = sites
         .iter()
@@ -569,6 +587,7 @@ pub(crate) async fn overview(
         "scanner": scanner.url.is_some(),
         "sign_ins": sign_ins,
         "sources": { "total": connected.len(), "failing": failing, "waiting": waiting },
+        "secrets": secrets,
     })))
 }
 
