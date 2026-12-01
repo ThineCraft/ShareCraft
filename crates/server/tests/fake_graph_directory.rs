@@ -447,6 +447,18 @@ async fn upsert_makes_then_updates_and_refuses_deleted() {
     assert_eq!(list["value"][0]["id"], app.object_id);
     assert_eq!(list["value"][0]["uniqueName"], "sharecraft-one");
     let restore = format!("/v1.0/directory/deletedItems/{}/restore", app.object_id);
+    // A form body, as PowerShell sends a bodyless POST, is refused as Graph does.
+    let (status, _) = send(
+        &fake,
+        "POST",
+        &restore,
+        Some(&token),
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, 415);
     let (status, back) = call(&fake, "POST", &restore, &token, None).await;
     assert_eq!(status, 200);
     assert_eq!(back["appId"], app.app_id);

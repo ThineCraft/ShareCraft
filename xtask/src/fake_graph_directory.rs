@@ -1214,7 +1214,7 @@ pub(super) fn serve(
         Route::AppById(id) => app_get(st, who, |a| a.object_id == id),
         Route::AppList => app_list(st, req, who),
         Route::DeletedApps => deleted_list(st, who),
-        Route::Restore(id) => restore(st, who, id),
+        Route::Restore(id) => restore(st, req, who, id),
         Route::AddPassword(id) => add_password(st, req, who, id),
         Route::RemovePassword(id) => remove_password(st, req, who, id),
         Route::SiteLookup(host, name) => site_lookup(st, who, host, name),
@@ -1577,9 +1577,20 @@ fn deleted_list(st: &mut State, who: &Delegated) -> Response {
 }
 
 /// `POST /directory/deletedItems/{id}/restore`: brings an app back from deleted items.
-fn restore(st: &mut State, who: &Delegated, object_id: &str) -> Response {
+fn restore(st: &mut State, req: &Request, who: &Delegated, object_id: &str) -> Response {
     if !allowed(who, APP_SCOPE, APP_ADMINS) {
         return denied();
+    }
+    // Graph refuses a body that is not JSON (PowerShell's bodyless POST is sent as a form).
+    if req
+        .header("content-type")
+        .is_some_and(|t| !t.to_ascii_lowercase().starts_with("application/json"))
+    {
+        return Response::error(
+            415,
+            "UnsupportedMediaType",
+            "A supported MIME type could not be found that matches the content type of the response.",
+        );
     }
     if let Some(response) = fault(st, DirStep::UpsertApp) {
         return response;

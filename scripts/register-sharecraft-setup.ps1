@@ -409,7 +409,8 @@ try {
             }
         }
         if ($existing) {
-            Invoke-Graph -Method Post -Path "directory/deletedItems/$($existing.id)/restore" | Out-Null
+            # An empty JSON body: with none, PowerShell sends a form content type, which Graph refuses (415).
+            Invoke-Graph -Method Post -Path "directory/deletedItems/$($existing.id)/restore" -Body @{} | Out-Null
             $restored = $existing
             Write-Host "Brought back the '$DisplayName' registration from deleted items (Microsoft keeps a deleted registration's name for 30 days)."
         }
