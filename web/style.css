@@ -2498,3 +2498,7 @@ td.heat{display:table-cell}
 /* Sync now (connected storage iteration 28) */
 .storage-tools{display:flex;align-items:flex-end;gap:var(--space-3)}
 .storage-sync{align-self:flex-end;margin-top:var(--space-1)}
+/* A connected library's sheet (connected storage iteration 30) */
+.storage-name.person-open{justify-content:flex-start;padding:0;min-height:0;border:0;background:none;color:var(--accent-ink);font:inherit;font-weight:600;text-align:start;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+.storage-sheet-health{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);font-size:var(--text-sm)}
+#storage-sheet .facts dd{overflow-wrap:anywhere}

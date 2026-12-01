@@ -146,3 +146,37 @@ export function syncTargets(rows) {
   }
   return { sync, skip };
 }
+
+/** "every 5 minutes", "every hour", "every 90 seconds". */
+export function everyText(seconds) {
+  const s = Number(seconds) || 0;
+  if (s <= 0) return '';
+  if (s % 3600 === 0) return s === 3600 ? 'every hour' : `every ${s / 3600} hours`;
+  if (s % 60 === 0) return s === 60 ? 'every minute' : `every ${s / 60} minutes`;
+  return `every ${s} seconds`;
+}
+
+/**
+ * The facts a library's sheet lists, `[{ label, value }]`, with times put in words by `time`
+ * (an ISO text to words; '' for none). Only what is known is listed.
+ */
+export function connectionFacts(row, time = (iso) => iso ?? '') {
+  const r = row ?? {};
+  const facts = [
+    { label: 'Storage', value: kindOf(r.kind).label },
+    { label: r.kind === 'sharepoint' ? 'Connection' : 'Approved storage', value: r.via ?? '' },
+    { label: 'Reads from', value: r.place ?? '' },
+    { label: 'Changes', value: r.mode === 'read_write' ? 'Made in ShareCraft are written back' : 'Read-only: changes are made in the storage itself' },
+    { label: 'Looks for changes', value: everyText(r.poll_seconds) },
+    { label: 'Last checked', value: time(r.last_checked_at) },
+    { label: 'Last in step', value: time(r.last_synced_at) },
+    { label: 'Next check', value: time(r.next_check_at) },
+    { label: 'Tries again', value: r.state === 'failed' || r.state === 'rate_limited' ? time(r.retry_at) : '' },
+    { label: 'Last problem', value: r.last_error ?? '' },
+    { label: 'Writing', value: r.write_error ?? '' },
+    { label: 'Files', value: `${Number(r.files) || 0}${Number(r.hidden) ? ` (${Number(r.hidden)} left out)` : ''}` },
+    { label: 'Changes on the way', value: Number(r.writes_pending) ? `${r.writes_pending}${Number(r.writes_failed) ? `, ${r.writes_failed} failed` : ''}` : '' },
+    { label: 'Connected by', value: r.connected_by ?? '' },
+  ];
+  return facts.filter((fact) => fact.value !== '' && fact.value !== null && fact.value !== undefined);
+}

@@ -144,3 +144,75 @@ async fn administrators_see_every_connected_library() {
     let (status, _) = call(&server, Some(&bob), Method::GET, "/api/admin/sources", None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn the_event_log_narrows_to_one_library() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let (_, library) = site_and_library(&server, &root, "Docs site").await;
+    let (_, other) = site_and_library(&server, &root, "Other site").await;
+    server
+        .db
+        .db
+        .connect_source(&NewSource {
+            library,
+            kind: SourceKind::Github,
+            owner: "octo".to_owned(),
+            repo: "handbook".to_owned(),
+            branch: "main".to_owned(),
+            folder: String::new(),
+            location: None,
+            mode: SourceMode::ReadOnly,
+            token: None,
+            poll_seconds: 300,
+            connected_by: root.id,
+        })
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &server,
+        Some(&root),
+        Method::PATCH,
+        &format!("/api/libraries/{}/source", library.0),
+        Some(json!({ "poll_seconds": 600 })),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+
+    // The change is written to the log in the background.
+    let path = format!("/api/admin/events?node={}&kinds=source.", library.0);
+    let mut kinds = Vec::new();
+    for _ in 0..50 {
+        let (status, page) = call(&server, Some(&root), Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        kinds = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap().to_owned())
+            .collect();
+        if !kinds.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(kinds, ["source.changed"]);
+    let (_, page) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        &format!("/api/admin/events?node={}&kinds=source.", other.0),
+        None,
+    )
+    .await;
+    assert_eq!(page["events"], json!([]));
+    let (status, _) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/events?node=nope",
+        None,
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+}

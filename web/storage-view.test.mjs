@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { KINDS, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
+import { connectionFacts, everyText, KINDS, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const row = (patch = {}) => ({
@@ -68,4 +68,26 @@ test('syncTargets leaves out archived, syncing and rate-limited libraries, sayin
   ]);
   assert.deepEqual(sync.map((r) => r.library.name), ['A', 'E']);
   assert.deepEqual(skip.map((s) => [s.row.library.name, s.why]), [['B', 'its site is archived'], ['C', 'already syncing'], ['D', 'waiting out a rate limit']]);
+});
+
+test('connectionFacts lists only what is known, in words', () => {
+  const facts = connectionFacts(row({ kind: 's3', via: 'Wasabi', place: 'photos/2026', mode: 'read_write', poll_seconds: 300, state: 'failed', retry_at: 'R', last_error: 'Timed out.', last_checked_at: 'C', hidden: 2, writes_pending: 3, writes_failed: 1, connected_by: 'Ann' }), (iso) => (iso ? `at ${iso}` : ''));
+  const map = Object.fromEntries(facts.map((f) => [f.label, f.value]));
+  assert.equal(map.Storage, 'S3 storage');
+  assert.equal(map['Approved storage'], 'Wasabi');
+  assert.equal(map['Reads from'], 'photos/2026');
+  assert.equal(map['Looks for changes'], 'every 5 minutes');
+  assert.equal(map['Tries again'], 'at R');
+  assert.equal(map.Files, '10 (2 left out)');
+  assert.equal(map['Changes on the way'], '3, 1 failed');
+  assert.equal(map['Next check'], undefined, 'unknown facts are left out');
+  assert.equal(connectionFacts(row({ kind: 'sharepoint', via: 'Contoso' }))[1].label, 'Connection');
+});
+
+test('everyText says how often', () => {
+  assert.equal(everyText(60), 'every minute');
+  assert.equal(everyText(3600), 'every hour');
+  assert.equal(everyText(7200), 'every 2 hours');
+  assert.equal(everyText(90), 'every 90 seconds');
+  assert.equal(everyText(0), '');
 });

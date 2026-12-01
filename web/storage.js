@@ -6,6 +6,7 @@ import { countText, listFilter, mountAdminShell } from './admin-shell.js';
 import { agoText } from './people-view.js';
 import { kindOf, sourceHealth, STORAGE_SORTS, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
 import { showToast } from './toast.js';
+import { openStorageSheet } from './storage-sheet.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -99,7 +100,7 @@ function item(row, now, language) {
   return h('li', { class: `storage-row ${health.tone}`, 'data-kind': row.kind, 'data-library': row.library.id },
     h('span', { class: `storage-kind kind-${row.kind}`, title: kind.label }, kind.short),
     h('span', { class: 'storage-main' },
-      h('a', { href: pageFor('library', row.library.id), class: 'storage-name' }, row.library.name),
+      opener(row),
       h('span', { class: 'meta' }, ' in ', h('a', { href: pageFor('site', row.site.id) }, row.site.name)),
       h('code', { class: 'storage-place', title: row.via ? `${row.via}: ${row.place}` : row.place }, row.via ? `${row.via}: ${row.place}` : row.place)),
     h('span', { class: 'storage-health' },
@@ -133,4 +134,11 @@ async function syncMany(rows, { ask = true } = {}) {
   // The syncs run in the background: look again shortly, and once more.
   setTimeout(load, 1500);
   setTimeout(load, 6000);
+}
+
+/** The library's name as a button that opens its sheet. */
+function opener(row) {
+  const button = h('button', { type: 'button', class: 'storage-name person-open', 'aria-haspopup': 'dialog' }, row.library.name);
+  button.addEventListener('click', () => openStorageSheet(row, { sync: () => syncMany([row], { ask: false }) }));
+  return button;
 }

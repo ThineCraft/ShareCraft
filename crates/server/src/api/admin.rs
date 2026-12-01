@@ -315,6 +315,8 @@ pub(crate) struct EventsQuery {
     days: Option<i64>,
     /// 1 to 200; 50 when absent.
     limit: Option<i64>,
+    /// A node id: only events about it (a connected library's syncs, for one).
+    node: Option<String>,
 }
 
 /// At most this many kind prefixes in one query.
@@ -342,7 +344,7 @@ fn party(party: Option<(UserId, String)>) -> Value {
     )
 }
 
-/// `GET /api/admin/events?kinds=&person=&before=&after=&days=&limit=`: a page of the event log for the
+/// `GET /api/admin/events?kinds=&person=&node=&before=&after=&days=&limit=`: a page of the event log for the
 /// activity log, newest first: `{events, next}`, each event `{id, at, kind, actor, subject,
 /// node, detail}` (`actor` and `subject` as `{id, name}`, `node` as `{id, name, kind}`, any of
 /// them `null`). `next` is the `before` of the following page, `null` after the last.
@@ -358,6 +360,10 @@ pub(crate) async fn events(
     let kinds = kind_prefixes(query.kinds.as_deref()).ok_or(ApiError::InvalidRequest)?;
     let person = match query.person.as_deref().filter(|p| !p.is_empty()) {
         Some(id) => Some(UserId(parse_id(id)?)),
+        None => None,
+    };
+    let node = match query.node.as_deref().filter(|n| !n.is_empty()) {
+        Some(id) => Some(NodeId(parse_id(id)?)),
         None => None,
     };
     let days_ok = query.days.is_none_or(|d| (1..=3650).contains(&d));
@@ -379,6 +385,7 @@ pub(crate) async fn events(
             before: query.before,
             after: query.after,
             since,
+            node,
             limit: limit + 1,
         })
         .await

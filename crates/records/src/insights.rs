@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use collab_core::ids::UserId;
+use collab_core::ids::{NodeId, UserId};
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
@@ -60,6 +60,8 @@ pub struct EventQuery {
     pub after: Option<i64>,
     /// Events at or after this time.
     pub since: Option<OffsetDateTime>,
+    /// Only events about this node (a connected library's syncs, for one).
+    pub node: Option<NodeId>,
     pub limit: i64,
 }
 
@@ -122,6 +124,7 @@ impl Db {
                and ($3::bigint is null or e.id < $3) \
                and ($4::timestamptz is null or e.at >= $4) \
                and ($6::bigint is null or e.id > $6) \
+               and ($7::uuid is null or e.node_id = $7) \
              order by e.id desc limit $5",
         )
         .bind(&patterns)
@@ -130,6 +133,7 @@ impl Db {
         .bind(query.since)
         .bind(query.limit.clamp(1, EVENT_PAGE_MAX + 1))
         .bind(query.after)
+        .bind(query.node.map(|n| n.0))
         .fetch_all(self.pool())
         .await?;
         Ok(rows
