@@ -17,11 +17,12 @@ import {
   organisationChrome,
 } from './common.js';
 import { listFilter, mountAdminShell } from './admin-shell.js';
-import { PERM_HELP, roleMatrix } from './roles-matrix.js';
+import { PERM_HELP, copyName, roleMatrix } from './roles-matrix.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
 const status = $('status');
+let allRoles = [];
 
 const me = await requireMe();
 setupTopbar(me, error);
@@ -74,6 +75,7 @@ function ticked(scope) {
 async function showRoles() {
   const result = await api('GET', '/roles');
   if (!result.ok) return note(messageFor(result.error), true);
+  allRoles = result.data;
   filter.set(result.data.map((role) => ({ row: role, element: roleRow(role) })));
   drawMatrix(result.data);
 }
@@ -108,6 +110,7 @@ function roleRow(role) {
       {},
       h('span', { class: 'grow' }, role.name, h('br'), h('small', {}, `Can ${permsText(role.perms)}`)),
       h('small', { class: 'mark' }, 'Built in'),
+      copyButton(role),
     );
   }
   const nameId = `name-${role.id}`;
@@ -120,7 +123,7 @@ function roleRow(role) {
     { class: 'role-form' },
     h('div', { class: 'field' }, h('label', { for: nameId }, 'Name'), name),
     boxes,
-    h('span', { class: 'actions' }, save, remove),
+    h('span', { class: 'actions' }, save, copyButton(role), remove),
   );
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -150,4 +153,18 @@ async function create(event) {
   $('role-name').value = '';
   note(`${result.data.name} was created.`, false);
   await showRoles();
+}
+
+/** Copy: fills the new-role form with this role's permissions and a free name, to adjust and create. */
+function copyButton(role) {
+  const button = h('button', { type: 'button', class: 'plain', 'aria-label': `Copy ${role.name} as a new role` }, 'Copy');
+  button.addEventListener('click', () => {
+    $('role-name').value = copyName(role.name, allRoles);
+    for (const box of $('new-perms').querySelectorAll('input[type=checkbox]')) box.checked = box.value === 'view' || role.perms.includes(box.value);
+    note(`The new role below starts with the permissions of ${role.name}. Change its name or permissions, then create it.`, false);
+    $('role-name').scrollIntoView({ block: 'center' });
+    $('role-name').focus();
+    $('role-name').select();
+  });
+  return button;
 }

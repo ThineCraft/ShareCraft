@@ -29,3 +29,19 @@ export function roleMatrix(roles, perms) {
   });
   return rows.map(({ order, ...row }) => row);
 }
+
+/** The longest a role's name may be. */
+export const ROLE_NAME_MAX = 60;
+
+/**
+ * A free name for a copy of the role `name` among `roles`: "Editor (copy)", then "Editor (copy
+ * 2)" and on, cut so that it stays within ROLE_NAME_MAX. Names are compared ignoring case.
+ */
+export function copyName(name, roles) {
+  const taken = new Set((Array.isArray(roles) ? roles : []).map((role) => String(role.name).toLocaleLowerCase()));
+  for (let n = 1; ; n += 1) {
+    const suffix = n === 1 ? ' (copy)' : ` (copy ${n})`;
+    const candidate = `${String(name).slice(0, ROLE_NAME_MAX - suffix.length).trimEnd()}${suffix}`;
+    if (!taken.has(candidate.toLocaleLowerCase())) return candidate;
+  }
+}
