@@ -101,3 +101,34 @@ export function generatePassword(random = (n) => crypto.getRandomValues(new Uint
   }
   return [0, 5, 10, 15].map((at) => chars.slice(at, at + 5).join('')).join('-');
 }
+/** The people as CSV (UTF-8, CRLF): name, email, administrator, disabled, joined, last sign-in. */
+export function peopleCsv(people) {
+  const cell = (value) => {
+    let text = String(value ?? '');
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`; // never a formula in a spreadsheet
+    return `"${text.replace(/"/g, '""')}"`;
+  };
+  const rows = [['Name', 'Email', 'Administrator', 'Disabled', 'Joined', 'Last signed in']];
+  for (const p of people ?? []) {
+    rows.push([p.name, p.email, p.is_admin ? 'yes' : 'no', p.disabled ? 'yes' : 'no', p.created_at ?? '', p.last_sign_in ?? '']);
+  }
+  return rows.map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';
+}
+
+/**
+ * What a bulk action does to the people chosen: `{ act, skip }`, the ones it applies to and
+ * those it leaves out with why. Disabling never touches yourself (sign out with the account
+ * menu instead) and skips the already disabled; enabling skips the enabled.
+ */
+export function bulkTargets(action, people, meId) {
+  const act = [];
+  const skip = [];
+  for (const person of people ?? []) {
+    if (action === 'disable' && person.id === meId) skip.push({ person, why: 'that is you' });
+    else if (action === 'disable' && person.disabled) skip.push({ person, why: 'already disabled' });
+    else if (action === 'enable' && !person.disabled) skip.push({ person, why: 'already enabled' });
+    else if (action === 'sign-out' && person.id === meId) skip.push({ person, why: 'that is you' });
+    else act.push(person);
+  }
+  return { act, skip };
+}

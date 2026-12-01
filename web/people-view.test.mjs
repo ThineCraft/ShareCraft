@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agoText, generatePassword, lastSeenText, PASSWORD_ALPHABET, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
+import { agoText, bulkTargets, generatePassword, peopleCsv, lastSeenText, PASSWORD_ALPHABET, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const daysAgo = (n) => new Date(NOW - n * 86400000).toISOString();
@@ -57,4 +57,17 @@ test('generatePassword: four groups of five unambiguous characters, unbiased', (
   const made = generatePassword(fixed);
   assert.equal(made.length, 23);
   assert.ok(!made.includes('undefined'));
+});
+test('peopleCsv quotes cells and never starts one with a formula', () => {
+  const csv = peopleCsv([{ name: '=HYPERLINK("x")', email: 'a@x', is_admin: true, disabled: false, created_at: '2026-01-01T00:00:00Z', last_sign_in: null }]);
+  assert.equal(csv, '"Name","Email","Administrator","Disabled","Joined","Last signed in"\r\n"\'=HYPERLINK(""x"")","a@x","yes","no","2026-01-01T00:00:00Z",""\r\n');
+});
+
+test('bulkTargets leaves out yourself and those already as asked', () => {
+  const list = [{ id: 'me', disabled: false }, { id: 'a', disabled: false }, { id: 'b', disabled: true }];
+  const off = bulkTargets('disable', list, 'me');
+  assert.deepEqual(off.act.map((p) => p.id), ['a']);
+  assert.deepEqual(off.skip.map((s) => [s.person.id, s.why]), [['me', 'that is you'], ['b', 'already disabled']]);
+  assert.deepEqual(bulkTargets('enable', list, 'me').act.map((p) => p.id), ['b']);
+  assert.deepEqual(bulkTargets('sign-out', list, 'me').act.map((p) => p.id), ['a', 'b']);
 });

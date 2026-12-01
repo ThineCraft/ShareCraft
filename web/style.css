@@ -2294,3 +2294,12 @@ dialog.side-sheet[open]{animation:sheet-in var(--dur) var(--ease)}
 @keyframes fresh-in{0%{transform:translateY(-6px);opacity:0;background-color:color-mix(in srgb,var(--ok) 22%,var(--paper))}20%{transform:none;opacity:1}100%{background-color:transparent}}
 @media (prefers-reduced-motion:reduce){.live-toggle[aria-pressed=true] .live-dot,.activity-row.fresh{animation:none}.activity-row.fresh{box-shadow:inset 3px 0 0 var(--ok)}}
 @media (forced-colors:active){.live-dot{background:CanvasText}.activity-row.fresh{outline:2px solid Highlight;outline-offset:-2px}}
+/* People bulk actions (admin iteration 12): the bar above the list, lit when people are chosen */
+.people-bulk{position:sticky;top:0;z-index:2;padding:var(--space-2) var(--space-3);border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--paper);transition:border-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease)}
+.people-bulk.active{border-color:var(--accent-ink);box-shadow:var(--shadow-1)}
+.people-bulk .bulk-count{flex:1 1 12rem;color:var(--muted);font-size:var(--text-sm)}
+.people-bulk.active .bulk-count{color:var(--ink);font-weight:600}
+.people-bulk .check{display:inline-flex;align-items:center;gap:var(--space-1);font-size:var(--text-sm)}
+.people-bulk button:disabled{opacity:.45}
+.people-list li.person .select-person{flex:none;inline-size:18px;block-size:18px;margin:0}
+@media (forced-colors:active){.people-bulk.active{outline:2px solid Highlight}}

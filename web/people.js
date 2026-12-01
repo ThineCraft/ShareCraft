@@ -8,7 +8,7 @@ import { avatarColour, initials } from './account.js';
 import { setupMenu } from './menu.js';
 import { listFilter, mountAdminShell, passwordCheck, peopleSummary, refreshBadges } from './admin-shell.js';
 import { openPersonSheet } from './person-sheet.js';
-import { generatePassword, lastSeenText, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
+import { bulkTargets, generatePassword, lastSeenText, peopleCsv, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
 import { showToast } from './toast.js';
 import { settleAll } from './skeleton.js';
 
@@ -42,8 +42,46 @@ const view = { show: viewOf(params.get('show')).key, sort: sortOf(params.get('so
 const viewChips = h('div', { class: 'chips people-views', role: 'group', 'aria-label': 'Show' });
 const sortSelect = h('select', { id: 'people-sort' }, ...PEOPLE_SORTS.map((s) => h('option', { value: s.key }, s.label)));
 sortSelect.value = view.sort;
-sortSelect.addEventListener('change', () => setView({ sort: sortSelect.value }));
 filter.element.after(h('div', { class: 'people-toolbar' }, viewChips, h('div', { class: 'field people-sort' }, h('label', { for: 'people-sort' }, 'Sort by'), sortSelect)));
+
+const BULK_WORDS = {
+  disable: { verb: 'Disable', done: 'disabled', ask: 'They are signed out everywhere and cannot sign in until enabled.' },
+  enable: { verb: 'Enable', done: 'enabled', ask: 'They can sign in again with their passwords.' },
+  'sign-out': { verb: 'Sign out', done: 'signed out everywhere', ask: 'Their passwords stay the same.' },
+};
+
+// Bulk actions: tick people (or everyone shown), then act on them all at once. The bar sits above
+// the list and says how many are chosen; each action asks first and reports what it did.
+const selected = new Set(); // ids
+const selectAll = h('input', { type: 'checkbox', id: 'select-all-people' });
+const bulkCount = h('span', { class: 'bulk-count', 'aria-live': 'polite' });
+const bulkButtons = {
+  disable: h('button', { type: 'button', class: 'plain' }, 'Disable'),
+  enable: h('button', { type: 'button', class: 'plain' }, 'Enable'),
+  'sign-out': h('button', { type: 'button', class: 'plain' }, 'Sign out everywhere'),
+  csv: h('button', { type: 'button', class: 'plain' }, 'Download as CSV'),
+  clear: h('button', { type: 'button', class: 'ghost small' }, 'Clear'),
+};
+const bulkBar = h('div', { class: 'bulk-bar people-bulk', role: 'region', 'aria-label': 'Bulk actions' },
+  h('label', { class: 'check', for: 'select-all-people' }, selectAll, ' All shown'),
+  bulkCount, bulkButtons.disable, bulkButtons.enable, bulkButtons['sign-out'], bulkButtons.csv, bulkButtons.clear);
+$('users').before(bulkBar);
+selectAll.addEventListener('change', () => {
+  for (const person of shownPeople()) {
+    if (selectAll.checked) selected.add(person.id);
+    else selected.delete(person.id);
+  }
+  for (const box of document.querySelectorAll('#users .select-person')) box.checked = selected.has(box.dataset.id);
+  showBulk();
+});
+bulkButtons.clear.addEventListener('click', () => {
+  selected.clear();
+  for (const box of document.querySelectorAll('#users .select-person')) box.checked = false;
+  showBulk();
+});
+bulkButtons.csv.addEventListener('click', () => downloadCsv(selected.size ? view.people.filter((p) => selected.has(p.id)) : shownPeople()));
+for (const action of ['disable', 'enable', 'sign-out']) bulkButtons[action].addEventListener('click', () => bulk(action));
+sortSelect.addEventListener('change', () => setView({ sort: sortSelect.value }));
 
 try {
   me = await requireMe();
@@ -102,7 +140,67 @@ function drawView() {
     chip.addEventListener('click', () => setView({ show: v.key }));
     return chip;
   }));
+  // Someone who is gone is no longer selected.
+  for (const id of [...selected]) if (!view.people.some((person) => person.id === id)) selected.delete(id);
   filter.set(peopleIn(view.people, { view: view.show, sort: view.sort }).map((person) => ({ row: person, element: personRow(person) })));
+  showBulk();
+}
+
+/** The people the list shows now: the quick view, the sort and the search. */
+function shownPeople() {
+  const ids = new Set([...document.querySelectorAll('#users .select-person')].map((box) => box.dataset.id));
+  return view.people.filter((person) => ids.has(person.id));
+}
+
+/** The bulk bar: the count, and which actions can do anything for the people chosen. */
+function showBulk() {
+  const chosen = view.people.filter((person) => selected.has(person.id));
+  const count = chosen.length;
+  bulkCount.textContent = count === 0 ? 'Tick people to act on several at once.' : `${count} selected`;
+  bulkButtons.disable.disabled = bulkTargets('disable', chosen, me?.id).act.length === 0;
+  bulkButtons.enable.disabled = bulkTargets('enable', chosen, me?.id).act.length === 0;
+  bulkButtons['sign-out'].disabled = bulkTargets('sign-out', chosen, me?.id).act.length === 0;
+  bulkButtons.csv.disabled = false;
+  bulkButtons.clear.disabled = false;
+  bulkButtons.csv.textContent = count === 0 ? 'Download as CSV' : 'Download selected as CSV';
+  bulkButtons.clear.hidden = count === 0;
+  bulkBar.classList.toggle('active', count > 0);
+  const shown = shownPeople();
+  selectAll.checked = shown.length > 0 && shown.every((person) => selected.has(person.id));
+  selectAll.indeterminate = !selectAll.checked && shown.some((person) => selected.has(person.id));
+}
+
+
+/** Runs a bulk action on the people chosen, one request each, then says what happened. */
+async function bulk(action) {
+  const chosen = view.people.filter((person) => selected.has(person.id));
+  const { act, skip } = bulkTargets(action, chosen, me.id);
+  if (act.length === 0) return;
+  const words = BULK_WORDS[action];
+  const names = act.slice(0, 3).map((p) => p.name || p.email).join(', ') + (act.length > 3 ? `, and ${act.length - 3} more` : '');
+  const skipped = skip.length ? ` (${skip.length} left out: ${skip.map((s) => `${s.person.name || s.person.email}, ${s.why}`).join('; ')})` : '';
+  if (!(await confirmDialog(`${words.verb} ${act.length === 1 ? names : `${act.length} people: ${names}`}? ${words.ask}${skipped}`, `${words.verb} ${act.length === 1 ? '1 person' : `${act.length} people`}`))) return;
+  for (const button of Object.values(bulkButtons)) button.disabled = true;
+  const failed = [];
+  for (const person of act) {
+    const result = await api('POST', `/admin/users/${seg(person.id)}/${action}`);
+    if (!result.ok) failed.push(`${person.name || person.email}: ${messageFor(result.error)}`);
+  }
+  selected.clear();
+  await showUsers({ changed: true });
+  const done = act.length - failed.length;
+  showToast(failed.length === 0
+    ? `${done === 1 ? '1 person' : `${done} people`} ${words.done}.`
+    : `${done} ${words.done}; ${failed.length} could not be: ${failed.join('; ')}`, failed.length ? { kind: 'error' } : {});
+}
+
+function downloadCsv(people) {
+  const blob = new Blob([peopleCsv(people)], { type: 'text/csv;charset=utf-8' });
+  const link = h('a', { href: URL.createObjectURL(blob), download: `sharecraft-people-${new Date().toISOString().slice(0, 10)}.csv` });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 /** The round avatar of `person`, in the colour their id gives. */
@@ -148,9 +246,17 @@ function personRow(person) {
     h('li', { role: 'none' }, copy),
   );
   setupMenu(button, menu);
+  const box = h('input', { type: 'checkbox', class: 'select-person', 'data-id': person.id, 'aria-label': `Select ${name}` });
+  box.checked = selected.has(person.id);
+  box.addEventListener('change', () => {
+    if (box.checked) selected.add(person.id);
+    else selected.delete(person.id);
+    showBulk();
+  });
   return h(
     'li',
     { class: person.disabled ? 'person disabled' : 'person' },
+    box,
     avatarOf(person),
     h(
       'span',
