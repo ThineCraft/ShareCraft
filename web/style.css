@@ -2323,3 +2323,20 @@ td.heat{display:table-cell}
 .heat-legend .heat{width:14px;height:14px}
 .heat-legend .legend-refused{margin-inline-start:var(--space-3);background:color-mix(in srgb,var(--line) 55%,transparent)}
 @media (forced-colors:active){.heat{border:1px solid CanvasText}.heat.l3,.heat.l4{background:CanvasText}.heat.refused::after{background:Highlight}}
+/* Admin nav tools and the folded rail (admin iteration 14): the column folds to its icons and
+   remembers it; names stay for screen readers and show as hover titles */
+.admin-nav-tools{display:none}
+@media (min-width:800px){
+ .admin-layout{transition:grid-template-columns var(--dur) var(--ease)}
+ .admin-nav-tools{display:flex;flex-direction:column;gap:2px;margin-top:var(--space-3);padding-top:var(--space-2);border-top:1px solid var(--line)}
+ .admin-nav-tools button{justify-content:flex-start;gap:var(--space-3);min-height:34px;padding:var(--space-1) var(--space-3);color:var(--muted);font-weight:500}
+ .admin-fold-mark{display:inline-flex;justify-content:center;width:20px;font-weight:700}
+ .admin-layout.nav-folded{grid-template-columns:56px minmax(0,1fr)}
+ .nav-folded .admin-title{visibility:hidden;height:0;padding:0}
+ .nav-folded .admin-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+ .nav-folded .admin-link,.nav-folded .admin-nav-tools button{justify-content:center;padding-inline:0}
+ .nav-folded .admin-link{position:relative}
+ .nav-folded .admin-badge{position:absolute;top:3px;right:5px;min-width:0;padding:0 4px;font-size:var(--text-xs);line-height:1.4}
+ .nav-folded .admin-fold .admin-fold-mark{transform:scaleX(-1)}
+}
+@media (prefers-reduced-motion:reduce){.admin-layout{transition:none}}

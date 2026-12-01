@@ -17,6 +17,7 @@ export const SCOPES = Object.freeze([
   { id: 'editor', heading: 'In the editor' },
   { id: 'viewer', heading: 'In the viewer' },
   { id: 'bin', heading: 'In the recycle bin' },
+  { id: 'admin', heading: 'In the Admin centre' },
 ]);
 
 /** Whether `platform` (navigator.platform) is a Mac, iPhone or iPad, where Cmd stands for Ctrl. */
@@ -158,6 +159,11 @@ const SPOKEN = { arrowup: 'Up arrow', arrowdown: 'Down arrow', arrowleft: 'Left 
  * elsewhere Ctrl, Shift and Alt.
  */
 export function keyParts(text, { mac = false } = {}) {
+  // "G P" is a sequence: G, then P.
+  const steps = String(text ?? '').split(' ');
+  if (steps.length > 1 && steps.every(Boolean)) {
+    return steps.flatMap((step, at) => [...(at > 0 ? [{ text: 'then', spoken: 'then', plain: true }] : []), ...keyParts(step, { mac })]);
+  }
   const combo = parseKeys(text);
   const parts = [];
   const sign = (name, word) => parts.push(mac ? { text: MAC_SIGNS[name][0], spoken: MAC_SIGNS[name][1] } : { text: word, spoken: word });
@@ -292,6 +298,7 @@ function el(tag, attributes = {}, ...children) {
 
 /** One key as a `<kbd>`; a sign (⌘, ↑) also says its name to screen readers. */
 function kbd(part) {
+  if (part.plain) return el('span', { class: 'meta' }, ` ${part.text} `);
   if (part.spoken === part.text) return el('kbd', {}, part.text);
   return el('kbd', { title: part.spoken }, el('span', { 'aria-hidden': 'true' }, part.text), el('span', { class: 'visually-hidden' }, part.spoken));
 }

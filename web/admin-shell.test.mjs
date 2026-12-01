@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  shortcutTarget,
   ADMIN_SECTIONS,
   adminSections,
   countText,
@@ -144,4 +145,15 @@ test('navBadges: attention for Overview, held files, waiting requests; none when
   assert.deepEqual(badges.quarantine, { count: 2, tone: 'stop', label: '2 files held' });
   assert.deepEqual(badges.requests, { count: 1, tone: 'warn', label: '1 request waiting' });
   assert.equal(navBadges({}, [{ tone: 'warn' }]).overview.tone, 'warn');
+});
+
+test('shortcutTarget: G then a section letter goes there, once per letter', () => {
+  assert.equal(shortcutTarget('g', 'p'), '/people.html');
+  assert.equal(shortcutTarget('G', 'O'), '/admin.html');
+  assert.equal(shortcutTarget('g', 'g'), '/groups.html');
+  assert.equal(shortcutTarget('x', 'p'), null);
+  assert.equal(shortcutTarget('g', 'z'), null);
+  const letters = ADMIN_SECTIONS.map((section) => section.shortcut);
+  assert.equal(new Set(letters).size, letters.length, 'every section has its own letter');
+  assert.equal(shortcutTarget('g', 'p', ADMIN_SECTIONS.filter((s) => s.key !== 'people')), null);
 });

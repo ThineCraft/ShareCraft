@@ -11,6 +11,7 @@
 
 import { api, h } from './common.js';
 import { setupMenu } from './menu.js';
+import { addShortcut, openShortcutSheet } from './shortcuts.js';
 
 /**
  * Every section, in the order shown. `who`: 'admin' (administrators only), 'brand'
@@ -18,17 +19,17 @@ import { setupMenu } from './menu.js';
  * requests for access on items they manage).
  */
 export const ADMIN_SECTIONS = Object.freeze([
-  { key: 'overview', label: 'Overview', href: '/admin.html', who: 'admin' },
-  { key: 'activity', label: 'Activity log', href: '/activity-log.html', who: 'admin' },
-  { key: 'people', label: 'People', href: '/people.html', who: 'admin' },
-  { key: 'groups', label: 'Groups', href: '/groups.html', who: 'anyone' },
-  { key: 'roles', label: 'Roles', href: '/roles.html', who: 'admin' },
-  { key: 'sites', label: 'Sites', href: '/admin-sites.html', who: 'admin' },
-  { key: 'templates', label: 'Templates', href: '/templates.html', who: 'admin' },
-  { key: 'settings', label: 'Sharing settings', href: '/sharing.html', who: 'admin' },
-  { key: 'brand', label: 'Brand centre', href: '/brand-centre.html', who: 'brand' },
-  { key: 'quarantine', label: 'Quarantine', href: '/quarantine.html', who: 'admin' },
-  { key: 'requests', label: 'Access requests', href: '/requests.html', who: 'anyone' },
+  { key: 'overview', shortcut: 'o', label: 'Overview', href: '/admin.html', who: 'admin' },
+  { key: 'activity', shortcut: 'a', label: 'Activity log', href: '/activity-log.html', who: 'admin' },
+  { key: 'people', shortcut: 'p', label: 'People', href: '/people.html', who: 'admin' },
+  { key: 'groups', shortcut: 'g', label: 'Groups', href: '/groups.html', who: 'anyone' },
+  { key: 'roles', shortcut: 'r', label: 'Roles', href: '/roles.html', who: 'admin' },
+  { key: 'sites', shortcut: 's', label: 'Sites', href: '/admin-sites.html', who: 'admin' },
+  { key: 'templates', shortcut: 't', label: 'Templates', href: '/templates.html', who: 'admin' },
+  { key: 'settings', shortcut: 'h', label: 'Sharing settings', href: '/sharing.html', who: 'admin' },
+  { key: 'brand', shortcut: 'b', label: 'Brand centre', href: '/brand-centre.html', who: 'brand' },
+  { key: 'quarantine', shortcut: 'q', label: 'Quarantine', href: '/quarantine.html', who: 'admin' },
+  { key: 'requests', shortcut: 'i', label: 'Access requests', href: '/requests.html', who: 'anyone' },
 ]);
 
 /**
@@ -124,6 +125,16 @@ export function passwordCheck(password) {
   return { ok: true, text: 'Long enough.' };
 }
 
+/**
+ * Where the keyboard sequence `first` then `second` goes among `sections`: "g" then a section's
+ * shortcut letter gives that section's address; anything else gives null.
+ */
+export function shortcutTarget(first, second, sections = ADMIN_SECTIONS) {
+  if (String(first).toLowerCase() !== 'g') return null;
+  const letter = String(second).toLowerCase();
+  return sections.find((section) => section.shortcut === letter)?.href ?? null;
+}
+
 // ---- wiring (needs a page) ----
 
 const SVG = 'http://www.w3.org/2000/svg';
@@ -172,6 +183,7 @@ export async function mountAdminShell({ me, current, brandManager } = {}) {
     const here = ADMIN_SECTIONS.find((section) => section.key === current);
     const shown = here && !sections.includes(here) ? ADMIN_SECTIONS.filter((s) => s === here || sections.includes(s)) : sections;
     renderNav(nav, shown, current);
+    setupShortcuts(shown);
     return shown;
   };
   if (me?.is_admin) {
@@ -272,9 +284,32 @@ function renderNav(nav, sections, current) {
     const attributes = { href: section.href, class: 'admin-link', 'data-section': section.key };
     if (menu) attributes.role = 'menuitem';
     if (section.key === current) attributes['aria-current'] = 'page';
+    if (!menu) attributes.title = `${section.label} (G then ${section.shortcut.toUpperCase()})`;
     return h('a', attributes, sectionIcon(section.key), h('span', { class: 'admin-label' }, section.label));
   };
   const list = h('ul', { class: 'admin-nav-list' }, ...sections.map((section) => h('li', {}, link(section, false))));
+  // Wide screens: the column can fold down to its icons, and stays as left.
+  const collapsed = readCollapsed();
+  const fold = h('button', { type: 'button', class: 'ghost small admin-fold', 'aria-pressed': String(collapsed), 'aria-label': 'Show icons only' },
+    h('span', { class: 'admin-fold-mark', 'aria-hidden': 'true' }, '«'), h('span', { class: 'admin-label' }, 'Icons only'));
+  const keysButton = h('button', { type: 'button', class: 'ghost small admin-keys' },
+    h('span', { class: 'admin-fold-mark', 'aria-hidden': 'true' }, '?'), h('span', { class: 'admin-label' }, 'Keyboard shortcuts'));
+  keysButton.addEventListener('click', () => openShortcutSheet());
+  const applyFold = (on) => {
+    nav.closest('.admin-layout')?.classList.toggle('nav-folded', on);
+    fold.setAttribute('aria-pressed', String(on));
+  };
+  applyFold(collapsed);
+  fold.addEventListener('click', () => {
+    const on = fold.getAttribute('aria-pressed') !== 'true';
+    applyFold(on);
+    try {
+      localStorage.setItem(FOLD_KEY, on ? '1' : '');
+    } catch {
+      // not kept; it still folds for this page
+    }
+  });
+  const tools = h('div', { class: 'admin-nav-tools' }, fold, keysButton);
 
   // Narrow screens: one button naming the current section, opening the same links as a menu.
   const here = sections.find((section) => section.key === current);
@@ -292,10 +327,45 @@ function renderNav(nav, sections, current) {
     ...sections.map((section) => h('li', { role: 'none' }, link(section, true))),
   );
   const wrap = h('div', { class: 'menu-wrap admin-section-wrap' }, button, menu);
-  nav.replaceChildren(title, list, wrap);
+  nav.replaceChildren(title, list, tools, wrap);
   setupMenu(button, menu);
 }
 
+const FOLD_KEY = 'sharecraft.admin.folded';
+
+function readCollapsed() {
+  try {
+    return localStorage.getItem(FOLD_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** Keyboard: "g" then a section's letter goes there (listed on the "?" sheet). Set up once a page. */
+let shortcutsSections = null;
+function setupShortcuts(sections) {
+  const first = shortcutsSections === null;
+  shortcutsSections = sections;
+  if (!first || typeof document === 'undefined') return;
+  // The key pressed before this one, and when: "g" opens a 1.5-second window for the letter.
+  const last = { key: '', at: 0, previous: '', previousAt: 0 };
+  document.addEventListener('keydown', (event) => {
+    Object.assign(last, { previous: last.key, previousAt: last.at, key: String(event.key).toLowerCase(), at: Date.now() });
+  }, true);
+  for (const section of ADMIN_SECTIONS) {
+    addShortcut({
+      keys: [section.shortcut],
+      display: [`G ${section.shortcut.toUpperCase()}`],
+      label: `Go to ${section.label}`,
+      scope: 'admin',
+      shown: () => shortcutsSections.includes(section),
+      when: () => shortcutsSections.includes(section) && shortcutTarget(last.previous, section.shortcut, shortcutsSections) !== null && last.at - last.previousAt < 1500,
+      run: () => {
+        location.assign(section.href);
+      },
+    });
+  }
+}
 /**
  * A search-as-you-type header for a list: a labelled search field and a count ("2 of 5 groups"),
  * and an empty state after `list` (`empty` when there are none at all; "No groups match …" with

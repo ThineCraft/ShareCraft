@@ -228,3 +228,12 @@ test('the library page has its keyboard hints and live region, and the sheet is 
     assert.doesNotMatch(script, /addEventListener\('keydown', \(event\) => \{\s*(?:if \(!isUndoKey|const what = clipboardKey|if \(paletteShortcut|if \(!enabled\(\))/, file);
   }
 });
+
+test('keyParts shows a sequence with "then" between its keys', () => {
+  assert.deepEqual(keyParts('G P'), [
+    { text: 'G', spoken: 'G' },
+    { text: 'then', spoken: 'then', plain: true },
+    { text: 'P', spoken: 'P' },
+  ]);
+  assert.deepEqual(keyParts(' '), [{ text: 'Space', spoken: 'Space' }]);
+});
