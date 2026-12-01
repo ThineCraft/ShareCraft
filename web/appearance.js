@@ -131,6 +131,27 @@
     });
   }
 
+  // The side this page comes in from (flee.js keeps it for one change of page): read here, in
+  // the head, because 'pagereveal' comes before the page's modules run. Motion Off drops the
+  // crossfade altogether.
+  var direction = null;
+  try {
+    direction = globalThis.sessionStorage.getItem('sharecraft-direction');
+    globalThis.sessionStorage.removeItem('sharecraft-direction');
+  } catch (e) {
+    direction = null;
+  }
+  if (globalThis.addEventListener) {
+    globalThis.addEventListener('pagereveal', function (event) {
+      var transition = event.viewTransition;
+      if (!transition) return;
+      transition.ready.catch(function () {});
+      transition.finished.catch(function () {});
+      if (motionNow() === 'off') transition.skipTransition();
+      else if (direction && transition.types) transition.types.add(direction);
+    });
+  }
+
   globalThis.sharecraftMotion = { KEY: MOTION_KEY, CHOICES: MOTIONS.slice(), get: motionNow, set: setMotion };
 
   globalThis.sharecraftAppearance = {

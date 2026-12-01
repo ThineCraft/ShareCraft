@@ -75,6 +75,37 @@ export function leavesForPage(event, link, here) {
   return true;
 }
 
+/** How deep each page sits: the start page, a site, what is in a site, a file. */
+export const PAGE_DEPTH = Object.freeze({
+  '/': 0,
+  '/index.html': 0,
+  '/site.html': 1,
+  '/library.html': 2,
+  '/explorer.html': 2,
+  '/bin.html': 2,
+  '/access.html': 2,
+  '/site-settings.html': 2,
+  '/site-look.html': 2,
+  '/library-settings.html': 3,
+  '/file.html': 3,
+  '/doc.html': 3,
+});
+
+/**
+ * Which way a change of page goes, for the new page to come in from that side: 'deeper' (from
+ * the right), 'up' (from the left) or 'across' (rising). A breadcrumb or the wordmark always
+ * goes up; otherwise the pages' depths decide, and pages of no known depth go across.
+ */
+export function directionOf(fromPath, toPath, { up = false } = {}) {
+  if (up) return 'up';
+  const from = PAGE_DEPTH[fromPath];
+  const to = PAGE_DEPTH[toPath];
+  if (from === undefined || to === undefined || from === to) return 'across';
+  return to > from ? 'deeper' : 'up';
+}
+
+const DIRECTION_KEY = 'sharecraft-direction';
+
 // ---- on a page ----
 
 const browser = typeof document !== 'undefined' && typeof window !== 'undefined';
@@ -255,6 +286,12 @@ function install() {
     leaving = true;
     const target = link.href;
     const picked = link.closest('.site-card,.library-card,.stat-tile,tbody tr,li.card') ?? link;
+    try {
+      const up = Boolean(link.closest('.crumbs,.wordmark,[rel=up]'));
+      sessionStorage.setItem(DIRECTION_KEY, directionOf(location.pathname, new URL(target).pathname, { up }));
+    } catch {
+      // no direction: the new page rises in
+    }
     const go = () => location.assign(target);
     leave(picked).then(go, go);
     // The page stays (the navigation was refused, or answered with a download): bring it back.

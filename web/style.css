@@ -2583,3 +2583,14 @@ td.heat{display:table-cell}
 .sparks i:nth-child(3n){background:var(--ok)}
 .sparks i:nth-child(3n+1){background:var(--warn-ink)}
 @media (forced-colors:active){.skills-ring{background:CanvasText}.skill.learned .skill-tick{background:Highlight;border-color:Highlight}}
+/* the side a new page comes in from (flee.js): deeper from the right, up from the left */
+@keyframes vt-from-right{from{opacity:0;transform:translateX(56px)}}
+@keyframes vt-from-left{from{opacity:0;transform:translateX(-56px)}}
+@keyframes vt-to-left{to{opacity:0;transform:translateX(-24px)}}
+@keyframes vt-to-right{to{opacity:0;transform:translateX(24px)}}
+@media (prefers-reduced-motion:no-preference){
+ html:active-view-transition-type(deeper):not([data-motion=calm])::view-transition-new(root){animation-name:vt-from-right}
+ html:active-view-transition-type(deeper):not([data-motion=calm])::view-transition-old(root){animation-name:vt-to-left}
+ html:active-view-transition-type(up):not([data-motion=calm])::view-transition-new(root){animation-name:vt-from-left}
+ html:active-view-transition-type(up):not([data-motion=calm])::view-transition-old(root){animation-name:vt-to-right}
+}

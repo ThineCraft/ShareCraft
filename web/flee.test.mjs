@@ -46,3 +46,13 @@ test('only plain clicks on links to other pages of this site scatter the page', 
   assert.equal(leavesForPage(click(), link('mailto:a@b.c'), here), false);
   assert.equal(leavesForPage(click(), null, here), false);
 });
+
+test('a new page comes in from the side its depth says', async () => {
+  const { directionOf } = await import('./flee.js');
+  assert.equal(directionOf('/', '/site.html'), 'deeper');
+  assert.equal(directionOf('/site.html', '/library.html'), 'deeper');
+  assert.equal(directionOf('/file.html', '/library.html'), 'up');
+  assert.equal(directionOf('/library.html', '/library.html'), 'across');
+  assert.equal(directionOf('/library.html', '/library.html', { up: true }), 'up');
+  assert.equal(directionOf('/', '/admin.html'), 'across');
+});
