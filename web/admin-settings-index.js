@@ -1,0 +1,52 @@
+// Every setting and admin task an administrator may look for, with where it lives: the command
+// palette (Ctrl K, "Search or jump to…") finds them by their name or by the words people use
+// for them ("password", "virus", "SharePoint"), and opens the page at that very setting, which is
+// then marked for a moment. Pure data and one pure function, tested.
+
+/** `{ key, label, section, href, keywords }`, administrators only. */
+export const ADMIN_SETTINGS = Object.freeze([
+  { key: 'anyone-links', label: 'Links for anyone', section: 'Sharing settings', href: '/sharing.html#anyone-links', keywords: 'public anonymous share link guests external' },
+  { key: 'max-days', label: 'Longest a link for anyone may last', section: 'Sharing settings', href: '/sharing.html#max-days', keywords: 'expiry expire days link lifetime' },
+  { key: 'regional', label: 'Default language and time zone', section: 'Sharing settings', href: '/sharing.html#regional', keywords: 'locale region timezone clock date format' },
+  { key: 'blocked', label: 'Blocked file types', section: 'File safety', href: '/sharing.html#files', keywords: 'exe extensions forbidden uploads dangerous' },
+  { key: 'scanner', label: 'Malware scanner', section: 'File safety', href: '/sharing.html#scanner', keywords: 'virus antivirus icap scan av threats' },
+  { key: 'scan-existing', label: 'Scan existing files', section: 'File safety', href: '/sharing.html#scan-existing', keywords: 'scan old files rescan unscanned' },
+  { key: 's3', label: 'S3 storage', section: 'Connected storage', href: '/sharing.html#s3', keywords: 'amazon minio bucket object storage endpoint' },
+  { key: 'shares', label: 'File shares', section: 'Connected storage', href: '/sharing.html#shares', keywords: 'smb unc network folder windows server nas' },
+  { key: 'logins', label: 'Logins for file servers', section: 'Connected storage', href: '/sharing.html#logins-heading', keywords: 'smb credentials password username share account' },
+  { key: 'm365', label: 'Microsoft 365 and SharePoint', section: 'Connected storage', href: '/sharing.html#m365', keywords: 'sharepoint office onedrive microsoft graph tenant entra azure' },
+  { key: 'global-nav', label: 'Global navigation', section: 'Sharing settings', href: '/sharing.html#global', keywords: 'menu top bar links header navigation' },
+  { key: 'add-person', label: 'Add a person', section: 'People', href: '/people.html', keywords: 'new user account invite create' },
+  { key: 'disabled-people', label: 'Disabled accounts', section: 'People', href: '/people.html?show=disabled', keywords: 'blocked suspended users' },
+  { key: 'never-signed-in', label: 'People who never signed in', section: 'People', href: '/people.html?show=never', keywords: 'unused accounts inactive' },
+  { key: 'inactive-people', label: 'Inactive people', section: 'People', href: '/people.html?show=inactive', keywords: 'stale dormant accounts unused' },
+  { key: 'administrators', label: 'Administrators', section: 'People', href: '/people.html?show=admins', keywords: 'admins roles privileged' },
+  { key: 'reset-password', label: 'Set a new password for someone', section: 'People', href: '/people.html', keywords: 'reset forgot password locked out recovery' },
+  { key: 'sign-ins', label: 'Sign-in history', section: 'Activity log', href: '/activity-log.html?filter=sign_in', keywords: 'login logon failed attempts lockout security' },
+  { key: 'audit', label: 'Who changed what', section: 'Activity log', href: '/activity-log.html', keywords: 'audit history events log changes' },
+  { key: 'groups', label: 'Groups', section: 'Groups', href: '/groups.html', keywords: 'teams members' },
+  { key: 'roles', label: 'Roles and permissions', section: 'Roles', href: '/roles.html', keywords: 'permission levels access rights' },
+  { key: 'sites', label: 'All sites', section: 'Sites', href: '/admin-sites.html', keywords: 'archive delete restore quota storage' },
+  { key: 'templates', label: 'Site templates', section: 'Templates', href: '/templates.html', keywords: 'import package template' },
+  { key: 'brand', label: 'Brand centre', section: 'Brand centre', href: '/brand-centre.html', keywords: 'theme colours colors logo fonts' },
+  { key: 'quarantine', label: 'Quarantine', section: 'Quarantine', href: '/quarantine.html', keywords: 'infected threats virus held release' },
+  { key: 'requests', label: 'Requests for access', section: 'Access requests', href: '/requests.html', keywords: 'approve decline permission ask' },
+]);
+
+/** The palette group of these, shown only while something is typed. */
+export function settingsGroup() {
+  return {
+    id: 'settings',
+    heading: 'Admin centre',
+    limit: 6,
+    searchOnly: true,
+    items: ADMIN_SETTINGS.map((setting) => ({
+      key: `setting:${setting.key}`,
+      kind: 'action',
+      label: setting.label,
+      detail: setting.section,
+      href: setting.href,
+      keywords: `${setting.keywords} ${setting.section}`,
+    })),
+  };
+}

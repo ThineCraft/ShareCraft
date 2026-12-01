@@ -9,6 +9,7 @@
 // the life of the page.
 
 import { api, can, h, kindLabel, messageFor, pageFor, seg, siteMark } from './common.js';
+import { settingsGroup } from './admin-settings-index.js';
 import { fileIcon, fileKind } from './files.js';
 import { addShortcut, isTextField, openShortcutSheet, setupShortcutSheet } from './shortcuts.js';
 import { readRecent } from './start.js';
@@ -99,6 +100,7 @@ export function rankResults(groups, query) {
   const searching = String(query ?? '').trim() !== '';
   const ranked = [];
   for (const group of groups) {
+    if (group.searchOnly && !searching) continue;
     const limit = group.limit ?? 8;
     let items = group.items.map((item, order) => {
       if (!searching) return { ...item, score: 0, positions: [], order };
@@ -189,6 +191,8 @@ export function paletteGroups({ me = {}, recent = [], sites = [], libraries = []
       })),
     },
     { id: 'actions', heading: 'Actions', limit: 8, items: actions },
+    // Administrators find every setting and admin task by name, but only once they type.
+    ...(me.is_admin ? [settingsGroup()] : []),
   ];
 }
 

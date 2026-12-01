@@ -11,6 +11,7 @@ import {
   paletteShortcut,
   rankResults,
 } from './palette.js';
+import { ADMIN_SETTINGS } from './admin-settings-index.js';
 
 const SITE = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
@@ -184,4 +185,18 @@ test('countText', () => {
   assert.equal(countText(0), 'No results.');
   assert.equal(countText(1), '1 result.');
   assert.equal(countText(4, true), '4 results so far. Still loading sites and libraries.');
+});
+
+test('administrators find settings by name or by the words people use, only once they type', () => {
+  const groups = paletteGroups({ me: { is_admin: true } });
+  assert.deepEqual(rankResults(groups, '').map((g) => g.id).includes('settings'), false);
+  const virus = rankResults(groups, 'virus').find((g) => g.id === 'settings');
+  assert.equal(virus.items[0].label, 'Malware scanner');
+  assert.equal(virus.items[0].href, '/sharing.html#scanner');
+  const sharepoint = rankResults(groups, 'sharepoint').find((g) => g.id === 'settings');
+  assert.equal(sharepoint.items[0].detail, 'Connected storage');
+  // Not offered to others.
+  assert.equal(rankResults(paletteGroups({ me: { is_admin: false } }), 'virus').some((g) => g.id === 'settings'), false);
+  for (const setting of ADMIN_SETTINGS) assert.match(setting.href, /^\/[a-z-]+\.html([?#].+)?$/, setting.key);
+  assert.equal(new Set(ADMIN_SETTINGS.map((s) => s.key)).size, ADMIN_SETTINGS.length);
 });

@@ -202,7 +202,23 @@ function selectTab(name) {
 function applyHash(scroll = false) {
   const { tab, element } = hashTarget();
   selectTab(tab);
-  if (scroll && element && !element.hidden) element.scrollIntoView?.({ block: 'start' });
+  if (scroll && element && !element.hidden) {
+    element.scrollIntoView?.({ block: 'start' });
+    markArrival(element);
+  }
+}
+
+/**
+ * Marks for a moment what the address led to (a setting found in the palette, a link from the
+ * Overview), so the eye lands on it: its field, check box or section glows once.
+ */
+function markArrival(element) {
+  const target = element.closest('.field, label.check, section') ?? element;
+  target.classList.remove('arrived');
+  void target.offsetWidth; // restart the animation when the same setting is asked for again
+  target.classList.add('arrived');
+  // A timer, not animationend: with reduced motion there is no animation, only an outline.
+  setTimeout(() => target.classList.remove('arrived'), 2000);
 }
 
 function chooseTab(name) {

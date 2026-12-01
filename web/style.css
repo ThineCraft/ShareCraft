@@ -2248,4 +2248,8 @@ dialog.side-sheet[open]{animation:sheet-in var(--dur) var(--ease)}
    files held in Quarantine, requests waiting */
 .admin-badge{margin-inline-start:auto;min-width:1.6em;padding:0 6px;border-radius:var(--radius-pill);font-size:var(--text-xs);font-weight:700;line-height:1.6;text-align:center;font-variant-numeric:tabular-nums;background:var(--warn-bg);color:var(--warn-ink)}
 .admin-badge.stop{background:var(--stop-bg);color:var(--stop-ink)}
-@media (forced-colors:active){.admin-badge{border:1px solid CanvasText}}
+@media (forced-colors:active){.admin-badge{border:1px solid CanvasText}}/* What the address led to glows once (admin iteration 8): a setting opened from the palette */
+@keyframes arrived{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 0%,transparent)}25%{box-shadow:0 0 0 6px color-mix(in srgb,var(--accent) 35%,transparent);background-color:var(--soft)}100%{box-shadow:0 0 0 0 transparent}}
+.arrived{border-radius:var(--radius-md);animation:arrived 1.6s var(--ease)}
+@media (prefers-reduced-motion:reduce){.arrived{animation:none;outline:2px solid var(--accent-ink);outline-offset:4px}}
+@media (forced-colors:active){.arrived{animation:none;outline:2px solid Highlight;outline-offset:4px}}
