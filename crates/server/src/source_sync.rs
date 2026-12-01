@@ -60,6 +60,7 @@ use crate::blobs::Held;
 use crate::file_room::SaveReply;
 use crate::github::{GithubError, Head, RepoRef, TarLimits, for_each_in_tarball, git_blob_id};
 use crate::graph_source::GraphSource;
+use crate::library_events::LibraryEvent;
 use crate::s3_source::S3Source;
 use crate::secrets::{Secret, SecretError};
 use crate::share::ShareSource;
@@ -1329,6 +1330,43 @@ impl Drop for RunningGuard {
     }
 }
 
+/// Tells a library's watchers about a sync (D140): an update is under way when it is made, a
+/// change once it is dropped having applied one, and the update has ended once it is dropped,
+/// whatever the outcome (an error, or a task cut short, included).
+struct SyncEvents<'a> {
+    state: &'a AppState,
+    library: NodeId,
+    applied: bool,
+}
+
+impl<'a> SyncEvents<'a> {
+    fn start(state: &'a AppState, library: NodeId) -> Self {
+        state
+            .library_events()
+            .notify(library, LibraryEvent::Updating(true));
+        Self {
+            state,
+            library,
+            applied: false,
+        }
+    }
+
+    /// Notes that the sync applied a listing, which is told before the update ends.
+    fn applied(&mut self, applied: bool) {
+        self.applied = applied;
+    }
+}
+
+impl Drop for SyncEvents<'_> {
+    fn drop(&mut self) {
+        let events = self.state.library_events();
+        if self.applied {
+            events.notify(self.library, LibraryEvent::Changed);
+        }
+        events.notify(self.library, LibraryEvent::Updating(false));
+    }
+}
+
 /// A worker start after its per-library advisory lock has been considered.
 enum WorkerStart {
     Started(Box<StartedSync>),
@@ -1414,8 +1452,10 @@ async fn sync_one(state: &AppState, library: NodeId, now: OffsetDateTime) -> boo
                 status,
                 generation,
             } = *started;
+            let mut events = SyncEvents::start(state, library);
             let outcome = run_kind(state, &config, &status, now, generation).await;
             let finished = finish(state, &config, status, now, queued, outcome, generation).await;
+            events.applied(matches!(finished, Ok(Some(_))));
             drop(source_lock);
             finished
         }
@@ -1553,8 +1593,9 @@ pub async fn sync_once(
     {
         return Ok(None);
     }
+    let mut events = SyncEvents::start(state, library);
     let outcome = run_kind(state, &config, &status, now, generation).await;
-    finish(
+    let finished = finish(
         state,
         &config,
         status,
@@ -1563,7 +1604,9 @@ pub async fn sync_once(
         outcome,
         generation,
     )
-    .await
+    .await;
+    events.applied(matches!(finished, Ok(Some(_))));
+    finished
 }
 
 /// Runs a sync of the library `config` connects, with the source of its kind.

@@ -1061,15 +1061,27 @@ pub(crate) async fn finish(
         progress.hashed = Some((session.size, hasher));
         follow_site(&state, &session).await?;
 
-        match session.target {
+        let (answer, node) = match session.target {
             UploadTarget::NewFile { parent } => {
                 let choice = choice.or(session.on_conflict);
-                finish_new_file(&state, &user, &session, parent, blob, choice, external).await
+                (
+                    finish_new_file(&state, &user, &session, parent, blob, choice, external).await,
+                    parent,
+                )
             }
-            UploadTarget::NewVersion { doc } => {
-                finish_new_version(&state, &user, &session, doc, blob, external).await
-            }
+            UploadTarget::NewVersion { doc } => (
+                finish_new_version(&state, &user, &session, doc, blob, external).await,
+                doc.into(),
+            ),
+        };
+        // The path of this route names the upload, not a node: the library is told here.
+        if answer
+            .as_ref()
+            .is_ok_and(|response| response.status().is_success())
+        {
+            state.library_events().announce(state.db(), vec![node]);
         }
+        answer
     })
     .await
 }

@@ -8,15 +8,24 @@
     clippy::indexing_slicing
 )]
 
+#[path = "../../../xtask/src/fake_graph.rs"]
+#[allow(dead_code)]
+mod fake_graph;
+
 mod common;
 
 use std::time::{Duration, Instant};
 
-use collab_core::ids::NodeId;
-use common::{Site, TestServer, TestUser, spawn_server};
+use collab_core::ids::{NodeId, Seq};
+use common::{Site, TestClient, TestServer, TestUser, new_doc, spawn_server, spawn_server_config};
+use fake_graph::{Config, FakeGraph};
+use records::{Editor, NewGraphState, NewSource, SourceKind, SourceMode, SourceState};
 use reqwest::{Method, StatusCode};
+use revisions::BlobRef;
 use serde_json::{Value, json};
+use server::graph::GraphBases;
 use server::library_events::LibraryEvent;
+use uuid::Uuid;
 
 /// One thing the stream sent, or how it stopped.
 #[derive(Debug, PartialEq)]
@@ -320,4 +329,374 @@ async fn stream_counts_as_a_watcher() {
     wait_for_watchers(&server, library, 1, Duration::from_secs(2)).await;
     drop(stream);
     wait_for_watchers(&server, library, 0, Duration::from_secs(1)).await;
+}
+
+// ---- Where events come from (D140) ----
+
+/// Calls `method` on `path` as `user` with an optional body.
+async fn send(
+    server: &TestServer,
+    user: &TestUser,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = server.http(Some(user)).request(method, server.url(path));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+/// Makes a folder `name` in `parent` as `user`; its id.
+async fn make_folder(server: &TestServer, user: &TestUser, parent: NodeId, name: &str) -> NodeId {
+    let (status, body) = send(
+        server,
+        user,
+        Method::POST,
+        &format!("/api/nodes/{}/children", parent.0),
+        Some(json!({ "kind": "folder", "name": name })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    NodeId(body["id"].as_str().unwrap().parse().unwrap())
+}
+
+/// Opens a stream on `library` as `viewer` and waits until it is counted.
+async fn watch(server: &TestServer, viewer: &TestUser, library: NodeId) -> Stream {
+    let stream = Stream::open(server, Some(viewer), library).await;
+    wait_for_watchers(server, library, 1, Duration::from_secs(2)).await;
+    stream
+}
+
+#[tokio::test]
+async fn renaming_a_file_sends_changed() {
+    let (server, library, admin, viewer) = setup().await;
+    let folder = make_folder(&server, &admin, library, "Plans").await;
+    let mut stream = watch(&server, &viewer, library).await;
+    let (status, body) = send(
+        &server,
+        &admin,
+        Method::PATCH,
+        &format!("/api/nodes/{}", folder.0),
+        Some(json!({ "name": "Plans 2027" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (seen, _) = stream.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(seen, vec![changed_text(library)]);
+}
+
+#[tokio::test]
+async fn deleting_a_folder_sends_changed() {
+    let (server, library, admin, viewer) = setup().await;
+    let folder = make_folder(&server, &admin, library, "Old").await;
+    let mut stream = watch(&server, &viewer, library).await;
+    let (status, body) = send(
+        &server,
+        &admin,
+        Method::DELETE,
+        &format!("/api/nodes/{}", folder.0),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (seen, _) = stream.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(seen, vec![changed_text(library)]);
+}
+
+#[tokio::test]
+async fn uploading_a_file_sends_changed() {
+    let (server, library, admin, viewer) = setup().await;
+    let content = b"some bytes to upload".to_vec();
+    let (status, started) = send(
+        &server,
+        &admin,
+        Method::POST,
+        "/api/uploads",
+        Some(json!({
+            "parent": library.0.to_string(),
+            "name": "notes.bin",
+            "size": content.len(),
+            "sha256": BlobRef::of(&content).hex(),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["id"].as_str().unwrap().to_owned();
+    let response = server
+        .http(Some(&admin))
+        .put(server.url(&format!("/api/uploads/{id}")))
+        .header(
+            reqwest::header::CONTENT_RANGE,
+            format!("bytes 0-{}/{}", content.len() - 1, content.len()),
+        )
+        .body(content)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let mut stream = watch(&server, &viewer, library).await;
+    let (status, body) = send(
+        &server,
+        &admin,
+        Method::POST,
+        &format!("/api/uploads/{id}/finish"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (seen, _) = stream.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(seen, vec![changed_text(library)]);
+}
+
+#[tokio::test]
+async fn a_plain_upload_sends_changed() {
+    let (server, library, admin, viewer) = setup().await;
+    let mut stream = watch(&server, &viewer, library).await;
+    let response = server
+        .http(Some(&admin))
+        .post(server.url(&format!(
+            "/api/docs/upload?parent={}&name=plain.bin",
+            library.0
+        )))
+        .body(b"plain bytes".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let (seen, _) = stream.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(seen, vec![changed_text(library)]);
+}
+
+#[tokio::test]
+async fn a_saved_edit_sends_changed() {
+    let (server, library, admin, viewer) = setup().await;
+    let doc = new_doc();
+    server
+        .create_document(doc, "note.txt", Editor::Text, &admin)
+        .await;
+    let mut stream = watch(&server, &viewer, library).await;
+    // The edit travels over a WebSocket room, not an HTTP write: only the room's save tells.
+    let mut editor = TestClient::connect_as(&server, doc, &admin).await;
+    editor.type_at(0, "hello").await;
+    editor
+        .pump_until(|c| c.pending() == 0 && c.seq() == Seq(1))
+        .await;
+    editor.wait_saved(Seq(1)).await;
+    let (seen, _) = stream.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(seen, vec![changed_text(library)]);
+}
+
+#[tokio::test]
+async fn a_change_in_another_library_sends_nothing() {
+    let (server, library, admin, viewer) = setup().await;
+    let (status, site) = send(
+        &server,
+        &admin,
+        Method::POST,
+        "/api/sites",
+        Some(json!({ "name": "Elsewhere" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let (_, page) = send(
+        &server,
+        &admin,
+        Method::GET,
+        &format!("/api/nodes/{}/children", site["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    let other = NodeId(page["items"][0]["id"].as_str().unwrap().parse().unwrap());
+    assert_ne!(other, library);
+    let mut stream = watch(&server, &viewer, library).await;
+    make_folder(&server, &admin, other, "Away").await;
+    let (seen, _) = stream.events_for(Duration::from_millis(1200)).await;
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_refused_change_sends_nothing() {
+    let (server, library, admin, viewer) = setup().await;
+    let folder = make_folder(&server, &admin, library, "Plans").await;
+    let mut stream = watch(&server, &viewer, library).await;
+    let (status, _) = send(
+        &server,
+        &viewer,
+        Method::PATCH,
+        &format!("/api/nodes/{}", folder.0),
+        Some(json!({ "name": "Mine now" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (seen, _) = stream.events_for(Duration::from_millis(1200)).await;
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+/// A server with the fake Graph, a synced SharePoint library and a viewer of it.
+struct Graph {
+    server: TestServer,
+    fake: FakeGraph,
+    admin: TestUser,
+    viewer: TestUser,
+    library: NodeId,
+    drive: String,
+    root: String,
+}
+
+impl Graph {
+    async fn open() -> Graph {
+        let fake = FakeGraph::start(Config::default()).unwrap();
+        let bases = GraphBases::loopback(&fake.graph_base(), &fake.graph_base()).unwrap();
+        let server = spawn_server_config(|config| {
+            config.graph_test_bases = Some(bases);
+        })
+        .await;
+        let admin = server.admin("Ada Admin").await;
+        let viewer = server.user("Vic Viewer").await;
+        let library = Site::library(&server).await;
+        grant(&server, &admin, library, &viewer).await;
+        let drive = fake.add_drive("team", "Documents").unwrap();
+        let root = fake.root_id(&drive).unwrap();
+
+        let tenant = Uuid::new_v4();
+        let config = fake.config();
+        let (status, answer) = send(
+            &server,
+            &admin,
+            Method::PUT,
+            &format!("/api/settings/microsoft365/tenants/{tenant}"),
+            Some(json!({
+                "name": "Fake Org",
+                "address": "fake.sharepoint.com",
+                "client_id": config.client_id,
+                "client_secret": config.secret,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (status, answer) = send(
+            &server,
+            &admin,
+            Method::POST,
+            "/api/settings/microsoft365/libraries",
+            Some(json!({
+                "tenant": tenant,
+                "address": "https://fake.sharepoint.com/sites/team/Documents",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let approval: Uuid = answer["id"].as_str().unwrap().parse().unwrap();
+        server
+            .records_db()
+            .connect_graph_source(
+                &NewSource {
+                    library,
+                    kind: SourceKind::SharePoint,
+                    owner: String::new(),
+                    repo: String::new(),
+                    branch: String::new(),
+                    folder: String::new(),
+                    location: None,
+                    mode: SourceMode::ReadOnly,
+                    token: None,
+                    poll_seconds: 120,
+                    connected_by: admin.id,
+                },
+                &NewGraphState {
+                    approval,
+                    folder_id: None,
+                    show_restricted: false,
+                },
+            )
+            .await
+            .unwrap();
+        let graph = Graph {
+            server,
+            fake,
+            admin,
+            viewer,
+            library,
+            drive,
+            root,
+        };
+        // The first sync, asked for and waited out, so what follows is a change after it.
+        graph.update_now().await;
+        graph.wait_synced().await;
+        graph
+    }
+
+    /// `POST /api/libraries/{id}/source/sync`, "Update now".
+    async fn update_now(&self) {
+        let (status, body) = send(
+            &self.server,
+            &self.admin,
+            Method::POST,
+            &format!("/api/libraries/{}/source/sync", self.library.0),
+            None,
+        )
+        .await;
+        assert!(status.is_success(), "{status} {body}");
+    }
+
+    async fn wait_synced(&self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = self
+                .server
+                .records_db()
+                .source_of(self.library)
+                .await
+                .unwrap()
+                .unwrap()
+                .1;
+            if status.state == SourceState::Ok && status.last_checked_at.is_some() {
+                return;
+            }
+            assert!(Instant::now() < end, "the library did not sync");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_sync_that_applies_changes_sends_updating_then_changed() {
+    let graph = Graph::open().await;
+    let mut stream = watch(&graph.server, &graph.viewer, graph.library).await;
+    graph
+        .fake
+        .add_file(&graph.drive, &graph.root, "new.txt", b"fresh")
+        .unwrap();
+    graph.update_now().await;
+    let (seen, _) = stream.events_for(Duration::from_secs(4)).await;
+    let id = graph.library.0;
+    assert_eq!(
+        seen,
+        vec![
+            format!("event: updating\ndata: {{\"library\":\"{id}\",\"on\":true}}"),
+            changed_text(graph.library),
+            format!("event: updating\ndata: {{\"library\":\"{id}\",\"on\":false}}"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_quiet_update_now_sends_updating_on_and_off_only() {
+    let graph = Graph::open().await;
+    let mut stream = watch(&graph.server, &graph.viewer, graph.library).await;
+    graph.update_now().await;
+    let (seen, _) = stream.events_for(Duration::from_secs(4)).await;
+    let id = graph.library.0;
+    assert_eq!(
+        seen,
+        vec![
+            format!("event: updating\ndata: {{\"library\":\"{id}\",\"on\":true}}"),
+            format!("event: updating\ndata: {{\"library\":\"{id}\",\"on\":false}}"),
+        ]
+    );
 }

@@ -7,9 +7,17 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use axum::extract::{Request, State};
+use axum::http::{Method, Uri};
+use axum::middleware::Next;
+use axum::response::Response;
 use collab_core::ids::NodeId;
+use records::Db;
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::AppState;
 
 /// How many events a watch may fall behind before it reads [`LibraryEvent::Changed`].
 const CAPACITY: usize = 16;
@@ -80,6 +88,32 @@ impl LibraryEvents {
             .map_or(0, |channel| channel.watchers)
     }
 
+    /// Tells the watchers of the library that holds the first of `nodes` that has one (a node
+    /// may be the library itself) that something changed. The lookup runs on its own task, so
+    /// the caller is never held up; nothing is looked up while nobody watches any library.
+    pub fn announce(&self, db: &Db, nodes: Vec<NodeId>) {
+        if nodes.is_empty() || lock(&self.inner).channels.is_empty() {
+            return;
+        }
+        let hub = self.clone();
+        let db = db.clone();
+        tokio::spawn(async move {
+            for node in nodes {
+                match db.library_of(node).await {
+                    Ok(Some(library)) => {
+                        hub.notify(library, LibraryEvent::Changed);
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("sharecraft-server: cannot place a change in a library: {error}");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
     /// The libraries with at least one watch.
     #[must_use]
     pub fn watched(&self) -> Vec<NodeId> {
@@ -96,6 +130,49 @@ impl LibraryEvents {
     pub fn last_peek(&self, library: NodeId) -> Option<OffsetDateTime> {
         lock(&self.inner).peeks.get(&library).copied()
     }
+}
+
+/// The ids a request names in its path, then in its query, in order (a document or folder is
+/// named by its id, and an upload by `parent=`).
+fn ids_named(uri: &Uri) -> Vec<NodeId> {
+    let in_path = uri
+        .path()
+        .split('/')
+        .filter_map(|part| Uuid::parse_str(part).ok());
+    let in_query = uri
+        .query()
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter_map(|pair| {
+            pair.split_once('=')
+                .and_then(|(_, v)| Uuid::parse_str(v).ok())
+        });
+    in_path.chain(in_query).map(NodeId).collect()
+}
+
+/// Middleware of `/api`: after a `2xx` answer to a `POST`, `PUT`, `PATCH` or `DELETE`, tells
+/// the watchers of the library the request named that it changed (D140). The answer is never
+/// held up. Asking for an update only starts a sync, which tells its own story, so it says
+/// nothing here; a request naming no node of a library says nothing.
+pub(crate) async fn announce_changes(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let changes = matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) && !request.uri().path().ends_with("/source/sync");
+    let named = if changes {
+        ids_named(request.uri())
+    } else {
+        Vec::new()
+    };
+    let response = next.run(request).await;
+    if response.status().is_success() {
+        state.library_events().announce(state.db(), named);
+    }
+    response
 }
 
 /// One watcher of a library's events; dropping it un-counts the watcher.

@@ -228,6 +228,7 @@ impl AppState {
                 secret_provider::SecretProvider::new(settings).map_err(std::io::Error::other)?;
             secret_store = secret_store.with_provider(provider);
         }
+        let library_events = library_events::LibraryEvents::default();
         Ok(Self {
             shared: Arc::new(Shared {
                 config,
@@ -237,7 +238,7 @@ impl AppState {
                 uploads: Arc::new(Uploads::new(uploads_dir)),
                 scanner: scan::Scanner::default(),
                 thumbnailer: previews::Thumbnailer::default(),
-                events: EventSink::start(db.clone()),
+                events: EventSink::start(db.clone(), library_events.clone()),
                 editors: Editors::load(&editors_dir),
                 db,
                 throttle: Throttle::default(),
@@ -258,7 +259,7 @@ impl AppState {
                 graphs,
                 pending_signins: graph_signin::PendingSignins::default(),
                 sources: source_sync::Sources::default(),
-                library_events: library_events::LibraryEvents::default(),
+                library_events,
                 writes: source_write::SourceWrites::default(),
                 holder: sharepoint_hold::HolderWake::default(),
                 live_aligns: tokio::sync::Mutex::new(()),
@@ -577,7 +578,13 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn(no_cache));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .nest("/api", api::router())
+        .nest(
+            "/api",
+            api::router().layer(middleware::from_fn_with_state(
+                state.clone(),
+                library_events::announce_changes,
+            )),
+        )
         .route("/ws/docs/{doc_id}", get(ws::upgrade))
         .route("/l/{token}", get(links::page))
         .route(

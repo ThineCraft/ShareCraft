@@ -1,8 +1,11 @@
 //! Writing events from inside rooms. A room never waits for the database: it hands each event
 //! to an [`EventSink`], and one task appends them to the event log in the order they were sent.
 
+use collab_core::ids::NodeId;
 use records::{Db, NewEvent};
 use tokio::sync::mpsc;
+
+use crate::library_events::LibraryEvents;
 
 /// Longest error text kept in an event, in characters.
 const MAX_ERROR_CHARS: usize = 500;
@@ -18,7 +21,11 @@ impl EventSink {
     /// Starts the task that appends events to `db`, and returns the sink that feeds it. The task
     /// ends once every clone of the sink is dropped and what was sent is written. An event that
     /// cannot be written is logged and dropped.
-    pub(crate) fn start(db: Db) -> Self {
+    ///
+    /// Every saved revision (`revision.saved`, which the text, file and live rooms all emit once
+    /// a revision is stored) is also told to `library_events`, as a change of the document's
+    /// library (D140).
+    pub(crate) fn start(db: Db, library_events: LibraryEvents) -> Self {
         let (queue, mut events) = mpsc::unbounded_channel::<NewEvent>();
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
@@ -27,6 +34,11 @@ impl EventSink {
                         "sharecraft-server: could not record a {} event: {error}",
                         event.kind
                     );
+                }
+                if event.kind == "revision.saved"
+                    && let Some(node) = event.node.or(event.document.map(NodeId::from))
+                {
+                    library_events.announce(&db, vec![node]);
                 }
             }
         });
