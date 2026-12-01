@@ -206,3 +206,23 @@ export function libraryNames(rows, max = 3) {
   if (names.length <= 1) return names.join('');
   return `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 }
+
+/**
+ * The connected libraries as CSV (UTF-8, CRLF), one row each, with health in words. Never a
+ * secret: places and connection names only. A cell that starts like a formula is quoted out.
+ */
+export function storageCsv(rows, now = Date.now()) {
+  const cell = (value) => {
+    let text = String(value ?? '');
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+    return `"${text.replace(/"/g, '""')}"`;
+  };
+  const lines = [['Library', 'Site', 'Storage', 'Approved storage or connection', 'Reads from', 'Changes', 'Health', 'Detail', 'Files', 'Bytes', 'Left out', 'Changes on the way', 'Changes failed', 'Last checked', 'Last in step', 'Looks for changes', 'Connected by']];
+  for (const r of Array.isArray(rows) ? rows : []) {
+    const health = sourceHealth(r, now);
+    lines.push([r.library?.name, r.site?.name, kindOf(r.kind).label, r.via ?? '', r.place ?? '', r.mode === 'read_write' ? 'read and write' : 'read-only',
+      health.label, health.detail, Number(r.files) || 0, Number(r.bytes) || 0, Number(r.hidden) || 0, Number(r.writes_pending) || 0, Number(r.writes_failed) || 0,
+      r.last_checked_at ?? '', r.last_synced_at ?? '', everyText(r.poll_seconds), r.connected_by ?? '']);
+  }
+  return lines.map((line) => line.map(cell).join(',')).join('\r\n') + '\r\n';
+}

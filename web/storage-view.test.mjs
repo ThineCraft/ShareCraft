@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { connectionFacts, everyText, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
+import { connectionFacts, everyText, storageCsv, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const row = (patch = {}) => ({
@@ -100,4 +100,14 @@ test('rootUsers finds the share libraries in a folder, ignoring case and slashes
   assert.equal(libraryNames(rootUsers('J:\\Share', rows)), 'A (Eng) and B (Eng)');
   assert.equal(libraryNames([...rows, ...rows].slice(0, 5), 3), 'A (Eng), B (Eng), C (Eng) and 2 more');
   assert.equal(libraryNames([rows[0]]), 'A (Eng)');
+});
+
+test('storageCsv: a header, one line per library, health in words, formulas quoted out', () => {
+  const text = storageCsv([row({ library: { name: '=Sum' }, site: { name: 'Eng "A"' }, place: 'J:\\Share', poll_seconds: 300, state: 'failed', last_error: 'Gone.' })], NOW);
+  const lines = text.split('\r\n');
+  assert.equal(lines.length, 3, 'header, one row, final newline');
+  assert.match(lines[0], /^"Library","Site","Storage"/);
+  assert.match(lines[1], /^"'=Sum","Eng ""A""","File share","","J:\\Share","read-only","Sync failed","Gone\.","10","1000"/);
+  assert.match(lines[1], /"every 5 minutes",""$/);
+  assert.equal(storageCsv([]).split('\r\n').length, 2);
 });

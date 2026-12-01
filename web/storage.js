@@ -4,7 +4,7 @@
 import { api, confirmDialog, formatSize, h, messageFor, seg, organisationChrome, pageFor, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, listFilter, mountAdminShell } from './admin-shell.js';
 import { agoText } from './people-view.js';
-import { kindOf, sourceHealth, STORAGE_SORTS, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
+import { kindOf, sourceHealth, STORAGE_SORTS, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, storageCsv, syncTargets } from './storage-view.js';
 import { showToast } from './toast.js';
 import { openStorageSheet } from './storage-sheet.js';
 
@@ -23,10 +23,12 @@ const chips = h('div', { class: 'chips storage-views', role: 'group', 'aria-labe
 const sortSelect = h('select', { id: 'storage-sort' }, ...STORAGE_SORTS.map((sort) => h('option', { value: sort.key }, sort.label)));
 sortSelect.value = state.sort;
 const syncAll = h('button', { type: 'button', class: 'plain' }, 'Sync all shown');
-const toolbar = h('div', { class: 'storage-toolbar' }, chips, h('div', { class: 'storage-tools' }, syncAll, h('div', { class: 'field people-sort' }, h('label', { for: 'storage-sort' }, 'Sort by'), sortSelect)));
+const exportCsv = h('button', { type: 'button', class: 'plain' }, 'Download CSV');
+const toolbar = h('div', { class: 'storage-toolbar' }, chips, h('div', { class: 'storage-tools' }, syncAll, exportCsv, h('div', { class: 'field people-sort' }, h('label', { for: 'storage-sort' }, 'Sort by'), sortSelect)));
 document.getElementById('storage-list').before(filter.element, toolbar);
+exportCsv.addEventListener('click', () => downloadCsv(shownRows()));
 sortSelect.addEventListener('change', () => setView({ sort: sortSelect.value }));
-syncAll.addEventListener('click', () => syncMany(storageIn(state.rows, { view: state.view, sort: state.sort }).filter((row) => filter.input.value.trim() === '' || document.querySelector(`#storage-list [data-library="${row.library.id}"]`))));
+syncAll.addEventListener('click', () => syncMany(shownRows()));
 
 const me = await requireMe();
 setupTopbar(me, $('error'));
@@ -141,4 +143,21 @@ function opener(row) {
   const button = h('button', { type: 'button', class: 'storage-name person-open', 'aria-haspopup': 'dialog' }, row.library.name);
   button.addEventListener('click', () => openStorageSheet(row, { sync: () => syncMany([row], { ask: false }) }));
   return button;
+}
+
+/** The rows the view, order and search show now. */
+function shownRows() {
+  return storageIn(state.rows, { view: state.view, sort: state.sort })
+    .filter((row) => filter.input.value.trim() === '' || document.querySelector(`#storage-list [data-library="${row.library.id}"]`));
+}
+
+/** Saves the rows shown as a CSV file. */
+function downloadCsv(rows) {
+  const blob = new Blob([storageCsv(rows)], { type: 'text/csv;charset=utf-8' });
+  const link = h('a', { href: URL.createObjectURL(blob), download: `sharecraft-connected-libraries-${new Date().toISOString().slice(0, 10)}.csv` });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  showToast(`Saved ${countText(rows.length, ['library', 'libraries'])} as CSV.`);
 }
