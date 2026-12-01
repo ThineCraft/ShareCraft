@@ -332,6 +332,7 @@ fn config(data_dir: &Path, db: &TestDb) -> Config {
         write_timeout: Duration::from_secs(10),
         live_editors: Vec::new(),
         live_heartbeat: Duration::from_secs(60),
+        library_keepalive: Duration::from_millis(200),
         live_checkpoint_quiet: Duration::from_secs(15),
         live_checkpoint_wait: Duration::from_secs(120),
         live_ticket_lifetime: Duration::from_secs(120),

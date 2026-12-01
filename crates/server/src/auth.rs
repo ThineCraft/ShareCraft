@@ -64,7 +64,7 @@ impl FromRequestParts<AppState> for MaybeSigned {
 }
 
 /// The session token in the request's cookies. Malformed values are ignored.
-fn session_token(headers: &HeaderMap, cookie: &str) -> Option<SessionToken> {
+pub(crate) fn session_token(headers: &HeaderMap, cookie: &str) -> Option<SessionToken> {
     headers
         .get_all(header::COOKIE)
         .iter()

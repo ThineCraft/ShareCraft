@@ -14,6 +14,7 @@ pub(crate) mod graph_signin;
 mod groups;
 pub(crate) mod history;
 mod libraries;
+mod library_events;
 mod links;
 mod looks;
 mod navigation;
@@ -208,6 +209,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/libraries/{id}",
             get(libraries::show).patch(libraries::change),
         )
+        .route("/libraries/{id}/events", get(library_events::events))
         .route("/libraries/{id}/templates", get(libraries::templates))
         .route(
             "/libraries/{id}/from-template",
@@ -1698,6 +1700,7 @@ mod tests {
             write_timeout: Duration::from_secs(10),
             live_editors: Vec::new(),
             live_heartbeat: Duration::from_secs(60),
+            library_keepalive: Duration::from_secs(25),
             live_checkpoint_quiet: Duration::from_secs(15),
             live_checkpoint_wait: Duration::from_secs(120),
             live_ticket_lifetime: Duration::from_secs(120),

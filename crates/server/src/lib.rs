@@ -29,7 +29,7 @@ pub mod graph_signin;
 pub mod graph_source;
 pub mod icap;
 pub mod libraries;
-mod library_events;
+pub mod library_events;
 mod links;
 mod live_cancel;
 mod live_presence;
@@ -281,7 +281,7 @@ impl AppState {
         &self.shared.library_events
     }
 
-    /// The write worker of read-and-write libraries:[`source_write::SourceWrites::wake`] asks it
+    /// The write worker of read-and-write libraries: [`source_write::SourceWrites::wake`] asks it
     /// to look for due writes at once.
     #[must_use]
     pub fn writes(&self) -> &source_write::SourceWrites {

@@ -73,6 +73,9 @@ pub struct Config {
     pub live_editors: Vec<Editor>,
     /// How often a live client sends a heartbeat. Its place expires after three periods.
     pub live_heartbeat: Duration,
+    /// How often an open library event stream sends a keep-alive line and checks again that the
+    /// session may still open the library. Cloudflare closes connections idle for 100 seconds.
+    pub library_keepalive: Duration,
     /// A live checkpoint is asked for once the log has been quiet this long after a change.
     pub live_checkpoint_quiet: Duration,
     /// ... or once the first unsaved live change is this old, whichever comes first.
@@ -432,6 +435,7 @@ impl Config {
             write_timeout: Duration::from_secs(10),
             live_editors: Vec::new(),
             live_heartbeat: Duration::from_secs(60),
+            library_keepalive: Duration::from_secs(25),
             live_checkpoint_quiet: crate::live_room::CHECKPOINT_QUIET,
             live_checkpoint_wait: crate::live_room::CHECKPOINT_WAIT,
             live_ticket_lifetime: crate::live_room::TICKET_LIFETIME,
