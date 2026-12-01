@@ -60,7 +60,7 @@ import { changedSince, childrenQuery, fileIcon, fileKind, nextSort, parseSort, r
 import { addShortcut, isMacPlatform } from './shortcuts.js';
 import { extendSelection, moveIndex, selectionText, toggleSelection } from './selection.js';
 import { settleAll, softly } from './skeleton.js';
-import { learn } from './quests.js';
+import { learn, sparks } from './quests.js';
 import { flyTo, motionNow } from './flee.js';
 import { setupTour } from './tour.js';
 import { createPhotoView } from './photo-view.js';
@@ -1242,8 +1242,32 @@ function uploadsIdle() {
   tray.idle();
   const arrived = uploads.entries.filter((entry) => entry.status === 'done');
   if (arrived.length) learn('upload');
-  if (arrived.some((entry) => entry.destination.id === nodeId)) reload();
-  else if (arrived.length) tree?.refresh();
+  if (arrived.some((entry) => entry.destination.id === nodeId)) {
+    // The new rows land with a pop, one after another, once the folder is read again.
+    const ids = new Set(arrived.map((entry) => entry.docId).filter(Boolean));
+    reload().then(() => {
+      const rows = [...document.querySelectorAll('#file-rows tr[data-id], #items [data-id]')].filter((row) => ids.has(row.dataset.id));
+      landRows(rows);
+    });
+  } else if (arrived.length) tree?.refresh();
+  if (arrived.length && arrived.length === uploads.entries.length) sparks(document.querySelector('.upload-tray .tray-title'));
+}
+
+/** Uploaded rows land: each drops in with a short accent glow, 60 ms apart (lively motion). */
+function landRows(rows) {
+  if (motionNow() !== 'lively') return;
+  rows.slice(0, 20).forEach((row, index) => {
+    // Instead of the plain arrival every new row gets (flee.js), not on top of it.
+    for (const animation of row.getAnimations()) animation.cancel();
+    row.animate(
+      [
+        { transform: 'translateY(-14px) scale(1.02)', opacity: 0, boxShadow: 'inset 3px 0 0 var(--accent-ink)' },
+        { transform: 'none', opacity: 1, boxShadow: 'inset 3px 0 0 var(--accent-ink)', offset: 0.5 },
+        { boxShadow: 'inset 3px 0 0 transparent' },
+      ],
+      { duration: 900, delay: index * 60, easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'backwards' },
+    );
+  });
 }
 
 // Leaving the page would stop the uploads, so the browser asks first.
