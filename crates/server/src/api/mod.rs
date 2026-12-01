@@ -379,6 +379,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/docs/{id}/access/{kind}/{principal_id}",
             delete(nodes::unshare),
         )
+        .route("/admin/overview", get(admin::overview))
         .route("/admin/users", get(admin::users).post(admin::create))
         .route("/admin/users/{id}/disable", post(admin::disable))
         .route("/admin/users/{id}/enable", post(admin::enable))

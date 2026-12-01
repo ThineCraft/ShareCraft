@@ -1,0 +1,157 @@
+// What the Admin centre's Overview makes of the server's figures (GET /api/admin/overview): the
+// "Needs attention" list, the greeting, and the geometry of the sign-in chart. Pure and tested.
+
+import { countText } from './admin-shell.js';
+
+/**
+ * The things an administrator should look at, most urgent first. Each is
+ * `{ key, tone: 'stop' | 'warn' | 'info', title, text, href, action }`. Empty when all is well.
+ */
+export function attentionItems(overview) {
+  const o = overview ?? {};
+  const items = [];
+  const days = Array.isArray(o.sign_ins) ? o.sign_ins : [];
+  const lastWeek = days.slice(-7);
+  const locked = lastWeek.reduce((sum, day) => sum + (Number(day.locked) || 0), 0);
+  const failed = lastWeek.reduce((sum, day) => sum + (Number(day.failed) || 0), 0);
+  const held = Number(o.quarantine) || 0;
+  if (held > 0) {
+    items.push({
+      key: 'quarantine',
+      tone: 'stop',
+      title: `${countText(held, ['file is', 'files are'])} held in quarantine`,
+      text: 'Nobody can open them until an administrator releases or deletes them.',
+      href: '/quarantine.html',
+      action: 'Review the quarantine',
+    });
+  }
+  if (locked > 0) {
+    items.push({
+      key: 'locked',
+      tone: 'stop',
+      title: `${countText(locked, ['sign-in lock-out', 'sign-in lock-outs'])} this week`,
+      text: 'Too many wrong passwords in a row locked an account or an address for a while.',
+      href: '/activity-log.html?filter=sign_in',
+      action: 'See the sign-ins',
+    });
+  }
+  const requests = Number(o.requests_open) || 0;
+  if (requests > 0) {
+    items.push({
+      key: 'requests',
+      tone: 'warn',
+      title: `${countText(requests, ['request for access is', 'requests for access are'])} waiting`,
+      text: 'People are waiting for an answer from whoever manages those items.',
+      href: '/requests.html',
+      action: 'Open the requests',
+    });
+  }
+  if (o.scanner === false) {
+    items.push({
+      key: 'scanner',
+      tone: 'warn',
+      title: 'No malware scanner is set up',
+      text: 'New uploads are available at once, without being checked.',
+      href: '/sharing.html#safety',
+      action: 'Set up a scanner',
+    });
+  }
+  if (o.sharing?.anyone_links) {
+    const most = Number(o.sharing.anyone_link_max_days) || 0;
+    items.push({
+      key: 'anyone',
+      tone: 'warn',
+      title: 'Links for anyone are on',
+      text: `Anyone with such a link can open what it shares, for up to ${countText(most, ['day', 'days'])}.`,
+      href: '/sharing.html#general',
+      action: 'Review sharing',
+    });
+  }
+  const admins = Number(o.people?.admins) || 0;
+  if (admins === 1) {
+    items.push({
+      key: 'admins',
+      tone: 'warn',
+      title: 'Only one administrator',
+      text: 'If that account is lost, nobody can manage people, sites or settings.',
+      href: '/people.html',
+      action: 'Add another',
+    });
+  }
+  const full = (o.sites?.top ?? []).filter((site) => site.quota && site.used / site.quota >= 0.9);
+  for (const site of full) {
+    items.push({
+      key: `quota-${site.id}`,
+      tone: site.used >= site.quota ? 'stop' : 'warn',
+      title: `${site.name} is ${Math.min(999, Math.round((site.used / site.quota) * 100))}% full`,
+      text: 'People cannot upload there once it reaches its quota.',
+      href: '/admin-sites.html',
+      action: 'See the sites',
+    });
+  }
+  if (failed >= 10 && locked === 0) {
+    items.push({
+      key: 'failed',
+      tone: 'info',
+      title: `${failed} refused sign-ins this week`,
+      text: 'Wrong passwords for known accounts, or disabled accounts trying to sign in.',
+      href: '/activity-log.html?filter=sign_in',
+      action: 'See the sign-ins',
+    });
+  }
+  const never = Number(o.people?.never_signed_in) || 0;
+  if (never > 0) {
+    items.push({
+      key: 'never',
+      tone: 'info',
+      title: `${countText(never, ['person has', 'people have'])} never signed in`,
+      text: 'Their accounts exist but have not been used yet.',
+      href: '/people.html?show=never',
+      action: 'See who',
+    });
+  }
+  const deleted = Number(o.sites?.deleted) || 0;
+  if (deleted > 0) {
+    items.push({
+      key: 'deleted',
+      tone: 'info',
+      title: `${countText(deleted, ['deleted site', 'deleted sites'])} can still be restored`,
+      text: 'Each is purged for good 93 days after it was deleted.',
+      href: '/admin-sites.html',
+      action: 'See the sites',
+    });
+  }
+  const order = { stop: 0, warn: 1, info: 2 };
+  return items.map((item, index) => ({ item, index }))
+    .sort((a, b) => order[a.item.tone] - order[b.item.tone] || a.index - b.index)
+    .map(({ item }) => item);
+}
+
+/** "Good morning", "Good afternoon" or "Good evening" for the hour (0 to 23). */
+export function greeting(hour) {
+  if (hour < 5 || hour >= 18) return 'Good evening';
+  if (hour < 12) return 'Good morning';
+  return 'Good afternoon';
+}
+
+/**
+ * Bars for `values` in a `width` by `height` box with `gap` between bars: `{ x, y, w, h }` each,
+ * anchored to the bottom, the tallest reaching the top. A zero is a 0-high bar.
+ */
+export function barGeometry(values, { width, height, gap = 2 }) {
+  const list = Array.isArray(values) ? values.map((v) => Math.max(0, Number(v) || 0)) : [];
+  if (list.length === 0) return [];
+  const most = Math.max(...list);
+  const w = (width - gap * (list.length - 1)) / list.length;
+  return list.map((value, index) => {
+    const h = most === 0 ? 0 : (value / most) * height;
+    return { x: index * (w + gap), y: height - h, w, h };
+  });
+}
+
+/** A day "2026-12-01" as a short label in `language`: "1 Dec". */
+export function dayLabel(day, language = 'en') {
+  const date = new Date(`${day}T12:00:00Z`);
+  if (Number.isNaN(date.getTime())) return String(day);
+  return new Intl.DateTimeFormat(language, { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(date);
+}

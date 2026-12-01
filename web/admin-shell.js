@@ -1,4 +1,4 @@
-// The Admin centre: one layout shared by the administration pages (People, Groups, Roles, Sites,
+// The Admin centre: one layout shared by the administration pages (Overview, People, Groups, Roles, Sites,
 // Templates, Sharing settings, Brand centre, Quarantine, Access requests). On wide screens a left
 // column lists the sections with icons; below 800 pixels a "Section" menu (round 1's menu.js)
 // takes its place. Each section is shown only to those who may use it; the current one carries
@@ -18,6 +18,7 @@ import { setupMenu } from './menu.js';
  * requests for access on items they manage).
  */
 export const ADMIN_SECTIONS = Object.freeze([
+  { key: 'overview', label: 'Overview', href: '/admin.html', who: 'admin' },
   { key: 'people', label: 'People', href: '/people.html', who: 'admin' },
   { key: 'groups', label: 'Groups', href: '/groups.html', who: 'anyone' },
   { key: 'roles', label: 'Roles', href: '/roles.html', who: 'admin' },
@@ -128,6 +129,7 @@ const SVG = 'http://www.w3.org/2000/svg';
 
 /** Line icons (24 by 24, drawn with the text colour), one per section. */
 const ICONS = {
+  overview: ['M4 4h7v7H4z', 'M13 4h7v4h-7z', 'M13 10h7v10h-7z', 'M4 13h7v7H4z'],
   people: ['M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6', 'M16 5.2a3 3 0 0 1 0 5.6', 'M18 14.3c1.8.8 3 2.7 3 5.7'],
   groups: ['M12 10a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2z', 'M6 19.5a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2z', 'M18 19.5a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2z', 'M10.6 9.8 7.4 14.6M13.4 9.8l3.2 4.8M8.6 17h6.8'],
   roles: ['M12 3l7 3v5c0 4.6-3 8.2-7 10-4-1.8-7-5.4-7-10V6z', 'M9 12l2 2 4-4'],

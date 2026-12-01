@@ -207,6 +207,85 @@ pub(crate) async fn sites(
     Ok(Json(site_rows(&state).await?))
 }
 
+/// How many days of sign-in activity the overview shows.
+const OVERVIEW_DAYS: u16 = 14;
+/// How many of the largest sites the overview names.
+const OVERVIEW_TOP_SITES: usize = 5;
+
+/// `GET /api/admin/overview`: the figures on the Admin centre's first page. `people` (`total`,
+/// `admins`, `disabled`, `never_signed_in`), `requests_open` (across the organisation),
+/// `sites` (`active`, `archived`, `deleted`, `hubs`, `used` bytes, and the `top` five by
+/// bytes used, live or archived, as `{id, name, used, quota}`), `quarantine` (files held),
+/// `sharing` (`anyone_links`, `anyone_link_max_days`), `scanner` (whether one is set) and
+/// `sign_ins`: one row per day for the last fourteen days, oldest first, as `{day, sign_ins,
+/// failed, locked}`. Administrators only.
+pub(crate) async fn overview(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&signed)?;
+    let db = state.db();
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let accounts = db.account_figures().await.map_err(unavailable)?;
+    let sites = site_rows(&state).await?;
+    let held = db.quarantine_list().await.map_err(unavailable)?.len();
+    let sharing = db.sharing_settings().await.map_err(unavailable)?;
+    let scanner = db.scanner_settings().await.map_err(unavailable)?;
+    let today = time::OffsetDateTime::now_utc().date();
+    let days = db
+        .sign_in_days(today, OVERVIEW_DAYS)
+        .await
+        .map_err(unavailable)?;
+
+    let count = |wanted: &str| sites.iter().filter(|site| site.state == wanted).count();
+    let mut live: Vec<&SiteRow> = sites
+        .iter()
+        .filter(|site| site.state != "deleted")
+        .collect();
+    live.sort_by(|a, b| b.used.cmp(&a.used).then_with(|| a.name.cmp(&b.name)));
+    let top: Vec<Value> = live
+        .iter()
+        .take(OVERVIEW_TOP_SITES)
+        .map(|site| json!({ "id": site.id, "name": site.name, "used": site.used, "quota": site.quota }))
+        .collect();
+    let used: u64 = sites.iter().map(|site| site.used).sum();
+    let sign_ins: Vec<Value> = days
+        .iter()
+        .map(|day| {
+            json!({
+                "day": day.day.to_string(),
+                "sign_ins": day.sign_ins,
+                "failed": day.failed,
+                "locked": day.locked,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "people": {
+            "total": accounts.people,
+            "admins": accounts.admins,
+            "disabled": accounts.disabled,
+            "never_signed_in": accounts.never_signed_in,
+        },
+        "requests_open": accounts.open_requests,
+        "sites": {
+            "active": count("active"),
+            "archived": count("archived"),
+            "deleted": count("deleted"),
+            "hubs": sites.iter().filter(|site| site.is_hub && site.state != "deleted").count(),
+            "used": used,
+            "top": top,
+        },
+        "quarantine": held,
+        "sharing": {
+            "anyone_links": sharing.anyone_links,
+            "anyone_link_max_days": sharing.anyone_link_max_days,
+        },
+        "scanner": scanner.url.is_some(),
+        "sign_ins": sign_ins,
+    })))
+}
+
 /// `POST /api/admin/sites/{id}/restore`: restores the deleted site as it was (see
 /// [`tree::restore_site`]), recorded as `site.restored`. Answers its row of
 /// `GET /api/admin/sites`, with `renamed_from` when its name had been taken meanwhile.

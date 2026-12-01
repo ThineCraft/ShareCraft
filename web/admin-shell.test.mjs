@@ -15,6 +15,7 @@ const keys = (sections) => sections.map((section) => section.key);
 
 test('adminSections: administrators see every section, in order', () => {
   assert.deepEqual(keys(adminSections({ is_admin: true })), [
+    'overview',
     'people',
     'groups',
     'roles',

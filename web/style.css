@@ -2145,4 +2145,45 @@ dialog p,.msg{overflow-wrap:anywhere}
 @keyframes row-flash{0%,50%,100%{background-color:transparent}25%,75%{background-color:color-mix(in srgb,var(--accent) 30%,var(--paper))}}
 tr.flash>*{animation:row-flash 1.2s var(--ease)}
 @media (prefers-reduced-motion:reduce){tr.flash>*{animation:none;background-color:var(--soft)}}
-@media (forced-colors:active){tr.flash>*{animation:none;outline:2px solid Highlight;outline-offset:-2px}}
+@media (forced-colors:active){tr.flash>*{animation:none;outline:2px solid Highlight;outline-offset:-2px}}/* Admin centre Overview (admin iteration 1): the "Needs attention" list, stat tiles that are ways
+   into their sections, the sign-in bar chart and the largest sites */
+.overview h2{font-size:var(--text-lg);margin:var(--space-5) 0 var(--space-3)}
+.attention-list{list-style:none;margin:0;padding:0;display:grid;gap:var(--space-2)}
+.attention{display:flex;align-items:center;gap:var(--space-3);padding:var(--space-3) var(--space-4);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper);box-shadow:var(--shadow-1)}
+.attention-mark{flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:var(--radius-pill);font-weight:700;background:var(--soft);color:var(--accent-ink)}
+.attention.stop{border-color:color-mix(in srgb,var(--stop-ink) 35%,var(--line))}
+.attention.stop .attention-mark{background:var(--stop-bg);color:var(--stop-ink)}
+.attention.warn .attention-mark{background:var(--warn-bg);color:var(--warn-ink)}
+.attention.ok .attention-mark{background:color-mix(in srgb,var(--ok) 16%,var(--paper));color:var(--ok)}
+.attention-text{flex:1;display:flex;flex-direction:column;gap:2px;min-width:0}
+.attention-text>span{color:var(--muted)}
+.attention-action{flex:none}
+.stat-tiles{list-style:none;margin:var(--space-5) 0 var(--space-3);padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:var(--space-3)}
+.stat-tile{position:relative;display:flex;flex-direction:column;gap:var(--space-1);height:100%;padding:var(--space-4);border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--paper);box-shadow:var(--shadow-1);color:var(--text);text-decoration:none;transition:box-shadow var(--dur) var(--ease),transform var(--dur) var(--ease),border-color var(--dur) var(--ease)}
+.stat-tile:hover{box-shadow:var(--shadow-2);border-color:color-mix(in srgb,var(--accent) 40%,var(--line));transform:translateY(-1px)}
+.stat-tile:focus-visible{outline:2px solid var(--accent-ink);outline-offset:2px}
+.stat-label{color:var(--muted);font-size:var(--text-sm);font-weight:600}
+.stat-value{font-size:var(--text-2xl);font-weight:700;line-height:var(--leading-tight);font-variant-numeric:tabular-nums}
+.stat-detail{color:var(--muted);font-size:var(--text-xs)}
+.overview-panels{display:grid;gap:var(--space-4);margin-top:var(--space-2)}
+@media (min-width:900px){.overview-panels{grid-template-columns:3fr 2fr}}
+.overview-panel{padding:var(--space-2) var(--space-4) var(--space-4);border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--paper);box-shadow:var(--shadow-1);min-width:0}
+.overview-panel h2{margin-top:var(--space-3);margin-bottom:var(--space-1)}
+.bar-chart svg{display:block;width:100%;height:auto;overflow:visible}
+.chart-base{stroke:var(--line);stroke-width:1}
+.chart-fill{fill:var(--accent-ink)}
+.chart-hit{fill:transparent}
+.chart-bar:hover .chart-fill{fill:color-mix(in srgb,var(--accent-ink) 75%,var(--text))}
+.chart-bar:hover .chart-hit{fill:color-mix(in srgb,var(--accent) 8%,transparent)}
+.chart-flag{fill:var(--warn-ink);stroke:var(--paper);stroke-width:2}
+.chart-flag.stop{fill:var(--stop-ink)}
+.chart-axis{fill:var(--muted);font-size:var(--text-xs)}
+.chart-table summary{cursor:pointer;color:var(--accent-ink);margin-top:var(--space-2)}
+.storage-bars{list-style:none;margin:var(--space-2) 0;padding:0;display:grid;gap:var(--space-3)}
+.storage-bars li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px var(--space-2)}
+.storage-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.storage-size{color:var(--muted);font-size:var(--text-sm);font-variant-numeric:tabular-nums}
+.storage-track{grid-column:1/-1;height:8px;border-radius:var(--radius-pill);background:color-mix(in srgb,var(--line) 60%,transparent);overflow:hidden}
+.storage-fill{display:block;height:100%;border-radius:var(--radius-pill);background:var(--accent-ink)}
+@media (prefers-reduced-motion:reduce){.stat-tile:hover{transform:none}}
+@media (forced-colors:active){.chart-fill,.storage-fill{fill:CanvasText;background:CanvasText}.chart-flag{fill:Highlight}.stat-tile,.attention{border-color:CanvasText}}

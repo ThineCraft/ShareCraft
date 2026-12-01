@@ -157,7 +157,7 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     el('span', { class: 'account-name' }, name),
     me.email && me.email !== name ? el('span', { class: 'account-email' }, me.email) : null,
   );
-  const people = el('li', { role: 'none', hidden: !me.is_admin }, el('a', { role: 'menuitem', href: '/people.html' }, 'Admin centre'));
+  const people = el('li', { role: 'none', hidden: !me.is_admin }, el('a', { role: 'menuitem', href: '/admin.html' }, 'Admin centre'));
   const brandItem = el('li', { role: 'none', hidden: !me.is_admin }, el('a', { role: 'menuitem', href: '/brand-centre.html' }, 'Brand centre'));
   const radios = APPEARANCE_CHOICES.map(({ value, label }) => {
     const radio = el('button', { type: 'button', role: 'menuitemradio', 'aria-checked': 'false', 'data-appearance': value }, el('span', { class: 'radio-dot', 'aria-hidden': 'true' }), label);

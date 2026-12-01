@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin centre: 25 iterations — running log</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f5f7f8,#141c20);--paper:light-dark(#fff,#202a2e);--band:light-dark(#eef2f6,#26333a);--text:light-dark(#233239,#e7edf0);--muted:light-dark(#5d6d75,#afbdc4);--line:light-dark(#dfe6e9,#39474e);--accent:light-dark(#3156c9,#9db4ff)}
+body{margin:0;padding:32px 20px 48px;background:var(--bg);color:var(--text);font:15px/1.5 ui-sans-serif,system-ui,'Segoe UI',sans-serif}
+main{max-width:1100px;margin:0 auto}
+h1{margin:0 0 4px;font-size:26px}
+p.lead{color:var(--muted);margin:0 0 24px}
+table{width:100%;border-collapse:collapse;background:var(--paper);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+th{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+tbody tr:nth-child(even){background:var(--band)}
+td:first-child{font-weight:700;color:var(--accent);white-space:nowrap}
+td code{font-size:13px}
+</style>
+</head>
+<body>
+<main>
+<h1>Admin centre: 25 iterations</h1>
+<p class="lead">Branch <code>admin-iterations</code> (from main de35de3). One bold change per iteration, each implemented, tested, checked in the browser and committed. Not merged, pushed or deployed.</p>
+<table>
+<thead><tr><th scope="col">#</th><th scope="col">Change</th><th scope="col">Why</th><th scope="col">Checked</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><strong>Overview page</strong> (<code>/admin.html</code>, new first section of the Admin centre, and where the account menu's "Admin centre" now goes): a "Needs attention" list ranked urgent → check → note, each with a button that goes to the fix; stat tiles for people, sites, storage, quarantine and requests that open their section; a 14-day sign-in bar chart (refusals and lock-outs flagged, table view) and the five largest sites. New route <code>GET /api/admin/overview</code>; new event-log indexes (migration 0035).</td><td>The Admin centre opened on a bare People list: an administrator had to visit nine pages to learn whether anything was wrong. Now the first page answers "is anything wrong, and where do I fix it?"</td><td>server <code>admin_centre</code>; web <code>admin-insights.test.mjs</code>; browser</td></tr>
+</tbody>
+</table>
+</main>
+</body>
+</html>

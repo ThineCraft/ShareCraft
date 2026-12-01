@@ -1,0 +1,72 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { attentionItems, barGeometry, dayLabel, greeting } from './admin-insights.js';
+
+const calm = {
+  people: { total: 4, admins: 2, disabled: 0, never_signed_in: 0 },
+  requests_open: 0,
+  sites: { active: 2, archived: 0, deleted: 0, hubs: 0, used: 10, top: [] },
+  quarantine: 0,
+  sharing: { anyone_links: false, anyone_link_max_days: 30 },
+  scanner: true,
+  sign_ins: [],
+};
+
+test('attentionItems: nothing to say when all is well', () => {
+  assert.deepEqual(attentionItems(calm), []);
+  assert.deepEqual(attentionItems(null).map((i) => i.key), []);
+});
+
+test('attentionItems: urgent first, then checks, then notes, each with a way to act', () => {
+  const items = attentionItems({
+    ...calm,
+    people: { total: 3, admins: 1, disabled: 0, never_signed_in: 2 },
+    requests_open: 1,
+    quarantine: 3,
+    scanner: false,
+    sharing: { anyone_links: true, anyone_link_max_days: 7 },
+    sites: { ...calm.sites, deleted: 1, top: [{ id: 's', name: 'Sales', used: 95, quota: 100 }] },
+    sign_ins: [{ day: '2026-12-01', sign_ins: 1, failed: 2, locked: 1 }],
+  });
+  assert.deepEqual(items.map((i) => i.key), ['quarantine', 'locked', 'requests', 'scanner', 'anyone', 'admins', 'quota-s', 'never', 'deleted']);
+  assert.equal(items[0].title, '3 files are held in quarantine');
+  assert.equal(items.find((i) => i.key === 'requests').title, '1 request for access is waiting');
+  assert.equal(items.find((i) => i.key === 'quota-s').title, 'Sales is 95% full');
+  assert.match(items.find((i) => i.key === 'anyone').text, /7 days/);
+  for (const item of items) {
+    assert.ok(item.href.startsWith('/'), item.key);
+    assert.ok(item.action.length > 0, item.key);
+  }
+});
+
+test('attentionItems: many refusals without a lock-out are a note; a full site is urgent', () => {
+  const days = Array.from({ length: 7 }, (_, i) => ({ day: `2026-11-2${i}`, sign_ins: 0, failed: 2, locked: 0 }));
+  const items = attentionItems({ ...calm, sign_ins: days, sites: { ...calm.sites, top: [{ id: 'f', name: 'Full', used: 120, quota: 100 }] } });
+  assert.deepEqual(items.map((i) => [i.key, i.tone]), [['quota-f', 'stop'], ['failed', 'info']]);
+  // only the last seven days count
+  const old = [{ day: 'x', sign_ins: 0, failed: 50, locked: 3 }, ...days.map((d) => ({ ...d, failed: 0 }))];
+  assert.deepEqual(attentionItems({ ...calm, sign_ins: old }), []);
+});
+
+test('greeting follows the hour', () => {
+  assert.equal(greeting(3), 'Good evening');
+  assert.equal(greeting(9), 'Good morning');
+  assert.equal(greeting(12), 'Good afternoon');
+  assert.equal(greeting(20), 'Good evening');
+});
+
+test('barGeometry: bars share the width, the tallest fills the height', () => {
+  const bars = barGeometry([0, 5, 10], { width: 34, height: 100, gap: 2 });
+  assert.equal(bars.length, 3);
+  assert.deepEqual(bars.map((b) => b.w), [10, 10, 10]);
+  assert.deepEqual(bars.map((b) => b.x), [0, 12, 24]);
+  assert.deepEqual(bars.map((b) => b.h), [0, 50, 100]);
+  assert.deepEqual(bars.map((b) => b.y), [100, 50, 0]);
+  assert.deepEqual(barGeometry([0, 0], { width: 10, height: 10 }).map((b) => b.h), [0, 0]);
+  assert.deepEqual(barGeometry([], { width: 10, height: 10 }), []);
+});
+
+test('dayLabel is short', () => {
+  assert.equal(dayLabel('2026-12-01', 'en-GB'), '1 Dec');
+  assert.equal(dayLabel('nonsense'), 'nonsense');
+});

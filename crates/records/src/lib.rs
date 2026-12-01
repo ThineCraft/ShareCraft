@@ -17,6 +17,7 @@ mod graph_signin_callbacks;
 mod graph_signins;
 mod graph_sources;
 mod groups;
+mod insights;
 mod libraries;
 mod links;
 mod live;
@@ -71,6 +72,7 @@ pub use graph_sources::{
     RenewedSecret, SetUpBy, SetupIds, graph_tag, graph_tag_parts,
 };
 pub use groups::{Group, SiteGroup};
+pub use insights::{AccountFigures, SignInDay};
 pub use libraries::{
     IMAGE_TYPES, LibraryChange, LibraryKind, LibrarySettings, MAX_LIBRARY_TYPES, TemplateFile,
     is_extension, validate_library_fields, validate_library_settings,

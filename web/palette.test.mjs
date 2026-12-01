@@ -88,7 +88,7 @@ test('paletteGroups offers actions by rights and place', () => {
   // A brand manager gets the brand centre.
   assert.deepEqual(keysOf(paletteGroups({ me: {}, sites, brandManager: true })), ['brand', 'start']);
   // An administrator on a site they do not manage: New site, Site settings, Brand centre, People.
-  assert.deepEqual(keysOf(paletteGroups({ me: { is_admin: true }, sites, siteId: OTHER })), ['new-site', 'site-settings', 'brand', 'people', 'start']);
+  assert.deepEqual(keysOf(paletteGroups({ me: { is_admin: true }, sites, siteId: OTHER })), ['new-site', 'site-settings', 'brand', 'admin', 'people', 'start']);
   const look = paletteGroups({ me: {}, sites, siteId: SITE })[3].items[0];
   assert.equal(look.href, `/site-look.html?id=${SITE}`);
   assert.equal(look.detail, 'Marketing');
@@ -104,7 +104,7 @@ test('paletteGroups puts page actions first and lets them replace a general one'
     ],
   });
   const actions = groups.find((group) => group.id === 'actions').items;
-  assert.deepEqual(actions.map((item) => item.key), ['upload-files', 'new-site', 'brand', 'people', 'start']);
+  assert.deepEqual(actions.map((item) => item.key), ['upload-files', 'new-site', 'brand', 'admin', 'people', 'start']);
   assert.equal(actions[1].run, run);
   assert.equal(actions[1].href, undefined);
 });
