@@ -1028,8 +1028,8 @@ async fn overlaps_connection(
 /// folder. `201 {id, source}`.
 ///
 /// `mode` `read_write` is for administrators only (`403 read_write_admin_only`, before
-/// SharePoint is asked). The library's settings, the disk (against the drive's own `quota.used`,
-/// nothing being listed yet) and a write check come after the folder is found and before
+/// SharePoint is asked). The library's settings, the disk (against the `size` of the folder or
+/// of the library's root, nothing being listed yet) and a write check come after the folder is found and before
 /// anything is made, each a plain refusal (see [`crate::sharepoint_switch`]); the source then
 /// says `write_check`: `clean` or `recycle_bin`.
 pub(crate) async fn connect_sharepoint(

@@ -584,8 +584,29 @@ impl Graph {
         self.library(drive_id).await.map(|(info, _)| info)
     }
 
-    /// The bytes the library holds as its quota says (`quota.used`); `None` when Graph does not
-    /// say. Nothing is listed yet when a library is first connected, so this stands for its size.
+    /// The bytes of the files under a folder of the library (`item`, by id) or under its root
+    /// (`None`), as the folder's own `size` says; `None` when Graph does not say. Nothing is
+    /// listed yet when a library is first connected, so this stands for its size.
+    ///
+    /// # Errors
+    /// As any request.
+    pub async fn folder_size(
+        &self,
+        drive_id: &str,
+        item: Option<&str>,
+    ) -> Result<Option<u64>, GraphError> {
+        let mut url = match item {
+            Some(item) => self.api(&["drives", drive_id, "items", item])?,
+            None => self.api(&["drives", drive_id, "root"])?,
+        };
+        url.set_query(Some("$select=id,size"));
+        let value = self.get_json(url).await?;
+        Ok(value.get("size").and_then(Value::as_u64))
+    }
+
+    /// The bytes the drive's quota says are used (`quota.used`); `None` when Graph does not say.
+    /// For a SharePoint library this is the whole site's storage, every library with its
+    /// versions and recycle bin, so it is only the last resort for a library's size.
     ///
     /// # Errors
     /// As any request.

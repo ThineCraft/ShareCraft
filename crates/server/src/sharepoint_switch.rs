@@ -262,7 +262,9 @@ fn check_failed(refusal: CheckRefused) -> ApiError {
 /// changes nothing: the library's settings, the room on the disk, the write check.
 ///
 /// `size` is what the library holds of files (what its listing counts); `None` for a library
-/// not connected yet, when nothing is listed: the drive's own `quota.used` stands for it.
+/// not connected yet, when nothing is listed: the `size` of the connected folder (`folder`, an
+/// item id) or of the library's root stands for it, and only when Graph gives none the drive's
+/// `quota.used`, which counts the whole site.
 ///
 /// # Errors
 /// `SharePointStrictLibrary`, `NotEnoughDisk`, `SharePointWriteCheckFailed`, or the answer to a
@@ -289,11 +291,18 @@ pub(crate) async fn check_read_write(
 
     let size = match size {
         Some(size) => size,
-        None => graph
-            .drive_used(drive)
+        None => match graph
+            .folder_size(drive, folder)
             .await
             .map_err(read_failed)?
-            .unwrap_or(0),
+        {
+            Some(size) => size,
+            None => graph
+                .drive_used(drive)
+                .await
+                .map_err(read_failed)?
+                .unwrap_or(0),
+        },
     };
     // The library's files and a tenth more.
     let needed = size.saturating_add(size / 10);

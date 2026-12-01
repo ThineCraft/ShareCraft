@@ -551,7 +551,7 @@ async fn connect_read_write_checks_quota() {
     env.fake
         .add_file(&env.drive, &env.root, "big.bin", &[7u8; 1000])
         .unwrap();
-    // Nothing is listed yet at connect: the drive's own used space stands for the size.
+    // Nothing is listed yet at connect: the root folder's size stands for the library's.
     env.state.set_free_bytes_for_tests(Some(1000));
     let (status, answer) = env
         .connect_with_mode(&env.admin, "Writable", "read_write")
@@ -576,6 +576,62 @@ async fn connect_read_write_checks_quota() {
         env.event("source.mode_changed").await,
         json!({ "mode": "read_write" })
     );
+}
+
+#[tokio::test]
+async fn connect_read_write_ignores_the_rest_of_the_site() {
+    let env = Env::new().await;
+    // SharePoint's quota counts the whole site; an empty library still needs no room.
+    env.fake.set_other_site_storage(400 * 1024 * 1024 * 1024);
+    env.state.set_free_bytes_for_tests(Some(1000));
+    let (status, answer) = env
+        .connect_with_mode(&env.admin, "Empty", "read_write")
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(answer["source"]["mode"], "read_write");
+}
+
+#[tokio::test]
+async fn connect_read_write_folder_counts_only_the_folder() {
+    let env = Env::new().await;
+    env.fake
+        .add_file(&env.drive, &env.root, "big.bin", &[7u8; 5000])
+        .unwrap();
+    let reports = env
+        .fake
+        .add_folder(&env.drive, &env.root, "Reports")
+        .unwrap();
+    let year = env.fake.add_folder(&env.drive, &reports, "2026").unwrap();
+    env.fake
+        .add_file(&env.drive, &year, "small.bin", &[7u8; 100])
+        .unwrap();
+    // The folder's 100 bytes and a tenth more; the 5000 outside it do not count.
+    env.state.set_free_bytes_for_tests(Some(109));
+    let (status, answer) = env
+        .call(
+            &env.admin,
+            Method::POST,
+            &format!("/api/sites/{}/libraries/sharepoint", env.site.0),
+            Some(json!({
+                "name": "Reports", "approval": env.approval, "mode": "read_write", "folder": "Reports",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{answer}");
+    assert_eq!(answer["needed"], 110);
+
+    env.state.set_free_bytes_for_tests(Some(110));
+    let (status, answer) = env
+        .call(
+            &env.admin,
+            Method::POST,
+            &format!("/api/sites/{}/libraries/sharepoint", env.site.0),
+            Some(json!({
+                "name": "Reports", "approval": env.approval, "mode": "read_write", "folder": "Reports",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
 }
 
 #[tokio::test]

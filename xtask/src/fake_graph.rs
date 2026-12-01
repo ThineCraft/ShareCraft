@@ -514,6 +514,9 @@ struct State {
     away: Option<AwayMode>,
     /// Whether `permanentDelete` is allowed (it is, to begin with).
     permanent_delete: bool,
+    /// Bytes the rest of the site holds (other libraries, versions, recycle bin), which a
+    /// drive's `quota.used` counts as SharePoint's does.
+    other_site_storage: usize,
     /// The largest file a write may make (413 over it).
     max_file_size: Option<u64>,
     /// The next write is made, and its answer is lost.
@@ -621,6 +624,7 @@ impl FakeGraph {
                 throttle: None,
                 away: None,
                 permanent_delete: true,
+                other_site_storage: 0,
                 max_file_size: None,
                 lose_next: false,
                 rewrite_next: false,
@@ -973,6 +977,12 @@ impl FakeGraph {
     /// Whether `permanentDelete` is allowed; it is, to begin with.
     pub fn set_permanent_delete(&self, allowed: bool) {
         self.state().permanent_delete = allowed;
+    }
+
+    /// Sets the bytes the rest of the site holds, which every drive's `quota.used` then counts
+    /// as SharePoint's does.
+    pub fn set_other_site_storage(&self, bytes: usize) {
+        self.state().other_site_storage = bytes;
     }
 
     /// Sets a library's settings; false when there is no such drive.
@@ -1876,14 +1886,16 @@ fn graph(st: &mut State, cx: &Context, req: &Request, rest: &[&str], app: &str) 
                 if selects(req.query(), "sharePointIds") {
                     put(&mut value, "sharePointIds", sharepoint_ids(st, d));
                 }
-                // The bytes of the live files, as the drive's quota says what it holds.
+                // As SharePoint: the quota counts the whole site, so the live files and what
+                // the rest of the site holds.
                 if selects(req.query(), "quota") {
                     let used: usize = d
                         .items
                         .values()
                         .filter(|i| !i.deleted && i.kind == Kind::File)
                         .map(|i| i.bytes.len())
-                        .sum();
+                        .sum::<usize>()
+                        + st.other_site_storage;
                     put(&mut value, "quota", json!({ "used": used }));
                 }
                 Response::json(200, &value)
@@ -2131,10 +2143,14 @@ fn item_answer(
             }
             None => {}
         }
-        (
-            item_json(d, item, hierarchical),
-            item.kind == Kind::File && !item.malware,
-        )
+        let mut value = item_json(d, item, hierarchical);
+        // As Graph: a folder's size is the bytes of the live files anywhere under it. Only a
+        // folder asked for by itself carries it here; listings leave folders at 0, as walking
+        // the drive for every folder listed would slow the fake down.
+        if item.kind != Kind::File {
+            put(&mut value, "size", json!(bytes_under(d, &item.id)));
+        }
+        (value, item.kind == Kind::File && !item.malware)
     };
     let mut value = value;
     if downloadable {
@@ -2982,6 +2998,26 @@ fn put(value: &mut Value, key: &str, entry: Value) {
     if let Value::Object(map) = value {
         map.insert(key.to_owned(), entry);
     }
+}
+
+/// The bytes of the live files anywhere under the folder `folder`.
+fn bytes_under(drive: &Drive, folder: &str) -> usize {
+    drive
+        .items
+        .values()
+        .filter(|i| !i.deleted && i.kind == Kind::File)
+        .filter(|i| {
+            let mut at = i.parent.as_deref();
+            while let Some(id) = at {
+                if id == folder {
+                    return true;
+                }
+                at = drive.items.get(id).and_then(|p| p.parent.as_deref());
+            }
+            false
+        })
+        .map(|i| i.bytes.len())
+        .sum()
 }
 
 /// An item as Graph writes it. The `shared` facet is there only for an item with permissions
