@@ -1669,6 +1669,7 @@ async fn cancel_works_without_its_task() {
                 name: "Orphan".to_owned(),
                 library_address: None,
                 continued_from: None,
+                site_role: "read".to_owned(),
             },
             OffsetDateTime::now_utc() - time::Duration::minutes(30),
         )
@@ -1700,6 +1701,7 @@ async fn orphan_run(env: &Env, purpose: SigninPurpose) -> String {
                 name: "Orphan".to_owned(),
                 library_address: None,
                 continued_from: None,
+                site_role: "read".to_owned(),
             },
             OffsetDateTime::now_utc() - time::Duration::minutes(30),
         )

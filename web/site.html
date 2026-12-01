@@ -100,6 +100,11 @@
     <input type="text" id="sharepoint-folder" autocomplete="off" spellcheck="false" aria-describedby="sharepoint-folder-note">
     <small id="sharepoint-folder-note" class="meta">Leave empty to use the whole library. Write a folder like Reports/2026.</small>
    </div>
+   <fieldset class="choice-set" id="sharepoint-mode-set" aria-describedby="sharepoint-hint" hidden>
+    <legend>What people can do</legend>
+    <label class="check"><input type="radio" name="sharepoint-mode" value="read_only" checked> Read only</label>
+    <label class="check"><input type="radio" name="sharepoint-mode" value="read_write"> Read and write</label>
+   </fieldset>
    <p class="meta" id="sharepoint-hint"></p>
    <p class="note" id="sharepoint-sentence"></p>
   </div>

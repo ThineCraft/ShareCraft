@@ -30,6 +30,9 @@ pub enum WriteState {
     Ok,
     /// A write was refused by the store: the library is read-only until that is fixed.
     Blocked,
+    /// A SharePoint library that cannot be written to for now (offline, signed out, a strict
+    /// setting): changes wait in the queue and are sent when it is back. S3 never uses it.
+    Away,
 }
 
 impl WriteState {
@@ -39,6 +42,7 @@ impl WriteState {
         match self {
             WriteState::Ok => "ok",
             WriteState::Blocked => "blocked",
+            WriteState::Away => "away",
         }
     }
 
@@ -48,6 +52,7 @@ impl WriteState {
         match word {
             "ok" => Some(WriteState::Ok),
             "blocked" => Some(WriteState::Blocked),
+            "away" => Some(WriteState::Away),
             _ => None,
         }
     }
@@ -62,6 +67,9 @@ pub enum PendingState {
     Ready,
     /// The last attempt failed; it is tried again at `next_try_at`.
     Failed,
+    /// SharePoint cannot take it now (the file is checked out there, say); it waits, with the
+    /// reason in `waiting`, until `next_try_at`. S3 never uses it.
+    Waiting,
 }
 
 impl PendingState {
@@ -72,6 +80,7 @@ impl PendingState {
             PendingState::Scanning => "scanning",
             PendingState::Ready => "ready",
             PendingState::Failed => "failed",
+            PendingState::Waiting => "waiting",
         }
     }
 
@@ -82,6 +91,7 @@ impl PendingState {
             "scanning" => Some(PendingState::Scanning),
             "ready" => Some(PendingState::Ready),
             "failed" => Some(PendingState::Failed),
+            "waiting" => Some(PendingState::Waiting),
             _ => None,
         }
     }
@@ -127,6 +137,11 @@ pub struct PendingWrite {
     pub flush: bool,
     pub first_staged_at: OffsetDateTime,
     pub staged_at: OffsetDateTime,
+    /// The place in a SharePoint library's queue (see [`crate::sharepoint_queue`]); `None` for
+    /// S3, whose writes are ordered by their staging time.
+    pub seq: Option<i64>,
+    /// Why a [`PendingState::Waiting`] write waits.
+    pub waiting: Option<String>,
 }
 
 /// What a library holds in its holding folder for a deleted bin entry.
@@ -163,14 +178,15 @@ fn held_from_row(row: &PgRow) -> Result<Held, sqlx::Error> {
     })
 }
 
-const COLUMNS: &str = "node_id, library_id, path, sha256, size, revision, base_tag, by_user, \
-                       state, error, attempts, next_try_at, flush, first_staged_at, staged_at";
+pub(crate) const COLUMNS: &str = "node_id, library_id, path, sha256, size, revision, base_tag, \
+                       by_user, state, error, attempts, next_try_at, flush, first_staged_at, \
+                       staged_at, seq, waiting";
 
-fn decode(what: &str, value: &str) -> sqlx::Error {
+pub(crate) fn decode(what: &str, value: &str) -> sqlx::Error {
     sqlx::Error::Decode(format!("unknown {what} {value:?}").into())
 }
 
-fn write_from_row(row: &PgRow) -> Result<PendingWrite, sqlx::Error> {
+pub(crate) fn write_from_row(row: &PgRow) -> Result<PendingWrite, sqlx::Error> {
     let sha256: String = row.try_get("sha256")?;
     let size: i64 = row.try_get("size")?;
     let state: String = row.try_get("state")?;
@@ -193,15 +209,17 @@ fn write_from_row(row: &PgRow) -> Result<PendingWrite, sqlx::Error> {
         flush: row.try_get("flush")?,
         first_staged_at: row.try_get("first_staged_at")?,
         staged_at: row.try_get("staged_at")?,
+        seq: row.try_get("seq")?,
+        waiting: row.try_get("waiting")?,
     })
 }
 
 /// `text` cut to [`MAX_ERROR_CHARS`] characters.
-fn cut(text: &str) -> String {
+pub(crate) fn cut(text: &str) -> String {
     text.chars().take(MAX_ERROR_CHARS).collect()
 }
 
-fn column(bytes: u64) -> i64 {
+pub(crate) fn column(bytes: u64) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
@@ -237,7 +255,8 @@ impl Db {
         if mode == SourceMode::ReadOnly {
             let pending: i64 = sqlx::query_scalar(
                 "select (select count(*) from source_writes where library_id = $1) \
-                      + (select count(*) from source_multipart where library_id = $1)",
+                      + (select count(*) from source_multipart where library_id = $1) \
+                      + (select count(*) from sharepoint_ops where library_id = $1)",
             )
             .bind(library.0)
             .fetch_one(&mut *tx)
@@ -246,8 +265,15 @@ impl Db {
                 return Err(AccessError::WritesPending);
             }
         }
+        // A library that can no longer be written to is not away from anything: its queue is
+        // empty (counted above), and "away" is a state of a library open for writing.
         sqlx::query(
-            "update library_sources set mode = $2, generation = generation + 1 \
+            "update library_sources set mode = $2, generation = generation + 1, \
+                 write_state = case when $2 = 'read_only' and write_state = 'away' \
+                                    then 'ok' else write_state end, \
+                 away_since = case when $2 = 'read_only' then null else away_since end, \
+                 away_reason = case when $2 = 'read_only' then null else away_reason end, \
+                 away_checked_at = case when $2 = 'read_only' then null else away_checked_at end \
              where library_id = $1",
         )
         .bind(library.0)
@@ -285,8 +311,13 @@ impl Db {
         state: WriteState,
         error: Option<&str>,
     ) -> Result<bool, DbError> {
+        // Away is entered through `set_away`, which says why and since when; any other state
+        // ends it.
         let done = sqlx::query(
-            "update library_sources set write_state = $2, write_error = $3 \
+            "update library_sources set write_state = $2, write_error = $3, \
+                 away_since = case when $2 = 'away' then away_since else null end, \
+                 away_reason = case when $2 = 'away' then away_reason else null end, \
+                 away_checked_at = case when $2 = 'away' then away_checked_at else null end \
              where library_id = $1 \
                and (write_state <> $2 or write_error is distinct from $3)",
         )
@@ -323,14 +354,21 @@ impl Db {
     pub async fn stage_write(&self, w: &NewPendingWrite<'_>) -> Result<String, AccessError> {
         let revision = new_external_revision();
         let mut tx = self.pool().begin().await?;
-        let mode: Option<String> =
-            sqlx::query_scalar("select mode from library_sources where library_id = $1 for share")
-                .bind(w.library.0)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if mode.as_deref() != Some(SourceMode::ReadWrite.as_str()) {
+        let source: Option<(String, String)> = sqlx::query_as(
+            "select mode, kind from library_sources where library_id = $1 for share",
+        )
+        .bind(w.library.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((mode, kind)) = source else {
+            return Err(AccessError::LibraryReadOnly);
+        };
+        if mode != SourceMode::ReadWrite.as_str() {
             return Err(AccessError::LibraryReadOnly);
         }
+        // A SharePoint library's changes are ordered by one sequence with its structure
+        // changes; each stage of a file takes a new place, after everything made before it.
+        let queued = SourceKind::parse(&kind) == Some(SourceKind::SharePoint);
         sqlx::query("select sha256 from blobs where sha256 = $1 for share")
             .bind(w.blob.hex())
             .fetch_one(&mut *tx)
@@ -388,14 +426,18 @@ impl Db {
         sqlx::query(
             "insert into source_writes \
                  (node_id, library_id, path, sha256, size, revision, base_tag, by_user, state, \
-                  error, attempts, next_try_at, flush, first_staged_at, staged_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, 'scanning', null, 0, null, $9, $10, $10) \
+                  error, attempts, next_try_at, flush, first_staged_at, staged_at, seq, waiting) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, 'scanning', null, 0, null, $9, $10, $10, \
+                     case when $12 then nextval('sharepoint_queue_seq') end, null) \
              on conflict (node_id) do update set \
                  sha256 = excluded.sha256, size = excluded.size, revision = excluded.revision, \
                  by_user = excluded.by_user, staged_at = excluded.staged_at, \
                  flush = source_writes.flush or excluded.flush, \
                  path = case when $11 then excluded.path else source_writes.path end, \
-                 state = 'scanning', error = null, attempts = 0, next_try_at = null",
+                 state = 'scanning', error = null, attempts = 0, next_try_at = null, \
+                 seq = case when $12 then nextval('sharepoint_queue_seq') \
+                            else source_writes.seq end, \
+                 waiting = null",
         )
         .bind(w.node.0)
         .bind(w.library.0)
@@ -408,6 +450,7 @@ impl Db {
         .bind(w.flush)
         .bind(w.now)
         .bind(tracked)
+        .bind(queued)
         .execute(&mut *tx)
         .await?;
         sqlx::query("update source_items set revision = $2 where node_id = $1")
@@ -473,7 +516,8 @@ impl Db {
     ) -> Result<Vec<PendingWrite>, DbError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {COLUMNS} from source_writes w \
-             where coalesce(w.next_try_at, '-infinity') <= $1 \
+             where w.seq is null \
+               and coalesce(w.next_try_at, '-infinity') <= $1 \
                and (w.flush or w.first_staged_at <= $2) \
                and not exists (select 1 from library_sources s \
                                where s.library_id = w.library_id \
@@ -497,7 +541,8 @@ impl Db {
     /// takes the content as read now, forgets what made it unavailable and the object version
     /// read, keeps the row's revision, and the row is deleted (`true`). A new file gets its
     /// item, with the path and revision of the row. If a newer stage arrived meanwhile, the row
-    /// stays, its base tag becomes `tag` (the store holds that now), and the answer is `false`.
+    /// stays, its base tag becomes `tag` (the store holds that now), and the answer is `false`;
+    /// a bucket's item then forgets its content, a SharePoint item takes `sha256` as read.
     pub async fn finish_write(
         &self,
         node: NodeId,
@@ -505,6 +550,22 @@ impl Db {
         tag: &str,
         size: u64,
         modified: OffsetDateTime,
+    ) -> Result<bool, DbError> {
+        self.finish_write_as(node, sha256, tag, size, modified, None)
+            .await
+    }
+
+    /// [`Db::finish_write`] for a write that also told the store's id of the item (`remote_id`,
+    /// a SharePoint create): the item takes that id in the same transaction, whether or not a
+    /// newer stage keeps the row, so a recorded write never leaves an item without its id.
+    pub async fn finish_write_as(
+        &self,
+        node: NodeId,
+        sha256: &[u8; 32],
+        tag: &str,
+        size: u64,
+        modified: OffsetDateTime,
+        remote_id: Option<&str>,
     ) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         // The tracking row first, then the pending row: the order [`Db::stage_write`] takes.
@@ -556,15 +617,44 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         }
+        if let Some(remote_id) = remote_id {
+            sqlx::query("update source_items set remote_id = $2 where node_id = $1")
+                .bind(node.0)
+                .bind(remote_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         if !current {
-            // The item's content is the old one no longer: forget it, so a read fetches the
-            // bucket's, also if the newer stage is withdrawn.
-            sqlx::query(
-                "update source_items set content_sha256 = null, read_at = null where node_id = $1",
+            // The item's content is the old one no longer. A bucket's is forgotten, so a read
+            // fetches it, also if the newer stage is withdrawn. SharePoint now holds exactly the
+            // bytes sent (kept as a `sent` version), so a SharePoint item takes them as read now:
+            // a discard of the newer stage while the library is away still shows them.
+            let sharepoint: bool = sqlx::query_scalar(
+                "select exists (select 1 from library_sources \
+                                where library_id = $1 and kind = 'sharepoint')",
             )
-            .bind(node.0)
-            .execute(&mut *tx)
+            .bind(library)
+            .fetch_one(&mut *tx)
             .await?;
+            if sharepoint {
+                sqlx::query(
+                    "update source_items set content_sha256 = $2, read_at = now(), \
+                         unavailable = null, missing_since = null \
+                     where node_id = $1",
+                )
+                .bind(node.0)
+                .bind(hex(sha256))
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "update source_items set content_sha256 = null, read_at = null \
+                     where node_id = $1",
+                )
+                .bind(node.0)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query("update source_writes set base_tag = $2 where node_id = $1")
                 .bind(node.0)
                 .bind(tag)

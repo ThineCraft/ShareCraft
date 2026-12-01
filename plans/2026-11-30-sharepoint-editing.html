@@ -1,0 +1,815 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint editing plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.08rem;margin:0 0 8px}h4{font-size:.98rem;margin:14px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+ul.steps{list-style:none;padding-left:0}
+ul.steps>li{padding:2px 6px 2px 1.6em;text-indent:-1.3em}
+ul.steps>li::before{content:"\2610\00a0\00a0"}
+ul.steps>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px 12px;overflow-x:auto;font:13px/1.5 Consolas,Menlo,monospace;margin:0 0 12px}
+pre code{background:none;padding:0;font-size:inherit;overflow-wrap:normal}
+.task{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:14px 16px 6px;margin:20px 0}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+.call{font-weight:600;color:var(--accent)}
+.small{font-size:.9rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>SharePoint editing: task cards</h1>
+<p class="sub">Implementation plan, 30 November 2026. Branch <code>sharepoint-editing</code> in <code>H:\Source\repos\ThineCraft\ShareCraft-sharepoint</code>, at <code>ade826e</code> (main <code>4c34531</code> plus the design). The design is <a href="2026-11-30-sharepoint-editing-design.html">2026-11-30-sharepoint-editing-design.html</a>; its decisions D126 to D137 were approved by the owner on 30 November 2026 and are binding here. Earlier SharePoint decisions: <a href="2026-11-27-sharepoint-surfacing-design.html">the surfacing design</a> and BUILDING.html section 40. Nothing below is built.</p>
+
+<div class="note">
+<p><b>Goal.</b> An administrator can switch a connected SharePoint library to read and write; ShareCraft then holds every file and every version it has seen, takes every change at once, and sends a queue of changes to SharePoint in order whenever SharePoint can be reached, with live co-authoring and a per-file History.</p>
+<p><b>Architecture.</b> SharePoint joins the external write path S3 uses (<code>source_write.rs</code>, <code>Store::SharePoint</code>): content changes stay rows of <code>source_writes</code>, structure changes become rows of a new <code>sharepoint_ops</code> table, and one sequence orders both. A new worker in the existing writer loop (<code>sharepoint_queue.rs</code>) sends them through new Graph write calls, applying the both-sides rules of design section 7; a holder (<code>sharepoint_hold.rs</code>) fetches every file and keeps versions in a <code>sharepoint_versions</code> table, outside the cache limit. WordCraft and GridCraft files keep their live rooms' Git checkpoints internally and stage each checkpoint into the queue.</p>
+<p><b>Tech stack.</b> Rust 2024 (axum, sqlx/PostgreSQL, reqwest native-tls), the fake Graph in <code>xtask</code>, plain ES modules with <code>node --test</code> for pages.</p>
+<p><b>Executors</b> use <code>superpowers:subagent-driven-development</code>: one fresh implementer per task, a review after each, the controller keeps the ledger.</p>
+</div>
+
+<h2>Contents</h2>
+<div class="scroll"><table>
+<thead><tr><th>Task</th><th>What it builds</th><th>Needs</th></tr></thead>
+<tbody>
+<tr><td>0 (controller)</td><td>Base, numbers, build target</td><td>nothing</td></tr>
+<tr><td>1</td><td>The fake Graph: writes, upload sessions, versions, roles, strict settings, away switch</td><td>0</td></tr>
+<tr><td>2</td><td>The Graph client: write calls, versions, library settings, write refusals</td><td>1</td></tr>
+<tr><td>3</td><td>Records: migration 0034, the queue, away state, the version table, the keep mark</td><td>0</td></tr>
+<tr><td>4</td><td>Grant access and setup offer read or read and write (the site role)</td><td>1</td></tr>
+<tr><td>5</td><td>The switch: write check, strict-settings refusal (D137), disk check, back to read-only</td><td>2, 3, 4</td></tr>
+<tr><td>6</td><td>Holding every file: background fetch, replaced bytes kept, eviction skips, "Holding files"</td><td>3, 5</td></tr>
+<tr><td>7</td><td>The queue worker for content: <code>Store::SharePoint</code>, order, identity, coalescing, restarts</td><td>2, 3, 5</td></tr>
+<tr><td>8</td><td>Structure changes queued: new folder, rename, move, copy, delete, restore, purge</td><td>7</td></tr>
+<tr><td>9</td><td>Away, retry every 5 minutes, checked-out files, a strict setting turned on later; library wording</td><td>7, 8</td></tr>
+<tr><td>10</td><td>Failed entries and what depends on them: retry and discard with dependents</td><td>8, 9</td></tr>
+<tr><td>11</td><td>When both sides changed (design section 7)</td><td>8, 9</td></tr>
+<tr><td>12</td><td>Live rooms for WordCraft and GridCraft in read-and-write SharePoint libraries</td><td>7, 11</td></tr>
+<tr><td>13</td><td>History: route, page, Open read-only, Restore, versions through <code>?revision=</code></td><td>6, 7</td></tr>
+<tr><td>14</td><td>Whole-branch review and one fix wave</td><td>1 to 13</td></tr>
+<tr><td>15 (owner)</td><td>Real-tenant check on test server 18788</td><td>14</td></tr>
+<tr><td>16</td><td>The records: BUILDING.html, scope.html, sequencing.html</td><td>15</td></tr>
+</tbody>
+</table></div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li><b>Values from the design.</b> Away libraries are retried every <b>5 minutes</b> (<code>REPROBE_EVERY</code>, 300 s, already in <code>source_write.rs</code>), and at once when a sync or Update now succeeds. <b>Nothing in the queue expires</b>; only a person discards an entry. Free-disk check: <b>library size + 10%</b> (<code>size + size / 10</code>). Simple upload up to <b>4 MiB</b> (4,194,304 bytes) inclusive; larger files use an upload session in pieces that are <b>multiples of 320 KiB</b> (327,680 bytes). A name taken in SharePoint becomes <code>name (2)</code> &hellip; <code>name (20)</code> (<code>numbered_name</code>, <code>LAST_NUMBER = 20</code>). Saves of a file coalesce for <b>30 seconds</b> (<code>records::source_writes::COALESCE</code>). Write check file: <code>.sharecraft-write-check-&lt;uuid&gt;.tmp</code>. Per-file limit in a read-and-write SharePoint library: the organisation's largest file (<code>config.max_file_bytes</code>), not half the cache.</li>
+<li><b>S3 behaviour unchanged.</b> Every S3 test suite passes untouched (<code>s3_write</code>, <code>s3_write_routes</code>, <code>s3_structure</code>, <code>s3_copy</code>, <code>s3_bin</code>, <code>s3_sessions</code>, <code>s3_write_unlocked</code>, <code>s3_modes</code>); S3 rows of <code>source_writes</code> have <code>seq = null</code> and the S3 worker query reads only those.</li>
+<li>Rust 2024; workspace lints deny <code>unwrap_used</code>, <code>expect_used</code>, <code>panic</code>, <code>indexing_slicing</code>; <code>unsafe_code</code> is denied, with the one narrow <code>#[allow(unsafe_code)]</code> precedent of <code>share_login.rs</code> (Task 5 adds the second, for free disk on Windows). No new crate: <code>git diff ade826e -- Cargo.lock</code> adds no package; the only <code>Cargo.toml</code> change allowed is the <code>Win32_Storage_FileSystem</code> feature on the existing <code>windows-sys</code>.</li>
+<li><b>Secrets are never built into the executable</b>, and no secret, token, download or upload-session address, delta link or Graph response body reaches a log, event, error, <code>last_error</code>, queue error or API answer. Logs carry method and path only (<code>Graph::send</code>'s rule).</li>
+<li>The server crate is <code>server</code>: <code>cargo test -p server --test &lt;file&gt; &lt;name&gt;</code>; records: <code>cargo test -p records --test &lt;file&gt; &lt;name&gt;</code>; fake: <code>cargo test -p xtask &lt;name&gt;</code>; pages: <code>node --test web/&lt;file&gt;.test.mjs</code>. Build target <code>$env:CARGO_TARGET_DIR = 'J:\cargo-target\sharecraft-sharepoint'</code>.</li>
+<li>Tests run against the fake Graph (<code>xtask/src/fake_graph.rs</code>, included by <code>#[path]</code>; <code>cargo xtask fake-graph</code> for browser checks), <b>never a real tenant</b>. Only Task 15 touches Microsoft, done by the owner.</li>
+<li><b>Local builds run targeted tests only</b> (the task's own tests plus the suites of files it touched); full runs happen on GitHub <code>check.yml</code> after a push, which needs the owner's yes.</li>
+<li>Route guard: <code>crates/server/tests/source_readonly.rs</code> counts <b>182</b> routes; every new route is classified in <code>ROUTES</code> and the count raised in the same commit (Task 13 makes it 184). Every guarded row gains a SharePoint read-and-write decision (Task 7).</li>
+<li>Migrations live in <code>crates/records/migrations</code>; the highest is <code>0033_graph_signin_callbacks.sql</code>, so this plan adds exactly one: <code>0034_sharepoint_editing.sql</code>, LF endings.</li>
+<li>Use PowerShell, not the Bash tool. Never print <code>.env</code>, database URLs or passwords. Pages pass at 375 px and in dark mode and band long lists. Plain, short sentences in everything a person sees.</li>
+<li>Commits end with a blank line and <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Merging and pushing wait for the owner.</li>
+</ul>
+
+<h2>Plan's calls (design section 12 and gaps)</h2>
+<div class="scroll"><table>
+<thead><tr><th>Call</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><span class="call">Queue shape.</span> Content entries stay rows of <code>source_writes</code> (one per node, gaining <code>seq</code>); structure entries are rows of a new <code>sharepoint_ops</code>; one sequence <code>sharepoint_queue_seq</code> orders both.</td><td>Every reader of a file's waiting change (<code>materialise</code>, <code>ExternalCheckpointer</code>, "saving", retry, discard) keeps working; S3 rows keep <code>seq = null</code>.</td></tr>
+<tr><td><span class="call">Restamp on save.</span> Each stage of a SharePoint file takes a new <code>seq</code>.</td><td>The latest bytes go after every structure change made before them; Graph addresses items by id, so the end state is the order made, and a rename is never reordered across a later save.</td></tr>
+<tr><td><span class="call">Keep mark is derived</span>: view <code>sharepoint_kept</code> (versions with bytes, and current bytes, of read-and-write SharePoint libraries). Every held blob is also pinned in <code>source_cache</code>.</td><td>A switch to read-only or a disconnect releases everything to ordinary cache at once, with no sweep and no second truth.</td></tr>
+<tr><td><span class="call">Version table</span> <code>sharepoint_versions</code>; each row has its own 40-hex <code>revision</code>.</td><td><code>?revision=</code> keeps its format and the route its shape.</td></tr>
+<tr><td><span class="call">Live rooms</span> align their Git base with the held current bytes on open (an outside revision when they differ); each checkpoint and major write stages its blob; a new <code>LiveStore::live_room_emptied</code> flushes the last one.</td><td>No second live store (design section 8).</td></tr>
+<tr><td><span class="call">History for read-only SharePoint libraries: yes</span>, online only, nothing kept.</td><td>Cheap, as the design suggests.</td></tr>
+<tr><td><span class="call">Upload pieces of 10 MiB</span> (32 &times; 320 KiB).</td><td>Within Microsoft's advice; few requests.</td></tr>
+<tr><td><span class="call">Free disk</span>: <code>disk::free_bytes</code>, Windows <code>GetDiskFreeSpaceExW</code> through <code>windows-sys</code>, elsewhere <code>df -Pk</code>.</td><td>No new crate; one small function.</td></tr>
+<tr><td><span class="call">Connect-time read and write</span> checks disk against the drive's <code>quota.used</code>; later switches against the listing.</td><td>Nothing is listed yet at connect; the drive total is the safe side.</td></tr>
+<tr><td><span class="call">New folders</span> get their <code>source_items</code> row at once (<code>remote_id</code> null); new files at their finish, as S3.</td><td><code>staged_folder</code> already needs a tracked folder for a new file inside.</td></tr>
+<tr><td><span class="call">Copy into</span> a read-and-write SharePoint library from elsewhere is queued as copy within is (new items with their bytes). Moves in or out stay refused.</td><td>Same as S3's decisions in the route guard rows.</td></tr>
+<tr><td><span class="call">Rename or move of an item SharePoint deleted</span> is dropped and logged; an edit queued for it recreates it (edit beats delete).</td><td>The design's table covers edits only; a rename is not an edit.</td></tr>
+<tr><td><span class="call">Folder delete</span> is dropped, and the folder restored in ShareCraft, when any file below it changed in SharePoint since ShareCraft's delete.</td><td>D132 applied to folders.</td></tr>
+<tr><td><span class="call">A create whose answer was lost</span> (409 on its retry) adopts the item at that name when size and QuickXorHash match the queued bytes.</td><td>No duplicate <code>(2)</code> after a restart or a cut connection.</td></tr>
+<tr><td><span class="call">Away mapping</span>: Task 9's table, in one function (<code>disposition</code>).</td><td>Design section 6 "Waiting".</td></tr>
+<tr><td><span class="call">Strict setting met after a write</span>: the library goes away with that reason, the entry stays queued and is sent again on resume.</td><td>Nothing lost (design 4.7).</td></tr>
+<tr><td><span class="call">Discard with dependents</span>: <code>DELETE &hellip;/source/writes/{node}</code> answers <code>409 discard_has_dependents {count}</code>; the page asks, then sends <code>?dependents=&lt;count&gt;</code>.</td><td>Existing routes; no new route.</td></tr>
+<tr><td><span class="call">Version list</span> refreshed on each History open while online and stored; sent and held versions are matched to SharePoint's by size and modified time.</td><td>No Graph calls on every sync; history still shows while away.</td></tr>
+<tr><td><span class="call">Write-check file hidden</span> by the listing as <code>system</code> (beside <code>~$*</code>).</td><td>A leftover from a cut check never shows.</td></tr>
+<tr><td><span class="call">Event names</span>: <code>sharepoint.covered</code>, <code>sharepoint.recreated</code>, <code>sharepoint.delete_dropped</code>, <code>sharepoint.rename_dropped</code>, <code>sharepoint.renamed_numbered</code>, <code>sharepoint.away</code>, <code>sharepoint.back</code>, <code>sharepoint.write_failed</code>, <code>sharepoint.restricted</code>, <code>sharepoint.version_restored</code>, <code>sharepoint.write_check</code>; <code>source.mode_changed</code> and <code>source.write_discarded</code> as today.</td><td>Following <code>source.*</code> naming.</td></tr>
+</tbody>
+</table></div>
+
+<h2>Review Focus</h2>
+<p>The five input classes most likely to bite people that no task's own tests would otherwise reach. Each has a named test placed in its owning task.</p>
+<div class="scroll"><table>
+<thead><tr><th>Failure mode</th><th>Test (task)</th></tr></thead>
+<tbody>
+<tr><td><b>Names</b> ShareCraft allows but SharePoint treats differently: a case-only rename (<code>report.docx</code> &rarr; <code>Report.docx</code>; SharePoint names ignore case), and a name SharePoint forbids (trailing dot, <code>.lock</code>, <code>_vti_</code>).</td><td><code>case_only_rename_goes_out_as_one_patch</code> (8); <code>forbidden_name_fails_only_its_entry_and_dependents</code> (10)</td></tr>
+<tr><td><b>Sizes at the edges</b>: 0 bytes, exactly 4,194,304, 4,194,305, and 10,485,761 (one byte into a second piece).</td><td><code>upload_sizes_around_the_limits</code> (2)</td></tr>
+<tr><td><b>A long outage with mixed changes</b>: a week of renames, a folder moved, files added inside it, a sibling deleted, then a throttled drain.</td><td><code>week_away_then_drain_in_order_under_throttle</code> (9)</td></tr>
+<tr><td><b>A lost answer or a restart mid-send</b>: Graph made the item but ShareCraft never recorded it.</td><td><code>lost_create_answer_is_adopted_not_duplicated</code>, <code>restart_mid_queue_loses_nothing</code> (7)</td></tr>
+<tr><td><b>Our own write echoed back by delta</b> taken for an outside change (a spurious covered version, or a live room replaced by its own save).</td><td><code>own_write_echo_is_not_an_outside_change</code> (11); <code>own_echo_does_not_replace_the_room</code> (12)</td></tr>
+</tbody>
+</table></div>
+
+<h2>File structure</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>crates/records/migrations/0034_sharepoint_editing.sql</code>, <code>crates/records/src/sharepoint_queue.rs</code> (new); <code>records/src/{source_writes, blobs, sources, graph_signins}.rs</code></td><td>Schema; queue, away, versions, holding; <code>seq</code>, S3-only <code>due_writes</code>, eviction skips kept bytes, replaced bytes kept, run role.</td></tr>
+<tr><td><code>xtask/src/fake_graph.rs</code>, <code>fake_graph_directory.rs</code></td><td>Writes, sessions, versions, roles, settings, away.</td></tr>
+<tr><td><code>crates/server/src/graph.rs</code>, <code>graph_directory.rs</code>, <code>api/graph_signin.rs</code></td><td>Write calls and refusals; the site role.</td></tr>
+<tr><td>New in <code>crates/server/src/</code>: <code>disk.rs</code>, <code>sharepoint_switch.rs</code>, <code>sharepoint_hold.rs</code>, <code>sharepoint_write.rs</code>, <code>sharepoint_queue.rs</code>, <code>sharepoint_live.rs</code></td><td>Free disk; the switch; holder and versions; request-side structure changes; the worker; live rooms.</td></tr>
+<tr><td><code>crates/server/src/{source_write.rs, external.rs, source_sync.rs, graph_source.rs, live_store.rs, live_room.rs, ws.rs, lib.rs}</code></td><td><code>Store::SharePoint</code>, <code>saves_to</code>, per-file limit, protected nodes, replaced bytes, room hooks, routing.</td></tr>
+<tr><td><code>crates/server/src/api/{mod.rs, nodes.rs, content.rs, docs.rs, uploads.rs, bulk.rs, sources.rs, history.rs (new)}</code></td><td>Dispatch, new errors, switch, source answer, History routes.</td></tr>
+<tr><td><code>web/{sharepoint.js, sharing.js, source-panel.js, library.js, file.js, file.html, history.js (new)}</code> + tests</td><td>Role choice, switch, holding, away and queue wording, History and version view.</td></tr>
+</tbody>
+</table></div>
+
+<h2>Shared types</h2>
+<pre><code>// records::source_writes (changed)
+pub enum WriteState { Ok, Blocked, Away }                       // "away"; S3 never uses it
+pub enum PendingState { Scanning, Ready, Failed, Waiting }      // "waiting": checked out in SharePoint
+pub struct PendingWrite { /* existing */, pub seq: Option&lt;i64&gt;, pub waiting: Option&lt;String&gt; }
+
+// records::sharepoint_queue (new)
+pub enum AwayReason { Unreachable, Throttled, SignIn, Forbidden, CheckOut, Approval, MinorVersions, RequiredColumns }
+  // "unreachable" "throttled" "sign_in" "forbidden" "check_out" "approval" "minor_versions" "required_columns"
+pub struct Away { pub since: OffsetDateTime, pub reason: AwayReason, pub checked_at: Option&lt;OffsetDateTime&gt; }
+pub enum OpKind { Folder, Rename, Delete }                      // "folder" "rename" "delete"; rename covers moves
+pub struct NewOp&lt;'a&gt; { pub library: NodeId, pub node: NodeId, pub kind: OpKind,
+    pub name: Option&lt;&amp;'a str&gt;, pub parent: Option&lt;NodeId&gt;,
+    pub old_name: Option&lt;&amp;'a str&gt;, pub old_parent: Option&lt;NodeId&gt;,
+    pub base_tag: Option&lt;&amp;'a str&gt;, pub by: UserId, pub now: OffsetDateTime }
+pub enum Queued { Content(PendingWrite),
+    Op { kind: OpKind, name: Option&lt;String&gt;, parent: Option&lt;NodeId&gt;, old_name: Option&lt;String&gt;,
+         old_parent: Option&lt;NodeId&gt;, base_tag: Option&lt;String&gt;, state: EntryState,
+         error: Option&lt;String&gt;, attempts: u32, next_try_at: Option&lt;OffsetDateTime&gt; } }
+pub enum EntryState { Ready, Waiting, Failed }
+pub struct QueueEntry { pub seq: i64, pub library: NodeId, pub node: NodeId, pub by: UserId,
+    pub made_at: OffsetDateTime, pub what: Queued }
+pub struct QueuedNodes { pub nodes: HashSet&lt;NodeId&gt;, pub new_folders: HashSet&lt;NodeId&gt;,
+    pub deleted_remote_ids: HashSet&lt;String&gt; }
+pub enum VersionReason { Listed, Opened, Covered, Sent, Replaced, Binned }
+pub struct SharePointVersion { pub id: Uuid, pub library: NodeId, pub node: NodeId, pub revision: String,
+    pub graph_version: Option&lt;String&gt;, pub label: Option&lt;String&gt;, pub size: u64,
+    pub modified_ns: Option&lt;i64&gt;, pub modified_by: Option&lt;String&gt;, pub by_user: Option&lt;UserId&gt;,
+    pub sha256: Option&lt;[u8; 32]&gt;, pub reason: VersionReason, pub covered: bool,
+    pub recorded_at: OffsetDateTime }
+pub struct NewVersion&lt;'a&gt; { pub library: NodeId, pub node: NodeId, pub graph_version: Option&lt;&amp;'a str&gt;,
+    pub label: Option&lt;&amp;'a str&gt;, pub size: u64, pub modified_ns: Option&lt;i64&gt;,
+    pub modified_by: Option&lt;&amp;'a str&gt;, pub by_user: Option&lt;UserId&gt;, pub blob: Option&lt;BlobRef&gt;,
+    pub reason: VersionReason, pub covered: bool, pub now: OffsetDateTime }
+pub struct Holding { pub files: u64, pub files_held: u64, pub bytes: u64, pub bytes_held: u64,
+    pub version_bytes: u64 }
+
+// server::source_write (changed)
+pub(crate) enum Store { S3(S3WriteTarget), SharePoint(SharePointTarget) }
+pub(crate) struct SharePointTarget { pub library: NodeId }
+pub(crate) enum SavesTo { Git, Bucket, SharePoint }             // replaces is_bucket_file's bool
+
+// server::graph (new)
+pub const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
+pub const UPLOAD_PIECE: u64 = 32 * 320 * 1024;                  // 10 MiB
+pub enum Target&lt;'a&gt; { Item(&amp;'a str), New { parent: &amp;'a str, name: &amp;'a str } }
+pub struct UploadBody { pub path: PathBuf, pub size: u64, pub quick_xor: String }
+pub struct Written { pub item: GraphItem, pub strict: Option&lt;StrictSetting&gt; }
+pub enum StrictSetting { CheckOut, Approval, MinorVersions, RequiredColumns }
+pub struct GraphVersion { pub id: String, pub modified_ns: Option&lt;i64&gt;, pub modified_by: Option&lt;String&gt;, pub size: u64 }
+pub struct LibrarySettings { pub required_columns: Vec&lt;String&gt;, pub check_out: Option&lt;bool&gt;,
+    pub approval: Option&lt;bool&gt;, pub minor_versions: Option&lt;bool&gt; }  // None: Graph cannot say
+// GraphError gains NameTaken, BadName, TooLarge
+</code></pre>
+<p class="small">Names are a proposal; a helper may adjust them to neighbouring code and says so in its report.</p>
+
+<h2>Task cards</h2>
+
+<div class="task">
+<h3>Task 0 (controller): base and numbers</h3>
+<ul class="steps">
+<li>Confirm <code>git log -1</code> is <code>ade826e</code> on <code>sharepoint-editing</code> and main has not moved past <code>4c34531</code>; if it has, rebase (only the two plan files are on the branch).</li>
+<li>Confirm the highest migration is 0033 (this plan takes 0034), the last decision D137, and <code>assert_eq!(routes.len(), 182</code> in <code>source_readonly.rs</code>. If any moved, renumber this plan first and say so in the ledger.</li>
+<li>Set <code>$env:CARGO_TARGET_DIR = 'J:\cargo-target\sharecraft-sharepoint'</code> for every helper.</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 1: the fake Graph takes writes</h3>
+<p><b>Files.</b> Modify <code>xtask/src/fake_graph.rs</code> (module doc, routing, state, tests), <code>xtask/src/fake_graph_directory.rs</code> (a grant's role read by the write checks; <code>PATCH /v1.0/sites/{id}/permissions/{perm}</code>).</p>
+<h4>What it serves (new; the documented Graph forms)</h4>
+<ul class="band">
+<li>Every write: 403 unless the app's site grant is <code>write</code>, <code>owner</code> or <code>fullcontrol</code>; 423 for a checked-out item; 400 <code>invalidRequest</code> for a name SharePoint forbids (<code>"*:&lt;&gt;?/\|</code>, trailing dot or space, <code>.lock</code>, <code>_vti_</code>, <code>desktop.ini</code>); 413 <code>maxFileSizeExceeded</code> over <code>set_max_file_size</code>.</li>
+<li><code>PUT /v1.0/drives/{d}/items/{id}/content</code> (<code>If-Match</code> mismatch 412) and <code>PUT &hellip;/items/{parent}:/{name}:/content?@microsoft.graph.conflictBehavior=fail</code> (a sibling of that name in any case: 409 <code>nameAlreadyExists</code>). The answer is the item with a new eTag, QuickXorHash, <code>lastModifiedDateTime</code> and <code>publication</code>; each write adds a version.</li>
+<li><code>POST &hellip;/items/{id}/createUploadSession</code> and <code>&hellip;/items/{parent}:/{name}:/createUploadSession</code>: <code>uploadUrl</code> on the download port; <code>PUT</code> pieces with <code>Content-Range</code> (202, last 200/201); a piece not a multiple of 327,680 bytes, except the last, is 400; an <code>Authorization</code> header there counts as a fault.</li>
+<li><code>POST &hellip;/items/{parent}/children</code> (folder, 409 on a taken name); <code>PATCH &hellip;/items/{id}</code> (<code>name</code>, <code>parentReference.id</code>; a folder moves whole in one call; case-only renames succeed).</li>
+<li><code>DELETE &hellip;/items/{id}</code> (to <code>recycle_bin</code>) and <code>POST &hellip;/items/{id}/permanentDelete</code> (403 while <code>set_permanent_delete(false)</code>); 404 for an item gone.</li>
+<li><code>GET &hellip;/items/{id}/versions</code> (newest first: <code>id</code> "1.0", "2.0" &hellip;, time, <code>lastModifiedBy</code>, size, no hash) and <code>&hellip;/versions/{vid}/content</code> (302 to the download port).</li>
+<li><code>GET /v1.0/drives/{d}/list?$expand=columns</code> (<code>required</code>) and <code>&hellip;/items/{id}/listItem?$expand=fields</code> (<code>_ModerationStatus</code>). Strict settings: check out or a required column &rarr; uploads answer <code>publication.level = "checkout"</code>; minor versions &rarr; <code>versionId = "0.1"</code>; approval &rarr; <code>_ModerationStatus = 2</code>.</li>
+<li><code>set_away(Some(Unreachable))</code>: every connection on both ports closed unanswered; <code>Throttled(secs)</code>: 503 with <code>Retry-After</code>.</li>
+</ul>
+<h4>Interfaces</h4>
+<pre><code>impl FakeGraph {
+  pub fn set_away(&amp;self, mode: Option&lt;AwayMode&gt;);            pub enum AwayMode { Unreachable, Throttled(u32) }
+  pub fn set_permanent_delete(&amp;self, allowed: bool);
+  pub fn set_library_settings(&amp;self, drive: &amp;str, s: FakeSettings) -&gt; bool;
+  pub struct FakeSettings { pub check_out: bool, pub approval: bool, pub minor_versions: bool, pub required_column: bool }
+  pub fn set_max_file_size(&amp;self, bytes: u64);
+  pub fn lose_next_answer(&amp;self);                            // performs the next write, then closes unanswered
+  pub fn content(&amp;self, drive: &amp;str, id: &amp;str) -&gt; Option&lt;Vec&lt;u8&gt;&gt;;
+  pub fn child(&amp;self, drive: &amp;str, parent: &amp;str, name: &amp;str) -&gt; Option&lt;String&gt;;  // id, case-insensitive
+  pub fn versions(&amp;self, drive: &amp;str, id: &amp;str) -&gt; Vec&lt;(String, u64)&gt;;
+  pub fn trim_versions(&amp;self, drive: &amp;str, id: &amp;str, keep: usize) -&gt; bool;
+  pub fn recycle_bin(&amp;self, drive: &amp;str) -&gt; Vec&lt;String&gt;;
+  pub fn writes(&amp;self) -&gt; u64;                                // write requests answered 2xx
+}</code></pre>
+<ul class="steps">
+<li>Write failing tests in the <code>fake_graph.rs</code> test module: <code>writes_need_the_write_role</code> (read grant: PUT 403; after the directory raises the grant to write: 201), <code>simple_put_replaces_and_adds_a_version</code> (versions go from 1 to 2, QuickXorHash matches <code>quickxor</code> of the new bytes), <code>if_match_mismatch_is_412</code>, <code>new_file_with_taken_name_is_409</code> (also for a name differing only in case), <code>upload_session_takes_320k_multiples_and_no_token</code> (a 300,000-byte piece is 400; 327,680 then the rest is 201; the fault count stays 0), <code>patch_moves_a_folder_in_one_call</code>, <code>delete_goes_to_recycle_bin_permanent_delete_does_not</code>, <code>version_content_redirects_to_download_port</code>, <code>strict_settings_show_in_publication</code>, <code>away_closes_every_connection</code>, <code>lost_answer_still_writes</code> (<code>writes()</code> is 1, the client saw no answer), and extend <code>log_has_no_query_strings</code> with an upload address.</li>
+<li>Run <code>cargo test -p xtask fake_graph</code>; expected: does not compile (<code>no method named set_away</code>).</li>
+<li>Implement in <code>fake_graph.rs</code>: items gain <code>versions: Vec&lt;(String, Vec&lt;u8&gt;, i64)&gt;</code> and an eTag that changes on every write and rename; the routing table above; the directory's grants decide the role (<code>site_grants</code>). Keep the file standard-library plus <code>serde_json</code> and <code>base64</code> only.</li>
+<li>Run the same command; all pass, and the server suites that include the fake (<code>sharepoint_sync</code>, <code>sharepoint_content</code>, <code>graph_client</code>) still compile: <code>cargo test -p server --test sharepoint_sync --no-run</code>.</li>
+<li>Commit: "SharePoint editing: the fake Graph takes writes, versions and an away switch".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 2: the Graph client writes</h3>
+<p><b>Files.</b> Modify <code>crates/server/src/graph.rs</code>. Test <code>crates/server/tests/graph_client.rs</code>.</p>
+<h4>Interfaces</h4>
+<pre><code>impl Graph {
+  pub async fn put_content(&amp;self, drive: &amp;str, target: Target&lt;'_&gt;, body: &amp;UploadBody,
+                           if_match: Option&lt;&amp;str&gt;) -&gt; Result&lt;Written, GraphError&gt;;
+  pub async fn create_folder(&amp;self, drive: &amp;str, parent: &amp;str, name: &amp;str) -&gt; Result&lt;GraphItem, GraphError&gt;;
+  pub async fn update_item(&amp;self, drive: &amp;str, id: &amp;str, name: Option&lt;&amp;str&gt;, parent: Option&lt;&amp;str&gt;,
+                           if_match: Option&lt;&amp;str&gt;) -&gt; Result&lt;GraphItem, GraphError&gt;;
+  pub async fn delete_item(&amp;self, drive: &amp;str, id: &amp;str, permanent: bool) -&gt; Result&lt;(), GraphError&gt;; // 404 is Ok
+  pub async fn child(&amp;self, drive: &amp;str, parent: &amp;str, name: &amp;str) -&gt; Result&lt;GraphItem, GraphError&gt;;
+  pub async fn versions(&amp;self, drive: &amp;str, id: &amp;str) -&gt; Result&lt;Vec&lt;GraphVersion&gt;, GraphError&gt;;
+  pub async fn open_version(&amp;self, drive: &amp;str, id: &amp;str, version: &amp;str) -&gt; Result&lt;Download, GraphError&gt;;
+  pub async fn library_settings(&amp;self, drive: &amp;str) -&gt; Result&lt;LibrarySettings, GraphError&gt;;
+  pub async fn moderation_of(&amp;self, drive: &amp;str, id: &amp;str) -&gt; Result&lt;Option&lt;i64&gt;, GraphError&gt;;
+}
+pub(crate) fn write_refusal(status: u16, code: Option&lt;&amp;str&gt;) -&gt; GraphError;      // to confirm (Task 15)
+pub(crate) fn strict_setting_of(item: &amp;Value, moderation: Option&lt;i64&gt;) -&gt; Option&lt;StrictSetting&gt;; // to confirm</code></pre>
+<h4>Rules</h4>
+<ul class="band">
+<li><code>put_content</code>: up to <code>SIMPLE_UPLOAD_MAX</code> inclusive one <code>PUT</code> (<code>Target::New</code> adds <code>conflictBehavior=fail</code>); larger, <code>createUploadSession</code> then pieces of <code>UPLOAD_PIECE</code> read from <code>body.path</code>, the last piece whatever is left. The upload address is treated as <code>DownloadUrl</code> is: host checked by <code>download_allowed</code>, sent with no token, never logged or stored. The answered QuickXorHash must equal <code>body.quick_xor</code>, else <code>Failed("SharePoint stored something other than what was sent.")</code>.</li>
+<li><code>open_version</code> reads the 302 <code>Location</code> (the client follows no redirects), checks it as a download address and opens it without a token.</li>
+<li><code>write_refusal</code> reads only <code>error.code</code> from a write's error body (never logged): 409 <code>nameAlreadyExists</code> &rarr; <code>NameTaken</code>; 400 <code>invalidRequest</code> on a name &rarr; <code>BadName</code>; 413 or <code>maxFileSizeExceeded</code> &rarr; <code>TooLarge</code>; otherwise <code>error_for(status)</code>. It is the one place to change after the real-tenant check.</li>
+<li><code>strict_setting_of</code>: <code>publication.level == "checkout"</code> &rarr; <code>CheckOut</code> (or <code>RequiredColumns</code> when <code>library_settings</code> named a required column); a <code>versionId</code> with a non-zero minor part &rarr; <code>MinorVersions</code>; <code>moderation == Some(2)</code> &rarr; <code>Approval</code>. <code>library_settings</code> reads columns through <code>/list?$expand=columns</code>; check out, approval and minor versions stay <code>None</code> unless Graph's list answer carries them (to confirm).</li>
+<li>All write calls go through <code>send</code>: the per-tenant pacer and hold-off gate cover them, so a long queue drains paced (design section 11).</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests: <code>new_file_put_and_name_taken</code> (201 then <code>Err(NameTaken)</code>), <code>replace_with_stale_if_match_is_conflict</code>, <code>upload_sizes_around_the_limits</code> (<b>Review Focus</b>: sizes 0, 4,194,304, 4,194,305 and 10,485,761; the fake's log shows one <code>PUT</code> for the first two and a session with 1 and 2 pieces for the others; bytes read back equal), <code>upload_session_sends_no_token_and_address_never_logged</code>, <code>folder_patch_delete_round_trip</code>, <code>permanent_delete_refused_falls_to_error</code> (<code>Err(Forbidden)</code>), <code>versions_listed_and_old_version_opens</code>, <code>strict_settings_are_recognised</code> (four libraries, four <code>StrictSetting</code> values), <code>write_refusals_by_code</code> (unit: the three mappings).</li>
+<li>Run <code>cargo test -p server --test graph_client</code>; expected: does not compile (<code>no method named put_content</code>).</li>
+<li>Implement in <code>graph.rs</code> as above; reuse <code>api</code>, <code>send</code>, <code>read_json</code>, <code>parse_item</code>.</li>
+<li>Run again; all pass, the existing <code>graph_client</code> tests unchanged.</li>
+<li>Commit: "SharePoint editing: Graph write calls, upload sessions and versions".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 3: records for the queue, away state and versions</h3>
+<p><b>Files.</b> Create <code>crates/records/migrations/0034_sharepoint_editing.sql</code>, <code>crates/records/src/sharepoint_queue.rs</code>, <code>crates/records/tests/sharepoint_queue.rs</code>. Modify <code>crates/records/src/{lib.rs, source_writes.rs, blobs.rs, sources.rs, graph_signins.rs}</code>.</p>
+<h4>Migration 0034 (LF endings)</h4>
+<pre><code>-- SharePoint libraries may be read and write.
+alter table library_sources drop constraint library_sources_kind_mode_check;
+alter table library_sources add constraint library_sources_kind_mode_check
+  check (kind in ('share', 's3', 'sharepoint') or mode = 'read_only');
+alter table library_sources drop constraint library_sources_write_state_check;
+alter table library_sources add constraint library_sources_write_state_check
+  check (write_state in ('ok', 'blocked', 'away'));
+alter table library_sources
+  add column away_since timestamptz,
+  add column away_reason text check (away_reason in ('unreachable', 'throttled', 'sign_in',
+    'forbidden', 'check_out', 'approval', 'minor_versions', 'required_columns')),
+  add column away_checked_at timestamptz;
+
+-- One order for a SharePoint library's content and structure changes.
+create sequence sharepoint_queue_seq;
+alter table source_writes add column seq bigint unique,                    -- null for S3
+  add column waiting text check (char_length(waiting) &lt;= 300);
+alter table source_writes drop constraint source_writes_state_check;
+alter table source_writes add constraint source_writes_state_check
+  check (state in ('scanning', 'ready', 'failed', 'waiting'));
+
+create table sharepoint_ops (
+  seq bigint primary key default nextval('sharepoint_queue_seq'),
+  library_id uuid not null references library_sources(library_id),       -- no cascade: disconnect refused
+  node_id uuid not null references nodes(id),
+  kind text not null check (kind in ('folder', 'rename', 'delete')),
+  name text check (char_length(name) between 1 and 400),
+  parent_id uuid references nodes(id),
+  old_name text check (char_length(old_name) between 1 and 400),
+  old_parent_id uuid references nodes(id),
+  base_tag text,
+  by_user uuid not null references users(id),
+  state text not null default 'ready' check (state in ('ready', 'waiting', 'failed')),
+  error text check (char_length(error) &lt;= 300),
+  attempts integer not null default 0 check (attempts &gt;= 0),
+  next_try_at timestamptz,
+  made_at timestamptz not null
+);
+create index sharepoint_ops_library on sharepoint_ops (library_id, seq);
+create index sharepoint_ops_node on sharepoint_ops (node_id);
+
+create table sharepoint_versions (
+  id uuid primary key,
+  library_id uuid not null references library_sources(library_id) on delete cascade,
+  node_id uuid not null references nodes(id),
+  revision text not null unique check (revision ~ '^[0-9a-f]{40}$'),
+  graph_version text check (char_length(graph_version) &lt;= 100),
+  label text check (char_length(label) &lt;= 40),
+  size bigint not null check (size &gt;= 0),
+  modified_ns bigint,
+  modified_by text check (char_length(modified_by) &lt;= 256),
+  by_user uuid references users(id),
+  sha256 text references blobs(sha256) on delete set null,                -- null: not held here
+  reason text not null check (reason in ('listed', 'opened', 'covered', 'sent', 'replaced', 'binned')),
+  covered boolean not null default false,
+  recorded_at timestamptz not null,
+  unique (node_id, graph_version)
+);
+create index sharepoint_versions_node on sharepoint_versions (node_id);
+create index sharepoint_versions_sha256 on sharepoint_versions (sha256);
+
+-- Bytes a read-and-write SharePoint library keeps: never evicted, not counted against the cache.
+create view sharepoint_kept (sha256) as
+  select v.sha256 from sharepoint_versions v
+    join library_sources s on s.library_id = v.library_id
+   where v.sha256 is not null and s.kind = 'sharepoint' and s.mode = 'read_write'
+  union
+  select i.content_sha256 from source_items i
+    join library_sources s on s.library_id = i.library_id
+   where i.content_sha256 is not null and s.kind = 'sharepoint' and s.mode = 'read_write';
+
+alter table graph_signin_runs
+  add column site_role text not null default 'read' check (site_role in ('read', 'write'));</code></pre>
+<p class="small">The constraint names <code>library_sources_write_state_check</code> and <code>source_writes_state_check</code> are PostgreSQL's defaults for the inline checks of 0025; the helper confirms them with <code>\d</code> on a test database before relying on them.</p>
+<h4>Interfaces</h4>
+<pre><code>impl Db {
+  // queue
+  pub async fn queue_op(&amp;self, op: &amp;NewOp&lt;'_&gt;) -&gt; Result&lt;i64, AccessError&gt;;           // LibraryReadOnly unless RW SharePoint
+  pub async fn sharepoint_queue(&amp;self, library: NodeId) -&gt; Result&lt;Vec&lt;QueueEntry&gt;, DbError&gt;; // both kinds, by seq
+  pub async fn finish_op(&amp;self, seq: i64) -&gt; Result&lt;bool, DbError&gt;;
+  pub async fn fail_entry(&amp;self, seq: i64, why: &amp;str) -&gt; Result&lt;(), DbError&gt;;
+  pub async fn wait_entry(&amp;self, seq: i64, why: &amp;str, next_try_at: OffsetDateTime) -&gt; Result&lt;(), DbError&gt;;
+  pub async fn retry_entries(&amp;self, library: NodeId, node: NodeId, now: OffsetDateTime) -&gt; Result&lt;bool, DbError&gt;;
+  pub async fn drop_entries(&amp;self, seqs: &amp;[i64]) -&gt; Result&lt;u64, DbError&gt;;
+  pub async fn queue_counts(&amp;self, library: NodeId) -&gt; Result&lt;(u64, u64), DbError&gt;;  // waiting, failed
+  pub async fn sharepoint_queued_nodes(&amp;self, library: NodeId) -&gt; Result&lt;QueuedNodes, DbError&gt;;
+  pub async fn set_remote_id(&amp;self, node: NodeId, remote_id: &amp;str) -&gt; Result&lt;(), DbError&gt;;
+  // away
+  pub async fn set_away(&amp;self, library: NodeId, reason: AwayReason, now: OffsetDateTime) -&gt; Result&lt;bool, DbError&gt;; // newly away
+  pub async fn clear_away(&amp;self, library: NodeId) -&gt; Result&lt;bool, DbError&gt;;
+  pub async fn away(&amp;self, library: NodeId) -&gt; Result&lt;Option&lt;Away&gt;, DbError&gt;;
+  pub async fn note_away_checked(&amp;self, library: NodeId, at: OffsetDateTime) -&gt; Result&lt;(), DbError&gt;;
+  // versions and holding
+  pub async fn record_version(&amp;self, v: &amp;NewVersion&lt;'_&gt;) -&gt; Result&lt;String, DbError&gt;;   // revision; pins blob in source_cache
+  pub async fn replace_listed_versions(&amp;self, node: NodeId, listed: &amp;[NewVersion&lt;'_&gt;]) -&gt; Result&lt;(), DbError&gt;;
+  pub async fn versions_of(&amp;self, node: NodeId) -&gt; Result&lt;Vec&lt;SharePointVersion&gt;, DbError&gt;;
+  pub async fn version_by_revision(&amp;self, node: NodeId, revision: &amp;str) -&gt; Result&lt;Option&lt;SharePointVersion&gt;, DbError&gt;;
+  pub async fn hold_version(&amp;self, id: Uuid, blob: &amp;BlobRef, now: OffsetDateTime) -&gt; Result&lt;(), DbError&gt;;
+  pub async fn drop_versions(&amp;self, nodes: &amp;[NodeId]) -&gt; Result&lt;u64, DbError&gt;;
+  pub async fn sharepoint_binned(&amp;self, entry: NodeId) -&gt; Result&lt;bool, DbError&gt;;
+  pub async fn holding(&amp;self, library: NodeId) -&gt; Result&lt;Holding, DbError&gt;;
+  pub async fn unheld_files(&amp;self, library: NodeId, limit: i64) -&gt; Result&lt;Vec&lt;NodeId&gt;, DbError&gt;;
+  pub async fn read_write_sharepoint_libraries(&amp;self) -&gt; Result&lt;Vec&lt;NodeId&gt;, DbError&gt;;
+}</code></pre>
+<h4>Rules for existing functions</h4>
+<ul class="band">
+<li><code>stage_write</code>: reads <code>kind</code> with <code>mode</code>; for <code>sharepoint</code> sets <code>seq = nextval('sharepoint_queue_seq')</code> on insert and on every update (the restamp call), clears <code>waiting</code>; S3 leaves <code>seq</code> null.</li>
+<li><code>due_writes</code> adds <code>and w.seq is null</code>; <code>pending_counts</code> unchanged for S3.</li>
+<li><code>coldest_cached</code> and <code>unpin_cached</code> also skip <code>sha256 in (select sha256 from sharepoint_kept)</code>; <code>cached_bytes</code> sums only what is not kept.</li>
+<li><code>set_source_mode</code>: SharePoint may be read and write; switching to read-only also counts <code>sharepoint_ops</code> (<code>WritesPending</code>). <code>disconnect_source</code> is refused the same way.</li>
+<li><code>set_graph_seen</code> and the sync's write of a changed SharePoint item (in <code>upsert_source_items</code>): when the library is read and write and the row's <code>content_sha256</code> is not null and the tag moves, the old bytes are recorded in the same transaction as a <code>replaced</code> version (old size, old <code>modified_at</code> as <code>modified_ns</code>).</li>
+<li><code>NewSigninRun</code> and <code>SigninRun</code> gain <code>site_role: String</code> (<code>"read"</code> or <code>"write"</code>).</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests in <code>crates/records/tests/sharepoint_queue.rs</code>: <code>sharepoint_can_be_read_write_and_s3_rules_stand</code>, <code>content_and_ops_share_one_order</code> (stage A, op B, stage A again: order is B then A), <code>s3_rows_have_no_seq_and_stay_due</code>, <code>sharepoint_rows_are_not_in_due_writes</code>, <code>read_only_refused_while_ops_wait</code> (<code>Err(WritesPending)</code>), <code>away_round_trip</code> (<code>set_away</code> true then false the second time; <code>clear_away</code>), <code>kept_bytes_are_never_cold_and_not_counted</code> (a kept 10-byte blob is absent from <code>coldest_cached(100)</code>, <code>unpin_cached</code> answers false, <code>cached_bytes</code> excludes it; after <code>set_source_mode(ReadOnly)</code> all three see it), <code>replaced_bytes_become_a_version</code>, <code>version_revision_is_40_hex_and_unique</code>, <code>holding_counts_files_bytes_and_versions</code>, <code>queued_nodes_include_new_folders_and_deleted_ids</code>. Extend <code>tests/blobs.rs</code> and <code>tests/source_writes.rs</code> only if they assert the changed SQL.</li>
+<li>Run <code>cargo test -p records --test sharepoint_queue</code>; expected: does not compile (<code>unresolved import records::AwayReason</code>).</li>
+<li>Implement the migration and module; re-export from <code>lib.rs</code>.</li>
+<li>Run <code>sharepoint_queue</code>, <code>source_writes</code>, <code>blobs</code>, <code>graph_sources</code>, <code>s3_sources</code>, <code>graph_signins</code> record tests; all pass.</li>
+<li>Commit: "SharePoint editing: records for the queue, away state and kept versions".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 4: Grant access and setup choose read or read and write</h3>
+<p><b>Files.</b> Modify <code>crates/server/src/graph_directory.rs</code>, <code>crates/server/src/api/graph_signin.rs</code>, <code>xtask/src/fake_graph_directory.rs</code> (PATCH a permission), <code>web/sharing.js</code>, <code>web/sharepoint.js</code>, <code>web/sharepoint.test.mjs</code>. Tests in <code>crates/server/tests/graph_signin.rs</code> and <code>crates/server/tests/graph_grant_renew.rs</code>.</p>
+<h4>Interfaces</h4>
+<pre><code>pub enum SiteRole { Read, Write }                                    // "read", "write"
+impl Directory {
+  pub async fn site_role(&amp;self, site_id: &amp;str, client_id: &amp;str) -&gt; Result&lt;Option&lt;(String, SiteRole)&gt;, DirError&gt;; // permission id; owner/fullcontrol count as Write
+  pub async fn grant_site(&amp;self, site_id: &amp;str, client_id: &amp;str, role: SiteRole) -&gt; Result&lt;(), DirError&gt;;
+  pub async fn raise_site(&amp;self, site_id: &amp;str, permission: &amp;str, role: SiteRole) -&gt; Result&lt;(), DirError&gt;; // PATCH {"roles":[..]}
+}
+// POST /api/settings/microsoft365/signins body gains  "access": "read" | "read_write"  (setup and grant; default "read")</code></pre>
+<ul class="band">
+<li><code>site_granted</code> is replaced by <code>site_role</code>. Grant steps (<code>grant_site</code> step 7 of setup and <code>grant_steps</code>): no grant &rarr; grant the asked role; a <code>read</code> grant and <code>read_write</code> asked &rarr; <code>raise_site</code>; a stronger grant is left as it is. Never lowered. The event <code>graph_site.granted</code> carries <code>"role": "read" | "write"</code>, and a raise is <code>graph_site.raised</code>.</li>
+<li>The run stores <code>site_role</code> so a run resumed after the callback grants the same role.</li>
+<li>Page: Grant access and setup show "Read only" and "Read and write" (radio, read only chosen). One sentence under "Read and write": "ShareCraft will be able to change files in this site. Each library is still read-only until an administrator switches it."</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests: <code>grant_read_write_gives_write_role</code> (the fake's <code>site_grants("team")</code> is <code>[(client, "write")]</code>), <code>grant_read_write_raises_an_existing_read_grant</code>, <code>grant_read_never_lowers_write</code>, <code>setup_with_read_write_grants_write</code>, <code>unknown_access_is_invalid_request</code> (422); in <code>web/sharepoint.test.mjs</code>: <code>grantBody includes access</code> (<code>grantBody(tenant, address, 'read_write')</code> is <code>{purpose:'grant', tenant, address, access:'read_write'}</code>).</li>
+<li>Run <code>cargo test -p server --test graph_signin grant_read_write</code> and <code>node --test web/sharepoint.test.mjs</code>; expected: compile error (<code>no variant SiteRole</code>) and <code>grantBody is not a function</code>.</li>
+<li>Implement as above.</li>
+<li>Run <code>graph_signin</code>, <code>graph_grant_renew</code>, <code>graph_directory</code>, <code>graph_setup</code> and the page test; all pass.</li>
+<li>Commit: "SharePoint editing: grant access offers read or read and write".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 5: the switch to read and write, and back</h3>
+<p><b>Files.</b> Create <code>crates/server/src/sharepoint_switch.rs</code>, <code>crates/server/src/disk.rs</code>, <code>crates/server/tests/sharepoint_switch.rs</code>. Modify <code>crates/server/src/api/{sources.rs, mod.rs}</code>, <code>crates/server/src/graph_source.rs</code> (hide the check file), <code>crates/server/src/lib.rs</code>, <code>crates/server/Cargo.toml</code> (feature only), <code>web/source-panel.js</code>, <code>web/library-settings.js</code>, <code>web/source-panel.test.mjs</code>.</p>
+<h4>Interfaces</h4>
+<pre><code>// sharepoint_switch.rs
+pub(crate) async fn to_read_write(state: &amp;AppState, actor: &amp;User, library: NodeId, size: u64) -&gt; Result&lt;(), ApiError&gt;;
+pub(crate) async fn write_check(graph: &amp;Graph, drive: &amp;str, folder: &amp;str) -&gt; Result&lt;CheckDone, CheckRefused&gt;;
+pub(crate) enum CheckDone { Clean, LeftInRecycleBin }
+pub(crate) enum CheckRefused { Role, Strict(StrictSetting), Graph(GraphError) }
+pub(crate) fn strict_sentence(s: StrictSetting) -&gt; &amp;'static str;
+// disk.rs
+pub fn free_bytes(path: &amp;Path) -&gt; std::io::Result&lt;u64&gt;;
+impl AppState { pub fn set_free_bytes_for_tests(&amp;self, bytes: Option&lt;u64&gt;); }
+// api::ApiError (new)
+SharePointWriteCheckFailed(String)        // 422 sharepoint_write_check_failed
+SharePointStrictLibrary(&amp;'static str)     // 409 sharepoint_library_strict
+NotEnoughDisk { needed: u64, free: u64 }   // 507 not_enough_disk {needed, free}</code></pre>
+<h4>Rules</h4>
+<ol class="band">
+<li>Who: <code>PATCH /api/libraries/{id}/source {"mode":"read_write"}</code> and <code>POST /api/sites/{id}/libraries/sharepoint {"mode":"read_write"}</code> are for administrators only (<code>403 read_write_admin_only</code>, before anything is asked). Back to read-only: owners, <code>409 source_writes_pending</code> while entries wait (Task 3's count).</li>
+<li>Order of checks, each a plain refusal: library settings (<code>library_settings</code>; a known strict setting &rarr; <code>SharePointStrictLibrary(strict_sentence(..))</code>); disk (<code>size + size / 10 &gt; free_bytes(config.data_dir)</code> &rarr; <code>NotEnoughDisk</code>; <code>size</code> is <code>holding().bytes</code>, or the drive's <code>quota.used</code> at connect, Plan's call); then the write check.</li>
+<li>Write check in the connected folder (or root): <code>put_content(Target::New)</code> of 16 bytes as <code>.sharecraft-write-check-&lt;uuid&gt;.tmp</code>; <code>strict_setting_of</code> on the answer (with <code>moderation_of</code>); <code>put_content(Target::Item, If-Match)</code>; <code>delete_item(permanent: true)</code>, and on 403 <code>delete_item(permanent: false)</code> with <code>CheckDone::LeftInRecycleBin</code>. <code>Forbidden</code> anywhere &rarr; <code>SharePointWriteCheckFailed("ShareCraft's app may only read this site. Run Grant access again and choose Read and write.")</code>. A strict answer deletes the file and refuses as above.</li>
+<li><code>strict_sentence(CheckOut)</code> is the design's sentence verbatim: "This library requires files to be checked out before editing in SharePoint, so ShareCraft can only read it. A SharePoint owner can turn off Require check out in the library's versioning settings." The other three: "This library requires content approval, so ShareCraft can only read it. A SharePoint owner can turn off Require content approval in the library's versioning settings." / "This library keeps draft (minor) versions, so ShareCraft can only read it. A SharePoint owner can choose major versions only in the library's versioning settings." / "This library has required columns, so ShareCraft can only read it. A SharePoint owner can make the columns optional in the library settings."</li>
+<li>Then <code>set_source_mode(ReadWrite)</code>, event <code>source.mode_changed {"mode":"read_write"}</code> and <code>sharepoint.write_check {"recycle_bin": bool}</code>, wake the holder (Task 6). The answer says <code>"write_check": "clean" | "recycle_bin"</code>; the page then says "The check left one file in SharePoint's recycle bin." when so.</li>
+<li><code>graph_source::entries_of</code> hides <code>.sharecraft-write-check-*.tmp</code> as <code>system</code>.</li>
+<li><code>disk::free_bytes</code>: Windows <code>GetDiskFreeSpaceExW</code> inside one <code>#[allow(unsafe_code)]</code> block; elsewhere <code>df -Pk &lt;path&gt;</code>, column 4 &times; 1024.</li>
+</ol>
+<ul class="steps">
+<li>Write failing tests in <code>sharepoint_switch.rs</code>: <code>only_administrators_switch</code> (owner 403), <code>read_role_is_refused_naming_the_role</code> (422, the sentence contains "Read and write"), <code>check_out_library_is_refused_with_the_sentence</code> (409 <code>sharepoint_library_strict</code>, the exact sentence), <code>approval_minor_and_required_are_refused</code>, <code>not_enough_disk_names_both_numbers</code> (free set to 1,000, library 1,000 bytes: 507 with <code>needed = 1100</code>, <code>free = 1000</code>), <code>write_check_leaves_nothing</code> (fake drive has no <code>.sharecraft-write-check-</code> item, recycle bin empty), <code>permanent_delete_refused_leaves_one_in_recycle_bin</code> (<code>"write_check":"recycle_bin"</code>), <code>connect_read_write_checks_quota</code>, <code>back_to_read_only_refused_while_changes_wait</code>, <code>check_file_is_hidden_as_system</code>; unit test in <code>disk.rs</code>: <code>free_bytes_of_temp_dir_is_positive</code>; page: <code>sharePointWriteChoice</code> shows "Read and write" only to administrators.</li>
+<li>Run <code>cargo test -p server --test sharepoint_switch</code>; expected: does not compile (<code>could not find sharepoint_switch</code>).</li>
+<li>Implement; route the SharePoint arm of <code>change</code> (<code>change_sharepoint</code>) and <code>connect_sharepoint</code> through <code>to_read_write</code>; add the three <code>ApiError</code> variants with codes.</li>
+<li>Run <code>sharepoint_switch</code>, <code>sharepoint_api</code>, <code>source_api</code>, <code>s3_modes</code>, <code>node --test web/source-panel.test.mjs</code>; all pass.</li>
+<li>Commit: "SharePoint editing: administrators switch a library to read and write after a write check".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 6: holding every file</h3>
+<p><b>Files.</b> Create <code>crates/server/src/sharepoint_hold.rs</code>, <code>crates/server/tests/sharepoint_hold.rs</code>. Modify <code>crates/server/src/{external.rs, source_sync.rs, lib.rs}</code>, <code>api/sources.rs</code> (<code>sharepoint_out</code>), <code>web/sharepoint.js</code> (<code>sharePointSummary</code>), <code>web/sharepoint.test.mjs</code>.</p>
+<h4>Interfaces</h4>
+<pre><code>pub(crate) struct Holder { task: JoinHandle&lt;()&gt; }               // dropping stops it
+pub(crate) fn start_holder(state: AppState) -&gt; Holder;
+pub async fn hold_due(state: &amp;AppState) -&gt; usize;               // files fetched this pass; for tests
+impl AppState { pub fn holder(&amp;self) -&gt; &amp;HolderWake; }          // .wake(library)
+// GET /api/libraries/{id}/source, SharePoint, adds:
+"holding": { "files": 1450, "files_held": 1203, "bytes": 4000000000, "bytes_held": 3100000000,
+             "version_bytes": 52000000, "ready": false }</code></pre>
+<ul class="band">
+<li>The holder runs per read-and-write SharePoint library not away: <code>unheld_files(library, 8)</code> and <code>external::materialise</code> each, inside the existing read turns (<code>SHARE_READS</code>, four at once). Woken by the switch, after every SharePoint sync that changed files (<code>source_sync</code>'s SharePoint arm calls <code>state.holder().wake(library)</code>), and every 60 seconds. A file that fails is left for the next pass; <code>Offline</code> stops the pass.</li>
+<li>In <code>external.rs</code>, a read-and-write SharePoint library's per-file limit is <code>config.max_file_bytes</code> (no <code>cache_max / 2</code>), in <code>materialise_graph</code>; and the sync's <code>largest</code> in <code>source_sync.rs</code> likewise.</li>
+<li><code>sharePointSummary</code> shows "Holding files: 1,203 of 1,450 (3.1 of 4.0 GB)" until every file is held, then "Ready for an outage. Files 4.0 GB, versions 52 MB." Editing is never blocked meanwhile.</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests: <code>switch_fetches_every_file</code> (after <code>hold_due</code>, <code>files_held == files</code> and <code>ready == true</code>), <code>changed_file_is_fetched_after_the_sync_not_on_open</code> (fake changes a file; one sync; one <code>hold_due</code>; the fake's download log has the new bytes before any open), <code>replaced_bytes_kept_as_a_version</code>, <code>held_files_are_not_evicted_past_the_limit</code> (cache limit 1 KiB, 10 files of 1 KiB held; <code>evict</code> removes none), <code>large_file_limit_is_max_file_not_half_cache</code>, <code>away_stops_the_pass_and_loses_nothing</code>; page: <code>summary says holding then ready</code>.</li>
+<li>Run <code>cargo test -p server --test sharepoint_hold</code>; expected: does not compile.</li>
+<li>Implement; start the holder beside the writer in <code>lib.rs</code>.</li>
+<li>Run <code>sharepoint_hold</code>, <code>sharepoint_content</code>, <code>sharepoint_sync</code>, <code>share_content</code>, <code>s3_content</code> and the page test; all pass.</li>
+<li>Commit: "SharePoint editing: a read-and-write library holds every file and keeps replaced versions".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 7: the queue worker for content</h3>
+<p><b>Files.</b> Create <code>crates/server/src/sharepoint_queue.rs</code>, <code>crates/server/tests/sharepoint_queue.rs</code>. Modify <code>crates/server/src/source_write.rs</code> (<code>Store</code>, <code>writable_place</code>, <code>write_limit</code>, <code>saves_to</code>, <code>ExternalCheckpointer::write</code>'s writable check, <code>start_writer</code>), <code>api/{nodes.rs, docs.rs, uploads.rs, content.rs}</code>, <code>ws.rs</code>, <code>lib.rs</code> (<code>open_file_room</code>), <code>source_sync.rs</code> (protected nodes), <code>crates/server/tests/source_readonly.rs</code> (a SharePoint decision on every row).</p>
+<h4>Interfaces</h4>
+<pre><code>pub async fn send_due(state: &amp;AppState, now: OffsetDateTime) -&gt; usize;    // called by start_writer after write_due
+pub(crate) fn runnable(queue: &amp;[QueueEntry], ancestors: &amp;HashMap&lt;NodeId, Vec&lt;NodeId&gt;&gt;, now: OffsetDateTime) -&gt; Vec&lt;i64&gt;;
+pub(crate) async fn saves_to(state: &amp;AppState, doc: DocId) -&gt; Result&lt;SavesTo, ApiError&gt;;  // replaces is_bucket_file
+pub(crate) fn room_kind_for(state: &amp;AppState, editor: Editor, saves: SavesTo) -&gt; RoomKind; // Live stays Live only for Git
+// source_readonly.rs: struct Row gains  sprw: Option&lt;S3rw&gt;. Here: content rows (Upload, Save,
+//   uploads) Succeeds, everything else UNAVAILABLE. Task 8 flips the structure rows (Restore and
+//   BulkRestore of a ShareCraft-deleted item included) to Succeeds; Task 12 flips LiveCheckpoint, LiveHash.</code></pre>
+<h4>The dependency rule (<code>runnable</code>)</h4>
+<pre><code>for e in queue (by seq), skipping finished:
+  blocked = any earlier unfinished x such that
+       x.node == e.node                                         // same item, any kind
+    or (x is Op Folder and x.node in ancestors[e.node])          // a folder above not yet made
+    or (e is Op and x is Op and x.state == Ready)                // structure keeps its order (name swaps)
+  runnable(e) = !blocked and due(e)
+  due(Content) = scanned clean and (flush or first_staged_at + 30 s &lt;= now) and next_try_at &lt;= now
+  due(Op)      = state == Ready and next_try_at &lt;= now
+// A failed or waiting entry blocks only by the first two lines (its dependents), never other items.</code></pre>
+<h4>Rules</h4>
+<ul class="band">
+<li><code>writable_place</code>: a read-and-write SharePoint library is <code>Place::External(Store::SharePoint(SharePointTarget{library}))</code>, never blocked (away does not stop editing). Every <code>match</code> on <code>Store::S3</code> gets a SharePoint arm (Task 8 fills structure arms; this task refuses them with <code>SourceActionUnavailable</code> so nothing reaches S3 code).</li>
+<li><code>write_limit</code>: for SharePoint, <code>config.max_file_bytes</code>.</li>
+<li><code>saves_to</code>: S3 &rarr; <code>Bucket</code>; read-and-write SharePoint &rarr; <code>SharePoint</code>; anything else &rarr; <code>Git</code>. <code>open_file_room</code> uses <code>ExternalCheckpointer</code> for <code>Bucket</code> and <code>SharePoint</code>; <code>room_kind_for</code> turns <code>Live</code> into <code>File</code> for <code>Bucket</code> only (and, until Task 12, for <code>SharePoint</code> too). <code>seat_may_edit</code> lets read-and-write SharePoint edit.</li>
+<li>Sending a content entry: target is the node's <code>remote_id</code> (<code>Target::Item</code>), else <code>Target::New{parent: parent's remote_id or the library's folder/root id, name: node's current name}</code>. Success: <code>finish_write</code> with <code>graph_tag</code> of the answer, <code>set_remote_id</code> for a new file, and a <code>sent</code> version (<code>by_user</code> the author, <code>modified_ns</code> from the answer). Section 7 checks before sending are Task 11's; this task sends.</li>
+<li><b>Identity.</b> A later entry for the same node reads <code>remote_id</code> afresh when it runs, so it uses the id a create got.</li>
+<li><b>Lost answer.</b> A <code>NameTaken</code> on a <code>Target::New</code> whose sibling (<code>child</code>) has the queued size and QuickXorHash is adopted as this file (Plan's call). Otherwise Task 8's numbering applies.</li>
+<li><b>Sync protection.</b> In <code>source_sync.rs</code>, for SharePoint, <code>listing.protected</code> also takes <code>sharepoint_queued_nodes</code>: queued nodes and everything below a queued new folder keep their recorded entries, and listing entries whose <code>remote_id</code> is in <code>deleted_remote_ids</code> are dropped.</li>
+<li>One worker: <code>start_writer</code>'s loop calls <code>write_due</code> then <code>send_due</code>; <code>send_due</code> takes up to <code>WRITES_AT_ONCE</code> runnable entries per library, one library's entries one after another.</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests in <code>sharepoint_queue.rs</code>: <code>save_is_applied_at_once_and_sent_after_30_seconds</code> (page sees new revision at once; fake unchanged at 29 s; changed after <code>send_due</code> at 30 s), <code>saves_coalesce_into_one_write</code> (5 saves, <code>writes() == 1</code>), <code>new_file_gets_its_graph_id_and_later_save_uses_it</code>, <code>upload_into_new_folder_waits_for_the_folder</code> (unit on <code>runnable</code>), <code>structure_entries_keep_their_order</code> (unit: swap of two names), <code>failed_entry_blocks_only_its_item</code> (unit), <code>lost_create_answer_is_adopted_not_duplicated</code> (<b>Review Focus</b>: <code>lose_next_answer</code>, then <code>send_due</code> twice: one item, no <code>(2)</code>), <code>restart_mid_queue_loses_nothing</code> (<b>Review Focus</b>: stage three files, drop the <code>AppState</code> with the worker paused, build a new one on the same database: all three go out in order), <code>listing_leaves_queued_items_alone</code>, <code>s3_queue_untouched</code> (an S3 library beside: its row is written by <code>write_due</code>, never by <code>send_due</code>); <code>source_readonly.rs</code>: <code>every_write_route_in_a_read_write_sharepoint_library</code> drives every row's <code>sprw</code>.</li>
+<li>Run <code>cargo test -p server --test sharepoint_queue</code>; expected: does not compile (<code>could not find sharepoint_queue in server</code>).</li>
+<li>Implement.</li>
+<li>Run <code>sharepoint_queue</code>, <code>source_readonly</code>, <code>file_session</code>, <code>s3_write</code>, <code>s3_sessions</code>, <code>s3_uploads</code>, <code>uploads</code>, <code>sharepoint_sync</code>; all pass.</li>
+<li>Commit: "SharePoint editing: content changes queued and sent in order".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 8: structure changes queued</h3>
+<p><b>Files.</b> Create <code>crates/server/src/sharepoint_write.rs</code>, <code>crates/server/tests/sharepoint_structure.rs</code>. Modify <code>sharepoint_queue.rs</code> (op sending), <code>api/{nodes.rs, bulk.rs, bin.rs}</code> and the purge path (<code>tree.rs</code> purge, called by <code>api::bin::remove</code> and the scheduled purge of <code>due_for_purge</code>).</p>
+<h4>Interfaces</h4>
+<pre><code>// sharepoint_write.rs (mirrors the S3 functions in source_write.rs)
+pub(crate) async fn create_folder(state: &amp;AppState, actor: &amp;User, library: NodeId, parent: NodeId, name: &amp;str) -&gt; Result&lt;Node, ApiError&gt;;
+pub(crate) async fn rename_or_move(state: &amp;AppState, actor: &amp;User, node: NodeId, name: Option&lt;&amp;str&gt;, parent: Option&lt;NodeId&gt;) -&gt; Result&lt;Restructured, ApiError&gt;;
+pub(crate) async fn delete(state: &amp;AppState, actor: &amp;User, node: NodeId) -&gt; Result&lt;Restructured, ApiError&gt;;
+pub(crate) async fn restore(state: &amp;AppState, actor: &amp;User, entry: NodeId) -&gt; Result&lt;Restored, ApiError&gt;;
+pub(crate) async fn copy_into(state: &amp;AppState, actor: &amp;User, node: NodeId, parent: NodeId, name: Option&lt;&amp;str&gt;) -&gt; Result&lt;NodeId, ApiError&gt;;
+pub(crate) async fn purged(state: &amp;AppState, nodes: &amp;[NodeId]);
+// ApiError (new): SourceItemNotHeld  // 409 source_item_not_held</code></pre>
+<div class="scroll"><table>
+<thead><tr><th>Change</th><th>In ShareCraft at once</th><th>Queued</th><th>When it goes out</th></tr></thead>
+<tbody>
+<tr><td>New folder</td><td><code>tree::apply</code> Create, <code>source_items</code> folder row with no <code>remote_id</code></td><td>Op <code>folder</code></td><td><code>create_folder</code>; <code>set_remote_id</code></td></tr>
+<tr><td>Rename, move</td><td><code>tree::apply</code> Rename/Move; <code>move_source_items</code></td><td>Op <code>rename</code> with <code>old_name</code>, <code>old_parent</code>; none for an item with no <code>remote_id</code> yet (its create reads the current name and parent)</td><td><code>update_item</code> by id; one call for a folder</td></tr>
+<tr><td>Copy (within, or into from elsewhere)</td><td>New nodes, bytes from the source's held or ordinary content</td><td>Op <code>folder</code> per folder; a content entry per file (<code>base_tag</code> none)</td><td>As new folders and files. A file not held while away: <code>409 source_item_not_held</code> before anything is made.</td></tr>
+<tr><td>Delete</td><td>To ShareCraft's bin; the bytes of each file below recorded as <code>binned</code> versions</td><td>Op <code>delete</code> with the file's tag as <code>base_tag</code>; none for an item never sent (its queued entries are dropped)</td><td><code>delete_item(permanent: false)</code>; 404 is done</td></tr>
+<tr><td>Restore from bin (D135)</td><td><code>tree::apply</code> Restore; <code>remote_id</code> cleared below</td><td>Folders as ops, files as content entries from the <code>binned</code> bytes</td><td>New SharePoint items</td></tr>
+<tr><td>Purge</td><td><code>drop_versions</code> for the purged nodes</td><td>Nothing</td><td>Nothing</td></tr>
+</tbody>
+</table></div>
+<ul class="band">
+<li>A taken name on a create or rename: <code>numbered_name(name, n)</code> for n = 2 to 20, the first SharePoint takes; the node is renamed in ShareCraft to match and <code>sharepoint.renamed_numbered {from, to}</code> logged. Past 20: the entry fails "Every name from (2) to (20) is taken in SharePoint."</li>
+<li>Delete and rename run without the library's source lock across the Graph call, as S3's writes do; the request itself never calls Graph.</li>
+<li>Moves between libraries stay <code>409 source_action_unavailable</code>.</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests in <code>sharepoint_structure.rs</code>: <code>new_folder_then_file_inside_goes_out_in_order</code>, <code>rename_and_move_by_id</code> (fake shows the new name and parent; one PATCH), <code>case_only_rename_goes_out_as_one_patch</code> (<b>Review Focus</b>: <code>report.docx</code> &rarr; <code>Report.docx</code>, one PATCH, no <code>(2)</code>, ShareCraft keeps <code>Report.docx</code>), <code>rename_of_unsent_file_is_folded_into_its_create</code> (no PATCH in the fake log), <code>folder_move_is_one_call_whatever_its_size</code> (1,500 files below), <code>copy_is_queued_as_new_items_with_bytes</code>, <code>copy_of_unheld_file_while_away_is_refused</code>, <code>delete_goes_to_sharepoint_recycle_bin_and_bytes_stay_in_ours</code>, <code>restore_makes_a_new_sharepoint_item</code> (new Graph id, the old one still in the fake's recycle bin), <code>purge_drops_held_bytes_and_versions</code>, <code>taken_name_is_numbered_and_renamed_here</code>.</li>
+<li>Run <code>cargo test -p server --test sharepoint_structure</code>; expected: does not compile.</li>
+<li>Implement; dispatch the <code>Store::SharePoint</code> arms in <code>nodes.rs</code> (<code>create</code>, <code>restructure_place</code>, <code>delete_checked</code>, <code>restore_checked</code> via <code>sharepoint_binned</code>, <code>copy_place</code>/<code>copy_checked</code>) and <code>bulk.rs</code>; flip the structure rows' <code>sprw</code> in <code>source_readonly.rs</code> to <code>Succeeds</code> (MoveIn, MoveOut and their bulk forms stay <code>UNAVAILABLE</code>).</li>
+<li>Run <code>sharepoint_structure</code>, <code>sharepoint_queue</code>, <code>source_readonly</code>, <code>s3_structure</code>, <code>s3_copy</code>, <code>s3_bin</code>, <code>copy_bulk</code>, <code>bin</code>; all pass.</li>
+<li>Commit: "SharePoint editing: new folders, renames, moves, copies, deletes and restores are queued".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 9: away, retry pacing, checked-out files and a strict setting turned on later</h3>
+<p><b>Files.</b> Modify <code>sharepoint_queue.rs</code>, <code>graph_source.rs</code> (a successful sync clears away), <code>api/sources.rs</code> (<code>sharepoint_out</code>, <code>sync_now</code>), <code>web/sharepoint.js</code>, <code>web/source-panel.js</code>, <code>web/library.js</code>, <code>web/file.js</code> and their tests. Tests in <code>crates/server/tests/sharepoint_away.rs</code> (new).</p>
+<h4>Interfaces</h4>
+<pre><code>pub(crate) enum Disposition { Done, Away(AwayReason), Wait(String), Fail(String), Numbered, Conflict }
+pub(crate) fn disposition(error: &amp;GraphError) -&gt; Disposition;     // the mapping below, one place
+pub(crate) async fn back(state: &amp;AppState, library: NodeId);       // clear away, log sharepoint.back, wake
+// GET /api/libraries/{id}/source, SharePoint, adds:
+"write_state": "ok" | "away", "away_since": rfc3339 | null, "away_reason": "unreachable" | ...,
+"write_error": sentence | null, "writes": { "saving": 37, "failed": 1 }
+// GET /api/docs/{id} for a file with a queued entry: "external": { ..., "waiting": true,
+//   "waiting_reason": sentence | null, "failed": sentence | null }</code></pre>
+<div class="scroll"><table>
+<thead><tr><th>Graph answer</th><th>Disposition</th></tr></thead>
+<tbody>
+<tr><td><code>Offline</code>, <code>Failed(SERVER_TROUBLE)</code></td><td><code>Away(Unreachable)</code></td></tr>
+<tr><td><code>Throttled</code> (always over 60 s when it reaches here)</td><td><code>Away(Throttled)</code>; the hold-off gate already paces shorter waits</td></tr>
+<tr><td><code>Unauthorized</code></td><td><code>Away(SignIn)</code></td></tr>
+<tr><td><code>Forbidden</code></td><td><code>Away(Forbidden)</code></td></tr>
+<tr><td><code>Locked</code></td><td><code>Wait("Checked out in SharePoint by {name}.")</code> with the name from <code>Graph::item</code>'s <code>checked_out_by</code>; this entry and its dependents retried every 5 minutes</td></tr>
+<tr><td><code>NameTaken</code></td><td><code>Numbered</code> (Task 8)</td></tr>
+<tr><td><code>Conflict</code> (412)</td><td><code>Conflict</code> (Task 11, once)</td></tr>
+<tr><td><code>BadName</code>, <code>TooLarge</code>, <code>Failed(REFUSED)</code>, <code>Failed(OUT_OF_SPACE)</code></td><td><code>Fail(sentence)</code> (Task 10)</td></tr>
+<tr><td>A write answered with <code>Written.strict = Some(s)</code></td><td><code>Away(s as reason)</code>; the entry stays queued; the page gives <code>strict_sentence(s)</code> and "Turn the setting off in SharePoint, or discard the waiting changes and switch the library back to read-only."</td></tr>
+</tbody>
+</table></div>
+<ul class="band">
+<li>An away library sends nothing until <code>away_checked_at + 5 min &lt;= now</code>; then the first runnable entry is tried. Success: <code>back</code>, and the rest flows. A sync that completes, or Update now that succeeds, calls <code>back</code> at once. Nothing expires; no attempt count gives up.</li>
+<li>Wording, exactly: library "SharePoint can't be reached since Tue 14:02. 37 changes waiting. Editing carries on." (the reason picks the first sentence: "Microsoft 365 stopped accepting ShareCraft's sign-in since &hellip;", "ShareCraft's app lost its write access to this site since &hellip;", "SharePoint asked ShareCraft to slow down since &hellip;"); file "Waiting to go to SharePoint"; a checked-out wait names the person.</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests: <code>unreachable_marks_away_and_editing_carries_on</code> (save while <code>set_away(Unreachable)</code>: 200, revision moves, <code>write_state == "away"</code>), <code>away_is_retried_every_five_minutes_not_sooner</code> (at 4 min 59 s no request reaches the fake; at 5 min one does), <code>successful_sync_brings_it_back_at_once</code>, <code>lost_write_role_is_away_not_failed</code>, <code>expired_secret_is_away</code>, <code>checked_out_file_holds_only_its_entries</code> (another file goes out; the waiting one names "Sam"), <code>strict_setting_turned_on_later_stops_the_queue</code> (fake turns on check out; next write: away <code>check_out</code>, entry still queued; turned off: sent), <code>nothing_expires_after_a_week</code> (clock + 8 days), <code>week_away_then_drain_in_order_under_throttle</code> (<b>Review Focus</b>: 200 mixed entries made over a simulated week, folder moved after files were added inside, a sibling deleted; fake throttles 503 for 30 s during the drain; the fake's final tree equals ShareCraft's and the write log is in <code>seq</code> order); page tests: <code>awayText</code>, <code>fileWaitingText</code>.</li>
+<li>Run <code>cargo test -p server --test sharepoint_away</code>; expected: does not compile.</li>
+<li>Implement.</li>
+<li>Run <code>sharepoint_away</code>, <code>sharepoint_queue</code>, <code>sharepoint_structure</code>, <code>sharepoint_sync</code>, page tests; all pass.</li>
+<li>Commit: "SharePoint editing: an unreachable library waits and editing carries on".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 10: failed entries and what depends on them</h3>
+<p><b>Files.</b> Modify <code>sharepoint_queue.rs</code>, <code>source_write.rs</code> (<code>retry</code>, <code>discard_write</code> dispatch to SharePoint), <code>api/sources.rs</code> (<code>discard_write</code> takes <code>?dependents=</code>), <code>api/mod.rs</code>, <code>web/source-panel.js</code>, <code>web/file.js</code> + tests. Tests in <code>crates/server/tests/sharepoint_failures.rs</code> (new).</p>
+<h4>Interfaces</h4>
+<pre><code>pub(crate) fn dependents(queue: &amp;[QueueEntry], failed: i64, below: &amp;HashMap&lt;NodeId, HashSet&lt;NodeId&gt;&gt;) -&gt; Vec&lt;i64&gt;;
+pub(crate) async fn retry(state: &amp;AppState, actor: &amp;User, library: NodeId, node: NodeId) -&gt; Result&lt;(), ApiError&gt;;
+pub(crate) async fn discard(state: &amp;AppState, actor: &amp;User, library: NodeId, node: NodeId, confirmed: Option&lt;u64&gt;) -&gt; Result&lt;u64, ApiError&gt;;
+// ApiError (new): DiscardHasDependents(u64)   // 409 discard_has_dependents {"count": n}
+// POST /api/libraries/{id}/source/writes/{node}/retry       (existing)
+// DELETE /api/libraries/{id}/source/writes/{node}[?dependents=n]  (existing route)</code></pre>
+<ul class="band">
+<li><code>dependents(failed)</code> = later entries for the same node, plus, when the failed entry is a folder create, every later entry for a node below that folder (transitively). Retry sets the failed entry ready (attempts 0) and wakes the worker; its dependents were never failed and go when it does.</li>
+<li>Discard: <code>own_write</code> rules (author or owner). With dependents and <code>confirmed</code> missing or different from their count: <code>DiscardHasDependents(count)</code>. Then, newest first, each entry is undone in ShareCraft and dropped: a new file's content &rarr; the node deleted; a changed file's content &rarr; the node back to its SharePoint bytes (as S3's discard); a folder create &rarr; the folder removed; a rename &rarr; back to <code>old_name</code>/<code>old_parent</code>; a delete &rarr; restored from the bin. Event <code>source.write_discarded {node, count}</code>.</li>
+<li>Restricted (design section 7, last row): a content entry whose item now has its own permissions (and the library does not show restricted) fails with "This file now has its own permissions in SharePoint, so ShareCraft did not write to it. An owner can discard the change or save it elsewhere." and <code>sharepoint.restricted</code> is logged. ShareCraft never writes to it.</li>
+<li>Page: a failed file shows the reason with Retry and Discard; Discard with dependents asks "Discard this change and the 3 changes that depend on it? They are undone here too." then sends <code>?dependents=3</code>.</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests: <code>forbidden_name_fails_only_its_entry_and_dependents</code> (<b>Review Focus</b>: a file named <code>.lock</code> and a rename to <code>draft.</code>: those two fail with their reasons; an unrelated save goes out), <code>failed_folder_holds_back_everything_inside_only</code>, <code>retry_sends_the_entry_then_its_dependents</code>, <code>discard_asks_with_the_count_first</code> (409 <code>{"count":3}</code>, nothing changed), <code>discard_with_count_undoes_all_here</code> (tree as before the four changes), <code>discard_by_someone_else_is_403</code>, <code>too_large_for_sharepoint_fails_with_reason</code>, <code>restricted_item_is_held_as_failed</code>; unit: <code>dependents_rule</code>; page: <code>discardQuestion(3)</code>.</li>
+<li>Run <code>cargo test -p server --test sharepoint_failures</code>; expected: does not compile.</li>
+<li>Implement.</li>
+<li>Run <code>sharepoint_failures</code>, <code>sharepoint_queue</code>, <code>s3_write_routes</code>, page tests; all pass.</li>
+<li>Commit: "SharePoint editing: a failed change holds back only what depends on it".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 11: when both sides changed</h3>
+<p><b>Files.</b> Modify <code>sharepoint_queue.rs</code>, <code>sharepoint_hold.rs</code> (<code>keep_covered</code>), <code>external.rs</code> (download into the store for a given item, reused). Tests in <code>crates/server/tests/sharepoint_conflicts.rs</code> (new).</p>
+<h4>Interfaces</h4>
+<pre><code>pub(crate) async fn keep_covered(state: &amp;AppState, library: NodeId, node: NodeId, seen: &amp;GraphItem, url: &amp;DownloadUrl) -&gt; Result&lt;(), ExternalError&gt;;
+pub(crate) enum Before { Send { if_match: Option&lt;String&gt; }, Recreate, Drop(&amp;'static str), Hold(String) }
+pub(crate) fn decide(entry: &amp;Queued, seen: Option&lt;&amp;GraphItem&gt;, show_restricted: bool) -&gt; Before;</code></pre>
+<h4>The decision table (<code>decide</code>; <code>seen</code> is <code>Graph::item</code> by <code>remote_id</code> just before sending)</h4>
+<div class="scroll"><table>
+<thead><tr><th>Entry</th><th>SharePoint now</th><th>Before</th><th>Then</th></tr></thead>
+<tbody>
+<tr><td>Content</td><td>Same tag as <code>base_tag</code></td><td><code>Send{if_match: etag}</code></td><td>As Task 7</td></tr>
+<tr><td>Content</td><td>Other tag (edited there)</td><td><code>Send{if_match: etag}</code> after <code>keep_covered</code></td><td>Covered version kept with <code>covered = true</code>; <code>sharepoint.covered</code></td></tr>
+<tr><td>Content</td><td>Other name or parent</td><td><code>Send</code> by id</td><td>The sync brings the new name and place</td></tr>
+<tr><td>Content</td><td>Gone (404 or deleted)</td><td><code>Recreate</code></td><td><code>Target::New</code> at the node's place, missing folders above made again first (<code>create_folder</code> chain); new <code>remote_id</code>; <code>sharepoint.recreated</code></td></tr>
+<tr><td>Content</td><td>Own permissions, not shown</td><td><code>Hold(restricted sentence)</code></td><td>Failed (Task 10)</td></tr>
+<tr><td>Delete</td><td>Other tag (edited there)</td><td><code>Drop</code></td><td>Restore the node from ShareCraft's bin; the sync brings SharePoint's version; <code>sharepoint.delete_dropped</code></td></tr>
+<tr><td>Delete (folder)</td><td>Any file below with another tag than its <code>binned</code> version</td><td><code>Drop</code></td><td>As above, Plan's call</td></tr>
+<tr><td>Rename</td><td>Other name or parent</td><td><code>Send{if_match: None}</code></td><td>ShareCraft's name and place on top</td></tr>
+<tr><td>Rename</td><td>Gone</td><td><code>Drop</code></td><td><code>sharepoint.rename_dropped</code>, Plan's call</td></tr>
+<tr><td>New file or folder in a folder</td><td>The folder is gone</td><td><code>Recreate</code></td><td>The folder is made again to hold them</td></tr>
+<tr><td>Any content send</td><td>412 between <code>decide</code> and the write</td><td>Once more from the top</td><td>A second 412 defers the entry 30 s</td></tr>
+</tbody>
+</table></div>
+<ul class="band">
+<li><b>Echo.</b> Before treating a tag as "edited there", the worker compares it with the <code>sent</code> versions of the node: a tag ShareCraft itself wrote is never an outside change, and the holder does not record it as <code>replaced</code>.</li>
+<li>A SharePoint change with nothing queued for the file simply becomes current (Task 6 keeps the bytes it replaces).</li>
+<li>Every case is an event on the file (<code>node</code> set), shown in its History (Task 13).</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests: <code>edited_both_sides_keeps_sharepoint_version_then_writes_ours</code> (fake has two versions after; ShareCraft holds the covered bytes, <code>covered == true</code>), <code>covered_version_kept_even_when_sharepoint_trims_versions</code> (<code>trim_versions(keep 1)</code>), <code>edit_written_where_sharepoint_moved_it</code>, <code>edit_beats_sharepoint_delete</code>, <code>sharepoint_edit_beats_our_delete</code>, <code>folder_delete_dropped_when_a_file_below_changed</code>, <code>our_rename_wins_over_theirs</code>, <code>rename_of_item_deleted_there_is_dropped</code>, <code>files_added_to_a_folder_deleted_there_recreate_it</code>, <code>same_name_used_there_takes_number_two</code>, <code>own_write_echo_is_not_an_outside_change</code> (<b>Review Focus</b>: after our write and one sync, no <code>covered</code> or <code>replaced</code> version, no event); unit: <code>decide_table</code> (one case per row).</li>
+<li>Run <code>cargo test -p server --test sharepoint_conflicts</code>; expected: does not compile.</li>
+<li>Implement.</li>
+<li>Run <code>sharepoint_conflicts</code>, <code>sharepoint_queue</code>, <code>sharepoint_structure</code>, <code>sharepoint_hold</code>; all pass.</li>
+<li>Commit: "SharePoint editing: ShareCraft's change goes on top after the covered version is kept".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 12: live rooms in read-and-write SharePoint libraries</h3>
+<p><b>Files.</b> Create <code>crates/server/src/sharepoint_live.rs</code>, <code>crates/server/tests/sharepoint_live.rs</code>. Modify <code>live_store.rs</code> (<code>LiveDb</code> gains <code>stage: Option&lt;LiveStager&gt;</code>; trait method <code>live_room_emptied</code>), <code>live_room.rs</code> (call it where <code>live.session_ended</code> is emitted), <code>lib.rs</code> (<code>open_live_room</code>), <code>ws.rs</code> (<code>room_kind_for</code>, <code>live_session</code>), <code>api/content.rs</code> (<code>live_checkpoint</code>, <code>live_checkpoint_hash</code>, <code>live_base</code>), <code>api/nodes.rs</code> (<code>require_not_connected</code>), <code>sharepoint_hold.rs</code>.</p>
+<h4>Interfaces</h4>
+<pre><code>pub(crate) async fn align_base(state: &amp;AppState, doc: DocId) -&gt; Result&lt;(), ApiError&gt;;  // held current bytes into Git when they differ
+pub(crate) async fn adopt_outside(state: &amp;AppState, doc: DocId, blob: BlobRef) -&gt; Result&lt;(), ApiError&gt;;
+#[derive(Clone)] pub(crate) struct LiveStager { state: AppState }
+impl LiveStager { pub(crate) async fn staged(&amp;self, doc: DocId, blob: BlobRef, by: UserId); pub(crate) async fn flush(&amp;self, doc: DocId); }
+trait LiveStore { fn live_room_emptied(&amp;self, doc: DocId) -&gt; impl Future&lt;Output = ()&gt; + Send; }  // Db, MemStore: nothing
+pub(crate) async fn require_live_allowed(db: &amp;Db, doc: DocId) -&gt; Result&lt;(), ApiError&gt;;    // replaces require_not_connected at the live routes</code></pre>
+<ul class="band">
+<li><code>room_kind_for</code> keeps <code>Live</code> for <code>SavesTo::SharePoint</code>; other file types keep the file session (<code>ExternalCheckpointer</code>).</li>
+<li><code>align_base</code> runs before a room opens and in <code>live_base</code>: when Git's current blob for the doc is not the held current bytes (pending write's, else the item's), the held bytes are committed as a new revision on top (<code>write_claimed</code>, <code>Origin::EditorSave</code>), so opening never needs SharePoint. Bytes not held yet: <code>external::materialise</code> first (offline: the usual offline answer).</li>
+<li>After <code>write_live_checkpoint</code> and <code>write_live_major</code> succeed, <code>LiveDb</code> calls <code>stager.staged(doc, blob, writer)</code>, which stages a normal coalesced write (<code>source_write::stage</code>, <code>flush: false</code>, <code>seen_revision</code> none, <code>base_tag</code> the item's tag); <code>live_room_emptied</code> flushes it (<code>flush_write</code>). Git checkpoints, verification, disputes and recovery are unchanged and stay internal.</li>
+<li>A newer SharePoint version, with nothing queued for the file: when the holder has its bytes, <code>adopt_outside</code> commits them to Git on top; the room's next checkpoint meets <code>Stale</code> and its existing outside-replacement recovery keeps its unsaved changes on top. With a write queued, nothing is adopted: section 7 applies when it is sent. Our own echo (Task 11's check) is never adopted.</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests: <code>wordcraft_file_opens_in_a_live_room</code> (<code>GET /api/docs/{id}</code> answers the live kind), <code>other_files_keep_the_file_session</code>, <code>room_opens_while_away_from_held_bytes</code>, <code>checkpoints_stage_one_coalesced_write</code> (three checkpoints in 30 s: one SharePoint write with the last bytes), <code>last_save_flushed_when_room_empties</code>, <code>newer_sharepoint_version_replaces_under_the_room</code> (the room's unsaved change survives on top), <code>own_echo_does_not_replace_the_room</code> (<b>Review Focus</b>), <code>git_history_not_in_history</code> (Task 13's route lists no Git revision); in <code>live_store.rs</code> unit tests, <code>MemStore</code> compiles with the new method.</li>
+<li>Run <code>cargo test -p server --test sharepoint_live</code>; expected: does not compile.</li>
+<li>Implement; flip the LiveCheckpoint and LiveHash rows' <code>sprw</code> to <code>Succeeds</code>.</li>
+<li>Run <code>sharepoint_live</code>, <code>live_room</code>, <code>file_session</code>, <code>two_sessions</code>, <code>source_readonly</code>, <code>cargo test -p server --lib live_store</code>; all pass.</li>
+<li>Commit: "SharePoint editing: WordCraft and GridCraft files co-author live and save to the queue".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 13: History</h3>
+<p><b>Files.</b> Create <code>crates/server/src/api/history.rs</code>, <code>crates/server/tests/sharepoint_history.rs</code>, <code>web/history.js</code>, <code>web/history.test.mjs</code>. Modify <code>api/mod.rs</code> (two routes), <code>api/content.rs</code> (<code>download</code>), <code>external.rs</code> (<code>fetch_version</code>), <code>sharepoint_hold.rs</code>, <code>web/file.js</code>, <code>web/file.html</code>, <code>crates/server/tests/source_readonly.rs</code> (182 &rarr; 184; <code>GET /api/docs/{id}/history</code> Read; <code>POST /api/docs/{id}/history/restore</code> Guarded with a row whose ordinary and S3 answer is <code>404 not_found</code>, History being SharePoint-only, and SharePoint <code>Succeeds</code>; if <code>Row</code> cannot express a 404 as the ordinary answer, the helper adds that and says so).</p>
+<h4>Interfaces</h4>
+<pre><code>// GET /api/docs/{id}/history   (anyone who can see the file; SharePoint files only, else 404)
+{ "online": true, "kept": true,              // kept: read and write library
+  "versions": [ { "revision": "&lt;40 hex&gt;" | null, "kind": "waiting" | "sharepoint" | "sharecraft",
+      "label": "4.0" | null, "at": rfc3339, "by": "Sam", "where": "sharepoint" | "sharecraft",
+      "size": 1234, "held": true, "covered": false, "current": false, "can_restore": true } ] }
+// POST /api/docs/{id}/history/restore  {"revision": "&lt;40 hex&gt;"}  -&gt; 200 {"revision": new}
+pub(crate) async fn fetch_version(state: &amp;AppState, node: NodeId, v: &amp;SharePointVersion) -&gt; Result&lt;Ready, ExternalError&gt;;
+pub(crate) fn match_versions(listed: &amp;[GraphVersion], held: &amp;[SharePointVersion]) -&gt; Vec&lt;HistoryRow&gt;;</code></pre>
+<ul class="band">
+<li>The list joins: SharePoint's versions (<code>Graph::versions</code>, stored with <code>replace_listed_versions</code> when online, read from the table when away), held versions (matched to listed ones by <code>graph_version</code>, else by size and <code>modified_ns</code>), and the waiting change (<code>pending_write</code>), newest first. <code>by</code> is the ShareCraft person for <code>sent</code> rows (D136) and SharePoint's <code>lastModifiedBy</code> otherwise. Not held and away: <code>held: false</code> and the page says "Not held here (opens when SharePoint is back)".</li>
+<li>Read-only SharePoint libraries: the list is fetched live, nothing stored, <code>kept: false</code>, <code>can_restore: false</code>; away: <code>503</code> with the usual offline sentence (Plan's call).</li>
+<li><code>GET /api/docs/{id}/content?revision=</code>: a revision found by <code>version_by_revision</code> is served from held bytes through the scan gate (<code>423 held</code> while scanned); not held: <code>fetch_version</code> (<code>open_version</code>, size checked, QuickXorHash when given, pinned, scanned) and, in a read-and-write library, kept as <code>opened</code>. Otherwise the existing <code>load_at</code> and current paths, unchanged.</li>
+<li>Restore (needs edit on the file): stages the version's bytes as a new save (<code>source_write::stage</code>, flushed), so it works away and becomes a new version; <code>sharepoint.version_restored {revision}</code>. Not held while away: <code>409 source_item_not_held</code>.</li>
+<li>Page: History on the file page's menu (<code>file.js</code>) for SharePoint files: a banded list as in the design's mock-up, "Covered by a ShareCraft change" on covered rows, Open and Restore buttons. Open: WordCraft and GridCraft load <code>file.html?doc=&lt;id&gt;&amp;version=&lt;revision&gt;</code>, which opens no session and hosts the editor read-only (<code>canEdit: false</code>) on <code>contentUrl(revision)</code> with a bar "Version 3.0, 28 Nov 16:40. Read-only." and Restore; other types the normal preview of that content; otherwise Download.</li>
+</ul>
+<ul class="steps">
+<li>Write failing tests: <code>history_joins_sharepoint_held_and_waiting</code> (four rows as in the design's mock-up, newest first), <code>history_shows_while_away_from_the_stored_list</code>, <code>open_unheld_version_fetches_and_keeps_it</code>, <code>open_version_waits_for_scan</code> (423), <code>restore_queues_a_new_save_and_works_away</code>, <code>restore_needs_edit</code> (403), <code>read_only_library_history_online_only</code>, <code>person_shown_for_sharecraft_versions</code>, <code>route_count_is_184</code> (the guard); page: <code>historyRows</code>, <code>versionBar</code>.</li>
+<li>Run <code>cargo test -p server --test sharepoint_history</code> and <code>node --test web/history.test.mjs</code>; expected: compile error and missing module.</li>
+<li>Implement.</li>
+<li>Run <code>sharepoint_history</code>, <code>source_readonly</code>, <code>content</code>, <code>sharepoint_content</code>, <code>s3_serving</code>, page tests; all pass.</li>
+<li>Commit: "SharePoint editing: a file's History, read-only versions and restore".</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 14: whole-branch review and one fix wave</h3>
+<ul class="band">
+<li>A reviewer reads the whole diff against the design with these in focus: the five Review Focus classes and their tests; S3 untouched (<code>seq is null</code> everywhere S3 reads); no upload or download address, token or Graph body in any log, event or error; the dependency rule and <code>decide</code> table against design sections 6 and 7; nothing lost on every path (away, failure, discard asks first, restart); the keep mark released on read-only and disconnect; <code>unsafe</code> only in <code>disk.rs</code>.</li>
+<li>One fix wave; then a push for CI with the owner's yes.</li>
+</ul>
+</div>
+
+<div class="task">
+<h3>Task 15 (owner): real-tenant check on test server 18788</h3>
+<p>The owner runs it; nothing secret goes into chat. Each line settles a "to confirm" of design section 11; results go to the ledger and, where they differ, a small change to <code>write_refusal</code>, <code>strict_setting_of</code> or <code>library_settings</code> only.</p>
+<ol class="band">
+<li>Grant access with "Read and write" on the test site; the grant shows role <code>write</code> in Graph Explorer (<code>GET /sites/{id}/permissions</code>).</li>
+<li>Switch the test library: does the write check delete permanently, or leave one item in the recycle bin? (Does <code>write</code> allow <code>permanentDelete</code>?)</li>
+<li>Upload files of 0 B, 4 MiB, 4 MiB + 1 B and 30 MB; open each in SharePoint; compare SHA-256 with the ShareCraft copy.</li>
+<li>Rename, case-only rename, move a folder with files, delete, restore from ShareCraft's bin; check SharePoint's recycle bin holds the original.</li>
+<li>Save a name SharePoint forbids (<code>a.lock</code>) and an over-limit file if practical: record the status and <code>error.code</code> Graph answers (for <code>write_refusal</code>).</li>
+<li>Turn on Require check out, then content approval, then minor versions, then a required column, one at a time: does the switch refuse with the right sentence from <code>library_settings</code>, or only through the write check? Record <code>publication</code> and <code>_ModerationStatus</code> of the test file.</li>
+<li>With a library already read and write, turn Require check out on and save: the queue stops with the sentence; turn it off: it goes out.</li>
+<li>Edit the same file in SharePoint and in ShareCraft while ShareCraft's network is cut (firewall rule on 18788); reconnect: SharePoint shows ShareCraft's version on top with SharePoint's as the previous, and ShareCraft's History shows "covered".</li>
+<li>Check out a file in SharePoint in the browser and save it in ShareCraft: the page names who has it; check it in: it goes out.</li>
+<li>Open an old version from History: does Graph give a QuickXorHash for it? Trim versions to 1 in library settings: the covered one is still held.</li>
+<li>Queue 200 changes while away, reconnect: record any 429 and how long the drain took.</li>
+<li>Two people co-author one WordCraft file live; SharePoint's "Modified by" shows ShareCraft; ShareCraft's History shows the person.</li>
+</ol>
+</div>
+
+<div class="task">
+<h3>Task 16: the records</h3>
+<ul class="band">
+<li>BUILDING.html: section 40 updated ("Not built: writes" removed), and a new section 41 "Editable SharePoint libraries": what was built, routes (184), migration 0034, the queue and its dependency rule, away, the keep mark, live rooms, History, the Plan's calls of this plan, what Task 15 confirmed and what not.</li>
+<li>scope.html: D126 to D137 as approved, the SharePoint entry updated, a version note.</li>
+<li>sequencing.html: SharePoint Phase 2 done, a version note.</li>
+<li>Commit: "Records: editable SharePoint libraries".</li>
+</ul>
+</div>
+
+<h2>Spec coverage</h2>
+<div class="scroll"><table>
+<thead><tr><th>Design</th><th>Task</th></tr></thead>
+<tbody>
+<tr><td>1 Goals: editing during an outage, order, co-authoring, history; anti-goals: no silent loss, no giving up</td><td>7, 9, 11, 12, 13; 10 (only a person discards)</td></tr>
+<tr><td>2 Approach 1</td><td>Architecture; 3, 7</td></tr>
+<tr><td>3 What exists (verified at <code>ade826e</code>)</td><td>7 (<code>Store</code>), 8 (structure queued), 2 (Graph writes), 6 (keep, eviction), 12 (<code>require_not_connected</code>), 13 (<code>?revision=</code>)</td></tr>
+<tr><td>4.1&ndash;4.2 who switches, write role in setup and Grant access</td><td>4, 5</td></tr>
+<tr><td>4.3 write check</td><td>5</td></tr>
+<tr><td>4.4 fetch every file, "Holding files", ready for an outage</td><td>6</td></tr>
+<tr><td>4.5 disk check</td><td>5</td></tr>
+<tr><td>4.6 strict libraries stay read-only</td><td>5</td></tr>
+<tr><td>4.7 strict setting turned on later</td><td>9</td></tr>
+<tr><td>4 Who SharePoint shows as editor</td><td>13 (person in History), 15 item 12</td></tr>
+<tr><td>5 holding every file and version, retention, per-file limit, keeping current, integrity</td><td>3, 6, 11 (covered), 13 (opened), 8 (purge), 2 (hash checks)</td></tr>
+<tr><td>6 queue table (save, folder, rename/move, copy, delete, restore, purge)</td><td>7, 8</td></tr>
+<tr><td>6 order, identity, waiting, visibility, failures, restarts</td><td>7, 9, 10</td></tr>
+<tr><td>7 both sides changed (eight rows) and the plain SharePoint change</td><td>11; 6</td></tr>
+<tr><td>8 co-authoring</td><td>12</td></tr>
+<tr><td>9 History, Open, Restore, served through <code>?revision=</code></td><td>13</td></tr>
+<tr><td>11 risks to confirm</td><td>2 (one function each), 15</td></tr>
+<tr><td>12 left to the builder</td><td>Plan's calls table; 1 (fake Graph)</td></tr>
+<tr><td>D126</td><td>3, 7</td></tr>
+<tr><td>D127</td><td>4, 5</td></tr>
+<tr><td>D128</td><td>3, 6, 8</td></tr>
+<tr><td>D129</td><td>7, 8, 9</td></tr>
+<tr><td>D130</td><td>9</td></tr>
+<tr><td>D131</td><td>11</td></tr>
+<tr><td>D132</td><td>11</td></tr>
+<tr><td>D133</td><td>12</td></tr>
+<tr><td>D134</td><td>13</td></tr>
+<tr><td>D135</td><td>8</td></tr>
+<tr><td>D136</td><td>13, 15</td></tr>
+<tr><td>D137</td><td>5, 9</td></tr>
+</tbody>
+</table></div>
+
+<h2>Things I did not verify</h2>
+<ul class="band">
+<li><b>Purge path.</b> Where a recycle-bin purge removes a node (<code>tree.rs</code> or <code>api::bin::remove</code>) was not traced; Task 8 must hook <code>drop_versions</code> wherever both the manual and the scheduled purge end.</li>
+<li><b>Binned nodes' <code>source_items</code> rows.</b> Whether an ordinary delete in a connected library keeps them was not checked; this plan does not rely on it (bytes are recorded as <code>binned</code> versions).</li>
+<li><b>Live-room recovery on an outside Git write.</b> Assumed from <code>live_room.rs</code>'s <code>recovery</code> field and <code>MajorTicket::Outside</code>; Task 12's test proves it.</li>
+<li><b>Read-only editor on arbitrary bytes.</b> <code>editor-host.js</code> has a view-only seat (<code>canEdit</code>); hosting it on a version's bytes without a session is new and may need an editor-frame change.</li>
+<li><b><code>df</code> on melli.</b> Assumed present (Linux); Windows uses the API.</li>
+<li><b>Constraint names</b> of 0025's inline checks (see Task 3's note).</li>
+<li><b>Graph facts</b> marked "to confirm" in the design are implemented as documented and settled by Task 15.</li>
+</ul>
+</main>
+</body>
+</html>

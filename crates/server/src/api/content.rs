@@ -55,7 +55,7 @@ use crate::room::credited_name;
 use crate::s3_source::nameable_segment;
 use crate::s3_write::object_key;
 use crate::scan::require_available;
-use crate::source_write::{Place, create_staged, staged_path, writable_place, write_limit};
+use crate::source_write::{Place, Store, create_staged, staged_path, writable_place, write_limit};
 use crate::tree;
 use crate::{AppState, auth::Signed};
 
@@ -152,22 +152,27 @@ pub(crate) enum Current {
     None,
 }
 
-/// The current stored revision, or a share-backed document materialised on first use.
+/// An external document materialised (see [`crate::external::materialise`]), else the current
+/// stored revision.
 pub(crate) async fn current_content(state: &AppState, doc: DocId) -> Result<Current, ApiError> {
-    if let Some(stored) = blocking(state, move |store| store.load(doc)).await? {
-        return Ok(Current::Stored(stored));
-    }
+    // A file of a connected library is what its store holds now (its queued write, else the
+    // item), even when a live room keeps a Git history of it, as in a read-and-write SharePoint
+    // library: SharePoint may have a newer version than the room's last checkpoint.
     match crate::external::materialise(state, NodeId(doc.0)).await {
-        Ok(Some(ready)) => Ok(Current::External(ready)),
-        Ok(None) => Ok(Current::None),
+        Ok(Some(ready)) => return Ok(Current::External(ready)),
+        Ok(None) => {}
         Err(error) => {
             let kind = match state.db().external_item(NodeId(doc.0)).await {
                 Ok(Some(item)) => item.kind,
                 _ => SourceKind::Share,
             };
-            Err(external_error(error, kind))
+            return Err(external_error(error, kind));
         }
     }
+    Ok(match blocking(state, move |store| store.load(doc)).await? {
+        Some(stored) => Current::Stored(stored),
+        None => Current::None,
+    })
 }
 
 pub(crate) fn external_error(error: ExternalError, kind: SourceKind) -> ApiError {
@@ -386,11 +391,24 @@ pub(crate) async fn download(
         Some(text) => {
             // Text that is not a revision id names nothing.
             let revision = RevisionId::from_str(&text).map_err(|_| ApiError::NotFound)?;
+            // Git first (a live room loads its base from there), then a SharePoint version
+            // History names, then a read-only library's version SharePoint lists now, and only
+            // then the current revision: an older version never waits on, or is refused for,
+            // the current file.
             match blocking(&state, move |store| store.load_at(doc, &revision)).await? {
                 Some(stored) => Current::Stored(stored),
-                None => match current_content(&state, doc).await? {
-                    Current::External(ready) if ready.revision == text => Current::External(ready),
-                    _ => return Err(ApiError::NotFound),
+                None => match super::history::version_content(&state, doc, &text).await? {
+                    Some(ready) => Current::External(ready),
+                    None => match super::history::listed_version_content(&state, doc, &text).await?
+                    {
+                        Some(ready) => Current::External(ready),
+                        None => match current_content(&state, doc).await? {
+                            Current::External(ready) if ready.revision == text => {
+                                Current::External(ready)
+                            }
+                            _ => return Err(ApiError::NotFound),
+                        },
+                    },
                 },
             }
         }
@@ -412,7 +430,9 @@ pub(crate) async fn download(
 }
 
 /// `GET /api/docs/{id}/live-base?at={seq}`: opaque identity data for the room's current base.
-/// The base is plain-file data only when no verified checkpoint exists.
+/// The base is plain-file data only when no verified checkpoint exists. For a file of a
+/// read-and-write SharePoint library, the held current bytes are first brought into the room's
+/// history when they differ (see [`crate::sharepoint_live::align_base`]).
 pub(crate) async fn live_base(
     State(state): State<AppState>,
     signed: Signed,
@@ -426,6 +446,10 @@ pub(crate) async fn live_base(
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
     let query = query_of(query)?;
+    if crate::source_write::saves_to(&state, doc).await? == crate::source_write::SavesTo::SharePoint
+    {
+        crate::sharepoint_live::align_base(&state, doc).await?;
+    }
     let at = Seq(query.at);
     let loaded = db
         .load_live(doc)
@@ -1059,8 +1083,8 @@ pub(crate) async fn live_checkpoint(
     if !access.can_edit() {
         return Err(access.refusal().into());
     }
-    // A library connected to a source is read-only: no checkpoint is stored into it.
-    super::nodes::require_not_connected(state.db(), doc.into()).await?;
+    // Only an ordinary or a read-and-write SharePoint library takes a checkpoint.
+    super::nodes::require_live_allowed(state.db(), doc).await?;
     let query = query_of(query)?;
     let base = match query.base {
         Some(text) => Some(RevisionId::from_str(&text).map_err(|_| ApiError::BadRequest)?),
@@ -1174,8 +1198,8 @@ pub(crate) async fn live_checkpoint_hash(
     if !access.can_edit() {
         return Err(access.refusal().into());
     }
-    // A hash can lead to major versions being stored: refused in a connected library.
-    super::nodes::require_not_connected(state.db(), doc.into()).await?;
+    // A hash can lead to major versions being stored: refused where a checkpoint is.
+    super::nodes::require_live_allowed(state.db(), doc).await?;
     let sha256 = parse_sha256(&body.sha256).ok_or(ApiError::BadRequest)?;
     let session_sha256 = parse_sha256(&body.session_sha256).ok_or(ApiError::BadRequest)?;
     let link = state.rooms().live_link(doc).ok_or(ApiError::Forbidden)?;
@@ -1312,11 +1336,11 @@ pub(crate) async fn upload(
     let user = signed.session.user;
     // A replace is a new version of a file in `parent`, so the one check covers both. Into a
     // read-and-write library the file goes to its store.
-    if let Place::External(_) = writable_place(state.db(), user.id, parent).await? {
+    if let Place::External(store) = writable_place(state.db(), user.id, parent).await? {
         return upload_external(
             state,
             user,
-            parent,
+            (parent, store),
             (name, editor, cleaned_from),
             choice,
             request,
@@ -1409,7 +1433,7 @@ pub(crate) async fn upload(
 async fn upload_external(
     state: AppState,
     user: User,
-    parent: NodeId,
+    (parent, store): (NodeId, Store),
     (name, editor, cleaned_from): (String, Editor, Option<String>),
     choice: Option<NameConflict>,
     request: Request,
@@ -1423,15 +1447,19 @@ async fn upload_external(
         .rsplit('/')
         .next()
         .is_some_and(|last| nameable_segment(last) && !records::reserved_name(last));
-    let keyed = match state.s3().target(&state, library).await {
-        Ok(target) => object_key(&target, &path).is_some(),
-        // Not approved, or unreadable: the worker reports it; the name is judged on its own.
-        Err(_) => true,
+    // Only a bucket has keys; SharePoint judges its own names when the change is sent.
+    let keyed = match &store {
+        Store::S3(_) => match state.s3().target(&state, library).await {
+            Ok(target) => object_key(&target, &path).is_some(),
+            // Not approved, or unreadable: the worker reports it; the name is judged on its own.
+            Err(_) => true,
+        },
+        Store::SharePoint(_) => true,
     };
     if !nameable || !keyed {
         return Err(ApiError::InvalidName);
     }
-    let limit = write_limit(&state)
+    let limit = write_limit(&state, &store)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
     let declared = request

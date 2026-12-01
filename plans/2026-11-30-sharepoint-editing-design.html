@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharePoint editing design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:6px;overflow-x:auto;font-size:.88em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Editable SharePoint libraries: design</h1>
+<p class="sub">Design, 30 November 2026. Branch <code>sharepoint-editing</code>, from <code>main</code> at <code>4c34531</code>. It follows Phase 1 (read-only SharePoint libraries, D78 to D125) and settles D126 onwards. The owner chose approach 1 below on 30 November 2026 (&ldquo;1, keep every version fetched&rdquo;). The Graph details marked <em>to confirm</em> are from memory of Microsoft&rsquo;s documentation and must be checked against Microsoft Learn before building.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> An administrator can switch a connected SharePoint library to <b>read and write</b>. ShareCraft then <b>holds every file</b> in the library on its own disk and keeps those copies current. People edit, upload, rename, move and delete in ShareCraft as in any library, and <b>co-author live</b> in ShareCraft&rsquo;s own editors. Every change goes into a <b>queue</b> and a background worker writes it to SharePoint. When SharePoint cannot be reached, for an hour or a week, editing carries on from the held copies and the queue simply waits; when SharePoint is back, the queue goes out in order. If a file changed on both sides meanwhile, <b>ShareCraft&rsquo;s change goes on top</b>, and the version it covers is fetched and kept first, so nothing is lost. Each file gets a <b>History</b> that lists SharePoint&rsquo;s versions and ShareCraft&rsquo;s waiting ones; any version opens read-only in the browser, in WordCraft, GridCraft or the preview, and can be restored. Every version ShareCraft has fetched or saved is kept, so history keeps working while SharePoint is away.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> The owner&rsquo;s differentiator: &ldquo;If we lose access to SharePoint, we still need the ability to edit files.&rdquo; Changes made meanwhile sync back to SharePoint, &ldquo;potentially a week later&rdquo;, and co-authoring must keep working. And one thing SharePoint lacks: viewing a Word or Excel file&rsquo;s past versions directly in the browser.</p>
+<ul class="band">
+<li>Goal: a SharePoint library keeps working in ShareCraft, for reading and editing, while SharePoint cannot be reached, for at least a week, with no data lost on either side.</li>
+<li>Goal: everything done in ShareCraft reaches SharePoint once it is reachable again, in the order it was done.</li>
+<li>Goal: live co-authoring between ShareCraft people on SharePoint files, online or not.</li>
+<li>Goal: a file&rsquo;s version history in the browser, each version opened read-only and restorable.</li>
+<li>Non-goal: co-authoring with people in Word, Excel or Office for the web. Microsoft lets no outside program join an Office co-authoring session; ShareCraft and Office people edit separately and meet at the next sync (owner, 30 November 2026: &ldquo;Co-Authoring is ShareCraft only&rdquo;).</li>
+<li>Non-goal: comparing two versions (owner: &ldquo;A only. I don&rsquo;t need them to do a diff in the browser&rdquo;).</li>
+<li>Non-goal: history for ordinary or S3 libraries. The history view is built so they can join later.</li>
+<li>Non-goal: leaving SharePoint for good. The design assumes SharePoint comes back; a library that is disconnected keeps nothing (as today).</li>
+<li>Anti-goal: a change that silently disappears, on either side. Every overwrite is preceded by keeping what it covers, and is logged.</li>
+<li>Anti-goal: an outage that blocks editing, or a queue that gives up. Queued changes wait as long as it takes; only a person discards one.</li>
+</ul>
+
+<h2>2. Approaches</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>How</th><th>Trade-off</th></tr></thead>
+<tbody>
+<tr><td><b>1. Editable connected storage, fully held</b> (chosen)</td><td>SharePoint joins the write path S3 uses (D65), with a queue that also carries renames, moves, deletes and new folders. An editable SharePoint library holds every file and never evicts it.</td><td>Smallest change, the same model as S3 and file shares. During an outage, only versions ShareCraft has fetched or saved can be opened; the owner closed that gap with &ldquo;keep every version fetched&rdquo;.</td></tr>
+<tr><td>2. Import into ShareCraft&rsquo;s own storage, sync both ways</td><td>The library becomes an ordinary Git-backed ShareCraft library; a two-way worker keeps it level with SharePoint and imports every SharePoint version.</td><td>Full history offline, but a rework of connected storage, large imports of disk and time, and unlike S3 and file shares.</td></tr>
+<tr><td>Dropped: OneDrive sync client on the server</td><td>Let Microsoft&rsquo;s client keep a local folder and surface it as a file share.</td><td>Windows only, per-machine installs, and ShareCraft would not control conflicts or history.</td></tr>
+</tbody>
+</table></div>
+
+<h2>3. What exists, and what this changes</h2>
+<p>Facts from the code at <code>4c34531</code>, so the builder starts from the right place.</p>
+<ul class="band">
+<li>The write path (<code>crates/server/src/source_write.rs</code>) stages a change in <code>source_writes</code>, scans it, and a single worker writes it, retrying 30 s doubling to 10 minutes, never giving up. It is S3-only by hard-coding: <code>enum Store { S3(..) }</code>, <code>writable_place</code> refuses anything but S3 read-write, and the S3 calls live in <code>s3_write.rs</code>. SharePoint needs a <code>Store::SharePoint</code> arm and Graph write calls.</li>
+<li>Only <b>content</b> writes are queued today. New folder, rename, move, copy and delete run inside the request against the store and fail when it is unreachable. For SharePoint they must be queued too (D129).</li>
+<li>The Graph client (<code>graph.rs</code>) only reads. Items are known by their Graph id (<code>source_items.remote_id</code>, D83), and the content tag is <code>q{size}-{quickXor}</code>, not the eTag.</li>
+<li>The external cache (<code>external.rs</code>) holds bytes in the content store, evicts the least recently used past 10 GiB by default, and refuses files over half its size. The only bytes it never evicts are those with a pending write.</li>
+<li>Files in S3 libraries open in a <b>single-editor file session</b> (<code>file_room.rs</code>), not a live room: one person edits, others watch. Live co-authoring on a connected library is blocked today (<code>require_not_connected</code>). This design adds live rooms for SharePoint files (D133).</li>
+<li>No route lists a file&rsquo;s versions; <code>GET /api/docs/{id}/content?revision=</code> serves only the current one for connected files. SharePoint&rsquo;s version history is never read.</li>
+</ul>
+
+<h2>4. Read and write: switching a library</h2>
+<ol class="band">
+<li>A new SharePoint library is read-only, as today. Only an <b>administrator</b> can switch it to read and write, when connecting or later; an owner can switch it back to read-only, refused while changes wait (as D66).</li>
+<li>Writing needs the per-site <code>write</code> role of <code>Sites.Selected</code> for ShareCraft&rsquo;s app, instead of <code>read</code>. Setup and <b>Grant access</b> (D87 onwards) gain a choice, read only or read and write, and grant that role through the administrator&rsquo;s browser sign-in. A library already connected read-only is raised by running Grant access again with read and write.</li>
+<li>Before the switch, a <b>write check</b>: create <code>.sharecraft-write-check-&lt;uuid&gt;.tmp</code> in the library&rsquo;s folder with <code>conflictBehavior=fail</code>, replace it with <code>If-Match</code>, then delete it permanently (<code>permanentDelete</code>, <em>to confirm</em> that the <code>write</code> role allows it; if not, a plain delete, which leaves one entry in SharePoint&rsquo;s recycle bin, and the page says so). Failure is a plain refusal naming the missing role.</li>
+<li>After the switch, ShareCraft <b>fetches every file</b> it does not yet hold. The library page shows &ldquo;Holding files: 1,203 of 1,450 (3.1 of 4.0 GB)&rdquo;. Editing is allowed at once; the page says the library is <b>ready for an outage</b> only when every file is held.</li>
+<li>Before the switch, the server checks free disk against the library&rsquo;s size (from the listing) plus 10%, and refuses with both numbers if it does not fit.</li>
+<li><b>Libraries that require check out stay read-only</b> (D137). Before the write check, the server reads the library&rsquo;s settings. If <b>Require check out</b> is on, the switch is refused and the library page says why: &ldquo;This library requires files to be checked out before editing in SharePoint, so ShareCraft can only read it. A SharePoint owner can turn off Require check out in the library&rsquo;s versioning settings.&rdquo; The same applies, with its own sentence, to <b>content approval</b>, <b>draft (minor) versions</b> and <b>required columns</b>, because each would leave ShareCraft&rsquo;s writes checked out, hidden as drafts or waiting for approval. <em>Designer&rsquo;s call to treat the other three like check out.</em> How to read these settings is <em>to confirm</em> (section 11); if they cannot be read, the write check catches it: a test file that comes back checked out or as a draft fails the check with the same explanation.</li>
+<li>If one of those settings is turned on later, the next write that meets it stops the queue for that library (nothing is lost, as when away); the page gives the same explanation and the administrator either turns the setting off in SharePoint or discards the waiting changes and switches the library back to read-only. <em>Designer&rsquo;s call.</em></li>
+</ol>
+<p><b>Who SharePoint shows as the editor</b> (D136). ShareCraft writes with its own app sign-in, so SharePoint&rsquo;s &ldquo;Modified by&rdquo;, version history and audit log show <b>ShareCraft</b> for every change made in ShareCraft. ShareCraft&rsquo;s History shows the real person. Who may edit is decided by ShareCraft&rsquo;s own permissions, as for reading. This is what lets changes go out a week later without anyone being signed in.</p>
+
+<h2>5. Holding every file and every version</h2>
+<ul class="band">
+<li>A read-and-write SharePoint library&rsquo;s files are <b>kept</b>, not cached: they are not counted against the shared cache limit and never evicted. This needs a keep mark that the eviction queries (<code>coldest_cached</code>, <code>unpin_cached</code>) also skip, alongside the existing pending-write rule.</li>
+<li>Kept: the current bytes of every file; every version ShareCraft fetched (opened from History, or fetched before an overwrite, D131); every version ShareCraft <b>sent</b> to SharePoint (one per queued write that went out, after coalescing, so not every keystroke checkpoint); the change still waiting; and the previous current bytes when SharePoint sends a newer version (they become a held version of that file). <em>Designer&rsquo;s call.</em></li>
+<li>Kept versions stay until the file is purged from ShareCraft&rsquo;s recycle bin, or the library is disconnected or switched back to read-only (then they become ordinary cache and can be evicted). The library page shows the disk held: current files and versions, separately.</li>
+<li>The per-file size limit for a read-and-write SharePoint library is the organisation&rsquo;s maximum file size, not half the cache.</li>
+<li>Keeping current: delta polling (D84) carries on. Each changed file is fetched in the background as soon as the change is seen, not on first open, so the held copy is never more than one poll behind while SharePoint is reachable.</li>
+<li>Integrity: as today, downloads are checked against size and QuickXorHash where Graph gives one. Old versions may come without a hash (<em>to confirm</em>); then size only.</li>
+</ul>
+
+<h2>6. The queue: every change, in order</h2>
+<p>Every change made in ShareCraft to a read-and-write SharePoint library is recorded at once in ShareCraft (the tree, the held bytes) and added to the library&rsquo;s queue. People see the result immediately, online or not. The worker writes the queue to SharePoint.</p>
+<div class="scroll"><table>
+<thead><tr><th>Change in ShareCraft</th><th>Graph call when it goes out (<em>to confirm exact forms</em>)</th></tr></thead>
+<tbody>
+<tr><td>Save, upload, replace, restore of a version</td><td>Up to 4 MiB: <code>PUT /drives/{d}/items/{id}/content</code>; larger: an upload session (<code>createUploadSession</code>, pieces in multiples of 320 KiB). A new file: <code>PUT /items/{parent}:/{name}:/content</code> with <code>conflictBehavior=fail</code>.</td></tr>
+<tr><td>New folder</td><td><code>POST /items/{parent}/children</code> with <code>folder: {}</code> and <code>conflictBehavior=fail</code>.</td></tr>
+<tr><td>Rename, move</td><td><code>PATCH /items/{id}</code> with <code>name</code> and <code>parentReference.id</code>. One call moves a whole folder, so S3&rsquo;s 1,000-object limit (D69) does not apply.</td></tr>
+<tr><td>Copy within the library</td><td>Queued as new files and folders with their bytes (uniform, and works from held copies), not Graph&rsquo;s asynchronous copy.</td></tr>
+<tr><td>Delete</td><td><code>DELETE /items/{id}</code>: SharePoint puts it in its own recycle bin. ShareCraft keeps the bytes for its own recycle bin.</td></tr>
+<tr><td>Restore from ShareCraft&rsquo;s recycle bin</td><td>Queued as a new file from the held bytes (Graph cannot restore from a SharePoint site&rsquo;s recycle bin, <em>to confirm</em>). The original stays in SharePoint&rsquo;s recycle bin with its old versions.</td></tr>
+<tr><td>Purge from ShareCraft&rsquo;s recycle bin</td><td>Nothing in SharePoint (it was already deleted there); ShareCraft drops the held bytes and versions.</td></tr>
+</tbody>
+</table></div>
+<ul class="band">
+<li><b>Order.</b> One queue per library, sent in the order made. Saves of the same file with nothing between them collapse into one (the existing 30-second coalescing); a rename or move is never reordered across a save of the same item.</li>
+<li><b>Identity.</b> Queued entries name items by ShareCraft node; a new item gets its Graph id when its create goes out, and later entries use that id. A rename made in SharePoint meanwhile does not break anything, because items are matched by id (D83).</li>
+<li><b>Waiting.</b> SharePoint unreachable, throttled for long, the secret expired, consent withdrawn, or the write role removed: the library is marked <b>away</b>, nothing is lost, and the queue waits. It is retried every 5 minutes, and at once when a sync or a person&rsquo;s Update now succeeds. Nothing in the queue expires. A file checked out in SharePoint by someone holds only its own entries, and the page names who has it.</li>
+<li><b>Visibility.</b> The library shows &ldquo;SharePoint can&rsquo;t be reached since Tue 14:02. 37 changes waiting. Editing carries on.&rdquo; A file shows &ldquo;Waiting to go to SharePoint&rdquo;. An entry that SharePoint refuses for good (a name SharePoint forbids, a file over SharePoint&rsquo;s limit) is marked failed with the reason; its author or an owner can retry or discard it (the existing routes).</li>
+<li><b>Failures and what depends on them.</b> An entry that fails for good holds back only the entries that depend on it: later entries for the same item, and entries for items inside a folder whose create failed. Everything else goes out. Retry retries the failed entry and then its dependents; Discard asks first, naming how many dependent changes go with it, and undoes them in ShareCraft too. <em>Designer&rsquo;s call.</em></li>
+<li><b>Restarts.</b> The queue and the held bytes are in the database and content store, so a restart loses nothing.</li>
+</ul>
+
+<h2>7. When both sides changed</h2>
+<p>The owner: SharePoint has version control, &ldquo;so overwriting should not be too bad&rdquo;. ShareCraft goes on top, and before any overwrite it fetches and keeps the version it covers, so the result never depends on SharePoint&rsquo;s version settings. Each case is logged as an event on the file and shown in its History.</p>
+<div class="scroll"><table>
+<thead><tr><th>ShareCraft did</th><th>SharePoint meanwhile</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Edited a file</td><td>Edited it too</td><td>SharePoint&rsquo;s version is fetched and kept, then ShareCraft&rsquo;s is written on top. In SharePoint it is the previous version; in History both show, the covered one marked &ldquo;covered by a ShareCraft change&rdquo;.</td></tr>
+<tr><td>Edited a file</td><td>Renamed or moved it</td><td>The edit is written to the item where it now is; ShareCraft takes the new name and place.</td></tr>
+<tr><td>Edited a file</td><td>Deleted it</td><td>An edit beats a delete: the file is created again at its last place with ShareCraft&rsquo;s bytes (a new SharePoint item).</td></tr>
+<tr><td>Deleted a file</td><td>Edited it</td><td>An edit beats a delete: SharePoint&rsquo;s version is kept and the file comes back in ShareCraft; the queued delete is dropped and logged.</td></tr>
+<tr><td>Renamed or moved</td><td>Renamed or moved it differently</td><td>ShareCraft&rsquo;s name and place go on top.</td></tr>
+<tr><td>Created or renamed to a name</td><td>Used the same name for another item</td><td>ShareCraft&rsquo;s item takes <code>name (2)</code> &hellip; <code>(20)</code>, as today.</td></tr>
+<tr><td>Added files to a folder</td><td>Deleted the folder</td><td>The folder is created again to hold them.</td></tr>
+<tr><td>Edited a file</td><td>Gave it permissions of its own (now hidden, D86)</td><td>The write is held as failed, the page says the file is now restricted in SharePoint; an owner discards or saves it elsewhere. ShareCraft never writes to an item it may not show.</td></tr>
+</tbody>
+</table></div>
+<p>A SharePoint change that arrives while ShareCraft has nothing waiting for that file simply becomes the current version, and the bytes it replaces become a held version.</p>
+
+<h2>8. Co-authoring</h2>
+<ul class="band">
+<li>WordCraft and GridCraft files in a read-and-write SharePoint library open in a <b>live room</b>, as in an ordinary library, so ShareCraft people co-author live. Other file types keep the single-editor file session.</li>
+<li>The room keeps its own checkpoints in ShareCraft&rsquo;s Git store as for an ordinary library (verification, disputes and recovery unchanged); that history is internal and is not shown in History. Each checkpoint also stages a write to the queue (coalesced; the last one sent when the room empties). The room works the same online or away: it needs only the held bytes, its Git checkpoints and the queue. <em>Designer&rsquo;s call after the builder check: building a second live store without Git would be the largest item in the plan and gives the owner nothing visible.</em></li>
+<li>A newer SharePoint version arriving while a room is open and its last save has gone out: the room takes it as an outside replacement, the mechanism live rooms already have, with the room&rsquo;s unsaved changes put back on top; then the rule of section 7 applies when that is saved.</li>
+<li>The room&rsquo;s base is the held current version, so opening a file never needs SharePoint.</li>
+</ul>
+
+<h2>9. History in the browser</h2>
+<pre>Budget 2027.xlsx &mdash; History
+  Today 14:02    Alex (ShareCraft)    Waiting to go to SharePoint   [Open]
+  Today 09:15    Sam (SharePoint) 4.0 covered by a ShareCraft change [Open] [Restore]
+  28 Nov 16:40   Alex (ShareCraft) 3.0                     [Open] [Restore]
+  12 Nov 10:03   Sam (SharePoint) 2.0   Not held here      (opens when SharePoint is back)</pre>
+<ul class="band">
+<li><b>History</b> is on the file&rsquo;s page and menu, for every file in a read-and-write SharePoint library (read-only libraries: <em>left to the builder</em> whether to offer it there too, see section 12).</li>
+<li>The list joins SharePoint&rsquo;s versions (Graph <code>GET /items/{id}/versions</code>: number, time, who, size), versions ShareCraft holds, and ShareCraft changes still waiting. The last version list fetched is stored, so History shows while SharePoint is away; versions not held say so.</li>
+<li><b>Open</b> shows that version read-only: WordCraft or GridCraft for their files, the normal preview for other types, Download otherwise. Opening a version not yet held fetches it (<code>/versions/{vid}/content</code>) and keeps it.</li>
+<li><b>Restore</b> (people who may edit the file) queues that version&rsquo;s bytes as a new save, so it works away too and is itself a new version.</li>
+<li>Versions are served through the existing <code>GET /api/docs/{id}/content?revision=</code> route with a version id, scanned like any content, and refused while the scan holds them.</li>
+</ul>
+
+<h2>10. Decisions D126 onwards</h2>
+<div class="scroll"><table>
+<thead><tr><th>No.</th><th>Decision</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>D126</td><td>Approach 1: editable SharePoint libraries join the storage write path (D65) and hold every file; not an import into ShareCraft&rsquo;s own storage.</td><td>Owner, 30 November 2026</td></tr>
+<tr><td>D127</td><td>Only administrators switch a SharePoint library to read and write; it needs the per-site <code>write</code> role, granted through the browser sign-in, and passes a write check first.</td><td>As D66; design</td></tr>
+<tr><td>D128</td><td>A read-and-write SharePoint library keeps every current file and every version ShareCraft fetched or saved, outside the cache limit, until purge, disconnect or a switch back to read-only.</td><td>Owner (&ldquo;keep every version fetched&rdquo;); retention is the designer&rsquo;s call</td></tr>
+<tr><td>D129</td><td>Every change (content and structure) is applied in ShareCraft at once and queued for SharePoint in order; nothing in the queue expires.</td><td>Owner (&ldquo;potentially a week later&rdquo;)</td></tr>
+<tr><td>D130</td><td>SharePoint unreachable, throttled, or refusing access marks the library away; editing and reading carry on from held copies.</td><td>Owner</td></tr>
+<tr><td>D131</td><td>When both sides changed a file, ShareCraft&rsquo;s change goes on top, after the covered version is fetched and kept; logged.</td><td>Owner (&ldquo;overwriting should not be too bad&rdquo;)</td></tr>
+<tr><td>D132</td><td>An edit beats a delete, in either direction.</td><td>Designer&rsquo;s call</td></tr>
+<tr><td>D133</td><td>WordCraft and GridCraft files in read-and-write SharePoint libraries open in live rooms whose saves go to the queue. Co-authoring is ShareCraft only.</td><td>Owner</td></tr>
+<tr><td>D134</td><td>Each file has a History of SharePoint&rsquo;s versions, held versions and waiting changes; any version opens read-only in the browser and can be restored; no comparison.</td><td>Owner (&ldquo;A only&rdquo;)</td></tr>
+<tr><td>D135</td><td>Restoring from ShareCraft&rsquo;s recycle bin creates a new SharePoint item from the held bytes.</td><td>Designer&rsquo;s call (Graph limit, to confirm)</td></tr>
+<tr><td>D136</td><td>ShareCraft writes to SharePoint as its own app; SharePoint shows ShareCraft as the editor, ShareCraft&rsquo;s History shows the person, and ShareCraft&rsquo;s permissions decide who may edit.</td><td>Owner (&ldquo;Yes, ShareCraft made the change&rdquo;), 30 November 2026</td></tr>
+<tr><td>D137</td><td>A library that requires check out can only be read-only, and the page says why. Content approval, draft (minor) versions and required columns are treated the same way.</td><td>Owner for check out; the other three the designer&rsquo;s call</td></tr>
+</tbody>
+</table></div>
+
+<h2>11. Risks and things to confirm with Microsoft</h2>
+<ul class="band">
+<li>That the <code>Sites.Selected</code> <code>write</code> role allows create, replace, rename, move and delete through Graph with an app-only token, and whether it allows <code>permanentDelete</code>.</li>
+<li>Graph&rsquo;s simple upload limit (4 MiB or 250 MB) and upload-session rules; <code>If-Match</code> with the eTag on PUT and PATCH.</li>
+<li>Whether old versions carry a QuickXorHash, and whether a SharePoint library can trim versions (major-version limit), which D131&rsquo;s fetch-first rule covers either way.</li>
+<li>How to read a library&rsquo;s Require check out, content approval, minor versions and required columns with an app-only <code>Sites.Selected</code> token (Graph&rsquo;s list and column resources, or the SharePoint REST list properties), and what <code>publication</code> a file uploaded into such a library reports.</li>
+<li>Graph throttling when a long queue goes out at once after an outage; the worker should pace itself with the existing pacer.</li>
+<li>Disk: a large library held in full, plus versions, on the ShareCraft server. The page shows it; there is no automatic trimming in this design.</li>
+</ul>
+
+<h2>12. Left to the builder</h2>
+<ul class="band">
+<li>The shape of the queue: extending <code>source_writes</code> with structure entries, or a new journal table alongside it; how the S3 arm is kept working unchanged.</li>
+<li>The keep mark for held bytes and versions, and the table that records versions (Graph version id, number, who, when, size, sha256).</li>
+<li>How live rooms take a SharePoint file&rsquo;s held bytes as their base and stage their saves.</li>
+<li>Whether History also appears for read-only SharePoint libraries (online only, nothing kept). Suggested: yes, it is cheap.</li>
+<li>Event names, page wording, and route names, following the existing patterns.</li>
+<li>The fake Graph (<code>xtask fake-graph</code>) gains the write calls, versions and an &ldquo;away&rdquo; switch, so all of this is tested without a tenant.</li>
+</ul>
+</main>
+</body>
+</html>

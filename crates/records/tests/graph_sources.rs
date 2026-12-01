@@ -496,7 +496,7 @@ async fn connecting_reads_back_and_needs_an_approval() {
 }
 
 #[tokio::test]
-async fn sharepoint_cannot_be_read_write() {
+async fn sharepoint_is_connected_read_only_and_may_then_be_switched_to_read_write() {
     let f = fixture().await;
     let tenant = tenant(&f, "contoso.sharepoint.com").await;
     let approval = f
@@ -515,14 +515,15 @@ async fn sharepoint_cannot_be_read_write() {
         Err(AccessError::InvalidSetting)
     );
     assert!(f.test.db.source_of(f.library).await.unwrap().is_none());
-    // The table itself refuses it too.
+    // A connection is made read-only; the table takes the switch to read and write since
+    // SharePoint editing (migration 0034).
     let _ = connected_second(&f, approval).await;
-    let refused =
+    let switched =
         sqlx::query("update library_sources set mode = 'read_write' where library_id = $1")
             .bind(f.library.0)
             .execute(f.test.db.test_pool())
             .await;
-    assert!(refused.is_err());
+    assert!(switched.is_ok());
 }
 
 async fn connected_second(f: &Fixture, approval: Uuid) {

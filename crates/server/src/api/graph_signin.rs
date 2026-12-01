@@ -51,7 +51,7 @@ use crate::config::{DEFAULT_SETUP_CLIENT_ID, SetupClientSetting};
 use crate::graph::{GraphError, http_client, secret_context, site_parts};
 use crate::graph_auth::{AppTokens, read_address, sharepoint_name, sharepoint_tenant};
 use crate::graph_directory::{
-    DirError, Directory, NO_SITES_SELECTED, Upserted, app_notes, secret_name, unique_name,
+    DirError, Directory, NO_SITES_SELECTED, SiteRole, Upserted, app_notes, secret_name, unique_name,
 };
 use crate::graph_signin::{
     AdminTokens, Pending, Pkce, SigninFailure, SigninScopes, SigninTiming, Wiped, aadsts_codes,
@@ -474,6 +474,9 @@ pub(crate) struct SigninStart {
     continue_run: Option<Uuid>,
     /// The connection to grant access on or renew (grant, renew).
     tenant: Option<Uuid>,
+    /// `read` or `read_write`: what the app is given on the site (setup, grant; `read` when
+    /// left out).
+    access: Option<String>,
     /// The page's `location.origin`: Microsoft sends the browser back to its callback (D117).
     origin: String,
 }
@@ -492,11 +495,33 @@ struct Job {
     connection: Uuid,
     /// The library to approve in the same run, as typed.
     library: Option<String>,
+    /// The role the app is given on the site, never lowered.
+    site_role: SiteRole,
     /// The directory (tenant) id behind the address, which the sign-in must match.
     tenant_id: String,
     /// The run carries on an earlier one.
     continued: bool,
     timing: SigninTiming,
+}
+
+/// The role a run row stores: `write`, or `read` for anything else.
+fn stored_role(text: &str) -> SiteRole {
+    if text == "write" {
+        SiteRole::Write
+    } else {
+        SiteRole::Read
+    }
+}
+
+/// The role a start body asks for: `read` (also when left out) or `read_write`; anything else
+/// is invalid.
+fn asked_role(access: Option<&str>) -> Result<Option<SiteRole>, ApiError> {
+    match access {
+        None => Ok(None),
+        Some("read") => Ok(Some(SiteRole::Read)),
+        Some("read_write") => Ok(Some(SiteRole::Write)),
+        Some(_) => Err(ApiError::InvalidRequest),
+    }
 }
 
 impl Job {
@@ -600,10 +625,15 @@ pub(crate) async fn start_signin(
         return Err(ApiError::SigninUnavailable);
     };
     let purpose = SigninPurpose::parse(&start.purpose).ok_or(ApiError::InvalidRequest)?;
+    let asked = asked_role(start.access.as_deref())?;
+    if asked.is_some() && purpose == SigninPurpose::Renew {
+        return Err(ApiError::InvalidRequest);
+    }
     let redirect = redirect_for(&start.origin, &choice)?;
     let actor = signed.session.user.id;
     if purpose != SigninPurpose::Setup {
-        return start_for_connection(state, actor, purpose, start, choice, redirect).await;
+        let role = asked.unwrap_or(SiteRole::Read);
+        return start_for_connection(state, actor, purpose, start, role, choice, redirect).await;
     }
     if start.tenant.is_some() {
         return Err(ApiError::InvalidRequest);
@@ -686,6 +716,12 @@ pub(crate) async fn start_signin(
     } else {
         SigninScopes::Setup
     };
+    // A run carried on grants what the earlier one was asked to, unless told otherwise.
+    let site_role = asked.unwrap_or_else(|| {
+        earlier
+            .as_ref()
+            .map_or(SiteRole::Read, |run| stored_role(&run.site_role))
+    });
     launch(
         state,
         Launch {
@@ -695,6 +731,7 @@ pub(crate) async fn start_signin(
             name,
             connection,
             library,
+            site_role,
             tenant_id,
             continued_from: earlier.as_ref().map(|run| run.id),
             scopes,
@@ -729,6 +766,7 @@ struct Launch {
     name: String,
     connection: Uuid,
     library: Option<String>,
+    site_role: SiteRole,
     tenant_id: String,
     continued_from: Option<Uuid>,
     scopes: SigninScopes,
@@ -747,6 +785,7 @@ async fn start_for_connection(
     actor: UserId,
     purpose: SigninPurpose,
     start: SigninStart,
+    site_role: SiteRole,
     choice: SetupClientChoice,
     redirect: String,
 ) -> Result<Response, ApiError> {
@@ -796,6 +835,7 @@ async fn start_for_connection(
             name: tenant.name.clone(),
             connection: tenant.id,
             library,
+            site_role,
             tenant_id: tenant.tenant_id.clone(),
             continued_from: None,
             scopes,
@@ -841,6 +881,7 @@ async fn launch(
                 name: launch.name.clone(),
                 library_address: launch.library.clone(),
                 continued_from: launch.continued_from,
+                site_role: launch.site_role.as_str().to_owned(),
             },
             stale_before,
         )
@@ -860,6 +901,7 @@ async fn launch(
         name: launch.name,
         connection: launch.connection,
         library: launch.library,
+        site_role: launch.site_role,
         tenant_id: launch.tenant_id,
         continued: launch.continued_from.is_some(),
         timing: timing.clone(),
@@ -1827,19 +1869,58 @@ async fn grant_site(job: &Job, dir: Directory, app_id: &str, address: &str) -> R
         }
         Err(e) => return Err(library_stop(&FIND_SITE, &e)),
     };
-    let granted = dir
-        .site_granted(&site_id, app_id)
+    let present = dir
+        .site_role(&site_id, app_id)
         .await
         .map_err(|e| library_stop(&FIND_SITE, &e))?;
-    if !granted {
-        dir.grant_site(&site_id, app_id)
-            .await
-            .map_err(|e| library_stop(&GRANT_SITE, &e))?;
-        job.event(
-            "graph_site.granted",
-            json!({ "tenant": job.name, "site": site_label(address), "role": "read" }),
-        )
-        .await;
+    give_role(job, &dir, &site_id, app_id, address, present, |e| {
+        library_stop(&GRANT_SITE, e)
+    })
+    .await
+}
+
+/// Makes the app's grant at least the run's role: no grant is made, a weaker one is raised, a
+/// stronger one is left as it is. Never lowers. `stop` says what a failed write means.
+async fn give_role(
+    job: &Job,
+    dir: &Directory,
+    site_id: &str,
+    app_id: &str,
+    address: &str,
+    present: Option<(String, SiteRole)>,
+    stop: impl Fn(&DirError) -> Stop,
+) -> Result<(), Stop> {
+    let wanted = job.site_role;
+    match present {
+        None => {
+            dir.grant_site(site_id, app_id, wanted)
+                .await
+                .map_err(|e| stop(&e))?;
+            job.event(
+                "graph_site.granted",
+                json!({
+                    "tenant": job.name,
+                    "site": site_label(address),
+                    "role": wanted.as_str(),
+                }),
+            )
+            .await;
+        }
+        Some((permission, have)) if have < wanted => {
+            dir.raise_site(site_id, &permission, wanted)
+                .await
+                .map_err(|e| stop(&e))?;
+            job.event(
+                "graph_site.raised",
+                json!({
+                    "tenant": job.name,
+                    "site": site_label(address),
+                    "role": wanted.as_str(),
+                }),
+            )
+            .await;
+        }
+        Some(_) => {}
     }
     Ok(())
 }
@@ -1951,21 +2032,26 @@ async fn grant_steps(job: &Job, tokens: AdminTokens) -> Result<Finished, Stop> {
     // An existing grant is left as it is; otherwise the app is given `read`. A cancel is looked
     // for before the one write.
     begin_step(job, "grant", None).await?;
-    let granted = dir
-        .site_granted(&site_id, &tenant.client_id)
+    let present = dir
+        .site_role(&site_id, &tenant.client_id)
         .await
         .map_err(|e| stop_again("grant", &FIND_SITE, &e))?;
-    if !granted {
+    if present
+        .as_ref()
+        .is_none_or(|(_, have)| *have < job.site_role)
+    {
         begin_step(job, "grant", None).await?;
-        dir.grant_site(&site_id, &tenant.client_id)
-            .await
-            .map_err(|e| stop_again("grant", &GRANT_SITE, &e))?;
-        job.event(
-            "graph_site.granted",
-            json!({ "tenant": job.name, "site": site_label(&address), "role": "read" }),
-        )
-        .await;
     }
+    give_role(
+        job,
+        &dir,
+        &site_id,
+        &tenant.client_id,
+        &address,
+        present,
+        |e| stop_again("grant", &GRANT_SITE, e),
+    )
+    .await?;
     drop(dir);
 
     // As the app: the library, waiting for the grant to take effect.

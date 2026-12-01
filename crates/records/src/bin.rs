@@ -299,11 +299,18 @@ impl Db {
     /// The entries of every recycle bin due to be purged at `now`: deleted [`BIN_DAYS`] days or
     /// more before it, oldest first. A deleted site is no entry: it is purged as a whole (see
     /// [`Db::sites_to_purge`]); the entries of its own bin are listed here as any others.
+    ///
+    /// An entry that holds a file whose change still waits in a SharePoint queue (held as failed
+    /// for a person, say: the file is in the bin) is not listed: nothing in that queue expires.
+    /// It is purged once the change is retried or discarded.
     pub async fn due_for_purge(&self, now: OffsetDateTime) -> Result<Vec<NodeId>, DbError> {
         let ids: Vec<Uuid> = sqlx::query_scalar(
-            "select id from nodes \
+            "select id from nodes e \
              where deleted_with = id and purged_at is null and deleted_at <= $1 \
                and kind <> 'site' \
+               and not exists ( \
+                   select 1 from source_writes w join nodes m on m.id = w.node_id \
+                   where w.seq is not null and m.deleted_with = e.id) \
              order by deleted_at, id",
         )
         .bind(now - Duration::days(BIN_DAYS))

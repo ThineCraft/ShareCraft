@@ -269,6 +269,12 @@
      <input type="text" id="m365-signin-library" autocomplete="off" spellcheck="false" placeholder="https://contoso.sharepoint.com/sites/team/Shared Documents" aria-describedby="m365-signin-library-note">
      <small id="m365-signin-library-note" class="meta">Optional. The address of the library, as you see it in your browser.</small>
     </div>
+    <fieldset class="choice-set">
+     <legend>Access to the site</legend>
+     <label class="check"><input type="radio" name="m365-signin-access" value="read" checked> Read only</label>
+     <label class="check"><input type="radio" name="m365-signin-access" value="read_write" aria-describedby="m365-signin-access-note"> Read and write</label>
+     <small id="m365-signin-access-note" class="meta" data-access-note="m365-signin-access"></small>
+    </fieldset>
     <div class="row">
      <button type="submit" id="m365-signin-start">Set up with Microsoft</button>
     </div>
@@ -405,6 +411,12 @@
    <div id="m365-grant-signin" hidden>
     <p class="meta" id="m365-grant-who"></p>
     <p class="msg" id="m365-grant-notice" role="alert" hidden></p>
+    <fieldset class="choice-set">
+     <legend>Access to the site</legend>
+     <label class="check"><input type="radio" name="m365-grant-access" value="read" checked> Read only</label>
+     <label class="check"><input type="radio" name="m365-grant-access" value="read_write" aria-describedby="m365-grant-access-note"> Read and write</label>
+     <small id="m365-grant-access-note" class="meta" data-access-note="m365-grant-access"></small>
+    </fieldset>
     <div class="row">
      <button type="button" id="m365-grant-start">Grant access</button>
     </div>

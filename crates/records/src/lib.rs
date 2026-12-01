@@ -31,6 +31,7 @@ mod scans;
 mod scopes;
 mod settings;
 mod share_paths;
+mod sharepoint_queue;
 mod sites;
 mod source_writes;
 mod sources;
@@ -109,6 +110,10 @@ pub use share_paths::{
     PathRefusal, SHARE_CACHE_MAX_BYTES, SHARE_LIST_SECONDS, SHARE_ROOTS, ShareLogin, SharePath,
     ShareSettings, approved_root, hidden_by_default, reserved_name, usable_here, usable_on,
     valid_root, windows_safe_name,
+};
+pub use sharepoint_queue::{
+    Away, AwayReason, EntryState, Holding, NewOp, NewVersion, OpKind, QueueEntry, Queued,
+    QueuedNodes, SharePointVersion, VersionReason,
 };
 pub use sites::{
     AdminSite, DEFAULT_LANGUAGE, DEFAULT_TIME_ZONE, GLOBAL_NAVIGATION, NavScope, RegionalDefaults,

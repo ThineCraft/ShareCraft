@@ -16,10 +16,11 @@
 //! POST /v1.0/applications/{id}/addPassword | removePassword
 //! GET  /v1.0/sites/{host}:/sites/{name} | /sites/{host}          with a delegated token
 //! GET | POST /v1.0/sites/{id}/permissions
+//! PATCH /v1.0/sites/{id}/permissions/{perm}  a grant's role; the drives' write checks read it
 //! ```
 //!
-//! Directory and permission calls take only delegated tokens, and drive and item reads only app
-//! tokens; the site lookup takes both. The request log holds a method, a path and a status only,
+//! Directory and permission calls take only delegated tokens, and drive and item reads and
+//! writes only app tokens; the site lookup takes both. The request log holds a method, a path and a status only,
 //! as the rest of the fake does. Every id, code and secret here is made up.
 
 use std::cell::Cell;
@@ -1144,6 +1145,8 @@ enum Route<'a> {
     RemovePassword(&'a str),
     SiteLookup(&'a str, &'a str),
     Permissions(&'a str, bool),
+    /// `PATCH /sites/{id}/permissions/{perm}`: a grant's role.
+    PermissionRole(&'a str, &'a str),
 }
 
 fn route<'a>(method: &str, rest: &[&'a str]) -> Option<Route<'a>> {
@@ -1162,6 +1165,7 @@ fn route<'a>(method: &str, rest: &[&'a str]) -> Option<Route<'a>> {
         ("GET", ["sites", host]) if !host.ends_with(':') => Some(Route::SiteLookup(host, "")),
         ("GET", ["sites", id, "permissions"]) => Some(Route::Permissions(id, false)),
         ("POST", ["sites", id, "permissions"]) => Some(Route::Permissions(id, true)),
+        ("PATCH", ["sites", id, "permissions", perm]) => Some(Route::PermissionRole(id, perm)),
         ("GET", [one]) => quoted(one, "servicePrincipals(appId='")
             .map(Route::SpByAppId)
             .or_else(|| quoted(one, "applications(uniqueName='").map(Route::AppByName))
@@ -1205,6 +1209,7 @@ pub(super) fn serve(
         Route::SiteLookup(host, name) => site_lookup(st, who, host, name),
         Route::Permissions(id, false) => permissions_get(st, who, id),
         Route::Permissions(id, true) => permissions_post(st, req, who, id),
+        Route::PermissionRole(id, perm) => permission_patch(st, req, who, id, perm),
     })
 }
 
@@ -1720,14 +1725,80 @@ fn permissions_get(st: &mut State, who: &Delegated, site_id: &str) -> Response {
     Response::json(200, &json!({ "value": value }))
 }
 
+/// What a permission's id starts with; the rest is the grant's place in the site's list.
+const PERMISSION_ID_PREFIX: &str = "aTowaS50fG1zLnNwLmV4dHw";
+
 fn permission_json(at: usize, app_id: &str, role: &str, display_name: &str) -> Value {
     let identity = json!({"application": {"id": app_id, "displayName": display_name}});
     json!({
-        "id": format!("aTowaS50fG1zLnNwLmV4dHw{at}"),
+        "id": format!("{PERMISSION_ID_PREFIX}{at}"),
         "roles": [role],
         "grantedToIdentitiesV2": [identity.clone()],
         "grantedToIdentities": [identity],
     })
+}
+
+/// The first role in a permission body (`read` when there is none); every role must be one
+/// Graph knows for a site permission.
+fn role_of(body: &Value) -> Result<String, Response> {
+    let roles: Vec<&str> = get(body, &["roles"])
+        .as_array()
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let all_known = get(body, &["roles"])
+        .as_array()
+        .is_none_or(|r| r.len() == roles.len());
+    if !all_known
+        || roles
+            .iter()
+            .any(|r| !["read", "write", "owner", "fullcontrol"].contains(r))
+    {
+        return Err(Response::error(
+            400,
+            "invalidRequest",
+            "A role must be read, write, owner or fullcontrol.",
+        ));
+    }
+    Ok(roles.first().copied().unwrap_or("read").to_owned())
+}
+
+/// Changes the role of one grant, as `PATCH /sites/{id}/permissions/{perm}` does; the write
+/// checks of the drives read the role from the grant.
+fn permission_patch(
+    st: &mut State,
+    req: &Request,
+    who: &Delegated,
+    site_id: &str,
+    perm: &str,
+) -> Response {
+    if !allowed(who, SITE_SCOPE, &[Role::GlobalAdmin, Role::SharePointAdmin]) {
+        return denied();
+    }
+    let Some(site) = st
+        .sites
+        .iter_mut()
+        .find(|s| s.id.eq_ignore_ascii_case(site_id))
+    else {
+        return not_found("The site was not found.");
+    };
+    if !who.member_of(&site.name) {
+        return denied();
+    }
+    let body = body_json(req);
+    let role = match role_of(&body) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    let at = perm
+        .strip_prefix(PERMISSION_ID_PREFIX)
+        .and_then(|n| n.parse::<usize>().ok());
+    match at.and_then(|at| site.grants.get_mut(at).map(|grant| (at, grant))) {
+        Some((at, grant)) => {
+            grant.role.clone_from(&role);
+            Response::json(200, &permission_json(at, &grant.app_id, &role, ""))
+        }
+        None => not_found("The permission was not found."),
+    }
 }
 
 fn permissions_post(st: &mut State, req: &Request, who: &Delegated, site_id: &str) -> Response {
@@ -1763,26 +1834,10 @@ fn permissions_post(st: &mut State, req: &Request, who: &Delegated, site_id: &st
     let display = get(&identity, &["application", "displayName"])
         .as_str()
         .unwrap_or_default();
-    // Every role must be one Graph knows for a site permission.
-    let roles: Vec<&str> = get(&body, &["roles"])
-        .as_array()
-        .map(|r| r.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let all_known = get(&body, &["roles"])
-        .as_array()
-        .is_none_or(|r| r.len() == roles.len());
-    if !all_known
-        || roles
-            .iter()
-            .any(|r| !["read", "write", "owner", "fullcontrol"].contains(r))
-    {
-        return Response::error(
-            400,
-            "invalidRequest",
-            "A role must be read, write, owner or fullcontrol.",
-        );
-    }
-    let role = roles.first().copied().unwrap_or("read").to_owned();
+    let role = match role_of(&body) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
     let lag = st.dir.lag_grant;
     let Some(site) = st
         .sites

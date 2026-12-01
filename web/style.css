@@ -1699,6 +1699,9 @@ dialog.activity-panel::backdrop{background:rgb(0 0 0/.4)}
 dialog.activity-panel.as-side{position:fixed;inset:0 0 0 auto;width:min(480px,100vw);max-width:100vw;height:100dvh;max-height:100dvh;border-left:1px solid var(--line);border-radius:0}
 dialog.activity-panel.as-bottom{position:fixed;inset:auto 0 0 0;width:auto;max-width:none;max-height:min(85dvh,680px);padding:0 var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom));border:1px solid var(--line);border-bottom:0;border-radius:var(--radius-lg) var(--radius-lg) 0 0;transform:translateY(var(--sheet-drag,0px))}
 dialog.activity-panel .sheet-handle{display:none}
+/* History (history.js): the sheet scrolls, so its banded list is not capped; a note goes on its own line */
+dialog.history-panel .list{max-height:none;overflow:visible}
+.history-list .history-note{display:block}
 dialog.activity-panel.as-bottom .sheet-handle{display:flex;justify-content:center;align-items:center;position:sticky;top:0;z-index:1;height:24px;background:var(--paper);touch-action:none;cursor:grab}
 dialog.activity-panel.as-bottom .sheet-handle::before{content:'';width:36px;height:4px;border-radius:var(--radius-pill);background:var(--line)}
 .activity-head{position:sticky;top:0;z-index:1;display:flex;align-items:flex-start;gap:var(--space-2);padding:var(--space-4) 0 var(--space-2);background:var(--paper)}

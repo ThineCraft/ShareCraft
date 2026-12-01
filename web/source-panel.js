@@ -212,7 +212,7 @@ export function sourceSummary(source, now = Date.now()) {
   const state = source?.state;
   if (source?.kind === 's3') return s3Summary(source, now);
   if (source?.kind === 'share') return shareSummary(source, now);
-  if (source?.kind === 'sharepoint') return sharePointSummary(source, relativeTime(source.last_checked_at, now));
+  if (source?.kind === 'sharepoint') return sharePointSummary(source, relativeTime(source.last_checked_at, now), now);
   if (state === 'ok') {
     const age = relativeTime(source.last_synced_at, now);
     return {
@@ -453,8 +453,23 @@ export function savingMark(item, reason = '') {
   return '';
 }
 
-/** What Discard asks first; a file that was never in the bucket is deleted by it. */
-export function discardQuestion(isNew) {
+/**
+ * What Discard asks first; a file that was never in the bucket (or in SharePoint) is deleted by
+ * it. `kind` is the library's source kind: 'sharepoint' speaks of SharePoint, anything else of
+ * the bucket. Given a count, the SharePoint question: that many queued changes depend on this
+ * one and go with it.
+ */
+export function discardQuestion(isNew, kind = 's3') {
+  if (typeof isNew === 'number') {
+    return isNew === 1
+      ? 'Discard this change and the 1 change that depends on it? It is undone here too.'
+      : `Discard this change and the ${isNew} changes that depend on it? They are undone here too.`;
+  }
+  if (kind === 'sharepoint') {
+    return isNew
+      ? 'Discard this file? It was never sent to SharePoint.'
+      : 'Discard this change? It was never sent to SharePoint. The file goes back to what is in SharePoint.';
+  }
   return isNew
     ? 'Discard this file? It was never saved to the bucket.'
     : 'Discard this change? The file goes back to what is in the bucket.';
@@ -491,6 +506,21 @@ export function readWriteAdminOnlyText() {
   return 'Only an administrator can make a library read and write.';
 }
 
+/**
+ * The modes offered when connecting a SharePoint library: "Read and write" only to
+ * administrators, who alone may ask for it; everyone else connects read-only.
+ */
+export function sharePointWriteChoice(isAdmin) {
+  const choices = [{ value: 'read_only', label: 'Read only' }];
+  if (isAdmin === true) choices.push({ value: 'read_write', label: 'Read and write' });
+  return choices;
+}
+
+/** What is said after a switch to read and write when the write check left a file behind, else ''. */
+export function writeCheckText(data) {
+  return data?.write_check === 'recycle_bin' ? "The check left one file in SharePoint's recycle bin." : '';
+}
+
 const WRITE_TEXTS = {
   s3_not_writable:
     'That access key can read the bucket but is not allowed to write to it. Use a key that may write, or connect read-only.',
@@ -508,6 +538,8 @@ const SERVER_WORDED = {
     'This changed in the storage since ShareCraft last looked. ShareCraft is checking it again; try again in a minute.',
   source_copy_incomplete:
     'The copy stopped part way: some items were copied and are being saved to the storage; the rest were not copied.',
+  discard_incomplete:
+    'Some of the changes were undone here. The others could not be undone, so they are still waiting to go to SharePoint.',
 };
 
 const serverMessage = (data) => (typeof data?.message === 'string' ? data.message.trim() : '');
@@ -562,6 +594,19 @@ export function sourceWriteErrorText(code, data) {
   if (code === 'source_file_too_large') return message || sourceFileTooLargeText(Number(data?.limit));
   if (code === 'source_write_blocked') return sourceWriteBlockedText();
   if (code === 'read_write_admin_only') return readWriteAdminOnlyText();
+  if (code === 'sharepoint_library_strict') {
+    return message || 'This library has a setting that leaves saved files unpublished, so ShareCraft can only read it.';
+  }
+  if (code === 'sharepoint_write_check_failed') {
+    return message || 'ShareCraft could not write to this library, so it can only read it.';
+  }
+  if (code === 'not_enough_disk') {
+    if (message) return message;
+    const needed = Number(data?.needed);
+    const free = Number(data?.free);
+    if (!Number.isFinite(needed) || !Number.isFinite(free)) return 'This server does not have enough free disk for this library.';
+    return `This server needs ${needed.toLocaleString('en-GB')} bytes of free disk to hold this library and has ${free.toLocaleString('en-GB')}.`;
+  }
   return Object.hasOwn(WRITE_TEXTS, code) ? WRITE_TEXTS[code] : '';
 }
 
@@ -570,7 +615,7 @@ export function sourceWriteErrorText(code, data) {
  * write (a blocked one is tried again the same way); owners switch a writable library back.
  */
 export function modeSwitchText(source, isAdmin) {
-  if (source?.kind !== 's3') return null;
+  if (source?.kind !== 's3' && source?.kind !== 'sharepoint') return null;
   if (source.mode === 'read_write') {
     if (source.write_state === 'blocked' && isAdmin) return { to: 'read_write', label: 'Try again' };
     return { to: 'read_only', label: 'Switch to read-only' };

@@ -9,6 +9,7 @@ import {
   SaveQueue,
   classifySave,
   connect as connectEditor,
+  connectViewOnly,
   editorUrl,
   nextStatus,
   noticeAfter,
@@ -29,6 +30,7 @@ import {
   messageFor,
   offerRequest,
   pageFor,
+  previewKindOf,
   removedMessage,
   requireMe,
   startPalette,
@@ -39,8 +41,9 @@ import {
   siteChrome,
 } from './common.js';
 import { forgetOpened, rememberOpened } from './start.js';
-import { sharePointFileNote } from './sharepoint.js';
+import { fileWaitingText, sharePointFileNote } from './sharepoint.js';
 import { activityPanel } from './activity.js';
+import { historyPanel, historyRows, restoresHere, restoreVersion, versionBar, versionId } from './history.js';
 import { downloadNote, liveLook, liveStatus, setupEditorFrame } from './editor-frame.js';
 import { connectLive, liveNotice, onlyEditor, pickBanner, shownBanner, trackUnsaved, warnOnLeave } from './live-host.js';
 import { createViewer } from './file-viewer.js';
@@ -92,7 +95,8 @@ let doc = null;             // { id, name, editor, access, revision } from the s
 let path = [];              // the breadcrumb path as it was when the page loaded
 let folder = null;          // the step above the file in its breadcrumb, where closing goes
 let socket = null;
-let joined = false;         // the server answered the join on the current socket
+let inSession = false;      // this page opened the file's session (its room)
+let joined = false;        // the server answered the join on the current socket
 let everJoined = false;
 let delay = FIRST_DELAY;
 let retryTimer = 0;
@@ -138,6 +142,10 @@ let bannerTimer = 0;        // the banner's text, written after its role changed
 let liveSavedSince = false; // a version was stored after the document answer was read
 let liveBanner = null;      // the live session's one banner (live-host.js pickBanner)
 let viewGen = 0;            // counts the files shown in the viewer; older answers are dropped
+// A version from the file's History (`?version=`), shown read-only with no session: '' for the
+// file as it is now.
+const versionRevision = versionId(location.search);
+let versionRow = null;      // that version as History lists it, once read
 const previewUrl = () => `/api/docs/${seg(docId)}/preview`;
 
 // An answer that comes back after the page moved on to another file (or was removed) is dropped.
@@ -170,6 +178,25 @@ chrome = setupEditorFrame(frameBox, {
     if (removed || !doc) return;
     activityPanel().open({ id: docId, name: doc.name, me, opener });
   },
+  // A SharePoint file's versions. A page in the file's room (live or not) restores from the
+  // version's own page: restore waits for the room to close, which leaving this page does.
+  hasHistory: () => !removed && doc?.external?.history === true,
+  onHistory: ({ opener }) => {
+    if (removed || !doc) return;
+    historyPanel().open({
+      doc: { id: docId, name: doc.name, editor: doc.editor },
+      opener,
+      restoreHere: restoresHere({ live: liveMode, session: inSession }),
+      onRestored: () => {
+        if (versionRevision) {
+          location.assign(currentPage());
+          return;
+        }
+        setNotice({ kind: 'newer', text: NEWER, actions: ['reload'] });
+        readWrites();
+      },
+    });
+  },
   onRenamed: (node) => {
     if (removed || !doc) return;
     doc = { ...doc, name: node.name };
@@ -180,7 +207,8 @@ chrome = setupEditorFrame(frameBox, {
 });
 
 addEventListener('beforeunload', (event) => {
-  if (removed) return;
+  // A version from History keeps nothing, so leaving it loses nothing.
+  if (removed || versionRevision) return;
   // Unsaved changes in the editor, a copy the server has not stored, or live changes waiting.
   if (editorDirty || queue.kept || mine || (liveMode && warnOnLeave(liveState))) {
     event.preventDefault();
@@ -220,6 +248,10 @@ async function main() {
   chrome.setNodeId(docId);
   await showPlace();
   rememberOpened(me.id, { id: docId, name: doc.name, editor: doc.editor, site: path?.[0]?.name ?? '' });
+  if (versionRevision) {
+    await openVersion();
+    return;
+  }
   knownRevision = doc.revision ?? null;
   showDetail();
   setRole(doc.access);
@@ -240,19 +272,28 @@ async function main() {
 function showWrites(note = '') {
   clearTimeout(writeTimer);
   const box = $('write-banner');
-  const writes = doc?.writes;
+  const external = doc?.external;
+  // A SharePoint change with no content of its own (a rename, say) that failed shows as a
+  // failed save does: its reason, with Retry and Discard for those the server offers them to.
+  const queuedFailed = typeof external?.failed === 'string' && external.failed.trim() !== '';
+  const writes = doc?.writes ?? (queuedFailed ? { state: 'failed', error: external.failed, may_resolve: external.may_resolve } : null);
   if (!writes) {
+    // A rename or move of a SharePoint file waiting to go there says so too.
+    const text = [note, fileWaitingText(doc?.external)].filter(Boolean).join(' ');
     box.classList.add('idle');
-    $('write-text').textContent = note;
+    $('write-text').textContent = text;
     $('write-actions').replaceChildren();
-    if (note) box.classList.remove('idle');
+    if (text) box.classList.remove('idle');
     return;
   }
-  const failed = writes.state === 'failed';
-  const text = savingMark({ saving: failed ? 'failed' : 'saving' }, writes.error);
+  const failed = writes.state === 'failed' || queuedFailed;
+  // A SharePoint file's change says it waits to go there, and why when SharePoint said.
+  const waiting = failed ? '' : fileWaitingText(external);
+  const reason = writes.state === 'failed' ? writes.error : external.failed;
+  const text = waiting || savingMark({ saving: failed ? 'failed' : 'saving' }, reason);
   box.classList.remove('idle');
   $('write-text').textContent = note ? `${text} ${note}` : text;
-  const mayAct = failed && mayResolve(writes);
+  const mayAct = failed && (mayResolve(writes) || mayResolve(external));
   $('write-actions').replaceChildren(
     ...(mayAct
       ? [
@@ -267,11 +308,13 @@ function showWrites(note = '') {
 }
 
 /** Reads the file's save state again; says `done` once nothing is waiting. */
-async function readWrites(done = 'Saved to the bucket.') {
+async function readWrites(doneText) {
   if (removed) return;
   const result = await api('GET', `/docs/${seg(docId)}`);
   if (!result.ok) return showWrites(result.status === 0 ? '' : messageFor(result.error));
   const was = doc.writes;
+  const sharePoint = doc.external?.waiting === true;
+  const done = doneText ?? (sharePoint ? 'Sent to SharePoint.' : 'Saved to the bucket.');
   doc = { ...doc, writes: result.data.writes, external: result.data.external ?? doc.external };
   if (was && !doc.writes) {
     showWrites(done);
@@ -302,11 +345,24 @@ async function discardWrite() {
   const library = writeLibrary();
   if (!library) return;
   const isNew = doc.external?.modified_at == null;
-  if (!(await confirmDialog(discardQuestion(isNew), 'Discard'))) {
-    $('write-actions').querySelector('[data-write=discard]')?.focus();
-    return;
+  // Only a SharePoint file's change waits in a queue (see showWrites).
+  const sharePoint = doc.external?.waiting === true;
+  // A SharePoint change that other queued changes depend on asks with their count, and says so
+  // to the server; a count that changed meanwhile is asked again.
+  let dependents = Number.isInteger(doc.external?.dependents) ? doc.external.dependents : 0;
+  let result;
+  for (;;) {
+    const question = dependents > 0 ? discardQuestion(dependents) : discardQuestion(isNew, sharePoint ? 'sharepoint' : 's3');
+    if (!(await confirmDialog(question, 'Discard'))) {
+      $('write-actions').querySelector('[data-write=discard]')?.focus();
+      return;
+    }
+    const query = dependents > 0 ? `?dependents=${dependents}` : '';
+    result = await api('DELETE', `/libraries/${seg(library)}/source/writes/${seg(docId)}${query}`);
+    const count = result.data?.count;
+    if (result.ok || result.error !== 'discard_has_dependents' || !Number.isInteger(count) || count === dependents) break;
+    dependents = count;
   }
-  const result = await api('DELETE', `/libraries/${seg(library)}/source/writes/${seg(docId)}`);
   if (!result.ok) {
     showWrites(sourceWriteErrorText(result.error, result.data) || messageFor(result.error));
     $('write-actions').querySelector('[data-write=discard]')?.focus();
@@ -318,7 +374,7 @@ async function discardWrite() {
     location.assign(folder ? pageFor(folder.kind, folder.id) : '/');
     return;
   }
-  await readWrites('Discarded. The file shows what is in the bucket.');
+  await readWrites(sharePoint ? 'Discarded. The file shows what is in SharePoint.' : 'Discarded. The file shows what is in the bucket.');
   $('write-text').focus();
 }
 
@@ -652,6 +708,88 @@ async function openEditor() {
   openSocket();
 }
 
+// ---- a version from History, read-only ----
+
+// The file page of the file as it is now.
+function currentPage() {
+  return `/file.html?doc=${seg(docId)}`;
+}
+
+/**
+ * Shows the version `versionRevision` read-only, with no session: WordCraft and GridCraft load
+ * it in the editor, whose saves are kept from the server; other types show their normal preview
+ * of it; anything else offers it as a download. A bar says which version it is, with Restore for
+ * those who may restore it and a way back to the file as it is now.
+ */
+async function openVersion() {
+  knownRevision = versionRevision;
+  showDetail();
+  chrome.setRenamable(false);
+  setRole(doc.access);
+  showDownload();
+  const history = await api('GET', `/docs/${seg(docId)}/history`);
+  if (removed) return;
+  const versions = history.ok && Array.isArray(history.data?.versions) ? history.data.versions : [];
+  versionRow = versions.find((version) => version?.revision === versionRevision) ?? null;
+  const row = history.ok ? historyRows(history.data).find((one) => one.revision === versionRevision) : null;
+  notice = {
+    kind: 'version',
+    role: 'status',
+    text: versionBar(versionRow),
+    actions: row?.canRestore ? ['restore', 'current'] : ['current'],
+  };
+  frameBox.dataset.state = 'view';
+  chrome.setStatus({ tone: 'view' });
+  const gen = viewGen;
+  if (doc.editor !== 'other' && Object.hasOwn(BRIDGES, doc.editor)) {
+    const editors = await api('GET', '/editors');
+    if (removed) return;
+    if (editors.ok && editors.data.some((editor) => editor.id === doc.editor)) {
+      statusPill.hidden = false;
+      render();
+      loadEditor();
+      return;
+    }
+  }
+  statusPill.hidden = true;
+  render();
+  const kind = previewKindOf(doc.name);
+  if (!kind) return showNoPreview();
+  if (kind === 'text') return showVersionText(gen);
+  const url = contentUrl(versionRevision);
+  const failed = () => {
+    if (!stale(gen)) showNoPreview(messageFor('unavailable'));
+  };
+  if (kind === 'image') viewer.showImage({ url, name: doc.name, onError: failed });
+  else viewer.showMedia(kind, { url, name: doc.name, onError: failed });
+}
+
+// A text version, fetched and put in as text.
+async function showVersionText(gen) {
+  const result = await fetchContent(versionRevision);
+  if (stale(gen)) return;
+  if (!result.ok) {
+    const refused = openRefusedText(result.status, result.data);
+    return showNoPreview(refused || messageFor(result.error));
+  }
+  const bytes = result.bytes ?? new Uint8Array();
+  const text = new TextDecoder().decode(bytes.subarray(0, 1024 * 1024));
+  viewer.showText({ text, cut: bytes.length >= 1024 * 1024, name: doc.name });
+}
+
+// Restores the version shown, then opens the file as it is now; a refusal says why on the bar.
+async function restoreShownVersion(button) {
+  button.disabled = true;
+  const answer = await restoreVersion(docId, versionRevision);
+  if (removed) return;
+  if (answer.ok) {
+    location.assign(currentPage());
+    return;
+  }
+  button.disabled = false;
+  setNotice({ ...notice, text: `${versionBar(versionRow)} ${answer.text}` });
+}
+
 // ---- document ----
 
 // The document id in the address, or '' when the address holds anything else.
@@ -784,6 +922,7 @@ function openSocket() {
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${scheme}://${location.host}/ws/docs/${seg(docId)}`);
   socket = ws;
+  inSession = true;
   joined = false;
   ws.onopen = () => {
     if (ws === socket) ws.send(JSON.stringify({ type: 'join', client: clientId }));
@@ -1051,8 +1190,10 @@ function startEditor() {
     title: `${editorName()} editor`,
     allow: 'clipboard-read; clipboard-write',
   });
-  // The bridge listens before the editor can say it is ready.
-  bridge = connectEditor(element, BRIDGES[doc.editor], {
+  // The bridge listens before the editor can say it is ready. A version from History is only
+  // shown: the editor's saves and unsaved changes never reach this page.
+  const connectFrame = versionRevision ? connectViewOnly : connectEditor;
+  bridge = connectFrame(element, BRIDGES[doc.editor], {
     ready: onReady,
     save: onEditorSave,
     dirty: onDirty,
@@ -1457,6 +1598,12 @@ function setBanner(next) {
 function actionControl(kind, shown) {
   if (kind === 'download') {
     return h('a', { class: 'button plain', href: contentUrl(knownRevision), download: '' }, 'Download');
+  }
+  if (kind === 'current') return h('a', { class: 'button plain', href: currentPage() }, 'Open current');
+  if (kind === 'restore') {
+    const button = h('button', { type: 'button', class: 'plain' }, 'Restore');
+    button.addEventListener('click', () => restoreShownVersion(button));
+    return button;
   }
   const [label, run] = {
     retry: ['Try again', () => queue.retry()],

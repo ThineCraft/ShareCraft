@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -60,13 +61,19 @@ const MAX_ATTEMPTS: u32 = 8;
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
 /// A wait longer than this is not slept through: the caller is told to come back.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(60);
+/// The most a simple upload (one `PUT` of the content) may carry: 4 MiB, inclusive. A larger
+/// file goes by an upload session.
+pub const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
+/// The size of the pieces of an upload session: 32 times 320 KiB (10 MiB). Every piece but the
+/// last must be a multiple of 320 KiB.
+pub const UPLOAD_PIECE: u64 = 32 * 320 * 1024;
 /// What a drive is asked for: its description and the ids of the site it belongs to.
 const DRIVE_SELECT: &str = "$select=id,name,webUrl,driveType,sharePointIds";
 
 const BAD_BASE: &str = "The Microsoft Graph address could not be used.";
 const NO_CLIENT: &str = "The HTTPS client could not be set up.";
 const UNEXPECTED: &str = "SharePoint gave an answer ShareCraft could not read.";
-const SERVER_TROUBLE: &str = "SharePoint is having trouble. Try again later.";
+pub(crate) const SERVER_TROUBLE: &str = "SharePoint is having trouble. Try again later.";
 const REFUSED: &str = "SharePoint refused the request.";
 const OUT_OF_SPACE: &str = "The SharePoint library is out of space.";
 const FOREIGN_LINK: &str = "A link from SharePoint pointed at another server, so it was not used.";
@@ -79,6 +86,8 @@ const NO_SITE: &str = "No SharePoint site was found at that address.";
 const NOT_A_LIBRARY: &str = "That address is not a document library on the site.";
 const NO_SITE_IDS: &str = "The library does not say which site it belongs to.";
 const DATABASE: &str = "The Microsoft 365 settings could not be read.";
+const NO_UPLOAD_FILE: &str = "The file to upload could not be read.";
+const NOTHING_TO_CHANGE: &str = "There is nothing to change.";
 /// What `Graphs::for_tenant` says when the client secret cannot be read.
 pub const NO_SECRET: &str = "The app's client secret could not be read.";
 
@@ -104,6 +113,15 @@ pub enum GraphError {
     /// 423: locked or checked out.
     #[error("The file is locked or checked out in SharePoint.")]
     Locked,
+    /// A write found the name taken (409 `nameAlreadyExists`).
+    #[error("That name is already used in SharePoint.")]
+    NameTaken,
+    /// A write was refused for the name: SharePoint does not allow it.
+    #[error("SharePoint does not allow that name.")]
+    BadName,
+    /// The file is larger than the library takes (413).
+    #[error("The file is larger than SharePoint allows.")]
+    TooLarge,
     /// The service asked for a wait this long (more than [`LONGEST_WAIT`], or after the last
     /// attempt).
     #[error("SharePoint asked ShareCraft to wait {} seconds.", retry_after.as_secs().max(1))]
@@ -250,6 +268,17 @@ enum Auth {
     Token,
     /// A pre-authenticated download address: no token is sent to it.
     Download,
+}
+
+/// How a request's answer is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// Success is 2xx; a refusal is told by its status alone.
+    Read,
+    /// As `Read`, but a refusal's `error.code` is read too ([`write_refusal`]).
+    Write,
+    /// A redirect (3xx) is an answer: its `Location` is wanted.
+    Redirect,
 }
 
 /// The Graph client of one tenant.
@@ -406,6 +435,16 @@ impl Graph {
         auth: Auth,
         make: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, GraphError> {
+        self.send_as(auth, Rule::Read, make).await
+    }
+
+    /// [`Graph::send`], reading the answer by `rule`.
+    async fn send_as(
+        &self,
+        auth: Auth,
+        rule: Rule,
+        make: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, GraphError> {
         let mut attempt = 0u32;
         let mut renewed = false;
         loop {
@@ -445,7 +484,7 @@ impl Graph {
                 continue;
             };
             let status = response.status();
-            if status.is_success() {
+            if status.is_success() || (rule == Rule::Redirect && status.is_redirection()) {
                 return Ok(response);
             }
             match status.as_u16() {
@@ -481,6 +520,10 @@ impl Graph {
                     }
                     self.retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(self.backoff(attempt)).await;
+                }
+                code if rule == Rule::Write => {
+                    let named = refusal_code(response).await;
+                    return Err(write_refusal(code, named.as_deref()));
                 }
                 code => return Err(error_for(code)),
             }
@@ -539,6 +582,18 @@ impl Graph {
     /// As any request; `Failed` for an answer that is not a library.
     pub async fn drive(&self, drive_id: &str) -> Result<DriveInfo, GraphError> {
         self.library(drive_id).await.map(|(info, _)| info)
+    }
+
+    /// The bytes the library holds as its quota says (`quota.used`); `None` when Graph does not
+    /// say. Nothing is listed yet when a library is first connected, so this stands for its size.
+    ///
+    /// # Errors
+    /// As any request.
+    pub async fn drive_used(&self, drive_id: &str) -> Result<Option<u64>, GraphError> {
+        let mut url = self.api(&["drives", drive_id])?;
+        url.set_query(Some("$select=id,quota"));
+        let value = self.get_json(url).await?;
+        Ok(value.pointer("/quota/used").and_then(Value::as_u64))
     }
 
     /// The library and, when Graph gives it, its site key `host,siteId,webId`.
@@ -748,6 +803,480 @@ impl Graph {
             .await
             .map(Download)
     }
+
+    // ---- writes ------------------------------------------------------------------------------
+
+    /// Writes the file `body` describes: to the item named by `target`, or as a new file (the
+    /// name must be free). Up to [`SIMPLE_UPLOAD_MAX`] bytes go in one `PUT`; a larger file goes
+    /// by an upload session in pieces of [`UPLOAD_PIECE`]. `if_match` is the eTag the content was
+    /// based on: SharePoint refuses the write with `Conflict` when the file has changed since.
+    ///
+    /// The answer also says whether the QuickXorHash came back as sent
+    /// ([`Written::sent_hash_matched`]; a difference is reported, not failed) and whether the
+    /// library's settings leave the file unpublished ([`Written::strict`]).
+    ///
+    /// # Errors
+    /// `NameTaken`, `BadName`, `TooLarge`, `Conflict`, `Locked`, `Forbidden`, as any request;
+    /// `Failed` when the file cannot be read or SharePoint stored something else.
+    pub async fn put_content(
+        &self,
+        drive: &str,
+        target: Target<'_>,
+        body: &UploadBody,
+        if_match: Option<&str>,
+    ) -> Result<Written, GraphError> {
+        let value = if body.size <= SIMPLE_UPLOAD_MAX {
+            self.simple_put(drive, target, body, if_match).await?
+        } else {
+            self.session_put(drive, target, body, if_match).await?
+        };
+        let item = parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
+        // SharePoint may rewrite a file on upload (Office files) or leave the hash out. The
+        // write is made either way, so it is reported, never failed.
+        let sent_hash_matched = item
+            .quick_xor
+            .as_deref()
+            .map(|answered| answered == body.quick_xor);
+        let strict = self.strictness(drive, &item, &value).await;
+        Ok(Written {
+            item,
+            strict,
+            sent_hash_matched,
+        })
+    }
+
+    /// The address of `target` followed by `tail`: `items/{id}/{tail}`, or
+    /// `items/{parent}:/{name}:/{tail}` for a name to make.
+    fn target_url(&self, drive: &str, target: Target<'_>, tail: &str) -> Result<Url, GraphError> {
+        match target {
+            Target::Item(id) => self.api(&["drives", drive, "items", id, tail]),
+            Target::New { parent, name } => self.api(&[
+                "drives",
+                drive,
+                "items",
+                &format!("{parent}:"),
+                &format!("{name}:"),
+                tail,
+            ]),
+        }
+    }
+
+    async fn simple_put(
+        &self,
+        drive: &str,
+        target: Target<'_>,
+        body: &UploadBody,
+        if_match: Option<&str>,
+    ) -> Result<Value, GraphError> {
+        let mut url = self.target_url(drive, target, "content")?;
+        if matches!(target, Target::New { .. }) {
+            url.set_query(Some("@microsoft.graph.conflictBehavior=fail"));
+        }
+        let bytes = tokio::fs::read(&body.path)
+            .await
+            .map_err(|_| GraphError::Failed(NO_UPLOAD_FILE))?;
+        if u64::try_from(bytes.len()).ok() != Some(body.size) {
+            return Err(GraphError::Failed(NO_UPLOAD_FILE));
+        }
+        let response = self
+            .send_as(Auth::Token, Rule::Write, |c| {
+                let request = c
+                    .put(url.clone())
+                    .header("Content-Type", "application/octet-stream")
+                    .body(bytes.clone());
+                match if_match {
+                    Some(tag) => request.header("If-Match", tag),
+                    None => request,
+                }
+            })
+            .await?;
+        read_json(response).await
+    }
+
+    /// An upload session: opened with the token, then its pieces sent to the address it gave,
+    /// which is pre-authenticated and so is checked like a download address and sent no token.
+    async fn session_put(
+        &self,
+        drive: &str,
+        target: Target<'_>,
+        body: &UploadBody,
+        if_match: Option<&str>,
+    ) -> Result<Value, GraphError> {
+        use tokio::io::AsyncReadExt as _;
+
+        let url = self.target_url(drive, target, "createUploadSession")?;
+        let behaviour = match target {
+            Target::Item(_) => "replace",
+            Target::New { .. } => "fail",
+        };
+        let payload = serde_json::json!({
+            "item": { "@microsoft.graph.conflictBehavior": behaviour }
+        })
+        .to_string();
+        let response = self
+            .send_as(Auth::Token, Rule::Write, |c| {
+                let request = c
+                    .post(url.clone())
+                    .header("Content-Type", "application/json")
+                    .body(payload.clone());
+                match if_match {
+                    Some(tag) => request.header("If-Match", tag),
+                    None => request,
+                }
+            })
+            .await?;
+        let opened = read_json(response).await?;
+        let upload = text(&opened, "/uploadUrl")
+            .and_then(|address| DownloadUrl::parse(&address))
+            .ok_or(GraphError::Failed(UNEXPECTED))?;
+        if !self.download_allowed(&upload) {
+            return Err(GraphError::Failed(FOREIGN_DOWNLOAD));
+        }
+
+        let mut file = tokio::fs::File::open(&body.path)
+            .await
+            .map_err(|_| GraphError::Failed(NO_UPLOAD_FILE))?;
+        let mut sent = 0u64;
+        while sent < body.size {
+            let length = UPLOAD_PIECE.min(body.size - sent);
+            let mut piece = vec![0u8; usize::try_from(length).map_err(|_| GraphError::TooLarge)?];
+            file.read_exact(&mut piece)
+                .await
+                .map_err(|_| GraphError::Failed(NO_UPLOAD_FILE))?;
+            let range = format!("bytes {sent}-{}/{}", sent + length - 1, body.size);
+            let response = self
+                .send_as(Auth::Download, Rule::Write, |c| {
+                    c.put(upload.0.clone())
+                        .header("Content-Range", range.clone())
+                        .header("Content-Type", "application/octet-stream")
+                        .body(piece.clone())
+                })
+                .await?;
+            sent += length;
+            if sent == body.size {
+                return read_json(response).await;
+            }
+        }
+        // Only a file with no bytes gets here, and a session is never opened for one.
+        Err(GraphError::Failed(UNEXPECTED))
+    }
+
+    /// Which setting of the library, if any, left a file just written unpublished.
+    async fn strictness(
+        &self,
+        drive: &str,
+        item: &GraphItem,
+        answer: &Value,
+    ) -> Option<StrictSetting> {
+        match strict_setting_of(answer, None) {
+            Some(StrictSetting::CheckOut) => {
+                let named = self
+                    .library_settings(drive)
+                    .await
+                    .is_ok_and(|settings| !settings.required_columns.is_empty());
+                Some(if named {
+                    StrictSetting::RequiredColumns
+                } else {
+                    StrictSetting::CheckOut
+                })
+            }
+            Some(other) => Some(other),
+            // Only the item's list entry tells of an approval waiting. When it cannot be read,
+            // the write still stands and nothing is said of it.
+            None => {
+                let moderation = self.moderation_of(drive, &item.id).await.ok().flatten();
+                strict_setting_of(answer, moderation)
+            }
+        }
+    }
+
+    /// A new folder called `name` under `parent`; the name must be free.
+    ///
+    /// # Errors
+    /// `NameTaken`, `BadName`, `Forbidden`, as any request; `Failed` for an answer that is not
+    /// an item.
+    pub async fn create_folder(
+        &self,
+        drive: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<GraphItem, GraphError> {
+        let url = self.api(&["drives", drive, "items", parent, "children"])?;
+        let payload = serde_json::json!({
+            "name": name,
+            "folder": {},
+            "@microsoft.graph.conflictBehavior": "fail",
+        })
+        .to_string();
+        let response = self
+            .send_as(Auth::Token, Rule::Write, |c| {
+                c.post(url.clone())
+                    .header("Content-Type", "application/json")
+                    .body(payload.clone())
+            })
+            .await?;
+        let value = read_json(response).await?;
+        parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))
+    }
+
+    /// Renames the item, moves it under `parent`, or both, in one request. `if_match` is the
+    /// eTag the change was based on.
+    ///
+    /// # Errors
+    /// `NameTaken`, `BadName`, `Conflict`, `Locked`, `NotFound`, as any request; `Failed` when
+    /// neither a name nor a parent is given.
+    pub async fn update_item(
+        &self,
+        drive: &str,
+        id: &str,
+        name: Option<&str>,
+        parent: Option<&str>,
+        if_match: Option<&str>,
+    ) -> Result<GraphItem, GraphError> {
+        let mut change = serde_json::Map::new();
+        if let Some(name) = name {
+            change.insert("name".to_owned(), Value::String(name.to_owned()));
+        }
+        if let Some(parent) = parent {
+            change.insert(
+                "parentReference".to_owned(),
+                serde_json::json!({ "id": parent }),
+            );
+        }
+        if change.is_empty() {
+            return Err(GraphError::Failed(NOTHING_TO_CHANGE));
+        }
+        let payload = Value::Object(change).to_string();
+        let url = self.api(&["drives", drive, "items", id])?;
+        let response = self
+            .send_as(Auth::Token, Rule::Write, |c| {
+                let request = c
+                    .patch(url.clone())
+                    .header("Content-Type", "application/json")
+                    .body(payload.clone());
+                match if_match {
+                    Some(tag) => request.header("If-Match", tag),
+                    None => request,
+                }
+            })
+            .await?;
+        let value = read_json(response).await?;
+        parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))
+    }
+
+    /// Deletes the item: into the library's recycle bin, or, with `permanent`, for good. An
+    /// item that is not there is deleted already, so that is `Ok`.
+    ///
+    /// # Errors
+    /// `Forbidden` when the app may not delete for good, `Locked`, as any request.
+    pub async fn delete_item(
+        &self,
+        drive: &str,
+        id: &str,
+        permanent: bool,
+    ) -> Result<(), GraphError> {
+        let result = if permanent {
+            let url = self.api(&["drives", drive, "items", id, "permanentDelete"])?;
+            self.send_as(Auth::Token, Rule::Write, |c| c.post(url.clone()))
+                .await
+        } else {
+            let url = self.api(&["drives", drive, "items", id])?;
+            self.send_as(Auth::Token, Rule::Write, |c| c.delete(url.clone()))
+                .await
+        };
+        match result {
+            Ok(_) | Err(GraphError::NotFound) => Ok(()),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// The item called `name` directly under `parent`.
+    ///
+    /// # Errors
+    /// `NotFound` when nothing is there; as any request; `Failed` for an answer that is not an
+    /// item.
+    pub async fn child(
+        &self,
+        drive: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<GraphItem, GraphError> {
+        self.child_and_writer(drive, parent, name)
+            .await
+            .map(|(item, _)| item)
+    }
+
+    /// [`Graph::child`], with the application (client) id that last changed the item when
+    /// Graph says an application did (`lastModifiedBy.application.id`).
+    ///
+    /// # Errors
+    /// As [`Graph::child`].
+    pub async fn child_and_writer(
+        &self,
+        drive: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<(GraphItem, Option<String>), GraphError> {
+        let url = self.api(&["drives", drive, "items", &format!("{parent}:"), name])?;
+        let value = self.get_json(url).await?;
+        let item = parse_item(&value).ok_or(GraphError::Failed(UNEXPECTED))?;
+        Ok((item, text(&value, "/lastModifiedBy/application/id")))
+    }
+
+    // ---- versions and settings ---------------------------------------------------------------
+
+    /// The file's versions as SharePoint lists them, newest first.
+    ///
+    /// # Errors
+    /// As any request; `Failed` for an answer that is not a list.
+    pub async fn versions(&self, drive: &str, id: &str) -> Result<Vec<GraphVersion>, GraphError> {
+        let url = self.api(&["drives", drive, "items", id, "versions"])?;
+        let value = self.get_json(url).await?;
+        let listed = value
+            .get("value")
+            .and_then(Value::as_array)
+            .ok_or(GraphError::Failed(UNEXPECTED))?;
+        Ok(listed
+            .iter()
+            .filter_map(|v| {
+                Some(GraphVersion {
+                    id: text(v, "/id")?,
+                    modified_ns: text(v, "/lastModifiedDateTime").and_then(|s| parse_time(&s)),
+                    modified_by: text(v, "/lastModifiedBy/user/displayName"),
+                    size: v.get("size").and_then(Value::as_u64).unwrap_or(0),
+                })
+            })
+            .collect())
+    }
+
+    /// Starts the download of one version's bytes. Graph answers with a redirect to a
+    /// pre-authenticated address; it is read from `Location` (no redirect is followed), checked
+    /// as a download address, and opened with no token.
+    ///
+    /// # Errors
+    /// `NotFound` for a version that is gone; `Failed` for an address on any other host or an
+    /// answer with none; as any request.
+    pub async fn open_version(
+        &self,
+        drive: &str,
+        id: &str,
+        version: &str,
+    ) -> Result<Download, GraphError> {
+        let url = self.api(&["drives", drive, "items", id, "versions", version, "content"])?;
+        let response = self
+            .send_as(Auth::Token, Rule::Redirect, |c| c.get(url.clone()))
+            .await?;
+        let address = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(DownloadUrl::parse)
+            .ok_or(GraphError::Failed(UNEXPECTED))?;
+        self.open_download(&address).await
+    }
+
+    /// What the library's list says of its settings: the columns that must be filled in. Check
+    /// out, approval and minor versions stay `None`: Graph's list answer does not carry them
+    /// (to confirm against a real tenant).
+    ///
+    /// # Errors
+    /// As any request; `Failed` for an answer that is not a list.
+    pub async fn library_settings(&self, drive: &str) -> Result<LibrarySettings, GraphError> {
+        let mut url = self.api(&["drives", drive, "list"])?;
+        url.set_query(Some("$expand=columns"));
+        let value = self.get_json(url).await?;
+        if value.get("id").is_none() {
+            return Err(GraphError::Failed(UNEXPECTED));
+        }
+        let required_columns = value
+            .get("columns")
+            .and_then(Value::as_array)
+            .map(|columns| {
+                columns
+                    .iter()
+                    .filter(|c| user_made_required(c))
+                    .filter_map(|c| text(c, "/name"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(LibrarySettings {
+            required_columns,
+            check_out: None,
+            approval: None,
+            minor_versions: None,
+        })
+    }
+
+    /// The file's moderation (approval) status from its list entry: 0 approved, 1 rejected, 2
+    /// pending, 3 draft. `None` when the list entry does not say.
+    ///
+    /// # Errors
+    /// As any request.
+    pub async fn moderation_of(&self, drive: &str, id: &str) -> Result<Option<i64>, GraphError> {
+        let mut url = self.api(&["drives", drive, "items", id, "listItem"])?;
+        url.set_query(Some("$expand=fields"));
+        let value = self.get_json(url).await?;
+        Ok(value
+            .pointer("/fields/_ModerationStatus")
+            .and_then(Value::as_i64))
+    }
+}
+
+/// Where a content write goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target<'a> {
+    /// The file with this id: its content is replaced.
+    Item(&'a str),
+    /// A new file called `name` under the folder `parent`; a taken name is refused.
+    New { parent: &'a str, name: &'a str },
+}
+
+/// The bytes of a file to upload: where they are, how many, and their QuickXorHash (base64),
+/// which SharePoint must answer back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadBody {
+    pub path: PathBuf,
+    pub size: u64,
+    pub quick_xor: String,
+}
+
+/// What a content write answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    pub item: GraphItem,
+    /// The library setting that left the file unpublished, if one did.
+    pub strict: Option<StrictSetting>,
+    /// Whether the QuickXorHash SharePoint answered is the one sent: `Some(false)` when
+    /// SharePoint rewrote the file, `None` when it gave no hash. The write stands in each case.
+    pub sent_hash_matched: Option<bool>,
+}
+
+/// A library setting that makes a write end up unpublished: SharePoint kept the bytes, but
+/// other people do not see them yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrictSetting {
+    CheckOut,
+    Approval,
+    MinorVersions,
+    RequiredColumns,
+}
+
+/// One version of a file, as SharePoint lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphVersion {
+    pub id: String,
+    pub modified_ns: Option<i64>,
+    pub modified_by: Option<String>,
+    pub size: u64,
+}
+
+/// What Graph says of a library's settings; `None` is a setting Graph cannot say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibrarySettings {
+    pub required_columns: Vec<String>,
+    pub check_out: Option<bool>,
+    pub approval: Option<bool>,
+    pub minor_versions: Option<bool>,
 }
 
 /// A pre-authenticated download address. Its query is a credential, so it has no `Display` and
@@ -837,6 +1366,77 @@ pub(crate) fn error_for(status: u16) -> GraphError {
         400..=499 => GraphError::Failed(REFUSED),
         _ => GraphError::Failed(SERVER_TROUBLE),
     }
+}
+
+/// The error for a refused write: its status and the `error.code` Graph named, if any. Only the
+/// code is read, never logged, and nothing else of the answer's text is kept. It is the one
+/// place to change after a check against a real tenant.
+pub(crate) fn write_refusal(status: u16, code: Option<&str>) -> GraphError {
+    match (status, code) {
+        (413, _) | (_, Some("maxFileSizeExceeded")) => GraphError::TooLarge,
+        (409, Some("nameAlreadyExists")) => GraphError::NameTaken,
+        (400, Some("invalidRequest")) => GraphError::BadName,
+        _ => error_for(status),
+    }
+}
+
+/// Whether a column of the library's list is one a person made and requires: a built-in column
+/// (the name, the title, a hidden or read-only one) is required in every library and says
+/// nothing of the library's settings.
+fn user_made_required(column: &Value) -> bool {
+    const BUILT_IN: [&str; 8] = [
+        "name",
+        "fileleafref",
+        "title",
+        "linkfilename",
+        "linkfilenamenomenu",
+        "linktitle",
+        "linktitlenomenu",
+        "contenttype",
+    ];
+    let flag = |key: &str| column.get(key).and_then(Value::as_bool);
+    let built_in = text(column, "/name")
+        .is_none_or(|name| BUILT_IN.contains(&name.to_ascii_lowercase().as_str()));
+    flag("required") == Some(true)
+        && flag("readOnly") != Some(true)
+        && flag("hidden") != Some(true)
+        && flag("isDeletable") != Some(false)
+        && !built_in
+}
+
+/// The most of a refusal's body that is read.
+const REFUSAL_BODY_MAX: usize = 64 * 1024;
+
+/// The `error.code` of a refusal's body, when it has one; no more than [`REFUSAL_BODY_MAX`]
+/// bytes of the body are read.
+async fn refusal_code(mut response: reqwest::Response) -> Option<String> {
+    let mut bytes = Vec::new();
+    while bytes.len() < REFUSAL_BODY_MAX {
+        match response.chunk().await {
+            Ok(Some(piece)) => bytes.extend_from_slice(&piece),
+            _ => break,
+        }
+    }
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    text(&value, "/error/code")
+}
+
+/// Which library setting an item just written shows: `item` is the answer to the write (its
+/// `publication` facet) and `moderation` the item's moderation status, when known. A level of
+/// `checkout` is [`StrictSetting::CheckOut`] (the caller makes it `RequiredColumns` when the
+/// library names a required column), a minor part to the version is `MinorVersions`, and a
+/// moderation status of 2 (pending) is `Approval`. To confirm against a real tenant.
+pub(crate) fn strict_setting_of(item: &Value, moderation: Option<i64>) -> Option<StrictSetting> {
+    if text(item, "/publication/level").as_deref() == Some("checkout") {
+        return Some(StrictSetting::CheckOut);
+    }
+    let minor = text(item, "/publication/versionId")
+        .and_then(|version| version.split_once('.').map(|(_, minor)| minor.to_owned()))
+        .and_then(|minor| minor.parse::<u64>().ok());
+    if minor.is_some_and(|minor| minor != 0) {
+        return Some(StrictSetting::MinorVersions);
+    }
+    (moderation == Some(2)).then_some(StrictSetting::Approval)
 }
 
 /// The string at a JSON pointer.
@@ -1286,6 +1886,73 @@ mod tests {
         assert_eq!(error_for(423), GraphError::Locked);
         assert_eq!(error_for(507), GraphError::Failed(OUT_OF_SPACE));
         assert_eq!(error_for(400), GraphError::Failed(REFUSED));
+    }
+
+    #[test]
+    fn write_refusals_by_code() {
+        assert_eq!(
+            write_refusal(409, Some("nameAlreadyExists")),
+            GraphError::NameTaken
+        );
+        assert_eq!(
+            write_refusal(400, Some("invalidRequest")),
+            GraphError::BadName
+        );
+        assert_eq!(write_refusal(413, None), GraphError::TooLarge);
+        assert_eq!(
+            write_refusal(413, Some("requestEntityTooLarge")),
+            GraphError::TooLarge
+        );
+        assert_eq!(
+            write_refusal(400, Some("maxFileSizeExceeded")),
+            GraphError::TooLarge
+        );
+        // Anything else is told by its status, as for a read.
+        assert_eq!(write_refusal(409, None), GraphError::Conflict);
+        assert_eq!(write_refusal(409, Some("other")), GraphError::Conflict);
+        assert_eq!(
+            write_refusal(412, Some("preconditionFailed")),
+            GraphError::Conflict
+        );
+        assert_eq!(
+            write_refusal(423, Some("resourceLocked")),
+            GraphError::Locked
+        );
+        assert_eq!(
+            write_refusal(403, Some("accessDenied")),
+            GraphError::Forbidden
+        );
+        assert_eq!(write_refusal(404, None), GraphError::NotFound);
+        assert_eq!(write_refusal(507, None), error_for(507));
+        assert_eq!(write_refusal(400, None), error_for(400));
+    }
+
+    #[test]
+    fn strict_settings_by_answer() {
+        let published =
+            serde_json::json!({ "publication": { "level": "published", "versionId": "3.0" } });
+        assert_eq!(strict_setting_of(&published, None), None);
+        assert_eq!(strict_setting_of(&published, Some(0)), None);
+        assert_eq!(
+            strict_setting_of(&published, Some(2)),
+            Some(StrictSetting::Approval)
+        );
+        let out = serde_json::json!({ "publication": { "level": "checkout", "versionId": "0.1" } });
+        assert_eq!(
+            strict_setting_of(&out, Some(2)),
+            Some(StrictSetting::CheckOut)
+        );
+        let minor =
+            serde_json::json!({ "publication": { "level": "published", "versionId": "1.3" } });
+        assert_eq!(
+            strict_setting_of(&minor, None),
+            Some(StrictSetting::MinorVersions)
+        );
+        for odd in ["", "7", "1.x", "1."] {
+            let item = serde_json::json!({ "publication": { "versionId": odd } });
+            assert_eq!(strict_setting_of(&item, None), None, "{odd:?}");
+        }
+        assert_eq!(strict_setting_of(&serde_json::json!({}), None), None);
     }
 
     #[test]

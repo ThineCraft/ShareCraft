@@ -106,6 +106,10 @@ pub(crate) enum FileCommand {
         /// Answered once the save is decided; dropped if the session ended first.
         reply: oneshot::Sender<SaveReply>,
     },
+    /// End the session now if nobody is in it or being let in and no save is under way: answered
+    /// `true`, and the session ends without waiting out its grace. Answered `false` otherwise,
+    /// and nothing changes. (History's restore asks, as the session holds the old bytes.)
+    EndIfEmpty { reply: oneshot::Sender<bool> },
 }
 
 /// How a session answers a save.
@@ -210,6 +214,37 @@ impl Rooms {
             return SaveReply::NotHolder;
         }
         answer.await.unwrap_or(SaveReply::NotHolder)
+    }
+
+    /// Ends `doc`'s file session if nobody is in it (it is waiting out its grace) and no save
+    /// is under way, and waits until it has ended. `true` when no room of `doc` is open any
+    /// more; `false` when someone is in the session, or the room is not a file session (a live
+    /// or text room is left to close on its own).
+    pub(crate) async fn end_empty_file(&self, doc: DocId) -> bool {
+        let link = match self.link(doc) {
+            None => return true,
+            Some(Link::File(link)) => link,
+            Some(Link::Text(_) | Link::Live(_)) => return false,
+        };
+        let (reply, answer) = oneshot::channel();
+        if link
+            .commands
+            .send(FileCommand::EndIfEmpty { reply })
+            .await
+            .is_ok()
+            && !answer.await.unwrap_or(true)
+        {
+            return false;
+        }
+        // The session ends at once; it closes its commands after leaving the registry.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !link.commands.is_closed() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        !self.open_documents().contains(&doc)
     }
 }
 
@@ -337,6 +372,8 @@ struct FileRoom {
     writing: Option<(oneshot::Sender<SaveReply>, String)>,
     /// Set once a save found the document saved from elsewhere, to the revision found then.
     conflict: Option<Option<RevisionId>>,
+    /// Asked to end while empty ([`FileCommand::EndIfEmpty`]): it does not wait out its grace.
+    ending: bool,
 }
 
 impl FileRoom {
@@ -359,6 +396,7 @@ impl FileRoom {
             waiting: None,
             writing: None,
             conflict: None,
+            ending: false,
         }
     }
 
@@ -412,6 +450,8 @@ impl FileRoom {
                 tx,
                 accepted,
             } => {
+                // Someone came back: the session waits out its grace again once empty.
+                self.ending = false;
                 let reply = if self.members.claim(client, user) {
                     // A connection of the same client still waiting is replaced.
                     self.pending.retain(|m| m.client != client);
@@ -473,6 +513,11 @@ impl FileRoom {
                 blob,
                 reply,
             }),
+            FileCommand::EndIfEmpty { reply } => {
+                let ending = self.is_empty() && self.idle();
+                self.ending |= ending;
+                let _ = reply.send(ending);
+            }
         }
     }
 
@@ -1047,9 +1092,10 @@ async fn run(
             store.room_emptied(doc);
         }
         // A session in conflict has nothing to come back to, so it does not wait out the grace
-        // period.
-        let grace_over = empty_since
-            .is_some_and(|since| room.in_conflict() || grace_end(since, grace) <= Instant::now());
+        // period; nor does one asked to end while empty.
+        let grace_over = empty_since.is_some_and(|since| {
+            room.in_conflict() || room.ending || grace_end(since, grace) <= Instant::now()
+        });
         // A command that arrived meanwhile, a join above all, is handled before it ends.
         if grace_over && running.is_none() && room.idle() && rx.is_empty() && access_rx.is_empty() {
             break;

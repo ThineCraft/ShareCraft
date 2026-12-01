@@ -34,6 +34,9 @@ import {
   dateParts,
   expiryOf,
   graphExplorerRequest,
+  grantBody,
+  setupBody,
+  ACCESS_WRITE_NOTE,
   libraryRows,
   microsoftErrorText,
   minutesLeft,
@@ -43,6 +46,9 @@ import {
   removeTenantQuestion,
   secretLine,
   setUpByText,
+  awayText,
+  awayWhen,
+  fileWaitingText,
   sharePointFileNote,
   sharePointHiddenLines,
   sharePointSummary,
@@ -59,6 +65,35 @@ import { sourceAccess, sourceName, sourceSummary, unavailableText } from './sour
 
 const CLIENT = '11111111-2222-3333-4444-555555555555';
 const SITE = 'contoso.sharepoint.com,aaaa,bbbb';
+
+test('grantBody includes access', () => {
+  assert.deepEqual(grantBody('t1', 'contoso.sharepoint.com/sites/team', 'read_write'), {
+    purpose: 'grant',
+    tenant: 't1',
+    address: 'contoso.sharepoint.com/sites/team',
+    access: 'read_write',
+  });
+  assert.equal(grantBody('t1', 'a').access, 'read');
+  assert.equal(grantBody('t1', 'a', 'anything else').access, 'read');
+});
+
+test('setupBody includes access and leaves out empty fields', () => {
+  assert.deepEqual(setupBody({ address: 'a', name: '', library: '' }), { purpose: 'setup', address: 'a', access: 'read' });
+  assert.deepEqual(setupBody({ address: 'a', name: 'N', library: 'L', access: 'read_write' }), {
+    purpose: 'setup',
+    address: 'a',
+    name: 'N',
+    library: 'L',
+    access: 'read_write',
+  });
+});
+
+test('the read and write note says what changes and what does not', () => {
+  assert.equal(
+    ACCESS_WRITE_NOTE,
+    'ShareCraft will be able to change files in this site. Each library is still read-only until an administrator switches it.',
+  );
+});
 
 test('the setup help is a numbered list of five steps and a warning about inheritance', () => {
   assert.equal(SETUP_STEPS.length, 5);
@@ -172,6 +207,22 @@ test('the source summary follows the state', () => {
   assert.equal(sharePointSummary({ state: 'syncing' }).tone, 'working');
   assert.equal(sharePointSummary({ state: 'failed', last_error: '' }).tone, 'attention');
   assert.match(sharePointSummary({ state: 'ok', approved: false }).headline, /no longer approved/);
+});
+
+test('summary says holding then ready', () => {
+  const holding = { files: 1450, files_held: 1203, bytes: 4000000000, bytes_held: 3100000000, version_bytes: 52000000, ready: false };
+  const busy = sharePointSummary({ state: 'ok', mode: 'read_write', library_name: 'Documents', holding }, '2 minutes ago');
+  assert.equal(busy.tone, 'ok');
+  assert.match(busy.detail, /Holding files: 1,203 of 1,450 \(3\.1 of 4\.0 GB\)/);
+  const done = sharePointSummary({ state: 'ok', mode: 'read_write', library_name: 'Documents', holding: { ...holding, files_held: 1450, bytes_held: 4000000000, ready: true } });
+  assert.match(done.detail, /Ready for an outage\. Files 4\.0 GB, versions 52 MB\./);
+  assert.doesNotMatch(done.detail, /Holding files/);
+  // A read-only library, or one the server has not counted, says neither.
+  assert.doesNotMatch(sharePointSummary({ state: 'ok', mode: 'read_only', holding: null }).detail, /Holding|Ready for/);
+  assert.doesNotMatch(sharePointSummary({ state: 'ok' }).detail, /Holding|Ready for/);
+  // A small library is said in small units.
+  const small = sharePointSummary({ state: 'ok', mode: 'read_write', holding: { files: 3, files_held: 1, bytes: 2500, bytes_held: 900, version_bytes: 0, ready: false } });
+  assert.match(small.detail, /Holding files: 1 of 3 \(0\.9 of 2\.5 kB\)/);
 });
 
 test('a stopped library says the server\'s own reason', () => {
@@ -601,4 +652,75 @@ test('an_unregistered_address_shows_its_sentence_and_the_tab_is_handled_in_the_c
   assert.match(js, /tab\.location\.href = url/);
   assert.doesNotMatch(js, /postMessage|window\.opener|addEventListener\('message'/);
   assert.doesNotMatch(js, /innerHTML/);
+});
+
+test('awayText says why, since when, how much waits, and that editing carries on', () => {
+  const now = new Date(2026, 11, 3, 9, 30); // Thursday 3 December, local time
+  const since = new Date(2026, 11, 1, 14, 2).toISOString(); // Tuesday
+  const away = (reason, extra = {}) =>
+    awayText({ mode: 'read_write', write_state: 'away', away_reason: reason, away_since: since, writes: { saving: 37, failed: 0 }, ...extra }, now);
+  assert.equal(away('unreachable'), "SharePoint can't be reached since Tue 14:02. 37 changes waiting. Editing carries on.");
+  assert.equal(away('sign_in'), "Microsoft 365 stopped accepting ShareCraft's sign-in since Tue 14:02. 37 changes waiting. Editing carries on.");
+  assert.equal(away('forbidden'), "ShareCraft's app lost its write access to this site since Tue 14:02. 37 changes waiting. Editing carries on.");
+  assert.equal(away('throttled'), 'SharePoint asked ShareCraft to slow down since Tue 14:02. 37 changes waiting. Editing carries on.');
+  // One change, and none.
+  assert.equal(
+    away('unreachable', { writes: { saving: 1, failed: 0 } }),
+    "SharePoint can't be reached since Tue 14:02. 1 change waiting. Editing carries on.",
+  );
+  assert.equal(away('unreachable', { writes: { saving: 0, failed: 0 } }), "SharePoint can't be reached since Tue 14:02. Editing carries on.");
+  // A strict setting: the server's sentence, which says what to do.
+  const strict =
+    "This library requires files to be checked out before editing in SharePoint, so ShareCraft can only read it. A SharePoint owner can turn off Require check out in the library's versioning settings. Turn the setting off in SharePoint, or discard the waiting changes and switch the library back to read-only.";
+  assert.equal(away('check_out', { write_error: strict }), `${strict} 37 changes waiting.`);
+  // Not away, or not read and write: nothing.
+  assert.equal(awayText({ mode: 'read_write', write_state: 'ok' }, now), '');
+  assert.equal(awayText({ mode: 'read_only', write_state: 'away', away_reason: 'unreachable' }, now), '');
+  assert.equal(awayText(null, now), '');
+});
+
+test('awayWhen gives the day of the week within six days, else the date', () => {
+  const now = new Date(2026, 11, 3, 9, 30);
+  assert.equal(awayWhen(new Date(2026, 11, 3, 8, 5).toISOString(), now), 'Thu 08:05');
+  assert.equal(awayWhen(new Date(2026, 10, 28, 23, 59).toISOString(), now), 'Sat 23:59');
+  assert.equal(awayWhen(new Date(2026, 10, 20, 7, 0).toISOString(), now), '20 Nov 07:00');
+  assert.equal(awayWhen('not a time', now), '');
+});
+
+test('the summary of an away library leads with awayText and does not say read-only', () => {
+  const now = new Date(2026, 11, 3, 9, 30);
+  const source = {
+    kind: 'sharepoint',
+    state: 'ok',
+    mode: 'read_write',
+    library_name: 'Documents',
+    write_state: 'away',
+    away_reason: 'unreachable',
+    away_since: new Date(2026, 11, 1, 14, 2).toISOString(),
+    writes: { saving: 37, failed: 0 },
+    holding: null,
+  };
+  const summary = sharePointSummary(source, '2 minutes ago', now);
+  assert.equal(summary.headline, "SharePoint can't be reached since Tue 14:02. 37 changes waiting. Editing carries on.");
+  assert.equal(summary.tone, 'attention');
+  assert.doesNotMatch(`${summary.headline} ${summary.detail}`, /read-only|cannot be changed/);
+  // A read-and-write library that is not away never says it cannot be changed, whatever its state.
+  for (const state of ['ok', 'connecting', 'syncing', 'rate_limited', 'failed']) {
+    const s = sharePointSummary({ ...source, state, write_state: 'ok' }, '', now);
+    assert.doesNotMatch(`${s.headline} ${s.detail}`, /read-only|cannot be changed/, state);
+  }
+  // A read-only library still says so.
+  assert.match(sharePointSummary({ state: 'ok', mode: 'read_only', library_name: 'Documents' }).detail, /cannot be changed here/);
+});
+
+test('fileWaitingText says a change waits to go to SharePoint, naming who has the file', () => {
+  assert.equal(fileWaitingText({ waiting: true, waiting_reason: null, failed: null }), 'Waiting to go to SharePoint');
+  assert.equal(
+    fileWaitingText({ waiting: true, waiting_reason: 'Checked out in SharePoint by Sam.', failed: null }),
+    'Waiting to go to SharePoint. Checked out in SharePoint by Sam.',
+  );
+  // A failed change is the failed banner's, not this one's.
+  assert.equal(fileWaitingText({ waiting: true, waiting_reason: null, failed: 'SharePoint does not allow that name.' }), '');
+  assert.equal(fileWaitingText({ bytes: 3 }), '');
+  assert.equal(fileWaitingText(null), '');
 });

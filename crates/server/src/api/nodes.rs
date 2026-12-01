@@ -55,22 +55,31 @@ pub(crate) fn node_id(text: &str) -> Result<NodeId, ApiError> {
     parse_id(text).map(NodeId)
 }
 
-/// `409 source_read_only` if `node` is, or lies in, a library connected to a source, whatever
-/// its mode: used by the live room's checkpoint routes, since a file of a connected library
-/// never opens in a live room. One query, never cached: a library connected or disconnected a
-/// moment ago is judged as it now is.
+/// `409 source_read_only` if `doc` lies in a library connected to a source other than a
+/// read-and-write SharePoint library: used by the live room's checkpoint routes, since only a
+/// file of an ordinary library or of a read-and-write SharePoint library opens in a live room
+/// (see [`crate::ws::room_kind_for`]). Never cached: a library connected, disconnected or switched
+/// a moment ago is judged as it now is.
 ///
 /// The guard belongs in the HTTP handlers (and the editor's seat, see [`read_only_seat`]),
 /// never in [`tree::apply`], [`move_one`], [`delete_one`] or the upload functions, which the
 /// sync engine calls directly to change the library.
-pub(crate) async fn require_not_connected(db: &Db, node: NodeId) -> Result<(), ApiError> {
-    match db
-        .source_library_of(node)
+pub(crate) async fn require_live_allowed(db: &Db, doc: DocId) -> Result<(), ApiError> {
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let Some(library) = db
+        .source_library_of(doc.into())
         .await
-        .map_err(|e| ApiError::unavailable(&e))?
-    {
-        Some(_) => Err(ApiError::SourceReadOnly),
-        None => Ok(()),
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    match db.source_of(library).await.map_err(unavailable)? {
+        Some((config, _))
+            if config.kind == SourceKind::SharePoint && config.mode == SourceMode::ReadWrite =>
+        {
+            Ok(())
+        }
+        _ => Err(ApiError::SourceReadOnly),
     }
 }
 
@@ -86,28 +95,41 @@ pub(crate) async fn require_not_connected_for(
 ) -> Result<(), ApiError> {
     match writable_place(db, user, node).await {
         Ok(Place::Ordinary) => Ok(()),
-        Ok(Place::External(_)) | Err(ApiError::SourceWriteBlocked) => {
+        Ok(Place::External(Store::SharePoint(_))) => Err(ApiError::SharePointActionUnavailable),
+        Ok(Place::External(Store::S3(_))) | Err(ApiError::SourceWriteBlocked) => {
             Err(ApiError::SourceActionUnavailable)
         }
         Err(e) => Err(e),
     }
 }
 
+/// The store a rename, move or delete inside a read-and-write library is made through (see
+/// [`restructure_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InStore {
+    /// The bucket of a read-and-write S3 library, during the request ([`rename_or_move`]).
+    S3,
+    /// The queue of a read-and-write SharePoint library
+    /// ([`crate::sharepoint_write::rename_or_move`]).
+    SharePoint,
+}
+
 /// Where a rename of `id`, or a move of it into `parent` (or, with no `parent`, a delete of
 /// it), by `user` is made: `Ok(None)` in the
 /// ordinary tree (a `parent` in a connected library is refused as [`require_not_connected_for`]
-/// refuses it), `Ok(Some(library))` in the bucket of the read-and-write S3 library `id` is in
-/// (see [`rename_or_move`]). Refused inside a connected library: what [`writable_place`] tells
-/// someone who cannot see `id` (`404`) and a library that is not read and write (`409
-/// source_read_only`); `409 source_write_blocked` while its writes are blocked; a library node
-/// itself `409 source_read_only`; a `parent` anywhere but that same library `409
+/// refuses it), `Ok(Some(InStore::S3))` in the bucket of the read-and-write S3 library `id` is
+/// in (see [`rename_or_move`]), `Ok(Some(InStore::SharePoint))` through the queue of the
+/// read-and-write SharePoint library it is in. Refused inside a connected library: what
+/// [`writable_place`] tells someone who cannot see `id` (`404`) and a library that is not read
+/// and write (`409 source_read_only`); `409 source_write_blocked` while its writes are blocked;
+/// a library node itself `409 source_read_only`; a `parent` anywhere but that same library `409
 /// source_action_unavailable` (moves between libraries stay refused).
 pub(crate) async fn restructure_place(
     db: &Db,
     user: UserId,
     id: NodeId,
     parent: Option<NodeId>,
-) -> Result<Option<NodeId>, ApiError> {
+) -> Result<Option<InStore>, ApiError> {
     let library = match writable_place(db, user, id).await {
         Ok(Place::Ordinary) => {
             if let Some(parent) = parent {
@@ -116,6 +138,22 @@ pub(crate) async fn restructure_place(
             return Ok(None);
         }
         Ok(Place::External(Store::S3(target))) => target.library,
+        // A SharePoint library's renames, moves and deletes go through its queue; the library
+        // itself is refused as S3's is, and so is a move out of it.
+        Ok(Place::External(Store::SharePoint(target))) => {
+            if target.library == id {
+                return Err(ApiError::SourceReadOnly);
+            }
+            if let Some(parent) = parent {
+                match writable_place(db, user, parent).await {
+                    Ok(Place::External(Store::SharePoint(into)))
+                        if into.library == target.library => {}
+                    Err(ApiError::NotFound) => return Err(ApiError::NotFound),
+                    _ => return Err(ApiError::SharePointActionUnavailable),
+                }
+            }
+            return Ok(Some(InStore::SharePoint));
+        }
         Err(ApiError::SourceWriteBlocked) => {
             let library = db
                 .source_library_of(id)
@@ -139,7 +177,7 @@ pub(crate) async fn restructure_place(
             _ => return Err(ApiError::SourceActionUnavailable),
         }
     }
-    Ok(Some(library))
+    Ok(Some(InStore::S3))
 }
 
 /// `access` to a file of a connected library, as its editor's seat gets it: without `add`,
@@ -153,8 +191,9 @@ pub(crate) fn read_only_seat(access: Access) -> Access {
 }
 
 /// Whether the editor of `doc` may get the editing seat: `doc` lies outside every connected
-/// library, or in a read-and-write S3 library whose writes are not blocked. Any other
-/// connected library (GitHub, file share, read-only S3, blocked) gives a read-only seat
+/// library, in a read-and-write S3 library whose writes are not blocked, or in a read-and-write
+/// SharePoint library (away or not: its saves wait in the queue). Any other connected library
+/// (GitHub, file share, read-only S3 or SharePoint, blocked) gives a read-only seat
 /// ([`read_only_seat`]). If it cannot be told, the seat is read-only: the safe side. Read
 /// afresh, so a mode switch or a block narrows or widens open seats at the next re-check.
 pub(crate) async fn seat_may_edit(db: &Db, doc: DocId) -> bool {
@@ -171,12 +210,16 @@ async fn writable_library(db: &Db, doc: DocId) -> Result<bool, records::DbError>
     let Some(library) = db.source_library_of(doc.into()).await? else {
         return Ok(true);
     };
-    let read_write = matches!(
-        db.source_of(library).await?,
-        Some((config, _)) if config.kind == SourceKind::S3 && config.mode == SourceMode::ReadWrite
-    );
-    if !read_write {
+    let Some((config, _)) = db.source_of(library).await? else {
         return Ok(false);
+    };
+    if config.mode != SourceMode::ReadWrite {
+        return Ok(false);
+    }
+    match config.kind {
+        SourceKind::S3 => {}
+        SourceKind::SharePoint => return Ok(true),
+        _ => return Ok(false),
     }
     Ok(!matches!(
         db.write_state(library).await?,
@@ -204,14 +247,17 @@ pub(crate) async fn delete_checked(
     actor: &User,
     id: NodeId,
 ) -> Result<(), ApiError> {
-    if restructure_place(state.db(), actor.id, id, None)
-        .await?
-        .is_some()
-    {
-        delete_to_holding(state, actor, id).await?;
-        return Ok(());
+    match restructure_place(state.db(), actor.id, id, None).await? {
+        Some(InStore::S3) => {
+            delete_to_holding(state, actor, id).await?;
+            Ok(())
+        }
+        Some(InStore::SharePoint) => {
+            crate::sharepoint_write::delete(state, actor, id).await?;
+            Ok(())
+        }
+        None => delete_one(state, actor, id).await,
     }
-    delete_one(state, actor, id).await
 }
 
 /// A restore from the recycle bin for a request. An entry whose objects a read-and-write S3
@@ -230,8 +276,17 @@ pub(crate) async fn restore_checked(
         .await
         .map_err(|e| ApiError::unavailable(&e))?
         .is_some();
-    if held {
-        let restored = restore_from_holding(state, actor, id).await?;
+    let sharepoint = !held
+        && db
+            .sharepoint_binned(id)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+    if held || sharepoint {
+        let restored = if held {
+            restore_from_holding(state, actor, id).await?
+        } else {
+            crate::sharepoint_write::restore(state, actor, id).await?
+        };
         let node = db
             .node(restored.node)
             .await
@@ -740,6 +795,24 @@ pub(crate) async fn create(
             .await?;
             return Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response());
         }
+        // In SharePoint a folder is made here at once and its create queued.
+        Place::External(Store::SharePoint(target)) if kind == NodeKind::Folder => {
+            let node = to_completion(async move {
+                crate::sharepoint_write::create_folder(
+                    &state,
+                    &actor,
+                    target.library,
+                    parent,
+                    &new.name,
+                )
+                .await
+            })
+            .await?;
+            return Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response());
+        }
+        Place::External(Store::SharePoint(_)) => {
+            return Err(ApiError::SharePointActionUnavailable);
+        }
         Place::External(_) => return Err(ApiError::SourceActionUnavailable),
     }
     let node = to_completion(async move {
@@ -788,8 +861,15 @@ pub(crate) async fn change(
     // Both the item and where it would go: nothing is renamed if the move would be refused.
     let in_bucket = restructure_place(state.db(), actor.id, id, parent).await?;
     let (node, left_behind) = to_completion(async move {
-        if in_bucket.is_some() {
-            let done = rename_or_move(&state, &actor, id, change.name.as_deref(), parent).await?;
+        if let Some(store) = in_bucket {
+            let name = change.name.as_deref();
+            let done = match store {
+                InStore::S3 => rename_or_move(&state, &actor, id, name, parent).await?,
+                InStore::SharePoint => {
+                    crate::sharepoint_write::rename_or_move(&state, &actor, id, name, parent)
+                        .await?
+                }
+            };
             let node = state
                 .db()
                 .node(done.node)
@@ -892,6 +972,9 @@ pub(crate) enum CopyRoute {
     /// Between libraries through ShareCraft: out of an S3 library, or into a read-and-write S3
     /// library ([`copy_across`]).
     Across,
+    /// Into a read-and-write SharePoint library, from inside it or anywhere else: new items
+    /// queued with their bytes ([`crate::sharepoint_write::copy_into`]).
+    SharePoint,
 }
 
 /// How a copy of `id` into `parent` by `user` is made: inside one read-and-write S3 library in
@@ -909,6 +992,8 @@ pub(crate) async fn copy_place(
 ) -> Result<CopyRoute, ApiError> {
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     match writable_place(db, user, parent).await? {
+        // A copy into a SharePoint library is queued there as new items.
+        Place::External(Store::SharePoint(_)) => Ok(CopyRoute::SharePoint),
         Place::External(Store::S3(target)) => match writable_place(db, user, id).await {
             Ok(Place::External(Store::S3(source))) if source.library == target.library => {
                 Ok(CopyRoute::Within)
@@ -943,6 +1028,9 @@ pub(crate) async fn copy_checked(
         CopyRoute::Ordinary => return copy_one(state, actor, id, parent, name).await,
         CopyRoute::Within => copy_within(state, actor, id, parent, name.as_deref()).await?,
         CopyRoute::Across => copy_across(state, actor, id, parent, name.as_deref()).await?,
+        CopyRoute::SharePoint => {
+            crate::sharepoint_write::copy_into(state, actor, id, parent, name.as_deref()).await?
+        }
     };
     let db = state.db();
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);

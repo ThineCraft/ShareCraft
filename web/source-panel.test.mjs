@@ -28,6 +28,8 @@ import {
   sourceWriteBlockedText,
   readWriteAdminOnlyText,
   sourceWriteErrorText,
+  sharePointWriteChoice,
+  writeCheckText,
   mayResolve,
   leftBehindText,
   moveStaysInLibrary,
@@ -361,9 +363,43 @@ test('savingMark is text for a saving or failed row and empty for any other', ()
   assert.equal(savingMark(null), '');
 });
 
+test('discardQuestion names the changes that depend on a SharePoint change', () => {
+  assert.equal(discardQuestion(3), 'Discard this change and the 3 changes that depend on it? They are undone here too.');
+  assert.equal(discardQuestion(1), 'Discard this change and the 1 change that depends on it? It is undone here too.');
+});
+
+test('a discard that stopped part way says what is still waiting', () => {
+  assert.equal(
+    sourceWriteErrorText('discard_incomplete', {}),
+    'Some of the changes were undone here. The others could not be undone, so they are still waiting to go to SharePoint.',
+  );
+  assert.equal(sourceWriteErrorText('discard_incomplete', { message: '2 of the changes were undone here.' }), '2 of the changes were undone here.');
+});
+
 test('discardQuestion asks differently for a new file', () => {
   assert.equal(discardQuestion(false), 'Discard this change? The file goes back to what is in the bucket.');
   assert.equal(discardQuestion(true), 'Discard this file? It was never saved to the bucket.');
+  assert.equal(discardQuestion(false, 's3'), 'Discard this change? The file goes back to what is in the bucket.');
+  assert.equal(discardQuestion(true, 's3'), 'Discard this file? It was never saved to the bucket.');
+});
+
+test('discardQuestion speaks of SharePoint in a SharePoint library', () => {
+  assert.equal(
+    discardQuestion(false, 'sharepoint'),
+    'Discard this change? It was never sent to SharePoint. The file goes back to what is in SharePoint.',
+  );
+  assert.equal(discardQuestion(true, 'sharepoint'), 'Discard this file? It was never sent to SharePoint.');
+  // The count question is the same in both.
+  assert.equal(discardQuestion(2, 'sharepoint'), 'Discard this change and the 2 changes that depend on it? They are undone here too.');
+});
+
+test('the library and file pages ask Discard by the library kind', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const library = await readFile(new URL('./library.js', import.meta.url), 'utf8');
+  const file = await readFile(new URL('./file.js', import.meta.url), 'utf8');
+  assert.match(library, /discardQuestion\(isNew, source\?\.kind\)/);
+  assert.match(file, /discardQuestion\(isNew, sharePoint \? 'sharepoint' : 's3'\)/);
+  assert.doesNotMatch(file, /discardQuestion\(isNew\)/);
 });
 
 test('the write error texts are plain sentences', () => {
@@ -455,6 +491,43 @@ test('modeSwitchText offers only the switch the person may make', () => {
   assert.deepEqual(modeSwitchText({ ...rw, write_state: 'blocked' }, false), { to: 'read_only', label: 'Switch to read-only' });
   assert.equal(modeSwitchText({ kind: 'github', state: 'ok' }, true), null);
   assert.equal(modeSwitchText(null, true), null);
+});
+
+test('sharePointWriteChoice shows "Read and write" only to administrators', () => {
+  assert.deepEqual(sharePointWriteChoice(true), [
+    { value: 'read_only', label: 'Read only' },
+    { value: 'read_write', label: 'Read and write' },
+  ]);
+  for (const notAdmin of [false, undefined, null, 'true']) {
+    assert.deepEqual(sharePointWriteChoice(notAdmin), [{ value: 'read_only', label: 'Read only' }]);
+  }
+});
+
+test('a SharePoint library offers the same mode switch as S3', () => {
+  const ro = { kind: 'sharepoint', mode: 'read_only' };
+  const rw = { kind: 'sharepoint', mode: 'read_write' };
+  assert.deepEqual(modeSwitchText(ro, true), { to: 'read_write', label: 'Switch to read and write' });
+  assert.equal(modeSwitchText(ro, false), null);
+  assert.deepEqual(modeSwitchText(rw, true), { to: 'read_only', label: 'Switch to read-only' });
+  assert.deepEqual(modeSwitchText(rw, false), { to: 'read_only', label: 'Switch to read-only' });
+});
+
+test('the write check and its refusals are worded plainly', () => {
+  assert.equal(writeCheckText({ write_check: 'recycle_bin' }), "The check left one file in SharePoint's recycle bin.");
+  assert.equal(writeCheckText({ write_check: 'clean' }), '');
+  assert.equal(writeCheckText(null), '');
+  const strict = 'This library requires content approval, so ShareCraft can only read it.';
+  assert.equal(sourceWriteErrorText('sharepoint_library_strict', { message: strict }), strict);
+  assert.notEqual(sourceWriteErrorText('sharepoint_library_strict', {}), '');
+  const role = "ShareCraft's app may only read this site. Run Grant access again and choose Read and write.";
+  assert.equal(sourceWriteErrorText('sharepoint_write_check_failed', { message: role }), role);
+  assert.notEqual(sourceWriteErrorText('sharepoint_write_check_failed', {}), '');
+  assert.equal(
+    sourceWriteErrorText('not_enough_disk', { needed: 1100, free: 1000 }),
+    'This server needs 1,100 bytes of free disk to hold this library and has 1,000.',
+  );
+  assert.equal(sourceWriteErrorText('not_enough_disk', { message: 'Ours.' }), 'Ours.');
+  assert.notEqual(sourceWriteErrorText('not_enough_disk', {}), '');
 });
 
 test('overwriteNote shows for conditional no or unknown and for nothing else', () => {

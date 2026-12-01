@@ -41,9 +41,9 @@ use futures_util::{StreamExt, TryStreamExt};
 use records::{
     DEFAULT_SOURCE_MAX_BYTES, DEFAULT_SOURCE_MAX_FILES, Editor, ExternalEntry, GraphTag, NewEvent,
     Node, NodeKind, SOURCE_MAX_BYTES, SOURCE_MAX_FILES, SourceConfig, SourceItem, SourceKind,
-    SourceLock, SourceState, SourceStatus, SourceSyncTransition, UploadTarget, User, check_name,
-    check_size, external_tag_parts, graph_tag_parts, is_format_char, validate_document_name,
-    validate_node_name,
+    SourceLock, SourceMode, SourceState, SourceStatus, SourceSyncTransition, UploadTarget, User,
+    check_name, check_size, external_tag_parts, graph_tag_parts, is_format_char,
+    validate_document_name, validate_node_name,
 };
 use revisions::RevisionId;
 use serde_json::json;
@@ -1912,6 +1912,10 @@ async fn finish(
             library.0
         );
     }
+    // A SharePoint sync that changed files: the holder fetches what is new.
+    if graph && matches!(answer, Ok(Some(_))) {
+        state.holder().wake(library);
+    }
     answer
 }
 
@@ -2088,6 +2092,87 @@ impl StorageSource for GithubSource {
     }
 }
 
+/// Leaves the queue of the SharePoint library `library` alone in `listing`: each recorded item
+/// with a queue entry, and each recorded item at or below a folder whose create is queued, is
+/// protected (it keeps its recorded entry, and nothing is planned for it); a listed item whose
+/// delete is queued is dropped from the listing, so it is neither added again nor followed to a
+/// new name. The queue is read after the recorded items, inside the sync's locked pass, as the
+/// pending writes are.
+async fn protect_queued<T>(
+    db: &records::Db,
+    library: NodeId,
+    recorded: &[SourceItem],
+    listing: &mut Listing<T>,
+) -> Result<(), SyncError> {
+    let queued = db
+        .sharepoint_queued_nodes(library)
+        .await
+        .map_err(db_failed)?;
+    if queued.nodes.is_empty() && queued.deleted_remote_ids.is_empty() {
+        return Ok(());
+    }
+    // A folder SharePoint no longer lists that holds a queued change (of a file it holds, or a
+    // new file in it) stays too: an edit beats a delete, and the worker makes the folder again
+    // for it. A folder still listed is not held back, so its renames there still come.
+    let listed: HashSet<&str> = listing
+        .entries
+        .iter()
+        .filter_map(|entry| entry.remote_id.as_deref())
+        .collect();
+    let mut queued_paths: Vec<String> = recorded
+        .iter()
+        .filter(|item| queued.nodes.contains(&item.node))
+        .map(|item| item.repository_path.clone())
+        .collect();
+    queued_paths.extend(
+        db.pending_writes_of(library)
+            .await
+            .map_err(db_failed)?
+            .into_iter()
+            .filter(|row| row.seq.is_some())
+            .map(|row| row.path),
+    );
+    for item in recorded.iter().filter(|item| item.blob_sha.is_none()) {
+        let gone = item
+            .remote_id
+            .as_deref()
+            .is_some_and(|id| !listed.contains(id));
+        let prefix = format!("{}/", item.repository_path.trim_end_matches('/'));
+        if gone && queued_paths.iter().any(|path| path.starts_with(&prefix)) {
+            listing.protected.insert(item.node);
+        }
+    }
+    // The folders with a queued change (a create, or a rename or move SharePoint has not had
+    // yet), as `repository_path` prefixes ending in `/`: everything below them is where
+    // ShareCraft put it, not where the listing still has it.
+    let queued_folders: Vec<String> = recorded
+        .iter()
+        .filter(|item| item.blob_sha.is_none() && queued.nodes.contains(&item.node))
+        .map(|item| format!("{}/", item.repository_path.trim_end_matches('/')))
+        .collect();
+    let mut protected_ids: HashSet<&str> = HashSet::new();
+    for item in recorded {
+        let below = queued_folders
+            .iter()
+            .any(|folder| format!("{}/", item.repository_path).starts_with(folder.as_str()));
+        if queued.nodes.contains(&item.node) || below {
+            listing.protected.insert(item.node);
+            if let Some(id) = &item.remote_id {
+                protected_ids.insert(id.as_str());
+            }
+        }
+    }
+    // A protected item keeps its recorded entry: the listing's own entry of it (by its
+    // SharePoint id, at the place it had before a queued move) is dropped, as is an item whose
+    // delete is queued.
+    listing.entries.retain(|entry| {
+        entry.remote_id.as_ref().is_none_or(|id| {
+            !queued.deleted_remote_ids.contains(id) && !protected_ids.contains(id.as_str())
+        })
+    });
+    Ok(())
+}
+
 /// The source-independent sync itself: reads, checks, then applies.
 async fn run<S: StorageSource>(
     source: &S,
@@ -2152,6 +2237,12 @@ async fn run<S: StorageSource>(
             below(&entry.path, folder).is_none_or(|path| !new_paths.contains(path))
         });
     }
+    // A read-and-write SharePoint library's queue is left alone in the same way: every item
+    // with an entry, and everything below a folder whose create is queued, keeps its recorded
+    // entry; an item whose delete is queued is not taken from the listing again.
+    if config.kind == SourceKind::SharePoint {
+        protect_queued(db, library, &recorded, &mut listing).await?;
+    }
     let protected_paths: HashSet<String> = recorded
         .iter()
         .filter(|item| listing.protected.contains(&item.node))
@@ -2168,7 +2259,10 @@ async fn run<S: StorageSource>(
         failed("The library's file policies could not be read, so nothing was changed.")
     })?;
     let mut largest = state.config().max_file_bytes;
-    if matches!(source.content(), ContentMode::External) {
+    // A SharePoint library connected read and write holds every file: the organisation's
+    // largest file limits one there, not half the cache.
+    let holds_all = config.kind == SourceKind::SharePoint && config.mode == SourceMode::ReadWrite;
+    if matches!(source.content(), ContentMode::External) && !holds_all {
         let settings = db.share_settings().await.map_err(db_failed)?;
         largest = largest.min(settings.cache_max_bytes / 2);
     }

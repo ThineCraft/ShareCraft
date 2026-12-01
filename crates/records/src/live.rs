@@ -4,7 +4,7 @@
 //! Everything here is plain numbers and ids: `records` does not know the wire messages. A
 //! change's content is stored and loaded byte for byte and never read.
 
-use collab_core::ids::{ClientId, DocId, Seq, UserId};
+use collab_core::ids::{ClientId, DocId, NodeId, Seq, UserId};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
 use time::OffsetDateTime;
@@ -759,6 +759,30 @@ impl Db {
             head,
             stored_through,
         }))
+    }
+
+    /// Whether any document at or below `node` has a live log with entries beyond its newest
+    /// stored live checkpoint (as [`Db::live_behind`] judges one document): edits a room kept
+    /// in its log only, which reach a checkpoint the next time the document opens.
+    pub async fn live_behind_below(&self, node: NodeId) -> Result<bool, DbError> {
+        let behind: bool = sqlx::query_scalar(
+            "with recursive below(id) as ( \
+                 select $1::uuid \
+                 union \
+                 select n.id from nodes n join below b on n.parent_id = b.id \
+             ) \
+             select exists ( \
+                 select 1 from live_logs l join below b on b.id = l.document_id \
+                 where l.format is not null \
+                   and l.head > greatest(l.verified_through, coalesce( \
+                       (select max(c.through) from live_checkpoints c \
+                        where c.document_id = l.document_id \
+                          and (c.verified_at is not null or c.disputed_at is null)), 0)))",
+        )
+        .bind(node.0)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(behind)
     }
 
     /// `doc`'s live log: its head, its kept entries after the verified position, its open

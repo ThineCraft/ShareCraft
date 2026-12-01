@@ -451,6 +451,10 @@ pub(crate) trait LiveStore: Clone + Send + Sync + 'static {
         session: Uuid,
         at: OffsetDateTime,
     ) -> impl Future<Output = Result<(), DbError>> + Send;
+
+    /// The room's session ended with nobody left in it: a store that queues its saves for an
+    /// outside library sends the last one now rather than after the coalescing wait.
+    fn live_room_emptied(&self, doc: DocId) -> impl Future<Output = ()> + Send;
 }
 
 fn validate_checkpoint_description(
@@ -686,6 +690,9 @@ impl LiveStore for Db {
     async fn end_live_session(&self, session: Uuid, at: OffsetDateTime) -> Result<(), DbError> {
         Db::end_live_session(self, session, at).await
     }
+
+    /// The database alone queues nothing.
+    async fn live_room_emptied(&self, _doc: DocId) {}
 }
 
 /// The production live store: the database, plus the library and content store that a
@@ -695,6 +702,10 @@ pub(crate) struct LiveDb {
     pub db: Db,
     pub store: Arc<dyn Checkpointer>,
     pub blobs: Arc<Blobs>,
+    /// For a file of a read-and-write SharePoint library: each checkpoint and major write, once
+    /// stored, is also staged for the library's queue, and the last is flushed when the room
+    /// empties. `None` elsewhere.
+    pub stage: Option<crate::sharepoint_live::LiveStager>,
 }
 
 impl LiveDb {
@@ -788,103 +799,24 @@ impl LiveStore for LiveDb {
         doc: DocId,
         write: &LiveWrite<'_>,
     ) -> Result<String, LiveWriteError> {
-        let failed = |error: String| LiveWriteError::Failed(error);
-        let name = self
-            .db
-            .document(doc)
+        let Some(stage) = &self.stage else {
+            return self.commit_checkpoint(doc, write).await;
+        };
+        // A newer SharePoint version is taken into Git first, so the commit meets it as stale;
+        // the commit and its stage are made under the same lock. Bytes the queue would refuse
+        // are not stored: the room keeps its changes unsaved.
+        let _in_step = stage
+            .before_write(doc, Some(write.blob))
             .await
-            .map_err(|error| failed(error.to_string()))?
-            .ok_or_else(|| failed(format!("document {} has no record", doc.0)))?
-            .name;
-        let base = write
-            .base
-            .map(RevisionId::from_str)
-            .transpose()
-            .map_err(|error| failed(error.to_string()))?;
-        let base_fields = match base.clone() {
-            Some(base) => self
-                .blocking(move |store| {
-                    store
-                        .describe(doc, &base)
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .map_err(failed)?
-                .map(|info| info.fields)
-                .unwrap_or_default(),
-            None => Map::new(),
-        };
-        let fields = checkpoint_fields(&base_fields, write);
-        let blob = write.blob;
-        let authors = write.authors.to_vec();
-        let commit_fields = fields.clone();
-        let commit_base = base.clone();
-        let outcome = write_claimed(
-            &self.blobs,
-            Some(&self.db),
-            Arc::clone(&self.store),
-            doc,
-            blob,
-            Origin::EditorSave,
-            move |store| {
-                store.write(&Checkpoint {
-                    doc,
-                    file_name: &name,
-                    blob,
-                    base: commit_base.as_ref(),
-                    authors: &authors,
-                    fields: &commit_fields,
-                })
-            },
-        )
-        .await;
-        let revision = match outcome {
-            Ok(Outcome::Written(revision) | Outcome::Unchanged(revision)) => revision,
-            Err(WriteError::Stale { current }) => {
-                return Err(LiveWriteError::Stale {
-                    current: current.map(|current| current.to_string()),
-                });
-            }
-            Err(WriteError::Failed(error)) => return Err(failed(error)),
-        };
-        let wanted = revision.clone();
-        let described = self
-            .blocking(move |store| {
-                store
-                    .describe(doc, &wanted)
-                    .map_err(|error| error.to_string())
-            })
-            .await;
-        let text = revision.to_string();
-        let checkpoint = NewLiveCheckpoint {
-            revision: &text,
-            through: write.at,
-            sha256: blob.sha256,
-            session: write.session,
-            session_data: write.session_data,
-            major_reason: write.major.map(|(reason, _)| reason),
-            major_person: write.major.map(|(_, person)| person),
-            writer: write.writer,
-            created_at: write.created_at,
-        };
-        let unrecorded =
-            |described: Option<RevisionInfo>, error: String| LiveWriteError::Unrecorded {
-                revision: text.clone(),
-                fields: fields.clone(),
-                described: described.map(Box::new),
-                error,
-            };
-        match described {
-            Ok(Some(info)) => match self
-                .reconcile_live_checkpoint(doc, write.base, &checkpoint, &info, &fields)
-                .await
-            {
-                Ok(()) => Ok(text.clone()),
-                Err(error) => Err(unrecorded(Some(info), error.to_string())),
-            },
-            Ok(None) => Err(unrecorded(None, "Git does not describe it".to_owned())),
-            Err(error) => Err(unrecorded(None, error)),
-        }
+            .map_err(LiveWriteError::Failed)?;
+        let written = self.commit_checkpoint(doc, write).await;
+        let by = write
+            .authors
+            .first()
+            .and_then(|author| Uuid::parse_str(&author.id).ok())
+            .map(UserId);
+        stage.stage_git_current(doc, by).await;
+        written
     }
 
     async fn write_live_major(
@@ -892,151 +824,27 @@ impl LiveStore for LiveDb {
         doc: DocId,
         write: &MajorWrite<'_>,
     ) -> Result<MajorWritten, LiveWriteError> {
-        let failed = |error: String| LiveWriteError::Failed(error);
-        let name = self
-            .db
-            .document(doc)
+        let Some(stage) = &self.stage else {
+            return self.commit_major(doc, write).await;
+        };
+        let _in_step = stage
+            .before_write(doc, write.blob)
             .await
-            .map_err(|error| failed(error.to_string()))?
-            .ok_or_else(|| failed(format!("document {} has no record", doc.0)))?
-            .name;
-        let described = |revision: String| async move {
-            let id = RevisionId::from_str(&revision).map_err(|error| failed(error.to_string()))?;
-            let info = self
-                .blocking(move |store| store.describe(doc, &id).map_err(|error| error.to_string()))
-                .await
-                .map_err(failed)?
-                .ok_or_else(|| failed(format!("{revision} is not a revision of the document")))?;
-            let blob = info
-                .blob
-                .ok_or_else(|| failed(format!("{revision} has no content-store bytes")))?;
-            Ok::<_, LiveWriteError>((info, blob))
-        };
-        // Commits `blob` on top of `base`; a base that is no longer current is stale.
-        let commit = |blob: BlobRef,
-                      base: RevisionId,
-                      authors: Vec<Author>,
-                      fields: Map<String, Value>| {
-            let name = name.clone();
-            async move {
-                let outcome = write_claimed(
-                    &self.blobs,
-                    Some(&self.db),
-                    Arc::clone(&self.store),
-                    doc,
-                    blob,
-                    Origin::EditorSave,
-                    move |store| {
-                        store.write(&Checkpoint {
-                            doc,
-                            file_name: &name,
-                            blob,
-                            base: Some(&base),
-                            authors: &authors,
-                            fields: &fields,
-                        })
-                    },
-                )
-                .await;
-                match outcome {
-                    Ok(Outcome::Written(revision) | Outcome::Unchanged(revision)) => Ok(revision),
-                    Err(WriteError::Stale { current }) => Err(LiveWriteError::Stale {
-                        current: current.map(|current| current.to_string()),
-                    }),
-                    Err(WriteError::Failed(error)) => Err(LiveWriteError::Failed(error)),
-                }
-            }
-        };
-        let current_id =
-            RevisionId::from_str(write.current).map_err(|error| failed(error.to_string()))?;
-        let target = write.restore.unwrap_or(write.current);
-        let (target_info, target_blob) = described(target.to_owned()).await?;
-        let mut parent = current_id;
-        let mut wrote = false;
-        // After the first commit, a failure leaves the room's own revision on top.
-        let partial = |head: &RevisionId, error: LiveWriteError| LiveWriteError::Partial {
-            head: head.to_string(),
-            error: format!("{error:?}"),
-        };
-        let kept = match (write.kind, write.blob) {
-            (MajorKind::Outside | MajorKind::Archive | MajorKind::Dispute, Some(blob)) => {
-                let fields = kept_fields(write.kind, target, &target_info.fields, write, &blob);
-                let kept = commit(blob, parent.clone(), write.authors.to_vec(), fields).await?;
-                self.record_index(doc, Some(&parent), &kept).await;
-                parent = kept.clone();
-                wrote = true;
-                Some(kept)
-            }
-            (MajorKind::Mark | MajorKind::Dispute, None) => None,
-            _ => {
-                return Err(failed(
-                    "a major write's bytes do not match its kind".to_owned(),
-                ));
-            }
-        };
-        let mut copy = None;
-        if let Some(disputed) = write.disputed {
-            let (info, blob) = match described(disputed.to_owned()).await {
-                Ok(found) => found,
-                Err(error) if wrote => return Err(partial(&parent, error)),
-                Err(error) => return Err(error),
-            };
-            let fields = restored_fields(
-                disputed,
-                &info,
-                kept_reason(MajorKind::Dispute),
-                write.person,
-            );
-            let written = match commit(blob, parent.clone(), info.authors.clone(), fields).await {
-                Ok(written) => written,
-                Err(error) if wrote => return Err(partial(&parent, error)),
-                Err(error) => return Err(error),
-            };
-            self.record_index(doc, Some(&parent), &written).await;
-            parent = written.clone();
-            wrote = true;
-            copy = Some(written);
+            .map_err(LiveWriteError::Failed)?;
+        let written = self.commit_major(doc, write).await;
+        // The room's state went back on top of SharePoint's version (see `commit_major`): that
+        // version is kept as covered before the queue writes over it.
+        if write.kind == MajorKind::Outside
+            && written.is_ok()
+            && let (Some(outside), Some(room)) = (write.restore, write.blob)
+            && let Ok(Some(info)) = self.describe_live_revision(doc, outside).await
+            && let Some(covered) = info.blob
+            && covered.sha256 != room.sha256
+        {
+            stage.keep_covered(doc, covered).await;
         }
-        let ends_on_copy = write.kind == MajorKind::Dispute && write.restore.is_none();
-        let current = if ends_on_copy {
-            parent.to_string()
-        } else {
-            let fields = restored_fields(target, &target_info, write.reason, write.person);
-            match commit(
-                target_blob,
-                parent.clone(),
-                target_info.authors.clone(),
-                fields,
-            )
-            .await
-            {
-                Ok(revision) => {
-                    self.record_index(doc, Some(&parent), &revision).await;
-                    revision.to_string()
-                }
-                Err(error) if wrote => return Err(partial(&parent, error)),
-                // Nothing was written: the current file moved on, or the write failed.
-                Err(error) => return Err(error),
-            }
-        };
-        if write.kind == MajorKind::Outside {
-            self.db
-                .adopt_live_base(
-                    doc,
-                    &adopted_base(&current, target_blob.sha256, write),
-                    write.created_at,
-                )
-                .await
-                .map_err(|error| LiveWriteError::Partial {
-                    head: current.clone(),
-                    error: error.to_string(),
-                })?;
-        }
-        Ok(MajorWritten {
-            kept: kept.map(|kept| kept.to_string()),
-            copy: copy.map(|copy| copy.to_string()),
-            current,
-        })
+        stage.stage_git_current(doc, Some(write.person)).await;
+        written
     }
 
     async fn adopt_live_base(
@@ -1182,6 +990,291 @@ impl LiveStore for LiveDb {
 
     async fn end_live_session(&self, session: Uuid, at: OffsetDateTime) -> Result<(), DbError> {
         self.db.end_live_session(session, at).await
+    }
+
+    async fn live_room_emptied(&self, doc: DocId) {
+        if let Some(stage) = &self.stage {
+            stage.flush(doc).await;
+        }
+    }
+}
+
+impl LiveDb {
+    /// Commits `write` on top of its base and records it: [`LiveStore::write_live_checkpoint`]
+    /// without the SharePoint queue.
+    async fn commit_checkpoint(
+        &self,
+        doc: DocId,
+        write: &LiveWrite<'_>,
+    ) -> Result<String, LiveWriteError> {
+        let failed = |error: String| LiveWriteError::Failed(error);
+        let name = self
+            .db
+            .document(doc)
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .ok_or_else(|| failed(format!("document {} has no record", doc.0)))?
+            .name;
+        let base = write
+            .base
+            .map(RevisionId::from_str)
+            .transpose()
+            .map_err(|error| failed(error.to_string()))?;
+        let base_fields = match base.clone() {
+            Some(base) => self
+                .blocking(move |store| {
+                    store
+                        .describe(doc, &base)
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(failed)?
+                .map(|info| info.fields)
+                .unwrap_or_default(),
+            None => Map::new(),
+        };
+        let fields = checkpoint_fields(&base_fields, write);
+        let blob = write.blob;
+        let authors = write.authors.to_vec();
+        let commit_fields = fields.clone();
+        let commit_base = base.clone();
+        let outcome = write_claimed(
+            &self.blobs,
+            Some(&self.db),
+            Arc::clone(&self.store),
+            doc,
+            blob,
+            Origin::EditorSave,
+            move |store| {
+                store.write(&Checkpoint {
+                    doc,
+                    file_name: &name,
+                    blob,
+                    base: commit_base.as_ref(),
+                    authors: &authors,
+                    fields: &commit_fields,
+                })
+            },
+        )
+        .await;
+        let revision = match outcome {
+            Ok(Outcome::Written(revision) | Outcome::Unchanged(revision)) => revision,
+            Err(WriteError::Stale { current }) => {
+                return Err(LiveWriteError::Stale {
+                    current: current.map(|current| current.to_string()),
+                });
+            }
+            Err(WriteError::Failed(error)) => return Err(failed(error)),
+        };
+        let wanted = revision.clone();
+        let described = self
+            .blocking(move |store| {
+                store
+                    .describe(doc, &wanted)
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+        let text = revision.to_string();
+        let checkpoint = NewLiveCheckpoint {
+            revision: &text,
+            through: write.at,
+            sha256: blob.sha256,
+            session: write.session,
+            session_data: write.session_data,
+            major_reason: write.major.map(|(reason, _)| reason),
+            major_person: write.major.map(|(_, person)| person),
+            writer: write.writer,
+            created_at: write.created_at,
+        };
+        let unrecorded =
+            |described: Option<RevisionInfo>, error: String| LiveWriteError::Unrecorded {
+                revision: text.clone(),
+                fields: fields.clone(),
+                described: described.map(Box::new),
+                error,
+            };
+        match described {
+            Ok(Some(info)) => match self
+                .reconcile_live_checkpoint(doc, write.base, &checkpoint, &info, &fields)
+                .await
+            {
+                Ok(()) => Ok(text.clone()),
+                Err(error) => Err(unrecorded(Some(info), error.to_string())),
+            },
+            Ok(None) => Err(unrecorded(None, "Git does not describe it".to_owned())),
+            Err(error) => Err(unrecorded(None, error)),
+        }
+    }
+
+    /// Writes a major version: [`LiveStore::write_live_major`] without the SharePoint queue.
+    async fn commit_major(
+        &self,
+        doc: DocId,
+        write: &MajorWrite<'_>,
+    ) -> Result<MajorWritten, LiveWriteError> {
+        let failed = |error: String| LiveWriteError::Failed(error);
+        let name = self
+            .db
+            .document(doc)
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .ok_or_else(|| failed(format!("document {} has no record", doc.0)))?
+            .name;
+        let described = |revision: String| async move {
+            let id = RevisionId::from_str(&revision).map_err(|error| failed(error.to_string()))?;
+            let info = self
+                .blocking(move |store| store.describe(doc, &id).map_err(|error| error.to_string()))
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| failed(format!("{revision} is not a revision of the document")))?;
+            let blob = info
+                .blob
+                .ok_or_else(|| failed(format!("{revision} has no content-store bytes")))?;
+            Ok::<_, LiveWriteError>((info, blob))
+        };
+        // Commits `blob` on top of `base`; a base that is no longer current is stale.
+        let commit = |blob: BlobRef,
+                      base: RevisionId,
+                      authors: Vec<Author>,
+                      fields: Map<String, Value>| {
+            let name = name.clone();
+            async move {
+                let outcome = write_claimed(
+                    &self.blobs,
+                    Some(&self.db),
+                    Arc::clone(&self.store),
+                    doc,
+                    blob,
+                    Origin::EditorSave,
+                    move |store| {
+                        store.write(&Checkpoint {
+                            doc,
+                            file_name: &name,
+                            blob,
+                            base: Some(&base),
+                            authors: &authors,
+                            fields: &fields,
+                        })
+                    },
+                )
+                .await;
+                match outcome {
+                    Ok(Outcome::Written(revision) | Outcome::Unchanged(revision)) => Ok(revision),
+                    Err(WriteError::Stale { current }) => Err(LiveWriteError::Stale {
+                        current: current.map(|current| current.to_string()),
+                    }),
+                    Err(WriteError::Failed(error)) => Err(LiveWriteError::Failed(error)),
+                }
+            }
+        };
+        let current_id =
+            RevisionId::from_str(write.current).map_err(|error| failed(error.to_string()))?;
+        let target = write.restore.unwrap_or(write.current);
+        let (target_info, target_blob) = described(target.to_owned()).await?;
+        let mut parent = current_id;
+        let mut wrote = false;
+        // After the first commit, a failure leaves the room's own revision on top.
+        let partial = |head: &RevisionId, error: LiveWriteError| LiveWriteError::Partial {
+            head: head.to_string(),
+            error: format!("{error:?}"),
+        };
+        let kept = match (write.kind, write.blob) {
+            (MajorKind::Outside | MajorKind::Archive | MajorKind::Dispute, Some(blob)) => {
+                let fields = kept_fields(write.kind, target, &target_info.fields, write, &blob);
+                let kept = commit(blob, parent.clone(), write.authors.to_vec(), fields).await?;
+                self.record_index(doc, Some(&parent), &kept).await;
+                parent = kept.clone();
+                wrote = true;
+                Some(kept)
+            }
+            (MajorKind::Mark | MajorKind::Dispute, None) => None,
+            _ => {
+                return Err(failed(
+                    "a major write's bytes do not match its kind".to_owned(),
+                ));
+            }
+        };
+        let mut copy = None;
+        if let Some(disputed) = write.disputed {
+            let (info, blob) = match described(disputed.to_owned()).await {
+                Ok(found) => found,
+                Err(error) if wrote => return Err(partial(&parent, error)),
+                Err(error) => return Err(error),
+            };
+            let fields = restored_fields(
+                disputed,
+                &info,
+                kept_reason(MajorKind::Dispute),
+                write.person,
+            );
+            let written = match commit(blob, parent.clone(), info.authors.clone(), fields).await {
+                Ok(written) => written,
+                Err(error) if wrote => return Err(partial(&parent, error)),
+                Err(error) => return Err(error),
+            };
+            self.record_index(doc, Some(&parent), &written).await;
+            parent = written.clone();
+            wrote = true;
+            copy = Some(written);
+        }
+        // In a read-and-write SharePoint library the room's kept state goes back on top of
+        // SharePoint's version (design section 8): it is stored again as current and becomes the
+        // live base, and the queue then writes it over SharePoint's version, which is kept as a
+        // covered version (see `write_live_major`).
+        let back_on_top = match (&kept, write.kind, &self.stage) {
+            (Some(kept), MajorKind::Outside, Some(_)) => Some(kept.to_string()),
+            _ => None,
+        };
+        let (target, target_info, target_blob) = match &back_on_top {
+            Some(kept) => {
+                let (info, blob) = match described(kept.clone()).await {
+                    Ok(found) => found,
+                    Err(error) => return Err(partial(&parent, error)),
+                };
+                (kept.as_str(), info, blob)
+            }
+            None => (target, target_info, target_blob),
+        };
+        let ends_on_copy = write.kind == MajorKind::Dispute && write.restore.is_none();
+        let current = if ends_on_copy {
+            parent.to_string()
+        } else {
+            let fields = restored_fields(target, &target_info, write.reason, write.person);
+            match commit(
+                target_blob,
+                parent.clone(),
+                target_info.authors.clone(),
+                fields,
+            )
+            .await
+            {
+                Ok(revision) => {
+                    self.record_index(doc, Some(&parent), &revision).await;
+                    revision.to_string()
+                }
+                Err(error) if wrote => return Err(partial(&parent, error)),
+                // Nothing was written: the current file moved on, or the write failed.
+                Err(error) => return Err(error),
+            }
+        };
+        if write.kind == MajorKind::Outside {
+            self.db
+                .adopt_live_base(
+                    doc,
+                    &adopted_base(&current, target_blob.sha256, write),
+                    write.created_at,
+                )
+                .await
+                .map_err(|error| LiveWriteError::Partial {
+                    head: current.clone(),
+                    error: error.to_string(),
+                })?;
+        }
+        Ok(MajorWritten {
+            kept: kept.map(|kept| kept.to_string()),
+            copy: copy.map(|copy| copy.to_string()),
+            current,
+        })
     }
 }
 
@@ -1569,6 +1662,9 @@ mod memory {
     }
 
     impl LiveStore for MemStore {
+        /// Nothing is queued in memory.
+        async fn live_room_emptied(&self, _doc: DocId) {}
+
         async fn current_revision(&self, doc: DocId) -> Result<Option<String>, DbError> {
             Ok(self
                 .state()?
@@ -2437,6 +2533,20 @@ mod tests {
         Uuid::from_u128(n)
     }
 
+    /// The in-memory store keeps no queue: an emptied room has nothing to flush.
+    #[tokio::test]
+    async fn mem_store_room_emptied_does_nothing() {
+        let store = MemStore::default();
+        store.live_room_emptied(DocId(id(1))).await;
+        assert!(
+            store
+                .current_revision(DocId(id(1)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn checkpoint<'a>(
         revision: &'a str,
         session: Uuid,
@@ -2858,6 +2968,7 @@ mod tests {
             db: db.clone(),
             store: library.clone(),
             blobs: blobs.clone(),
+            stage: None,
         };
         let session = Uuid::new_v4();
         db.start_live_session(doc, session, "gridcraft/1", OffsetDateTime::UNIX_EPOCH)

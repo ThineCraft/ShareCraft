@@ -517,12 +517,31 @@ async fn after_purge(
         .bind(&ids)
         .execute(&mut *conn)
         .await?;
-    // Its open multipart uploads keep their rows (the node row stays, purged): a row is how
-    // the sweep finds an upload to abort, and the sweep forgets it then.
-    sqlx::query("delete from source_items where node_id = any($1)")
+    // The versions a read-and-write SharePoint library kept of it go: nothing is kept for a
+    // purged item (its bytes become ordinary cache).
+    sqlx::query("delete from sharepoint_versions where node_id = any($1)")
         .bind(&ids)
         .execute(&mut *conn)
         .await?;
+    // Its open multipart uploads keep their rows (the node row stays, purged): a row is how
+    // the sweep finds an upload to abort, and the sweep forgets it then. An item of a
+    // SharePoint library whose structure change is still queued (a delete made while the
+    // library was away) keeps its row, without its bytes, so the change can still name the
+    // item in SharePoint; the queue worker forgets the row once the change is sent.
+    sqlx::query(
+        "update source_items set content_sha256 = null where node_id = any($1) \
+           and node_id in (select node_id from sharepoint_ops)",
+    )
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "delete from source_items where node_id = any($1) \
+           and node_id not in (select node_id from sharepoint_ops)",
+    )
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query(
         "update access_requests set decided_at = now(), decision = 'closed' \
          where decided_at is null and node_id = any($1)",

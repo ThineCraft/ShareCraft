@@ -7,7 +7,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use collab_core::ids::{ClientId, DocId, SessionId, UserId};
+use collab_core::ids::{ClientId, DocId, NodeId, SessionId, UserId};
 use collab_text::TextOp;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -29,6 +29,7 @@ use crate::live_room::{LiveCommand, LiveLink};
 use crate::room::{
     AccessChange, Command, ConnId, JoinReply, OUTBOUND_CAPACITY, Outbound, RoomLink,
 };
+use crate::source_write::SavesTo;
 
 /// Largest frame or message accepted from a client; live clients check their frames against the
 /// same constant before sending.
@@ -65,8 +66,12 @@ pub(crate) struct Visitor {
     pub(crate) doc_name: String,
     /// Which mutually exclusive kind of room opens this document.
     pub(crate) kind: RoomKind,
-    /// Whether the document is a file of an S3 library: its file session saves to the bucket.
-    pub(crate) bucket_file: bool,
+    /// Where the document's saves go: a file of an S3 library saves to its bucket, a file of a
+    /// read-and-write SharePoint library to its queue.
+    pub(crate) saves: SavesTo,
+    /// For a live room of a read-and-write SharePoint library, the library's gate, held shared
+    /// until the room has been joined (see [`AppState::library_gate`]).
+    pub(crate) opening: std::sync::Mutex<Option<tokio::sync::OwnedRwLockReadGuard<()>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,18 +95,21 @@ pub(crate) fn room_kind(live_editors: &[Editor], editor: Editor, installed_live:
     }
 }
 
-/// [`room_kind`] for `editor` with this server's settings and installed editors; a
-/// `bucket_file` (see [`crate::source_write::is_bucket_file`]) never opens in a live room, but
-/// in the file session, which saves to its bucket. The document answer and the WebSocket both
-/// use it, so they never disagree about the session kind.
-pub(crate) fn room_kind_for(state: &AppState, editor: Editor, bucket_file: bool) -> RoomKind {
+/// [`room_kind`] for `editor` with this server's settings and installed editors. A file of a
+/// read-and-write SharePoint library opens as in an ordinary library: a co-authoring editor's
+/// file in a live room, which also queues its saves for SharePoint (see
+/// [`crate::sharepoint_live`]). A file that saves to a bucket or to a read-only SharePoint library
+/// (see [`crate::source_write::saves_to`]) never opens in a live room, but in the file session,
+/// which saves through the [`crate::source_write::ExternalCheckpointer`]. The document answer and
+/// the WebSocket both use it, so they never disagree about the session kind.
+pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) -> RoomKind {
     let installed_live = state
         .editors()
         .get(editor.id())
         .and_then(|manifest| manifest.live_format())
         .is_some();
     match room_kind(&state.config().live_editors, editor, installed_live) {
-        RoomKind::Live if bucket_file => RoomKind::File,
+        RoomKind::Live if !matches!(saves, SavesTo::Git | SavesTo::SharePoint) => RoomKind::File,
         kind => kind,
     }
 }
@@ -166,16 +174,37 @@ async fn visitor(
     if let Some(scan) = crate::scan::held_state(state, doc).await? {
         return Err(ApiError::Held(scan));
     }
-    let bucket_file = crate::source_write::is_bucket_file(state, doc).await?;
+    let mut saves = crate::source_write::saves_to(state, doc).await?;
+    let mut opening = None;
+    if room_kind_for(state, document.editor, saves) == RoomKind::Live
+        && saves == SavesTo::SharePoint
+        && let Some(library) = db
+            .source_library_of(NodeId(doc.0))
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+    {
+        // Held until the room is registered, so the library is not switched to read-only in
+        // between (see `sharepoint_switch::to_read_only`); where the file saves is read again
+        // under it.
+        opening = Some(state.library_gate(library).read_owned().await);
+        saves = crate::source_write::saves_to(state, doc).await?;
+    }
+    let kind = room_kind_for(state, document.editor, saves);
+    if kind == RoomKind::Live && saves == SavesTo::SharePoint {
+        // The room opens on the held bytes, brought into its Git history first; bytes not held
+        // while SharePoint is away give the usual offline answer.
+        crate::sharepoint_live::align_base(state, doc).await?;
+    }
     Ok(Visitor {
         user: session.user.id,
         session: session.id,
         expires_at: session.expires_at,
         name: session.user.name,
         role,
-        kind: room_kind_for(state, document.editor, bucket_file),
+        kind,
         doc_name: document.name,
-        bucket_file,
+        saves,
+        opening: std::sync::Mutex::new(opening),
     })
 }
 
@@ -377,7 +406,7 @@ async fn live_session(s: &mut Session<'_>, first: &str) -> bool {
         return write_removed(s, &LiveServerMsg::BuildRefused { build }).await;
     }
     let conn = s.state.next_conn();
-    let Some((room, out_rx)) = join_live_room(
+    let joined = join_live_room(
         s.state,
         s.doc,
         conn,
@@ -393,8 +422,16 @@ async fn live_session(s: &mut Session<'_>, first: &str) -> bool {
             returning_through,
         },
     )
-    .await
-    else {
+    .await;
+    // The room is registered now (or the join failed): a switch to read-only sees it.
+    drop(
+        s.visitor
+            .opening
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
+    let Some((room, out_rx)) = joined else {
         return false;
     };
     let stalled = match recheck_after_join(s.state, s.doc, &room.access, s.visitor).await {
@@ -548,7 +585,7 @@ async fn join_file_room(
     visitor: &Visitor,
 ) -> Option<(FileLink, mpsc::Receiver<Outbound>)> {
     join_with(
-        || state.open_file_room(doc, visitor.doc_name.clone(), visitor.bucket_file),
+        || state.open_file_room(doc, visitor.doc_name.clone(), visitor.saves),
         |room| &room.commands,
         |tx, accepted| FileCommand::Join {
             conn,
@@ -593,7 +630,7 @@ async fn join_live_room(
         returning_through,
     } = join;
     join_with(
-        || state.open_live_room(doc),
+        || state.open_live_room(doc, visitor.saves),
         |room| &room.commands,
         |tx, accepted| LiveCommand::Join {
             conn,

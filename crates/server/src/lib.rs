@@ -1,4 +1,5 @@
-// Denied, not forbidden: only share_login's Windows sign-in module allows unsafe code.
+// Denied, not forbidden: only share_login's Windows sign-in module and disk's one free-space
+// call allow unsafe code.
 #![deny(unsafe_code)]
 //! The ShareCraft session server: one room per open document, reached over WebSocket, and a
 //! JSON API for signing in.
@@ -15,6 +16,7 @@ mod checkpoint;
 pub mod cli;
 pub mod config;
 pub mod deployment;
+pub mod disk;
 pub mod editors;
 mod events;
 pub mod external;
@@ -51,6 +53,11 @@ pub mod secret_store;
 pub mod secrets;
 pub mod share;
 pub mod share_login;
+pub mod sharepoint_hold;
+mod sharepoint_live;
+pub mod sharepoint_queue;
+pub mod sharepoint_switch;
+mod sharepoint_write;
 pub mod sites;
 pub mod source;
 pub mod source_sync;
@@ -173,6 +180,19 @@ struct Shared {
     sources: source_sync::Sources,
     /// The write worker's wake and the blocked libraries it probes again.
     writes: source_write::SourceWrites,
+    /// The wake of the holder that fetches every file of read-and-write SharePoint libraries.
+    holder: sharepoint_hold::HolderWake,
+    /// Held while a live room's Git history and a SharePoint file's held bytes are compared and
+    /// brought in step (see [`sharepoint_live`]).
+    live_aligns: tokio::sync::Mutex<()>,
+    /// Per read-and-write SharePoint library, held shared while a live room on a file of it is
+    /// being opened (from reading where the file saves to until the room is registered), and
+    /// exclusively while the library is switched to read-only, so no room opens in between.
+    library_gates:
+        std::sync::Mutex<std::collections::HashMap<NodeId, Arc<tokio::sync::RwLock<()>>>>,
+    /// What the free-disk check is told the data folder's disk has, instead of asking it. For
+    /// tests.
+    free_bytes_for_tests: std::sync::Mutex<Option<u64>>,
 }
 
 impl AppState {
@@ -236,6 +256,10 @@ impl AppState {
                 pending_signins: graph_signin::PendingSignins::default(),
                 sources: source_sync::Sources::default(),
                 writes: source_write::SourceWrites::default(),
+                holder: sharepoint_hold::HolderWake::default(),
+                live_aligns: tokio::sync::Mutex::new(()),
+                library_gates: std::sync::Mutex::new(std::collections::HashMap::new()),
+                free_bytes_for_tests: std::sync::Mutex::new(None),
             }),
         })
     }
@@ -252,6 +276,13 @@ impl AppState {
     #[must_use]
     pub fn writes(&self) -> &source_write::SourceWrites {
         &self.shared.writes
+    }
+
+    /// The holder of read-and-write SharePoint libraries:
+    /// [`sharepoint_hold::HolderWake::wake`] asks it to fetch their unheld files at once.
+    #[must_use]
+    pub fn holder(&self) -> &sharepoint_hold::HolderWake {
+        &self.shared.holder
     }
 
     /// Where the secrets of connected libraries are put, read and forgotten.
@@ -325,6 +356,24 @@ impl AppState {
 
     fn blobs(&self) -> &Arc<Blobs> {
         &self.shared.blobs
+    }
+
+    /// The lock a SharePoint file's live history is brought in step with its held bytes under.
+    fn live_aligns(&self) -> &tokio::sync::Mutex<()> {
+        &self.shared.live_aligns
+    }
+
+    /// The gate a live room's opening and a switch to read-only of `library` take (see
+    /// [`Shared::library_gates`]).
+    fn library_gate(&self, library: NodeId) -> Arc<tokio::sync::RwLock<()>> {
+        Arc::clone(
+            self.shared
+                .library_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(library)
+                .or_default(),
+        )
     }
 
     fn uploads(&self) -> &Arc<Uploads> {
@@ -439,12 +488,12 @@ impl AppState {
 
     /// The command channel of `doc`'s file session, opening it if needed; `name` is the
     /// document's name, which a newly opened session stores revisions under. A session opened
-    /// for a `bucket_file` (see [`source_write::is_bucket_file`]) saves through the
-    /// [`source_write::ExternalCheckpointer`], with no content claims and no site usage; any
-    /// other through Git.
-    fn open_file_room(&self, doc: DocId, name: String, bucket_file: bool) -> FileLink {
+    /// for a file that saves to a bucket or to SharePoint (see [`source_write::saves_to`])
+    /// saves through the [`source_write::ExternalCheckpointer`], with no content claims and no
+    /// site usage; any other through Git.
+    fn open_file_room(&self, doc: DocId, name: String, saves: source_write::SavesTo) -> FileLink {
         let git = Arc::clone(&self.shared.checkpointer);
-        let (store, db): (Arc<dyn Checkpointer>, _) = if bucket_file {
+        let (store, db): (Arc<dyn Checkpointer>, _) = if saves.external() {
             (
                 Arc::new(source_write::ExternalCheckpointer::new(self.clone(), git)),
                 None,
@@ -465,14 +514,18 @@ impl AppState {
         )
     }
 
-    /// The command channel of `doc`'s live room, opening it if needed.
-    fn open_live_room(&self, doc: DocId) -> LiveLink {
+    /// The command channel of `doc`'s live room, opening it if needed. A room of a file that
+    /// saves to SharePoint also stages each checkpoint for its library's queue (see
+    /// [`sharepoint_live::LiveStager`]).
+    fn open_live_room(&self, doc: DocId, saves: source_write::SavesTo) -> LiveLink {
         self.shared.rooms.open_live(
             doc,
             live_store::LiveDb {
                 db: self.shared.db.clone(),
                 store: Arc::clone(&self.shared.checkpointer),
                 blobs: Arc::clone(&self.shared.blobs),
+                stage: (saves == source_write::SavesTo::SharePoint)
+                    .then(|| sharepoint_live::LiveStager::new(self.clone())),
             },
             self.shared.events.clone(),
             LiveTiming {
@@ -866,6 +919,8 @@ pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Res
     let _syncer = source_sync::start_worker(state.clone());
     // Pending writes left by an earlier process are written from the first step.
     let _writer = source_write::start_writer(state.clone());
+    // Read-and-write SharePoint libraries hold every file, from the first step.
+    let _holder = sharepoint_hold::start_holder(state.clone());
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),

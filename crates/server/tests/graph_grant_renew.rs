@@ -380,6 +380,176 @@ async fn grant_skips_an_existing_grant() {
     );
 }
 
+impl Env {
+    async fn grant_access(&self, tenant: Uuid, access: &str) -> Value {
+        self.run_as(
+            json!({ "purpose": "grant", "tenant": tenant, "address": LIBRARY, "access": access }),
+            self.sharepoint_admin(),
+        )
+        .await
+    }
+
+    /// The grants of the app on the site "team"; the fake has one of its own for another app.
+    fn grants_of(&self, app_id: &str) -> Vec<(String, String)> {
+        self.fake
+            .site_grants("team")
+            .into_iter()
+            .filter(|(id, _)| id == app_id)
+            .collect()
+    }
+
+    fn patches_to_permissions(&self) -> usize {
+        self.fake
+            .log()
+            .iter()
+            .filter(|entry| entry.method == "PATCH" && entry.path.contains("/permissions/"))
+            .count()
+    }
+
+    async fn site_events(&self) -> Vec<(String, Value)> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "select kind, detail::text from events where kind like 'graph_site.%' order by id",
+        )
+        .fetch_all(self.server.records_db().test_pool())
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|(kind, detail)| (kind, serde_json::from_str(&detail).unwrap()))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn grant_read_write_gives_write_role() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    env.fake.add_drive("team", "Documents").unwrap();
+    let run = env.grant_access(tenant, "read_write").await;
+    assert_eq!(run["state"], "done", "{run}");
+    let app = &env.made_apps()[0];
+    assert_eq!(
+        env.grants_of(&app.app_id),
+        vec![(app.app_id.clone(), "write".to_owned())]
+    );
+    let events = env.site_events().await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "graph_site.granted");
+    assert_eq!(events[0].1["role"], "write");
+    let stored: String = sqlx::query_scalar(
+        "select site_role from graph_signin_runs order by started_at desc limit 1",
+    )
+    .fetch_one(env.server.records_db().test_pool())
+    .await
+    .unwrap();
+    assert_eq!(stored, "write");
+}
+
+#[tokio::test]
+async fn grant_read_write_raises_an_existing_read_grant() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    env.fake.add_drive("team", "Documents").unwrap();
+    let first = env.grant_access(tenant, "read").await;
+    assert_eq!(first["state"], "done", "{first}");
+    let app = &env.made_apps()[0];
+    assert_eq!(
+        env.grants_of(&app.app_id),
+        vec![(app.app_id.clone(), "read".to_owned())]
+    );
+    let again = env.grant_access(tenant, "read_write").await;
+    assert_eq!(again["state"], "done", "{again}");
+    assert_eq!(
+        env.grants_of(&app.app_id),
+        vec![(app.app_id.clone(), "write".to_owned())]
+    );
+    assert_eq!(
+        env.posts_to_permissions(),
+        1,
+        "raised by PATCH, not a second grant"
+    );
+    assert_eq!(env.patches_to_permissions(), 1);
+    let events = env.site_events().await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1].0, "graph_site.raised");
+    assert_eq!(events[1].1["role"], "write");
+}
+
+#[tokio::test]
+async fn grant_read_never_lowers_write() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    env.fake.add_drive("team", "Documents").unwrap();
+    let first = env.grant_access(tenant, "read_write").await;
+    assert_eq!(first["state"], "done", "{first}");
+    let again = env.grant_access(tenant, "read").await;
+    assert_eq!(again["state"], "done", "{again}");
+    let app = &env.made_apps()[0];
+    assert_eq!(
+        env.grants_of(&app.app_id),
+        vec![(app.app_id.clone(), "write".to_owned())]
+    );
+    assert_eq!(env.patches_to_permissions(), 0);
+    assert_eq!(env.posts_to_permissions(), 1);
+    // A write grant also satisfies a request for read and write: nothing is sent.
+    let third = env.grant_access(tenant, "read_write").await;
+    assert_eq!(third["state"], "done", "{third}");
+    assert_eq!(env.patches_to_permissions(), 0);
+    assert_eq!(env.site_events().await.len(), 1);
+}
+
+#[tokio::test]
+async fn setup_with_read_write_grants_write() {
+    let env = Env::new().await;
+    env.fake.add_drive("team", "Documents").unwrap();
+    let run = env
+        .run_as(
+            json!({
+                "purpose": "setup", "address": ADDRESS, "name": "Fake Org",
+                "library": LIBRARY, "access": "read_write",
+            }),
+            env.person(vec![Role::GlobalAdmin], &["*"]),
+        )
+        .await;
+    assert_eq!(run["state"], "done", "{run}");
+    let app = &env.made_apps()[0];
+    assert_eq!(
+        env.grants_of(&app.app_id),
+        vec![(app.app_id.clone(), "write".to_owned())]
+    );
+    let events = env.site_events().await;
+    assert_eq!(events[0].1["role"], "write", "{events:?}");
+}
+
+#[tokio::test]
+async fn unknown_access_is_invalid_request() {
+    let env = Env::new().await;
+    let tenant = env.connected().await;
+    for access in ["admin", "write", "", "READ"] {
+        let (status, answer) = env
+            .start(json!({
+                "purpose": "grant", "tenant": tenant, "address": LIBRARY, "access": access,
+            }))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{access}: {answer}"
+        );
+        assert_eq!(answer["error"], "invalid_request");
+    }
+    let (status, _) = env
+        .start(json!({
+            "purpose": "setup", "address": ADDRESS, "access": "everything",
+        }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // A renew takes no access.
+    let (status, _) = env
+        .start(json!({ "purpose": "renew", "tenant": tenant, "access": "read" }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 #[tokio::test]
 async fn grant_refused_without_membership() {
     let env = Env::new().await;
@@ -887,6 +1057,7 @@ async fn run_state_lives_in_the_row() {
                 name: "Elsewhere".to_owned(),
                 library_address: None,
                 continued_from: None,
+                site_role: "read".to_owned(),
             },
             OffsetDateTime::now_utc() - time::Duration::minutes(30),
         )

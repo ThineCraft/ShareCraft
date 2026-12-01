@@ -36,6 +36,7 @@ import { settle, settleAll } from './skeleton.js';
 import {
   overwriteNote,
   shareConnectErrorText,
+  sharePointWriteChoice,
   sourceWriteErrorText,
   validBucket,
   validPrefix,
@@ -369,12 +370,29 @@ function sharePointLibraryChosen() {
   return document.querySelector('input[name="library-source"]:checked')?.value === 'sharepoint';
 }
 
-$('sharepoint-hint').textContent = CONNECT_HINT;
 $('sharepoint-sentence').textContent = CONNECT_SENTENCE;
+
+/** Only an administrator is offered Read and write; everyone else connects read-only. */
+const sharePointMode = () => {
+  const chosen = document.querySelector('input[name="sharepoint-mode"]:checked')?.value;
+  return sharePointWriteChoice(me.is_admin === true).some((choice) => choice.value === chosen) ? chosen : 'read_only';
+};
+
+/** The hint says what the chosen mode does with the files. */
+function showSharePointModeNote() {
+  $('sharepoint-hint').textContent = sharePointMode() === 'read_write'
+    ? 'Files stay in SharePoint. What people add and change here is saved to SharePoint, and ShareCraft keeps a copy of the files on this server. ShareCraft checks the library first.'
+    : CONNECT_HINT;
+}
+for (const choice of document.querySelectorAll('input[name="sharepoint-mode"]')) {
+  choice.addEventListener('change', showSharePointModeNote);
+}
+showSharePointModeNote();
 
 async function showSharePointLibraryFields() {
   const chosen = sharePointLibraryChosen();
   $('sharepoint-library-fields').hidden = !chosen;
+  $('sharepoint-mode-set').hidden = !(chosen && sharePointWriteChoice(me.is_admin === true).length > 1);
   $('sharepoint-approval').required = chosen;
   if (chosen && sharePointLibraries === null) {
     const result = await api('GET', '/sharepoint/libraries');
@@ -404,13 +422,13 @@ function sharePointErrorText(result) {
   return messageFor(result.error);
 }
 
-/** Makes a library that shows an approved SharePoint library or a folder of it (read-only). */
+/** Makes a library that shows an approved SharePoint library or a folder of it (read-only unless an administrator chose Read and write). */
 async function createSharePointLibrary(name, say) {
   const approval = $('sharepoint-approval').value;
   if (!approval) return say('Choose the SharePoint library.', $('sharepoint-approval'));
   say('');
   $('new-library-submit').disabled = true;
-  const body = { name, approval, kind: $('library-kind').value, mode: 'read_only' };
+  const body = { name, approval, kind: $('library-kind').value, mode: sharePointMode() };
   const folder = $('sharepoint-folder').value.trim();
   if (folder) body.folder = folder;
   const result = await api('POST', `/sites/${seg(siteId)}/libraries/sharepoint`, body);
@@ -607,6 +625,8 @@ function newLibraryCard() {
     clearS3Secret();
     $('share-path').value = '';
     $('sharepoint-folder').value = '';
+    document.querySelector('input[name="sharepoint-mode"][value="read_only"]').checked = true;
+    showSharePointModeNote();
     showShareLibraryFields();
     showSharePointLibraryFields();
     showGithubLibraryFields();

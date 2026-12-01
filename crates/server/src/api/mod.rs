@@ -12,6 +12,7 @@ mod docs;
 mod explorer;
 pub(crate) mod graph_signin;
 mod groups;
+pub(crate) mod history;
 mod libraries;
 mod links;
 mod looks;
@@ -62,6 +63,25 @@ const SOURCE_WRITES_PENDING: &str =
 
 /// The `message` of `409 source_action_unavailable`.
 const SOURCE_ACTION_UNAVAILABLE: &str = "This cannot be done yet in a library stored in S3.";
+
+/// The `message` of `409 source_action_unavailable` in a SharePoint library.
+const SHAREPOINT_ACTION_UNAVAILABLE: &str =
+    "This cannot be done in a SharePoint library from ShareCraft.";
+
+/// The `message` of `409 source_item_not_held`.
+const SOURCE_ITEM_NOT_HELD: &str =
+    "ShareCraft does not hold this file's content, so it cannot be copied or restored now.";
+
+/// The `message` of `409 sharepoint_room_open`.
+const SHAREPOINT_ROOM_OPEN: &str =
+    "Someone is editing a file in this library. Try again when they have closed it.";
+
+/// The `message` of `409 sharepoint_unsaved_edits`.
+const SHAREPOINT_UNSAVED_EDITS: &str = "A file in this library has edits that are not saved to \
+     SharePoint yet. Open the file so they are saved, then try again.";
+
+/// The `message` of `409 sharepoint_room_open` for one file (History's restore, Discard).
+const SHAREPOINT_FILE_OPEN: &str = "This file is open for editing, or was a moment ago. Try again in a minute, once it has closed.";
 
 /// The `message` of `409 source_item_saving`.
 const SOURCE_ITEM_SAVING: &str = "This is still being saved to the storage. Try again when saving has finished, or discard the save that failed.";
@@ -340,6 +360,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/uploads/{id}/finish", post(uploads::finish))
         .route("/docs/{id}", get(docs::open))
         .route("/docs/{id}/live-base", get(content::live_base))
+        .route("/docs/{id}/history", get(history::history))
+        .route("/docs/{id}/history/restore", post(history::restore))
         .route(
             "/docs/{id}/content",
             get(content::download).put(content::save),
@@ -543,6 +565,25 @@ pub(crate) enum ApiError {
     /// 409: the item, or something inside the folder, has a change not yet written to the
     /// bucket (saving or failed).
     SourceItemSaving,
+    /// 409 `source_action_unavailable`, said of a read-and-write SharePoint library: the
+    /// action is not one ShareCraft makes there (a move into or out of it, say).
+    SharePointActionUnavailable,
+    /// 409: the bytes of a file of a read-and-write SharePoint library are needed and
+    /// ShareCraft does not hold them (a copy while the library is away, a restore of a file
+    /// whose delete was sent and whose bytes were never kept).
+    SourceItemNotHeld,
+    /// 409: a read-and-write SharePoint library is not switched to read-only while a live room
+    /// on a file in it is open: its checkpoints would be refused from then on.
+    SharePointRoomOpen,
+    /// 409 `sharepoint_room_open`, said of one file: History's restore waits while a room on the
+    /// file is open: it holds the old bytes, and its next save would go on top of the restore.
+    /// Discard of the file's queued save waits while a live room on it is open: its next
+    /// checkpoint would queue the discarded bytes again.
+    SharePointFileOpen,
+    /// 409 `sharepoint_unsaved_edits`: a read-and-write SharePoint library is not switched to
+    /// read-only while a file in it has live edits after its last saved checkpoint (the room
+    /// emptied before saving them): they reach the queue only when the file opens again.
+    SharePointUnsavedEdits,
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -561,6 +602,14 @@ pub(crate) enum ApiError {
     S3NotWritable,
     /// 403: only an administrator may make a library read and write.
     ReadWriteAdminOnly,
+    /// 422: the write check could not write to the SharePoint library; the sentence says why
+    /// (the app's grant only reads, or SharePoint refused the check file).
+    SharePointWriteCheckFailed(String),
+    /// 409: the SharePoint library's settings leave a saved file unpublished, so ShareCraft can
+    /// only read it; the sentence says which setting, and what an owner can change.
+    SharePointStrictLibrary(&'static str),
+    /// 507: the data folder's disk has too little room for the library's files and a tenth more.
+    NotEnoughDisk { needed: u64, free: u64 },
     /// 409: the library is kept in step with a source (a GitHub repository), so nothing in it
     /// is created, changed, moved, copied in, deleted or restored here; administrators too.
     /// The answer's `message` says so in words.
@@ -584,6 +633,12 @@ pub(crate) enum ApiError {
     /// 409: a sync of the library is running, so its connection cannot be removed now; the
     /// answer's `message` says so in words.
     SourceBusy,
+    /// 409: a Discard of a SharePoint change that this many queued changes depend on, not
+    /// confirmed with that count (`?dependents=`); the answer's `count` says how many.
+    DiscardHasDependents(u64),
+    /// 409: a Discard undid `undone` changes and could not undo the other `left`, which stay
+    /// queued as they were; the answer's `message` says so in words.
+    DiscardIncomplete { undone: u64, left: u64 },
     /// 422: the name does not keep its editor's extension, or a file no editor opens would
     /// take an editor's extension.
     WrongExtension,
@@ -812,12 +867,27 @@ impl ApiError {
             }
             ApiError::SourceTooManyObjects(_) => (StatusCode::CONFLICT, "source_too_many_objects"),
             ApiError::SourceItemSaving => (StatusCode::CONFLICT, "source_item_saving"),
+            ApiError::SharePointActionUnavailable => {
+                (StatusCode::CONFLICT, "source_action_unavailable")
+            }
+            ApiError::SourceItemNotHeld => (StatusCode::CONFLICT, "source_item_not_held"),
+            ApiError::SharePointRoomOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
+            ApiError::SharePointFileOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
+            ApiError::SharePointUnsavedEdits => (StatusCode::CONFLICT, "sharepoint_unsaved_edits"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
             ApiError::SourceWriteBlocked => (StatusCode::CONFLICT, "source_write_blocked"),
             ApiError::S3NotWritable => (StatusCode::UNPROCESSABLE_ENTITY, "s3_not_writable"),
             ApiError::ReadWriteAdminOnly => (StatusCode::FORBIDDEN, "read_write_admin_only"),
+            ApiError::SharePointWriteCheckFailed(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "sharepoint_write_check_failed",
+            ),
+            ApiError::SharePointStrictLibrary(_) => {
+                (StatusCode::CONFLICT, "sharepoint_library_strict")
+            }
+            ApiError::NotEnoughDisk { .. } => (StatusCode::INSUFFICIENT_STORAGE, "not_enough_disk"),
             ApiError::SourceReadOnly => (StatusCode::CONFLICT, "source_read_only"),
             ApiError::SourceUnavailable("offline", _) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable")
@@ -830,6 +900,8 @@ impl ApiError {
             ApiError::TokenRejected => (StatusCode::UNPROCESSABLE_ENTITY, "token_rejected"),
             ApiError::BranchNotFound => (StatusCode::UNPROCESSABLE_ENTITY, "branch_not_found"),
             ApiError::SourceBusy => (StatusCode::CONFLICT, "source_busy"),
+            ApiError::DiscardHasDependents(_) => (StatusCode::CONFLICT, "discard_has_dependents"),
+            ApiError::DiscardIncomplete { .. } => (StatusCode::CONFLICT, "discard_incomplete"),
             ApiError::RepositoryTooLarge => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "repository_too_large")
             }
@@ -1177,6 +1249,16 @@ impl IntoResponse for ApiError {
             }),
             ApiError::Held(scan) => json!({ "error": code, "scan": scan }),
             ApiError::TooMany(limit) => json!({ "error": code, "limit": limit }),
+            ApiError::DiscardHasDependents(count) => json!({ "error": code, "count": count }),
+            ApiError::DiscardIncomplete { undone, left } => json!({
+                "error": code,
+                "undone": undone,
+                "left": left,
+                "message": format!(
+                    "{undone} of the changes were undone here. {left} could not be undone, so \
+                     they are still waiting to go to SharePoint."
+                ),
+            }),
             ApiError::SourceReadOnly => json!({ "error": code, "message": SOURCE_READ_ONLY }),
             ApiError::SourceWritesPending => {
                 json!({ "error": code, "message": SOURCE_WRITES_PENDING })
@@ -1193,6 +1275,21 @@ impl IntoResponse for ApiError {
                 "message": crate::source_write::too_many_sentence(count),
             }),
             ApiError::SourceItemSaving => json!({ "error": code, "message": SOURCE_ITEM_SAVING }),
+            ApiError::SharePointActionUnavailable => {
+                json!({ "error": code, "message": SHAREPOINT_ACTION_UNAVAILABLE })
+            }
+            ApiError::SourceItemNotHeld => {
+                json!({ "error": code, "message": SOURCE_ITEM_NOT_HELD })
+            }
+            ApiError::SharePointRoomOpen => {
+                json!({ "error": code, "message": SHAREPOINT_ROOM_OPEN })
+            }
+            ApiError::SharePointFileOpen => {
+                json!({ "error": code, "message": SHAREPOINT_FILE_OPEN })
+            }
+            ApiError::SharePointUnsavedEdits => {
+                json!({ "error": code, "message": SHAREPOINT_UNSAVED_EDITS })
+            }
             ApiError::SourceTooLargeToMove => {
                 json!({ "error": code, "message": SOURCE_TOO_LARGE_TO_MOVE })
             }
@@ -1206,6 +1303,18 @@ impl IntoResponse for ApiError {
             ApiError::ReadWriteAdminOnly => {
                 json!({ "error": code, "message": READ_WRITE_ADMIN_ONLY })
             }
+            ApiError::SharePointWriteCheckFailed(message) => {
+                json!({ "error": code, "message": message })
+            }
+            ApiError::SharePointStrictLibrary(message) => {
+                json!({ "error": code, "message": message })
+            }
+            ApiError::NotEnoughDisk { needed, free } => json!({
+                "error": code,
+                "needed": needed,
+                "free": free,
+                "message": crate::sharepoint_switch::not_enough_disk_sentence(needed, free),
+            }),
             ApiError::SourceUnavailable(reason, kind) => json!({
                 "error": code,
                 "reason": reason,

@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use fake_graph::{Admin, Config, FakeGraph, Lag, LagOf, Role, Spell};
 use server::graph::{GraphBases, http_client};
 use server::graph_directory::{
-    DirError, Directory, NO_SITES_SELECTED, SITES_SELECTED_ROLE, Upserted, app_notes, secret_name,
-    unique_name,
+    DirError, Directory, NO_SITES_SELECTED, SITES_SELECTED_ROLE, SiteRole, Upserted, app_notes,
+    secret_name, unique_name,
 };
 use server::graph_signin::{Pkce, SigninScopes, SigninTiming, authorize_url, redeem_code};
 use time::{Date, Month, OffsetDateTime};
@@ -302,9 +302,22 @@ async fn site_grant_detected_then_made() {
         fake.config().host
     );
     let site = dir.site_id(&address).await.unwrap();
-    assert!(!dir.site_granted(&site, &app_id).await.unwrap());
-    dir.grant_site(&site, &app_id).await.unwrap();
-    assert!(dir.site_granted(&site, &app_id).await.unwrap());
+    assert!(dir.site_role(&site, &app_id).await.unwrap().is_none());
+    dir.grant_site(&site, &app_id, SiteRole::Read)
+        .await
+        .unwrap();
+    let (permission, role) = dir.site_role(&site, &app_id).await.unwrap().unwrap();
+    assert_eq!(role, SiteRole::Read);
+    dir.raise_site(&site, &permission, SiteRole::Write)
+        .await
+        .unwrap();
+    assert_eq!(
+        dir.site_role(&site, &app_id).await.unwrap().unwrap().1,
+        SiteRole::Write
+    );
+    dir.raise_site(&site, &permission, SiteRole::Read)
+        .await
+        .unwrap();
     assert_eq!(
         fake.site_grants("team")
             .into_iter()
@@ -338,7 +351,7 @@ async fn site_grant_needs_a_site_administrator() {
         .await
         .unwrap();
     assert_eq!(
-        dir.grant_site(&site, &app_id).await,
+        dir.grant_site(&site, &app_id, SiteRole::Read).await,
         Err(DirError::Forbidden)
     );
 }

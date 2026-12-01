@@ -39,6 +39,9 @@ import {
   expiryOf,
   LOST_TOUCH,
   grantApproved,
+  grantBody,
+  setupBody,
+  ACCESS_WRITE_NOTE,
   graphExplorerRequest,
   libraryRows,
   microsoftErrorText,
@@ -1358,11 +1361,12 @@ $('m365-signin-form').addEventListener('submit', async (event) => {
     noteIn('m365-msg', 'Enter the SharePoint address.');
     return $('m365-signin-address').focus();
   }
-  const body = { purpose: 'setup', address };
-  const name = $('m365-signin-name').value.trim();
-  const library = $('m365-signin-library').value.trim();
-  if (name) body.name = name;
-  if (library) body.library = library;
+  const body = setupBody({
+    address,
+    name: $('m365-signin-name').value.trim(),
+    library: $('m365-signin-library').value.trim(),
+    access: chosenAccess('m365-signin-access'),
+  });
   if (!ORIGIN_OK) return;
   const tab = openSigninTab(); // inside the click, before any await
   signinBusy = true;
@@ -1620,8 +1624,17 @@ $('m365-grant-start').addEventListener('click', async () => {
   if (!ORIGIN_OK) return;
   const tab = openSigninTab(); // inside the click, before any await
   const host = m365Answer.tenants.find((entry) => entry.id === tenant)?.host ?? address;
-  await startSignin({ purpose: 'grant', tenant, address }, organisationOf(host), tab);
+  await startSignin(grantBody(tenant, address, chosenAccess('m365-grant-access')), organisationOf(host), tab);
 });
+
+/** The access radio of a group: `read_write` when that one is checked, else `read`. */
+function chosenAccess(name) {
+  return document.querySelector(`input[name="${name}"]:checked`)?.value === 'read_write' ? 'read_write' : 'read';
+}
+
+for (const name of ['m365-signin-access', 'm365-grant-access']) {
+  for (const note of document.querySelectorAll(`[data-access-note="${name}"]`)) note.textContent = ACCESS_WRITE_NOTE;
+}
 
 $('scan-existing').addEventListener('click', async () => {
   noteIn('scan-existing-msg', '', true);

@@ -121,6 +121,11 @@ impl StorageSource for GraphSource {
             pulled = pull(state, &newer, library, &approved.drive_id, again).await;
         }
         let pulled = pulled?;
+        // SharePoint answered the whole pull: a library away because it could not be reached
+        // (or refused the sign-in) is back at once, and its changes flow.
+        if config.mode == records::SourceMode::ReadWrite {
+            crate::sharepoint_queue::back_after_sync(state, library).await;
+        }
 
         // Nothing new in SharePoint, and the library holds what the table says: the last sync
         // ended well, nothing waits out its grace, and nothing was left half applied.
@@ -199,15 +204,17 @@ impl StorageSource for GraphSource {
         }
         // A library that shows nothing at all while ShareCraft holds items is not believed:
         // nothing is removed on its word. One whose items are all hidden (empty restricted
-        // folders, say) is a true answer.
+        // folders, say) is a true answer. The rows of items in ShareCraft's bin (at the holding
+        // path) are not items SharePoint should list.
         if built.entries.is_empty()
             && built.hidden.total() == 0
             && built.unshown == 0
-            && !db
+            && db
                 .source_items(seen.library)
                 .await
                 .map_err(database_failed)?
-                .is_empty()
+                .iter()
+                .any(|item| !crate::s3_write::is_held_path(&item.repository_path))
         {
             return Err(SyncError::Failed(EMPTY_LISTING.to_owned()));
         }
@@ -431,7 +438,7 @@ enum Place {
 /// is not listed and not counted. Hidden, with everything below them, and counted (files and
 /// packages; a folder is not a file): packages (`packages`; only the package itself is
 /// counted), items SharePoint flagged (`flagged`), unless `show_restricted` items with
-/// permissions of their own (`restricted`), and `~$` lock files (`system`). Paths over 400
+/// permissions of their own (`restricted`), and `~$` lock files and the file the write check makes (`system`). Paths over 400
 /// characters and items over [`MAX_DEPTH`] levels down are hidden as long. Unless
 /// `show_restricted`, a connected folder that has permissions of its own, or is inside a folder
 /// that has, is restricted with everything in it: only the library's top folder's own
@@ -590,7 +597,7 @@ fn own_reason(item: &GraphItem, show_restricted: bool) -> Option<Reason> {
         Some(Reason::Flagged)
     } else if item.own_permissions && !show_restricted {
         Some(Reason::Restricted)
-    } else if item.name.starts_with("~$") {
+    } else if item.name.starts_with("~$") || crate::sharepoint_switch::is_check_file(&item.name) {
         Some(Reason::System)
     } else {
         None

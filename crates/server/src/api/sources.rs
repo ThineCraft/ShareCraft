@@ -12,7 +12,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
 use axum::http::header::HOST;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -892,7 +893,7 @@ pub(crate) struct ConnectSharePointBody {
     approval: Uuid,
     /// A folder of it, as a path of names; the whole library when not given.
     folder: Option<String>,
-    /// Only `read_only` is taken.
+    /// `read_only` (when not given) or `read_write`, which only an administrator may ask for.
     mode: Option<String>,
 }
 
@@ -1025,6 +1026,12 @@ async fn overlaps_connection(
 /// folder that is not a path of plain names or a kind that is not `document` or `image`; `409
 /// source_exists` when another library shows this one or a folder in, around or the same as the
 /// folder. `201 {id, source}`.
+///
+/// `mode` `read_write` is for administrators only (`403 read_write_admin_only`, before
+/// SharePoint is asked). The library's settings, the disk (against the drive's own `quota.used`,
+/// nothing being listed yet) and a write check come after the folder is found and before
+/// anything is made, each a plain refusal (see [`crate::sharepoint_switch`]); the source then
+/// says `write_check`: `clean` or `recycle_bin`.
 pub(crate) async fn connect_sharepoint(
     State(state): State<AppState>,
     signed: Signed,
@@ -1045,8 +1052,14 @@ pub(crate) async fn connect_sharepoint(
         Some("image") => LibraryKind::Image,
         Some(_) => return Err(ApiError::InvalidRequest),
     };
-    if body.mode.as_deref().is_some_and(|mode| mode != "read_only") {
-        return Err(ApiError::InvalidRequest);
+    let mode = match body.mode.as_deref() {
+        None | Some("read_only") => SourceMode::ReadOnly,
+        Some("read_write") => SourceMode::ReadWrite,
+        Some(_) => return Err(ApiError::InvalidRequest),
+    };
+    // Before SharePoint is asked anything.
+    if mode == SourceMode::ReadWrite && !actor.is_admin {
+        return Err(ApiError::ReadWriteAdminOnly);
     }
     let name = records::validate_node_name(&body.name)
         .map_err(ApiError::from)?
@@ -1132,6 +1145,22 @@ pub(crate) async fn connect_sharepoint(
     {
         return Err(ApiError::SourceExists);
     }
+    // Read and write: the settings, the disk and a write check, before anything is made.
+    let checked = if mode == SourceMode::ReadWrite {
+        Some(
+            crate::sharepoint_switch::check_read_write(
+                &state,
+                approved.tenant,
+                std::sync::Arc::clone(&graph),
+                &approved.drive_id,
+                folder_id.as_deref(),
+                None,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
     let library = NodeId(Uuid::new_v4());
     let origin = origin(&state, &headers)?;
@@ -1181,16 +1210,23 @@ pub(crate) async fn connect_sharepoint(
                 library,
                 json!({ "kind": "sharepoint" }),
             );
+            if let Some(done) = checked {
+                crate::sharepoint_switch::made_read_write(&state, &actor, library, done).await?;
+            }
             wake(&state, library);
             Ok(())
         })
         .await?;
     }
+    let mut source = answer_of(&state, &origin, library, true, actor.is_admin).await?;
+    if let (Some(done), Value::Object(map)) = (checked, &mut source) {
+        map.insert("write_check".to_owned(), json!(done.as_str()));
+    }
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "id": library.0.to_string(),
-            "source": answer_of(&state, &origin, library, true, actor.is_admin).await?,
+            "source": source,
         })),
     )
         .into_response())
@@ -1269,9 +1305,43 @@ async fn sharepoint_out(
             .find(|approved| approved.id == graph.approval),
         None => None,
     };
+    // What a read-and-write library has fetched of its files, and holds of their versions.
+    let holding = if config.mode == SourceMode::ReadWrite {
+        let held = db
+            .holding(config.library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        json!({
+            "files": held.files,
+            "files_held": held.files_held,
+            "bytes": held.bytes,
+            "bytes_held": held.bytes_held,
+            "version_bytes": held.version_bytes,
+            "ready": held.files_held == held.files,
+        })
+    } else {
+        Value::Null
+    };
+    // Whether SharePoint takes the library's changes now, and what waits to go there.
+    let away = db
+        .away(config.library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let (saving, failed) = db
+        .queue_counts(config.library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
     Ok(json!({
         "kind": "sharepoint",
         "mode": config.mode.as_str(),
+        "holding": holding,
+        "write_state": if away.is_some() { "away" } else { "ok" },
+        "away_since": rfc3339(away.as_ref().map(|a| a.since)),
+        "away_reason": away.as_ref().map(|a| a.reason.as_str()),
+        "write_error": away
+            .as_ref()
+            .and_then(|a| crate::sharepoint_queue::away_sentence(a.reason)),
+        "writes": { "saving": saving, "failed": failed },
         "library_name": approved.as_ref().map(|a| a.name.clone()),
         "site": approved.as_ref().map(|a| site_of(&a.web_url)),
         "web_url": if reveal_path { approved.as_ref().map(|a| a.web_url.clone()) } else { None },
@@ -1290,9 +1360,19 @@ async fn sharepoint_out(
     }))
 }
 
-/// `PATCH /api/libraries/{id}/source` for a SharePoint library: `poll_seconds` (60 to 86 400),
-/// for its owners, and `show_restricted`, for administrators only (`403` for anyone else, who
-/// can never turn it on). Either one makes the library due again with its quiet reads counted
+/// `PATCH /api/libraries/{id}/source` for a SharePoint library: `mode`, `poll_seconds` (60 to
+/// 86 400), for its owners, and `show_restricted`, for administrators only (`403` for anyone
+/// else, who can never turn it on).
+///
+/// `mode` `read_write` is for administrators only (`403 read_write_admin_only`, before
+/// SharePoint is asked): the library's settings, the disk and a write check come first, each a
+/// plain refusal that changes nothing (`409 sharepoint_library_strict`, `507 not_enough_disk`,
+/// `422 sharepoint_write_check_failed`); the answer then says `write_check`: `clean` or
+/// `recycle_bin`. `read_only` is for owners; `409 source_writes_pending` while changes wait.
+/// A mode change is recorded as `source.mode_changed {mode}`. The mode is changed before
+/// anything else, so a refusal changes nothing.
+///
+/// `poll_seconds` and `show_restricted` each make the library due again with its quiet reads counted
 /// afresh, so a change takes effect without waiting for SharePoint to change. `422
 /// invalid_request` for a branch, folder, token or a poll time out of range; `422
 /// sharepoint_not_approved` for `show_restricted` of a library whose approval was withdrawn.
@@ -1308,16 +1388,30 @@ async fn change_sharepoint(
         || body.folder.is_some()
         || body.token.is_some()
         || body.clear_token.is_some()
+        || body.access_key_id.is_some()
+        || body.secret_access_key.is_some()
+        || body.budget.is_some()
         || body
             .poll_seconds
             .is_some_and(|s| !(records::MIN_POLL_SECONDS..=records::MAX_POLL_SECONDS).contains(&s))
     {
         return Err(ApiError::InvalidRequest);
     }
+    let mode = match body.mode.as_deref() {
+        None => None,
+        Some("read_only") => Some(SourceMode::ReadOnly),
+        Some("read_write") => Some(SourceMode::ReadWrite),
+        Some(_) => return Err(ApiError::InvalidRequest),
+    };
+    // Before SharePoint is asked anything.
+    if mode == Some(SourceMode::ReadWrite) && !actor.is_admin {
+        return Err(ApiError::ReadWriteAdminOnly);
+    }
     if body.show_restricted.is_some() && !actor.is_admin {
         return Err(ApiError::Forbidden);
     }
     let admin = actor.is_admin;
+    // What else is asked is judged before the mode changes, so a refusal changes nothing.
     let current = state
         .db()
         .graph_state(library)
@@ -1331,6 +1425,35 @@ async fn change_sharepoint(
         }
         None => None,
     };
+    // A mode the library has already changes nothing.
+    let mode = mode.filter(|mode| *mode != config.mode);
+    // First, so that a refusal (a check, or changes still to be written) changes nothing else.
+    let mut checked = None;
+    match mode {
+        Some(SourceMode::ReadWrite) => {
+            let size = state
+                .db()
+                .holding(library)
+                .await
+                .map_err(|e| ApiError::unavailable(&e))?
+                .bytes;
+            let (state, actor) = (state.clone(), actor.clone());
+            checked = Some(
+                to_completion(async move {
+                    crate::sharepoint_switch::to_read_write(&state, &actor, library, size).await
+                })
+                .await?,
+            );
+        }
+        Some(SourceMode::ReadOnly) => {
+            let (state, actor) = (state.clone(), actor.clone());
+            to_completion(async move {
+                crate::sharepoint_switch::to_read_only(&state, &actor, library).await
+            })
+            .await?;
+        }
+        None => {}
+    }
     if poll_seconds.is_some() || show.is_some() {
         let mut fields: Vec<&str> = Vec::new();
         if poll_seconds.is_some() {
@@ -1382,7 +1505,11 @@ async fn change_sharepoint(
         })
         .await?;
     }
-    Ok(Json(answer_of(&state, origin, library, true, admin).await?))
+    let mut answer = answer_of(&state, origin, library, true, admin).await?;
+    if let (Some(done), Value::Object(map)) = (checked, &mut answer) {
+        map.insert("write_check".to_owned(), json!(done.as_str()));
+    }
+    Ok(Json(answer))
 }
 
 /// Removes `library`, made a moment ago by `actor` for a connection that then failed. It is
@@ -1518,16 +1645,16 @@ pub(crate) async fn change(
         let origin = origin(&state, &headers)?;
         return change_s3(state, actor, library, &origin, body, &config).await;
     }
+    if config.kind == SourceKind::SharePoint {
+        let origin = origin(&state, &headers)?;
+        return change_sharepoint(state, actor, library, &origin, body, &config).await;
+    }
     if body.access_key_id.is_some()
         || body.secret_access_key.is_some()
         || body.budget.is_some()
         || body.mode.is_some()
     {
         return Err(ApiError::InvalidRequest);
-    }
-    if config.kind == SourceKind::SharePoint {
-        let origin = origin(&state, &headers)?;
-        return change_sharepoint(state, actor, library, &origin, body, &config).await;
     }
     if config.kind == SourceKind::Share
         && (body.branch.is_some()
@@ -1692,6 +1819,12 @@ pub(crate) async fn retry_write(
     Ok(StatusCode::ACCEPTED.into_response())
 }
 
+/// The query of a Discard: how many dependent changes the person agreed to discard with it.
+#[derive(Deserialize)]
+pub(crate) struct DiscardQuery {
+    dependents: Option<u64>,
+}
+
 /// `DELETE /api/libraries/{id}/source/writes/{node}`: Discard of a change to the library's
 /// store that was accepted and not yet written, for the change's author and the library's
 /// owners. A file the store has shows the store's content again; a new file is deleted. A
@@ -1700,16 +1833,22 @@ pub(crate) async fn retry_write(
 /// [`crate::source_write::discard_write`]). `204`; `404` and `403` as for Retry; `409
 /// source_busy` while a listing or a structure change holds the library for more than ten
 /// seconds. Recorded as `source.write_discarded`.
+///
+/// In a SharePoint library the change goes with every queued change that depends on it, each
+/// undone here too: with any, `?dependents=<count>` must give their count, else `409
+/// discard_has_dependents {count}` and nothing changes.
 pub(crate) async fn discard_write(
     State(state): State<AppState>,
     signed: Signed,
     Path((id, node)): Path<(String, String)>,
+    query: Result<Query<DiscardQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let library = node_id(&id)?;
     let node = node_id(&node)?;
+    let confirmed = super::content::query_of(query)?.dependents;
     let actor = signed.session.user;
     to_completion(async move {
-        crate::source_write::discard_write(&state, &actor, library, node).await?;
+        crate::source_write::discard_write(&state, &actor, library, node, confirmed).await?;
         Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await
@@ -1737,13 +1876,25 @@ pub(crate) async fn sync_now(
     {
         return Err(ApiError::NotFound);
     }
-    // "Update now" starts a SharePoint library's count of quiet reads over.
+    // "Update now" starts a SharePoint library's count of quiet reads over. A library that is
+    // away is tried again at once, without waiting out its five minutes: the sync it starts
+    // brings it back when SharePoint answers, and the write worker tries its queue now (for a
+    // lost write role or a strict setting, which a read cannot tell are fixed).
     if config.kind == SourceKind::SharePoint {
         state
             .db()
             .reset_graph_quiet(library)
             .await
             .map_err(|e| ApiError::unavailable(&e))?;
+        let every = time::Duration::seconds(
+            i64::try_from(source_write::REPROBE_EVERY.as_secs()).unwrap_or(300),
+        );
+        state
+            .db()
+            .note_away_checked(library, time::OffsetDateTime::now_utc() - every)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        state.writes().wake();
     }
     if matches!(
         status.state,

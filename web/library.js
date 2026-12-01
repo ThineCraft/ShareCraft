@@ -319,14 +319,17 @@ function renderSource() {
   const summary = sourceSummary(source);
   banner.dataset.tone = summary.tone;
   const blocked = source.kind === 's3' && source.mode === 'read_write' && source.write_state === 'blocked';
+  // A read-and-write SharePoint library SharePoint does not take changes from now says so first.
+  const away = source.kind === 'sharepoint' && source.mode === 'read_write' && source.write_state === 'away';
   $('source-state').textContent = blocked
     ? 'Read only'
-    : source.kind === 'sharepoint' && source.state === 'rate_limited'
+    : away || (source.kind === 'sharepoint' && source.state === 'rate_limited')
       ? 'Waiting for SharePoint'
       : sourceStateText(source.state);
   $('source-headline').textContent = summary.headline;
   // "Saving 3 files…" and "2 files could not be saved." follow the banner's own sentence.
-  const counts = source.kind === 's3' && source.mode === 'read_write' ? writeCountsText(source.writes) : '';
+  // An away SharePoint library's headline already counts what waits.
+  const counts = (source.kind === 's3' || (source.kind === 'sharepoint' && !away)) && source.mode === 'read_write' ? writeCountsText(source.writes) : '';
   // A storage that cannot refuse a conflicting save says so, for a library that takes changes.
   const overwrite = source.kind === 's3' && source.mode === 'read_write' && source.conditional !== 'yes' ? overwriteNote(source.conditional) : '';
   $('source-detail').textContent = [summary.detail, counts, overwrite].filter(Boolean).join(' ');
@@ -716,14 +719,25 @@ async function retryWrite(item) {
   focusRow(item.id);
 }
 
-/** Discard: asks first; a new file is deleted, a changed one shows what the bucket has. */
+/** Discard: asks first; a new file is deleted, a changed one shows what the bucket (or SharePoint) has. */
 async function discardWrite(item) {
   const isNew = item.external !== true;
-  if (!(await confirmDialog(discardQuestion(isNew), 'Discard'))) {
+  if (!(await confirmDialog(discardQuestion(isNew, source?.kind), 'Discard'))) {
     focusWriteButton(item.id, 'discard');
     return;
   }
-  const result = await api('DELETE', `/libraries/${seg(libraryStep.id)}/source/writes/${seg(item.id)}`);
+  let result = await api('DELETE', `/libraries/${seg(libraryStep.id)}/source/writes/${seg(item.id)}`);
+  // A SharePoint change that other queued changes depend on: asked again with their count.
+  for (let asked = null; !result.ok && result.error === 'discard_has_dependents'; ) {
+    const count = result.data?.count;
+    if (!Number.isInteger(count) || count === asked) break;
+    if (!(await confirmDialog(discardQuestion(count), 'Discard'))) {
+      focusWriteButton(item.id, 'discard');
+      return;
+    }
+    asked = count;
+    result = await api('DELETE', `/libraries/${seg(libraryStep.id)}/source/writes/${seg(item.id)}?dependents=${count}`);
+  }
   if (!result.ok) {
     showToast(errorText(result), { kind: 'error' });
     focusWriteButton(item.id, 'discard');
