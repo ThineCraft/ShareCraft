@@ -14,6 +14,7 @@ import { fileIcon, fileKind } from './files.js';
 import { addShortcut, isTextField, openShortcutSheet, setupShortcutSheet } from './shortcuts.js';
 import { readRecent } from './start.js';
 import { learn } from './quests.js';
+import { leave } from './flee.js';
 
 export { isTextField };
 
@@ -444,7 +445,11 @@ function createPalette(me) {
         window.open(item.href, '_blank', 'noopener');
         return;
       }
-      location.assign(item.href);
+      // The chosen result stays lit while the rest of the palette scatters (flee.js), then goes.
+      const chosen = options.find((option) => option.item === item)?.element;
+      const go = () => location.assign(item.href);
+      if (chosen) leave(chosen).then(go, go);
+      else go();
     }
   }
 
@@ -583,9 +588,13 @@ function createPalette(me) {
     field.value = '';
     live.textContent = '';
     dialog.showModal();
-  learn('palette');
+    learn('palette');
     field.focus();
     render();
+    // The first results arrive one after another, like the items of a menu.
+    list.classList.add('arriving');
+    options.forEach((option, index) => option.element.style.setProperty('--i', String(Math.min(index, 12))));
+    setTimeout(() => list.classList.remove('arriving'), 600);
     fetchAll();
   }
 
