@@ -61,7 +61,7 @@ import { addShortcut, isMacPlatform } from './shortcuts.js';
 import { extendSelection, moveIndex, selectionText, toggleSelection } from './selection.js';
 import { settleAll, softly } from './skeleton.js';
 import { learn } from './quests.js';
-import { flyTo } from './flee.js';
+import { flyTo, motionNow } from './flee.js';
 import { setupTour } from './tour.js';
 import { createPhotoView } from './photo-view.js';
 import { createPhotoViewer } from './photo-viewer.js';
@@ -99,6 +99,7 @@ const me = await requireMe();
 setupTopbar(me, error);
 // The folder shown. While uploads run, another folder of the same library is opened in this
 // page (see switchTo), so these change; everything else about the library stays.
+let shownCount = 0; // the selection count last shown, to pop it when it changes
 let nodeId = queryId(location.search);
 if (!nodeId) fail(MISSING);
 let here = await showCrumbs($('crumbs'), nodeId, { linkLast: false });
@@ -897,6 +898,17 @@ function showSelection() {
   $('bulk-cut').disabled = $('bulk-move').disabled;
   $('bulk-copy').disabled = state.count === 0;
   $('bulk-delete').disabled = state.count === 0 || !allowed.every((a) => a.remove);
+  // The count pops when it changes, and the buttons that wake up with the first choice light up.
+  if (state.count !== shownCount && motionNow() === 'lively') {
+    $('selected-count').animate([{ transform: 'scale(.7)', opacity: 0.4 }, { transform: 'scale(1.15)' }, { transform: 'none', opacity: 1 }], { duration: 320, easing: 'cubic-bezier(.2,.8,.3,1.4)' });
+    if (shownCount === 0) {
+      ['bulk-move', 'bulk-cut', 'bulk-copy', 'bulk-delete'].forEach((id, index) => {
+        if ($(id).disabled || $(id).hidden) return;
+        $(id).animate([{ boxShadow: '0 0 0 0 transparent' }, { boxShadow: '0 0 0 4px var(--accent-ink)' }, { boxShadow: '0 0 0 0 transparent' }], { duration: 500, delay: index * 60, easing: 'ease-out' });
+      });
+    }
+  }
+  shownCount = state.count;
 }
 
 function selectedItems() {
