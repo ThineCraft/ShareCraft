@@ -3,7 +3,7 @@
 // (Disable or Enable, Copy email address). "Add a person" opens a dialog that sends the existing
 // create route; refusals are shown as sentences in the dialog, success as a toast.
 
-import { api, h, messageFor, organisationChrome, requireMe, seg, setupTopbar, showMessage } from './common.js';
+import { api, confirmDialog, h, messageFor, organisationChrome, requireMe, seg, setupTopbar, showMessage } from './common.js';
 import { avatarColour, initials } from './account.js';
 import { setupMenu } from './menu.js';
 import { listFilter, mountAdminShell, passwordCheck, peopleSummary } from './admin-shell.js';
@@ -129,9 +129,12 @@ function personRow(person) {
   toggle.addEventListener('click', () => change(person, person.disabled ? 'enable' : 'disable'));
   const copy = h('button', { type: 'button', role: 'menuitem' }, 'Copy email address');
   copy.addEventListener('click', () => copyEmail(person));
+  const role = h('button', { type: 'button', role: 'menuitem' }, person.is_admin ? 'Remove as administrator' : 'Make administrator');
+  role.addEventListener('click', () => setAdmin(person, !person.is_admin));
   const menu = h(
     'ul',
     { id: menuId, class: 'menu end', 'aria-label': `Actions for ${name}` },
+    h('li', { role: 'none' }, role),
     h('li', { role: 'none' }, toggle),
     h('li', { role: 'none' }, copy),
   );
@@ -169,6 +172,7 @@ function personOpener(person, name) {
 function sheetActions(person) {
   return [
     { label: person.disabled ? 'Enable' : 'Disable', danger: !person.disabled, run: () => change(person, person.disabled ? 'enable' : 'disable') },
+    { label: person.is_admin ? 'Remove as administrator' : 'Make administrator', run: () => setAdmin(person, !person.is_admin) },
     { label: 'Copy email address', run: () => copyEmail(person) },
   ];
 }
@@ -199,6 +203,34 @@ async function change(person, action, { undoing = false } = {}) {
   showToast(done, undoing ? {} : { action: { label: 'Undo', run: () => change({ ...person, disabled: action === 'disable' }, back, { undoing: true }) } });
   // The row was drawn again: keep focus on this person's Actions button.
   document.getElementById(`person-actions-${person.id}`)?.focus();
+}
+
+/**
+ * Makes `person` an administrator or takes it away, after asking: an administrator can manage
+ * every person, site and setting. Removing yourself says so. The toast offers to undo it.
+ */
+async function setAdmin(person, isAdmin, { undoing = false } = {}) {
+  const name = person.name || person.email;
+  if (!undoing) {
+    const text = isAdmin
+      ? `Make ${name} an administrator? They will be able to manage every person, site and setting, and see the activity log.`
+      : person.id === me.id
+        ? 'Remove yourself as an administrator? You will lose access to the Admin centre at once, and another administrator would have to give it back.'
+        : `Remove ${name} as an administrator? They keep their account and their own access to sites.`;
+    if (!(await confirmDialog(text, isAdmin ? 'Make administrator' : 'Remove as administrator'))) return;
+  }
+  const result = await api('POST', `/admin/users/${seg(person.id)}/admin`, { is_admin: isAdmin });
+  if (!result.ok) {
+    showToast(`Could not change ${name}. ${messageFor(result.error)}`, { kind: 'error' });
+    return;
+  }
+  if (!isAdmin && person.id === me.id) {
+    location.href = '/';
+    return;
+  }
+  await showUsers();
+  const done = isAdmin ? `${name} is now an administrator` : `${name} is no longer an administrator`;
+  showToast(done, undoing ? {} : { action: { label: 'Undo', run: () => setAdmin({ ...person, is_admin: isAdmin }, !isAdmin, { undoing: true }) } });
 }
 
 async function copyEmail(person) {

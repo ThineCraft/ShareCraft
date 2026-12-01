@@ -140,6 +140,28 @@ pub(crate) async fn enable(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The body of `POST /api/admin/users/{id}/admin`.
+#[derive(Deserialize)]
+pub(crate) struct AdminFlag {
+    is_admin: bool,
+}
+
+/// `POST /api/admin/users/{id}/admin {is_admin}`: makes the account an administrator or takes
+/// that away (`409 last_admin` for the last enabled administrator). Administrators only.
+pub(crate) async fn set_admin(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+    JsonBody(flag): JsonBody<AdminFlag>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&signed)?;
+    let user = UserId(parse_id(&id)?);
+    state
+        .db()
+        .set_admin(signed.session.user.id, user, flag.is_admin)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 /// One row of `GET /api/admin/sites`.
 #[derive(Serialize)]
 pub(crate) struct SiteRow {

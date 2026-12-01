@@ -239,3 +239,65 @@ async fn the_activity_log_pages_and_filters_the_event_log() {
     let (status, _) = call(&server, Some(&cy), Method::GET, "/api/admin/events", None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn administrators_are_made_and_unmade_but_one_always_stays() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let bob = server.user("bob").await;
+    let set = |user: &TestUser, who: &TestUser, is_admin: bool| {
+        let path = format!("/api/admin/users/{}/admin", who.id.0);
+        let user = user.clone();
+        let server = &server;
+        async move {
+            call(
+                server,
+                Some(&user),
+                Method::POST,
+                &path,
+                Some(json!({ "is_admin": is_admin })),
+            )
+            .await
+        }
+    };
+
+    // bob cannot make himself one.
+    assert_eq!(set(&bob, &bob, true).await.0, StatusCode::FORBIDDEN);
+    // root makes bob one; doing it again changes nothing.
+    assert_eq!(set(&root, &bob, true).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(set(&root, &bob, true).await.0, StatusCode::NO_CONTENT);
+    let (_, users) = call(&server, Some(&root), Method::GET, "/api/admin/users", None).await;
+    let bob_row = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == bob.id.0.to_string())
+        .unwrap();
+    assert_eq!(bob_row["is_admin"], true);
+    // bob, now an administrator, takes it from root; then bob, the last, cannot lose it.
+    assert_eq!(set(&bob, &root, false).await.0, StatusCode::NO_CONTENT);
+    let (status, body) = set(&bob, &bob, false).await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::CONFLICT, json!({ "error": "last_admin" }))
+    );
+    // root is no longer one.
+    assert_eq!(set(&root, &bob, false).await.0, StatusCode::FORBIDDEN);
+
+    // Each change is in the log, once.
+    let (_, page) = call(
+        &server,
+        Some(&bob),
+        Method::GET,
+        "/api/admin/events?kinds=user.admin_",
+        None,
+    )
+    .await;
+    let kinds: Vec<&str> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["user.admin_revoked", "user.admin_granted"]);
+}

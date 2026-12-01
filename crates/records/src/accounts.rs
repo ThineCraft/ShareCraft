@@ -512,6 +512,64 @@ impl Db {
         Ok(())
     }
 
+    /// Makes an account an administrator or takes that away, recorded as `user.admin_granted`
+    /// or `user.admin_revoked`. The last enabled administrator cannot lose it (`LastAdmin`).
+    /// A disabled account may be made one: it cannot sign in until enabled. `actor` must be an enabled
+    /// administrator. Nothing changes, and nothing is recorded, when it already is as asked.
+    pub async fn set_admin(
+        &self,
+        actor: UserId,
+        id: UserId,
+        is_admin: bool,
+    ) -> Result<(), AccountError> {
+        let mut tx = self.pool().begin().await?;
+        require_admin(&mut tx, actor).await?;
+        // The same lock order as set_disabled: every enabled administrator by id, then the target.
+        let enabled_admins: Vec<Uuid> = sqlx::query_scalar(
+            "select id from users where is_admin and disabled_at is null order by id for update",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let target: Option<(bool, bool)> = sqlx::query_as(
+            "select is_admin, disabled_at is not null from users where id = $1 for update",
+        )
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((was_admin, disabled)) = target else {
+            return Err(AccountError::NotFound);
+        };
+        if was_admin == is_admin {
+            return Ok(());
+        }
+        if !is_admin && !disabled && enabled_admins.len() <= 1 {
+            return Err(AccountError::LastAdmin);
+        }
+        sqlx::query("update users set is_admin = $2 where id = $1")
+            .bind(id.0)
+            .bind(is_admin)
+            .execute(&mut *tx)
+            .await?;
+        record(
+            &mut tx,
+            NewEvent {
+                kind: if is_admin {
+                    "user.admin_granted"
+                } else {
+                    "user.admin_revoked"
+                },
+                actor: Some(actor),
+                subject: Some(id),
+                document: None,
+                node: None,
+                detail: json!({}),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Checks an email and password and starts a session, recording a failure for a known
     /// account as `sign_in.failed`.
     ///

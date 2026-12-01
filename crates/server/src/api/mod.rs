@@ -384,6 +384,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/admin/users", get(admin::users).post(admin::create))
         .route("/admin/users/{id}/disable", post(admin::disable))
         .route("/admin/users/{id}/enable", post(admin::enable))
+        .route("/admin/users/{id}/admin", post(admin::set_admin))
         .route(
             "/admin/looks/apply",
             post(admin_looks::apply).layer(DefaultBodyLimit::max(admin_looks::MAX_APPLY_BODY)),
