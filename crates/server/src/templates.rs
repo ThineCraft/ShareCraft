@@ -83,6 +83,8 @@ pub struct TemplateSummary {
     pub built_in: bool,
     /// The kind of site it makes.
     pub kind: String,
+    /// How many sites that are not deleted were made from it (0 in answers about one template).
+    pub sites: i64,
 }
 
 /// A built-in template's name as shown and its description.
@@ -502,12 +504,17 @@ pub async fn list(state: &AppState, actor: &User) -> Result<Vec<TemplateSummary>
                 description: description.to_owned(),
                 built_in: true,
                 kind: (*name).to_owned(),
+                sites: 0,
             })
         })
         .collect();
     for row in state.db().live_templates().await? {
         let kind = body_of(&row)?.kind;
         out.push(summary_of(&row.id, &row.name, &row.description, kind));
+    }
+    let used = state.db().template_use().await?;
+    for template in &mut out {
+        template.sites = used.get(&template.id).copied().unwrap_or(0);
     }
     Ok(out)
 }
@@ -520,6 +527,7 @@ fn summary_of(id: &Uuid, name: &str, description: &str, kind: String) -> Templat
         description: description.to_owned(),
         built_in: false,
         kind,
+        sites: 0,
     }
 }
 

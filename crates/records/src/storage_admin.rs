@@ -66,6 +66,21 @@ pub struct WaitingChange {
 }
 
 impl Db {
+    /// How many live sites (archived ones included, deleted ones not) were made from each
+    /// template, by the template's id or built-in name.
+    pub async fn template_use(&self) -> Result<std::collections::HashMap<String, i64>, DbError> {
+        let rows = sqlx::query(
+            "select s.template, count(*) as sites from sites s join nodes n on n.id = s.id \
+             where n.deleted_at is null and s.template is not null group by s.template",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("template")?, row.try_get("sites")?)))
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(DbError::from)
+    }
+
     /// The changes waiting to be written to `library`'s storage, failed first, then oldest first.
     pub async fn waiting_changes(&self, library: NodeId) -> Result<Vec<WaitingChange>, DbError> {
         let rows = sqlx::query(

@@ -45,7 +45,7 @@ const filter = listFilter({
   id: 'find-template',
   label: 'Find a template',
   nouns: ['template', 'templates'],
-  fields: ['name', 'description', (template) => kindLabel(template.kind), (template) => (template.built_in ? 'Built in' : 'Saved')],
+  fields: ['name', 'description', (template) => kindLabel(template.kind), (template) => (template.built_in ? 'Built in' : 'Saved'), (template) => usedText(template.sites)],
   list: $('templates'),
   empty: 'There are no templates yet. Import a package below.',
 });
@@ -115,7 +115,7 @@ function templateRow(template) {
       { class: 'grow' },
       h('strong', {}, template.name),
       h('br'),
-      h('small', {}, template.built_in ? `Built in · makes a ${kindLabel(template.kind)}` : `Saved · makes a ${kindLabel(template.kind)}`),
+      h('small', {}, `${template.built_in ? 'Built in' : 'Saved'} · makes a ${kindLabel(template.kind)} · ${usedText(template.sites)}`),
       template.description ? h('br') : null,
       template.description ? h('span', { class: 'description' }, template.description) : null,
       h('span', { class: 'template-look', 'data-template-look': template.id }, lookOf(template)),
@@ -127,7 +127,7 @@ function templateRow(template) {
 async function deleteTemplate(template) {
   showMessage(error, '');
   const sure = await confirmDialog(
-    `Delete the template ${template.name}? It can no longer be used to make sites. Sites already made from it keep everything they have.`,
+    `Delete the template ${template.name}? It can no longer be used to make sites.${Number(template.sites) > 0 ? ` ${usedText(template.sites)}; they` : ' Sites already made from it'} keep everything they have.`,
     'Delete template',
   );
   if (!sure) return;
@@ -169,3 +169,10 @@ $('import').addEventListener('submit', async (event) => {
   $('package').value = '';
   await showTemplates();
 });
+
+/** "Not used yet", "Used by 1 site", "Used by 4 sites". */
+export function usedText(sites) {
+  const n = Number(sites) || 0;
+  if (n === 0) return 'Not used yet';
+  return `Used by ${n === 1 ? '1 site' : `${n} sites`}`;
+}

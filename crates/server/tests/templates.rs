@@ -1267,3 +1267,49 @@ async fn old_names_are_cleaned_when_saved() {
     let navigation = record_of(&server, &copy).navigation.unwrap();
     assert_eq!(navigation[0].target, Some(NavTarget::Node(library)));
 }
+
+#[tokio::test]
+async fn each_template_says_how_many_sites_were_made_from_it() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let uses = |body: &Value| -> Vec<(String, i64)> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["id"].as_str().unwrap().to_owned(),
+                    t["sites"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let (_, body) = call(&server, &root, Method::GET, "/api/templates", None).await;
+    assert_eq!(
+        uses(&body),
+        [("team".to_owned(), 0), ("communication".to_owned(), 0)]
+    );
+    create_site(
+        &server,
+        &root,
+        json!({ "name": "News", "template": "communication" }),
+    )
+    .await;
+    create_site(
+        &server,
+        &root,
+        json!({ "name": "More news", "template": "communication" }),
+    )
+    .await;
+    create_site(
+        &server,
+        &root,
+        json!({ "name": "Docs", "template": "team" }),
+    )
+    .await;
+    let (_, body) = call(&server, &root, Method::GET, "/api/templates", None).await;
+    assert_eq!(
+        uses(&body),
+        [("team".to_owned(), 1), ("communication".to_owned(), 2)]
+    );
+}
