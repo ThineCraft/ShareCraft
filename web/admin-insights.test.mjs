@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attentionItems, barGeometry, dayLabel, greeting } from './admin-insights.js';
+import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore } from './admin-insights.js';
 
 const calm = {
   people: { total: 4, admins: 2, disabled: 0, never_signed_in: 0 },
@@ -69,4 +69,17 @@ test('barGeometry: bars share the width, the tallest fills the height', () => {
 test('dayLabel is short', () => {
   assert.equal(dayLabel('2026-12-01', 'en-GB'), '1 Dec');
   assert.equal(dayLabel('nonsense'), 'nonsense');
+});
+
+test('securityChecks and securityScore', () => {
+  const good = { scanner: true, sharing: { anyone_links: true, anyone_link_max_days: 14 }, people: { admins: 2, stale_admins: 0 }, blocked_types: 3, quarantine: 0, sign_ins: [] };
+  const checks = securityChecks(good);
+  assert.deepEqual(checks.map((c) => c.ok), [true, true, true, true, true, true, true]);
+  assert.deepEqual(securityScore(checks), { passed: 7, total: 7, tone: 'ok' });
+  const bad = securityChecks({ scanner: false, sharing: { anyone_links: true, anyone_link_max_days: 90 }, people: { admins: 1, stale_admins: 1 }, blocked_types: 0, quarantine: 2, sign_ins: [{ locked: 1 }] });
+  assert.equal(bad.filter((c) => c.ok).length, 0);
+  assert.equal(securityScore(bad).tone, 'stop');
+  assert.equal(bad.find((c) => c.key === 'anyone').detail, 'They are on, for up to 90 days.');
+  assert.equal(securityScore(securityChecks({ ...good, scanner: false })).tone, 'warn');
+  for (const check of checks) assert.ok(check.href.startsWith('/'));
 });

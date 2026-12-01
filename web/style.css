@@ -2260,4 +2260,25 @@ dialog.side-sheet[open]{animation:sheet-in var(--dur) var(--ease)}
 .site-meter.warn .site-meter-fill{background:var(--warn-ink)}
 .site-meter.stop .site-meter-fill{background:var(--stop-ink)}
 .chip-toggle.chip-warn .chip-count{background:var(--warn-bg);color:var(--warn-ink)}
-@media (forced-colors:active){.site-meter{border:1px solid CanvasText}.site-meter-fill{background:CanvasText}}
+@media (forced-colors:active){.site-meter{border:1px solid CanvasText}.site-meter-fill{background:CanvasText}}/* Security checklist (admin iteration 10): a ring with the score, then each check, passed or with
+   a Fix link to the setting; storage spans the row below */
+.storage-panel{grid-column:1/-1}
+@media (min-width:900px){.overview-panels{grid-template-columns:2fr 3fr;align-items:start}}
+.security-summary{display:flex;align-items:center;gap:var(--space-3);margin:var(--space-2) 0}
+.security-summary p{margin:0}
+.ring-track{fill:none;stroke:color-mix(in srgb,var(--line) 70%,transparent);stroke-width:7}
+.ring-fill{fill:none;stroke-width:7;stroke-linecap:round;stroke:var(--ok);transition:stroke-dasharray var(--dur) var(--ease)}
+.ring.warn .ring-fill{stroke:var(--warn-ink)}
+.ring.stop .ring-fill{stroke:var(--stop-ink)}
+.ring-label{fill:var(--text);font-size:var(--text-md);font-weight:700}
+.security-checks{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:var(--radius-md);overflow:hidden}
+.security-checks li{display:flex;align-items:center;gap:var(--space-3);padding:var(--space-2) var(--space-3)}
+.security-checks li:nth-child(even){background:var(--band)}
+.check-mark{flex:none;display:grid;place-items:center;width:22px;height:22px;border-radius:50%;font-size:var(--text-xs);font-weight:700}
+.check-ok .check-mark{background:color-mix(in srgb,var(--ok) 16%,var(--paper));color:var(--ok)}
+.check-no .check-mark{background:var(--warn-bg);color:var(--warn-ink)}
+.check-text{flex:1;display:flex;flex-direction:column;min-width:0}
+.check-text>span{color:var(--muted);font-size:var(--text-sm)}
+.check-ok .check-text strong{font-weight:600}
+.check-fix{flex:none;font-weight:600}
+@media (forced-colors:active){.ring-fill{stroke:Highlight}.check-mark{border:1px solid CanvasText}}

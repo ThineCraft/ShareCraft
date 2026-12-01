@@ -4,7 +4,7 @@
 
 import { api, formatSize, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, mountAdminShell, updateBadges } from './admin-shell.js';
-import { attentionItems, barGeometry, dayLabel, greeting } from './admin-insights.js';
+import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore } from './admin-insights.js';
 
 const $ = (id) => document.getElementById(id);
 const SVG = 'http://www.w3.org/2000/svg';
@@ -33,6 +33,7 @@ if (!me.is_admin) {
 function draw(o) {
   drawAttention(attentionItems(o));
   drawTiles(o);
+  drawSecurity(o);
   drawSignIns(o.sign_ins ?? []);
   drawStorage(o.sites ?? {});
 }
@@ -93,6 +94,35 @@ function svg(name, attributes = {}, ...children) {
   for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
   element.append(...children);
   return element;
+}
+
+/** The security checklist: a ring with the score, then each check, passed or with a way to fix it. */
+function drawSecurity(o) {
+  const checks = securityChecks(o);
+  const score = securityScore(checks);
+  const radius = 26;
+  const circumference = 2 * Math.PI * radius;
+  const ring = svg('svg', { viewBox: '0 0 64 64', width: 64, height: 64, 'aria-hidden': 'true', class: `ring ${score.tone}` });
+  ring.append(
+    svg('circle', { cx: 32, cy: 32, r: radius, class: 'ring-track' }),
+    svg('circle', { cx: 32, cy: 32, r: radius, class: 'ring-fill', 'stroke-dasharray': `${(circumference * score.passed) / score.total} ${circumference}`, transform: 'rotate(-90 32 32)' }),
+  );
+  const label = svg('text', { x: 32, y: 37, 'text-anchor': 'middle', class: 'ring-label' });
+  label.textContent = `${score.passed}/${score.total}`;
+  ring.append(label);
+  $('security-ring').replaceChildren(ring);
+  $('security-text').textContent = score.passed === score.total
+    ? 'Every check passes.'
+    : `${score.passed} of ${score.total} checks pass. Each one that does not says how to fix it.`;
+  $('security-checks').replaceChildren(...checks.map((check) => h(
+    'li',
+    { class: check.ok ? 'check-ok' : 'check-no' },
+    h('span', { class: 'check-mark', 'aria-hidden': 'true' }, check.ok ? '✓' : '!'),
+    h('span', { class: 'check-text' },
+      h('strong', {}, h('span', { class: 'visually-hidden' }, check.ok ? 'Passes: ' : 'Needs work: '), check.title),
+      h('span', {}, check.detail)),
+    check.ok ? null : h('a', { href: check.href, class: 'check-fix' }, 'Fix'),
+  )));
 }
 
 function drawSignIns(days) {

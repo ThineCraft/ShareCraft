@@ -155,3 +155,77 @@ export function dayLabel(day, language = 'en') {
   if (Number.isNaN(date.getTime())) return String(day);
   return new Intl.DateTimeFormat(language, { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(date);
 }
+
+/**
+ * The security checklist: `{ key, ok, title, detail, href }` for each check, in order. Built
+ * from the overview's figures, so it needs no other request.
+ */
+export function securityChecks(overview) {
+  const o = overview ?? {};
+  const lastWeek = (Array.isArray(o.sign_ins) ? o.sign_ins : []).slice(-7);
+  const locked = lastWeek.reduce((sum, day) => sum + (Number(day.locked) || 0), 0);
+  const maxDays = Number(o.sharing?.anyone_link_max_days) || 0;
+  const admins = Number(o.people?.admins) || 0;
+  const stale = Number(o.people?.stale_admins) || 0;
+  const blocked = Number(o.blocked_types) || 0;
+  const held = Number(o.quarantine) || 0;
+  return [
+    {
+      key: 'scanner',
+      ok: o.scanner === true,
+      title: 'Uploads are scanned for malware',
+      detail: o.scanner ? 'A scanner checks every new upload.' : 'No scanner is set up.',
+      href: '/sharing.html#scanner',
+    },
+    {
+      key: 'anyone',
+      ok: !o.sharing?.anyone_links || maxDays <= 30,
+      title: 'Links for anyone are off or short-lived',
+      detail: !o.sharing?.anyone_links ? 'They are off.' : `They are on, for up to ${countText(maxDays, ['day', 'days'])}.`,
+      href: '/sharing.html#anyone-links',
+    },
+    {
+      key: 'blocked',
+      ok: blocked > 0,
+      title: 'Dangerous file types are blocked',
+      detail: blocked > 0 ? `${countText(blocked, ['type is', 'types are'])} blocked everywhere.` : 'No file type is blocked.',
+      href: '/sharing.html#files',
+    },
+    {
+      key: 'admins',
+      ok: admins >= 2,
+      title: 'More than one administrator',
+      detail: `${countText(admins, ['administrator', 'administrators'])}.`,
+      href: '/people.html?show=admins',
+    },
+    {
+      key: 'stale',
+      ok: stale === 0,
+      title: 'Every administrator is active',
+      detail: stale === 0 ? 'All have signed in within 90 days.' : `${countText(stale, ['has', 'have'])} not signed in for 90 days.`,
+      href: '/people.html?show=admins&sort=recent',
+    },
+    {
+      key: 'locked',
+      ok: locked === 0,
+      title: 'No sign-in lock-outs this week',
+      detail: locked === 0 ? 'Nobody tripped the sign-in throttle.' : `${countText(locked, ['lock-out', 'lock-outs'])} in the last 7 days.`,
+      href: '/activity-log.html?filter=sign_in&days=7',
+    },
+    {
+      key: 'quarantine',
+      ok: held === 0,
+      title: 'Nothing waits in quarantine',
+      detail: held === 0 ? 'The quarantine is empty.' : `${countText(held, ['file is', 'files are'])} held.`,
+      href: '/quarantine.html',
+    },
+  ];
+}
+
+/** The score of `checks`: `{ passed, total, tone }`, the tone 'ok' for all, 'warn' for most, else 'stop'. */
+export function securityScore(checks) {
+  const total = checks.length;
+  const passed = checks.filter((check) => check.ok).length;
+  const tone = passed === total ? 'ok' : passed >= total - 2 ? 'warn' : 'stop';
+  return { passed, total, tone };
+}

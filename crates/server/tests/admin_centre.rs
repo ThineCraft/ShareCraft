@@ -83,10 +83,30 @@ async fn the_overview_counts_people_sites_and_sign_ins() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["people"],
-        json!({ "total": 3, "admins": 1, "disabled": 1, "never_signed_in": 1 }),
+        json!({ "total": 3, "admins": 1, "disabled": 1, "never_signed_in": 1, "stale_admins": 0 }),
         "dee ({dee}) has never signed in; bob is disabled"
     );
     assert_eq!(body["requests_open"], 0);
+    assert_eq!(body["blocked_types"], 0);
+    // An administrator who has never signed in counts as stale.
+    let (status, _) = call(
+        &server,
+        Some(&root),
+        Method::POST,
+        "/api/admin/users",
+        Some(json!({ "email": "eve@test.invalid", "name": "Eve", "password": "a long enough password", "is_admin": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, again) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/overview",
+        None,
+    )
+    .await;
+    assert_eq!(again["people"]["stale_admins"], 1);
     assert_eq!(body["quarantine"], 0);
     assert_eq!(body["scanner"], false);
     assert_eq!(body["sharing"]["anyone_links"], false);

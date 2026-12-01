@@ -410,11 +410,14 @@ pub(crate) async fn events(
 
 /// How many days of sign-in activity the overview shows.
 const OVERVIEW_DAYS: u16 = 14;
+/// An administrator who has not signed in for this many days is counted as stale.
+const STALE_ADMIN_DAYS: i64 = 90;
 /// How many of the largest sites the overview names.
 const OVERVIEW_TOP_SITES: usize = 5;
 
 /// `GET /api/admin/overview`: the figures on the Admin centre's first page. `people` (`total`,
-/// `admins`, `disabled`, `never_signed_in`), `requests_open` (across the organisation),
+/// `admins`, `disabled`, `never_signed_in`, `stale_admins`: enabled administrators without
+/// a sign-in for 90 days), `blocked_types` (how many file types are blocked), `requests_open` (across the organisation),
 /// `sites` (`active`, `archived`, `deleted`, `hubs`, `used` bytes, and the `top` five by
 /// bytes used, live or archived, as `{id, name, used, quota}`), `quarantine` (files held),
 /// `sharing` (`anyone_links`, `anyone_link_max_days`), `scanner` (whether one is set) and
@@ -432,6 +435,28 @@ pub(crate) async fn overview(
     let held = db.quarantine_list().await.map_err(unavailable)?.len();
     let sharing = db.sharing_settings().await.map_err(unavailable)?;
     let scanner = db.scanner_settings().await.map_err(unavailable)?;
+    let blocked = db
+        .org_policy()
+        .await
+        .map_err(unavailable)?
+        .blocked_file_types
+        .len();
+    // Enabled administrators who have not signed in for 90 days, or never have.
+    let stale_before = time::OffsetDateTime::now_utc() - time::Duration::days(STALE_ADMIN_DAYS);
+    let times = db.account_times().await.map_err(unavailable)?;
+    let stale_admins = db
+        .users()
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .filter(|user| user.is_admin && !user.disabled)
+        .filter(|user| {
+            times
+                .get(&user.id)
+                .and_then(|(_, last)| *last)
+                .is_none_or(|last| last < stale_before)
+        })
+        .count();
     let today = time::OffsetDateTime::now_utc().date();
     let days = db
         .sign_in_days(today, OVERVIEW_DAYS)
@@ -467,7 +492,9 @@ pub(crate) async fn overview(
             "admins": accounts.admins,
             "disabled": accounts.disabled,
             "never_signed_in": accounts.never_signed_in,
+            "stale_admins": stale_admins,
         },
+        "blocked_types": blocked,
         "requests_open": accounts.open_requests,
         "sites": {
             "active": count("active"),
