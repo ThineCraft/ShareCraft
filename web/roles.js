@@ -17,6 +17,7 @@ import {
   organisationChrome,
 } from './common.js';
 import { listFilter, mountAdminShell } from './admin-shell.js';
+import { PERM_HELP, roleMatrix } from './roles-matrix.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -74,6 +75,30 @@ async function showRoles() {
   const result = await api('GET', '/roles');
   if (!result.ok) return note(messageFor(result.error), true);
   filter.set(result.data.map((role) => ({ row: role, element: roleRow(role) })));
+  drawMatrix(result.data);
+}
+
+/** The roles against the permissions, as a table; a custom role's name leads to its editor. */
+function drawMatrix(roles) {
+  const head = h('tr', {}, h('th', { scope: 'col' }, 'Role'), ...PERMS.map((perm) => h('th', { scope: 'col', class: 'matrix-perm' },
+    h('span', { class: 'matrix-perm-name' }, permLabel(perm)), h('span', { class: 'matrix-perm-help' }, PERM_HELP[perm]))));
+  const rows = roleMatrix(roles, PERMS).map((row) => {
+    let name = row.name;
+    if (!row.builtin) {
+      name = h('button', { type: 'button', class: 'linklike' }, row.name);
+      name.addEventListener('click', () => {
+        const field = $(`name-${row.id}`);
+        if (!field) return;
+        field.scrollIntoView({ block: 'center' });
+        field.focus();
+      });
+    }
+    return h('tr', {}, h('th', { scope: 'row' }, name, ' ', h('small', { class: 'mark' }, row.builtin ? 'Built in' : 'Custom')),
+      ...row.held.map((held, index) => h('td', { class: held ? 'matrix-yes' : 'matrix-no' },
+        h('span', { 'aria-hidden': 'true' }, held ? '✓' : '–'),
+        h('span', { class: 'visually-hidden' }, `${held ? 'can' : 'cannot'} ${permLabel(PERMS[index])}`))));
+  });
+  $('matrix').replaceChildren(h('table', { class: 'role-matrix' }, h('caption', { class: 'visually-hidden' }, 'Permissions of each role'), h('thead', {}, head), h('tbody', {}, ...rows)));
 }
 
 function roleRow(role) {

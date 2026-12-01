@@ -2366,3 +2366,19 @@ td.heat{display:table-cell}
 .import-rows tbody tr:nth-child(even){background:var(--band)}
 .import-rows tr.skip td{color:var(--muted)}
 .import-rows tr.skip td:last-child{color:var(--warn-ink)}
+/* Roles at a glance (admin iteration 17): every role against every permission */
+.matrix-panel{margin:var(--space-2) 0 var(--space-5)}
+.role-matrix .linklike{min-height:0;padding:0;border:0;background:none;color:var(--accent-ink);font:inherit;font-weight:600;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+.role-matrix{width:100%;border-collapse:separate;border-spacing:0;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper);font-size:var(--text-sm);box-shadow:var(--shadow-1);overflow:hidden}
+.role-matrix th,.role-matrix td{padding:var(--space-2);border-bottom:1px solid var(--line);text-align:center;vertical-align:middle}
+.role-matrix tbody tr:last-child>*{border-bottom:0}
+.role-matrix tbody tr:nth-child(even){background:var(--band)}
+.role-matrix th[scope=row],.role-matrix thead th:first-child{text-align:start;white-space:nowrap}
+.role-matrix th[scope=row] .mark{margin-inline-start:var(--space-1)}
+.matrix-perm{width:13%}
+.matrix-perm-name{display:block;font-weight:600;text-transform:capitalize}
+.matrix-perm-help{display:block;color:var(--muted);font-size:var(--text-xs);font-weight:400}
+.matrix-yes{color:var(--ok);font-weight:700;font-size:var(--text-md)}
+.matrix-no{color:var(--muted)}
+.role-matrix tbody tr:hover{background:var(--soft)}
+@media (forced-colors:active){.matrix-yes{color:CanvasText}}
