@@ -208,20 +208,22 @@ async fn changed_is_sent_at_most_once_a_second() {
     let mut stream = Stream::open(&server, Some(&viewer), library).await;
     wait_for_watchers(&server, library, 1, Duration::from_secs(2)).await;
     let hub = server.app_state().await.library_events().clone();
-    let start = Instant::now();
-    for _ in 0..5 {
+    // The arrival times are measured, so no window races the one-second deadline.
+    hub.notify(library, LibraryEvent::Changed);
+    let first = stream.event(Duration::from_secs(2)).await;
+    let first_at = Instant::now();
+    assert_eq!(first, Frame::Text(changed_text(library)));
+    for _ in 0..4 {
         hub.notify(library, LibraryEvent::Changed);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let (first, closed) = stream.events_for(Duration::from_millis(900)).await;
-    assert!(!closed);
-    assert_eq!(first, vec![changed_text(library)]);
-    let second = stream.event(Duration::from_millis(1500)).await;
+    let second = stream.event(Duration::from_millis(2500)).await;
+    let gap = first_at.elapsed();
     assert_eq!(second, Frame::Text(changed_text(library)));
+    // Five notifies made exactly two events: had they come together the gap would be near 0.
     assert!(
-        start.elapsed() >= Duration::from_millis(1000),
-        "the second changed came after {:?}",
-        start.elapsed()
+        gap >= Duration::from_millis(900),
+        "the second changed came {gap:?} after the first"
     );
     // Nothing more was owed.
     let (rest, _) = stream.events_for(Duration::from_millis(1200)).await;

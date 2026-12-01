@@ -148,11 +148,13 @@ fn event_stream(open: Open) -> impl Stream<Item = Result<Event, Infallible>> {
             let Some((event, is_changed)) = event else {
                 continue;
             };
+            // Spacing counts from before the check: one second, not one plus the check.
+            let decided = Instant::now();
             if !open.allowed().await {
                 return None;
             }
             if is_changed {
-                open.last_changed = Some(Instant::now());
+                open.last_changed = Some(decided);
                 open.pending_since = None;
             }
             open.next_keepalive = Instant::now() + open.keepalive;
