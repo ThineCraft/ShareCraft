@@ -109,11 +109,75 @@ export function eventSentence(event) {
       return `${actor} deleted quarantined content`;
     case 'content.scanned':
       return `The scanner checked a file: ${detail.result ?? detail.state ?? 'done'}`;
-    default: {
+    case 'source.connected':
+      return `${actor} connected ${node || 'a library'} to ${STORAGE_WORDS[detail.kind] ?? (detail.repository ? `GitHub (${detail.repository})` : 'outside storage')}`;
+    case 'source.changed':
+      return `${actor} changed the connection of ${node || 'a library'}${Array.isArray(detail.fields) && detail.fields.length ? ` (${detail.fields.map((f) => String(f).replace(/_/g, ' ')).join(', ')})` : ''}`;
+    case 'source.disconnected':
+      return `${actor} disconnected ${node || 'a library'} from its storage`;
+    case 'source.synced':
+      return `${node || 'A library'} was brought in step with its storage: ${syncCounts(detail)}`;
+    case 'source.failed':
+      return `A sync of ${node || 'a library'} failed${detail.reason ? `: ${String(detail.reason).replace(/\.$/, '')}` : ''}`;
+    case 'source.content_changed':
+      return `A file of ${node || 'a library'} changed in its storage${detail.path ? `: ${detail.path}` : ''}`;
+    case 'source.escape_refused':
+      return `ShareCraft would not follow a link out of the folder of ${node || 'a library'}${detail.path ? ` (${detail.path})` : ''}`;
+    case 'source.probe_left':
+      return `A test file${detail.name ? ` (${detail.name})` : ''} could not be removed from the storage of ${node || 'a library'}`;
+    case 'source.moved':
+      return `${actor} moved ${detail.objects ? `${detail.objects} ${detail.objects === 1 ? 'object' : 'objects'}` : 'items'} in the storage of ${node || 'a library'}`;
+    case 'source.held':
+      return `${actor} put an item of ${node || 'a library'} in the recycle bin; its storage copy is kept until the bin is emptied`;
+    case 'source.unheld':
+      return `${actor} restored an item of ${node || 'a library'} to its storage`;
+    case 'source.write_discarded':
+      return `${actor} discarded ${Number(detail.count) > 1 ? `${detail.count} changes` : 'a change'} waiting to be written to ${node || 'a library'}`;
+    case 'sharepoint.away':
+      return `ShareCraft could not write to SharePoint for ${node || 'a library'}: ${AWAY_WORDS[detail.reason] ?? 'SharePoint refused'}`;
+    case 'sharepoint.back':
+      return `ShareCraft can write to SharePoint for ${node || 'a library'} again`;
+    case 'sharepoint.write_failed':
+      return `A change to ${node || 'a library'} could not be written to SharePoint`;
+    case 'sharepoint.covered':
+      return `ShareCraft kept the SharePoint copy of a file in ${node || 'a library'} before replacing it`;
+    case 'sharepoint.restricted':
+      return `An item of ${node || 'a library'} has SharePoint permissions of its own, so it is not shown`;
+    case 'sharepoint.recreated':
+      return `ShareCraft made an item of ${node || 'a library'} again in SharePoint`;
+    case 'sharepoint.renamed_numbered':
+      return `A file saved to ${node || 'a library'} took a numbered name in SharePoint, as its name was taken`;
+    case 'sharepoint.version_restored':
+      return `${actor} restored an earlier SharePoint version in ${node || 'a library'}`;    default: {
       const words = String(event.kind ?? '').replace(/[._]/g, ' ').trim();
       return `${actor}: ${words}${node ? ` (${node})` : ''}`;
     }
   }
+}
+
+/** The kinds of outside storage a library connects to, in words. */
+const STORAGE_WORDS = { share: 'a file share', s3: 'S3 storage', sharepoint: 'SharePoint', github: 'GitHub' };
+
+/** Why SharePoint stopped taking changes (sharepoint.away), in words. */
+const AWAY_WORDS = {
+  unreachable: 'SharePoint could not be reached',
+  throttled: 'SharePoint asked it to slow down',
+  sign_in: 'its sign-in to Microsoft 365 no longer works',
+  forbidden: 'it is not allowed to write there',
+  check_out: 'the library makes people check files out',
+  approval: 'the library needs changes approved',
+  minor_versions: 'the library keeps draft versions',
+  required_columns: 'the library has required columns',
+};
+
+/** What a sync brought in, in words: "2 added, 1 changed" or "nothing changed". */
+export function syncCounts(detail) {
+  const d = detail ?? {};
+  const parts = [['added', 'added'], ['changed', 'changed'], ['removed', 'removed'], ['moved', 'moved']]
+    .filter(([key]) => Number(d[key]) > 0)
+    .map(([key, word]) => `${d[key]} ${word}`);
+  if (Number(d.hidden) > 0) parts.push(`${d.hidden} left out`);
+  return parts.length ? parts.join(', ') : 'nothing changed';
 }
 
 const SETTING_NAMES = {
@@ -136,6 +200,8 @@ export function settingName(key) {
 export function eventTone(kind) {
   if (kind === 'sign_in.locked' || kind === 'content.deleted' || kind === 'site.purged') return 'stop';
   if (kind === 'sign_in.failed' || kind === 'user.disabled' || kind === 'user.admin_revoked') return 'warn';
+  if (kind === 'source.failed' || kind === 'sharepoint.write_failed' || kind === 'source.probe_left') return 'stop';
+  if (kind === 'sharepoint.away' || kind === 'source.escape_refused' || kind === 'source.write_discarded') return 'warn';
   return '';
 }
 

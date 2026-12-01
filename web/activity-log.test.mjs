@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ACTIVITY_FILTERS, eventFacts, eventSentence, eventsCsv, eventsQuery, eventTone, filterOf, fieldLabel, fieldValue, groupByDay, settingName } from './activity-log-text.js';
+import { ACTIVITY_FILTERS, eventFacts, eventSentence, eventsCsv, eventsQuery, eventTone, filterOf, fieldLabel, fieldValue, groupByDay, settingName, syncCounts } from './activity-log-text.js';
 
 const ann = { id: 'a', name: 'Ann' };
 const bob = { id: 'b', name: 'Bob' };
@@ -73,4 +73,21 @@ test('eventFacts lists when, each detail field in words, the item and the event'
   assert.equal(fieldLabel('sign_in.locked'), 'Sign in locked');
   assert.equal(fieldValue([]), 'none');
   assert.equal(fieldValue(0), '0');
+});
+
+test('connected-storage events read as sentences, with tones for trouble', () => {
+  const lib = { id: 'l', name: 'Handbook', kind: 'library' };
+  const say = (kind, detail = {}, actor = ann) => eventSentence({ kind, actor, node: lib, detail });
+  assert.equal(say('source.connected', { kind: 'share' }), 'Ann connected “Handbook” to a file share');
+  assert.equal(say('source.connected', { repository: 'octo/docs' }), 'Ann connected “Handbook” to GitHub (octo/docs)');
+  assert.equal(say('source.changed', { fields: ['poll_seconds'] }), 'Ann changed the connection of “Handbook” (poll seconds)');
+  assert.equal(say('source.synced', { added: 2, changed: 1, removed: 0 }, null), '“Handbook” was brought in step with its storage: 2 added, 1 changed');
+  assert.equal(say('source.failed', { reason: 'The share could not be reached, so nothing was changed.' }, null), 'A sync of “Handbook” failed: The share could not be reached, so nothing was changed');
+  assert.equal(say('sharepoint.away', { reason: 'sign_in' }, null), 'ShareCraft could not write to SharePoint for “Handbook”: its sign-in to Microsoft 365 no longer works');
+  assert.equal(say('source.write_discarded', { count: 3 }), 'Ann discarded 3 changes waiting to be written to “Handbook”');
+  assert.equal(syncCounts({}), 'nothing changed');
+  assert.equal(syncCounts({ hidden: 2, moved: 1 }), '1 moved, 2 left out');
+  assert.equal(eventTone('source.failed'), 'stop');
+  assert.equal(eventTone('sharepoint.away'), 'warn');
+  assert.equal(eventTone('source.synced'), '');
 });
