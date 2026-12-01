@@ -8,6 +8,7 @@ import { existingSidebar, sidebar } from './workspace.js';
 import { prefetchCache, prefetchKey, setupPrefetch } from './prefetch.js';
 import { connection } from './connection.js';
 import { rememberChrome } from './skeleton.js';
+import './flee.js';
 import { showBleed } from './bleed.js';
 import { applyHeroFrame, showHero } from './hero.js';
 

@@ -69,6 +69,13 @@ export const APPEARANCE_CHOICES = Object.freeze([
   { value: 'dark', label: 'Dark' },
 ]);
 
+/** The motion choices in the menu, in order (flee.js draws them). */
+export const MOTION_CHOICES = Object.freeze([
+  { value: 'lively', label: 'Lively' },
+  { value: 'calm', label: 'Calm' },
+  { value: 'off', label: 'Off' },
+]);
+
 // ---- wiring (needs a page) ----
 
 const SVG = 'http://www.w3.org/2000/svg';
@@ -167,10 +174,20 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     });
     return el('li', { role: 'none' }, radio);
   });
+  const motions = MOTION_CHOICES.map(({ value, label }) => {
+    const radio = el('button', { type: 'button', role: 'menuitemradio', 'aria-checked': 'false', 'data-motion': value }, el('span', { class: 'radio-dot', 'aria-hidden': 'true' }), label);
+    radio.addEventListener('click', () => {
+      globalThis.sharecraftMotion?.set?.(value);
+      markChecked();
+    });
+    return el('li', { role: 'none' }, radio);
+  });
   const markChecked = () => {
     const now = appearanceNow();
+    const motion = globalThis.sharecraftMotion?.get?.() ?? 'lively';
     for (const radio of menu.querySelectorAll('[role=menuitemradio]')) {
-      radio.setAttribute('aria-checked', String(radio.dataset.appearance === now));
+      const checked = radio.dataset.appearance ? radio.dataset.appearance === now : radio.dataset.motion === motion;
+      radio.setAttribute('aria-checked', String(checked));
     }
   };
   // The Keyboard shortcuts sheet (shortcuts.js), also opened with "?" and from the palette.
@@ -189,6 +206,8 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     brandItem,
     el('li', { role: 'none', class: 'menu-label', id: 'appearance-label', 'aria-hidden': 'true' }, 'Appearance'),
     el('li', { role: 'none' }, el('ul', { role: 'group', class: 'menu-group', 'aria-label': 'Appearance' }, ...radios)),
+    el('li', { role: 'none', class: 'menu-label', id: 'motion-label', 'aria-hidden': 'true' }, 'Motion'),
+    el('li', { role: 'none' }, el('ul', { role: 'group', class: 'menu-group', 'aria-label': 'Motion' }, ...motions)),
     separator(),
     el('li', { role: 'none' }, keysItem),
     el('li', { role: 'none' }, signOutItem),

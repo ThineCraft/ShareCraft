@@ -80,6 +80,59 @@
     });
   }
 
+  // Motion (flee.js): Lively, Calm or Off, kept like the appearance; with no choice, Lively unless
+  // the device asks for reduced motion. Shown on <html data-motion>.
+  var MOTION_KEY = 'sharecraft-motion';
+  var MOTIONS = ['lively', 'calm', 'off'];
+  var reducedMedia = null;
+  try {
+    reducedMedia = globalThis.matchMedia('(prefers-reduced-motion: reduce)');
+  } catch (e) {
+    reducedMedia = null;
+  }
+
+  function readMotion() {
+    try {
+      var stored = globalThis.localStorage.getItem(MOTION_KEY);
+      return MOTIONS.indexOf(stored) >= 0 ? stored : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function motionNow() {
+    var stored = readMotion();
+    if (stored) return stored;
+    return reducedMedia && reducedMedia.matches ? 'off' : 'lively';
+  }
+
+  function applyMotion() {
+    var root = globalThis.document && globalThis.document.documentElement;
+    var motion = motionNow();
+    if (root) root.setAttribute('data-motion', motion);
+    return motion;
+  }
+
+  function setMotion(choice) {
+    try {
+      if (MOTIONS.indexOf(choice) >= 0) globalThis.localStorage.setItem(MOTION_KEY, choice);
+      else globalThis.localStorage.removeItem(MOTION_KEY);
+    } catch (e) {
+      // not kept: it still applies to this page
+    }
+    return applyMotion();
+  }
+
+  applyMotion();
+  if (reducedMedia && reducedMedia.addEventListener) reducedMedia.addEventListener('change', applyMotion);
+  if (globalThis.addEventListener) {
+    globalThis.addEventListener('storage', function (event) {
+      if (event.key === MOTION_KEY || event.key === null) applyMotion();
+    });
+  }
+
+  globalThis.sharecraftMotion = { KEY: MOTION_KEY, CHOICES: MOTIONS.slice(), get: motionNow, set: setMotion };
+
   globalThis.sharecraftAppearance = {
     KEY: KEY,
     CHOICES: CHOICES.slice(),

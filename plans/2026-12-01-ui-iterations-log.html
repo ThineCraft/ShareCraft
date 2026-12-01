@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The rest of the UI: 25 iterations, running log</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f5f7f8,#141c20);--paper:light-dark(#fff,#202a2e);--band:light-dark(#eef2f6,#26333a);--text:light-dark(#233239,#e7edf0);--muted:light-dark(#5d6d75,#afbdc4);--line:light-dark(#dfe6e9,#39474e);--accent:light-dark(#3156c9,#9db4ff)}
+body{margin:0;padding:32px 20px 48px;background:var(--bg);color:var(--text);font:15px/1.5 ui-sans-serif,system-ui,'Segoe UI',sans-serif}
+main{max-width:1100px;margin:0 auto}
+h1{margin:0 0 4px;font-size:26px}
+p.lead{color:var(--muted);margin:0 0 24px}
+table{width:100%;border-collapse:collapse;background:var(--paper);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+th{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+tbody tr:nth-child(even){background:var(--band)}
+td:first-child{font-weight:700;color:var(--accent);white-space:nowrap}
+td code{font-size:13px}
+</style>
+</head>
+<body>
+<main>
+<h1>The rest of the UI: 25 iterations</h1>
+<p class="lead">Branch <code>ui-iterations</code> (from main 0e17e14). Everything outside the Admin centre, with one theme running through it: views that change like a game, where what you click stays lit while the rest scatters, then the new options arrive. Each iteration is implemented, tested, checked in the browser and committed. Not merged, pushed or deployed.</p>
+<table>
+<thead><tr><th scope="col">#</th><th scope="col">Change</th><th scope="col">Why</th><th scope="col">Checked</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><strong>Scatter and arrive</strong> (new <code>web/flee.js</code>, on every page through <code>common.js</code>): a click on a card, row or link lights it up and keeps it still while everything else flees straight away from it, the nearest first, rippling outwards. Then the new page comes in (rising crossfade) and its cards and rows arrive one after another, 30 ms apart. A folder change inside the library scatters, swaps and brings back the parts that stay (<code>softly</code> in <code>skeleton.js</code>). New <strong>Motion</strong> choice in the account menu (Lively, Calm, Off) beside Appearance, kept per browser by <code>appearance.js</code>; reduced-motion devices start on Off.</td><td>The owner wants views that change like a game, so that people stay interested long enough to learn them. Pages used to cut or crossfade with nothing to follow.</td><td>4 new tests (motion choice, flee direction and delay, arrival spacing, which clicks scatter); 833 web tests pass. In the preview, clicking Marketing hub lit its card, and the cards beside it fled left, right and down (40 px, 27–32 ms apart) before the site page came in.</td></tr>
+</tbody>
+</table>
+</main>
+</body>
+</html>
