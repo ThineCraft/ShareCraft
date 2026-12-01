@@ -7,6 +7,7 @@ import {
   countText,
   filterRows,
   filterStatus,
+  navBadges,
   passwordCheck,
   peopleSummary,
 } from './admin-shell.js';
@@ -134,4 +135,13 @@ test('the People page adds people through a dialog with a password toggle', () =
   assert.match(html, /<dialog id="add-dialog" aria-labelledby="add-title">/);
   assert.match(html, /id="password-toggle"[^>]*aria-pressed="false"/);
   assert.match(html, /aria-describedby="password-hint"/);
+});
+
+test('navBadges: attention for Overview, held files, waiting requests; none when calm', () => {
+  assert.deepEqual(navBadges({ quarantine: 0, requests_open: 0 }, []), {});
+  const badges = navBadges({ quarantine: 2, requests_open: 1 }, [{ tone: 'info' }, { tone: 'warn' }, { tone: 'stop' }]);
+  assert.deepEqual(badges.overview, { count: 2, tone: 'stop', label: '2 things need attention' });
+  assert.deepEqual(badges.quarantine, { count: 2, tone: 'stop', label: '2 files held' });
+  assert.deepEqual(badges.requests, { count: 1, tone: 'warn', label: '1 request waiting' });
+  assert.equal(navBadges({}, [{ tone: 'warn' }]).overview.tone, 'warn');
 });

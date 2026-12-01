@@ -6,7 +6,7 @@
 import { api, confirmDialog, h, messageFor, organisationChrome, requireMe, seg, setupTopbar, showMessage } from './common.js';
 import { avatarColour, initials } from './account.js';
 import { setupMenu } from './menu.js';
-import { listFilter, mountAdminShell, passwordCheck, peopleSummary } from './admin-shell.js';
+import { listFilter, mountAdminShell, passwordCheck, peopleSummary, refreshBadges } from './admin-shell.js';
 import { openPersonSheet } from './person-sheet.js';
 import { lastSeenText, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
 import { showToast } from './toast.js';
@@ -64,7 +64,8 @@ if (!me.is_admin) {
 }
 settleAll(); // what could not be drawn is put back as it was (skeleton.js)
 
-async function showUsers() {
+async function showUsers({ changed = false } = {}) {
+  if (changed) refreshBadges(); // the Overview's counts (one administrator, never signed in) may have moved
   const result = await api('GET', '/admin/users');
   if (!result.ok) {
     showMessage(error, messageFor(result.error));
@@ -197,7 +198,7 @@ async function change(person, action, { undoing = false } = {}) {
     showToast(`Could not ${action} ${name}. ${messageFor(result.error)}`, { kind: 'error' });
     return;
   }
-  await showUsers();
+  await showUsers({ changed: true });
   const done = action === 'enable' ? `Enabled ${name}` : `Disabled ${name}. They are signed out everywhere.`;
   const back = action === 'enable' ? 'disable' : 'enable';
   showToast(done, undoing ? {} : { action: { label: 'Undo', run: () => change({ ...person, disabled: action === 'disable' }, back, { undoing: true }) } });
@@ -228,7 +229,7 @@ async function setAdmin(person, isAdmin, { undoing = false } = {}) {
     location.href = '/';
     return;
   }
-  await showUsers();
+  await showUsers({ changed: true });
   const done = isAdmin ? `${name} is now an administrator` : `${name} is no longer an administrator`;
   showToast(done, undoing ? {} : { action: { label: 'Undo', run: () => setAdmin({ ...person, is_admin: isAdmin }, !isAdmin, { undoing: true }) } });
 }
@@ -309,6 +310,6 @@ $('add').addEventListener('submit', async (event) => {
   }
   passwordInput.value = '';
   dialog.close();
-  await showUsers();
+  await showUsers({ changed: true });
   showToast(`Added ${name}`);
 });

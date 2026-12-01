@@ -174,7 +174,12 @@ export async function mountAdminShell({ me, current, brandManager } = {}) {
     renderNav(nav, shown, current);
     return shown;
   };
-  if (me?.is_admin) return draw({ is_admin: true, brand_manager: true });
+  if (me?.is_admin) {
+    const shown = draw({ is_admin: true, brand_manager: true });
+    // The Overview fetches the figures itself and hands them over (updateBadges).
+    if (current !== 'overview') showBadges(nav);
+    return shown;
+  }
   let shown = draw({ is_admin: false, brand_manager: false });
   let manages = brandManager;
   if (manages === undefined) manages = api('GET', '/brand').then((result) => Boolean(result.ok && result.data?.can_manage));
@@ -186,11 +191,85 @@ export async function mountAdminShell({ me, current, brandManager } = {}) {
   return shown;
 }
 
+/**
+ * The counts shown beside sections in the nav, from the overview's figures and its attention
+ * items: { overview, quarantine, requests }, each { count, tone, label } or absent for none.
+ */
+export function navBadges(overview, attention = []) {
+  const badges = {};
+  const urgent = attention.filter((item) => item.tone !== 'info');
+  if (urgent.length > 0) {
+    badges.overview = { count: urgent.length, tone: urgent.some((item) => item.tone === 'stop') ? 'stop' : 'warn', label: countText(urgent.length, ['thing needs', 'things need']) + ' attention' };
+  }
+  const held = Number(overview?.quarantine) || 0;
+  if (held > 0) badges.quarantine = { count: held, tone: 'stop', label: countText(held, ['file', 'files']) + ' held' };
+  const waiting = Number(overview?.requests_open) || 0;
+  if (waiting > 0) badges.requests = { count: waiting, tone: 'warn', label: countText(waiting, ['request', 'requests']) + ' waiting' };
+  return badges;
+}
+
+/** How long the nav's counts are kept before they are asked for again. */
+const BADGE_SECONDS = 60;
+const BADGE_KEY = 'sharecraft.admin.overview';
+
+/** Keeps the overview's figures for the nav's counts (the Overview page has just fetched them). */
+export function rememberOverview(data) {
+  try {
+    sessionStorage.setItem(BADGE_KEY, JSON.stringify({ at: Date.now(), data }));
+  } catch {
+    // storage may be off; the nav then asks the server itself
+  }
+}
+
+/** Shows the nav's counts from data, the overview's figures just fetched, and keeps them. */
+export async function updateBadges(data) {
+  rememberOverview(data);
+  const nav = document.getElementById('admin-nav');
+  if (nav) await showBadges(nav);
+}
+
+/** Asks the server for the nav's counts again, after a change that may alter them. */
+export async function refreshBadges() {
+  try {
+    sessionStorage.removeItem(BADGE_KEY);
+  } catch {
+    // nothing kept
+  }
+  const nav = document.getElementById('admin-nav');
+  if (nav) await showBadges(nav);
+}
+
+async function showBadges(nav) {
+  let data = null;
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(BADGE_KEY) ?? 'null');
+    if (kept && Date.now() - kept.at < BADGE_SECONDS * 1000) data = kept.data;
+  } catch {
+    // ignore unreadable storage
+  }
+  if (!data) {
+    const result = await api('GET', '/admin/overview');
+    if (!result.ok) return;
+    data = result.data;
+    rememberOverview(data);
+  }
+  const { attentionItems } = await import('./admin-insights.js');
+  const badges = navBadges(data, attentionItems(data));
+  for (const link of nav.querySelectorAll('.admin-link[data-section]')) {
+    link.querySelector('.admin-badge')?.remove();
+    const badge = badges[link.dataset.section];
+    if (!badge) continue;
+    link.append(h('span', { class: `admin-badge ${badge.tone}`, title: badge.label },
+      h('span', { 'aria-hidden': 'true' }, String(badge.count > 99 ? '99+' : badge.count)),
+      h('span', { class: 'visually-hidden' }, `, ${badge.label}`)));
+  }
+}
+
 function renderNav(nav, sections, current) {
   const title = h('p', { id: 'admin-title', class: 'admin-title' }, 'Admin centre');
   nav.setAttribute('aria-labelledby', 'admin-title');
   const link = (section, menu) => {
-    const attributes = { href: section.href, class: 'admin-link' };
+    const attributes = { href: section.href, class: 'admin-link', 'data-section': section.key };
     if (menu) attributes.role = 'menuitem';
     if (section.key === current) attributes['aria-current'] = 'page';
     return h('a', attributes, sectionIcon(section.key), h('span', { class: 'admin-label' }, section.label));

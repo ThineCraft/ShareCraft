@@ -3,7 +3,7 @@
 // sites. Everything comes from one request, GET /api/admin/overview.
 
 import { api, formatSize, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
-import { countText, mountAdminShell } from './admin-shell.js';
+import { countText, mountAdminShell, updateBadges } from './admin-shell.js';
 import { attentionItems, barGeometry, dayLabel, greeting } from './admin-insights.js';
 
 const $ = (id) => document.getElementById(id);
@@ -26,6 +26,7 @@ if (!me.is_admin) {
   } else {
     draw(result.data);
     $('content').hidden = false;
+    updateBadges(result.data);
   }
 }
 
