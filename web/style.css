@@ -2282,3 +2282,15 @@ dialog.side-sheet[open]{animation:sheet-in var(--dur) var(--ease)}
 .check-ok .check-text strong{font-weight:600}
 .check-fix{flex:none;font-weight:600}
 @media (forced-colors:active){.ring-fill{stroke:Highlight}.check-mark{border:1px solid CanvasText}}
+/* Activity log live mode (admin iteration 11): a pulsing dot on the Live button while it is on,
+   and new events that slide in at the top with a brief tint */
+.live-toggle{gap:var(--space-2)}
+.live-dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.live-toggle[aria-pressed=true]{border-color:var(--ok);color:var(--ok)}
+.live-toggle[aria-pressed=true] .live-dot{background:var(--ok);animation:live-pulse 1.6s var(--ease) infinite}
+@keyframes live-pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 50%,transparent)}50%{box-shadow:0 0 0 5px transparent}}
+.live-status:empty{display:none}
+.activity-row.fresh{animation:fresh-in 1.8s var(--ease)}
+@keyframes fresh-in{0%{transform:translateY(-6px);opacity:0;background-color:color-mix(in srgb,var(--ok) 22%,var(--paper))}20%{transform:none;opacity:1}100%{background-color:transparent}}
+@media (prefers-reduced-motion:reduce){.live-toggle[aria-pressed=true] .live-dot,.activity-row.fresh{animation:none}.activity-row.fresh{box-shadow:inset 3px 0 0 var(--ok)}}
+@media (forced-colors:active){.live-dot{background:CanvasText}.activity-row.fresh{outline:2px solid Highlight;outline-offset:-2px}}

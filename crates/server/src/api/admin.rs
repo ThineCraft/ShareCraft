@@ -309,6 +309,8 @@ pub(crate) struct EventsQuery {
     person: Option<String>,
     /// The `next` of the previous page.
     before: Option<i64>,
+    /// Only events newer than this id: live mode's "what came since".
+    after: Option<i64>,
     /// Only events from the last this many days (1 to 3650).
     days: Option<i64>,
     /// 1 to 200; 50 when absent.
@@ -340,7 +342,7 @@ fn party(party: Option<(UserId, String)>) -> Value {
     )
 }
 
-/// `GET /api/admin/events?kinds=&person=&before=&days=&limit=`: a page of the event log for the
+/// `GET /api/admin/events?kinds=&person=&before=&after=&days=&limit=`: a page of the event log for the
 /// activity log, newest first: `{events, next}`, each event `{id, at, kind, actor, subject,
 /// node, detail}` (`actor` and `subject` as `{id, name}`, `node` as `{id, name, kind}`, any of
 /// them `null`). `next` is the `before` of the following page, `null` after the last.
@@ -362,6 +364,7 @@ pub(crate) async fn events(
     if !(1..=records::EVENT_PAGE_MAX).contains(&limit)
         || !days_ok
         || query.before.is_some_and(|b| b < 1)
+        || query.after.is_some_and(|a| a < 0)
     {
         return Err(ApiError::InvalidRequest);
     }
@@ -374,6 +377,7 @@ pub(crate) async fn events(
             kinds,
             person,
             before: query.before,
+            after: query.after,
             since,
             limit: limit + 1,
         })

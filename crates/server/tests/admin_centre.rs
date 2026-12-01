@@ -448,3 +448,41 @@ async fn an_administrator_sets_a_new_password_and_signs_people_out() {
     );
     assert!(!text.contains("a brand new password"));
 }
+
+#[tokio::test]
+async fn live_mode_asks_only_for_what_came_since() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let (_, page) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/events?limit=1",
+        None,
+    )
+    .await;
+    let newest = page["events"][0]["id"].as_i64().unwrap();
+    let since = format!("/api/admin/events?after={newest}");
+    let (status, nothing) = call(&server, Some(&root), Method::GET, &since, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(nothing["events"], json!([]));
+    let bob = server.user("bob").await;
+    let (_, news) = call(&server, Some(&root), Method::GET, &since, None).await;
+    let events = news["events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|e| e["id"].as_i64().unwrap() > newest));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["subject"]["id"] == bob.id.0.to_string())
+    );
+    let (status, _) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/events?after=-1",
+        None,
+    )
+    .await;
+    assert!(status.is_client_error());
+}

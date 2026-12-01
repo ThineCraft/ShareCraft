@@ -182,13 +182,14 @@ export function groupByDay(events, now = new Date(), language = undefined) {
 }
 
 /** The query string the page asks the server with, from its own state. */
-export function eventsQuery({ filter, person, days, before, limit = 50 }) {
+export function eventsQuery({ filter, person, days, before, after, limit = 50 }) {
   const params = new URLSearchParams();
   const kinds = filterOf(filter).kinds;
   if (kinds.length > 0) params.set('kinds', kinds.join(','));
   if (person) params.set('person', person);
   if (days) params.set('days', String(days));
   if (before) params.set('before', String(before));
+  if (after) params.set('after', String(after));
   params.set('limit', String(limit));
   return params.toString();
 }

@@ -1,14 +1,18 @@
 // The Activity log, for administrators: the event log as plain sentences, grouped by day, with
 // filters for what happened (chips), who it involved and when. The filters live in the address,
 // so a filtered view can be bookmarked or linked to (the Overview links to ?filter=sign_in).
-// Older events load a page at a time; what is loaded can be downloaded as CSV.
+// Older events load a page at a time; what is loaded can be downloaded as CSV. Live mode asks for
+// newer events every few seconds while the tab is visible and slides them in at the top.
 
 import { api, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, mountAdminShell } from './admin-shell.js';
 import { ACTIVITY_FILTERS, eventSentence, eventsCsv, eventTone, eventsQuery, filterOf, groupByDay } from './activity-log-text.js';
 
 const $ = (id) => document.getElementById(id);
-const state = { filter: 'all', person: '', days: '30', next: null, events: [] };
+const state = { filter: 'all', person: '', days: '30', next: null, events: [], fresh: new Set() };
+/** Live mode: how often it asks, and its timer while on. */
+const LIVE_SECONDS = 8;
+const live = { on: false, timer: null };
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 
 const me = await requireMe();
@@ -29,6 +33,11 @@ if (!me.is_admin) {
   $('days').addEventListener('change', () => change({ days: $('days').value }));
   $('more').addEventListener('click', () => load({ append: true }));
   $('download').addEventListener('click', download);
+  $('live').hidden = false;
+  $('live').addEventListener('click', () => setLive(!live.on));
+  document.addEventListener('visibilitychange', () => {
+    if (live.on && !document.hidden) poll();
+  });
   addEventListener('popstate', () => {
     readAddress();
     drawChips();
@@ -90,6 +99,7 @@ async function load({ append = false } = {}) {
     return;
   }
   state.events = append ? [...state.events, ...result.data.events] : result.data.events;
+  if (!append) state.fresh = new Set();
   state.next = result.data.next;
   draw();
 }
@@ -109,12 +119,40 @@ function draw() {
   $('download').hidden = shown === 0;
 }
 
+/** Turns live mode on or off. */
+function setLive(on) {
+  live.on = on;
+  $('live').setAttribute('aria-pressed', String(on));
+  clearInterval(live.timer);
+  live.timer = on ? setInterval(poll, LIVE_SECONDS * 1000) : null;
+  $('live-status').textContent = on ? `Live: new events appear here as they happen.` : '';
+  if (on) poll();
+}
+
+/** Asks for events newer than the newest shown (hidden tabs wait), and slides them in. */
+async function poll() {
+  if (!live.on || document.hidden) return;
+  const newest = state.events[0]?.id ?? 0;
+  const result = await api('GET', `/admin/events?${eventsQuery({ filter: state.filter, person: state.person, days: state.days, after: newest || null })}`);
+  if (!live.on || !result.ok) return;
+  const known = new Set(state.events.map((event) => event.id));
+  const added = result.data.events.filter((event) => !known.has(event.id));
+  const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' }).format(new Date());
+  $('live-status').textContent = added.length === 0
+    ? `Live: checked at ${time}.`
+    : `Live: ${countText(added.length, ['new event', 'new events'])} at ${time}.`;
+  if (added.length === 0) return;
+  state.fresh = new Set(added.map((event) => event.id));
+  state.events = [...added, ...state.events];
+  draw();
+}
+
 function row(event) {
   const tone = eventTone(event.kind);
   const at = new Date(event.at);
   return h(
     'li',
-    { class: `activity-row${tone ? ` ${tone}` : ''}` },
+    { class: `activity-row${tone ? ` ${tone}` : ''}${state.fresh.has(event.id) ? ' fresh' : ''}` },
     h('time', { datetime: event.at, class: 'activity-time' }, Number.isNaN(at.getTime()) ? '' : timeFormat.format(at)),
     h('span', { class: 'activity-dot', 'aria-hidden': 'true' }),
     h('span', { class: 'activity-text' }, eventSentence(event)),

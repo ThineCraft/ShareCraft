@@ -52,5 +52,6 @@ test('groupByDay: today, yesterday, then dates, keeping the order', () => {
 
 test('eventsQuery: kinds from the filter, only what is set', () => {
   assert.equal(eventsQuery({ filter: 'all' }), 'limit=50');
+  assert.equal(eventsQuery({ filter: 'people', after: 7 }), 'kinds=user.%2Cgroup.&after=7&limit=50');
   assert.equal(eventsQuery({ filter: 'sign_in', person: 'p', days: '7', before: 99 }), 'kinds=session.%2Csign_in.&person=p&days=7&before=99&limit=50');
 });

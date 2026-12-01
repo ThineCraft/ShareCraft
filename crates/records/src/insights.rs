@@ -44,6 +44,8 @@ pub struct EventQuery {
     /// Events this account did or that were done to it.
     pub person: Option<UserId>,
     pub before: Option<i64>,
+    /// Only events newer than this event id (live mode asks for what came since).
+    pub after: Option<i64>,
     /// Events at or after this time.
     pub since: Option<OffsetDateTime>,
     pub limit: i64,
@@ -107,6 +109,7 @@ impl Db {
                and ($2::uuid is null or e.actor = $2 or e.subject = $2) \
                and ($3::bigint is null or e.id < $3) \
                and ($4::timestamptz is null or e.at >= $4) \
+               and ($6::bigint is null or e.id > $6) \
              order by e.id desc limit $5",
         )
         .bind(&patterns)
@@ -114,6 +117,7 @@ impl Db {
         .bind(query.before)
         .bind(query.since)
         .bind(query.limit.clamp(1, EVENT_PAGE_MAX + 1))
+        .bind(query.after)
         .fetch_all(self.pool())
         .await?;
         Ok(rows
