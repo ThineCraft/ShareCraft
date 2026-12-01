@@ -7,6 +7,7 @@ import { api, h, messageFor, organisationChrome, requireMe, seg, setupTopbar, sh
 import { avatarColour, initials } from './account.js';
 import { setupMenu } from './menu.js';
 import { listFilter, mountAdminShell, passwordCheck, peopleSummary } from './admin-shell.js';
+import { openPersonSheet } from './person-sheet.js';
 import { lastSeenText, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
 import { showToast } from './toast.js';
 import { settleAll } from './skeleton.js';
@@ -142,7 +143,7 @@ function personRow(person) {
     h(
       'span',
       { class: 'grow person-text' },
-      h('span', { class: 'person-name' }, name),
+      personOpener(person, name),
       h('small', { class: 'person-email' }, person.email),
       h('small', { class: person.last_sign_in ? 'person-seen' : 'person-seen never', title: joinedTitle(person) }, lastSeenText(person)),
     ),
@@ -155,6 +156,25 @@ function personRow(person) {
     ),
     h('span', { class: 'menu-wrap' }, button, menu),
   );
+}
+
+/** The person's name as a button that opens their sheet. */
+function personOpener(person, name) {
+  const open = h('button', { type: 'button', class: 'person-name person-open', 'aria-haspopup': 'dialog' }, name);
+  open.addEventListener('click', () => openSheet(person));
+  return open;
+}
+
+/** What can be done to `person`, for their sheet. */
+function sheetActions(person) {
+  return [
+    { label: person.disabled ? 'Enable' : 'Disable', danger: !person.disabled, run: () => change(person, person.disabled ? 'enable' : 'disable') },
+    { label: 'Copy email address', run: () => copyEmail(person) },
+  ];
+}
+
+function openSheet(person) {
+  openPersonSheet({ person, avatar: avatarOf(person), actions: sheetActions(person), me });
 }
 
 /** "Joined 3 Mar 2026", for the hover text of the last-seen line. */

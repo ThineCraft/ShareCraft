@@ -2219,4 +2219,28 @@ tr.flash>*{animation:row-flash 1.2s var(--ease)}
 .chip-toggle[aria-pressed=true] .chip-count{background:color-mix(in srgb,var(--accent) 22%,transparent)}
 .people-sort{margin:0}
 .person-seen{color:var(--muted);font-size:var(--text-xs)}
-.person-seen.never{color:var(--warn-ink)}
+.person-seen.never{color:var(--warn-ink)}/* A side sheet (admin iteration 4): a dialog that slides in from the inline end, full height, for a
+   person's details and recent activity on the People page */
+dialog.side-sheet{position:fixed;inset:0 0 0 auto;margin:0;width:min(440px,100vw);max-width:none;height:100dvh;max-height:none;border:0;border-inline-start:1px solid var(--line);border-radius:var(--radius-lg) 0 0 var(--radius-lg);padding:var(--space-5);overflow:auto}
+dialog.side-sheet[open]{animation:sheet-in var(--dur) var(--ease)}
+@keyframes sheet-in{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
+.sheet-head{display:flex;align-items:center;gap:var(--space-3)}
+.sheet-head .avatar{width:48px;height:48px;font-size:var(--text-lg)}
+.sheet-title{flex:1;min-width:0}
+.sheet-title h2{margin:0;font-size:var(--text-xl);overflow-wrap:anywhere}
+.sheet-title p{margin:2px 0 0}
+.sheet-close{flex:none;align-self:flex-start;min-width:var(--control);padding:0}
+.sheet-marks{display:flex;gap:var(--space-2);margin:var(--space-3) 0}
+.sheet-marks:empty{display:none}
+.sheet-actions{flex-wrap:wrap;gap:var(--space-2);margin:var(--space-3) 0 var(--space-4)}
+.side-sheet h3{margin:var(--space-4) 0 var(--space-2);font-size:var(--text-md)}
+.sheet-activity{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:var(--radius-md);overflow:hidden}
+.sheet-activity li{display:flex;justify-content:space-between;gap:var(--space-3);padding:var(--space-2) var(--space-3)}
+.sheet-activity li:nth-child(even){background:var(--band)}
+.sheet-event time{flex:none;font-size:var(--text-xs)}
+.sheet-event.warn{box-shadow:inset 3px 0 0 var(--warn-ink)}
+.sheet-event.stop{box-shadow:inset 3px 0 0 var(--stop-ink)}
+.person-open{align-self:flex-start;justify-content:flex-start;padding:0;border:0;background:none;color:inherit;font:inherit;font-weight:600;text-align:start;cursor:pointer;min-height:0}
+.person-open:hover{color:var(--accent-ink);text-decoration:underline}
+@media (prefers-reduced-motion:reduce){dialog.side-sheet[open]{animation:none}}
+@media (forced-colors:active){dialog.side-sheet{border-inline-start:2px solid CanvasText}}
