@@ -6,7 +6,7 @@
 
 import { api, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, mountAdminShell } from './admin-shell.js';
-import { ACTIVITY_FILTERS, eventFacts, eventSentence, eventsCsv, eventTone, eventsQuery, filterOf, groupByDay } from './activity-log-text.js';
+import { storageLink, ACTIVITY_FILTERS, eventFacts, eventSentence, eventsCsv, eventTone, eventsQuery, filterOf, groupByDay } from './activity-log-text.js';
 import { drawHeatmap } from './sign-in-heatmap.js';
 
 const $ = (id) => document.getElementById(id);
@@ -211,6 +211,8 @@ function eventDetails(event, at) {
     setTimeout(() => { copy.textContent = 'Copy as JSON'; }, 1600);
   });
   actions.append(copy);
+  const storage = storageLink(event);
+  if (storage) actions.prepend(h('a', { class: 'button plain small', href: storage }, 'See the connection'));
   return h('details', { class: 'activity-text activity-more' },
     h('summary', {}, eventSentence(event)),
     h('dl', { class: 'activity-facts' }, ...facts.flatMap((fact) => [h('dt', {}, fact.label), h('dd', {}, fact.value)])),

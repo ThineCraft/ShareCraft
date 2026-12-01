@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ACTIVITY_FILTERS, eventFacts, eventSentence, eventsCsv, eventsQuery, eventTone, filterOf, fieldLabel, fieldValue, groupByDay, settingName, syncCounts } from './activity-log-text.js';
+import { storageLink, ACTIVITY_FILTERS, eventFacts, eventSentence, eventsCsv, eventsQuery, eventTone, filterOf, fieldLabel, fieldValue, groupByDay, settingName, syncCounts } from './activity-log-text.js';
 
 const ann = { id: 'a', name: 'Ann' };
 const bob = { id: 'b', name: 'Bob' };
@@ -90,4 +90,11 @@ test('connected-storage events read as sentences, with tones for trouble', () =>
   assert.equal(eventTone('source.failed'), 'stop');
   assert.equal(eventTone('sharepoint.away'), 'warn');
   assert.equal(eventTone('source.synced'), '');
+});
+
+test('storageLink opens a storage event’s library on Connected libraries', () => {
+  assert.equal(storageLink({ kind: 'source.failed', node: { id: 'a b' } }), '/storage.html?library=a%20b');
+  assert.equal(storageLink({ kind: 'sharepoint.away', node: { id: 'x' } }), '/storage.html?library=x');
+  assert.equal(storageLink({ kind: 'site.created', node: { id: 'x' } }), null);
+  assert.equal(storageLink({ kind: 'source.synced' }), null);
 });

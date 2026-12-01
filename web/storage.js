@@ -50,6 +50,14 @@ async function load() {
   state.rows = result.data.libraries;
   draw();
   $('content').hidden = false;
+  // ?library= opens that library's sheet once (a link from the Activity log or elsewhere).
+  const wanted = params.get('library');
+  if (wanted) {
+    params.delete('library');
+    const row = state.rows.find((r) => r.library.id === wanted);
+    if (row) openStorageSheet(row, { sync: () => syncMany([row], { ask: false }), changed: load });
+    else showToast('That library is no longer connected to outside storage.');
+  }
 }
 
 function tile(label, value, detail, tone = '') {

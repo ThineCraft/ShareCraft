@@ -292,3 +292,10 @@ export function eventFacts(event, when = '') {
   facts.push({ label: 'Event', value: `#${event?.id ?? '?'} (${event?.kind ?? 'unknown'})` });
   return facts;
 }
+
+/** The Connected libraries sheet for a connected-storage event's library, or null for others. */
+export function storageLink(event) {
+  const kind = String(event?.kind ?? '');
+  if (!(kind.startsWith('source.') || kind.startsWith('sharepoint.')) || !event.node?.id) return null;
+  return `/storage.html?library=${encodeURIComponent(event.node.id)}`;
+}
