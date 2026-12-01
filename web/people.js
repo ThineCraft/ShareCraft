@@ -7,6 +7,7 @@ import { api, h, messageFor, organisationChrome, requireMe, seg, setupTopbar, sh
 import { avatarColour, initials } from './account.js';
 import { setupMenu } from './menu.js';
 import { listFilter, mountAdminShell, passwordCheck, peopleSummary } from './admin-shell.js';
+import { lastSeenText, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
 import { showToast } from './toast.js';
 import { settleAll } from './skeleton.js';
 
@@ -30,6 +31,17 @@ const filter = listFilter({
 $('users').before(filter.element);
 
 let me;
+
+// Quick views (Everyone, Administrators, Disabled, Never signed in, Inactive) with their counts,
+// and the sort order; both kept in the address (?show=never&sort=recent).
+const params = new URLSearchParams(location.search);
+const view = { show: viewOf(params.get('show')).key, sort: sortOf(params.get('sort')).key, people: [] };
+const viewChips = h('div', { class: 'chips people-views', role: 'group', 'aria-label': 'Show' });
+const sortSelect = h('select', { id: 'people-sort' }, ...PEOPLE_SORTS.map((s) => h('option', { value: s.key }, s.label)));
+sortSelect.value = view.sort;
+sortSelect.addEventListener('change', () => setView({ sort: sortSelect.value }));
+filter.element.after(h('div', { class: 'people-toolbar' }, viewChips, h('div', { class: 'field people-sort' }, h('label', { for: 'people-sort' }, 'Sort by'), sortSelect)));
+
 try {
   me = await requireMe();
 } catch (err) {
@@ -61,7 +73,32 @@ async function showUsers() {
     String(a.name || a.email).localeCompare(String(b.name || b.email), undefined, { sensitivity: 'base' }),
   );
   $('summary').textContent = peopleSummary(people);
-  filter.set(people.map((person) => ({ row: person, element: personRow(person) })));
+  view.people = people;
+  drawView();
+}
+
+function setView(patch) {
+  Object.assign(view, patch);
+  const next = new URLSearchParams(location.search);
+  for (const [key, value, fallback] of [['show', view.show, 'all'], ['sort', view.sort, 'name']]) {
+    if (value === fallback) next.delete(key);
+    else next.set(key, value);
+  }
+  const search = next.toString();
+  history.replaceState(null, '', search ? `?${search}` : location.pathname);
+  drawView();
+}
+
+function drawView() {
+  const counts = viewCounts(view.people);
+  const shown = PEOPLE_VIEWS.filter((v) => v.key === 'all' || counts[v.key] > 0 || v.key === view.show);
+  viewChips.replaceChildren(...shown.map((v) => {
+    const chip = h('button', { type: 'button', class: 'chip chip-toggle', 'aria-pressed': String(v.key === view.show) },
+      v.label, h('span', { class: 'chip-count' }, String(counts[v.key])));
+    chip.addEventListener('click', () => setView({ show: v.key }));
+    return chip;
+  }));
+  filter.set(peopleIn(view.people, { view: view.show, sort: view.sort }).map((person) => ({ row: person, element: personRow(person) })));
 }
 
 /** The round avatar of `person`, in the colour their id gives. */
@@ -107,6 +144,7 @@ function personRow(person) {
       { class: 'grow person-text' },
       h('span', { class: 'person-name' }, name),
       h('small', { class: 'person-email' }, person.email),
+      h('small', { class: person.last_sign_in ? 'person-seen' : 'person-seen never', title: joinedTitle(person) }, lastSeenText(person)),
     ),
     h(
       'span',
@@ -117,6 +155,13 @@ function personRow(person) {
     ),
     h('span', { class: 'menu-wrap' }, button, menu),
   );
+}
+
+/** "Joined 3 Mar 2026", for the hover text of the last-seen line. */
+function joinedTitle(person) {
+  if (!person.created_at) return null;
+  const joined = new Date(person.created_at);
+  return Number.isNaN(joined.getTime()) ? null : `Joined ${joined.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`;
 }
 
 /** Disables or enables `person`; the toast offers to turn it straight back. */

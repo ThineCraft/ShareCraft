@@ -470,9 +470,12 @@ async fn admin_adds_and_disables_a_person() {
         .iter()
         .find(|u| u["id"] == dee.as_str())
         .unwrap();
+    let mut row = row.clone();
+    assert!(row["created_at"].as_str().unwrap().ends_with('Z'), "{row}");
+    row.as_object_mut().unwrap().remove("created_at");
     assert_eq!(
-        *row,
-        json!({ "id": dee, "email": "dee@test.invalid", "name": "Dee", "is_admin": false, "disabled": false })
+        row,
+        json!({ "id": dee, "email": "dee@test.invalid", "name": "Dee", "is_admin": false, "disabled": false, "last_sign_in": null })
     );
 
     // Dee signs in, is disabled, and her session stops working.
@@ -511,6 +514,11 @@ async fn admin_adds_and_disables_a_person() {
         .find(|u| u["id"] == dee.as_str())
         .unwrap();
     assert_eq!(row["disabled"], true);
+    // Her sign-in is remembered.
+    assert!(
+        row["last_sign_in"].as_str().unwrap().ends_with('Z'),
+        "{row}"
+    );
 
     let (status, _) = call(
         &server,

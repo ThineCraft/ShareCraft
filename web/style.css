@@ -2211,3 +2211,12 @@ tr.flash>*{animation:row-flash 1.2s var(--ease)}
 .activity-kind{color:var(--muted);font-size:var(--text-xs);background:transparent}
 @media (max-width:640px){.activity-row{grid-template-columns:auto 10px minmax(0,1fr)}.activity-kind{display:none}}
 @media (forced-colors:active){.activity-dot{background:CanvasText}.chip-set .chip:has(input:checked){outline:2px solid Highlight}}
+/* People (admin iteration 3): quick views with counts, a sort order, and when each person last
+   signed in under their address */
+.people-toolbar{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:var(--space-3);margin:0 0 var(--space-3)}
+.people-views .chip-toggle{min-height:var(--control-sm);cursor:pointer;font-weight:600}
+.chip-count{min-width:1.6em;padding:0 var(--space-1);border-radius:var(--radius-pill);background:color-mix(in srgb,var(--muted) 16%,transparent);font-size:var(--text-xs);text-align:center;font-variant-numeric:tabular-nums}
+.chip-toggle[aria-pressed=true] .chip-count{background:color-mix(in srgb,var(--accent) 22%,transparent)}
+.people-sort{margin:0}
+.person-seen{color:var(--muted);font-size:var(--text-xs)}
+.person-seen.never{color:var(--warn-ink)}

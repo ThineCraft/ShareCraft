@@ -1,0 +1,45 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { agoText, lastSeenText, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
+
+const NOW = Date.parse('2026-12-01T12:00:00Z');
+const daysAgo = (n) => new Date(NOW - n * 86400000).toISOString();
+const people = [
+  { id: '1', name: 'Zoë', email: 'z@x', is_admin: true, disabled: false, created_at: daysAgo(400), last_sign_in: daysAgo(0.01) },
+  { id: '2', name: 'Bob', email: 'b@x', is_admin: false, disabled: true, created_at: daysAgo(30), last_sign_in: daysAgo(10) },
+  { id: '3', name: 'ann', email: 'a@x', is_admin: false, disabled: false, created_at: daysAgo(1), last_sign_in: null },
+  { id: '4', name: 'Cy', email: 'c@x', is_admin: false, disabled: false, created_at: daysAgo(200), last_sign_in: daysAgo(120) },
+];
+const ids = (list) => list.map((p) => p.id);
+
+test('views pick the right people', () => {
+  assert.deepEqual(ids(peopleIn(people, { view: 'all', now: NOW })), ['3', '2', '4', '1']);
+  assert.deepEqual(ids(peopleIn(people, { view: 'admins', now: NOW })), ['1']);
+  assert.deepEqual(ids(peopleIn(people, { view: 'disabled', now: NOW })), ['2']);
+  assert.deepEqual(ids(peopleIn(people, { view: 'never', now: NOW })), ['3']);
+  assert.deepEqual(ids(peopleIn(people, { view: 'inactive', now: NOW })), ['4']);
+  assert.deepEqual(viewCounts(people, NOW), { all: 4, admins: 1, disabled: 1, never: 1, inactive: 1 });
+  assert.equal(viewOf('nope').key, 'all');
+  assert.equal(new Set(PEOPLE_VIEWS.map((v) => v.key)).size, PEOPLE_VIEWS.length);
+});
+
+test('sorts: by name, by last sign-in (never last), newest first', () => {
+  assert.deepEqual(ids(peopleIn(people, { sort: 'recent', now: NOW })), ['1', '2', '4', '3']);
+  assert.deepEqual(ids(peopleIn(people, { sort: 'newest', now: NOW })), ['3', '2', '4', '1']);
+  assert.equal(sortOf('x').key, 'name');
+});
+
+test('agoText and lastSeenText speak plainly', () => {
+  const at = (seconds) => new Date(NOW - seconds * 1000).toISOString();
+  assert.equal(agoText(at(5), NOW), 'just now');
+  assert.equal(agoText(at(60), NOW), '1 minute ago');
+  assert.equal(agoText(at(7200), NOW), '2 hours ago');
+  assert.equal(agoText(at(86400 * 1.5), NOW), 'yesterday');
+  assert.equal(agoText(at(86400 * 4), NOW), '4 days ago');
+  assert.equal(agoText(at(86400 * 21), NOW), '3 weeks ago');
+  assert.equal(agoText(at(86400 * 150), NOW), '5 months ago');
+  assert.equal(agoText(at(86400 * 800), NOW), '2 years ago');
+  assert.equal(agoText(null, NOW), '');
+  assert.equal(lastSeenText(people[2], NOW), 'Never signed in');
+  assert.equal(lastSeenText(people[1], NOW), 'Last signed in 10 days ago');
+});

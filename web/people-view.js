@@ -1,0 +1,83 @@
+// The People page's views: quick views (everyone, administrators, disabled, never signed in,
+// inactive), the sort orders, and how long ago someone last signed in. Pure and tested.
+
+/** Days without a sign-in after which an account counts as inactive. */
+export const INACTIVE_DAYS = 90;
+
+const DAY = 24 * 60 * 60 * 1000;
+
+/** The quick views, in the order shown: `test(person, now)` keeps a person. */
+export const PEOPLE_VIEWS = Object.freeze([
+  { key: 'all', label: 'Everyone', test: () => true },
+  { key: 'admins', label: 'Administrators', test: (p) => p.is_admin },
+  { key: 'disabled', label: 'Disabled', test: (p) => p.disabled },
+  { key: 'never', label: 'Never signed in', test: (p) => !p.disabled && !p.last_sign_in },
+  {
+    key: 'inactive',
+    label: `Inactive ${INACTIVE_DAYS}+ days`,
+    test: (p, now) => !p.disabled && Boolean(p.last_sign_in) && now - Date.parse(p.last_sign_in) >= INACTIVE_DAYS * DAY,
+  },
+]);
+
+/** The sort orders: `compare(a, b)`. */
+export const PEOPLE_SORTS = Object.freeze([
+  { key: 'name', label: 'Name', compare: (a, b) => byName(a, b) },
+  { key: 'recent', label: 'Last signed in', compare: (a, b) => (time(b.last_sign_in) - time(a.last_sign_in)) || byName(a, b) },
+  { key: 'newest', label: 'Newest first', compare: (a, b) => (time(b.created_at) - time(a.created_at)) || byName(a, b) },
+]);
+
+function byName(a, b) {
+  return String(a.name || a.email).localeCompare(String(b.name || b.email), undefined, { sensitivity: 'base' });
+}
+
+function time(iso) {
+  const t = Date.parse(iso ?? '');
+  return Number.isNaN(t) ? -Infinity : t;
+}
+
+/** The view and sort named, or the first of each. */
+export function viewOf(key) {
+  return PEOPLE_VIEWS.find((view) => view.key === key) ?? PEOPLE_VIEWS[0];
+}
+export function sortOf(key) {
+  return PEOPLE_SORTS.find((sort) => sort.key === key) ?? PEOPLE_SORTS[0];
+}
+
+/** `people` in view `view`, sorted by `sort`, at time `now` (ms). A new array. */
+export function peopleIn(people, { view, sort, now = Date.now() } = {}) {
+  const keep = viewOf(view).test;
+  return (Array.isArray(people) ? people : []).filter((person) => keep(person, now)).sort(sortOf(sort).compare);
+}
+
+/** How many people each view holds: `{ all: 4, admins: 1, … }`. */
+export function viewCounts(people, now = Date.now()) {
+  const counts = {};
+  for (const view of PEOPLE_VIEWS) counts[view.key] = (people ?? []).filter((p) => view.test(p, now)).length;
+  return counts;
+}
+
+/**
+ * When `iso` was, in words, relative to `now` (ms): "just now", "5 minutes ago", "3 hours ago",
+ * "yesterday", "4 days ago", "3 weeks ago", "5 months ago", "2 years ago". "" for none.
+ */
+export function agoText(iso, now = Date.now()) {
+  const then = Date.parse(iso ?? '');
+  if (Number.isNaN(then)) return '';
+  const seconds = Math.max(0, (now - then) / 1000);
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'} ago`;
+  if (seconds < 60) return 'just now';
+  if (seconds < 3600) return plural(Math.floor(seconds / 60), 'minute');
+  if (seconds < 86400) return plural(Math.floor(seconds / 3600), 'hour');
+  const days = Math.floor(seconds / 86400);
+  if (days === 1) return 'yesterday';
+  if (days < 14) return `${days} days ago`;
+  if (days < 60) return plural(Math.floor(days / 7), 'week');
+  if (days < 730) return plural(Math.floor(days / 30), 'month');
+  return plural(Math.floor(days / 365), 'year');
+}
+
+/** The line under a person's email: "Last signed in 3 days ago", or "Never signed in". */
+export function lastSeenText(person, now = Date.now()) {
+  if (!person?.last_sign_in) return 'Never signed in';
+  return `Last signed in ${agoText(person.last_sign_in, now)}`;
+}

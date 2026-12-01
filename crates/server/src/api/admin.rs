@@ -32,9 +32,13 @@ pub(crate) struct Person {
     name: String,
     is_admin: bool,
     disabled: bool,
+    /// When the account was made (RFC 3339).
+    created_at: Option<String>,
+    /// When it last signed in; `null` if it never has.
+    last_sign_in: Option<String>,
 }
 
-/// `GET /api/admin/users`: every account.
+/// `GET /api/admin/users`: every account, with when it was made and last signed in.
 pub(crate) async fn users(
     State(state): State<AppState>,
     signed: Signed,
@@ -45,15 +49,25 @@ pub(crate) async fn users(
         .users()
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
+    let times = state
+        .db()
+        .account_times()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
     Ok(Json(
         users
             .into_iter()
-            .map(|user| Person {
-                id: user.id.0.to_string(),
-                email: user.email,
-                name: user.name,
-                is_admin: user.is_admin,
-                disabled: user.disabled,
+            .map(|user| {
+                let (created, last) = times.get(&user.id).copied().unzip();
+                Person {
+                    id: user.id.0.to_string(),
+                    email: user.email,
+                    name: user.name,
+                    is_admin: user.is_admin,
+                    disabled: user.disabled,
+                    created_at: rfc3339(created),
+                    last_sign_in: rfc3339(last.flatten()),
+                }
             })
             .collect(),
     ))
