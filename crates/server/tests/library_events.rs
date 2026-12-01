@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use collab_core::ids::{NodeId, Seq};
 use common::{Site, TestClient, TestServer, TestUser, new_doc, spawn_server, spawn_server_config};
-use fake_graph::{Config, FakeGraph};
+use fake_graph::{Config, FakeGraph, Spell};
 use records::{Editor, NewGraphState, NewSource, SourceKind, SourceMode, SourceState};
 use reqwest::{Method, StatusCode};
 use revisions::BlobRef;
@@ -697,6 +697,165 @@ async fn a_quiet_update_now_sends_updating_on_and_off_only() {
         vec![
             format!("event: updating\ndata: {{\"library\":\"{id}\",\"on\":true}}"),
             format!("event: updating\ndata: {{\"library\":\"{id}\",\"on\":false}}"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn moving_a_file_to_another_library_notifies_both() {
+    let (server, library, admin, _viewer) = setup().await;
+    let (status, site) = send(
+        &server,
+        &admin,
+        Method::POST,
+        "/api/sites",
+        Some(json!({ "name": "Elsewhere" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let (_, page) = send(
+        &server,
+        &admin,
+        Method::GET,
+        &format!("/api/nodes/{}/children", site["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    let other = NodeId(page["items"][0]["id"].as_str().unwrap().parse().unwrap());
+    let folder = make_folder(&server, &admin, library, "Travelling").await;
+    let mut here = Stream::open(&server, Some(&admin), library).await;
+    let mut there = Stream::open(&server, Some(&admin), other).await;
+    wait_for_watchers(&server, library, 1, Duration::from_secs(2)).await;
+    wait_for_watchers(&server, other, 1, Duration::from_secs(2)).await;
+    let (status, body) = send(
+        &server,
+        &admin,
+        Method::PATCH,
+        &format!("/api/nodes/{}", folder.0),
+        Some(json!({ "parent": other.0.to_string() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (left, _) = here.events_for(Duration::from_millis(1500)).await;
+    let (arrived, _) = there.events_for(Duration::from_millis(500)).await;
+    assert_eq!(left, vec![changed_text(library)]);
+    assert_eq!(arrived, vec![changed_text(other)]);
+}
+
+#[tokio::test]
+async fn purging_a_file_sends_changed() {
+    let (server, library, admin, viewer) = setup().await;
+    let folder = make_folder(&server, &admin, library, "Doomed").await;
+    let (status, body) = send(
+        &server,
+        &admin,
+        Method::DELETE,
+        &format!("/api/nodes/{}", folder.0),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let mut stream = watch(&server, &viewer, library).await;
+    let (status, body) = send(
+        &server,
+        &admin,
+        Method::DELETE,
+        &format!("/api/bin/{}", folder.0),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (seen, _) = stream.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(seen, vec![changed_text(library)]);
+}
+
+/// Opens a stream for `viewer` that may stay open longer than the tests' usual time limit.
+async fn watch_long(server: &TestServer, viewer: &TestUser, library: NodeId) -> Stream {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ORIGIN,
+        reqwest::header::HeaderValue::from_str(&server.origin()).unwrap(),
+    );
+    headers.insert(
+        reqwest::header::COOKIE,
+        reqwest::header::HeaderValue::from_str(&viewer.cookie).unwrap(),
+    );
+    let response = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+        .get(server.url(&format!("/api/libraries/{}/events", library.0)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    wait_for_watchers(server, library, 1, Duration::from_secs(2)).await;
+    Stream {
+        response,
+        buffer: String::new(),
+    }
+}
+
+/// Every event until the update ends (`on: false`), within 20 seconds.
+async fn until_updating_ends(stream: &mut Stream) -> Vec<String> {
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut seen = Vec::new();
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match stream.event(left).await {
+            Frame::Text(text) => {
+                let ended = text.contains("\"on\":false");
+                seen.push(text);
+                if ended {
+                    return seen;
+                }
+            }
+            other => panic!("the update did not end: {other:?} after {seen:?}"),
+        }
+    }
+}
+
+fn updating_text(library: NodeId, on: bool) -> String {
+    format!(
+        "event: updating\ndata: {{\"library\":\"{}\",\"on\":{on}}}",
+        library.0
+    )
+}
+
+#[tokio::test]
+async fn a_failed_sync_sends_updating_off_and_changed() {
+    let graph = Graph::open().await;
+    let mut stream = watch_long(&graph.server, &graph.viewer, graph.library).await;
+    graph.fake.throttle(503, 1, Spell::Next(1000));
+    graph.update_now().await;
+    let seen = until_updating_ends(&mut stream).await;
+    assert_eq!(
+        seen,
+        vec![
+            updating_text(graph.library, true),
+            changed_text(graph.library),
+            updating_text(graph.library, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_library_coming_back_sends_changed() {
+    let graph = Graph::open().await;
+    let mut stream = watch_long(&graph.server, &graph.viewer, graph.library).await;
+    graph.fake.throttle(503, 1, Spell::Next(1000));
+    graph.update_now().await;
+    let _ = until_updating_ends(&mut stream).await;
+    let _ = stream.events_for(Duration::from_millis(1200)).await;
+    graph.fake.clear_throttle();
+    graph.update_now().await;
+    let seen = until_updating_ends(&mut stream).await;
+    assert_eq!(
+        seen,
+        vec![
+            updating_text(graph.library, true),
+            changed_text(graph.library),
+            updating_text(graph.library, false),
         ]
     );
 }

@@ -92,26 +92,34 @@ impl LibraryEvents {
     /// may be the library itself) that something changed. The lookup runs on its own task, so
     /// the caller is never held up; nothing is looked up while nobody watches any library.
     pub fn announce(&self, db: &Db, nodes: Vec<NodeId>) {
-        if nodes.is_empty() || lock(&self.inner).channels.is_empty() {
+        self.announce_from(db, nodes, None);
+    }
+
+    /// [`announce`](Self::announce), and also `before`, the library the nodes were in before
+    /// the change (a move leaves one library for another; a purge leaves none to find).
+    pub fn announce_from(&self, db: &Db, nodes: Vec<NodeId>, before: Option<NodeId>) {
+        if !self.any_watch() || (nodes.is_empty() && before.is_none()) {
             return;
         }
         let hub = self.clone();
         let db = db.clone();
         tokio::spawn(async move {
-            for node in nodes {
-                match db.library_of(node).await {
-                    Ok(Some(library)) => {
-                        hub.notify(library, LibraryEvent::Changed);
-                        return;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        eprintln!("sharecraft-server: cannot place a change in a library: {error}");
-                        return;
-                    }
-                }
+            let after = library_named(&db, &nodes).await;
+            if let Some(before) = before {
+                hub.notify(before, LibraryEvent::Changed);
+            }
+            if let Some(after) = after
+                && Some(after) != before
+            {
+                hub.notify(after, LibraryEvent::Changed);
             }
         });
+    }
+
+    /// Whether any library has a watch.
+    #[must_use]
+    pub fn any_watch(&self) -> bool {
+        !lock(&self.inner).channels.is_empty()
     }
 
     /// The libraries with at least one watch.
@@ -168,11 +176,35 @@ pub(crate) async fn announce_changes(
     } else {
         Vec::new()
     };
+    // Where the nodes are now, asked only while someone watches: a move or a purge leaves
+    // nothing to find there afterwards.
+    let before = if state.library_events().any_watch() {
+        library_named(state.db(), &named).await
+    } else {
+        None
+    };
     let response = next.run(request).await;
     if response.status().is_success() {
-        state.library_events().announce(state.db(), named);
+        state
+            .library_events()
+            .announce_from(state.db(), named, before);
     }
     response
+}
+
+/// The library holding the first of `nodes` that is in one, if any.
+async fn library_named(db: &Db, nodes: &[NodeId]) -> Option<NodeId> {
+    for node in nodes {
+        match db.library_of(*node).await {
+            Ok(Some(library)) => return Some(library),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("sharecraft-server: cannot place a change in a library: {error}");
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// One watcher of a library's events; dropping it un-counts the watcher.

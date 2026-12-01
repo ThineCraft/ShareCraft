@@ -1337,10 +1337,12 @@ struct SyncEvents<'a> {
     state: &'a AppState,
     library: NodeId,
     applied: bool,
+    /// What the library's status was when the sync started.
+    before: (SourceState, Option<String>),
 }
 
 impl<'a> SyncEvents<'a> {
-    fn start(state: &'a AppState, library: NodeId) -> Self {
+    fn start(state: &'a AppState, library: NodeId, before: &SourceStatus) -> Self {
         state
             .library_events()
             .notify(library, LibraryEvent::Updating(true));
@@ -1348,12 +1350,20 @@ impl<'a> SyncEvents<'a> {
             state,
             library,
             applied: false,
+            before: (before.state, before.last_error.clone()),
         }
     }
 
-    /// Notes that the sync applied a listing, which is told before the update ends.
-    fn applied(&mut self, applied: bool) {
-        self.applied = applied;
+    /// Notes how the sync ended, to be told before the update ends: a change when it applied a
+    /// listing, failed while applying (half applied), or left the library's status (state or
+    /// last error: away, back, failed, not connected) other than it was.
+    async fn settle(&mut self, applied: bool, failed_applying: bool) {
+        let after = match self.state.db().source_of(self.library).await {
+            Ok(Some((_, status))) => Some((status.state, status.last_error)),
+            Ok(None) => None,
+            Err(_) => Some(self.before.clone()),
+        };
+        self.applied = applied || failed_applying || after.is_some_and(|a| a != self.before);
     }
 }
 
@@ -1452,10 +1462,11 @@ async fn sync_one(state: &AppState, library: NodeId, now: OffsetDateTime) -> boo
                 status,
                 generation,
             } = *started;
-            let mut events = SyncEvents::start(state, library);
+            let mut events = SyncEvents::start(state, library, &status);
             let outcome = run_kind(state, &config, &status, now, generation).await;
+            let half = matches!(&outcome, Err(failure) if failure.applying);
             let finished = finish(state, &config, status, now, queued, outcome, generation).await;
-            events.applied(matches!(finished, Ok(Some(_))));
+            events.settle(matches!(finished, Ok(Some(_))), half).await;
             drop(source_lock);
             finished
         }
@@ -1593,19 +1604,20 @@ pub async fn sync_once(
     {
         return Ok(None);
     }
-    let mut events = SyncEvents::start(state, library);
+    let mut events = SyncEvents::start(state, library, &status);
     let outcome = run_kind(state, &config, &status, now, generation).await;
+    let half = matches!(&outcome, Err(failure) if failure.applying);
     let finished = finish(
         state,
         &config,
-        status,
+        status.clone(),
         now,
         std::time::Duration::ZERO,
         outcome,
         generation,
     )
     .await;
-    events.applied(matches!(finished, Ok(Some(_))));
+    events.settle(matches!(finished, Ok(Some(_))), half).await;
     finished
 }
 
