@@ -552,11 +552,7 @@ async fn library_of_100000_files() {
         Some(LISTING_PAGE),
     );
     let middle = FILES / 2;
-    let cursor = Cursor {
-        kind_rank: 1,
-        name: file_name(middle),
-        id: w.big.files[middle - 1],
-    };
+    let cursor = Cursor::by_name(1, file_name(middle), w.big.files[middle - 1]);
     let path = format!("{path}&after={}", after(&cursor));
     let (status, page, took) = w.call(true, Method::GET, &path, None).await;
     assert_eq!(status, StatusCode::OK, "{page}");

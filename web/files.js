@@ -135,6 +135,22 @@ export function nextSort(current, key) {
   return { key, direction: SORT_KEYS[key] };
 }
 
+/**
+ * The query of a page of a folder's children (`GET /api/nodes/{id}/children`): `limit`
+ * children after `after` (null for the first page). The list asks the server for its `sort`,
+ * so that every page continues one order across the whole folder; the grid and Album views
+ * (`view`) are always by name.
+ */
+export function childrenQuery({ view = 'list', sort = DEFAULT_SORT, after = null, limit }) {
+  const parts = [`limit=${limit}`];
+  if (view === 'grid' || view === 'photos') parts.push(`view=${view}`);
+  else if (sort.key !== DEFAULT_SORT.key || sort.direction !== DEFAULT_SORT.direction) {
+    parts.push(`sort=${sort.key}`, `dir=${sort.direction === 'descending' ? 'desc' : 'asc'}`);
+  }
+  if (after) parts.push(`after=${encodeURIComponent(after)}`);
+  return parts.join('&');
+}
+
 /** The sentence announced after sorting: `Sorted by name, A to Z.` */
 export function sortDescription({ key, direction }) {
   const up = direction === 'ascending';

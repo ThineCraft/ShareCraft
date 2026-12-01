@@ -298,6 +298,265 @@ pub(crate) fn children_query(after: bool) -> String {
     )
 }
 
+/// What a folder's children are listed by. Whatever it is, folders (and libraries) come first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortBy {
+    /// By name ignoring case, then by id.
+    #[default]
+    Name,
+    /// By when the child was last changed; a child with no time goes last either way. Ties
+    /// go by name, A to Z.
+    Modified,
+    /// By the words of the list's Type column (`Folder`, `PDF`, `PNG image`; see
+    /// [`TYPE_LABEL`]), ignoring case. Ties go by name, A to Z.
+    Type,
+}
+
+/// The order of a listing of children: what by, and which way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChildSort {
+    pub by: SortBy,
+    #[serde(default)]
+    pub descending: bool,
+}
+
+impl ChildSort {
+    /// By name, A to Z: the order of the `nodes_children` index.
+    pub const NAME: ChildSort = ChildSort {
+        by: SortBy::Name,
+        descending: false,
+    };
+
+    /// Whether this is [`ChildSort::NAME`].
+    #[must_use]
+    pub fn is_name(&self) -> bool {
+        *self == ChildSort::NAME
+    }
+}
+
+/// The extension of a child's name, lower case without its dot ('' for none), as `x.ext`: the
+/// text after the last dot, when that dot is neither the first nor the last character.
+const EXTENSION: &str = "cross join lateral (select lower(coalesce(substring(n.name from '^.+\\.([^.]+)$'), '')) as ext) x";
+
+/// The kinds of file known by their extension, in the order they are tried, with the Type
+/// column's words for each (lower case) and whether the extension is named too (`png image`).
+/// The same as `web/files.js`.
+const KINDS_BY_EXTENSION: [(&str, bool, &[&str]); 9] = [
+    (
+        "image",
+        true,
+        &[
+            "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff", "ico", "heic",
+            "heif", "avif",
+        ],
+    ),
+    (
+        "audio",
+        true,
+        &[
+            "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus", "wma", "aif", "aiff", "mid",
+            "midi",
+        ],
+    ),
+    (
+        "video",
+        true,
+        &[
+            "mp4", "webm", "mov", "mkv", "avi", "m4v", "wmv", "mpg", "mpeg", "ogv", "3gp",
+        ],
+    ),
+    (
+        "archive",
+        true,
+        &[
+            "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso",
+        ],
+    ),
+    ("document", false, &["docx", "doc", "odt", "rtf"]),
+    ("spreadsheet", false, &["xlsx", "xls", "ods", "csv", "tsv"]),
+    ("pdf", false, &["pdf"]),
+    (
+        "3d model",
+        false,
+        &["stl", "step", "stp", "3mf", "obj", "iges", "igs"],
+    ),
+    (
+        "text",
+        false,
+        &[
+            "txt", "md", "markdown", "log", "json", "xml", "yaml", "yml", "toml", "ini",
+        ],
+    ),
+];
+
+/// The editors that decide a file's type whatever its name, and the type's words.
+const KINDS_BY_EDITOR: [(&str, &str); 5] = [
+    ("text", "text"),
+    ("wordcraft", "document"),
+    ("gridcraft", "spreadsheet"),
+    ("pdfcraft", "pdf"),
+    ("solidcraft", "3d model"),
+];
+
+/// The SQL of the Type column's words for the child `n` (its file `d`, its extension `x.ext`),
+/// lower case: `library`, `folder`, `spreadsheet`, `png image`, `bin file`. The same words as
+/// `typeLabel` in `web/files.js`.
+fn type_label_sql() -> String {
+    use std::fmt::Write as _;
+    // With its extension when it has a short one: `png image`; else the kind alone.
+    let named = |word: &str| {
+        format!(
+            "(case when length(x.ext) between 1 and 5 then x.ext || ' {word}' else '{word}' end)"
+        )
+    };
+    let mut sql = String::from(
+        "case when n.kind = 'library' then 'library' when n.kind = 'folder' then 'folder' ",
+    );
+    for (editor, word) in KINDS_BY_EDITOR {
+        let _ = write!(sql, "when d.editor = '{editor}' then '{word}' ");
+    }
+    for (word, with_extension, endings) in KINDS_BY_EXTENSION {
+        let list = endings
+            .iter()
+            .map(|ending| format!("'{ending}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let label = if with_extension {
+            named(word)
+        } else {
+            format!("'{word}'")
+        };
+        let _ = write!(sql, "when x.ext in ({list}) then {label} ");
+    }
+    let _ = write!(sql, "else {} end", named("file"));
+    sql
+}
+
+/// The SQL of the Type column's words, lower case, as [`SortBy::Type`] orders them.
+pub static TYPE_LABEL: std::sync::LazyLock<String> = std::sync::LazyLock::new(type_label_sql);
+
+/// What a key of a sorted listing is compared with in the cursor.
+#[derive(Clone, Copy)]
+enum CursorPart {
+    KindRank,
+    Name,
+    Id,
+    Missing,
+    At,
+    Label,
+}
+
+/// One key of a sorted listing: its SQL, whether it runs high to low, and its cursor part.
+type SortKey = (&'static str, bool, CursorPart);
+
+const KIND_RANK: &str = "(case when n.kind = 'document' then 1 else 0 end)";
+
+/// The keys of `sort`, most significant first. Every key is never null, so that the order is
+/// total and a cursor can be compared with it.
+fn sort_keys(sort: ChildSort) -> Vec<SortKey> {
+    let down = sort.descending;
+    match sort.by {
+        SortBy::Name => vec![
+            (KIND_RANK, false, CursorPart::KindRank),
+            ("lower(n.name)", down, CursorPart::Name),
+            ("n.id", down, CursorPart::Id),
+        ],
+        SortBy::Modified => vec![
+            (KIND_RANK, false, CursorPart::KindRank),
+            ("m.missing", false, CursorPart::Missing),
+            ("m.micros", down, CursorPart::At),
+            ("lower(n.name)", false, CursorPart::Name),
+            ("n.id", false, CursorPart::Id),
+        ],
+        SortBy::Type => vec![
+            (KIND_RANK, false, CursorPart::KindRank),
+            ("t.label", down, CursorPart::Label),
+            ("lower(n.name)", false, CursorPart::Name),
+            ("n.id", false, CursorPart::Id),
+        ],
+    }
+}
+
+/// `keys` compared with the cursor, whose parts are bound from `$first` on in their order:
+/// true for a row after the cursor.
+fn after_cursor(keys: &[SortKey], first: usize) -> String {
+    let mut condition = String::new();
+    for (at, (expr, down, part)) in keys.iter().enumerate().rev() {
+        let param = match part {
+            CursorPart::Name => format!("lower(${})", first + at),
+            _ => format!("${}", first + at),
+        };
+        let beyond = format!("{expr} {} {param}", if *down { "<" } else { ">" });
+        condition = if condition.is_empty() {
+            beyond
+        } else {
+            format!("({beyond} or ({expr} = {param} and {condition}))")
+        };
+    }
+    condition
+}
+
+/// The statement listing one page of `$2`'s children in `sort` (not [`ChildSort::NAME`], which
+/// [`children_query`] lists from the index), as [`children_query`] does: the same parameters
+/// to `$5`, then with `after` the cursor's parts from `$6` (see [`sort_keys`]). Each row also
+/// has its `sort_missing`, `sort_micros` and `sort_label`, from which the cursor is made.
+pub(crate) fn sorted_children_query(sort: ChildSort, after: bool) -> String {
+    let keys = sort_keys(sort);
+    let from_cursor = if after {
+        format!("and {}", after_cursor(&keys, 6))
+    } else {
+        String::new()
+    };
+    let order = keys
+        .iter()
+        .map(|(expr, down, _)| format!("{expr}{}", if *down { " desc" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let label = &*TYPE_LABEL;
+    format!(
+        "with recursive {REACH} \
+         select {NODE_COLUMNS}, d.editor, m.at as revised_at, \
+                {KIND_RANK}::int2 as kind_rank, \
+                m.missing as sort_missing, m.micros as sort_micros, t.label as sort_label, \
+                g.perms, g.role_ids, g.role_names \
+         from nodes n \
+         {MINE_ON_N} \
+         left join documents d on d.id = n.id and n.kind = 'document' \
+         left join source_items si on si.node_id = n.id \
+         cross join lateral (select coalesce(d.revised_at, si.modified_at) as at) a \
+         cross join lateral (select a.at, (a.at is null)::int4 as missing, \
+                coalesce((extract(epoch from a.at) * 1000000)::int8, 0) as micros) m \
+         {EXTENSION} \
+         cross join lateral (select {label} as label) t \
+         where n.parent_id = $2 and n.deleted_at is null {from_cursor} \
+           and ($3 \
+                or (case when n.unique_scope then g.perms is not null else $4 end) \
+                or n.id in (select id from reach)) \
+         order by {order} \
+         limit $5"
+    )
+}
+
+/// Binds the parts of `cursor` that the keys of `sort` compare, in their order.
+fn bind_cursor<'q>(
+    mut statement: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    sort: ChildSort,
+    cursor: &'q Cursor,
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    for (_, _, part) in sort_keys(sort) {
+        statement = match part {
+            CursorPart::KindRank => statement.bind(i32::from(cursor.kind_rank)),
+            CursorPart::Name => statement.bind(cursor.name.as_str()),
+            CursorPart::Id => statement.bind(cursor.id.0),
+            CursorPart::Missing => statement.bind(i32::from(cursor.at.is_none())),
+            CursorPart::At => statement.bind(cursor.at.unwrap_or(0)),
+            CursorPart::Label => statement.bind(cursor.label.as_deref().unwrap_or("")),
+        };
+    }
+    statement
+}
+
 #[cfg(feature = "test-support")]
 impl Db {
     /// The plan PostgreSQL chooses for the page of `parent`'s children after `after`, as
@@ -348,13 +607,38 @@ pub struct Listed {
 }
 
 /// Where a page of children ended: the listing continues after this child. Children are
-/// ordered folders (and libraries) before files, then by name ignoring case, then by id.
+/// ordered folders (and libraries) before files, then in the cursor's `sort` (by name ignoring
+/// case, then by id, unless it says otherwise).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     /// 0 for anything but a file, 1 for a file.
     pub kind_rank: i16,
     pub name: String,
     pub id: NodeId,
+    /// The order the listing is in.
+    #[serde(default, skip_serializing_if = "ChildSort::is_name")]
+    pub sort: ChildSort,
+    /// By modified: the child's time in microseconds since 1970; `None` when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    /// By type: the child's Type words, lower case (see [`TYPE_LABEL`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl Cursor {
+    /// The cursor after a child of a listing by name, A to Z.
+    #[must_use]
+    pub fn by_name(kind_rank: i16, name: String, id: NodeId) -> Cursor {
+        Cursor {
+            kind_rank,
+            name,
+            id,
+            sort: ChildSort::NAME,
+            at: None,
+            label: None,
+        }
+    }
 }
 
 /// Who has access to a node and where it comes from.
@@ -912,6 +1196,20 @@ impl Db {
         after: Option<&Cursor>,
         limit: u32,
     ) -> Result<Option<(Vec<Listed>, Option<Cursor>)>, DbError> {
+        self.sorted_children(user, parent, ChildSort::NAME, after, limit)
+            .await
+    }
+
+    /// [`Db::children`] in `sort`: one page of them, folders (and libraries) first, after
+    /// `after` (a cursor of a page in the same `sort`).
+    pub async fn sorted_children(
+        &self,
+        user: UserId,
+        parent: NodeId,
+        sort: ChildSort,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<Option<(Vec<Listed>, Option<Cursor>)>, DbError> {
         let mut conn = self.pool().acquire().await?;
         let Some(mut links) = chain(&mut conn, user, parent).await? else {
             return Ok(None);
@@ -930,6 +1228,19 @@ impl Db {
         // The first page and the later ones are separate statements, so that a later page is a
         // range scan of `nodes_children` from the cursor rather than a filter from the start.
         let rows = match after {
+            _ if !sort.is_name() => {
+                let query = sorted_children_query(sort, after.is_some());
+                let mut statement = sqlx::query(sqlx::AssertSqlSafe(query))
+                    .bind(user.0)
+                    .bind(parent.0)
+                    .bind(admin)
+                    .bind(parent_access.is_some())
+                    .bind(i64::from(limit) + 1);
+                if let Some(cursor) = after {
+                    statement = bind_cursor(statement, sort, cursor);
+                }
+                statement.fetch_all(&mut *conn).await?
+            }
             None => {
                 sqlx::query(sqlx::AssertSqlSafe(children_query(false)))
                     .bind(user.0)
@@ -955,9 +1266,24 @@ impl Db {
             }
         };
         let mut listed = Vec::with_capacity(rows.len());
-        let mut ranks = Vec::with_capacity(rows.len());
+        let mut cursors = Vec::with_capacity(rows.len());
         for row in &rows {
             let node = node_from_row(row)?;
+            let mut cursor = Cursor::by_name(
+                row.try_get::<i16, _>("kind_rank")?,
+                node.name.clone(),
+                node.id,
+            );
+            if !sort.is_name() {
+                cursor.sort = sort;
+                if row.try_get::<i32, _>("sort_missing")? == 0 {
+                    cursor.at = Some(row.try_get("sort_micros")?);
+                }
+                if sort.by == SortBy::Type {
+                    cursor.label = Some(row.try_get("sort_label")?);
+                }
+            }
+            cursors.push(cursor);
             let role = if admin {
                 archive_step(Some(Access::administrator()), archived)
             } else if node.unique_scope {
@@ -970,7 +1296,6 @@ impl Db {
                 .as_deref()
                 .map(parse_editor)
                 .transpose()?;
-            ranks.push(row.try_get::<i16, _>("kind_rank")?);
             listed.push(Listed {
                 node,
                 role,
@@ -981,14 +1306,8 @@ impl Db {
         let page = usize::try_from(limit).unwrap_or(usize::MAX);
         let next = if listed.len() > page {
             listed.truncate(page);
-            listed
-                .last()
-                .zip(ranks.get(page.saturating_sub(1)))
-                .map(|(last, rank)| Cursor {
-                    kind_rank: *rank,
-                    name: last.node.name.clone(),
-                    id: last.node.id,
-                })
+            cursors.truncate(page);
+            cursors.pop()
         } else {
             None
         };

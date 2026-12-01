@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_SORT,
   FILE_KINDS,
+  childrenQuery,
   fileIcon,
   fileKind,
   nextSort,
@@ -145,4 +146,24 @@ test('fileIcon builds a hidden SVG for every kind', () => {
     assert.ok(svg.children.length >= 1, kind);
   }
   assert.equal(fileIcon('nonsense', doc).attributes.class, 'file-icon k-file');
+});
+
+test('childrenQuery asks the server for the list order, by name when it is the default', () => {
+  assert.equal(childrenQuery({ limit: 50 }), 'limit=50');
+  assert.equal(childrenQuery({ sort: DEFAULT_SORT, limit: 50 }), 'limit=50');
+  assert.equal(
+    childrenQuery({ sort: { key: 'modified', direction: 'descending' }, limit: 50 }),
+    'limit=50&sort=modified&dir=desc',
+  );
+  assert.equal(
+    childrenQuery({ sort: { key: 'name', direction: 'descending' }, after: 'ab cd', limit: 50 }),
+    'limit=50&sort=name&dir=desc&after=ab%20cd',
+  );
+  assert.equal(childrenQuery({ sort: { key: 'type', direction: 'ascending' }, limit: 50 }), 'limit=50&sort=type&dir=asc');
+  // The grid and Album views are always by name.
+  assert.equal(
+    childrenQuery({ view: 'grid', sort: { key: 'modified', direction: 'descending' }, after: 'x', limit: 200 }),
+    'limit=200&view=grid&after=x',
+  );
+  assert.equal(childrenQuery({ view: 'photos', limit: 200 }), 'limit=200&view=photos');
 });

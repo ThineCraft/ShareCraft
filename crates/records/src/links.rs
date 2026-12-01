@@ -981,11 +981,7 @@ impl Db {
             listed
                 .last()
                 .zip(ranks.get(page.saturating_sub(1)))
-                .map(|(last, rank)| Cursor {
-                    kind_rank: *rank,
-                    name: last.node.name.clone(),
-                    id: last.node.id,
-                })
+                .map(|(last, rank)| Cursor::by_name(*rank, last.node.name.clone(), last.node.id))
         } else {
             None
         };

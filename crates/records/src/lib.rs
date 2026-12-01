@@ -104,7 +104,7 @@ pub use scans::{
     SCANNER_UNAVAILABLE, SCANNER_URL, ScanInfo, ScanMark, ScanResult, ScanState, ScannerSettings,
     ScannerUrl, clean_detail, retry_after, valid_scanner_setting,
 };
-pub use scopes::{Crumb, Cursor, Listed, NodeAccess};
+pub use scopes::{ChildSort, Crumb, Cursor, Listed, NodeAccess, SortBy};
 pub use settings::{ANYONE_LINK_MAX_DAYS, ANYONE_LINKS, SharingSettings};
 pub use share_paths::{
     PathRefusal, SHARE_CACHE_MAX_BYTES, SHARE_LIST_SECONDS, SHARE_ROOTS, ShareLogin, SharePath,

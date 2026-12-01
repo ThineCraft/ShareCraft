@@ -471,6 +471,185 @@ async fn children_paging_over_http() {
     assert_eq!(all, expected);
 }
 
+/// Every page of a listing sorted by name, modified or type continues one order across the
+/// whole folder, folders first; a cursor of one order is refused in another.
+#[tokio::test]
+async fn children_sorted_across_pages() {
+    let w = world().await;
+    for name in ["Folder B", "folder a"] {
+        w.folder(&w.root, &w.library, name).await;
+    }
+    let pool = w.server.records_db();
+    // (name, minutes after the hour it was last changed; None for never)
+    let files = [
+        ("Zeta.pdf", Some(30)),
+        ("alpha.png", Some(10)),
+        ("Beta.PNG", None),
+        ("gamma.zip", Some(20)),
+        ("delta.xlsx", Some(40)),
+        ("notes", Some(20)),
+    ];
+    for (name, minutes) in files {
+        let doc = w.doc(&w.root, &w.library, "Draft").await;
+        let at = minutes
+            .map(|m| time::OffsetDateTime::from_unix_timestamp(1_780_000_000 + m * 60).unwrap());
+        sqlx::query(
+            "update documents set name = $2, editor = 'other', revised_at = $3 where id = $1",
+        )
+        .bind(doc_id(&doc).0)
+        .bind(name)
+        .bind(at)
+        .execute(pool.test_pool())
+        .await
+        .unwrap();
+        sqlx::query("update nodes set name = $2 where id = $1")
+            .bind(doc_id(&doc).0)
+            .bind(name)
+            .execute(pool.test_pool())
+            .await
+            .unwrap();
+    }
+
+    let listed = |query: &'static str| {
+        let w = &w;
+        async move {
+            let mut seen = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let mut path = format!("/api/nodes/{}/children?limit=3&{query}", w.library);
+                if let Some(cursor) = &after {
+                    path.push_str(&format!("&after={cursor}"));
+                }
+                let (status, page) = w.call(&w.root, Method::GET, &path, None).await;
+                assert_eq!(status, StatusCode::OK, "{query}: {page}");
+                let items = page["items"].as_array().unwrap();
+                seen.extend(items.iter().map(|i| i["name"].as_str().unwrap().to_owned()));
+                match page["next"].as_str() {
+                    Some(next) => after = Some(next.to_owned()),
+                    None => return seen,
+                }
+            }
+        }
+    };
+    let folders = ["folder a", "Folder B"];
+    let expect = |files: [&str; 6]| -> Vec<String> {
+        folders
+            .iter()
+            .chain(files.iter())
+            .map(|s| (*s).to_owned())
+            .collect()
+    };
+    assert_eq!(
+        listed("sort=name").await,
+        expect([
+            "alpha.png",
+            "Beta.PNG",
+            "delta.xlsx",
+            "gamma.zip",
+            "notes",
+            "Zeta.pdf"
+        ])
+    );
+    assert_eq!(
+        listed("sort=name&dir=desc").await,
+        [
+            "Folder B",
+            "folder a",
+            "Zeta.pdf",
+            "notes",
+            "gamma.zip",
+            "delta.xlsx",
+            "Beta.PNG",
+            "alpha.png"
+        ]
+    );
+    // Newest first; ties by name; never changed last either way.
+    assert_eq!(
+        listed("sort=modified&dir=desc").await,
+        expect([
+            "delta.xlsx",
+            "Zeta.pdf",
+            "gamma.zip",
+            "notes",
+            "alpha.png",
+            "Beta.PNG"
+        ])
+    );
+    assert_eq!(
+        listed("sort=modified&dir=asc").await,
+        expect([
+            "alpha.png",
+            "gamma.zip",
+            "notes",
+            "Zeta.pdf",
+            "delta.xlsx",
+            "Beta.PNG"
+        ])
+    );
+    // By the Type column's words: file, PDF, PNG image, Spreadsheet, ZIP archive.
+    assert_eq!(
+        listed("sort=type").await,
+        expect([
+            "notes",
+            "Zeta.pdf",
+            "alpha.png",
+            "Beta.PNG",
+            "delta.xlsx",
+            "gamma.zip"
+        ])
+    );
+    assert_eq!(
+        listed("sort=type&dir=desc").await,
+        expect([
+            "gamma.zip",
+            "delta.xlsx",
+            "alpha.png",
+            "Beta.PNG",
+            "Zeta.pdf",
+            "notes"
+        ])
+    );
+
+    // Refusals: unknown words, and a cursor of another order.
+    let path = format!("/api/nodes/{}/children", w.library);
+    let invalid = (StatusCode::UNPROCESSABLE_ENTITY, error("invalid_request"));
+    for query in ["sort=size", "dir=up", "sort=Name"] {
+        let (status, body) = w
+            .call(&w.root, Method::GET, &format!("{path}?{query}"), None)
+            .await;
+        assert_eq!((status, body), invalid, "{query}");
+    }
+    let (_, page) = w
+        .call(
+            &w.root,
+            Method::GET,
+            &format!("{path}?limit=3&sort=modified"),
+            None,
+        )
+        .await;
+    let next = page["next"].as_str().unwrap().to_owned();
+    for query in ["sort=name", "sort=modified&dir=desc", "sort=type"] {
+        let (status, body) = w
+            .call(
+                &w.root,
+                Method::GET,
+                &format!("{path}?{query}&after={next}"),
+                None,
+            )
+            .await;
+        assert_eq!((status, body), invalid, "{query}");
+    }
+    let (status, _) = w
+        .call(
+            &w.root,
+            Method::GET,
+            &format!("{path}?sort=modified&after={next}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn libraries_and_folders_are_created_where_they_belong() {
     let w = world().await;

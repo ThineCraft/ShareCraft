@@ -55,7 +55,7 @@ import {
   mountFolderTree,
   parseCut,
 } from './tree.js';
-import { fileIcon, fileKind, nextSort, parseSort, relativeTime, sortDescription, sortEntries, splitName, typeLabel } from './files.js';
+import { childrenQuery, fileIcon, fileKind, nextSort, parseSort, relativeTime, sortDescription, splitName, typeLabel } from './files.js';
 import { addShortcut, isMacPlatform } from './shortcuts.js';
 import { extendSelection, moveIndex, selectionText, toggleSelection } from './selection.js';
 import { settleAll, softly } from './skeleton.js';
@@ -163,6 +163,7 @@ setupMenu($('more-button'), $('more-menu'));
 // await: a `let` or `const` further down would still be unusable when `reload` draws the list.
 let items = [];
 let next = null;
+let listing = 0; // counts the lists cleared; a page asked for before the latest is dropped
 const selected = new Set(); // ids of the checked items
 let tray = null; // the upload tray, made just after the uploads it shows
 let switching = 0; // the latest folder asked for by switchTo; older answers are dropped
@@ -394,7 +395,7 @@ async function updateSourceNow() {
 
 // ---- the listing ----
 
-async function reload({ preserve = false } = {}) {
+async function reload({ preserve = false, refreshTree = true } = {}) {
   const keptSelection = preserve ? new Set(selected) : new Set();
   const active = preserve ? document.activeElement : null;
   const focusedId = active?.closest?.('[data-id]')?.dataset.id ?? null;
@@ -413,10 +414,11 @@ async function reload({ preserve = false } = {}) {
       (focusedAction ? row?.querySelector('button.menu-button') : row)?.focus();
     }
   }
-  tree?.refresh();
+  if (refreshTree) tree?.refresh();
 }
 
 function clearList() {
+  listing += 1; // a page still on its way belongs to the list as it was
   items = [];
   next = null;
   selected.clear();
@@ -426,12 +428,13 @@ function clearList() {
 
 /** The query of a page of the listing after `after` (null for the first). */
 function listQuery(after) {
-  const grid = view === 'grid' || view === 'photos';
-  return `limit=${grid ? GRID_PAGE : PAGE}${grid ? `&view=${view}` : ''}${after ? `&after=${encodeURIComponent(after)}` : ''}`;
+  return childrenQuery({ view, sort, after, limit: view === 'grid' || view === 'photos' ? GRID_PAGE : PAGE });
 }
 
 async function loadPage() {
-  takePage(await api('GET', `/nodes/${seg(nodeId)}/children?${listQuery(next)}`));
+  const asked = listing;
+  const result = await api('GET', `/nodes/${seg(nodeId)}/children?${listQuery(next)}`);
+  if (asked === listing) takePage(result);
 }
 
 /** Adds the page of the listing `result` answered, or says why there is none. */
@@ -463,7 +466,8 @@ function render() {
   $('photos').hidden = !photos || items.length === 0;
   if (photos) showPhotos();
   $('items').replaceChildren(...(grid ? items.map(tile) : []));
-  $('file-rows').replaceChildren(...(grid || photos ? [] : sortEntries(items, sort.key, sort.direction).map(row)));
+  // The server lists the pages in the chosen order, so the rows are drawn as they came.
+  $('file-rows').replaceChildren(...(grid || photos ? [] : items.map(row)));
   showSort();
   showSelection();
   showCut();
@@ -514,18 +518,23 @@ function setupSort() {
   });
 }
 
-function sortBy(chosen) {
+/**
+ * Sorts the list by `chosen`: the server orders the whole folder, so the list is read again
+ * from its first page, and Show more carries on in the same order.
+ */
+async function sortBy(chosen) {
   sort = chosen;
   try {
     localStorage.setItem('sharecraft-library-sort', JSON.stringify(sort));
   } catch {
     // not remembered; the list is still sorted
   }
-  render();
+  showSort();
+  if (view === 'list') await reload({ preserve: true, refreshTree: false });
   $('sort-status').textContent = sortDescription(sort);
 }
 
-/** Marks the sorted column (aria-sort and its arrow) and says when only part is loaded. */
+/** Marks the sorted column (aria-sort and its arrow). */
 function showSort() {
   for (const th of $('file-table').querySelectorAll('th[data-sort]')) {
     const on = th.dataset.sort === sort.key;
@@ -535,11 +544,6 @@ function showSort() {
   }
   $('sort-narrow').hidden = $('file-table').hidden;
   $('sort-select').value = `${sort.key}:${sort.direction}`;
-  const partial = view === 'list' && next !== null && (sort.key !== 'name' || sort.direction !== 'ascending');
-  $('sort-note').hidden = !partial;
-  $('sort-note').textContent = partial
-    ? `Sorted among the ${items.length} items loaded so far. Show more loads the rest.`
-    : '';
 }
 
 /** Rewrites every "5 minutes ago" from the time it stands for. */
@@ -1288,9 +1292,8 @@ $('bulk-copy').addEventListener('click', () => askMove(selectedItems(), 'copy'))
 async function deleteItems(list) {
   if (list.length === 0) return;
   if (list.length === 1 && actionsFor === list[0].id) {
-    const order = sortEntries(items, sort.key, sort.direction);
-    const at = order.findIndex((item) => item.id === list[0].id);
-    actionsFor = (order[at + 1] ?? order[at - 1])?.id ?? null;
+    const at = items.findIndex((item) => item.id === list[0].id);
+    actionsFor = (items[at + 1] ?? items[at - 1])?.id ?? null;
   }
   await runBulk('delete', list, null);
 }

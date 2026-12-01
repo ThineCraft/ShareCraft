@@ -15,9 +15,9 @@ use axum::response::{IntoResponse, Response};
 use collab_core::ids::{DocId, GroupId, NodeId, UserId};
 use protocol::RemovedReason;
 use records::{
-    Access, AccessError, AssignmentView, Crumb, Cursor, Db, Editor, LibraryKind, LinkKind, Listed,
-    Node, NodeKind, PendingState, Perms, Principal, PrincipalView, RoleRef, SourceKind, SourceMode,
-    User, WriteState,
+    Access, AccessError, AssignmentView, ChildSort, Crumb, Cursor, Db, Editor, LibraryKind,
+    LinkKind, Listed, Node, NodeKind, PendingState, Perms, Principal, PrincipalView, RoleRef,
+    SortBy, SourceKind, SourceMode, User, WriteState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -410,23 +410,55 @@ pub(crate) struct ChildrenQuery {
     limit: Option<u32>,
     /// `grid` for the thumbnail grid of an image library, `photos` for its Album view.
     view: Option<String>,
+    /// What the children are listed by: `name` (when absent), `modified` or `type`.
+    sort: Option<String>,
+    /// `asc` (when absent) or `desc`.
+    dir: Option<String>,
 }
 
 impl ChildrenQuery {
     /// The page asked for: where it starts and how many children at most. `422` for a limit
-    /// outside 1 to 500 or an `after` that is not a `next`.
+    /// outside 1 to 500 or an `after` that is not a `next` of a listing by name.
     pub(crate) fn page(&self) -> Result<(Option<Cursor>, u32), ApiError> {
-        self.page_of(DEFAULT_LIMIT, MAX_LIMIT)
+        self.page_of(DEFAULT_LIMIT, MAX_LIMIT, ChildSort::NAME)
     }
 
-    /// The page asked for, `default` children when no limit is named and at most `most`.
-    fn page_of(&self, default: u32, most: u32) -> Result<(Option<Cursor>, u32), ApiError> {
+    /// The order asked for: `sort` and `dir`. `422` for any other words.
+    fn sort(&self) -> Result<ChildSort, ApiError> {
+        let by = match self.sort.as_deref() {
+            None | Some("name") => SortBy::Name,
+            Some("modified") => SortBy::Modified,
+            Some("type") => SortBy::Type,
+            Some(_) => return Err(ApiError::InvalidRequest),
+        };
+        let descending = match self.dir.as_deref() {
+            None | Some("asc") => false,
+            Some("desc") => true,
+            Some(_) => return Err(ApiError::InvalidRequest),
+        };
+        Ok(ChildSort { by, descending })
+    }
+
+    /// The page asked for, `default` children when no limit is named and at most `most`, of a
+    /// listing in `sort`: an `after` must be the `next` of a page in the same order.
+    fn page_of(
+        &self,
+        default: u32,
+        most: u32,
+        sort: ChildSort,
+    ) -> Result<(Option<Cursor>, u32), ApiError> {
         let limit = self.limit.unwrap_or(default);
         if !(1..=most).contains(&limit) {
             return Err(ApiError::InvalidRequest);
         }
         let after = match self.after.as_deref() {
-            Some(text) => Some(decode_cursor(text).ok_or(ApiError::InvalidRequest)?),
+            Some(text) => Some(
+                decode_cursor(text)
+                    .filter(|cursor| {
+                        cursor.sort == sort && (sort.by != SortBy::Type || cursor.label.is_some())
+                    })
+                    .ok_or(ApiError::InvalidRequest)?,
+            ),
             None => None,
         };
         Ok((after, limit))
@@ -677,9 +709,11 @@ impl ChildrenPage {
     }
 }
 
-/// `GET /api/nodes/{id}/children?after=&limit=&view=`: one page of the children the caller
-/// can see, folders before files, then by name. `limit` is 1 to 500 (100 if absent); `after`
-/// is the `next` of the previous page. `view=grid`, for an image library or a folder in one
+/// `GET /api/nodes/{id}/children?after=&limit=&view=&sort=&dir=`: one page of the children the
+/// caller can see, folders before files, then by name, or by `sort` (`name`, `modified` or
+/// `type`, see [`SortBy`]) in `dir` (`asc` or `desc`), so that every page continues the same
+/// order across the whole folder. `limit` is 1 to 500 (100 if absent); `after` is the `next` of
+/// the previous page, in the same order (`422` otherwise). `view=grid`, for an image library or a folder in one
 /// only (`422` elsewhere, and for any other view), pages the same way with 1 to 200 (200 if
 /// absent). `view=photos` is the grid's listing with each picture's `photo`: `{width, height,
 /// taken_at?}` (see [`ChildrenPage::with_photos`]). A file the file policies there now refuse
@@ -699,13 +733,14 @@ pub(crate) async fn children(
         Some("photos") => (true, true),
         Some(_) => return Err(ApiError::InvalidRequest),
     };
+    let sort = query.sort()?;
     let (after, limit) = if grid {
-        query.page_of(GRID_LIMIT, GRID_LIMIT)?
+        query.page_of(GRID_LIMIT, GRID_LIMIT, sort)?
     } else {
-        query.page()?
+        query.page_of(DEFAULT_LIMIT, MAX_LIMIT, sort)?
     };
     let (listed, next) = db
-        .children(signed.session.user.id, id, after.as_ref(), limit)
+        .sorted_children(signed.session.user.id, id, sort, after.as_ref(), limit)
         .await
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
