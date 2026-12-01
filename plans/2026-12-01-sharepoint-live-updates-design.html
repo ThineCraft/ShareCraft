@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live SharePoint updates design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Live SharePoint updates: design</h1>
+<p class="sub">Design, 1 December 2026. Branch <code>sharepoint-live</code>, from <code>main</code> at <code>0e17e14</code>. Decisions D138 to D150. The owner chose approach C below on 1 December 2026 (&ldquo;Fast checks, then webhooks&rdquo;). Graph details marked <em>to confirm</em> must be checked against Microsoft Learn, or on the owner&rsquo;s tenant, before they are built on.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> When someone edits a file in SharePoint, the people looking at that library in ShareCraft see the change within seconds, without reloading. Three parts, built in this order. <b>Part 1:</b> an open library page keeps a one-way live connection to the server and refreshes its list when the server says the library changed, whatever changed it (a SharePoint check or another ShareCraft user). <b>Part 2:</b> while anyone has a SharePoint library open, the server asks SharePoint for that library&rsquo;s changes every 3 seconds, instead of every 2 to 30 minutes. <b>Part 3:</b> SharePoint webhooks tell ShareCraft when a library changes, so libraries nobody is watching stay current too, with fewer requests; Part 2 stays as the safety net because webhooks can arrive late.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> The owner&rsquo;s words: &ldquo;Someone edits in SharePoint, others see it in ShareCraft instantly.&rdquo; Today a quiet library is checked only every 30 minutes (2 minutes, doubling after each check that found nothing), and an open page does not change until it is reloaded. On 1 December 2026 an edit made at 18:24 (through melli) showed on the test server only when &ldquo;Update now&rdquo; was clicked at 18:31; the scheduled check was 18:47.</p>
+<ul class="band">
+<li>Goal: an edit in SharePoint appears on every open ShareCraft page of that library within about 5 seconds (Parts 1 and 2), measured on melli, while up to 5 libraries of one tenant are watched at once; with more, each is checked less often (D146). (Claude&rsquo;s call.)</li>
+<li>Goal: changes made by another ShareCraft user (upload, rename, move, delete, a new folder, a saved edit) appear on open pages of that library the same way, for every kind of library, not only SharePoint ones.</li>
+<li>Goal: a library nobody is watching is still current within a minute or so of a SharePoint edit when webhooks work (Part 3).</li>
+<li>Goal: SharePoint never throttles a tenant because of ShareCraft&rsquo;s checks.</li>
+<li>Non-goal: live updates of other pages (the file page, Home, the Admin centre). They can use the same channel later.</li>
+<li>Non-goal: fast checks for GitHub, S3 or file-share libraries. They get Part 1 (ShareCraft&rsquo;s own changes and their normal syncs) only.</li>
+<li>Non-goal: rich webhook payloads. A notification only says &ldquo;something changed&rdquo;; the change feed says what.</li>
+<li>Anti-goal: a refresh that throws away what the person is doing (scroll position, selection, sort, an open menu, a rename being typed, an upload in progress).</li>
+<li>Anti-goal: telling anyone about a library they cannot open, or a public address that lets an outsider do more than ask for a check.</li>
+</ul>
+
+<h2>2. Approaches considered</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>Trade-offs</th></tr></thead>
+<tbody>
+<tr><td><b>A. Fast checks while watched</b></td><td>About 3 to 5 seconds. Works anywhere, the test server included. About 20 small requests a minute for each library someone has open.</td></tr>
+<tr><td><b>B. SharePoint webhooks</b></td><td>Almost no load. Needs a public HTTPS address (melli has one), subscription renewal and validation. Microsoft promises delivery only &ldquo;soon&rdquo;: usually seconds, sometimes a minute. Unknown whether a <code>Sites.Selected</code> app may subscribe.</td></tr>
+<tr><td><b>C. A, then B (chosen)</b></td><td>A gives &ldquo;instant&rdquo; first and is testable on the test server; B keeps unwatched libraries current; A covers B&rsquo;s late deliveries.</td></tr>
+<tr><td>Rejected: &ldquo;last 10 by modified date&rdquo;</td><td>Misses deletes, moves and permission changes, none of which change a file&rsquo;s modified time. The change feed (delta link) already returns exactly what changed since the last check.</td></tr>
+</tbody>
+</table></div>
+
+<h2>3. Part 1: pages that refresh themselves</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D138</td><td><b>The channel.</b> <code>GET /api/libraries/{id}/events</code>, a server-sent event stream (<code>text/event-stream</code>), for anyone signed in who may open the library; anyone else gets the same answer as for the library itself. One-way is enough, and it passes through Cloudflare. (Claude&rsquo;s call, accepted with the approach.)</td></tr>
+<tr><td>D139</td><td><b>What it sends.</b> <code>event: changed</code> with <code>{"library": id}</code> when the library&rsquo;s listing or its status changed. Nothing about what changed: the page asks the normal routes, so access rules stay in one place. A comment line every 25 seconds keeps Cloudflare (which closes idle connections after 100 seconds) from cutting it. Events for one library are coalesced to at most one a second.</td></tr>
+<tr><td>D138a</td><td><b>Access that ends.</b> Every 25 seconds (with the keep-alive line) and before each event, the server checks again that the session is still signed in and may still open the library; if not, it closes the stream, and the page&rsquo;s next request meets the normal answer (sign-in page or no access). The stream never carries anything the normal routes would not show. (Claude&rsquo;s call, from the builder check.)</td></tr>
+<tr><td>D140</td><td><b>Where events come from.</b> (1) A sync of the library that applied changes (any kind of library). (2) A change made through ShareCraft in that library: upload, saved edit, rename, move, delete, restore, new folder, permission change on an item. (3) A change of the library&rsquo;s status (syncing, away, back). The builder finds one central place per kind rather than one call per route.</td></tr>
+<tr><td>D141</td><td><b>One process.</b> Events travel inside the server process (a broadcast per library). ShareCraft already runs one server process per database (the queue claim and the S3 writer rely on it); several processes would need a database notification instead, which is left out until then.</td></tr>
+<tr><td>D142</td><td><b>The page.</b> The library page opens the stream for the library shown while the tab is visible, closes it when hidden, and reopens it when visible again. On <code>changed</code> it refreshes the list and the banner as it does today after its own actions (<code>reload({preserve: true})</code>), keeping scroll, selection, sort and open folders. While a rename is being typed, a dialog is open or an upload runs, the refresh waits until that ends. After the stream reconnects it refreshes once, since events may have been missed.</td></tr>
+</tbody>
+</table></div>
+
+<h2>4. Part 2: fast checks while someone is watching</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D143</td><td><b>Watched.</b> A SharePoint library is watched while at least one event stream for it is open (Part 1). The server counts streams per library. Each ShareCraft library keeps its own change feed, as today, so two folder libraries on one drive are two checks; sharing one feed per drive is left out. (Claude&rsquo;s call, from the builder check.)</td></tr>
+<tr><td>D144</td><td><b>How fast.</b> A watched library is checked every <b>3 seconds</b>, the first time as soon as it becomes watched. When the last stream closes it returns to its normal schedule (its poll time, then doubling up to 30 minutes), counting from its last check. A check that finds changes still resets the quiet count, as today.</td></tr>
+<tr><td>D145</td><td><b>Cheap when quiet.</b> A check that finds nothing is one change-feed request and a few database reads, as the sync already does (<code>Look::Unchanged</code>). It must not write to the database every 3 seconds: the &ldquo;Checked &hellip; ago&rdquo; time of fast checks is kept in memory and written at most once a minute.</td></tr>
+<tr><td>D146</td><td><b>SharePoint&rsquo;s limits.</b> Fast checks of one tenant are spaced at least 1 second apart in total, so with many libraries watched each is checked less often rather than the tenant being flooded (ten watched libraries: each about every 10 seconds). When SharePoint answers 429 or 503 with a wait, fast checks for that tenant stop for that wait. Normal checks behave as today.</td></tr>
+<tr><td>D147</td><td><b>Both modes.</b> Read-only and read-and-write libraries, whole libraries and folder libraries are treated alike. A library that is away (SharePoint unreachable) keeps its current retry rule; watching it does not make it retry faster.</td></tr>
+</tbody>
+</table></div>
+
+<h2>5. Part 3: SharePoint webhooks</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D148</td><td><b>Shipped in two steps, Part 3 fails safe.</b> Parts 1 and 2 are built, tested and shipped first, on their own. Part 3 then starts with its notification address (D150) and the subscription request (D149), shipped to melli with the owner&rsquo;s go-ahead, because Microsoft checks the address while creating a subscription and only melli can be reached. The request is <code>POST /subscriptions</code>, resource <code>drives/{drive-id}/root</code>, change type <code>updated</code> (the only one a drive root supports), with ShareCraft&rsquo;s app (<code>Sites.Selected</code> plus its per-site role). If Microsoft refuses it, ShareCraft logs Microsoft&rsquo;s answer once, makes no further attempts for that drive until the server restarts, and everything else works as with Parts 1 and 2; the owner then decides whether a wider permission is worth it. (Claude&rsquo;s call, from the builder check.) <em>To confirm</em>: the longest expiry for a drive subscription (believed about 42,300 minutes, some 29 days).</td></tr>
+<tr><td>D149</td><td><b>Subscriptions.</b> One per approved SharePoint library (drive), not per ShareCraft library: folder libraries on the same drive share it. A table keeps the subscription id, the drive&rsquo;s approval, its expiry and a hash of its client state (a random secret made for it; the secret itself is only in the subscription, never in logs). Made when the first ShareCraft library on that drive connects, renewed when less than 3 days are left, made anew if renewal answers 404, deleted when the last library on that drive disconnects or the approval is withdrawn. Only made when the server has a public HTTPS address (<code>SHARECRAFT_PUBLIC_URL</code>); the test server simply has none.</td></tr>
+<tr><td>D150</td><td><b>The notification address.</b> <code>POST /api/graph/notify</code>, needing no sign-in. With <code>?validationToken=</code> it answers <code>200</code>, <code>text/plain</code>, the token, within 10 seconds. Otherwise it reads at most 1 MB, answers <code>202</code> at once, and for each notification whose subscription is known and whose client state matches (compared in constant time) wakes every ShareCraft library on that drive: a normal check, whose change feed says what changed. Unknown or mismatched notifications are dropped silently. A subscription that sends more than a few notifications a second wakes its libraries at most once a second. The normal schedule and the fast checks stay as they are: a late or lost notification only means the next check finds it.</td></tr>
+</tbody>
+</table></div>
+
+<h2>6. Constraints</h2>
+<ul class="band">
+<li>Nothing on melli or any PC needs per-machine admin work; webhooks use the address melli already serves.</li>
+<li>No secret is built into the program; subscription secrets live only in the subscription and as hashes in the database.</li>
+<li>One server process per database (D141).</li>
+<li>Cloudflare sits in front of melli: the event stream must not be buffered or cached, and Cloudflare&rsquo;s bot or access rules must let Microsoft reach <code>/api/graph/notify</code>. Both are checked on melli. If Cloudflare blocks Microsoft, the builder brings the exact rule needed to the owner, who decides and changes Cloudflare.</li>
+<li>Tests run against the fake Graph: it gains subscriptions (create, renew, delete, validation call) and a way for a test to send a notification; the page&rsquo;s refresh rules get web tests.</li>
+</ul>
+
+<h2>7. Left to the builder</h2>
+<ul class="band">
+<li>Where in the code each event source (D140) hooks in, and how the per-library broadcast and watcher count are kept.</li>
+<li>How fast checks are scheduled next to the sync worker&rsquo;s existing wake-ups, as long as a library is never synced twice at once.</li>
+<li>The table and migration for subscriptions, and the renewal task&rsquo;s timing.</li>
+<li>How the page tells that someone is mid-action (D142).</li>
+</ul>
+
+<h2>8. Risks</h2>
+<ul class="band">
+<li>A <code>Sites.Selected</code> app may not be allowed to subscribe (D148). Parts 1 and 2 stand on their own if so.</li>
+<li>Microsoft may deliver notifications late; Part 2 covers watched libraries.</li>
+<li>Many watched libraries on one tenant slow each one&rsquo;s fast checks (D146); still far faster than today.</li>
+</ul>
+</main>
+</body>
+</html>
