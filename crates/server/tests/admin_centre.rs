@@ -486,3 +486,54 @@ async fn live_mode_asks_only_for_what_came_since() {
     .await;
     assert!(status.is_client_error());
 }
+
+#[tokio::test]
+async fn the_heatmap_counts_sign_ins_by_weekday_and_hour() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let bob = server.user("bob").await;
+    let refused = server
+        .http(None)
+        .post(server.url("/api/session"))
+        .json(&json!({ "email": bob.email, "password": "not the password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, _) = call(
+        &server,
+        Some(&bob),
+        Method::GET,
+        "/api/admin/sign-in-hours",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/sign-in-hours",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["time_zone"], "UTC");
+    assert_eq!(body["days"], 30);
+    let hours = body["hours"].as_array().unwrap();
+    let total = |key: &str| hours.iter().map(|h| h[key].as_i64().unwrap()).sum::<i64>();
+    assert!(total("sign_ins") >= 2, "{body}");
+    assert_eq!(total("failed"), 1, "{body}");
+    let now = time::OffsetDateTime::now_utc();
+    let refused_at = hours
+        .iter()
+        .find(|h| h["failed"].as_i64() == Some(1))
+        .unwrap();
+    assert_eq!(
+        refused_at["dow"].as_i64(),
+        Some(i64::from(now.weekday().number_from_monday()))
+    );
+    assert!(refused_at["hour"].as_i64().unwrap() <= 23);
+}

@@ -33,6 +33,18 @@ pub struct SignInDay {
     pub locked: i64,
 }
 
+/// Sign-ins in one hour of one weekday, in the organisation's time zone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInHour {
+    /// ISO weekday: 1 Monday to 7 Sunday.
+    pub dow: i32,
+    /// Hour of the day, 0 to 23.
+    pub hour: i32,
+    /// Sessions started.
+    pub sign_ins: i64,
+    /// Sign-ins refused for a known account.
+    pub failed: i64,
+}
 /// The most events one page of the activity log holds.
 pub const EVENT_PAGE_MAX: i64 = 200;
 
@@ -214,6 +226,38 @@ impl Db {
             day = next;
         }
         Ok(out)
+    }
+
+    /// Sign-ins and refused sign-ins since `since`, counted by ISO weekday (1 Monday to 7
+    /// Sunday) and hour (0 to 23) in `time_zone`, an IANA name already checked by
+    /// [`crate::validate_time_zone`]. Hours with neither are left out.
+    pub async fn sign_in_hours(
+        &self,
+        since: OffsetDateTime,
+        time_zone: &str,
+    ) -> Result<Vec<SignInHour>, DbError> {
+        let rows: Vec<(i32, i32, i64, i64)> = sqlx::query_as(
+            "select extract(isodow from at at time zone $2)::int, \
+                    extract(hour from at at time zone $2)::int, \
+                    count(*) filter (where kind = 'session.started'), \
+                    count(*) filter (where kind = 'sign_in.failed') \
+             from events \
+             where kind in ('session.started', 'sign_in.failed') and at >= $1 \
+             group by 1, 2 order by 1, 2",
+        )
+        .bind(since)
+        .bind(time_zone)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(dow, hour, sign_ins, failed)| SignInHour {
+                dow,
+                hour,
+                sign_ins,
+                failed,
+            })
+            .collect())
     }
 
     /// When each account last signed in and when it was created, by account.

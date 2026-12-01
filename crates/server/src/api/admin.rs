@@ -412,6 +412,36 @@ pub(crate) async fn events(
     Ok(Json(json!({ "events": events, "next": next })))
 }
 
+/// How far back the sign-in heatmap looks, in days.
+const HEATMAP_DAYS: i64 = 30;
+
+/// `GET /api/admin/sign-in-hours`: sign-ins and refused sign-ins of the last thirty days by
+/// weekday and hour, in the organisation's default time zone, as `{time_zone, days, hours:
+/// [{dow, hour, sign_ins, failed}]}` (`dow` 1 Monday to 7 Sunday; empty hours left out).
+/// Administrators only.
+pub(crate) async fn sign_in_hours(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&signed)?;
+    let db = state.db();
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let time_zone = db.regional_defaults().await.map_err(unavailable)?.time_zone;
+    let since = time::OffsetDateTime::now_utc() - time::Duration::days(HEATMAP_DAYS);
+    let hours = db
+        .sign_in_hours(since, &time_zone)
+        .await
+        .map_err(unavailable)?;
+    let hours: Vec<Value> = hours
+        .iter()
+        .map(
+            |h| json!({ "dow": h.dow, "hour": h.hour, "sign_ins": h.sign_ins, "failed": h.failed }),
+        )
+        .collect();
+    Ok(Json(
+        json!({ "time_zone": time_zone, "days": HEATMAP_DAYS, "hours": hours }),
+    ))
+}
 /// How many days of sign-in activity the overview shows.
 const OVERVIEW_DAYS: u16 = 14;
 /// An administrator who has not signed in for this many days is counted as stale.

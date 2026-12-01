@@ -7,6 +7,7 @@
 import { api, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, mountAdminShell } from './admin-shell.js';
 import { ACTIVITY_FILTERS, eventSentence, eventsCsv, eventTone, eventsQuery, filterOf, groupByDay } from './activity-log-text.js';
+import { drawHeatmap } from './sign-in-heatmap.js';
 
 const $ = (id) => document.getElementById(id);
 const state = { filter: 'all', person: '', days: '30', next: null, events: [], fresh: new Set() };
@@ -14,6 +15,10 @@ const state = { filter: 'all', person: '', days: '30', next: null, events: [], f
 const LIVE_SECONDS = 8;
 const live = { on: false, timer: null };
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+/** Weekday names in the reader's language, Monday first (2024-01-01 was a Monday). */
+const weekdayNames = (style) => Array.from({ length: 7 }, (_, i) => new Intl.DateTimeFormat(undefined, { weekday: style, timeZone: 'UTC' }).format(Date.UTC(2024, 0, 1 + i)));
+/** The heatmap is fetched once, the first time the Sign-ins view is shown. */
+const heatmap = { drawn: false };
 
 const me = await requireMe();
 setupTopbar(me, $('error'));
@@ -88,6 +93,7 @@ async function fillPeople() {
 
 async function load({ append = false } = {}) {
   showMessage($('error'), '');
+  showHeatmap();
   const query = eventsQuery({ filter: state.filter, person: state.person, days: state.days, before: append ? state.next : null });
   $('more').disabled = true;
   $('log').setAttribute('aria-busy', 'true');
@@ -104,6 +110,20 @@ async function load({ append = false } = {}) {
   draw();
 }
 
+/** Shows the week-by-hour heatmap above the Sign-ins view, and hides it for the others. */
+async function showHeatmap() {
+  const wanted = state.filter === 'sign_in';
+  $('heatmap').hidden = !wanted;
+  if (!wanted || heatmap.drawn) return;
+  heatmap.drawn = true;
+  const result = await api('GET', '/admin/sign-in-hours');
+  if (!result.ok) {
+    heatmap.drawn = false;
+    $('heatmap-body').replaceChildren(h('p', { class: 'meta' }, messageFor(result.error)));
+    return;
+  }
+  drawHeatmap($('heatmap-body'), result.data, { dayNames: weekdayNames('long'), shortNames: weekdayNames('short'), h });
+}
 function draw() {
   const groups = groupByDay(state.events);
   $('log').replaceChildren(...groups.map((group) => h(
