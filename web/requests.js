@@ -17,6 +17,7 @@ import {
   organisationChrome,
 } from './common.js';
 import { mountAdminShell } from './admin-shell.js';
+import { fillEmpty } from './calm-empty.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -39,6 +40,7 @@ async function refresh() {
   const result = await api('GET', '/requests');
   if (!result.ok) return note(messageFor(result.error), true);
   $('empty').hidden = result.data.length > 0;
+  if (result.data.length === 0) fillEmpty($('empty'), 'requests', { isAdmin: me.is_admin });
   $('requests').replaceChildren(...result.data.map(requestRow));
 }
 

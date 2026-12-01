@@ -2418,3 +2418,13 @@ td.heat{display:table-cell}
 /* Who last changed a setting (admin iteration 20) */
 .changed-by{margin:calc(-1 * var(--space-1)) 0 var(--space-2);color:var(--muted);font-size:var(--text-xs)}
 .changed-by::before{content:"";display:inline-block;width:6px;height:6px;margin-inline-end:var(--space-2);border-radius:50%;background:var(--accent-ink);vertical-align:middle;opacity:.7}
+/* Calm empty states for Quarantine and Access requests (admin iteration 21) */
+.calm-empty{margin:var(--space-3) 0;padding:var(--space-5) var(--space-5) var(--space-4);border:1px dashed var(--line);border-radius:var(--radius-lg);background:var(--paper)}
+.calm-title{margin:0 0 var(--space-2);font-size:var(--text-md);font-weight:600}
+.calm-title::before{content:"\2713";display:inline-grid;place-items:center;width:24px;height:24px;margin-inline-end:var(--space-2);border-radius:50%;background:color-mix(in srgb,var(--ok) 18%,transparent);color:var(--ok);font-size:var(--text-sm)}
+.calm-advice{margin:0 0 var(--space-3);color:var(--muted);font-size:var(--text-sm)}
+.calm-advice.warn{padding:var(--space-2) var(--space-3);border-radius:var(--radius-md);background:var(--warn-bg);color:var(--warn-ink)}
+.calm-recent-heading{margin:var(--space-3) 0 var(--space-1);font-size:var(--text-sm);color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.calm-recent{list-style:none;margin:0 0 var(--space-2);padding:0;font-size:var(--text-sm)}
+.calm-recent li{display:flex;justify-content:space-between;gap:var(--space-3);padding:var(--space-1) var(--space-2);border-radius:var(--radius-sm)}
+.calm-recent li:nth-child(even){background:var(--band)}

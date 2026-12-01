@@ -17,6 +17,7 @@ import {
   showMessage,
 } from './common.js';
 import { mountAdminShell } from './admin-shell.js';
+import { fillEmpty } from './calm-empty.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -40,6 +41,7 @@ async function load() {
   if (!result.ok) return showMessage(error, messageFor(result.error));
   $('entries').replaceChildren(...result.data.map((entry) => quarantineRow(entry, act)));
   $('empty').hidden = result.data.length > 0;
+  if (result.data.length === 0) fillEmpty($('empty'), 'quarantine', { isAdmin: me.is_admin });
 }
 
 function act(action, entry) {
