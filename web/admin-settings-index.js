@@ -31,6 +31,14 @@ export const ADMIN_SETTINGS = Object.freeze([
   { key: 'brand', label: 'Brand centre', section: 'Brand centre', href: '/brand-centre.html', keywords: 'theme colours colors logo fonts' },
   { key: 'quarantine', label: 'Quarantine', section: 'Quarantine', href: '/quarantine.html', keywords: 'infected threats virus held release' },
   { key: 'requests', label: 'Requests for access', section: 'Access requests', href: '/requests.html', keywords: 'approve decline permission ask' },
+  { key: 'report', label: 'Configuration report', section: 'Overview', href: '/admin-report.html', keywords: 'audit print pdf export summary handover documentation' },
+  { key: 'setup-guide', label: 'Getting started guide', section: 'Overview', href: '/admin.html?setup=1', keywords: 'setup onboarding first steps checklist begin' },
+  { key: 'import-people', label: 'Import people from CSV', section: 'People', href: '/people.html?import=1', keywords: 'bulk upload csv spreadsheet many users accounts' },
+  { key: 'signed-in-now', label: 'Who is online now', section: 'People', href: '/people.html?show=online', keywords: 'signed in sessions active logged in devices sign out everywhere' },
+  { key: 'live-activity', label: 'Watch activity live', section: 'Activity log', href: '/activity-log.html?live=1', keywords: 'live real time stream tail monitor now' },
+  { key: 'sign-in-heatmap', label: 'When people sign in', section: 'Activity log', href: '/activity-log.html?filter=sign_in#heatmap', keywords: 'heatmap hours busiest times attack night' },
+  { key: 'settings-history', label: 'Settings history', section: 'Activity log', href: '/activity-log.html?filter=settings', keywords: 'who changed setting configuration audit' },
+  { key: 'roles-matrix', label: 'Compare roles', section: 'Roles', href: '/roles.html#matrix-heading', keywords: 'matrix permissions table glance difference' },
 ]);
 
 /** The palette group of these, shown only while something is typed. */

@@ -102,8 +102,11 @@ if (!me.is_admin) {
   $('add-button').hidden = false;
   $('add-button').addEventListener('click', openAdd);
   $('import-button').hidden = false;
-  $('import-button').addEventListener('click', () => openImportDialog({ existing: () => view.people.map((person) => person.email), done: () => showUsers({ changed: true }) }));
+  const openImport = () => openImportDialog({ existing: () => view.people.map((person) => person.email), done: () => showUsers({ changed: true }) });
+  $('import-button').addEventListener('click', openImport);
   await showUsers();
+  // The command palette's "Import people from CSV" comes here with ?import=1.
+  if (params.get('import') === '1') openImport();
 }
 settleAll(); // what could not be drawn is put back as it was (skeleton.js)
 

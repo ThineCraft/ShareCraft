@@ -200,3 +200,13 @@ test('administrators find settings by name or by the words people use, only once
   for (const setting of ADMIN_SETTINGS) assert.match(setting.href, /^\/[a-z-]+\.html([?#].+)?$/, setting.key);
   assert.equal(new Set(ADMIN_SETTINGS.map((s) => s.key)).size, ADMIN_SETTINGS.length);
 });
+
+test('the newer admin tasks are found by the words people use', () => {
+  const groups = paletteGroups({ me: { is_admin: true } });
+  const first = (query) => rankResults(groups, query).find((g) => g.id === 'settings')?.items[0]?.href;
+  assert.equal(first('csv'), '/people.html?import=1');
+  assert.equal(first('online'), '/people.html?show=online');
+  assert.equal(first('audit print'), '/admin-report.html');
+  assert.equal(first('heatmap'), '/activity-log.html?filter=sign_in#heatmap');
+  assert.equal(first('live'), '/activity-log.html?live=1');
+});

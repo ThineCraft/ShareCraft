@@ -52,6 +52,9 @@ if (!me.is_admin) {
     load();
   });
   await load();
+  // The command palette's "Watch activity live" comes here with ?live=1.
+  if (new URLSearchParams(location.search).get('live') === '1') setLive(true);
+  if (location.hash === '#heatmap') $('heatmap').scrollIntoView();
 }
 
 function readAddress() {

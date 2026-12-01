@@ -196,6 +196,8 @@ function drawStorage(sites) {
 /** The first-run guide: shown until every step is done or it is hidden. */
 async function showSetup(o) {
   try {
+    // The command palette's "Getting started guide" brings a hidden guide back with ?setup=1.
+    if (new URLSearchParams(location.search).get('setup') === '1') localStorage.removeItem(SETUP_KEY);
     if (localStorage.getItem(SETUP_KEY) === '1') return;
   } catch {
     // storage off: the guide shows until done
