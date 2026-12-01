@@ -214,6 +214,31 @@ export function securityChecks(overview) {
   const stale = Number(o.people?.stale_admins) || 0;
   const blocked = Number(o.blocked_types) || 0;
   const held = Number(o.quarantine) || 0;
+  const connected = Number(o.sources?.total) || 0;
+  const outOfStep = Number(o.sources?.failing) || 0;
+  const tenants = Number(o.microsoft365_connections) || 0;
+  const secrets = Array.isArray(o.secrets) ? o.secrets : [];
+  const storage = [];
+  // Only for an organisation that uses connected storage or Microsoft 365.
+  if (connected > 0) {
+    storage.push({
+      key: 'storage',
+      ok: outOfStep === 0,
+      title: 'Every connected library is in step',
+      detail: outOfStep === 0 ? `All ${countText(connected, ['connected library', 'connected libraries'])} synced or waiting normally.` : `${countText(outOfStep, ['is', 'are'])} failing or refused by the storage.`,
+      href: '/storage.html?show=attention',
+    });
+  }
+  if (tenants > 0) {
+    const expired = secrets.filter((s) => s.status === 'expired').length;
+    storage.push({
+      key: 'secrets',
+      ok: secrets.length === 0,
+      title: 'Microsoft 365 secrets are current',
+      detail: secrets.length === 0 ? 'None runs out within 30 days.' : expired > 0 ? `${countText(expired, ['has', 'have'])} run out.` : `${countText(secrets.length, ['runs', 'run'])} out within 30 days.`,
+      href: '/sharing.html#m365',
+    });
+  }
   return [
     {
       key: 'scanner',
@@ -264,6 +289,7 @@ export function securityChecks(overview) {
       detail: held === 0 ? 'The quarantine is empty.' : `${countText(held, ['file is', 'files are'])} held.`,
       href: '/quarantine.html',
     },
+    ...storage,
   ];
 }
 

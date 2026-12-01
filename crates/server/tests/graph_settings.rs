@@ -837,6 +837,7 @@ async fn the_overview_names_secrets_that_run_out() {
         .call(&env.admin, Method::GET, "/api/admin/overview", None)
         .await;
     assert_eq!(overview["secrets"], json!([]), "{overview}");
+    assert_eq!(overview["microsoft365_connections"], 0, "{overview}");
     let soon = OffsetDateTime::now_utc().date() + Duration::days(10);
     let mut body = env.tenant_body(Some(&env.secret));
     body["secret_expires"] = json!(soon.to_string());

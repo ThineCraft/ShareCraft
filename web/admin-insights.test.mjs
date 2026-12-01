@@ -132,3 +132,17 @@ test('attentionItems: Microsoft 365 secrets that ran out are urgent; ones runnin
   assert.match(soon.text, /^The first stops working on 2026-12-10\./);
   assert.equal(attentionItems({ scanner: true, secrets: [] }).some((item) => item.key.startsWith('secret')), false);
 });
+
+test('securityChecks: storage and Microsoft 365 checks appear only where they are used', () => {
+  const keys = (o) => securityChecks(o).map((check) => check.key);
+  assert.equal(keys({}).includes('storage'), false);
+  assert.equal(keys({}).includes('secrets'), false);
+  const checks = securityChecks({ sources: { total: 3, failing: 1 }, microsoft365_connections: 1, secrets: [{ name: 'C', status: 'expired' }] });
+  const storage = checks.find((c) => c.key === 'storage');
+  assert.equal(storage.ok, false);
+  assert.equal(storage.detail, '1 is failing or refused by the storage.');
+  const secrets = checks.find((c) => c.key === 'secrets');
+  assert.equal(secrets.ok, false);
+  assert.equal(secrets.detail, '1 has run out.');
+  assert.equal(securityChecks({ microsoft365_connections: 2, secrets: [] }).find((c) => c.key === 'secrets').ok, true);
+});

@@ -531,10 +531,8 @@ pub(crate) async fn overview(
         .count();
 
     // Microsoft 365 connections whose client secret has run out or soon will.
-    let secrets: Vec<Value> = db
-        .graph_tenants()
-        .await
-        .map_err(unavailable)?
+    let tenants = db.graph_tenants().await.map_err(unavailable)?;
+    let secrets: Vec<Value> = tenants
         .iter()
         .filter_map(|tenant| {
             let (status, _) = super::settings::secret_standing(tenant.secret_expires, today, false);
@@ -598,6 +596,7 @@ pub(crate) async fn overview(
         "sign_ins": sign_ins,
         "sources": { "total": connected.len(), "failing": failing, "waiting": waiting },
         "secrets": secrets,
+        "microsoft365_connections": tenants.len(),
     })))
 }
 
