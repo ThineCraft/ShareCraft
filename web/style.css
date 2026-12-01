@@ -2512,3 +2512,11 @@ td.heat{display:table-cell}
 .sheet-manage{display:flex;flex-direction:column;gap:var(--space-2);margin-top:var(--space-4);padding-top:var(--space-3);border-top:1px solid var(--line)}
 .sheet-manage h3{margin:0}
 .sheet-manage .field{margin:0}
+
+/* Changes waiting in a library's sheet (connected storage iteration 36) */
+.sheet-waiting{margin-top:var(--space-4)}
+.sheet-changes{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--space-1)}
+.sheet-changes li{display:grid;grid-template-columns:1fr auto;gap:2px var(--space-2);align-items:center;padding:var(--space-2);border-radius:var(--radius-md);background:var(--soft)}
+.sheet-changes li.stop{border-left:3px solid var(--stop-ink)}
+.sheet-changes .change-status{grid-column:1;font-size:var(--text-xs)}
+.sheet-changes button{grid-column:2;grid-row:1 / span 2}

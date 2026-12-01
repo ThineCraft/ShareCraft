@@ -45,7 +45,64 @@ pub struct ConnectedLibrary {
     pub writes_failed: i64,
 }
 
+/// A change made in ShareCraft that is not yet in a library's storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingChange {
+    /// The file or folder it is about.
+    pub node: NodeId,
+    /// Its name now (still there or in the recycle bin).
+    pub name: String,
+    /// `file` (new or changed content), `folder`, `rename` or `delete`.
+    pub what: String,
+    /// `saving` (to be written, or being written) or `failed`.
+    pub state: String,
+    pub error: Option<String>,
+    pub attempts: i32,
+    pub next_try_at: Option<OffsetDateTime>,
+    pub since: OffsetDateTime,
+    pub by: Option<String>,
+}
+
 impl Db {
+    /// The changes waiting to be written to `library`'s storage, failed first, then oldest first.
+    pub async fn waiting_changes(&self, library: NodeId) -> Result<Vec<WaitingChange>, DbError> {
+        let rows = sqlx::query(
+            "select * from ( \
+               select w.node_id, n.name, 'file' as what, \
+                      case when w.state = 'failed' then 'failed' else 'saving' end as state, \
+                      w.error, w.attempts, w.next_try_at, w.first_staged_at as since, u.name as by \
+               from source_writes w join nodes n on n.id = w.node_id left join users u on u.id = w.by_user \
+               where w.library_id = $1 \
+               union all \
+               select o.node_id, n.name, o.kind as what, \
+                      case when o.state = 'failed' then 'failed' else 'saving' end as state, \
+                      o.error, o.attempts, o.next_try_at, o.made_at as since, u.name as by \
+               from sharepoint_ops o join nodes n on n.id = o.node_id left join users u on u.id = o.by_user \
+               where o.library_id = $1 \
+             ) c order by (c.state = 'failed') desc, c.since \
+             limit 200",
+        )
+        .bind(library.0)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(WaitingChange {
+                    node: NodeId(row.try_get::<Uuid, _>("node_id")?),
+                    name: row.try_get("name")?,
+                    what: row.try_get("what")?,
+                    state: row.try_get("state")?,
+                    error: row.try_get("error")?,
+                    attempts: row.try_get("attempts")?,
+                    next_try_at: row.try_get("next_try_at")?,
+                    since: row.try_get("since")?,
+                    by: row.try_get("by")?,
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(DbError::from)
+    }
+
     /// Every connected library in a live site, by site name and then library name.
     pub async fn connected_libraries(&self) -> Result<Vec<ConnectedLibrary>, DbError> {
         let rows = sqlx::query(

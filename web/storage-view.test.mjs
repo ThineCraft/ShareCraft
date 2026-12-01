@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { connectionFacts, disconnectWords, everyText, pollChoices, storageCsv, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
+import { changeWords, connectionFacts, disconnectWords, everyText, pollChoices, storageCsv, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const row = (patch = {}) => ({
@@ -123,4 +123,11 @@ test('disconnectWords: share and SharePoint files go to the bin; S3 and GitHub k
   assert.match(disconnectWords(row({ kind: 'sharepoint' })).done, /Nothing in SharePoint/);
   assert.match(disconnectWords(row({ kind: 's3' })).question, /files stay in the library/);
   assert.equal(disconnectWords(row({ kind: 'github' })).button, 'Disconnect repository');
+});
+
+test('changeWords: failed changes say why and how often; waiting ones when next', () => {
+  assert.deepEqual(changeWords({ what: 'rename', state: 'failed', error: 'Refused.', attempts: 3 }), { what: 'Renamed or moved', tone: 'stop', status: 'Refused. Tried 3 times.' });
+  assert.equal(changeWords({ what: 'file', state: 'failed', attempts: 1 }).status, 'It could not be written. Tried 1 time.');
+  assert.equal(changeWords({ what: 'delete', state: 'saving', next_try_at: 'T' }, (t) => `at ${t}`).status, 'Waiting to be written. Next try at T.');
+  assert.equal(changeWords({ what: 'folder', state: 'saving' }).what, 'New folder');
 });

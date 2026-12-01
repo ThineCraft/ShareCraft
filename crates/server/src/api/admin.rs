@@ -678,3 +678,38 @@ pub(crate) async fn sources(
         .collect();
     Ok(Json(json!({ "libraries": libraries })))
 }
+
+/// `GET /api/admin/sources/{id}/changes`: the changes made in ShareCraft that are waiting to be
+/// written to the library's storage, failed first: `{changes: [{node, name, what, state, error,
+/// attempts, next_try_at, since, by}]}`, at most 200. Administrators only; `400` for an id that
+/// is not one, an empty list for a library with nothing waiting.
+pub(crate) async fn source_changes(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&signed)?;
+    let library = NodeId(parse_id(&id)?);
+    let changes = state
+        .db()
+        .waiting_changes(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let changes: Vec<Value> = changes
+        .iter()
+        .map(|c| {
+            json!({
+                "node": c.node.0.to_string(),
+                "name": c.name,
+                "what": c.what,
+                "state": c.state,
+                "error": c.error,
+                "attempts": c.attempts,
+                "next_try_at": rfc3339(c.next_try_at),
+                "since": rfc3339(Some(c.since)),
+                "by": c.by,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "changes": changes })))
+}

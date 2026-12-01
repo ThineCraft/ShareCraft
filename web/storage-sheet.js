@@ -5,7 +5,7 @@
 import { api, confirmDialog, h, messageFor, pageFor, seg } from './common.js';
 import { eventSentence, eventTone } from './activity-log-text.js';
 import { agoText } from './people-view.js';
-import { connectionFacts, disconnectWords, kindOf, pollChoices, sourceHealth } from './storage-view.js';
+import { changeWords, connectionFacts, disconnectWords, kindOf, pollChoices, sourceHealth } from './storage-view.js';
 import { showToast } from './toast.js';
 
 const timeFormat = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
@@ -26,7 +26,8 @@ function ensureSheet() {
 function timeWords(iso) {
   const at = new Date(iso ?? '');
   if (!iso || Number.isNaN(at.getTime())) return '';
-  return `${timeFormat.format(at)} (${agoText(iso)})`;
+  // A time still to come has no "ago".
+  return at.getTime() > Date.now() ? timeFormat.format(at) : `${timeFormat.format(at)} (${agoText(iso)})`;
 }
 
 /**
@@ -44,6 +45,7 @@ export async function openStorageSheet(row, { sync, changed = () => {} }) {
     sync();
   });
   const manage = manageSection(row, dialog, changed);
+  const waiting = Number(row.writes_pending) > 0 ? changesSection(row, changed) : null;
   const history = h('ol', { class: 'sheet-activity', 'aria-busy': 'true' }, h('li', { class: 'meta' }, 'Loading…'));
   dialog.replaceChildren(
     h('header', { class: 'sheet-head' },
@@ -55,6 +57,7 @@ export async function openStorageSheet(row, { sync, changed = () => {} }) {
     h('p', { class: 'storage-sheet-health' }, h('span', { class: `storage-chip ${health.tone}` }, health.label), ' ', h('span', {}, health.detail)),
     h('dl', { class: 'facts' }, ...connectionFacts(row, timeWords).flatMap((fact) => [h('dt', {}, fact.label), h('dd', {}, fact.value)])),
     h('div', { class: 'row sheet-actions' }, syncButton, h('a', { class: 'button plain', href: pageFor('library', row.library.id) }, 'Open the library')),
+    waiting,
     manage,
     h('h3', {}, 'Recent history'),
     history,
@@ -123,4 +126,49 @@ function manageSection(row, dialog, changed) {
       h('div', { class: 'row' }, select, save)),
     h('div', { class: 'row' }, disconnect),
     message);
+}
+
+/** The changes waiting to be written to the storage, failed first, each with Retry. */
+function changesSection(row, changed) {
+  const list = h('ul', { class: 'sheet-changes', 'aria-busy': 'true' }, h('li', { class: 'meta' }, 'Loading…'));
+  const fill = async () => {
+    const result = await api('GET', `/admin/sources/${seg(row.library.id)}/changes`);
+    list.removeAttribute('aria-busy');
+    if (!result.ok) {
+      list.replaceChildren(h('li', { class: 'meta' }, messageFor(result.error)));
+      return;
+    }
+    const changes = result.data.changes;
+    if (changes.length === 0) {
+      list.replaceChildren(h('li', { class: 'meta' }, 'Nothing is waiting any more.'));
+      return;
+    }
+    list.replaceChildren(...changes.map((change) => {
+      const words = changeWords(change, (iso) => `at ${timeFormat.format(new Date(iso))}`);
+      const retry = change.state === 'failed' ? h('button', { type: 'button', class: 'ghost small', 'aria-label': `Retry ${change.name}` }, 'Retry') : null;
+      retry?.addEventListener('click', async () => {
+        retry.disabled = true;
+        const answer = await api('POST', `/libraries/${seg(row.library.id)}/source/writes/${seg(change.node)}/retry`);
+        if (!answer.ok) {
+          retry.disabled = false;
+          showToast(messageFor(answer.error), { kind: 'error' });
+          return;
+        }
+        showToast(`Trying “${change.name}” again now.`);
+        await fill();
+        changed();
+      });
+      return h('li', { class: words.tone },
+        h('span', { class: 'change-main' },
+          h('a', { href: pageFor(change.what === 'file' ? 'file' : 'library', change.what === 'file' ? change.node : row.library.id) }, change.name),
+          h('span', { class: 'meta' }, ` ${words.what}${change.by ? `, by ${change.by}` : ''}`)),
+        h('span', { class: 'meta change-status' }, words.status),
+        retry);
+    }));
+  };
+  fill();
+  return h('section', { class: 'sheet-waiting', 'aria-labelledby': 'storage-sheet-waiting' },
+    h('h3', { id: 'storage-sheet-waiting' }, 'Changes waiting'),
+    h('p', { class: 'meta' }, 'Made in ShareCraft and not yet in the storage. To give one up, open it and choose Discard.'),
+    list);
 }

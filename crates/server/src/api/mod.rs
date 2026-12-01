@@ -383,6 +383,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/admin/events", get(admin::events))
         .route("/admin/sign-in-hours", get(admin::sign_in_hours))
         .route("/admin/sources", get(admin::sources))
+        .route("/admin/sources/{id}/changes", get(admin::source_changes))
         .route("/admin/users", get(admin::users).post(admin::create))
         .route("/admin/users/{id}/disable", post(admin::disable))
         .route("/admin/users/{id}/enable", post(admin::enable))

@@ -260,3 +260,20 @@ export function disconnectWords(row) {
       return { question: `Disconnect ${name} from GitHub? Updates stop, but the files stay in the library.`, button: 'Disconnect repository', done: `${name} is disconnected. Its files stay in the library.` };
   }
 }
+
+const CHANGE_WORDS = { file: 'Content to save', folder: 'New folder', rename: 'Renamed or moved', delete: 'Deleted' };
+
+/**
+ * A waiting change (a row of GET /api/admin/sources/{id}/changes) in words: `{ what, tone,
+ * status }`. A failed one says why and how often it was tried; a waiting one when it tries next.
+ */
+export function changeWords(change, time = (iso) => iso ?? '') {
+  const c = change ?? {};
+  const what = CHANGE_WORDS[c.what] ?? String(c.what ?? '');
+  if (c.state === 'failed') {
+    const tries = Number(c.attempts) > 0 ? ` Tried ${plural(Number(c.attempts), 'time', 'times')}.` : '';
+    return { what, tone: 'stop', status: `${c.error || 'It could not be written.'}${tries}` };
+  }
+  const next = c.next_try_at ? ` Next try ${time(c.next_try_at)}.` : '';
+  return { what, tone: 'info', status: `Waiting to be written.${next}`.trim() };
+}

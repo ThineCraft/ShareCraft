@@ -216,3 +216,76 @@ async fn the_event_log_narrows_to_one_library() {
     .await;
     assert!(status.is_client_error(), "{status}");
 }
+
+#[tokio::test]
+async fn a_library_lists_its_waiting_changes_failed_first() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let bob = server.user("bob").await;
+    let (_, library) = site_and_library(&server, &root, "Docs site").await;
+    server
+        .db
+        .db
+        .connect_source(&NewSource {
+            library,
+            kind: SourceKind::Github,
+            owner: "octo".to_owned(),
+            repo: "handbook".to_owned(),
+            branch: "main".to_owned(),
+            folder: String::new(),
+            location: None,
+            mode: SourceMode::ReadOnly,
+            token: None,
+            poll_seconds: 300,
+            connected_by: root.id,
+        })
+        .await
+        .unwrap();
+    let path = format!("/api/admin/sources/{}/changes", library.0);
+    let (status, body) = call(&server, Some(&root), Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changes"], json!([]));
+
+    // Two queued operations on the library itself: an older one waiting, a newer one failed.
+    let records = server.records_db();
+    let pool = records.test_pool();
+    for (state, error, ago) in [
+        ("ready", None, 60),
+        ("failed", Some("The site refused it."), 10),
+    ] {
+        sqlx::query(
+            "insert into sharepoint_ops (library_id, node_id, kind, name, by_user, state, error, attempts, made_at) \
+             values ($1, $1, 'rename', 'New name', $2, $3, $4, 2, now() - make_interval(secs => $5))",
+        )
+        .bind(library.0)
+        .bind(root.id.0)
+        .bind(state)
+        .bind(error)
+        .bind(f64::from(ago))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let (status, body) = call(&server, Some(&root), Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let changes = body["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{body}");
+    assert_eq!(changes[0]["state"], "failed");
+    assert_eq!(changes[0]["error"], "The site refused it.");
+    assert_eq!(changes[0]["what"], "rename");
+    assert_eq!(changes[0]["node"], library.0.to_string());
+    assert_eq!(changes[0]["attempts"], 2);
+    assert_eq!(changes[1]["state"], "saving");
+
+    let (status, _) = call(&server, Some(&bob), Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/sources/nope/changes",
+        None,
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+}
