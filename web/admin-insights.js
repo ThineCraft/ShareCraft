@@ -350,3 +350,21 @@ export function setupSteps(overview, extra = {}) {
     { key: 'brand', title: 'Make it look like yours', detail: 'Add a theme or an icon in the Brand centre.', done: Boolean(extra.branded), href: '/brand-centre.html' },
   ];
 }
+
+/**
+ * The Overview's Connected libraries tile from the overview's figures, or null for an
+ * organisation with none: `{ href, value, detail }`. Trouble leads to the Needs attention view.
+ */
+export function storageTile(overview) {
+  const s = overview?.sources ?? {};
+  const total = Number(s.total) || 0;
+  if (total === 0) return null;
+  const failing = Number(s.failing) || 0;
+  const waiting = Number(s.waiting) || 0;
+  const parts = [failing ? `${failing} not in step` : '', waiting ? `${waiting} waiting` : ''].filter(Boolean);
+  return {
+    href: failing || waiting ? '/storage.html?show=attention' : '/storage.html',
+    value: String(total),
+    detail: parts.length ? parts.join(' · ') : 'All in step',
+  };
+}

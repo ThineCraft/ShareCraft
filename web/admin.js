@@ -4,7 +4,7 @@
 
 import { api, formatSize, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, mountAdminShell, updateBadges } from './admin-shell.js';
-import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
+import { storageTile, attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
 import { lastChanges } from './settings-history.js';
 
 const $ = (id) => document.getElementById(id);
@@ -74,6 +74,7 @@ function drawTiles(o) {
   const people = o.people ?? {};
   const sites = o.sites ?? {};
   const parts = (list) => list.filter(Boolean).join(' · ') || ' ';
+  const storage = storageTile(o);
   $('tiles').replaceChildren(
     tile({
       href: '/people.html',
@@ -88,6 +89,7 @@ function drawTiles(o) {
       detail: parts([sites.hubs ? countText(sites.hubs, ['hub', 'hubs']) : '', sites.archived ? `${sites.archived} archived` : '', sites.deleted ? `${sites.deleted} deleted` : '']),
     }),
     tile({ href: '/admin-sites.html', label: 'Storage used', value: formatSize(sites.used ?? 0), detail: 'Every version, bins included' }),
+    ...(storage ? [tile({ ...storage, label: 'Connected libraries' })] : []),
     tile({ href: '/quarantine.html', label: 'Quarantine', value: String(o.quarantine ?? 0), detail: o.scanner ? 'Scanner on' : 'No scanner' }),
     tile({ href: '/requests.html', label: 'Access requests', value: String(o.requests_open ?? 0), detail: 'Waiting for an answer' }),
   );

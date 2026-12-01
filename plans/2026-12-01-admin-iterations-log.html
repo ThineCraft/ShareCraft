@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Admin centre: 25 iterations — running log</title>
+<title>Admin centre: 50 iterations — running log</title>
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#f5f7f8,#141c20);--paper:light-dark(#fff,#202a2e);--band:light-dark(#eef2f6,#26333a);--text:light-dark(#233239,#e7edf0);--muted:light-dark(#5d6d75,#afbdc4);--line:light-dark(#dfe6e9,#39474e);--accent:light-dark(#3156c9,#9db4ff)}
 body{margin:0;padding:32px 20px 48px;background:var(--bg);color:var(--text);font:15px/1.5 ui-sans-serif,system-ui,'Segoe UI',sans-serif}
@@ -20,7 +20,7 @@ td code{font-size:13px}
 </head>
 <body>
 <main>
-<h1>Admin centre: 25 iterations</h1>
+<h1>Admin centre: 50 iterations</h1>
 <p class="lead">Branch <code>admin-iterations</code> (from main de35de3). One bold change per iteration, each implemented, tested, checked in the browser and committed. Not merged, pushed or deployed.</p>
 <table>
 <thead><tr><th scope="col">#</th><th scope="col">Change</th><th scope="col">Why</th><th scope="col">Checked</th></tr></thead>
@@ -76,6 +76,7 @@ td code{font-size:13px}
 <tr><td>47</td><td><strong>Sites show their connected storage</strong>. Each site on the Sites page that has libraries connected to outside storage says so (&ldquo;1 connected library, 1 not in step&rdquo;, red when one is failing), linking to Connected libraries already searched for that site; a new &ldquo;Connected storage&rdquo; view lists only those sites. Connected libraries takes <code>?q=</code> to start with a search.</td><td>web <code>sites-view.test.mjs</code> (<code>withConnections</code> counts and the new view; the view-count fixture gains <code>connected</code>); page-boot and style guards; browser: <code>?show=connected</code> lists Engineering and Marketing hub, the latter in red; its link opens Connected libraries showing only Old archive.</td></tr>
 <tr><td>48</td><td><strong>A count on Sharing settings when a Microsoft 365 secret runs out</strong>. The Admin centre&rsquo;s navigation now puts an amber count on Sharing settings for each Microsoft 365 secret that runs out within 30 days, red once one has run out, with a spoken label (&ldquo;1 Microsoft 365 secret has run out&rdquo;), so the problem is visible from every Admin centre page. Also tidied a line in the badge code that round 2 had left joined to the next.</td><td>web <code>admin-shell.test.mjs</code> (no badge without secrets; amber for one running out, red when one has run out); browser: given an expired secret, Sharing settings showed a red 1 with that label.</td></tr>
 <tr><td>49</td><td><strong>Start a role from another</strong>. Every role on the Roles page, built-in or custom, gains Copy: it fills the new-role form with that role&rsquo;s permissions and a free name (&ldquo;Editor (copy)&rdquo;, then &ldquo;(copy 2)&rdquo;, kept within 60 characters), selects the name and says what happened. Nothing is created until Create is pressed, so a copy can be adjusted first.</td><td>web <code>roles-matrix.test.mjs</code> (<code>copyName</code>: a free name ignoring case, the length limit kept); page-boot guard; browser: Copy on Editor filled &ldquo;Editor (copy)&rdquo; with view, add, edit and delete ticked.</td></tr>
+<tr><td>50</td><td><strong>Connected libraries on the Overview</strong>. For an organisation that connects libraries to outside storage, the Overview&rsquo;s figures gain a Connected libraries tile beside Storage used: how many, and &ldquo;1 not in step &middot; 2 waiting&rdquo; or &ldquo;All in step&rdquo;, leading to the Needs attention view when there is trouble. An organisation without any sees no extra tile.</td><td>web <code>admin-insights.test.mjs</code> (<code>storageTile</code>: none without connections, the trouble words and link); page-boot guard; browser: the preview&rsquo;s Overview shows Connected libraries 2, &ldquo;1 not in step&rdquo;.</td></tr>
 </tbody>
 </table>
 </main>

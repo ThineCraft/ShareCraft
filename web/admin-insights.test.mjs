@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
+import { storageTile, attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
 
 const calm = {
   people: { total: 4, admins: 2, disabled: 0, never_signed_in: 0 },
@@ -145,4 +145,10 @@ test('securityChecks: storage and Microsoft 365 checks appear only where they ar
   assert.equal(secrets.ok, false);
   assert.equal(secrets.detail, '1 has run out.');
   assert.equal(securityChecks({ microsoft365_connections: 2, secrets: [] }).find((c) => c.key === 'secrets').ok, true);
+});
+
+test('storageTile sums connected libraries for the Overview, or is left out', () => {
+  assert.equal(storageTile({}), null);
+  assert.deepEqual(storageTile({ sources: { total: 3, failing: 0, waiting: 0 } }), { href: '/storage.html', value: '3', detail: 'All in step' });
+  assert.deepEqual(storageTile({ sources: { total: 3, failing: 1, waiting: 2 } }), { href: '/storage.html?show=attention', value: '3', detail: '1 not in step · 2 waiting' });
 });
