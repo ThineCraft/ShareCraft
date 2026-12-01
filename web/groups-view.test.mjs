@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FACES, groupSummary } from './groups-view.js';
+import { FACES, GROUP_VIEWS, groupSummary, groupViewCounts, groupViewOf, groupsCsv } from './groups-view.js';
 
 const person = (name) => ({ id: name, name, email: `${name.toLowerCase()}@x.test` });
 
@@ -25,4 +25,18 @@ test('groupSummary: a site group, one member, none, and members the viewer canno
   const hidden = groupSummary({ member_count: 9 }, undefined);
   assert.deepEqual(hidden.faces, []);
   assert.equal(hidden.more, 9);
+});
+
+test('group views count organisation, site and empty groups', () => {
+  const groups = [{ name: 'Staff', member_count: 4 }, { name: 'Eng owners', site: { name: 'Eng' }, member_count: 0 }, { name: 'Eng members', site: { name: 'Eng' }, member_count: 2 }];
+  assert.deepEqual(groupViewCounts(groups), { all: 3, organisation: 1, site: 2, empty: 1 });
+  assert.equal(groupViewOf('nope').key, 'all');
+  assert.equal(new Set(GROUP_VIEWS.map((v) => v.key)).size, GROUP_VIEWS.length);
+});
+
+test('groupsCsv lists each member of each group it can see', () => {
+  const groups = [{ id: 'a', name: 'Staff' }, { id: 'b', name: 'Owners', site: { name: 'Eng' } }, { id: 'c', name: 'Hidden' }];
+  const members = { a: [{ name: 'Ann', email: 'ann@x.org' }], b: [{ name: '=Bob', email: 'bob@x.org' }] };
+  const text = groupsCsv(groups, (g) => members[g.id]);
+  assert.equal(text, '"Group","Belongs to","Name","Email"\r\n"Staff","Organisation","Ann","ann@x.org"\r\n"Owners","Site: Eng","\'=Bob","bob@x.org"\r\n');
 });

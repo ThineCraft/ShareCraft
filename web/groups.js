@@ -20,7 +20,8 @@ import {
 } from './common.js';
 import { listFilter, mountAdminShell } from './admin-shell.js';
 import { avatarColour, initials } from './account.js';
-import { groupSummary } from './groups-view.js';
+import { GROUP_VIEWS, groupSummary, groupViewCounts, groupViewOf, groupsCsv } from './groups-view.js';
+import { showToast } from './toast.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -32,6 +33,10 @@ const groupId = queryId(location.search, 'id');
 const MISSING = 'These groups do not exist, or you cannot see them.';
 /** On the list of every group, the ones opened: kept while the list is drawn again. */
 const openGroups = new Set();
+/** Each group's members as last read, for the search and the CSV (only groups the viewer manages). */
+const membersSeen = new Map();
+let allGroups = [];
+let view = groupViewOf(new URLSearchParams(location.search).get('show')).key;
 // A site's own groups belong to that site, so its pages' chrome; every other view is the Admin centre.
 if (siteId) {
   $('admin-nav').hidden = true;
@@ -46,11 +51,15 @@ const filter = listFilter({
   id: 'find-group',
   label: 'Find a group',
   nouns: ['group', 'groups'],
-  fields: ['name', (group) => (group.site ? `site ${group.site.name}` : 'organisation group')],
+  fields: ['name', (group) => (group.site ? `site ${group.site.name}` : 'organisation group'), (group) => (membersSeen.get(group.id) ?? []).map((m) => `${m.name} ${m.email}`).join(' ')],
   list: $('groups'),
   empty: 'There are no groups you can see.',
 });
-$('groups').before(filter.element);
+const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Show' });
+const csvButton = h('button', { type: 'button', class: 'plain' }, 'Download members as CSV');
+const groupTools = h('div', { class: 'storage-toolbar' }, chips, h('div', { class: 'storage-tools' }, csvButton));
+$('groups').before(filter.element, groupTools);
+csvButton.addEventListener('click', downloadMembers);
 
 $('new-group').hidden = !(me.is_admin && !siteId && !groupId);
 $('new-group').addEventListener('submit', async (event) => {
@@ -98,12 +107,14 @@ async function load() {
   if (siteId || groupId) {
     // One site's three groups, or one group: nothing to search.
     filter.element.hidden = true;
+    groupTools.hidden = true;
     $('empty').hidden = list.length > 0;
     $('groups').hidden = false;
     $('groups').replaceChildren(...sections);
   } else {
     $('empty').hidden = true;
-    filter.set(list.map((group, at) => ({ row: group, element: sections[at] })));
+    allGroups = list.map((group, at) => ({ row: group, element: sections[at] }));
+    drawGroups();
   }
 }
 
@@ -111,6 +122,7 @@ function failed(result) {
   $('empty').hidden = true;
   filter.set([]);
   filter.element.hidden = true;
+  groupTools.hidden = true;
   document.querySelector('.empty-state').hidden = true;
   note(result.status === 404 ? MISSING : messageFor(result.error), true);
 }
@@ -122,6 +134,7 @@ async function section(group) {
     const detail = await api('GET', `/groups/${seg(group.id)}`);
     members = detail.ok ? detail.data.members : [];
   }
+  if (group.can_manage) membersSeen.set(group.id, members);
   const count = `${group.member_count} ${group.member_count === 1 ? 'member' : 'members'}`;
   const heading = h(
     'h2',
@@ -218,4 +231,33 @@ async function deleteGroup(group) {
     note(`${group.name} was deleted.`, false);
     await load();
   }
+}
+
+/** The list of every group in the chosen view, with the view's chips. */
+function drawGroups() {
+  const counts = groupViewCounts(allGroups.map((entry) => entry.row));
+  chips.replaceChildren(...GROUP_VIEWS.filter((v) => v.key === 'all' || v.key === view || counts[v.key] > 0).map((v) => {
+    const chip = h('button', { type: 'button', class: 'chip chip-toggle', 'aria-pressed': String(v.key === view) }, v.label, ' ', h('span', { class: 'chip-count' }, String(counts[v.key])));
+    chip.addEventListener('click', () => {
+      view = v.key;
+      history.replaceState(null, '', view === 'all' ? location.pathname : `?show=${view}`);
+      drawGroups();
+    });
+    return chip;
+  }));
+  groupTools.hidden = allGroups.length === 0;
+  csvButton.hidden = membersSeen.size === 0;
+  filter.set(allGroups.filter((entry) => groupViewOf(view).test(entry.row)));
+}
+
+/** Saves the members of the groups shown (those the viewer manages) as a CSV file. */
+function downloadMembers() {
+  const shown = allGroups.filter((entry) => groupViewOf(view).test(entry.row)).map((entry) => entry.row);
+  const blob = new Blob([groupsCsv(shown, (group) => membersSeen.get(group.id))], { type: 'text/csv;charset=utf-8' });
+  const link = h('a', { href: URL.createObjectURL(blob), download: `sharecraft-group-members-${new Date().toISOString().slice(0, 10)}.csv` });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  showToast(`Saved the members of ${shown.length === 1 ? '1 group' : `${shown.length} groups`} as CSV.`);
 }
