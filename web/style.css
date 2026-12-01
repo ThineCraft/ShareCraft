@@ -2252,4 +2252,12 @@ dialog.side-sheet[open]{animation:sheet-in var(--dur) var(--ease)}
 @keyframes arrived{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 0%,transparent)}25%{box-shadow:0 0 0 6px color-mix(in srgb,var(--accent) 35%,transparent);background-color:var(--soft)}100%{box-shadow:0 0 0 0 transparent}}
 .arrived{border-radius:var(--radius-md);animation:arrived 1.6s var(--ease)}
 @media (prefers-reduced-motion:reduce){.arrived{animation:none;outline:2px solid var(--accent-ink);outline-offset:4px}}
-@media (forced-colors:active){.arrived{animation:none;outline:2px solid Highlight;outline-offset:4px}}
+@media (forced-colors:active){.arrived{animation:none;outline:2px solid Highlight;outline-offset:4px}}/* Sites (admin iteration 9): a storage meter under each site, against its quota (amber near it,
+   red at it) or, lighter, against the largest site when it has none; quick views and sorting */
+.site-meter{display:block;max-width:320px;height:6px;margin-top:var(--space-2);border-radius:var(--radius-pill);background:color-mix(in srgb,var(--line) 60%,transparent);overflow:hidden}
+.site-meter-fill{display:block;height:100%;border-radius:var(--radius-pill);background:var(--accent-ink)}
+.site-meter.relative .site-meter-fill{background:color-mix(in srgb,var(--accent-ink) 45%,var(--paper))}
+.site-meter.warn .site-meter-fill{background:var(--warn-ink)}
+.site-meter.stop .site-meter-fill{background:var(--stop-ink)}
+.chip-toggle.chip-warn .chip-count{background:var(--warn-bg);color:var(--warn-ink)}
+@media (forced-colors:active){.site-meter{border:1px solid CanvasText}.site-meter-fill{background:CanvasText}}

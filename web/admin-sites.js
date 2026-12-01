@@ -33,6 +33,7 @@ import {
   templateLookCard,
 } from './look-cards.js';
 import { showToast } from './toast.js';
+import { SITE_SORTS, SITE_VIEWS, siteSortOf, siteViewCounts, siteViewOf, sitesIn, usageMeter } from './sites-view.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -96,6 +97,41 @@ const filter = listFilter({
 });
 $('sites').before(filter.element);
 
+// Quick views (Active, Archived, Deleted, Hubs, No enabled owner, Near their quota) with counts,
+// and the sort order, both kept in the address (?show=near&sort=fullest).
+const addressed = new URLSearchParams(location.search);
+const view = { show: siteViewOf(addressed.get('show')).key, sort: siteSortOf(addressed.get('sort')).key };
+const viewChips = h('div', { class: 'chips people-views', role: 'group', 'aria-label': 'Show' });
+const sortSelect = h('select', { id: 'sites-sort' }, ...SITE_SORTS.map((s) => h('option', { value: s.key }, s.label)));
+sortSelect.value = view.sort;
+sortSelect.addEventListener('change', () => setView({ sort: sortSelect.value }));
+filter.element.after(h('div', { class: 'people-toolbar' }, viewChips, h('div', { class: 'field people-sort' }, h('label', { for: 'sites-sort' }, 'Sort by'), sortSelect)));
+
+function setView(patch) {
+  Object.assign(view, patch);
+  const next = new URLSearchParams(location.search);
+  for (const [key, value, fallback] of [['show', view.show, 'all'], ['sort', view.sort, 'name']]) {
+    if (value === fallback) next.delete(key);
+    else next.set(key, value);
+  }
+  const search = next.toString();
+  history.replaceState(null, '', search ? `?${search}` : location.pathname);
+  drawSites();
+}
+
+function drawSites() {
+  const counts = siteViewCounts(sites);
+  const shown = SITE_VIEWS.filter((v) => v.key === 'all' || counts[v.key] > 0 || v.key === view.show);
+  viewChips.replaceChildren(...shown.map((v) => {
+    const chip = h('button', { type: 'button', class: `chip chip-toggle${v.key === 'near' || v.key === 'ownerless' ? ' chip-warn' : ''}`, 'aria-pressed': String(v.key === view.show) },
+      v.label, h('span', { class: 'chip-count' }, String(counts[v.key])));
+    chip.addEventListener('click', () => setView({ show: v.key }));
+    return chip;
+  }));
+  const largest = Math.max(0, ...sites.map((site) => site.used));
+  filter.set(sitesIn(sites, view).map((site) => ({ row: site, element: siteRow(site, largest) })));
+}
+
 if (!me.is_admin) {
   status.textContent = brand?.data?.can_manage
     ? 'Only administrators can manage sites. As a brand manager you can open the Brand centre.'
@@ -106,8 +142,9 @@ if (!me.is_admin) {
 }
 
 /** A site's row with a checkbox to select it (live sites only: a deleted site has no look to change). */
-function siteRow(site) {
+function siteRow(site, largest = 0) {
   const row = adminSiteRow(site, act);
+  row.querySelector('.grow')?.append(meterOf(site, largest));
   if (site.state === 'deleted') return row;
   const box = h('input', { type: 'checkbox', class: 'select-site', 'aria-label': `Select ${site.name}` });
   box.checked = selected.has(site.id);
@@ -140,7 +177,7 @@ async function showSites() {
   sites = result.data;
   // A site deleted since it was selected is no longer selected.
   for (const id of [...selected]) if (!sites.some((site) => site.id === id && site.state !== 'deleted')) selected.delete(id);
-  filter.set(sites.map((site) => ({ row: site, element: siteRow(site) })));
+  drawSites();
   showSelection();
   const ownerless = sites.filter((site) => site.state !== 'deleted' && site.owners === 0).length;
   $('no-owner').hidden = ownerless === 0;
@@ -148,6 +185,18 @@ async function showSites() {
     ownerless === 1
       ? 'One site has no enabled owner. Nobody but administrators can manage it.'
       : `${ownerless} sites have no enabled owner. Nobody but administrators can manage them.`;
+}
+
+/**
+ * A site's storage meter: filled against its quota (amber near it, red at it), or, with no
+ * quota, against the largest site, drawn lighter so it does not read as a limit.
+ */
+function meterOf(site, largest) {
+  const meter = usageMeter(site, largest);
+  const fill = h('span', { class: 'site-meter-fill' });
+  fill.style.inlineSize = `${(meter.fraction * 100).toFixed(1)}%`; // through the CSSOM: the CSP allows no style attributes
+  const label = meter.relative ? 'Storage used, compared with the largest site' : `${meter.percent}% of its quota used`;
+  return h('span', { class: `site-meter${meter.relative ? ' relative' : ''}${meter.tone ? ` ${meter.tone}` : ''}`, role: 'img', 'aria-label': label, title: label }, fill);
 }
 
 async function act(action, site) {
