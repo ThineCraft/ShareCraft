@@ -2679,3 +2679,9 @@ html[data-motion=off] .toast-time{animation:none;display:none}
 .avatar-button.skills-master{position:relative}
 .avatar-button.skills-master::after{content:"★";position:absolute;right:-4px;bottom:-4px;display:grid;place-items:center;width:16px;height:16px;border:2px solid var(--paper);border-radius:50%;background:var(--warn-ink);color:var(--paper);font-size:var(--text-xs);line-height:1}
 @media (forced-colors:active){.avatar-button.skills-master::after{background:Highlight;color:HighlightText}}
+/* a card leans towards the pointer (glide.js) */
+@media (prefers-reduced-motion:no-preference) and (pointer:fine){
+ html[data-motion=lively] :is(.site-card,.library-card:not(.new)){transform:perspective(900px) rotateX(var(--tilt-x,0deg)) rotateY(var(--tilt-y,0deg));transition:border-color var(--dur-fast) var(--ease),box-shadow var(--dur-fast) var(--ease),transform .25s cubic-bezier(.2,.8,.3,1)}
+}
+/* a leaning card is its own layer: one with its menu open stays above its neighbours */
+:is(.site-card,.library-card):has(.menu:not([hidden])){z-index:20}

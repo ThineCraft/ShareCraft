@@ -22,6 +22,19 @@ export function ringBox(card, scroll = { x: 0, y: 0 }, pad = 4) {
   };
 }
 
+/**
+ * How far a card tilts towards the pointer at (`x`, `y`) over it (a viewport rectangle `card`):
+ * `{x, y}` in degrees, at most `most` either way. The card leans its near edge down, like a
+ * playing card pressed with a finger.
+ */
+export function tiltFor(x, y, card, most = 4) {
+  if (!card.width || !card.height) return { x: 0, y: 0 };
+  const across = Math.max(-1, Math.min(1, ((x - card.left) / card.width) * 2 - 1));
+  const down = Math.max(-1, Math.min(1, ((y - card.top) / card.height) * 2 - 1));
+  const round = (value) => Math.round(value * 10) / 10 || 0;
+  return { x: round(-down * most), y: round(across * most) };
+}
+
 // ---- on a page ----
 
 const rings = new WeakMap();
@@ -64,6 +77,30 @@ if (typeof document !== 'undefined' && typeof globalThis.addEventListener === 'f
     if (motionNow() !== 'lively' || event.pointerType === 'touch') return;
     const card = event.target.closest?.(GLIDE_CARDS);
     if (card) moveTo(card);
+  });
+  // The card under the pointer leans towards it (one update per frame).
+  let tilting = null;
+  let queuedMove = null;
+  document.addEventListener('pointermove', (event) => {
+    if (motionNow() !== 'lively' || event.pointerType !== 'mouse') return;
+    queuedMove = event;
+    if (tilting) return;
+    tilting = requestAnimationFrame(() => {
+      tilting = null;
+      const move = queuedMove;
+      const card = move?.target.closest?.(GLIDE_CARDS);
+      if (!card || card.closest('.sk-item')) return;
+      const tilt = tiltFor(move.clientX, move.clientY, card.getBoundingClientRect());
+      card.style.setProperty('--tilt-x', `${tilt.x}deg`);
+      card.style.setProperty('--tilt-y', `${tilt.y}deg`);
+    });
+  });
+  document.addEventListener('pointerout', (event) => {
+    const card = event.target.closest?.(GLIDE_CARDS);
+    if (card && !card.contains(event.relatedTarget)) {
+      card.style.removeProperty('--tilt-x');
+      card.style.removeProperty('--tilt-y');
+    }
   });
   document.addEventListener('pointerout', (event) => {
     const grid = event.target.closest?.(GLIDE_GRIDS);
