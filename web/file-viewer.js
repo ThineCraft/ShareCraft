@@ -10,6 +10,7 @@
 import { formatSize, h, seg, showThumbnail } from './common.js';
 import { fileIcon, fileKind, typeLabel } from './files.js';
 import { addShortcut, isTextField } from './shortcuts.js';
+import { motionNow } from './flee.js';
 import {
   clampPan,
   clampZoom,
@@ -118,6 +119,7 @@ export function createViewer(area, { onStep = () => {} } = {}) {
 
   const shown = () => root.isConnected;
   const place = () => neighbours(list, current);
+  let stepping = 0; // the side the next file comes in from: 1 the right, -1 the left, 0 none
 
   // ---- what is shown ----
 
@@ -129,6 +131,12 @@ export function createViewer(area, { onStep = () => {} } = {}) {
     content.replaceChildren(node);
     if (!shown()) area.replaceChildren(root);
     drawBar();
+    // A step to the next file slides it in from the right, to the previous one from the left.
+    const from = stepping;
+    stepping = 0;
+    if (from && motionNow() === 'lively' && typeof node.animate === 'function') {
+      node.animate([{ opacity: 0, transform: `translateX(${from * 64}px)` }, { opacity: 1, transform: 'none' }], { duration: 300, easing: 'cubic-bezier(.2,.8,.3,1)' });
+    }
   }
 
   function announce(text, wait = 0) {
@@ -411,9 +419,15 @@ export function createViewer(area, { onStep = () => {} } = {}) {
   function step(direction) {
     const { prev, next } = place();
     const target = direction < 0 ? prev : next;
-    if (target) onStep(target);
+    if (target) {
+      stepping = direction < 0 ? -1 : 1;
+      onStep(target);
+    }
     return Boolean(target);
   }
+
+  /** Which way a step to `item` goes in the list: 1 forward, -1 back. */
+  const sideOf = (item) => (list.findIndex((entry) => entry.id === item.id) < list.findIndex((entry) => entry.id === current) ? -1 : 1);
 
   edgePrev.addEventListener('click', () => step(-1));
   edgeNext.addEventListener('click', () => step(1));
@@ -473,7 +487,10 @@ export function createViewer(area, { onStep = () => {} } = {}) {
         const option = h('li', { role: 'option', tabindex: '-1', 'aria-selected': 'false', title: item.name }, picture, h('span', { class: 'visually-hidden' }, item.name));
         option.dataset.id = item.id;
         option.addEventListener('click', () => {
-          if (item.id !== current) onStep(item);
+          if (item.id !== current) {
+      stepping = sideOf(item);
+      onStep(item);
+    }
         });
         stripWatcher.observe(picture);
         return option;
@@ -516,7 +533,10 @@ export function createViewer(area, { onStep = () => {} } = {}) {
     event.preventDefault();
     options[to].focus();
     const item = list.find((entry) => entry.id === options[to].dataset.id);
-    if (item && item.id !== current) onStep(item);
+    if (item && item.id !== current) {
+      stepping = sideOf(item);
+      onStep(item);
+    }
   });
 
   // ---- keys ----
