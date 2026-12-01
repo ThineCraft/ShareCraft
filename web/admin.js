@@ -4,7 +4,7 @@
 
 import { api, formatSize, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, mountAdminShell, updateBadges } from './admin-shell.js';
-import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore } from './admin-insights.js';
+import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, weekCompare } from './admin-insights.js';
 
 const $ = (id) => document.getElementById(id);
 const SVG = 'http://www.w3.org/2000/svg';
@@ -134,6 +134,15 @@ function drawSignIns(days) {
   const bars = barGeometry(days.map((d) => d.sign_ins), { width, height, gap: 6 });
   const chart = svg('svg', { viewBox: `0 0 ${width} ${height + 22}`, role: 'img', 'aria-label': `Sign-ins per day: ${countText(total, ['sign-in', 'sign-ins'])} in 14 days` });
   chart.append(svg('line', { x1: 0, x2: width, y1: height + 0.5, y2: height + 0.5, class: 'chart-base' }));
+  // The last seven days sit on a faint band, so "this week" reads against the week before.
+  if (bars.length >= 8) {
+    const first = bars[bars.length - 7];
+    const last = bars[bars.length - 1];
+    const band = svg('rect', { x: first.x - 3, y: 0, width: last.x + last.w - first.x + 6, height, rx: 6, class: 'chart-week' });
+    const tag = svg('text', { x: first.x + 2, y: 12, 'text-anchor': 'start', class: 'chart-week-label' });
+    tag.textContent = 'This week';
+    chart.append(band, tag);
+  }
   bars.forEach((bar, index) => {
     const day = days[index];
     const label = `${dayLabel(day.day)}: ${countText(day.sign_ins, ['sign-in', 'sign-ins'])}${day.failed ? `, ${day.failed} refused` : ''}${day.locked ? `, ${countText(day.locked, ['lock-out', 'lock-outs'])}` : ''}`;
@@ -154,6 +163,11 @@ function drawSignIns(days) {
     chart.append(group);
   });
   $('signins-chart').replaceChildren(chart);
+  const arrow = { up: '↑', down: '↓', same: '→' };
+  $('signins-week').replaceChildren(...weekCompare(days).map((item) => h('li', { class: `week-item ${item.trend}${item.tone ? ` ${item.tone}` : ''}` },
+    h('span', { class: 'week-label' }, item.label),
+    h('strong', { class: 'week-value' }, String(item.now)),
+    h('span', { class: 'week-trend' }, h('span', { 'aria-hidden': 'true' }, `${arrow[item.trend]} `), item.words))));
   $('signins-table').tBodies[0].replaceChildren(...days.map((d) => h('tr', {},
     h('td', {}, dayLabel(d.day)), h('td', {}, String(d.sign_ins)), h('td', {}, String(d.failed)), h('td', {}, String(d.locked)))));
 }

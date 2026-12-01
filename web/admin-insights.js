@@ -229,3 +229,34 @@ export function securityScore(checks) {
   const tone = passed === total ? 'ok' : passed >= total - 2 ? 'warn' : 'stop';
   return { passed, total, tone };
 }
+
+/**
+ * This week against the week before, from `days` (the overview's `sign_ins`, oldest first, 14
+ * days): `[{ key, label, now, before, trend, words, tone }]` for sign-ins, refused sign-ins and
+ * lock-outs. `trend` is 'up', 'down' or 'same'; `words` says it ("up 50% on last week", "new this
+ * week", "same as last week"); `tone` is 'warn' when refusals or lock-outs rose, else ''.
+ */
+export function weekCompare(days) {
+  const list = Array.isArray(days) ? days : [];
+  const now = list.slice(-7);
+  const before = list.slice(-14, -7);
+  const sum = (part, key) => part.reduce((total, day) => total + (Number(day[key]) || 0), 0);
+  return [
+    { key: 'sign_ins', label: 'Sign-ins', bad: false },
+    { key: 'failed', label: 'Refused', bad: true },
+    { key: 'locked', label: 'Lock-outs', bad: true },
+  ].map(({ key, label, bad }) => {
+    const a = sum(now, key);
+    const b = sum(before, key);
+    let trend = 'same';
+    let words = 'same as last week';
+    if (a > b) {
+      trend = 'up';
+      words = b === 0 ? 'new this week' : `up ${Math.round(((a - b) / b) * 100)}% on last week`;
+    } else if (a < b) {
+      trend = 'down';
+      words = `down ${Math.round(((b - a) / b) * 100)}% on last week`;
+    }
+    return { key, label, now: a, before: b, trend, words, tone: bad && trend === 'up' ? 'warn' : '' };
+  });
+}

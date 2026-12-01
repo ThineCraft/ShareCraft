@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore } from './admin-insights.js';
+import { attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, weekCompare } from './admin-insights.js';
 
 const calm = {
   people: { total: 4, admins: 2, disabled: 0, never_signed_in: 0 },
@@ -82,4 +82,18 @@ test('securityChecks and securityScore', () => {
   assert.equal(bad.find((c) => c.key === 'anyone').detail, 'They are on, for up to 90 days.');
   assert.equal(securityScore(securityChecks({ ...good, scanner: false })).tone, 'warn');
   for (const check of checks) assert.ok(check.href.startsWith('/'));
+});
+
+test('weekCompare: the last seven days against the seven before', () => {
+  const day = (sign_ins, failed = 0, locked = 0) => ({ day: '2026-12-01', sign_ins, failed, locked });
+  const days = [...Array.from({ length: 7 }, () => day(2, 0, 1)), ...Array.from({ length: 7 }, () => day(3, 1, 1))];
+  const [signIns, refused, locked] = weekCompare(days);
+  assert.deepEqual(signIns, { key: 'sign_ins', label: 'Sign-ins', now: 21, before: 14, trend: 'up', words: 'up 50% on last week', tone: '' });
+  assert.equal(refused.words, 'new this week');
+  assert.equal(refused.tone, 'warn');
+  assert.equal(locked.words, 'same as last week');
+  assert.equal(locked.tone, '');
+  const quieter = weekCompare([...Array.from({ length: 7 }, () => day(4)), ...Array.from({ length: 7 }, () => day(1))]);
+  assert.equal(quieter[0].words, 'down 75% on last week');
+  assert.equal(weekCompare([])[0].now, 0);
 });
