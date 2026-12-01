@@ -2675,3 +2675,7 @@ html[data-motion=off] .toast-time{animation:none;display:none}
 .drop-arrow{flex-basis:100%;font-size:var(--text-2xl);color:var(--accent-ink)}
 @keyframes drop-bob{0%,100%{transform:translateY(-4px)}50%{transform:translateY(6px)}}
 @media (prefers-reduced-motion:no-preference){html[data-motion=lively] .drop-arrow{animation:drop-bob 1.4s ease-in-out infinite}}
+/* all eight skills learned (quests.js): a star on the avatar */
+.avatar-button.skills-master{position:relative}
+.avatar-button.skills-master::after{content:"★";position:absolute;right:-4px;bottom:-4px;display:grid;place-items:center;width:16px;height:16px;border:2px solid var(--paper);border-radius:50%;background:var(--warn-ink);color:var(--paper);font-size:var(--text-xs);line-height:1}
+@media (forced-colors:active){.avatar-button.skills-master::after{background:Highlight;color:HighlightText}}

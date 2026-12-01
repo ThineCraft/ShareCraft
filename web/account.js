@@ -11,6 +11,7 @@
 import { setupMenu } from './menu.js';
 import { openShortcutSheet } from './shortcuts.js';
 import { learn, progress, skillsNow } from './quests.js';
+import { motionNow } from './flee.js';
 
 /**
  * The avatar colours: a background and the ink of the initials on it, for light and for dark.
@@ -199,7 +200,17 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
   const showSkills = () => {
     const { done, total } = progress(skillsNow());
     skillsLink.textContent = done === total ? `Skills: all ${total} learned` : `Skills: ${done} of ${total} learned`;
+    // All of them: a star on the avatar, for good.
+    const master = done === total;
+    const was = button.classList.contains('skills-master');
+    button.classList.toggle('skills-master', master);
+    button.setAttribute('aria-label', master ? `Account: ${name}, all skills learned` : `Account: ${name}`);
+    if (master && !was && skillsShown && motionNow() === 'lively') {
+      button.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.3) rotate(-8deg)' }, { transform: 'scale(.95)' }, { transform: 'none' }], { duration: 600, easing: 'ease-out' });
+    }
+    skillsShown = true;
   };
+  let skillsShown = false;
   showSkills();
   globalThis.addEventListener?.('sharecraft-skill', showSkills);
   const keysItem = el('button', { type: 'button', role: 'menuitem', 'aria-keyshortcuts': '?' }, 'Keyboard shortcuts');
