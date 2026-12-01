@@ -5,7 +5,7 @@
 import { api, confirmDialog, h, messageFor, pageFor, seg } from './common.js';
 import { eventSentence, eventTone } from './activity-log-text.js';
 import { agoText } from './people-view.js';
-import { changeWords, connectionFacts, disconnectWords, kindOf, pollChoices, sourceHealth } from './storage-view.js';
+import { changeWords, connectionFacts, disconnectWords, leftOutLines, kindOf, pollChoices, sourceHealth } from './storage-view.js';
 import { showToast } from './toast.js';
 
 const timeFormat = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
@@ -56,6 +56,7 @@ export async function openStorageSheet(row, { sync, changed = () => {} }) {
       close),
     h('p', { class: 'storage-sheet-health' }, h('span', { class: `storage-chip ${health.tone}` }, health.label), ' ', h('span', {}, health.detail)),
     h('dl', { class: 'facts' }, ...connectionFacts(row, timeWords).flatMap((fact) => [h('dt', {}, fact.label), h('dd', {}, fact.value)])),
+    leftOut(row),
     h('div', { class: 'row sheet-actions' }, syncButton, h('a', { class: 'button plain', href: pageFor('library', row.library.id) }, 'Open the library')),
     waiting,
     manage,
@@ -171,4 +172,14 @@ function changesSection(row, changed) {
     h('h3', { id: 'storage-sheet-waiting' }, 'Changes waiting'),
     h('p', { class: 'meta' }, 'Made in ShareCraft and not yet in the storage. To give one up, open it and choose Discard.'),
     list);
+}
+
+/** Why some files are not shown, when some are not; nothing otherwise. */
+function leftOut(row) {
+  const lines = leftOutLines(row);
+  if (lines.length === 0) return null;
+  return h('details', { class: 'sheet-left-out' },
+    h('summary', {}, `Why ${Number(row.hidden) === 1 ? '1 file is' : `${row.hidden} files are`} not shown`),
+    h('ul', {}, ...lines.map((line) => h('li', {}, line))),
+    h('p', { class: 'meta' }, 'They stay in the storage as they are; ShareCraft only leaves them out of the library.'));
 }

@@ -645,7 +645,7 @@ pub(crate) async fn purge_site(
 /// `GET /api/admin/sources`: every connected library in a live site, by site and then library,
 /// as `{libraries: [{library: {id, name}, site: {id, name, archived}, kind, mode, state, place,
 /// via, last_checked_at, last_synced_at, last_error, retry_at, next_check_at, files, bytes,
-/// hidden, poll_seconds, write_state, write_error, connected_by, writes_pending,
+/// hidden, hidden_by, poll_seconds, write_state, write_error, connected_by, writes_pending,
 /// writes_failed}]}`. `place` says where it reads from and never holds a secret. Administrators
 /// only.
 pub(crate) async fn sources(
@@ -677,6 +677,7 @@ pub(crate) async fn sources(
                 "files": c.files,
                 "bytes": c.bytes,
                 "hidden": c.hidden,
+                "hidden_by": c.hidden_detail,
                 "poll_seconds": c.poll_seconds,
                 "write_state": c.write_state,
                 "write_error": c.write_error,

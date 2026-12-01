@@ -124,6 +124,7 @@ async fn administrators_see_every_connected_library() {
     assert_eq!(found["writes_pending"], 0);
     assert_eq!(found["writes_failed"], 0);
     assert_eq!(found["write_state"], "ok");
+    assert_eq!(found["hidden_by"], json!({}));
 
     // The overview counts it, and nothing is failing yet.
     let (status, overview) = call(

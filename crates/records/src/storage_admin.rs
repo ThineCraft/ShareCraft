@@ -35,6 +35,8 @@ pub struct ConnectedLibrary {
     pub files: i64,
     pub bytes: i64,
     pub hidden: i64,
+    /// What the files left out are, counted by reason (`{"hidden": 2, …}`).
+    pub hidden_detail: serde_json::Value,
     pub poll_seconds: i32,
     /// `ok`, `blocked` or `away`: whether changes can be written to the storage now.
     pub write_state: String,
@@ -111,7 +113,7 @@ impl Db {
                     s.kind, s.mode, s.state, s.owner, s.repo, s.folder, s.location, \
                     s3.endpoint, s3.bucket, s3.prefix, gl.name as graph_library, gt.name as graph_tenant, \
                     s.last_checked_at, s.last_synced_at, s.last_error, s.retry_at, s.next_check_at, \
-                    s.files, s.bytes, s.hidden, s.poll_seconds, s.write_state, s.write_error, \
+                    s.files, s.bytes, s.hidden, s.hidden_detail, s.poll_seconds, s.write_state, s.write_error, \
                     u.name as connected_by, \
                     (select count(*) from source_writes w where w.library_id = s.library_id) \
                       + (select count(*) from sharepoint_ops o where o.library_id = s.library_id) \
@@ -206,6 +208,7 @@ fn connected_from_row(row: &sqlx::postgres::PgRow) -> Result<ConnectedLibrary, s
         files: row.try_get("files")?,
         bytes: row.try_get("bytes")?,
         hidden: row.try_get("hidden")?,
+        hidden_detail: row.try_get("hidden_detail")?,
         poll_seconds: row.try_get("poll_seconds")?,
         write_state: row.try_get("write_state")?,
         write_error: row.try_get("write_error")?,

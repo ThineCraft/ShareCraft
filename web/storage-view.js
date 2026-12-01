@@ -2,6 +2,9 @@
 // all sites, read from GET /api/admin/sources. This module says how each one is doing in plain
 // words and sums them up. Pure and tested: `KINDS`, `sourceHealth`, `storageSummary`.
 
+import { hiddenLines } from './source-panel.js';
+import { sharePointHiddenLines } from './sharepoint.js';
+
 /** The kinds of outside storage, in the order shown. */
 export const KINDS = Object.freeze([
   { key: 'share', label: 'File share', short: 'Share' },
@@ -297,4 +300,18 @@ export function overdueSince(row, now = Date.now()) {
   if (Number.isNaN(checked)) return null;
   const allowed = Math.max(OVERDUE_INTERVALS * (Number(r.poll_seconds) || 300), 900) * 1000;
   return now - checked > allowed ? r.last_checked_at : null;
+}
+
+/**
+ * Why files of `row` are left out, a line per reason, in the words the library itself uses: a
+ * share's links and system files, SharePoint's own permissions, or (for S3 and GitHub, which
+ * count no reasons) the library's file rules.
+ */
+export function leftOutLines(row) {
+  const r = row ?? {};
+  const count = Number(r.hidden) || 0;
+  if (count === 0) return [];
+  const lines = r.kind === 'sharepoint' ? sharePointHiddenLines(r.hidden_by) : r.kind === 'share' ? hiddenLines(r.hidden_by) : [];
+  if (lines.length > 0) return lines;
+  return [count === 1 ? '1 file is left out by the library’s file rules.' : `${count} files are left out by the library’s file rules.`];
 }

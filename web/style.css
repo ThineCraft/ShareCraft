@@ -2520,3 +2520,7 @@ td.heat{display:table-cell}
 .sheet-changes li.stop{border-left:3px solid var(--stop-ink)}
 .sheet-changes .change-status{grid-column:1;font-size:var(--text-xs)}
 .sheet-changes button{grid-column:2;grid-row:1 / span 2}
+
+/* Why files are left out (connected storage iteration 39) */
+.sheet-left-out{margin:var(--space-2) 0;font-size:var(--text-sm)}
+.sheet-left-out ul{margin:var(--space-1) 0;padding-left:var(--space-4)}

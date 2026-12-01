@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { overdueSince, changeWords, connectionFacts, disconnectWords, everyText, pollChoices, storageCsv, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
+import { leftOutLines, overdueSince, changeWords, connectionFacts, disconnectWords, everyText, pollChoices, storageCsv, KINDS, libraryNames, rootUsers, kindOf, sourceHealth, STORAGE_VIEWS, storageIn, storageSortOf, storageSummary, storageViewCounts, storageViewOf, syncTargets } from './storage-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const row = (patch = {}) => ({
@@ -143,4 +143,11 @@ test('overdueSince: a quiet connection is overdue after three intervals, never u
   assert.equal(health.label, 'Overdue');
   assert.equal(health.tone, 'warn');
   assert.match(health.detail, /should look every 5 minutes/);
+});
+
+test('leftOutLines says why files are left out, by kind', () => {
+  assert.deepEqual(leftOutLines(row({ hidden: 0 })), []);
+  assert.deepEqual(leftOutLines(row({ hidden: 3, hidden_by: { system: 3 } })), ['3 hidden or system files']);
+  assert.deepEqual(leftOutLines(row({ kind: 'sharepoint', hidden: 2, hidden_by: { restricted: 2 } })), ['2 files in folders with their own SharePoint permissions']);
+  assert.deepEqual(leftOutLines(row({ kind: 's3', hidden: 1, hidden_by: {} })), ['1 file is left out by the library’s file rules.']);
 });
