@@ -8,6 +8,8 @@ import {
   api,
   brandPinsText,
   confirmDialog,
+  formatSize,
+  h,
   messageFor,
   organisationChrome,
   quarantineRow,
@@ -16,7 +18,9 @@ import {
   seg,
   showMessage,
 } from './common.js';
-import { mountAdminShell } from './admin-shell.js';
+import { countText, listFilter, mountAdminShell } from './admin-shell.js';
+import { agoText } from './people-view.js';
+import { quarantineCounts, quarantineIn, quarantineSortOf, quarantineSummary, quarantineViewOf, QUARANTINE_SORTS, QUARANTINE_VIEWS } from './quarantine-view.js';
 import { fillEmpty } from './calm-empty.js';
 
 const $ = (id) => document.getElementById(id);
@@ -24,10 +28,26 @@ const error = $('error');
 const status = $('status');
 const dialog = $('release-dialog');
 let releasing = null; // the entry the release dialog is for
-
+const params = new URLSearchParams(location.search);
+const state = { entries: [], view: quarantineViewOf(params.get('show')).key, sort: quarantineSortOf(params.get('sort')).key };
+const tiles = h('ul', { class: 'stat-tiles', 'aria-label': 'At a glance', hidden: true });
+const filter = listFilter({
+  id: 'find-held',
+  label: 'Find a threat or file',
+  nouns: ['item', 'items'],
+  fields: ['threat', (entry) => (entry.documents ?? []).map((doc) => doc.path).join(' ')],
+  list: $('entries'),
+  empty: 'Nothing in this view.',
+});
+const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Show' });
+const sortSelect = h('select', { id: 'held-sort' }, ...QUARANTINE_SORTS.map((sort) => h('option', { value: sort.key }, sort.label)));
+sortSelect.value = state.sort;
+const toolbar = h('div', { class: 'storage-toolbar', hidden: true }, chips, h('div', { class: 'field people-sort' }, h('label', { for: 'held-sort' }, 'Sort by'), sortSelect));
+$('entries').before(tiles, filter.element, toolbar);
 const me = await requireMe();
 setupTopbar(me, error);
 mountAdminShell({ me, current: 'quarantine' });
+sortSelect.addEventListener('change', () => setView({ sort: sortSelect.value }));
 await organisationChrome();
 
 if (!me.is_admin) {
@@ -39,9 +59,47 @@ if (!me.is_admin) {
 async function load() {
   const result = await api('GET', '/admin/quarantine');
   if (!result.ok) return showMessage(error, messageFor(result.error));
-  $('entries').replaceChildren(...result.data.map((entry) => quarantineRow(entry, act)));
+  state.entries = result.data;
+  draw();
   $('empty').hidden = result.data.length > 0;
   if (result.data.length === 0) fillEmpty($('empty'), 'quarantine', { isAdmin: me.is_admin });
+}
+
+function tile(label, value, detail, tone = '') {
+  return h('li', {}, h('div', { class: `stat-tile still${tone ? ` ${tone}` : ''}` },
+    h('span', { class: 'stat-label' }, label), h('span', { class: 'stat-value' }, value), h('span', { class: 'stat-detail' }, detail)));
+}
+
+function draw() {
+  const summary = quarantineSummary(state.entries);
+  const none = summary.held === 0;
+  tiles.hidden = none;
+  toolbar.hidden = none;
+  tiles.replaceChildren(
+    tile('Held', String(summary.held), summary.threats ? countText(summary.threats, ['has a threat', 'have a threat']) : 'None with a threat', summary.threats ? 'stop' : ''),
+    tile('Size', formatSize(summary.bytes), 'Kept until released or deleted'),
+    tile('Files holding it', String(summary.files), summary.files > summary.live ? `${summary.files - summary.live} in the recycle bin` : 'None in the recycle bin'),
+    tile('Held longest', summary.oldest ? agoText(summary.oldest) : 'Not checked', 'Since it was checked'),
+  );
+  const counts = quarantineCounts(state.entries);
+  chips.replaceChildren(...QUARANTINE_VIEWS.filter((view) => view.key === 'all' || view.key === state.view || counts[view.key] > 0).map((view) => {
+    const chip = h('button', { type: 'button', class: 'chip chip-toggle', 'aria-pressed': String(view.key === state.view) }, view.label, ' ', h('span', { class: 'chip-count' }, String(counts[view.key])));
+    chip.addEventListener('click', () => setView({ show: view.key }));
+    return chip;
+  }));
+  filter.set(quarantineIn(state.entries, { view: state.view, sort: state.sort }).map((entry) => ({ row: entry, element: quarantineRow(entry, act) })));
+  if (none) $('entries').hidden = true;
+}
+
+/** Changes the view or the order, and keeps them in the address. */
+function setView({ show = state.view, sort = state.sort }) {
+  state.view = quarantineViewOf(show).key;
+  state.sort = quarantineSortOf(sort).key;
+  const next = new URLSearchParams();
+  if (state.view !== 'all') next.set('show', state.view);
+  if (state.sort !== 'newest') next.set('sort', state.sort);
+  history.replaceState(null, '', next.size ? `?${next}` : location.pathname);
+  draw();
 }
 
 function act(action, entry) {
