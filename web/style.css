@@ -2640,3 +2640,5 @@ html[data-motion=off] .tour-bubble{transition:none}
 @keyframes toast-spring{0%{opacity:0;transform:translateX(-32px) scale(.94)}60%{opacity:1;transform:translateX(4px) scale(1.01)}100%{transform:none}}
 @media (prefers-reduced-motion:no-preference){html[data-motion=lively] .toast{animation:toast-spring .45s cubic-bezier(.2,.8,.3,1)}}
 html[data-motion=off] .toast-time{animation:none;display:none}
+/* a Get started step done since the last look pops its tick */
+@media (prefers-reduced-motion:no-preference){html:not([data-motion=off]) .gs-item.just-done .gs-tick{animation:skill-pop .6s cubic-bezier(.2,.8,.3,1.4) .3s backwards}}

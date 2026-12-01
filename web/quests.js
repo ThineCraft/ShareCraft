@@ -108,12 +108,21 @@ export function learn(key) {
   return true;
 }
 
-/** A small burst of sparks where the toasts come in, for lively motion only. */
-function sparks() {
+/**
+ * A small burst of sparks, for lively motion only: from the middle of `anchor` if given, else
+ * where the toasts come in.
+ */
+export function sparks(anchor = null) {
   if (typeof document === 'undefined' || motionNow() !== 'lively' || typeof Element.prototype.animate !== 'function') return;
   const burst = document.createElement('div');
   burst.className = 'sparks';
   burst.setAttribute('aria-hidden', 'true');
+  const box = anchor?.getBoundingClientRect?.();
+  if (box && box.width > 0) {
+    burst.style.setProperty('left', `${Math.round(box.left + box.width / 2)}px`);
+    burst.style.setProperty('top', `${Math.round(box.top + box.height / 2)}px`);
+    burst.style.setProperty('bottom', 'auto');
+  }
   document.body.append(burst);
   const count = 14;
   const done = [];

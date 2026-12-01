@@ -31,7 +31,9 @@ import { showToast } from './toast.js';
 import { buildUndo, performUndo } from './undo.js';
 import { relativeTime } from './files.js';
 import { libraryCardModel, libraryIcon, ownerChip, recentAcrossLibraries, recentIcon } from './site-home.js';
-import { checklistModel, readWelcome, showChecklist, unsetParts, unsetText, writeWelcome } from './new-site.js';
+import { checklistModel, newlyDone, readWelcome, showChecklist, unsetParts, unsetText, writeWelcome } from './new-site.js';
+import { sparks } from './quests.js';
+import { motionNow } from './flee.js';
 import { settle, settleAll } from './skeleton.js';
 import { setupTour } from './tour.js';
 import {
@@ -813,14 +815,48 @@ function showGetStarted() {
   });
   card.hidden = !showChecklist({ manages: manageSite, archived: Boolean(info?.archived), dismissed: false, welcome, complete: model.complete });
   if (card.hidden) return;
-  $('gs-bar').max = model.total;
-  $('gs-bar').value = model.done;
+  // What was done since the last look: those ticks pop, the bar fills up to them, and finishing
+  // the list sets off sparks.
+  const seenKey = `sharecraft-gs-seen:${me.id}:${siteId}`;
+  let seen = null;
+  try {
+    seen = JSON.parse(localStorage.getItem(seenKey) ?? 'null');
+  } catch {
+    seen = null;
+  }
+  const fresh = newlyDone(model, seen);
+  try {
+    localStorage.setItem(seenKey, JSON.stringify(model.items.filter((item) => item.done).map((item) => item.key)));
+  } catch {
+    // not kept: nothing is celebrated next time
+  }
+  const bar = $('gs-bar');
+  bar.max = model.total;
+  fillBar(bar, Math.max(0, model.done - fresh.length), model.done);
   $('gs-summary').textContent = model.summary;
-  $('gs-list').replaceChildren(...model.items.map(checklistItem));
+  $('gs-list').replaceChildren(...model.items.map((item) => checklistItem(item, fresh.includes(item.key))));
+  if (fresh.length && model.complete) setTimeout(() => sparks($('gs-bar')), 500);
+}
+
+/** Moves `bar` from `from` to `to` over half a second (at once without lively motion). */
+function fillBar(bar, from, to) {
+  if (from === to || motionNow() === 'off' || typeof requestAnimationFrame !== 'function') {
+    bar.value = to;
+    return;
+  }
+  const started = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - started) / 600);
+    const eased = 1 - (1 - t) ** 3;
+    bar.value = from + (to - from) * eased;
+    if (t < 1) requestAnimationFrame(step);
+  };
+  bar.value = from;
+  requestAnimationFrame(step);
 }
 
 /** One step of the checklist: a tick, what to do (a link, or a button for a dialog) and a hint. */
-function checklistItem(item) {
+function checklistItem(item, fresh = false) {
   const label = `${item.label}${item.done ? ' (done)' : ''}`;
   const link = (href) => h('a', { class: 'gs-action', href }, label);
   const button = (run) => {
@@ -837,7 +873,7 @@ function checklistItem(item) {
   else action = button(() => newLibraryButton?.click());
   return h(
     'li',
-    { class: `gs-item${item.done ? ' done' : ''}` },
+    { class: `gs-item${item.done ? ' done' : ''}${fresh ? ' just-done' : ''}` },
     h('span', { class: 'gs-tick', 'aria-hidden': 'true' }, item.done ? '✓' : ''),
     h('span', { class: 'gs-text' }, action, h('span', { class: 'gs-hint' }, item.done ? 'Done.' : item.hint)),
   );

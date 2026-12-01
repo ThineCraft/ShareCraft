@@ -290,6 +290,16 @@ export function checklistModel(site, facts = {}) {
 }
 
 /**
+ * The steps of `model` done now that were not in `seen` (keys remembered from the last visit):
+ * the ones to celebrate. With nothing remembered (`seen` null) nothing is new, so a first look
+ * does not cheer for what was already done.
+ */
+export function newlyDone(model, seen) {
+  if (!Array.isArray(seen)) return [];
+  return model.items.filter((item) => item.done && !seen.includes(item.key)).map((item) => item.key);
+}
+
+/**
  * Whether the Get started card shows: to people who manage the site (`manages`), not on an
  * archived site, never after Dismiss; on arriving from the wizard (`welcome`), or while the
  * checklist is not complete.
