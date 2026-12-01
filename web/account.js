@@ -10,6 +10,7 @@
 
 import { setupMenu } from './menu.js';
 import { openShortcutSheet } from './shortcuts.js';
+import { learn, progress, skillsNow } from './quests.js';
 
 /**
  * The avatar colours: a background and the ink of the initials on it, for light and for dark.
@@ -171,6 +172,7 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     radio.addEventListener('click', () => {
       globalThis.sharecraftAppearance?.set?.(value);
       markChecked();
+      learn('look');
     });
     return el('li', { role: 'none' }, radio);
   });
@@ -179,6 +181,7 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     radio.addEventListener('click', () => {
       globalThis.sharecraftMotion?.set?.(value);
       markChecked();
+      learn('look');
     });
     return el('li', { role: 'none' }, radio);
   });
@@ -191,6 +194,14 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     }
   };
   // The Keyboard shortcuts sheet (shortcuts.js), also opened with "?" and from the palette.
+  // How many skills (quests.js) this person has learned, opening the list on the start page.
+  const skillsLink = el('a', { role: 'menuitem', href: '/#skills', class: 'skills-item' });
+  const showSkills = () => {
+    const { done, total } = progress(skillsNow());
+    skillsLink.textContent = done === total ? `Skills: all ${total} learned` : `Skills: ${done} of ${total} learned`;
+  };
+  showSkills();
+  globalThis.addEventListener?.('sharecraft-skill', showSkills);
   const keysItem = el('button', { type: 'button', role: 'menuitem', 'aria-keyshortcuts': '?' }, 'Keyboard shortcuts');
   keysItem.addEventListener('click', () => openShortcutSheet());
   const signOutItem = el('button', { type: 'button', role: 'menuitem' }, 'Sign out');
@@ -209,6 +220,7 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     el('li', { role: 'none', class: 'menu-label', id: 'motion-label', 'aria-hidden': 'true' }, 'Motion'),
     el('li', { role: 'none' }, el('ul', { role: 'group', class: 'menu-group', 'aria-label': 'Motion' }, ...motions)),
     separator(),
+    el('li', { role: 'none' }, skillsLink),
     el('li', { role: 'none' }, keysItem),
     el('li', { role: 'none' }, signOutItem),
   );

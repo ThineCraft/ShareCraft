@@ -2555,3 +2555,31 @@ td.heat{display:table-cell}
 /* Sites: connected libraries per site (admin iteration 47) */
 .site-connected{display:inline-block;margin-top:var(--space-1);font-size:var(--text-xs)}
 .site-connected.stop{color:var(--stop-ink)}
+/* Learn ShareCraft (quests.js): the skills card on the start page, its ring and its ticks */
+.skills-card{margin:0 0 var(--space-5);padding:var(--space-4);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper)}
+.skills-head{display:flex;align-items:center;gap:var(--space-3)}
+.skills-title{flex:1;min-width:0}
+.skills-title h2{margin:0}
+.skills-title p{margin:0}
+.skills-ring{--p:0;flex:none;display:grid;place-items:center;width:52px;height:52px;border-radius:50%;background:conic-gradient(var(--accent-ink) calc(var(--p) * 1%),var(--line) 0);font-size:var(--text-sm);font-weight:700}
+.skills-ring>span{display:grid;place-items:center;width:40px;height:40px;border-radius:50%;background:var(--paper)}
+.skills-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:var(--space-2);margin:var(--space-3) 0 0;padding:0;list-style:none}
+.skill{display:flex;align-items:flex-start;gap:var(--space-2);padding:var(--space-2);border-radius:var(--radius-md)}
+.skill:nth-child(odd){background:var(--soft)}
+.skill-text{display:flex;flex-direction:column;min-width:0}
+.skill-tick{flex:none;display:grid;place-items:center;width:22px;height:22px;border:2px solid var(--line);border-radius:50%;font-size:var(--text-sm);font-weight:700}
+.skill.learned .skill-tick{border-color:var(--ok);background:var(--ok);color:var(--paper)}
+.skill.learned strong{text-decoration:line-through;text-decoration-color:var(--muted)}
+.skills-card.all-learned{border-color:var(--ok)}
+@media (prefers-reduced-motion:no-preference){
+ html:not([data-motion=off]) .skill.just-learned .skill-tick{animation:skill-pop .6s cubic-bezier(.2,.8,.3,1.4)}
+ html:not([data-motion=off]) .skills-ring{transition:--p .8s}
+}
+@keyframes skill-pop{0%{transform:scale(.2)}60%{transform:scale(1.35)}100%{transform:none}}
+@property --p{syntax:'<number>';inherits:true;initial-value:0}
+/* the sparks of a skill learned, where the toasts come in */
+.sparks{position:fixed;left:48px;bottom:72px;z-index:61;width:0;height:0;pointer-events:none}
+.sparks i{position:absolute;width:8px;height:8px;margin:-4px;border-radius:50%;background:var(--accent-ink)}
+.sparks i:nth-child(3n){background:var(--ok)}
+.sparks i:nth-child(3n+1){background:var(--warn-ink)}
+@media (forced-colors:active){.skills-ring{background:CanvasText}.skill.learned .skill-tick{background:Highlight;border-color:Highlight}}

@@ -60,6 +60,7 @@ import { childrenQuery, fileIcon, fileKind, nextSort, parseSort, relativeTime, s
 import { addShortcut, isMacPlatform } from './shortcuts.js';
 import { extendSelection, moveIndex, selectionText, toggleSelection } from './selection.js';
 import { settleAll, softly } from './skeleton.js';
+import { learn } from './quests.js';
 import { createPhotoView } from './photo-view.js';
 import { createPhotoViewer } from './photo-viewer.js';
 import {
@@ -1180,6 +1181,7 @@ function startUploads(files) {
 function uploadsIdle() {
   tray.idle();
   const arrived = uploads.entries.filter((entry) => entry.status === 'done');
+  if (arrived.length) learn('upload');
   if (arrived.some((entry) => entry.destination.id === nodeId)) reload();
   else if (arrived.length) tree?.refresh();
 }

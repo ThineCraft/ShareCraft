@@ -32,6 +32,7 @@ import {
 import { avatarColour, initials } from './account.js';
 import { setupMenu } from './menu.js';
 import { showToast } from './toast.js';
+import { learn } from './quests.js';
 import { accessSummary, comboboxFilter, looksLikeEmail, permsSentence, sortEntries } from './share.js';
 import { settle, settleAll } from './skeleton.js';
 
@@ -616,6 +617,7 @@ $('link-form').addEventListener('submit', async (event) => {
   if (!result.ok) return showMessage($('link-error'), messageFor(result.error));
   // The address is shown now; the server keeps no copy, and this page keeps it only while open.
   madeNow.set(result.data.id, result.data.url);
+  learn('link');
   $('link-fields').hidden = true;
   $('link-url').value = result.data.url;
   $('link-notice').textContent = ANYONE_NOTICE;

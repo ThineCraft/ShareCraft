@@ -23,6 +23,7 @@ import { setupNewSiteWizard } from './new-site-wizard.js';
 import { addPaletteActions } from './palette.js';
 import { forgetOpened, greeting, hourIn, readRecent, siteCardModel } from './start.js';
 import { settleAll } from './skeleton.js';
+import { hideSkills, progress, SKILLS, skillsHidden, skillsNow } from './quests.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -252,3 +253,38 @@ function requestRow(request) {
     h('small', {}, ageText(request.decided_at)),
   );
 }
+
+// ---- Learn ShareCraft: the skills (quests.js) with their progress ring, until put away ----
+
+/** Draws the skills list; `fresh` is the key just learned, which ticks itself off. */
+function showSkills(fresh = null) {
+  const stored = skillsNow();
+  const { done, total, percent, all } = progress(stored);
+  const asked = location.hash === '#skills';
+  if (asked) hideSkills(false);
+  $('skills').hidden = skillsHidden() && !asked;
+  $('skills').classList.toggle('all-learned', all);
+  $('skills-ring').style.setProperty('--p', String(percent));
+  $('skills-count').textContent = `${done}/${total}`;
+  $('skills-progress').textContent = all
+    ? `All ${total} learned. You know your way around.`
+    : `${done} of ${total} learned. Each one ticks itself off the moment you do it.`;
+  $('skills-list').replaceChildren(
+    ...SKILLS.map((skill) =>
+      h(
+        'li',
+        { class: `skill${stored[skill.key] ? ' learned' : ''}${skill.key === fresh ? ' just-learned' : ''}` },
+        h('span', { class: 'skill-tick', 'aria-hidden': 'true' }, stored[skill.key] ? '✓' : ''),
+        h('span', { class: 'skill-text' }, h('strong', {}, skill.title), h('span', { class: 'meta' }, stored[skill.key] ? 'Learned' : skill.hint)),
+      ),
+    ),
+  );
+}
+showSkills();
+if (location.hash === '#skills') $('skills').scrollIntoView({ block: 'center' });
+addEventListener('sharecraft-skill', (event) => showSkills(event.detail?.key));
+$('skills-hide').addEventListener('click', () => {
+  hideSkills(true);
+  $('skills').hidden = true;
+  $('greeting').focus?.();
+});

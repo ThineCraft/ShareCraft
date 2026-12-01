@@ -13,6 +13,7 @@ import { settingsGroup } from './admin-settings-index.js';
 import { fileIcon, fileKind } from './files.js';
 import { addShortcut, isTextField, openShortcutSheet, setupShortcutSheet } from './shortcuts.js';
 import { readRecent } from './start.js';
+import { learn } from './quests.js';
 
 export { isTextField };
 
@@ -582,6 +583,7 @@ function createPalette(me) {
     field.value = '';
     live.textContent = '';
     dialog.showModal();
+  learn('palette');
     field.focus();
     render();
     fetchAll();
