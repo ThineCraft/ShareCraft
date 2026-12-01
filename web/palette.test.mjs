@@ -210,3 +210,13 @@ test('the newer admin tasks are found by the words people use', () => {
   assert.equal(first('heatmap'), '/activity-log.html?filter=sign_in#heatmap');
   assert.equal(first('live'), '/activity-log.html?live=1');
 });
+
+test('this round’s admin views are found by the words people use', () => {
+  const groups = paletteGroups({ me: { is_admin: true } });
+  const first = (query) => rankResults(groups, query).find((g) => g.id === 'settings')?.items[0]?.href;
+  assert.equal(first('out of step'), '/storage.html?show=attention');
+  assert.equal(first('secret'), '/sharing.html#m365');
+  assert.equal(first('threats'), '/quarantine.html?show=threats');
+  assert.equal(first('empty groups'), '/groups.html?show=empty');
+  assert.equal(first('write back'), '/storage.html?show=writable');
+});

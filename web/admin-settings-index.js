@@ -39,6 +39,14 @@ export const ADMIN_SETTINGS = Object.freeze([
   { key: 'sign-in-heatmap', label: 'When people sign in', section: 'Activity log', href: '/activity-log.html?filter=sign_in#heatmap', keywords: 'heatmap hours busiest times attack night' },
   { key: 'settings-history', label: 'Settings history', section: 'Activity log', href: '/activity-log.html?filter=settings', keywords: 'who changed setting configuration audit' },
   { key: 'roles-matrix', label: 'Compare roles', section: 'Roles', href: '/roles.html#matrix-heading', keywords: 'matrix permissions table glance difference' },
+  { key: 'storage-attention', label: 'Connected libraries out of step', section: 'Connected libraries', href: '/storage.html?show=attention', keywords: 'sync failed broken storage s3 share sharepoint github overdue unreachable' },
+  { key: 'storage-csv', label: 'Download connected libraries', section: 'Connected libraries', href: '/storage.html', keywords: 'export download spreadsheet storage list inventory' },
+  { key: 'storage-writable', label: 'Libraries that write back to storage', section: 'Connected libraries', href: '/storage.html?show=writable', keywords: 'read write two way changes saved s3 sharepoint' },
+  { key: 'storage-activity', label: 'Connected storage activity', section: 'Activity log', href: '/activity-log.html?filter=storage', keywords: 'sync history storage events failures' },
+  { key: 'm365-secret', label: 'Renew the Microsoft 365 secret', section: 'Sharing settings', href: '/sharing.html#m365', keywords: 'client secret expiry expires entra azure renew sharepoint' },
+  { key: 'quarantine-threats', label: 'Threats in quarantine', section: 'Quarantine', href: '/quarantine.html?show=threats', keywords: 'infected found held' },
+  { key: 'empty-groups', label: 'Empty groups', section: 'Groups', href: '/groups.html?show=empty', keywords: 'unused no members clean up tidy' },
+  { key: 'group-members-csv', label: 'Download group members', section: 'Groups', href: '/groups.html', keywords: 'export download who is in membership list' },
 ]);
 
 /** The palette group of these, shown only while something is typed. */
