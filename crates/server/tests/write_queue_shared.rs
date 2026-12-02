@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use server::AppState;
 use server::graph::GraphBases;
 use server::source_sync::sync_once;
+use server::write_queue::send_due;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -501,4 +502,116 @@ async fn queued_and_held_libraries_by_kind() {
     let mut expected = vec![sharepoint, share];
     expected.sort_by_key(|library| library.0);
     assert_eq!(held, expected);
+}
+
+// --- Task 2: the generic queue core ---
+
+/// A ready structure change queued for `node` of `library`.
+async fn queue_folder(env: &Env, library: NodeId, node: NodeId) -> i64 {
+    env.db()
+        .queue_op(&NewOp {
+            library,
+            node,
+            kind: OpKind::Folder,
+            name: Some("f"),
+            parent: Some(library),
+            old_name: None,
+            old_parent: None,
+            base_tag: None,
+            by: env.admin.id,
+            now: now(),
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn away_until_holds_back_the_probe() {
+    let env = Env::new().await;
+    let library = env.sharepoint_library().await;
+    env.graph.add_folder(&env.drive, &env.root, "f").unwrap();
+    env.sync(library, 1).await;
+    env.read_write(library).await;
+    let folder = env.node(library, "f").await;
+    queue_folder(&env, library, folder).await;
+
+    let at = now();
+    env.db()
+        .set_away_until(
+            library,
+            AwayReason::Throttled,
+            at - time::Duration::minutes(7),
+            Some(at + time::Duration::minutes(10)),
+        )
+        .await
+        .unwrap();
+    env.db()
+        .note_away_checked(library, at - time::Duration::minutes(6))
+        .await
+        .unwrap();
+
+    // Five minutes have passed since the last try, but the store's own time has not come.
+    let before = env.graph.log().len();
+    assert_eq!(send_due(&env.state, at).await, 0);
+    assert_eq!(env.graph.log().len(), before, "no request before the store's time");
+    assert!(env.db().away(library).await.unwrap().is_some());
+
+    // Past it, the library is tried.
+    send_due(&env.state, at + time::Duration::minutes(11)).await;
+    assert!(env.graph.log().len() > before, "the probe asked Graph");
+    let checked = env.db().away(library).await.unwrap().map(|away| away.checked_at);
+    // Either back (the store took the entry) or tried just now.
+    if let Some(checked) = checked {
+        assert_eq!(checked, Some(at + time::Duration::minutes(11)));
+    }
+}
+
+#[tokio::test]
+async fn sharepoint_strict_away_is_not_cleared_by_a_read() {
+    let env = Env::new().await;
+    let library = env.sharepoint_library().await;
+    env.graph
+        .add_file(&env.drive, &env.root, "a.txt", b"alpha")
+        .unwrap();
+    env.sync(library, 1).await;
+    env.read_write(library).await;
+
+    env.db()
+        .set_away(library, AwayReason::CheckOut, now())
+        .await
+        .unwrap();
+    env.sync(library, 2).await;
+    let away = env.db().away(library).await.unwrap().unwrap();
+    assert_eq!(away.reason, AwayReason::CheckOut, "a read says nothing of a strict setting");
+
+    // One away because SharePoint could not be reached is back after a read.
+    env.db()
+        .set_away(library, AwayReason::Unreachable, now())
+        .await
+        .unwrap();
+    env.sync(library, 3).await;
+    assert_eq!(env.db().away(library).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn send_due_skips_kinds_not_built() {
+    let env = Env::new().await;
+    let share = env.share_library().await;
+    let github = env.github_library().await;
+    for library in [share, github] {
+        env.read_write(library).await;
+        queue_folder(&env, library, library).await;
+    }
+    assert_eq!(send_due(&env.state, now() + time::Duration::hours(1)).await, 0);
+    for library in [share, github] {
+        assert_eq!(
+            env.scalar(
+                "select count(*) from source_ops where library_id = $1",
+                library.0
+            )
+            .await,
+            1
+        );
+        assert_eq!(env.db().away(library).await.unwrap(), None);
+    }
 }

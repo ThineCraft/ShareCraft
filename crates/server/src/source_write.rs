@@ -967,7 +967,7 @@ impl Drop for Writer {
 }
 
 /// Starts the write worker: [`write_due`] (S3) then
-/// [`crate::sharepoint_queue::send_due`] (SharePoint) at once, then whenever it is woken and
+/// [`crate::write_queue::send_due`] (every queued store) at once, then whenever it is woken and
 /// every five seconds. Pending writes and queue entries left by an earlier process are picked up
 /// so. One worker sends both, one entry at a time.
 pub(crate) fn start_writer(state: AppState) -> Writer {
@@ -975,7 +975,7 @@ pub(crate) fn start_writer(state: AppState) -> Writer {
         loop {
             if !state.writes().paused() {
                 write_due(&state, OffsetDateTime::now_utc()).await;
-                crate::sharepoint_queue::send_due(&state, OffsetDateTime::now_utc()).await;
+                crate::write_queue::send_due(&state, OffsetDateTime::now_utc()).await;
             }
             tokio::select! {
                 () = state.writes().wake.notified() => {}
