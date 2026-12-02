@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitHub write-back design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>GitHub write-back: design</h1>
+<p class="sub">Design, 2 December 2026 revision, with the owner&rsquo;s answers of 2 December 2026, from <code>main</code> at <code>3616b6d</code>. Decisions D170 to D190 (D153 to D169 belong to the file-share write-back design, which uses the same queue, away state and conflict rule). Decisions marked &ldquo;Owner, 2 December 2026&rdquo; are the owner&rsquo;s; the rest are Claude&rsquo;s calls the owner can still change (section 11). Nothing is built yet. It is plan 5B, which D63 promised on 16 November 2026 (&ldquo;saves are direct commits&rdquo;). GitHub details marked <em>to confirm</em> must be checked against GitHub&rsquo;s REST documentation, or on a real test repository, before they are built on.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> An administrator can switch a GitHub library to read and write once ShareCraft holds a token that may write to that one repository and a write check has passed. From then on every change a person makes (upload, editor save, new folder, rename, drag-to-move, Move, Delete, restore) takes effect in ShareCraft at once, exactly as in a read-and-write SharePoint library, and waits in the library&rsquo;s queue. A few seconds after the person stops, ShareCraft turns what waits into one commit per person on the mirrored branch, through GitHub&rsquo;s Git Data API, with that person named as the author. If someone pushed to the branch meanwhile, ShareCraft takes their commit in first and puts its own on top; where both changed the same file, <b>ShareCraft&rsquo;s version goes on top and the outside version is kept</b>, in the repository&rsquo;s history and in ShareCraft&rsquo;s History (the same rule as SharePoint and file shares). When GitHub is down, rate-limited or refuses the token, the library is &ldquo;away&rdquo;: editing carries on and the commits go out later, in order. A branch that requires pull requests, status checks or signed commits stays read-only for now; there is no pull-request mode.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> The owner decided on 2 December 2026 that every kind of library must be writable when an administrator switches it to read and write, so that drag-to-move, Move, Rename, Delete, New folder, upload and editor saves work everywhere. S3 (D65 to D71) and SharePoint (D126 to D137) libraries can already be read and write. A GitHub library mirrors one branch, and every route that would change it answers <code>409 source_read_only</code> (BUILDING.html, section 33); the page offers no change actions (<code>sourceActions</code> in <code>web/source-panel.js</code>). The repository has been the authority since plan 5 phase A1.</p>
+<p>A GitHub library starts from a better place than SharePoint did: its files are already mirrored into ShareCraft&rsquo;s content store, every version it synced is already a ShareCraft revision, and the sync already records the commit and each file&rsquo;s Git blob id. So there is no &ldquo;holder&rdquo; to build (SharePoint&rsquo;s D128): editing while GitHub is away works from day one.</p>
+<ul class="band">
+<li>Goal: in a read-and-write GitHub library, every action a person can take in an ordinary library works, and arrives on the branch as a commit within about a minute while GitHub is reachable.</li>
+<li>Goal: what reaches the branch is readable history: one commit per person per burst of work, with a plain message saying what changed and who did it.</li>
+<li>Goal: ShareCraft never silently loses a change made outside it. A version it replaces stays in the repository&rsquo;s history and in ShareCraft&rsquo;s History.</li>
+<li>Goal: GitHub away (down, rate-limited, token revoked) never stops editing and never loses a queued change, however long it lasts (as D129).</li>
+<li>Non-goal: pull requests, other branches, tags, or showing GitHub&rsquo;s commit log in the page. The library still shows one branch.</li>
+<li>Non-goal: line-by-line merging of text files. A file is the unit of a conflict.</li>
+<li>Non-goal: Git LFS. Paths the repository stores in LFS stay read-only (D177).</li>
+<li>Non-goal: GitLab, Gitea and plain Git hosts. They follow the same design later.</li>
+<li>Anti-goal: a force push, or any write that rewrites history someone else made. ShareCraft only ever adds commits on top.</li>
+<li>Anti-goal: a person&rsquo;s private email address published in a repository&rsquo;s history because they saved a file (D179).</li>
+<li>Anti-goal: a token, a webhook secret or any word of GitHub&rsquo;s answer in a log, an event, an error or a commit.</li>
+</ul>
+
+<h2>2. Constraints</h2>
+<ul class="band">
+<li>No secret is built into the program. The write token is entered by an administrator and kept through the secret seam (D75: the sealed store, or the outside provider). A GitHub App&rsquo;s private key, if one is ever used, goes the same way.</li>
+<li>One server process per database. The queue worker&rsquo;s claim on an entry is in-process, as SharePoint&rsquo;s and the S3 writer&rsquo;s are (BUILDING.html, section 41, &ldquo;Known limits&rdquo;). Several front ends would need a database claim first.</li>
+<li>GitHub&rsquo;s rate limits. A token may make 5,000 requests an hour. Separately, GitHub&rsquo;s secondary limits allow only about 80 content-creating requests a minute and 500 an hour (<em>to confirm</em> which Git Data requests count; D183).</li>
+<li>The branch may be protected, by classic branch protection or by rulesets, and the rules can change after the switch (D181).</li>
+<li>The server&rsquo;s HTTPS stays on the operating system&rsquo;s TLS (D64). No Git network transport is added: <code>gix</code> is built without one, and nothing here needs it.</li>
+<li>The API address still comes from configuration only (<code>SHARECRAFT_GITHUB_API</code>); a person never chooses it.</li>
+<li>Nothing needs per-machine administrator work on melli or any PC.</li>
+<li>Quota: versions below a connected library stay outside the site&rsquo;s usage and quota (D63). The library&rsquo;s own caps (50,000 files, 2 GiB by default) still apply, to uploads as to syncs.</li>
+</ul>
+
+<h2>3. Approaches considered</h2>
+<div class="scroll"><table class="banded">
+<thead><tr><th>Approach</th><th>Trade-offs</th></tr></thead>
+<tbody>
+<tr><td><b>A. One commit per change</b>, through the Git Data API (blob, tree, commit, then moving the branch, which GitHub refuses if the branch moved)</td><td>Simplest to explain: every action is one commit. Noisy history (an editor session saving every 30 seconds is a commit every 30 seconds), and each commit costs four or more requests, so a 200-file upload is 800 requests and runs straight into the secondary limit. Through the simpler Contents API a rename is even two commits (delete, then create), and a folder move one per file.</td></tr>
+<tr><td><b>B. Queued, batched commits on the branch (recommended)</b></td><td>Changes take effect in ShareCraft at once and wait in the queue SharePoint already uses. When the person pauses, what waits becomes one commit per person (one tree, one commit, one branch move, plus a blob per new content). A rename or a folder move is one tree entry, with no bytes sent again. History reads well and the request count stays low. Costs: a commit arrives seconds to a couple of minutes after the action, not instantly, and the queue, conflict and away rules must exist (they mostly do, for SharePoint).</td></tr>
+<tr><td><b>C. A ShareCraft branch and a pull request</b></td><td>Writes go to a branch such as <code>sharecraft/&lt;library&gt;</code>, and ShareCraft keeps one pull request open into the mirrored branch. Works with protected branches and required reviews. But the library would show work that is not on the branch it claims to mirror, a merged pull request has to be reconciled back, and nothing a person saves is &ldquo;in GitHub&rdquo; until someone reviews it. Not built: the owner decided on 2 December 2026 that there is no pull-request mode for now.</td></tr>
+<tr><td>Rejected: <b>D. A local clone, pushed by the server</b></td><td>Needs a Git network transport (a new dependency with its own TLS, against D64, or a <code>git</code> program installed on the server), a second copy of every repository on disk, and clone repair after crashes. Buys nothing the API does not.</td></tr>
+</tbody>
+</table></div>
+<p><b>Recommendation: B, chosen by the owner on 2 December 2026.</b> It keeps D63&rsquo;s promise (saves are direct commits on the branch), reuses the SharePoint queue, away state and live-room wiring that are already in <code>main</code> (the file-share design reuses the same queue), and is the only approach that stays well inside GitHub&rsquo;s limits when someone drops a folder of 200 files.</p>
+
+<h2>4. Switching a library to read and write</h2>
+<div class="scroll"><table class="banded">
+<thead><tr><th>#</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D170</td><td><b>The approach.</b> Approach B: every change is applied in ShareCraft at once and queued; the queue worker turns what waits into commits on the mirrored branch through the Git Data API (create blobs, create a tree on the current head&rsquo;s tree, create commits, then move the branch with <code>force: false</code>). No other branch, no pull request, no local clone. (Owner, 2 December 2026.)</td></tr>
+<tr><td>D171</td><td><b>Who switches, and the write check.</b> As D66 and D127: a GitHub library is read-only until an administrator switches it, through the same <code>PATCH /api/libraries/{id}/source</code> with <code>mode: read_write</code>; owners can switch it back. Before the switch ShareCraft checks, changing nothing on the branch: (1) a token is stored (a public repository read without one cannot be written); (2) the repository is not archived and the branch exists; (3) the token may write, proved by creating one small blob through <code>POST /repos/{o}/{r}/git/blobs</code>, which needs Contents: write and adds nothing to any branch (an unreferenced blob is never shown and GitHub clears it away); (4) the branch&rsquo;s rules allow a direct commit (D181); (5) no path the library shows is under Git LFS (D177 only marks those paths; it does not refuse the switch). Each failed check is a plain sentence and changes nothing. The check is logged as <code>github.write_check</code>. (Claude&rsquo;s call, modelled on D66 and D127.)</td></tr>
+<tr><td>D172</td><td><b>The credential.</b> A fine-grained personal access token for that one repository, with <b>Contents: read and write</b> (and the Metadata: read that GitHub adds by itself). The token field stays write-only; an owner replaces the read token with a write token through the existing source settings. A classic token with the <code>repo</code> scope also works but can write to every repository its owner can; the page says so beside the field when the token&rsquo;s prefix shows it is classic (the prefix is read, never shown). A GitHub App (commits shown as the app, tokens not tied to a person&rsquo;s account, which leaves with them) is the better long-term credential but needs the app&rsquo;s private key held through D75 and an install flow; it is left for later. (Claude&rsquo;s call; section 11.)</td></tr>
+<tr><td>D173</td><td><b>At once, then queued.</b> As D129: saves, uploads, new folders, renames, moves, copies within the library, deletes and restores from the bin take effect in ShareCraft immediately and wait in one ordered queue (the same queue as SharePoint&rsquo;s: <code>source_writes</code> for content, the structure table for the rest, one sequence for both). Nothing in the queue expires; only a person discards an entry. Entries name items by ShareCraft node, and each is turned into a path on the branch only when its commit is built, so a save queued after a rename lands at the new path. Moving into or out of the library stays refused; copying in and out is allowed (D71). (Owner, 2 December 2026, as for file shares, D160.)</td></tr>
+</tbody>
+</table></div>
+
+<h2>5. How each action becomes a commit</h2>
+<div class="scroll"><table class="banded">
+<thead><tr><th>#</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D174</td><td><b>When a commit is made.</b> A library&rsquo;s waiting entries are sent when nothing new has joined them for <b>20 seconds</b>, or the oldest has waited <b>2 minutes</b>, or <b>100</b> entries wait, whichever comes first; &ldquo;Update now&rdquo; sends at once. The entries are taken in queue order and cut into runs by person: each run becomes one commit, the commits are chained (each the parent of the next) and the branch is moved once, to the last. So two people working at once give two commits, each truly theirs, and the branch never shows half a batch. (Owner, 2 December 2026, for batched commits, one per person after a short pause; the timings are Claude&rsquo;s call.)</td></tr>
+<tr><td>D175</td><td><b>Each action as a tree change.</b> Every commit is one new tree built on the current head&rsquo;s tree (<code>base_tree</code>), listing only what changes:
+<ul>
+<li><b>New file, replaced file, editor save:</b> a blob for the bytes, then the path set to that blob. An existing file keeps its mode (an executable stays executable); a new file is <code>100644</code>.</li>
+<li><b>Rename or move of a file:</b> the old path removed (<code>sha: null</code>) and the new path set to the same blob. No bytes are sent again.</li>
+<li><b>Rename or move of a folder:</b> the new path set to the folder&rsquo;s existing tree id and the old path removed, two entries however many files it holds (<em>to confirm</em> that a folder path with <code>sha: null</code> removes the whole subtree; if not, one entry per file, still one commit).</li>
+<li><b>Copy within the library:</b> the new paths set to the same blob ids. No bytes sent.</li>
+<li><b>Copy in from another library:</b> new blobs, after the scan (D177).</li>
+<li><b>Delete:</b> the path removed. The bytes stay in the repository&rsquo;s history and in ShareCraft&rsquo;s bin for its 93 days.</li>
+<li><b>Restore from ShareCraft&rsquo;s bin:</b> the path set again to the blob it had (still in the repository, so usually no bytes are sent), under a numbered name if the name is taken.</li>
+<li><b>Restore of an older version from History:</b> a new save of that version&rsquo;s bytes; history is never rewritten.</li>
+</ul>
+Small text files may go inline in the tree request instead of as blobs, which saves one request each (<em>to confirm</em> the size GitHub accepts inline; D183). (Claude&rsquo;s call.)</td></tr>
+<tr><td>D176</td><td><b>Empty folders.</b> Git keeps no empty folders. A new folder exists in ShareCraft at once and reaches the branch with its first file. Until then the page marks it &ldquo;Not in GitHub until it holds a file&rdquo;, and the sync does not bin a folder ShareCraft made. No <code>.gitkeep</code> files are written into anyone&rsquo;s repository. (Claude&rsquo;s call.)</td></tr>
+<tr><td>D177</td><td><b>Uploads: scan, size and LFS.</b> No blob goes to GitHub before its bytes have passed the malware scan, as for S3 (D65); a file held by the scanner waits, and the entries after it that do not depend on it go on. In a read-and-write GitHub library one file may be at most <b>50 MiB</b> (GitHub warns above 50 MB and refuses above 100 MB; base64 makes a 50 MiB file a request of about 67 MiB, <em>to confirm</em> GitHub takes it), or less where the library&rsquo;s file-size policy or the server&rsquo;s largest file says so; the library&rsquo;s file and byte caps still apply. A path the repository&rsquo;s <code>.gitattributes</code> sends to Git LFS (<code>filter=lfs</code>) is read-only in ShareCraft and says why: writing real bytes there would break the repository&rsquo;s LFS. (Claude&rsquo;s call; section 11.)</td></tr>
+<tr><td>D178</td><td><b>Editor saves.</b> A file session&rsquo;s saves of one file coalesce in the queue, so a WordCraft file saved every 30 seconds becomes one change per commit window, not one per save. A GridCraft live room stages its checkpoints to the queue as in a SharePoint library (D133), and its file is committed <b>when the last person leaves the room</b>, and while the room stays open <b>at most every 10 minutes</b>, so a day-long session leaves a readable trail and a crash loses at most that much from GitHub (never from ShareCraft, whose checkpoints are kept as today). Co-authoring is ShareCraft&rsquo;s only. (Claude&rsquo;s call; section 11.)</td></tr>
+<tr><td>D179</td><td><b>Author, committer and message.</b> The <b>author</b> is the person: their ShareCraft display name, with an address that cannot receive mail and matches no GitHub account (<code>&lt;first 8 hex digits of their user id&gt;@users.sharecraft.invalid</code>), so a public repository never publishes their real email. The <b>committer</b> is left to GitHub, which then names the token&rsquo;s account. The message&rsquo;s first line says what changed in at most 72 characters (&ldquo;Update budget.xlsx&rdquo;, &ldquo;Rename notes.md to archive/notes.md&rdquo;, &ldquo;Upload 14 files to photos/2026&rdquo;); the body lists every change when there are several; two trailers end it: <code>Edited-in: ShareCraft</code> and <code>ShareCraft-Person: &lt;display name&gt;</code>, so the person stays visible even in tools that show only the committer. ShareCraft&rsquo;s own History shows the person as today. (Owner, 2 December 2026, for the person as author with a no-mail address; the message and trailers are Claude&rsquo;s call.)</td></tr>
+</tbody>
+</table></div>
+
+<h2>6. When the branch moved, and protected branches</h2>
+<div class="scroll"><table class="banded">
+<thead><tr><th>#</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D180</td><td><b>When both sides changed.</b> ShareCraft knows the commit it last synced or wrote (<code>last_commit</code>). Before sending, it reads the branch head (a conditional request, free when unchanged). If the head moved, the normal sync runs first, so the outside commits come into ShareCraft; then ShareCraft&rsquo;s commits are built on the new head:
+<ul>
+<li><b>Different files:</b> nothing to decide. ShareCraft&rsquo;s commit goes on top of theirs (a rebase in Git&rsquo;s words, done by building the tree on the new head).</li>
+<li><b>The same file:</b> ShareCraft&rsquo;s version goes on top and the outside version is kept: one rule for every library type (D131 for SharePoint, D158 for file shares, where the share&rsquo;s version goes to the holding folder). Here the outside version is kept as a covered version in ShareCraft&rsquo;s History, and it is in the repository&rsquo;s history anyway; the commit body names it (&ldquo;Replaces the version from a1b2c3d by &lt;their name&gt;&rdquo;) and <code>github.covered</code> is logged.</li>
+<li><b>An edit and a delete:</b> the edit wins either way (D132). A file deleted on GitHub that ShareCraft edited is written back; a ShareCraft delete of a file changed on GitHub is dropped and the file restored in ShareCraft.</li>
+<li><b>A rename of something GitHub deleted</b> is dropped and logged, as for SharePoint.</li>
+</ul>
+If the branch moves again between building the commit and moving the branch, GitHub refuses the move (not a fast-forward); ShareCraft reads the head again and rebuilds (the blobs are already there, so only the tree and commits are made again), up to five times in a row, then waits a minute. ShareCraft never forces the branch. (Owner, 2 December 2026, for ShareCraft on top everywhere, replacing the conflict copy the storage design of 16 November 2026 proposed; the edit-and-delete cases follow D132.)</td></tr>
+<tr><td>D181</td><td><b>Protected branches and rulesets.</b> The switch to read and write is refused, with a sentence naming the rule, when the branch requires pull requests (with or without reviews), required status checks, signed commits, or limits who may push, whether by classic branch protection or by a ruleset. Linear history and &ldquo;no force pushes&rdquo; are no obstacle: ShareCraft only adds commits on top. The rules are read through the branch (<code>protected</code>) and the rules that apply to it (<code>GET /repos/{o}/{r}/rules/branches/{branch}</code>; <em>to confirm</em> that a token without administration permission may read them, and what classic protection shows to such a token). Rules added after the switch are met when a branch move is refused: the library goes away with the reason <code>protected</code>, the queue is kept, and an administrator either lifts the rule or switches the library back to read-only (which then asks to discard the waiting changes). There is no pull-request mode (approach C). (Owner, 2 December 2026: protected branches stay read-only for now; the details of reading the rules are Claude&rsquo;s call.)</td></tr>
+</tbody>
+</table></div>
+
+<h2>7. GitHub away, and its limits</h2>
+<div class="scroll"><table class="banded">
+<thead><tr><th>#</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D182</td><td><b>Away.</b> As D130: when GitHub cannot be reached or answers with a server error (<code>unreachable</code>), asks to wait (<code>throttled</code>, with its time), refuses the token (<code>sign_in</code>: wrong, expired or revoked), refuses the write (<code>forbidden</code>: the token lost Contents: write), refuses the branch move for a rule (<code>protected</code>), or the repository is archived, renamed away or the branch deleted (<code>gone</code>), the library goes away with that reason and time. Reading and editing carry on from ShareCraft&rsquo;s copy, which already holds every file; changes queue. An away library is tried again every 5 minutes (<code>REPROBE_EVERY</code>), or at GitHub&rsquo;s retry time if later; &ldquo;Update now&rdquo; tries at once but never before GitHub&rsquo;s retry time. A successful sync brings it back only from <code>unreachable</code> and <code>throttled</code>; the other reasons clear when a commit goes through. One function maps every GitHub answer to what happens, as <code>disposition</code> does for Graph. A single entry GitHub refuses for itself (for example a name Git cannot hold) fails only that entry and what depends on it, with a plain sentence, and waits for a person, who can Retry or Discard it. Nothing in the queue expires. (As D130 for SharePoint and D160 for file shares.)</td></tr>
+<tr><td>D183</td><td><b>Staying inside the limits.</b> All writes made with one token share one pacer: at most one content-creating request (blob, tree, commit, branch move) a second, and at most 400 an hour, below GitHub&rsquo;s stated 80 a minute and 500 an hour. Small text files go inline in the tree request (D175) to spend fewer. A 200-file drop of pictures is therefore about 200 blobs over some three and a half minutes, then one tree, one commit and one move; the page shows the queue going down meanwhile. A secondary-limit answer (<code>403</code> or <code>429</code> naming it, with <code>retry-after</code>) takes the library away as <code>throttled</code> until that time; the existing client already reads these (<code>rate_limit_reset</code> in <code>github.rs</code>). (Numbers are Claude&rsquo;s call; <em>to confirm</em> which Git Data requests GitHub counts as content-creating.)</td></tr>
+<tr><td>D184</td><td><b>The sync while changes wait.</b> The sync keeps bringing outside commits in, but a path with a waiting entry keeps ShareCraft&rsquo;s state: an outside change to it becomes a covered version (D180), and a folder that holds a waiting entry is never binned. When ShareCraft&rsquo;s commit lands, <code>last_commit</code> and each path&rsquo;s blob id in <code>source_items</code> are recorded under the library&rsquo;s source lock, so the next sync (and the push webhook GitHub sends for ShareCraft&rsquo;s own commit) finds nothing to do and never takes ShareCraft&rsquo;s own commit for an outside change. Every commit ShareCraft makes is also recorded (D189), so it is recognised even if that record is late.</td></tr>
+</tbody>
+</table></div>
+
+<h2>8. History, switching back, the page and the record</h2>
+<div class="scroll"><table class="banded">
+<thead><tr><th>#</th><th>Decision</th></tr></thead>
+<tbody>
+<tr><td>D185</td><td><b>History and restore.</b> Each file in a GitHub library keeps the History it has today: ShareCraft&rsquo;s revisions, which already include every version the sync brought in (each with its commit), plus covered versions and the waiting change. Each version opens read-only and can be restored, which queues it as a new save (as D134). ShareCraft does not list GitHub&rsquo;s own commit log for a file; a link to the file&rsquo;s history on GitHub is enough for now. (Claude&rsquo;s call.)</td></tr>
+<tr><td>D186</td><td><b>Back to read-only, and disconnecting.</b> Switching back to read-only is refused while a live room on the library is open or unsaved live edits exist (as R9). While changes wait, it asks first and, if the owner goes on, discards them: each file returns to the branch&rsquo;s version, and the discarded bytes stay in ShareCraft&rsquo;s History as covered versions, so nothing is destroyed. Disconnecting asks the same question. (Claude&rsquo;s call; S3 refuses outright, D66, but a GitHub library away for good because its repository was archived would otherwise be stuck.)</td></tr>
+<tr><td>D187</td><td><b>What the page shows.</b> <code>sourceActions</code> offers every action for a read-and-write GitHub library, as it does for S3 and SharePoint; an LFS path and a library away for <code>protected</code>, <code>sign_in</code>, <code>forbidden</code> or <code>gone</code> keep their files editable but say the changes will wait. The banner says, in this order, as for SharePoint and file shares: away and why (&ldquo;GitHub can&rsquo;t be reached since Tue 14:02. 12 changes waiting. Editing carries on.&rdquo;, or, for a rule, &ldquo;GitHub is not taking changes since Tue 14:02: the branch now requires pull requests. 12 changes waiting. Editing carries on.&rdquo;), else changes waiting (&ldquo;3 changes waiting to go to GitHub&rdquo;, with the waiting list as for SharePoint, Retry and Discard included), else the last commit sent (&ldquo;Last change sent 2 minutes ago, a1b2c3d&rdquo;, linking to the commit on GitHub). A file shows &ldquo;Waiting to go to GitHub&rdquo; or a failure with <b>Retry</b> and <b>Discard</b> for its author and owners; a covered version shows in its History. A folder not yet in GitHub (D176) and a file under LFS (D177) say so in the list. The switch dialog lists the checks of D171 and what failed. Live updates (D140) fire when a commit lands and when the library goes away or comes back. Light and dark, 375 px wide up, keyboard and screen reader, banded tables, as every page.</td></tr>
+<tr><td>D188</td><td><b>Audit events.</b> <code>github.write_check</code> (passed or which check failed), <code>source.mode_changed</code> (as now), <code>github.committed</code> (the commit, the person, how many changes, whether it was rebuilt on a moved head), <code>github.covered</code> (path, the outside commit), <code>github.recreated</code>, <code>github.delete_dropped</code>, <code>github.rename_dropped</code>, <code>github.away</code> and <code>github.back</code> (with the reason), <code>github.write_failed</code> (an entry that waits for a person) and <code>source.write_discarded</code> (as now). No token, request address or GitHub answer text in any of them.</td></tr>
+<tr><td>D189</td><td><b>Migration.</b> One migration: a GitHub library may be <code>read_write</code>; the away reasons gain <code>protected</code> and <code>gone</code> (<code>gone</code> is shared with the file-share design, D168, whichever is built first adds it); the SharePoint structure-queue table is renamed to a neutral name with a column for the library&rsquo;s kind, the same change the file-share design makes (or GitHub gets its own table of the same shape: the builder&rsquo;s choice); a new table <code>github_commits</code> records each commit ShareCraft made (library, commit id, parent, person, entry count, time). Existing GitHub libraries stay read-only and their read tokens untouched; nothing changes until an administrator switches one. Back up before upgrading, as always.</td></tr>
+<tr><td>D190</td><td><b>Testing.</b> The in-process fake GitHub (<code>crates/server/tests/common/fake_github.rs</code>) gains the Git Data write side: blobs, trees with <code>base_tree</code>, removals and inline content, commits, and branch moves that refuse a non-fast-forward; branch protection and rulesets; archived repositories; secondary-limit answers; and a hook that lets a test push an outside commit between ShareCraft&rsquo;s commit and its branch move. It also becomes a <code>cargo xtask fake-github --port &lt;n&gt;</code>, like <code>fake-graph</code>, so the test server and the pages can be tried without GitHub. Tests cover every row of D175, each case of D180, every away reason of D182, the pacer of D183, a restart with entries in flight (nothing sent twice, nothing lost), and the route guard in <code>source_readonly.rs</code>. Then a real check on a private test repository the owner provides, with a fine-grained token: the switch and its refusals; uploads of 0 B, 1 MiB and 49 MiB with matching blob ids; rename and move of a folder of 50 files as one commit; delete and restore; an outside push to another file and to the same file while ShareCraft has changes waiting; a ruleset turned on after the switch; a revoked token; 200 files dropped at once (watch for secondary limits); the author and trailers as GitHub shows them.</td></tr>
+</tbody>
+</table></div>
+
+<h2>9. Left to the builder</h2>
+<ul class="band">
+<li>Whether the GitHub queue worker is a new arm of <code>sharepoint_queue</code> or a sibling module that shares its ordering rule (the file-share design leaves the same choice), and how <code>writable_place</code> gains <code>Store::Github</code>.</li>
+<li>How the commit window (D174) is scheduled next to the sync worker, as long as a library is never synced and sent at the same moment (the source lock already ensures it).</li>
+<li>The exact wording of commit messages within D179&rsquo;s shape.</li>
+<li>How <code>.gitattributes</code> is read for LFS paths (root and nested), within the sync that already reads the tree.</li>
+</ul>
+
+<h2>10. Risks</h2>
+<ul class="band">
+<li>GitHub&rsquo;s secondary limits are not published as exact numbers per request kind; a large drop may still meet one. It is then a short &ldquo;away&rdquo;, not a loss.</li>
+<li>A fine-grained token belongs to a person: when they leave the organisation, the library goes away (<code>sign_in</code>) until an administrator enters a new one. A GitHub App avoids this (section 11).</li>
+<li>&ldquo;ShareCraft on top&rdquo; replaces a colleague&rsquo;s change to the same file without asking. Their version is never lost (it is a commit), but they may not notice. The commit body and <code>github.covered</code> name it.</li>
+<li>Repositories that require signed commits cannot be written; commits made through the API with a personal token are not signed (<em>to confirm</em>).</li>
+<li>A repository near the library&rsquo;s caps refuses uploads sooner than people expect; the caps are still database-only settings (BUILDING.html, section 33).</li>
+</ul>
+
+<h2>11. Calls the owner can still change</h2>
+<p>The owner&rsquo;s answers of 2 December 2026 settled the approach (batched commits, one per person after a short pause, D170, D174), the author (the person, with a no-mail address, D179), protected branches (read-only for now, no pull-request mode, D181) and the conflict rule (ShareCraft on top, the outside version kept, D180). These remaining choices are Claude&rsquo;s calls, taken as recommended; any can be changed.</p>
+<ol class="band">
+<li><b>The credential.</b> A fine-grained token per repository now; a ShareCraft GitHub App later, if wanted (D172).</li>
+<li><b>Size and LFS.</b> At most 50 MiB per file, and paths under Git LFS stay read-only (D177).</li>
+<li><b>Live editing cadence.</b> A GridCraft session commits when the last person leaves and at most every 10 minutes while open (D178).</li>
+<li><b>Commit timing.</b> Sent after 20 seconds without a new change, or when the oldest has waited 2 minutes, or at 100 entries (D174).</li>
+<li><b>Back to read-only.</b> Allowed while changes wait, after asking, discarding them into History as covered versions (D186).</li>
+</ol>
+<h3>Needs the owner</h3>
+<ol class="band">
+<li><b>The real check</b> (D190): a private test repository and a fine-grained token with Contents: read and write on it, for the build to use.</li>
+</ol>
+</main>
+</body>
+</html>
