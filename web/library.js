@@ -1108,12 +1108,16 @@ function note(text, isError) {
 function setupNewMenu() {
   $('new-wrap').hidden = !canAdd;
   $('drop-hint').hidden = !canAdd;
-  // A bucket takes uploads and folders; a new blank file or a template copy is not offered there.
-  const bucket = sourceAccessState !== 'none';
+  // A connected library that takes changes takes a new blank file too, sent to its store as an
+  // upload is; a plain text document lives only in ShareCraft's own storage, and a template copy
+  // is not offered in a connected library.
+  const connected = sourceAccessState !== 'none';
+  const writableStore = sourceAccessState === 'connected' && sourceMay().add;
+  const storeEditors = writableStore ? docEditors.filter((id) => id !== 'text') : [];
   const entries = newMenu({
     folders: library?.folders !== false && sourceMay().folder,
-    editors: bucket ? [] : docEditors,
-    templates: bucket ? 0 : templates.length,
+    editors: connected ? storeEditors : docEditors,
+    templates: connected ? 0 : templates.length,
   });
   $('new-menu').replaceChildren(
     ...entries.map(({ key, label }) => {
