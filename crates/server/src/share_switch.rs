@@ -296,6 +296,11 @@ pub(crate) async fn to_read_only(
     let _ = state.db().settle_mode(library, None).await;
     state
         .db()
+        .forget_share_paths(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    state
+        .db()
         .set_mode_reason(library, None)
         .await
         .map_err(|e| ApiError::unavailable(&e))

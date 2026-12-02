@@ -112,7 +112,11 @@ pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) ->
         RoomKind::Live
             if !matches!(
                 saves,
-                SavesTo::Git | SavesTo::Queued(crate::write_queue::QueueKind::SharePoint)
+                SavesTo::Git
+                    | SavesTo::Queued(
+                        crate::write_queue::QueueKind::SharePoint
+                            | crate::write_queue::QueueKind::FileShare
+                    )
             ) =>
         {
             RoomKind::File

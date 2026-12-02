@@ -623,9 +623,15 @@ async fn sharepoint_strict_away_is_not_cleared_by_a_read() {
 async fn send_due_skips_kinds_not_built() {
     let _turn = BUILT_LOCK.lock().await;
     let env = Env::new().await;
-    let share = env.share_library().await;
-    let github = env.github_library().await;
-    for library in [share, github] {
+    // Only the kinds whose track is not built yet (the file share's is).
+    let mut libraries = Vec::new();
+    if !server::write_queue::QueueKind::FileShare.built() {
+        libraries.push(env.share_library().await);
+    }
+    if !server::write_queue::QueueKind::GitHub.built() {
+        libraries.push(env.github_library().await);
+    }
+    for &library in &libraries {
         env.read_write(library).await;
         queue_folder(&env, library, library).await;
     }
@@ -633,7 +639,7 @@ async fn send_due_skips_kinds_not_built() {
         send_due(&env.state, now() + time::Duration::hours(1)).await,
         0
     );
-    for library in [share, github] {
+    for &library in &libraries {
         assert_eq!(
             env.scalar(
                 "select count(*) from source_ops where library_id = $1",
@@ -715,14 +721,17 @@ async fn checkpoint_accepted_and_limited(kind: SourceKind, queue: QueueKind) {
     };
     let doc = staged_document(&env, library, &first).await;
 
-    let refused =
-        server::source_write::checkpoint_for_tests(&env.state, doc, second, env.admin.id).await;
-    assert!(
-        refused
-            .as_ref()
-            .is_err_and(|e| e.contains("does not take changes")),
-        "not built: {refused:?}"
-    );
+    // Refused while the kind is not built (a track that is built has nothing to refuse).
+    if !queue.built() {
+        let refused =
+            server::source_write::checkpoint_for_tests(&env.state, doc, second, env.admin.id).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("does not take changes")),
+            "not built: {refused:?}"
+        );
+    }
 
     let _built = Built::on(queue);
     server::source_write::checkpoint_for_tests(&env.state, doc, second, env.admin.id)

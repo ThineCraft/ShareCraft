@@ -107,6 +107,22 @@ impl Db {
         Ok(done.rows_affected())
     }
 
+    /// Forgets the names on the share of every item of the share library `library`, as a library
+    /// becoming read-only has them: its listings find outside renames by content again.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn forget_share_paths(&self, library: NodeId) -> Result<u64, DbError> {
+        let done = sqlx::query(
+            "update source_items set remote_id = null \
+             where library_id = $1 and remote_id is not null",
+        )
+        .bind(library.0)
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected())
+    }
+
     /// After a folder of the share library `library` moved on the share from `from` to `to`:
     /// every item below it takes its new path on the share.
     ///

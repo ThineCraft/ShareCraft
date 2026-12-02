@@ -76,7 +76,8 @@ pub(crate) async fn require_live_allowed(db: &Db, doc: DocId) -> Result<(), ApiE
     };
     match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _))
-            if config.kind == SourceKind::SharePoint && config.mode == SourceMode::ReadWrite =>
+            if matches!(config.kind, SourceKind::SharePoint | SourceKind::Share)
+                && config.mode == SourceMode::ReadWrite =>
         {
             Ok(())
         }
@@ -357,8 +358,12 @@ async fn writable_library(db: &Db, doc: DocId) -> Result<bool, records::DbError>
     }
     match config.kind {
         SourceKind::S3 => {}
-        SourceKind::SharePoint => return Ok(true),
-        _ => return Ok(false),
+        // A queued kind (SharePoint; a file share; GitHub once built): its saves wait in the
+        // queue, away or not.
+        kind => {
+            return Ok(crate::write_queue::QueueKind::of(kind)
+                .is_some_and(crate::write_queue::QueueKind::built));
+        }
     }
     Ok(!matches!(
         db.write_state(library).await?,

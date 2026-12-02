@@ -1009,6 +1009,15 @@ impl StorageSource for ShareSource {
         }
         drop(progress);
         let mut listed = listed.map_err(|error| listing_failed(error, &settings))?;
+        // An item's name on the share is its path there (D153): the queue sends to it, and a
+        // queued change protects the item by it. Read and write only: a read-only listing keeps
+        // finding outside renames by content, and the switch back to read-only forgets the
+        // names (`Db::forget_share_paths`).
+        if config.mode == records::SourceMode::ReadWrite {
+            for entry in &mut listed.entries {
+                entry.remote_id = Some(entry.path.clone());
+            }
+        }
 
         // A folder that shows nothing at all while the library holds items is far more often
         // an unmounted mount point (an empty local folder) or a share that came back empty
@@ -1071,6 +1080,29 @@ impl StorageSource for ShareSource {
 
         if !listed_before {
             crate::share_switch::settle_after_first_listing(state, config.library).await;
+        }
+
+        if config.mode == records::SourceMode::ReadWrite {
+            // The share answered the whole listing: a library away because it could not be
+            // reached (or refused the sign-in) is back at once, and its changes flow.
+            crate::write_queue::back_after_read(
+                state,
+                library,
+                crate::write_queue::QueueKind::FileShare,
+            )
+            .await;
+            // ShareCraft's own temporary files left by a crash are removed once stale.
+            let conn = crate::share_write::ShareConn {
+                library,
+                root: root.to_path_buf(),
+                fs: state.shares().fs(),
+            };
+            crate::share_write::sweep_these(
+                &conn,
+                std::mem::take(&mut listed.temps),
+                state.config().share_temp_stale,
+            )
+            .await;
         }
 
         Ok(Look::Listing(Box::new(Listing {

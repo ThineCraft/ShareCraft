@@ -34,6 +34,9 @@ const BATCH: usize = 8;
 #[derive(Default)]
 pub struct HolderWake {
     wake: Notify,
+    /// The libraries whose last pass stopped because the server's disk had no room for the
+    /// next file.
+    out_of_room: std::sync::Mutex<HashSet<NodeId>>,
 }
 
 impl HolderWake {
@@ -42,6 +45,26 @@ impl HolderWake {
     pub fn wake(&self, library: NodeId) {
         let _ = library;
         self.wake.notify_one();
+    }
+
+    /// Whether the holder's last pass over `library` stopped for want of disk.
+    pub fn out_of_room(&self, library: NodeId) -> bool {
+        self.out_of_room
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&library)
+    }
+
+    fn note_room(&self, library: NodeId, short: bool) {
+        let mut out = self
+            .out_of_room
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if short {
+            out.insert(library);
+        } else {
+            out.remove(&library);
+        }
     }
 }
 
@@ -128,14 +151,29 @@ async fn hold_library(state: &AppState, library: NodeId) -> usize {
             }
         };
         if batch.is_empty() {
+            state.holder().note_room(library, false);
             return fetched;
         }
+        // Each file must fit on the server's disk: the pass stops at the first that would not,
+        // and the library's status says so (D164). Unknown free space does not stop it.
+        let mut room = state.free_bytes_of_data().await.unwrap_or(u64::MAX);
+        let mut short = false;
         let mut set = JoinSet::new();
         for node in batch {
+            let size = match state.db().external_item(node).await {
+                Ok(item) => item.map_or(0, |item| item.size),
+                Err(_) => 0,
+            };
+            if size > room {
+                short = true;
+                break;
+            }
+            room -= size;
             tried.insert(node);
             let state = state.clone();
             set.spawn(async move { hold_one(&state, node).await });
         }
+        state.holder().note_room(library, short);
         let mut offline = false;
         while let Some(done) = set.join_next().await {
             match done {
@@ -144,7 +182,7 @@ async fn hold_library(state: &AppState, library: NodeId) -> usize {
                 Ok(Outcome::Offline) => offline = true,
             }
         }
-        if offline {
+        if offline || short {
             return fetched;
         }
     }

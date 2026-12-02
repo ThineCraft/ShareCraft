@@ -342,9 +342,16 @@ async fn answer_of(
         if let Some(mode) = mode.as_object() {
             object.extend(mode.clone());
         }
-        let queue = crate::source_switch::queue_status(state.db(), library)
+        let mut queue = crate::source_switch::queue_status(state.db(), library)
             .await
             .map_err(|e| ApiError::unavailable(&e))?;
+        // The holder stopped because the server's disk had no room for the next file (D164).
+        if let Some(holding) = queue.get_mut("holding").and_then(Value::as_object_mut) {
+            holding.insert(
+                "out_of_room".into(),
+                json!(state.holder().out_of_room(library)),
+            );
+        }
         object.extend(queue);
     }
     Ok(answer)

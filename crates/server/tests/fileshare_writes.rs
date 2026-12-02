@@ -14,9 +14,9 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use collab_core::ids::NodeId;
+use collab_core::ids::{DocId, NodeId};
 use common::fake_share::{FakeCall, FakeShare};
-use common::{TestServer, TestUser, spawn_server_config_without_workers};
+use common::{FileClient, TestServer, TestUser, spawn_server_config_without_workers};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use server::AppState;
@@ -970,4 +970,232 @@ async fn moving_between_libraries_copies_then_deletes() {
         Some(b"ordinary bytes".as_slice())
     );
     assert_eq!(env.queued().await, 0);
+}
+
+// ---- listings, holding and editors (D164, D165) --------------------------------------------
+
+const SEAT: &str = "x-sharecraft-seat";
+
+impl Env {
+    async fn list(&self) {
+        sync_once(&self.state, self.library, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+    }
+
+    async fn status(&self) -> Value {
+        let (status, body) = self
+            .call(
+                Method::GET,
+                &format!("/api/libraries/{}/source", self.library.0),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// The live children of `parent`, by name.
+    async fn names(&self, parent: NodeId) -> Vec<String> {
+        let mut names: Vec<String> = sqlx::query_scalar(
+            "select name from nodes where parent_id = $1 and deleted_at is null",
+        )
+        .bind(parent.0)
+        .fetch_all(self.db().test_pool())
+        .await
+        .unwrap();
+        names.sort();
+        names
+    }
+
+    async fn revision(&self, node: NodeId) -> String {
+        let (status, body) = self
+            .call(Method::GET, &format!("/api/docs/{}", node.0), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["revision"].as_str().unwrap().to_owned()
+    }
+}
+
+fn now_ns() -> i64 {
+    i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap()
+}
+
+#[tokio::test]
+async fn our_own_write_is_not_an_outside_change() {
+    let env = Env::new(&[]).await;
+    let node = sent_file(&env, "a.txt", b"ours").await;
+    let before = env.db().external_item(node).await.unwrap().unwrap();
+    let versions = env.db().versions_of(node).await.unwrap().len();
+
+    env.list().await;
+
+    let after = env.db().external_item(node).await.unwrap().unwrap();
+    assert_eq!(after.tag, before.tag);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(env.db().versions_of(node).await.unwrap().len(), versions);
+    assert_eq!(env.names(env.library).await, ["a.txt"]);
+}
+
+#[tokio::test]
+async fn a_listing_leaves_an_item_with_a_waiting_entry_alone() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    let a = env.node(env.library, "a.txt").await;
+    env.rename(a, "b.txt").await;
+
+    // The share still has the old name: the listing neither adds it again nor renames it back.
+    env.list().await;
+
+    assert_eq!(env.names(env.library).await, ["b.txt"]);
+    assert_eq!(env.name_of(a).await, "b.txt");
+    assert_eq!(env.queued().await, 1);
+}
+
+#[tokio::test]
+async fn our_names_are_never_listed() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    env.fake.put(".sharecraft-tmp-1234.tmp", b"temp");
+    env.fake.put(".sharecraft-write-check-1", b"check");
+    env.fake
+        .put(".sharecraft-bin/deleted/2026-01-01/e1/x.txt", b"held");
+
+    env.list().await;
+
+    assert_eq!(env.names(env.library).await, ["a.txt"]);
+}
+
+#[tokio::test]
+async fn stale_temps_are_swept_after_a_listing() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    let hour = 3_600_000_000_000_i64;
+    env.fake
+        .put_at(".sharecraft-tmp-old.tmp", b"old", now_ns() - hour);
+    env.fake
+        .put_at(".sharecraft-tmp-new.tmp", b"new", now_ns() + hour);
+    env.fake.put_at("visitor.tmp", b"theirs", now_ns() - hour);
+
+    env.list().await;
+
+    assert!(!env.fake.exists(".sharecraft-tmp-old.tmp"));
+    assert!(env.fake.exists(".sharecraft-tmp-new.tmp"));
+    assert!(env.fake.exists("visitor.tmp"));
+}
+
+#[tokio::test]
+async fn a_listing_brings_an_unreachable_library_back() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    env.folder(env.library, "One").await;
+    env.fake.offline(true);
+    send_due(&env.state, later(1)).await;
+    assert_eq!(
+        env.away_reason().await,
+        Some(records::AwayReason::Unreachable)
+    );
+
+    env.fake.offline(false);
+    env.list().await;
+
+    assert_eq!(env.away_reason().await, None);
+    assert_eq!(env.events("share.back").await, 1);
+}
+
+#[tokio::test]
+async fn the_holder_holds_every_file_and_the_cache_limit_does_not_count_them() {
+    let env = Env::new(&[
+        ("a.txt", b"first"),
+        ("b.txt", b"second"),
+        ("c.txt", b"third"),
+    ])
+    .await;
+    // A cache far too small for them: held files are kept, not cached.
+    env.state.shares().set_cache_max_bytes_for_tests(4);
+
+    assert_eq!(server::sharepoint_hold::hold_due(&env.state).await, 3);
+
+    let held = env.db().holding(env.library).await.unwrap();
+    assert_eq!((held.files, held.files_held), (3, 3));
+    let status = env.status().await;
+    assert_eq!(status["holding"]["ready"], true, "{status}");
+    assert_eq!(status["holding"]["out_of_room"], false, "{status}");
+}
+
+#[tokio::test]
+async fn the_holder_stops_when_the_disk_is_short() {
+    let env = Env::new(&[("a.txt", b"a file of some size")]).await;
+    env.state.set_free_bytes_for_tests(Some(3));
+
+    assert_eq!(server::sharepoint_hold::hold_due(&env.state).await, 0);
+
+    let status = env.status().await;
+    assert_eq!(status["holding"]["out_of_room"], true, "{status}");
+    env.state.set_free_bytes_for_tests(None);
+    assert_eq!(server::sharepoint_hold::hold_due(&env.state).await, 1);
+    let status = env.status().await;
+    assert_eq!(status["holding"]["out_of_room"], false, "{status}");
+}
+
+#[tokio::test]
+async fn a_file_larger_than_half_the_cache_opens_in_a_read_write_library() {
+    let env = Env::new(&[("big.txt", b"larger than half the cache")]).await;
+    env.state.shares().set_cache_max_bytes_for_tests(10);
+    let big = env.node(env.library, "big.txt").await;
+
+    assert_eq!(env.download(big).await, b"larger than half the cache");
+}
+
+#[tokio::test]
+async fn an_editor_save_queues_and_answers_a_new_revision_at_once() {
+    let env = Env::new(&[("sheet.xlsx", b"share sheet")]).await;
+    let sheet = env.node(env.library, "sheet.xlsx").await;
+    let base = env.revision(sheet).await;
+    let mut editor = FileClient::connect_as(&env.server, DocId(sheet.0), &env.admin).await;
+    assert!(editor.can_edit);
+    let token = editor.token().expect("the editor holds the seat");
+
+    let response = env
+        .server
+        .http(Some(&env.admin))
+        .put(env.server.url(&format!("/api/docs/{}/content", sheet.0)))
+        .header(SEAT, token)
+        .query(&[("base", base.as_str())])
+        .body(b"saved in the editor".to_vec())
+        .send()
+        .await
+        .unwrap();
+    let (status, body) = answer(response).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    let revision = body["revision"].as_str().unwrap();
+    assert_ne!(revision, base);
+    assert_eq!(env.revision(sheet).await, revision);
+    assert_eq!(env.queued().await, 1);
+    send_all(&env.state, later(31)).await;
+    assert_eq!(
+        env.fake.bytes("sheet.xlsx").as_deref(),
+        Some(b"saved in the editor".as_slice())
+    );
+    editor.close().await;
+}
+
+#[tokio::test]
+async fn switching_to_read_only_narrows_the_seat_at_the_next_check() {
+    let env = Env::new(&[("sheet.xlsx", b"share sheet")]).await;
+    let sheet = env.node(env.library, "sheet.xlsx").await;
+    let mut editor = FileClient::connect_as(&env.server, DocId(sheet.0), &env.admin).await;
+    assert!(editor.can_edit);
+
+    let (status, body) = env
+        .call(
+            Method::PATCH,
+            &format!("/api/libraries/{}/source", env.library.0),
+            Some(json!({"mode": "read_only"})),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+
+    editor
+        .pump_until(|c| !c.can_edit && c.token().is_none())
+        .await;
+    editor.close().await;
 }
