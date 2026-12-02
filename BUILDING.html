@@ -2329,7 +2329,7 @@ cargo xtask test -j 3 -p records --test sources</code></pre>
 <h3>Read-only guard, copy, and disconnect</h3>
 <ul class="band">
 <li><strong>Every content-changing route</strong> refuses a share library with <code>409 source_read_only</code>, administrators included, exactly as for GitHub. The editor seat is read-only. The route-list test (<code>crates/server/tests/source_readonly.rs</code>) classifies every route and fails when a route is added without a decision. The pages show no edit controls in a share library; the row menu offers Details and Access.</li>
-<li><strong>Copying out is refused</strong> with <code>409 source_copy_unavailable</code> (&ldquo;Files in this library are read from outside storage when opened and cannot be copied here yet. Download the file instead.&rdquo;) in Phase 1, for a file or folder of a share library, whoever asks (a person who cannot see the item still gets <code>404</code>). Reading, previewing, downloading, sharing, links and permissions work.</li>
+<li><strong>Copying out</strong> was refused in Phase 1 with <code>409 source_copy_unavailable</code>. Since file-share write-back (section 44) a file or folder of a share library, read-only or read and write, is copied out through ShareCraft as SharePoint&rsquo;s are, and the code is gone. Reading, previewing, downloading, sharing, links and permissions work.</li>
 <li><strong>Disconnect</strong> (library owners) stops a running listing (the generation moves on and the walk gives up at its next step, also while it waits for a permit or for the root), takes the library&rsquo;s sync turn, makes the library read-only, removes every item from the library and then the connection. <strong>Nothing on the share is touched.</strong> A share library is therefore empty after a disconnect; a GitHub library keeps its files. A disconnect that finds a sync that cannot be stopped within 10 seconds answers <code>409 source_busy</code>.</li>
 <li>Events carry counts and library-relative paths only; the full path appears only in the administrator&rsquo;s own <code>share_roots</code> setting change.</li>
 </ul>
@@ -3059,7 +3059,40 @@ name = "sharecraft-" + the secret's uuid as 32 lower-case hex digits (matches ^s
 </section>
 
 <section id="fileshare-writes"><h2>44 / File-share write-back (D153&ndash;D169)</h2>
-<p>Not built. The file-share track (Plan 1) fills this section.</p>
+<p>Built on 2 December 2026 as Plan 1 of write-back (<code>plans/2026-12-02-fileshare-writes.html</code>) on the branch <code>writeback-fileshare</code>, cut from <code>writeback-shared</code>. Not merged, not pushed. Design D153&ndash;D169 with the owner&rsquo;s answers: ShareCraft goes on top and the share&rsquo;s version is kept; everything queues while the share is away; a library connects read and write by default when the write check and the disk check pass.</p>
+
+<h3>What is built</h3>
+<div class="table-wrap"><table class="band"><thead><tr><th>Decision</th><th>As built</th></tr></thead><tbody>
+<tr><td>D153</td><td><code>share_write.rs</code> is the only module that changes a share, through <code>ShareConn {library, root, fs}</code>. <code>source_items.remote_id</code> is an item&rsquo;s path on the share in a read-and-write library (null: not there yet); <code>repository_path</code> is ShareCraft&rsquo;s own path and moves at once. A read-only listing leaves <code>remote_id</code> null, so outside renames are still found by content; the switch to read and write names every item by its path (<code>adopt_share_paths</code>) and the switch back forgets the names (<code>forget_share_paths</code>).</td></tr>
+<tr><td>D154, D155</td><td>Connect is read and write by default. The switch runs the write check (16 bytes in <code>.sharecraft-write-check-&lt;uuid&gt;.tmp</code>, read back, removed) and the disk check (about the folder&rsquo;s size plus a tenth). A new library settles after its first listing; a failed check leaves it read-only with the reason kept (<code>mode_reason</code>, never naming the account). Administrators allow changes; owners make it read-only.</td></tr>
+<tr><td>D156, D157</td><td>Content is written to <code>.sharecraft-tmp-&lt;uuid&gt;</code> and swapped in (<code>ReplaceFileW</code> on Windows, rename elsewhere), then read back with SHA-256 for files up to 256 MiB. Not atomic: on Linux and where <code>ReplaceFileW</code> is refused there is a short window in which the name is absent. Leftover temporary files older than 30 minutes (<code>share_temp_stale</code>) are swept after each listing of a read-and-write library.</td></tr>
+<tr><td>D158</td><td>Conflicts: the share&rsquo;s version is copied to <code>.sharecraft-bin/covered/&lt;date&gt;/&lt;entry&gt;/&lt;name&gt;</code>, kept in History (<code>source_versions.held_path</code>, migration 0038), then ShareCraft&rsquo;s version goes on top. An unknown tag counts as changed.</td></tr>
+<tr><td>D159&ndash;D161</td><td><code>QueueKind::FileShare</code> on the shared queue: saves coalesce over 30 seconds, renames and moves follow the item, folders are made in order. A locked file (Windows 32/33) is retried after 30 seconds doubling to 5 minutes and holds back only its own entries and those that depend on them; <code>share.locked</code> is recorded once per entry. Away reasons: unreachable, forbidden, sign_in, full (1295 maps to Full, 1175 to Locked), gone; re-probed every 5 minutes, and a listing that reaches the share brings the library back (<code>share.back</code>).</td></tr>
+<tr><td>D162, D163</td><td>Delete moves the item to <code>.sharecraft-bin/deleted/&lt;date&gt;/&lt;bin entry id&gt;/&lt;name&gt;</code> (<code>source_held</code>). Restore before the delete went out drops it; after, the held copy is renamed back (numbered (2)&hellip;(20) when the name is taken) or, if gone, written from ShareCraft&rsquo;s bytes. Purge queues a removal of the held copy (the op carries the held path); in a read-only or away library it is forgotten without writing. The holding folder is swept once a day for days older than 94 days (first run an hour after start). Copies in, within and out work, at most 1,000 items (<code>409 source_too_many_objects</code>).</td></tr>
+<tr><td>D164</td><td>The holder fetches every file of a read-and-write share library into the cache, kept outside the cache limit; it stops when the server&rsquo;s disk is short and the status says <code>holding.out_of_room</code>. A read-and-write library opens files of any size up to <code>max_file_bytes</code>.</td></tr>
+<tr><td>D165</td><td>Editor saves are queued and answer a new revision at once; GridCraft files get live rooms and seats as in SharePoint; switching to read-only narrows the seat at its next check.</td></tr>
+<tr><td>D166</td><td>Pages: <code>web/share-writes.js</code> gives the away words, the summary (away first, then &ldquo;N changes waiting to go to the share&rdquo;, else &ldquo;Stored on a file share. Changes you make here are saved to the share.&rdquo;, the holding line and the out-of-room line), the settings panel (Allow changes, Make read-only, the read-only reason, &ldquo;Checking whether ShareCraft can write here&hellip;&rdquo;, the disk held) and the bin&rsquo;s &ldquo;In the holding folder on the share&rdquo;.</td></tr>
+<tr><td>D167</td><td>Events with the library and library-relative path only: <code>source.write_check</code>, <code>share.away</code>, <code>share.back</code>, <code>share.covered</code>, <code>share.recreated</code>, <code>share.delete_dropped</code>, <code>share.rename_dropped</code>, <code>share.locked</code>, <code>source.held_left</code>, <code>source.holding_swept</code>.</td></tr>
+<tr><td>D168, D169</td><td>Migration 0038. Every step is tested against the fake share; containment is checked on every call, after links are resolved, before it acts.</td></tr>
+</tbody></table></div>
+
+<h3>Rulings</h3>
+<ul class="band">
+<li>A move between libraries is a copy then a queued delete (library-actions-everywhere), not the design&rsquo;s refusal; the copy cap answers the existing <code>source_too_many_objects</code>; an unreachable share at a switch answers the existing <code>share_unreachable</code>.</li>
+<li>Copies out of a share library, read-only included, go through ShareCraft; <code>source_copy_unavailable</code> is removed.</li>
+<li>The holder&rsquo;s out-of-room mark is kept in memory and applies to SharePoint libraries too.</li>
+<li>Live rooms and editor seats for share libraries needed small edits in <code>ws.rs</code> and <code>api/nodes.rs</code>, outside the plan&rsquo;s file map.</li>
+<li>The file page says &ldquo;Waiting to go to the file share&rdquo; (the shared helper puts the store&rsquo;s name after &ldquo;go to&rdquo;), not the design&rsquo;s &ldquo;Waiting to go to the share&rdquo;.</li>
+<li>The settings panel redraws itself after a switch; the rest of the page shows the new mode on the next load.</li>
+<li>History of a share file lists the share&rsquo;s own version as last read (a share keeps no versions): the first time History is asked while ShareCraft holds those bytes they are recorded as a kept version, so they can be opened and restored after a save. A file never read has no such row.</li>
+<li>Live checkpoints are taken in a read-and-write share library as in SharePoint (<code>require_live_allowed</code>).</li>
+</ul>
+
+<h3>Tests</h3>
+<p><code>crates/server/tests/fileshare_writes.rs</code>, <code>fileshare_conflicts.rs</code>, <code>share_write.rs</code>, <code>share_fs_writes.rs</code>, the read-and-write share row of <code>source_readonly.rs</code>, and <code>web/share-writes.test.mjs</code>. Run locally with <code>-- --test-threads=4</code> to <code>6</code>; the full run is the GitHub check.</p>
+
+<h3>Not checked</h3>
+<p>The owner&rsquo;s real-share check on <code>\\NEWHORIZONS\TestShare</code> (the plan&rsquo;s Task 9 list), the GitHub check on Linux (OsFs tests), and the pages in a browser.</p>
 </section>
 
 <section id="github-writes"><h2>45 / GitHub write-back (D170&ndash;D190)</h2>
