@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::NodeId;
@@ -50,6 +51,21 @@ pub enum QueueEvent {
     RenameDropped,
 }
 
+/// Test override of [`QueueKind::built`] for the file-share and GitHub stubs, in that order.
+static FORCE_BUILT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Makes `kind` count as built (or not) in this process, whatever its `BUILT` says. For tests of
+/// what a built kind does before its track is merged; the process is shared, so a test that turns
+/// a kind on holds a lock against the tests that need it off.
+#[doc(hidden)]
+pub fn set_built_for_tests(kind: QueueKind, built: bool) {
+    match kind {
+        QueueKind::SharePoint => {}
+        QueueKind::FileShare => FORCE_BUILT[0].store(built, Ordering::Relaxed),
+        QueueKind::GitHub => FORCE_BUILT[1].store(built, Ordering::Relaxed),
+    }
+}
+
 impl QueueKind {
     /// The queue kind of a library connected to `kind`; `None` for a store that does not queue
     /// (S3 writes through its own worker).
@@ -69,8 +85,12 @@ impl QueueKind {
     pub fn built(self) -> bool {
         match self {
             QueueKind::SharePoint => true,
-            QueueKind::FileShare => crate::share_queue::BUILT,
-            QueueKind::GitHub => crate::github_queue::BUILT,
+            QueueKind::FileShare => {
+                crate::share_queue::BUILT || FORCE_BUILT[0].load(Ordering::Relaxed)
+            }
+            QueueKind::GitHub => {
+                crate::github_queue::BUILT || FORCE_BUILT[1].load(Ordering::Relaxed)
+            }
         }
     }
 

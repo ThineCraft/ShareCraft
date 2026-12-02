@@ -20,20 +20,20 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use collab_core::ids::NodeId;
+use collab_core::ids::{DocId, NodeId};
 use common::fake_share::FakeShare;
 use common::{TestServer, TestUser, spawn_server_config_without_workers};
 use fake_graph::{Config, FakeGraph};
 use records::{
-    AwayReason, BlobRef, NewGraphState, NewOp, NewPendingWrite, NewSource, OpKind, Queued, S3Place,
-    SHARE_ROOTS, SourceKind, SourceMode, Tri, Versioning, s3_location,
+    AwayReason, BlobRef, Editor, NewGraphState, NewOp, NewPendingWrite, NewSource, OpKind, Queued,
+    S3Place, SHARE_ROOTS, SourceKind, SourceMode, Tri, Versioning, s3_location,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use server::AppState;
 use server::graph::GraphBases;
 use server::source_sync::sync_once;
-use server::write_queue::send_due;
+use server::write_queue::{QueueKind, send_due};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -621,6 +621,7 @@ async fn sharepoint_strict_away_is_not_cleared_by_a_read() {
 
 #[tokio::test]
 async fn send_due_skips_kinds_not_built() {
+    let _turn = BUILT_LOCK.lock().await;
     let env = Env::new().await;
     let share = env.share_library().await;
     let github = env.github_library().await;
@@ -644,6 +645,145 @@ async fn send_due_skips_kinds_not_built() {
         assert_eq!(env.db().away(library).await.unwrap(), None);
     }
 }
+
+// --- A built file-share or GitHub kind, before its track is merged ---
+
+/// Held by every test that turns a kind on (or needs it off): the override is the process's.
+static BUILT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Turns `kind` on for the test and off again when it ends, even if it fails.
+struct Built(server::write_queue::QueueKind);
+
+impl Built {
+    fn on(kind: server::write_queue::QueueKind) -> Built {
+        server::write_queue::set_built_for_tests(kind, true);
+        Built(kind)
+    }
+}
+
+impl Drop for Built {
+    fn drop(&mut self) {
+        server::write_queue::set_built_for_tests(self.0, false);
+    }
+}
+
+/// A document in the read-write library `library` with `first` staged for it: its node.
+async fn staged_document(env: &Env, library: NodeId, first: &BlobRef) -> DocId {
+    let doc = DocId(Uuid::new_v4());
+    env.server
+        .create_document(doc, "a.txt", Editor::Text, &env.admin)
+        .await;
+    sqlx::query("update nodes set parent_id = $1 where id = $2")
+        .bind(library.0)
+        .bind(doc.0)
+        .execute(env.db().test_pool())
+        .await
+        .unwrap();
+    env.db().pin_cached(first, now()).await.unwrap();
+    env.db()
+        .stage_write(&NewPendingWrite {
+            node: NodeId(doc.0),
+            library,
+            path: "a.txt",
+            blob: *first,
+            base_tag: None,
+            seen_revision: None,
+            by: env.admin.id,
+            flush: false,
+            now: now(),
+        })
+        .await
+        .unwrap();
+    doc
+}
+
+async fn checkpoint_accepted_and_limited(kind: SourceKind, queue: QueueKind) {
+    let _turn = BUILT_LOCK.lock().await;
+    let env = Env::new().await;
+    let library = match kind {
+        SourceKind::Share => env.share_library().await,
+        _ => env.github_library().await,
+    };
+    env.read_write(library).await;
+    let first = BlobRef {
+        sha256: [1; 32],
+        size: 5,
+    };
+    let second = BlobRef {
+        sha256: [2; 32],
+        size: 6,
+    };
+    let doc = staged_document(&env, library, &first).await;
+
+    let refused =
+        server::source_write::checkpoint_for_tests(&env.state, doc, second, env.admin.id).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("does not take changes")),
+        "not built: {refused:?}"
+    );
+
+    let _built = Built::on(queue);
+    server::source_write::checkpoint_for_tests(&env.state, doc, second, env.admin.id)
+        .await
+        .unwrap();
+    let pending = env
+        .db()
+        .pending_write(NodeId(doc.0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pending.blob, second,
+        "the checkpoint is the file's pending write"
+    );
+    assert_eq!(
+        env.scalar(
+            "select count(*) from source_writes where node_id = $1 and seq is not null",
+            doc.0
+        )
+        .await,
+        1,
+        "and it is in the library's queue"
+    );
+
+    // The upload path and the checkpoint path meet the same limit, and a file over it is refused
+    // by the checkpoint.
+    let (upload, checkpoint) = server::source_write::write_limits_for_tests(&env.state, library)
+        .await
+        .unwrap();
+    assert_eq!(upload, checkpoint);
+    assert_eq!(upload, env.state.config().max_file_bytes);
+    let at_limit = BlobRef {
+        sha256: [3; 32],
+        size: checkpoint,
+    };
+    server::source_write::checkpoint_for_tests(&env.state, doc, at_limit, env.admin.id)
+        .await
+        .unwrap();
+    let over = BlobRef {
+        sha256: [4; 32],
+        size: checkpoint + 1,
+    };
+    let too_large =
+        server::source_write::checkpoint_for_tests(&env.state, doc, over, env.admin.id).await;
+    assert!(
+        too_large.as_ref().is_err_and(|e| e.contains("too large")),
+        "{too_large:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_built_share_librarys_checkpoint_is_accepted_and_limited() {
+    checkpoint_accepted_and_limited(SourceKind::Share, QueueKind::FileShare).await;
+}
+
+#[tokio::test]
+async fn a_built_github_librarys_checkpoint_is_accepted_and_limited() {
+    checkpoint_accepted_and_limited(SourceKind::Github, QueueKind::GitHub).await;
+}
+
 // --- Task 4: holding, the disk check, switching and the listing ---
 
 #[tokio::test]
