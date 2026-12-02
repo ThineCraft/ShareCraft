@@ -1192,7 +1192,7 @@ async fn the_holder_passes_over_a_file_too_large_and_holds_the_rest() {
     ])
     .await;
     // The holder takes files in id order: the first is counted too large for the disk.
-    let mut ids = vec![
+    let mut ids = [
         env.node(env.library, "a.txt").await,
         env.node(env.library, "b.txt").await,
         env.node(env.library, "c.txt").await,
