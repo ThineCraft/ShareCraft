@@ -33,8 +33,8 @@ export function s3Writable(source) {
 
 /**
  * What a person may do here, as far as the library's source goes: everything in a library with
- * no source; everything a bucket can do in a writable, unblocked S3 library (moving stays inside
- * the library, see moveStaysInLibrary); nothing otherwise.
+ * no source; everything a bucket can do in a writable, unblocked S3 library (moving between
+ * libraries included, see moveStaysInLibrary); nothing otherwise.
  * (The server decides who may add; this only leaves out what it would refuse.)
  */
 export function sourceActions(access, source) {
@@ -551,15 +551,19 @@ export function leftBehindText(data) {
   return `Done. ${n.toLocaleString('en-GB')} of the original objects could not be removed from the bucket; they will show up as separate files until someone removes them.`;
 }
 
-/** Whether a move from this library's source stays in the library; a bucket cannot move between libraries. */
+/**
+ * Whether a move from this library's source may go where `trail` ends. A writable store moves
+ * anywhere (between libraries the server copies, then deletes the original); a bucket that is
+ * read-only or blocked keeps its items in the library (the server refuses the rest).
+ */
 export function moveStaysInLibrary(source, libraryId, trail) {
-  if (source?.kind !== 's3') return true;
+  if (source?.kind !== 's3' || s3Writable(source)) return true;
   return (trail ?? []).some((step) => step.id === libraryId);
 }
 
 /** Why a move out of a bucket library is not offered. */
 export function moveAcrossLibrariesText() {
-  return 'Items in a library stored in S3 cannot be moved between libraries yet. Copy them instead, or choose a folder in this library.';
+  return 'Items in a library stored in S3 cannot be moved between libraries while it does not accept changes. Copy them instead, or choose a folder in this library.';
 }
 
 /**

@@ -470,10 +470,16 @@ test('left_behind has its own sentence', () => {
   assert.equal(leftBehindText(null), '');
 });
 
-test('a move stays inside its S3 library, and says why when it would leave', () => {
+test('a writable store moves anywhere; a bucket that takes no changes keeps its items, and says why', () => {
+  // Between libraries the server copies, then deletes the original.
   assert.equal(moveStaysInLibrary(WRITABLE, 'lib1', [{ id: 's' }, { id: 'lib1' }, { id: 'f' }]), true);
-  assert.equal(moveStaysInLibrary(WRITABLE, 'lib1', [{ id: 's' }, { id: 'lib2' }]), false);
-  assert.equal(moveStaysInLibrary(WRITABLE, 'lib1', []), false);
+  assert.equal(moveStaysInLibrary(WRITABLE, 'lib1', [{ id: 's' }, { id: 'lib2' }]), true);
+  assert.equal(moveStaysInLibrary(WRITABLE, 'lib1', []), true);
+  assert.equal(moveStaysInLibrary({ kind: 'sharepoint', mode: 'read_write' }, 'lib1', [{ id: 'lib2' }]), true);
+  for (const closed of [{ kind: 's3', mode: 'read_only' }, { kind: 's3', mode: 'read_write', write_state: 'blocked' }]) {
+    assert.equal(moveStaysInLibrary(closed, 'lib1', [{ id: 's' }, { id: 'lib1' }]), true);
+    assert.equal(moveStaysInLibrary(closed, 'lib1', [{ id: 's' }, { id: 'lib2' }]), false);
+  }
   assert.equal(moveStaysInLibrary(null, 'lib1', [{ id: 'lib2' }]), true);
   assert.equal(moveStaysInLibrary({ repository: 'o/r' }, 'lib1', [{ id: 'lib2' }]), true);
   assert.match(moveAcrossLibrariesText(), /between libraries/);

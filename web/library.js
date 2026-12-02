@@ -1813,10 +1813,9 @@ function saveCut() {
 
 /** Whether the cut items may be pasted here, as `canDrop` answers. */
 function pasteVerdict() {
+  // Between libraries, writable buckets and SharePoint libraries included, the server copies and
+  // then deletes the original; a library that takes no changes refuses on its side.
   if (!structureOk()) return { ok: false, reason: 'This library cannot be changed here.' };
-  if (cut.library && cut.library !== libraryStep?.id && (source?.kind === 's3' || cut.s3)) {
-    return { ok: false, reason: moveAcrossLibrariesText() };
-  }
   const place = { id: nodeId, name: self.name, kind: self.kind, access: here.access };
   return canDrop(cut.items, place, here.path.map((step) => step.id), { from: cut.from });
 }
