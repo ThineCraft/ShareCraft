@@ -47,6 +47,51 @@ struct Inner {
     identities: Mutex<HashMap<PathBuf, FileIdentity>>,
     failing_identities: Mutex<HashSet<PathBuf>>,
     next_inode: AtomicU64,
+    writes: Writes,
+}
+
+/// The write calls made, and the faults set for them.
+#[derive(Default)]
+struct Writes {
+    calls: Mutex<Vec<FakeCall>>,
+    locked: Mutex<HashSet<PathBuf>>,
+    denied: Mutex<HashSet<PathBuf>>,
+    full: AtomicBool,
+    offline_after: Mutex<Option<usize>>,
+    short_next: AtomicBool,
+    corrupt_next: AtomicBool,
+    take_names: Mutex<HashSet<PathBuf>>,
+    change_before_replace: Mutex<HashMap<PathBuf, Vec<u8>>>,
+    no_replace: AtomicBool,
+    clock: AtomicU64,
+}
+
+/// One write call, its paths relative to the share's root with `/` between names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FakeCall {
+    CreateNew(String),
+    Replace { target: String, backup: String },
+    Rename(String, String),
+    CreateDir(String),
+    RemoveFile(String),
+    RemoveDir(String),
+    SetHidden(String),
+}
+
+#[allow(dead_code)]
+impl FakeCall {
+    /// The path the call acts on (a rename's target).
+    pub fn path(&self) -> &str {
+        match self {
+            FakeCall::CreateNew(p)
+            | FakeCall::CreateDir(p)
+            | FakeCall::RemoveFile(p)
+            | FakeCall::RemoveDir(p)
+            | FakeCall::SetHidden(p) => p,
+            FakeCall::Replace { target, .. } => target,
+            FakeCall::Rename(_, to) => to,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -100,6 +145,7 @@ impl FakeShare {
                 identities: Mutex::new(HashMap::new()),
                 failing_identities: Mutex::new(HashSet::new()),
                 next_inode: AtomicU64::new(1),
+                writes: Writes::default(),
             }),
         }
     }
@@ -373,6 +419,240 @@ impl FakeShare {
         self.inner.open_started.load(Ordering::SeqCst)
     }
 
+    // ---- writes ----------------------------------------------------------------------------
+
+    /// The write calls made so far, in order.
+    #[allow(dead_code)]
+    pub fn calls(&self) -> Vec<FakeCall> {
+        lock(&self.inner.writes.calls).clone()
+    }
+
+    /// Forgets the write calls made so far.
+    #[allow(dead_code)]
+    pub fn clear_calls(&self) {
+        lock(&self.inner.writes.calls).clear();
+    }
+
+    /// `path` is open in another program: readable, but not replaced, renamed or removed.
+    #[allow(dead_code)]
+    pub fn lock(&self, path: &str) {
+        lock(&self.inner.writes.locked).insert(self.path(path));
+    }
+
+    #[allow(dead_code)]
+    pub fn unlock(&self, path: &str) {
+        lock(&self.inner.writes.locked).remove(&self.path(path));
+    }
+
+    /// Every write at or below `path` is refused; reads go on.
+    #[allow(dead_code)]
+    pub fn deny_writes(&self, path: &str) {
+        lock(&self.inner.writes.denied).insert(self.path(path));
+    }
+
+    #[allow(dead_code)]
+    pub fn allow_writes(&self, path: &str) {
+        lock(&self.inner.writes.denied).remove(&self.path(path));
+    }
+
+    /// The share is full: every write is refused.
+    #[allow(dead_code)]
+    pub fn fill(&self, full: bool) {
+        self.inner.writes.full.store(full, Ordering::SeqCst);
+    }
+
+    /// After `calls` more write calls, the share goes offline.
+    #[allow(dead_code)]
+    pub fn go_offline_after(&self, calls: usize) {
+        *lock(&self.inner.writes.offline_after) = Some(calls);
+    }
+
+    /// The next temporary file written keeps one byte less than it was given.
+    #[allow(dead_code)]
+    pub fn short_temp_next(&self) {
+        self.inner.writes.short_next.store(true, Ordering::SeqCst);
+    }
+
+    /// The next temporary file written has its first byte changed.
+    #[allow(dead_code)]
+    pub fn corrupt_temp_next(&self) {
+        self.inner.writes.corrupt_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Someone makes a file at `path` just before ShareCraft's next create or rename to it.
+    #[allow(dead_code)]
+    pub fn take_name_before_rename(&self, path: &str) {
+        lock(&self.inner.writes.take_names).insert(self.path(path));
+    }
+
+    /// Someone changes `path` to `bytes` just before ShareCraft's next replace of it.
+    #[allow(dead_code)]
+    pub fn change_before_replace(&self, path: &str, bytes: &[u8]) {
+        lock(&self.inner.writes.change_before_replace).insert(self.path(path), bytes.to_vec());
+    }
+
+    /// The share cannot replace a file in one step: a replace answers `Unsupported`.
+    #[allow(dead_code)]
+    pub fn no_replace_file(&self) {
+        self.inner.writes.no_replace.store(true, Ordering::SeqCst);
+    }
+
+    /// The bytes of the file at `path`, if there is one.
+    #[allow(dead_code)]
+    pub fn bytes(&self, path: &str) -> Option<Vec<u8>> {
+        self.nodes()
+            .get(&self.path(path))
+            .filter(|node| node.kind == FsKind::File)
+            .map(|node| node.bytes.clone())
+    }
+
+    /// Whether anything is at `path`.
+    #[allow(dead_code)]
+    pub fn exists(&self, path: &str) -> bool {
+        self.nodes().contains_key(&self.path(path))
+    }
+
+    /// Every path below the root, relative, `/` between names, in order.
+    #[allow(dead_code)]
+    pub fn paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .nodes()
+            .keys()
+            .filter(|path| **path != self.inner.root)
+            .map(|path| self.relative(path))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The attributes of `path`.
+    #[allow(dead_code)]
+    pub fn attributes(&self, path: &str) -> Option<u32> {
+        self.nodes().get(&self.path(path)).map(|node| node.attributes)
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        path.strip_prefix(&self.inner.root)
+            .unwrap_or(path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn record(&self, call: FakeCall) {
+        lock(&self.inner.writes.calls).push(call);
+    }
+
+    /// Whether a write to `path` may go: offline (counted down), denied, full.
+    fn write_gate(&self, path: &Path) -> io::Result<()> {
+        {
+            let mut after = lock(&self.inner.writes.offline_after);
+            if let Some(left) = after.as_mut() {
+                if *left == 0 {
+                    self.inner.offline.store(true, Ordering::SeqCst);
+                    *after = None;
+                } else {
+                    *left -= 1;
+                }
+            }
+        }
+        self.unavailable(path)?;
+        let denied = lock(&self.inner.writes.denied);
+        if path.ancestors().any(|above| denied.contains(above)) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+        }
+        drop(denied);
+        if self.inner.writes.full.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "full"));
+        }
+        Ok(())
+    }
+
+    fn is_locked(&self, path: &Path) -> io::Result<()> {
+        if lock(&self.inner.writes.locked).contains(path) {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "locked"));
+        }
+        Ok(())
+    }
+
+    /// `path` for a write: its folder inside `approved_root` (links followed), its last name a
+    /// plain one.
+    fn contained_new(&self, approved_root: &Path, path: &Path) -> io::Result<PathBuf> {
+        let name = match path.components().next_back() {
+            Some(std::path::Component::Normal(name)) => name.to_owned(),
+            _ => return Err(path_refused()),
+        };
+        let parent = path.parent().ok_or_else(path_refused)?;
+        if parent
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(path_refused());
+        }
+        let root = self.resolve(approved_root)?;
+        let parent = self.resolve(parent)?;
+        if !parent.starts_with(&root) {
+            return Err(path_refused());
+        }
+        if self.nodes().get(&parent).is_some_and(|n| n.kind != FsKind::Dir) {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
+        }
+        Ok(parent.join(name))
+    }
+
+    fn tick(&self) -> i64 {
+        i64::try_from(self.inner.writes.clock.fetch_add(1, Ordering::SeqCst)).unwrap_or(0)
+            + 1_000_000
+    }
+
+    /// Someone takes `path` now, if a test asked for it.
+    fn take_if_asked(&self, path: &Path) {
+        if lock(&self.inner.writes.take_names).remove(path) {
+            let mtime = self.tick();
+            self.nodes().insert(
+                path.to_path_buf(),
+                Node {
+                    name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    kind: FsKind::File,
+                    bytes: b"someone else's".to_vec(),
+                    mtime_ns: mtime,
+                    attributes: 0,
+                    target: None,
+                },
+            );
+        }
+    }
+
+    fn move_tree(&self, from: &Path, to: &Path) {
+        let mut nodes = self.nodes();
+        let moved: Vec<(PathBuf, Node)> = nodes
+            .iter()
+            .filter(|(path, _)| path.starts_with(from))
+            .map(|(path, node)| (path.clone(), node.clone()))
+            .collect();
+        for (old, _) in &moved {
+            nodes.remove(old);
+        }
+        for (old, mut node) in moved {
+            let suffix = old.strip_prefix(from).unwrap_or(Path::new(""));
+            let new = if suffix.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(suffix)
+            };
+            node.name = new.file_name().map(|n| n.to_string_lossy().into_owned());
+            nodes.insert(new, node);
+        }
+    }
+
+    fn exists_ignoring_case(&self, path: &Path) -> bool {
+        let wanted = path.to_string_lossy().to_lowercase();
+        self.nodes()
+            .keys()
+            .any(|p| p.to_string_lossy().to_lowercase() == wanted)
+    }
+
     fn path(&self, path: &str) -> PathBuf {
         let candidate = Path::new(path);
         if candidate.is_absolute() || candidate.starts_with(&self.inner.root) {
@@ -522,6 +802,46 @@ impl FakeShare {
         } else {
             Err(path_refused())
         }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A file being written on the fake share: its bytes land at each write; a short or corrupt
+/// temporary file is spoilt when it is flushed.
+struct FakeWriter {
+    share: FakeShare,
+    path: PathBuf,
+    short: bool,
+    corrupt: bool,
+}
+
+impl std::io::Write for FakeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.share.unavailable(&self.path)?;
+        let mut nodes = self.share.nodes();
+        let node = nodes
+            .get_mut(&self.path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing"))?;
+        node.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut nodes = self.share.nodes();
+        if let Some(node) = nodes.get_mut(&self.path) {
+            if std::mem::take(&mut self.short) {
+                node.bytes.pop();
+            }
+            if std::mem::take(&mut self.corrupt)
+                && let Some(first) = node.bytes.first_mut()
+            {
+                *first ^= 0xff;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -802,6 +1122,231 @@ impl ShareFs for FakeShare {
             .get(path)
             .or_else(|| identities.get(&canonical))
             .copied())
+    }
+
+    fn create_new(&self, approved_root: &Path, path: &Path) -> io::Result<Box<dyn std::io::Write + Send>> {
+        let path = self.contained_new(approved_root, path)?;
+        self.record(FakeCall::CreateNew(self.relative(&path)));
+        self.write_gate(&path)?;
+        self.take_if_asked(&path);
+        if self.nodes().contains_key(&path) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "taken"));
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let temp = name
+            .as_deref()
+            .is_some_and(|n| n.starts_with(".sharecraft-tmp-"));
+        let mtime = self.tick();
+        self.nodes().insert(
+            path.clone(),
+            Node {
+                name,
+                kind: FsKind::File,
+                bytes: Vec::new(),
+                mtime_ns: mtime,
+                attributes: 0,
+                target: None,
+            },
+        );
+        let writes = &self.inner.writes;
+        Ok(Box::new(FakeWriter {
+            share: self.clone(),
+            path,
+            short: temp && writes.short_next.swap(false, Ordering::SeqCst),
+            corrupt: temp && writes.corrupt_next.swap(false, Ordering::SeqCst),
+        }))
+    }
+
+    fn replace(
+        &self,
+        approved_root: &Path,
+        target: &Path,
+        with: &Path,
+        backup: &Path,
+    ) -> io::Result<server::share::Replaced> {
+        let target = self.contained_new(approved_root, target)?;
+        let with = self.contained_new(approved_root, with)?;
+        let backup = self.contained_new(approved_root, backup)?;
+        self.record(FakeCall::Replace {
+            target: self.relative(&target),
+            backup: self.relative(&backup),
+        });
+        self.write_gate(&target)?;
+        if self.inner.writes.no_replace.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "no replace"));
+        }
+        self.is_locked(&target)?;
+        if let Some(bytes) = lock(&self.inner.writes.change_before_replace).remove(&target) {
+            let mtime = self.tick();
+            if let Some(node) = self.nodes().get_mut(&target) {
+                node.bytes = bytes;
+                node.mtime_ns = mtime;
+            }
+        }
+        {
+            let nodes = self.nodes();
+            if !nodes.contains_key(&target) || !nodes.contains_key(&with) {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "missing"));
+            }
+            if nodes.contains_key(&backup) {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "taken"));
+            }
+        }
+        self.move_tree(&target, &backup);
+        self.move_tree(&with, &target);
+        Ok(server::share::Replaced::WithBackup)
+    }
+
+    fn rename(&self, approved_root: &Path, from: &Path, to: &Path) -> io::Result<()> {
+        let from = self.contained_new(approved_root, from)?;
+        let to = self.contained_new(approved_root, to)?;
+        self.record(FakeCall::Rename(self.relative(&from), self.relative(&to)));
+        self.write_gate(&to)?;
+        if lock(&self.inner.writes.denied)
+            .iter()
+            .any(|denied| from.starts_with(denied))
+        {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+        }
+        if !self.nodes().contains_key(&from) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "missing"));
+        }
+        {
+            let locked = lock(&self.inner.writes.locked);
+            if locked.iter().any(|path| path.starts_with(&from)) {
+                return Err(io::Error::new(io::ErrorKind::ResourceBusy, "locked"));
+            }
+        }
+        self.take_if_asked(&to);
+        let case_only = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
+        if self.nodes().contains_key(&to) || (!case_only && self.exists_ignoring_case(&to)) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "taken"));
+        }
+        self.move_tree(&from, &to);
+        Ok(())
+    }
+
+    fn create_dir(&self, approved_root: &Path, path: &Path) -> io::Result<()> {
+        let path = self.contained_new(approved_root, path)?;
+        self.record(FakeCall::CreateDir(self.relative(&path)));
+        self.write_gate(&path)?;
+        self.take_if_asked(&path);
+        if self.nodes().contains_key(&path) || self.exists_ignoring_case(&path) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "taken"));
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let mut node = Node::dir(name);
+        node.mtime_ns = self.tick();
+        self.nodes().insert(path, node);
+        Ok(())
+    }
+
+    fn remove_file(&self, approved_root: &Path, path: &Path) -> io::Result<()> {
+        let path = self.contained_new(approved_root, path)?;
+        self.record(FakeCall::RemoveFile(self.relative(&path)));
+        self.write_gate(&path)?;
+        self.is_locked(&path)?;
+        let mut nodes = self.nodes();
+        match nodes.get(&path) {
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+            Some(node) if node.kind == FsKind::Dir => {
+                Err(io::Error::new(io::ErrorKind::IsADirectory, "a folder"))
+            }
+            Some(_) => {
+                nodes.remove(&path);
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_dir(&self, approved_root: &Path, path: &Path) -> io::Result<()> {
+        let path = self.contained_new(approved_root, path)?;
+        self.record(FakeCall::RemoveDir(self.relative(&path)));
+        self.write_gate(&path)?;
+        self.is_locked(&path)?;
+        let mut nodes = self.nodes();
+        match nodes.get(&path) {
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+            Some(node) if node.kind != FsKind::Dir => {
+                Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"))
+            }
+            Some(_) if nodes.keys().any(|p| p.parent() == Some(path.as_path())) => Err(
+                io::Error::new(io::ErrorKind::DirectoryNotEmpty, "not empty"),
+            ),
+            Some(_) => {
+                nodes.remove(&path);
+                Ok(())
+            }
+        }
+    }
+
+    fn stat_own(&self, approved_root: &Path, path: &Path) -> io::Result<FsStat> {
+        let path = self.contained_new(approved_root, path)?;
+        self.unavailable(&path)?;
+        self.nodes()
+            .get(&path)
+            .map(Node::stat)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing"))
+    }
+
+    fn open_own(&self, approved_root: &Path, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+        let path = self.contained_new(approved_root, path)?;
+        self.unavailable(&path)?;
+        let nodes = self.nodes();
+        let node = nodes
+            .get(&path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing"))?;
+        if node.kind != FsKind::File {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        Ok(Box::new(Cursor::new(node.bytes.clone())))
+    }
+
+    fn list_own(
+        &self,
+        approved_root: &Path,
+        dir: &Path,
+        budget: &FsBudget,
+    ) -> io::Result<Vec<FsEntry>> {
+        self.unavailable(dir)?;
+        let root = self.resolve(approved_root)?;
+        let dir = self.resolve(dir)?;
+        if !dir.starts_with(&root) {
+            return Err(path_refused());
+        }
+        let nodes = self.nodes();
+        if nodes.get(&dir).is_none_or(|node| node.kind != FsKind::Dir) {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
+        }
+        let mut children: Vec<_> = nodes
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(dir.as_path()))
+            .collect();
+        children.sort_by(|left, right| left.1.name.cmp(&right.1.name));
+        let mut entries = Vec::new();
+        for (_, node) in children {
+            budget.claim()?;
+            entries.push(FsEntry {
+                name: node.name.clone(),
+                kind: node.kind,
+                size: node.bytes.len() as u64,
+                mtime_ns: node.mtime_ns,
+                attributes: node.attributes,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn set_hidden(&self, approved_root: &Path, path: &Path) -> io::Result<()> {
+        let path = self.contained_new(approved_root, path)?;
+        self.record(FakeCall::SetHidden(self.relative(&path)));
+        self.write_gate(&path)?;
+        let mut nodes = self.nodes();
+        let node = nodes
+            .get_mut(&path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing"))?;
+        node.attributes |= 2;
+        Ok(())
     }
 }
 

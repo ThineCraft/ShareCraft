@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -19,6 +19,11 @@ use crate::AppState;
 use crate::blobs::Held;
 use crate::source::{ContentMode, EntryKind, Listing, Look, SourceCaps, StorageSource, TreeEntry};
 use crate::source_sync::{Hidden, SyncError};
+
+/// What `share_write` offers the integration tests (its module is the crate's own).
+pub mod write {
+    pub use crate::share_write::*;
+}
 
 const HIDDEN_ATTRIBUTE: u32 = 0x2;
 const SYSTEM_ATTRIBUTE: u32 = 0x4;
@@ -55,7 +60,7 @@ pub struct FsStat {
     pub attributes: u32,
 }
 
-/// The Phase 1 file-system seam. It deliberately has no write operation.
+/// The file-system seam. Its write calls are used by `share_write` alone (D153).
 ///
 /// Every operation receives the approved root and performs its own canonical containment check,
 /// so a caller cannot accidentally list or open through an unchecked ancestor link. There remains
@@ -82,6 +87,87 @@ pub trait ShareFs: Send + Sync + 'static {
     fn identity(&self, _approved_root: &Path, _path: &Path) -> io::Result<Option<FileIdentity>> {
         Ok(None)
     }
+
+    // The write calls (D153). Only `share_write` calls them. Each checks containment first: the
+    // canonical folder the path is in must be inside `approved_root` after links are resolved,
+    // and the last name must be a plain name. A seam that does not write answers `Unsupported`.
+
+    /// Creates the new file `path` and opens it for writing; `AlreadyExists` if the name is
+    /// taken. The file is flushed to disk when the writer is flushed.
+    fn create_new(&self, _approved_root: &Path, _path: &Path) -> io::Result<Box<dyn Write + Send>> {
+        Err(unsupported())
+    }
+
+    /// Replaces `target` with `with` in one step, the replaced file moved to `backup` (D156).
+    fn replace(
+        &self,
+        _approved_root: &Path,
+        _target: &Path,
+        _with: &Path,
+        _backup: &Path,
+    ) -> io::Result<Replaced> {
+        Err(unsupported())
+    }
+
+    /// Renames `from` to `to`; never replaces anything: `AlreadyExists` when `to` is taken.
+    fn rename(&self, _approved_root: &Path, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// Makes the folder `path`; `AlreadyExists` when something has that name.
+    fn create_dir(&self, _approved_root: &Path, _path: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// Removes the file `path`.
+    fn remove_file(&self, _approved_root: &Path, _path: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// Removes the empty folder `path`.
+    fn remove_dir(&self, _approved_root: &Path, _path: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// Gives `path` the Hidden attribute (Windows); nothing elsewhere.
+    fn set_hidden(&self, _approved_root: &Path, _path: &Path) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// [`ShareFs::stat`] for what ShareCraft writes: its temporary files and what is in its
+    /// holding folder, which the read calls refuse to name. The last name is not followed.
+    fn stat_own(&self, approved_root: &Path, path: &Path) -> io::Result<FsStat> {
+        self.stat(approved_root, path)
+    }
+
+    /// [`ShareFs::open`] for what ShareCraft writes (see [`ShareFs::stat_own`]).
+    fn open_own(&self, approved_root: &Path, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+        self.open(approved_root, path)
+    }
+
+    /// [`ShareFs::list`] for ShareCraft's holding folder (see [`ShareFs::stat_own`]).
+    fn list_own(
+        &self,
+        approved_root: &Path,
+        dir: &Path,
+        budget: &FsBudget,
+    ) -> io::Result<Vec<FsEntry>> {
+        self.list(approved_root, dir, budget)
+    }
+}
+
+/// How a replace was made (D156, D157).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replaced {
+    /// One call (`ReplaceFileW`) moved the replaced file to the backup name.
+    WithBackup,
+    /// The target was renamed to the backup name, then the new file onto its name: the name is
+    /// missing for an instant (Linux, or a server without `ReplaceFileW`).
+    TwoRenames,
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "not supported")
 }
 
 /// What identifies a file or folder on its file system, whatever name reaches it.
@@ -187,6 +273,276 @@ impl ShareFs for OsFs {
         let canonical = canonical_within(approved_root, path)?;
         os_identity(&canonical)
     }
+
+    fn create_new(&self, approved_root: &Path, path: &Path) -> io::Result<Box<dyn Write + Send>> {
+        let path = contained_new(approved_root, path)?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Ok(Box::new(SyncedFile(file)))
+    }
+
+    fn replace(
+        &self,
+        approved_root: &Path,
+        target: &Path,
+        with: &Path,
+        backup: &Path,
+    ) -> io::Result<Replaced> {
+        let target = contained_new(approved_root, target)?;
+        let with = contained_new(approved_root, with)?;
+        let backup = contained_new(approved_root, backup)?;
+        os_replace(&target, &with, &backup)
+    }
+
+    fn rename(&self, approved_root: &Path, from: &Path, to: &Path) -> io::Result<()> {
+        let from = contained_new(approved_root, from)?;
+        let to = contained_new(approved_root, to)?;
+        os_rename_no_replace(&from, &to)
+    }
+
+    fn create_dir(&self, approved_root: &Path, path: &Path) -> io::Result<()> {
+        fs::create_dir(contained_new(approved_root, path)?)
+    }
+
+    fn remove_file(&self, approved_root: &Path, path: &Path) -> io::Result<()> {
+        fs::remove_file(contained_new(approved_root, path)?)
+    }
+
+    fn remove_dir(&self, approved_root: &Path, path: &Path) -> io::Result<()> {
+        fs::remove_dir(contained_new(approved_root, path)?)
+    }
+
+    fn set_hidden(&self, approved_root: &Path, path: &Path) -> io::Result<()> {
+        os_set_hidden(&contained_new(approved_root, path)?)
+    }
+
+    fn stat_own(&self, approved_root: &Path, path: &Path) -> io::Result<FsStat> {
+        let meta = fs::symlink_metadata(contained_new(approved_root, path)?)?;
+        Ok(FsStat {
+            kind: kind(&meta),
+            size: meta.len(),
+            mtime_ns: modified_ns(&meta),
+            attributes: attributes(&meta),
+        })
+    }
+
+    fn open_own(&self, approved_root: &Path, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+        let path = contained_new(approved_root, path)?;
+        if kind(&fs::symlink_metadata(&path)?) != FsKind::File {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        fs::File::open(path).map(|file| Box::new(file) as Box<dyn Read + Send>)
+    }
+
+    fn list_own(
+        &self,
+        approved_root: &Path,
+        dir: &Path,
+        budget: &FsBudget,
+    ) -> io::Result<Vec<FsEntry>> {
+        let dir = canonical_folder_within(approved_root, dir)?;
+        if kind(&fs::metadata(&dir)?) != FsKind::Dir {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
+        }
+        let mut entries = Vec::new();
+        for answer in fs::read_dir(dir)? {
+            let entry = answer?;
+            budget.claim()?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            entries.push(FsEntry {
+                name: entry.file_name().into_string().ok(),
+                kind: kind(&meta),
+                size: meta.len(),
+                mtime_ns: modified_ns(&meta),
+                attributes: attributes(&meta),
+            });
+        }
+        Ok(entries)
+    }
+}
+
+/// A file being written to a share: flushing it also flushes it to disk.
+struct SyncedFile(fs::File);
+
+impl Write for SyncedFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()?;
+        self.0.sync_all()
+    }
+}
+
+/// `path` for a write call: its folder resolved (links followed) and inside `approved_root`,
+/// and its last name a plain name, never `.`, `..` or a root. Answers the folder's canonical
+/// path joined with that name; the name itself is not followed, so a link there is renamed or
+/// removed as itself, never what it points at.
+fn contained_new(approved_root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let name = match path.components().next_back() {
+        Some(std::path::Component::Normal(name)) => name.to_owned(),
+        _ => return Err(path_refused()),
+    };
+    let parent = path.parent().ok_or_else(path_refused)?;
+    let parent = canonical_folder_within(approved_root, parent)?;
+    Ok(parent.join(name))
+}
+
+/// [`canonical_within`] for the folder of a write: the same resolution and the same test that
+/// it stays inside `approved_root`, by whole names (case aside on Windows), but a folder of
+/// ShareCraft's own (the holding folder), which the typed share path refuses to name, may be
+/// written in.
+fn canonical_folder_within(approved_root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let canonical_root = fs::canonicalize(approved_root)?;
+    let canonical_path = fs::canonicalize(path)?;
+    let names = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|c| {
+                let text = c.as_os_str().to_string_lossy();
+                if cfg!(windows) {
+                    text.to_lowercase()
+                } else {
+                    text.into_owned()
+                }
+            })
+            .collect()
+    };
+    let root = names(&canonical_root);
+    let candidate = names(&canonical_path);
+    if candidate.len() >= root.len() && candidate.get(..root.len()) == Some(root.as_slice()) {
+        Ok(canonical_path)
+    } else {
+        Err(path_refused())
+    }
+}
+
+#[cfg(windows)]
+fn wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Codes `ReplaceFileW` answers when the file server cannot do it: the two renames are used.
+#[cfg(windows)]
+const REPLACE_UNSUPPORTED: [i32; 2] = [1, 50];
+/// `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`: the replaced file is at the backup name already and the
+/// replacement still under its own; renaming it onto the target finishes the replace.
+#[cfg(windows)]
+const MOVE_REPLACEMENT_2: i32 = 1177;
+
+#[cfg(windows)]
+fn os_replace(target: &Path, with: &Path, backup: &Path) -> io::Result<Replaced> {
+    match windows_replace(&wide(target), &wide(with), &wide(backup)) {
+        Ok(()) => Ok(Replaced::WithBackup),
+        Err(e) if e.raw_os_error() == Some(MOVE_REPLACEMENT_2) => {
+            os_rename_no_replace(with, target)?;
+            Ok(Replaced::WithBackup)
+        }
+        Err(e) if e.raw_os_error().is_some_and(|c| REPLACE_UNSUPPORTED.contains(&c)) => {
+            two_renames(target, with, backup)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(windows))]
+fn os_replace(target: &Path, with: &Path, backup: &Path) -> io::Result<Replaced> {
+    two_renames(target, with, backup)
+}
+
+/// The replace where one call cannot make it: the target to the backup name, then the new file
+/// onto its name; if the second fails, the target is put back.
+fn two_renames(target: &Path, with: &Path, backup: &Path) -> io::Result<Replaced> {
+    os_rename_no_replace(target, backup)?;
+    if let Err(e) = os_rename_no_replace(with, target) {
+        if let Err(back) = os_rename_no_replace(backup, target) {
+            eprintln!("sharecraft-server: a replaced file could not be put back: {back}");
+        }
+        return Err(e);
+    }
+    Ok(Replaced::TwoRenames)
+}
+
+/// The one unsafe call of a replace: `ReplaceFileW` on NUL-ended wide paths.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_replace(target: &[u16], with: &[u16], backup: &[u16]) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
+    // SAFETY: the three paths are NUL-ended and outlive the call; the two reserved pointers are
+    // null, as the function asks.
+    let done = unsafe {
+        ReplaceFileW(
+            target.as_ptr(),
+            with.as_ptr(),
+            backup.as_ptr(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if done == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// A rename that never replaces: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` answers
+/// `ERROR_ALREADY_EXISTS` for a taken name (a change of case only is a rename of the same file).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn os_rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both paths are NUL-ended and outlive the call; no flag asks for a replace.
+    let done = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+    if done == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Elsewhere a look, then the rename: a name taken in between is replaced, a window the
+/// standard library cannot close (`renameat2` would need another crate).
+#[cfg(not(windows))]
+fn os_rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "name taken"));
+    }
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn os_set_hidden(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    let path = wide(path);
+    // SAFETY: the path is NUL-ended and outlives both calls.
+    let now = unsafe { GetFileAttributesW(path.as_ptr()) };
+    if now == INVALID_FILE_ATTRIBUTES {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    let done = unsafe { SetFileAttributesW(path.as_ptr(), now | FILE_ATTRIBUTE_HIDDEN) };
+    if done == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn os_set_hidden(path: &Path) -> io::Result<()> {
+    fs::symlink_metadata(path).map(|_| ())
 }
 
 /// On Unix the device and inode numbers.
@@ -606,9 +962,10 @@ impl StorageSource for ShareSource {
         &self,
         state: &AppState,
         config: &SourceConfig,
-        _status: &SourceStatus,
+        status: &SourceStatus,
         _dirty: bool,
     ) -> Result<Look<Self::Seen>, SyncError> {
+        let _ = status;
         let settings = state.db().share_settings().await.map_err(database_failed)?;
         let location = config.location.as_deref().ok_or_else(not_approved)?;
         let root = SharePath::parse(location).map_err(|_| not_approved())?;
@@ -996,8 +1353,10 @@ async fn list_share_progress(
                 } else {
                     format!("{}/{name}", folder.relative)
                 };
-                if reserved_name(&name) {
-                    if name.to_ascii_lowercase().starts_with(".sharecraft-tmp-")
+                if reserved_name(&name) || crate::share_write::is_ours(&name) {
+                    let lower = name.to_ascii_lowercase();
+                    if (lower.starts_with(".sharecraft-tmp-")
+                        || lower.starts_with(".sharecraft-write-check-"))
                         && child.kind == FsKind::File
                     {
                         temps.push((relative, child.mtime_ns));
