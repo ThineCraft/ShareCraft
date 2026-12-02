@@ -37,7 +37,8 @@ import {
   typeListText,
 } from './common.js';
 import { filesFromDrop, filesFromPicker } from './upload.js';
-import { createUploads, mountUploadTray } from './upload-tray.js';
+import { createUploads, isActive, mountUploadTray } from './upload-tray.js';
+import { createLiveLibrary } from './live-library.js';
 import { setupMenu } from './menu.js';
 import { sidebar } from './workspace.js';
 import { runLatestAction, showToast } from './toast.js';
@@ -266,6 +267,21 @@ await reload();
 settleAll(); // what could not be drawn is put back as it was (skeleton.js)
 setupTree();
 markCrumbs();
+// The page refreshes itself when the library changes (D142): the same reload and banner refresh as after its own actions,
+// held back while a rename is typed, a dialog or menu is open, or an upload runs.
+if (libraryStep) {
+  createLiveLibrary({
+    libraryId: libraryStep.id,
+    onChanged: async () => {
+      await reload({ preserve: true });
+      await refreshSource();
+    },
+    isBusy: () =>
+      Boolean(renaming || inline) ||
+      Boolean(document.querySelector('dialog[open], [aria-haspopup][aria-expanded="true"]')) ||
+      uploads.entries.some((entry) => isActive(entry.status)),
+  });
+}
 // Upload files on a new site's Get started list arrives as #upload: the New menu opens on Upload
 // files, so one more press opens the file picker (a page cannot open it on its own).
 if (location.hash === '#upload') {
