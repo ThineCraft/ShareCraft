@@ -12,6 +12,9 @@ import {
   holdingText,
   modeLines,
   modePanel,
+  shareConnectBody,
+  shareIntro,
+  shareModeNote,
   summary,
   switchErrorText,
   waitingText,
@@ -204,5 +207,85 @@ test('the panel draws its lines and the switch as text', () => {
     assert.equal(modePanel({ kind: 'sharepoint' }, true), null);
   } finally {
     delete globalThis.document;
+  }
+});
+
+test('a new share library is read and write unless Read only is chosen (O1)', () => {
+  const asked = { name: 'Shared', path: '\\\\server\\share', kind: 'document' };
+  assert.deepEqual(shareConnectBody({ ...asked, mode: 'read_write', isAdmin: true }), asked);
+  assert.equal('mode' in shareConnectBody({ ...asked, mode: undefined, isAdmin: true }), false);
+  assert.equal(shareConnectBody({ ...asked, mode: 'read_only', isAdmin: true }).mode, 'read_only');
+  // Anyone else connects read-only, as the server decides.
+  assert.equal(shareConnectBody({ ...asked, mode: 'read_write', isAdmin: false }).mode, 'read_only');
+  assert.match(shareModeNote('read_write', true), /saves what people change here to the share/);
+  assert.match(shareModeNote('read_only', true), /only reads/);
+  assert.match(shareModeNote('read_write', false), /only reads/);
+});
+
+test('a refused switch says why in words (O4)', () => {
+  for (const code of ['source_writes_pending', 'sharepoint_room_open', 'sharepoint_unsaved_edits', 'read_write_admin_only']) {
+    const text = switchErrorText(code, {});
+    assert.notEqual(text, 'Something went wrong. Try again.', code);
+    assert.ok(text.trim().length > 20, code);
+  }
+  assert.match(switchErrorText('source_writes_pending', {}), /share/);
+  assert.match(switchErrorText('read_write_admin_only', {}), /administrator/);
+});
+
+test('the settings intro follows the mode', () => {
+  assert.match(shareIntro(share()), /saved to the share/);
+  assert.match(shareIntro(share({ mode: 'read_only' })), /cannot be changed/);
+  assert.doesNotMatch(shareIntro(share()), /In this release/);
+});
+
+test('a switch made in the panel is handed to the page', async () => {
+  const element = (tag) => ({
+    tag,
+    attributes: {},
+    children: [],
+    listeners: {},
+    setAttribute(name, value) {
+      this.attributes[name] = value;
+    },
+    removeAttribute(name) {
+      delete this.attributes[name];
+    },
+    append(...nodes) {
+      this.children.push(...nodes);
+    },
+    addEventListener(type, listener) {
+      this.listeners[type] = listener;
+    },
+    replaceWith() {},
+    querySelector() {
+      return null;
+    },
+    focus() {},
+  });
+  const made = [];
+  globalThis.document = {
+    createElement(tag) {
+      const e = element(tag);
+      made.push(e);
+      return e;
+    },
+  };
+  const answer = share({ mode: 'read_only' });
+  const savedFetch = globalThis.fetch;
+  const savedLocation = globalThis.location;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify(answer), { status: 200, headers: { 'content-type': 'application/json' } });
+  globalThis.location = { search: '?id=0b5e3c1e-8a7d-4e2b-9f3a-1c2d3e4f5a6b' };
+  try {
+    const told = [];
+    modePanel(share(), false, (changed) => told.push(changed));
+    const button = made.find((e) => e.tag === 'button');
+    await button.listeners.click();
+    assert.deepEqual(told, [answer]);
+  } finally {
+    delete globalThis.document;
+    globalThis.fetch = savedFetch;
+    if (savedLocation === undefined) delete globalThis.location;
+    else globalThis.location = savedLocation;
   }
 });

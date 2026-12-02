@@ -409,7 +409,9 @@ function renderSource() {
   $('source-sync').disabled = ['connecting', 'syncing'].includes(source.state);
   showAccepts();
   // The banner is read again while the source updates and while changes are being saved.
-  const busy = ['connecting', 'syncing'].includes(source.state) || Number(source.writes?.saving) > 0;
+  // So is a file-share library waiting to become read and write: its actions follow the new mode.
+  const busy =
+    ['connecting', 'syncing'].includes(source.state) || Number(source.writes?.saving) > 0 || source.mode_settling === true;
   sourceTimer = busy ? setTimeout(refreshSource, 10_000) : null;
 }
 

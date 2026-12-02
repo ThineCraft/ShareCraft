@@ -114,6 +114,12 @@ const MESSAGES = {
   repository_too_large: 'That repository is too large to connect as a library.',
   source_read_only: 'This library is kept in step with an outside source, so it cannot be changed here.',
   source_busy: 'An update is running. Wait for it to finish, then try again.',
+  source_writes_pending:
+    'Some changes are still waiting to be saved. Wait until they are saved, or retry or discard them, then try again.',
+  sharepoint_room_open: 'Someone is editing a file in this library. Try again when they have closed it.',
+  sharepoint_unsaved_edits:
+    'A file in this library has edits that are not saved yet. Open the file so they are saved, then try again.',
+  read_write_admin_only: 'Only an administrator can make a library read and write.',
   source_unavailable: 'This file cannot be read from where it is kept right now.',
   source_copy_unavailable:
     'Files in this library are read from a file share when opened and cannot be copied here yet. Download the file instead.',

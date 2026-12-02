@@ -47,6 +47,7 @@ import {
   validSharePath,
 } from './source-panel.js';
 import { CONNECT_HINT, CONNECT_SENTENCE } from './sharepoint.js';
+import { shareConnectBody, shareModeNote } from './share-writes.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -367,7 +368,18 @@ function showShareLibraryFields() {
   const chosen = shareLibraryChosen();
   $('share-library-fields').hidden = !chosen;
   $('share-path').required = chosen;
+  // Only an administrator is offered the choice; read and write is the default (D154).
+  $('share-mode-set').hidden = !(chosen && me.is_admin === true);
+  showShareModeNote();
 }
+
+const shareMode = () => document.querySelector('input[name="share-mode"]:checked')?.value ?? 'read_write';
+
+function showShareModeNote() {
+  $('share-mode-note').textContent = shareModeNote(shareMode(), me.is_admin === true);
+}
+
+for (const choice of document.querySelectorAll('input[name="share-mode"]')) choice.addEventListener('change', showShareModeNote);
 
 function sharePointLibraryChosen() {
   return document.querySelector('input[name="library-source"]:checked')?.value === 'sharepoint';
@@ -581,7 +593,7 @@ function shareErrorText(result) {
   return shareConnectErrorText(result.error) || messageFor(result.error);
 }
 
-/** Makes a library that shows a folder of a file share (read-only in this release). */
+/** Makes a library that shows a folder of a file share: read and write by default (D154). */
 async function createShareLibrary(name, say) {
   const pathField = $('share-path');
   const path = pathField.value.trim();
@@ -589,12 +601,11 @@ async function createShareLibrary(name, say) {
   if (!check.ok) return say(check.reason, pathField);
   say('');
   $('new-library-submit').disabled = true;
-  const result = await api('POST', `/sites/${seg(siteId)}/libraries/share`, {
-    name,
-    path,
-    kind: $('library-kind').value,
-    mode: 'read_only',
-  });
+  const result = await api(
+    'POST',
+    `/sites/${seg(siteId)}/libraries/share`,
+    shareConnectBody({ name, path, kind: $('library-kind').value, mode: shareMode(), isAdmin: me.is_admin === true }),
+  );
   $('new-library-submit').disabled = false;
   if (result.ok) {
     location.assign(pageFor('library', result.data.id));
@@ -627,6 +638,7 @@ function newLibraryCard() {
     for (const id of ['s3-bucket', 's3-prefix', 's3-key-id']) $(id).value = '';
     clearS3Secret();
     $('share-path').value = '';
+    document.querySelector('input[name="share-mode"][value="read_write"]').checked = true;
     $('sharepoint-folder').value = '';
     document.querySelector('input[name="sharepoint-mode"][value="read_only"]').checked = true;
     showSharePointModeNote();

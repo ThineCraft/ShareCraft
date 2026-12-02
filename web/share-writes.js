@@ -86,6 +86,9 @@ export function switchErrorText(error, data) {
     return `This server needs ${formatSize(Number(data.needed))} of free disk to hold this library and has ${formatSize(Number(data.free))}. Free some room, then try again.`;
   }
   if (error === 'share_unreachable') return "The file share can't be reached. Try again when it is back.";
+  if (error === 'source_writes_pending') {
+    return 'Some changes are still waiting to go to the share. Wait until they are saved there, or retry or discard them, then try again.';
+  }
   return messageFor(error);
 }
 
@@ -122,9 +125,10 @@ export function modeLines(source, isAdmin) {
 /**
  * The read-and-write panel of the library's settings: modeLines drawn, with its switch. A refusal
  * says why next to the button (the checks' answers); a switch that is made draws the panel again
- * from the server's answer.
+ * from the server's answer, and hands that answer to `onChanged` so the page shows the new mode
+ * everywhere else too.
  */
-export function modePanel(source, isAdmin) {
+export function modePanel(source, isAdmin, onChanged = null) {
   const shown = modeLines(source, isAdmin);
   if (shown === null) return null;
   const status = h('p', { class: 'muted', role: 'status' });
@@ -151,18 +155,45 @@ export function modePanel(source, isAdmin) {
         button.focus();
         return;
       }
-      const again = modePanel(result.data, isAdmin);
+      const again = modePanel(result.data, isAdmin, onChanged);
       if (again) {
         panel.replaceWith(again);
         again.querySelector?.('[role="status"]')?.append(
           shown.choice.to === 'read_write' ? 'This library is now read and write.' : 'This library is now read only.',
         );
       }
+      if (typeof onChanged === 'function') onChanged(result.data);
     });
     panel.append(button);
   }
   panel.append(status, problem);
   return panel;
+}
+
+/**
+ * The body that connects a file-share folder (D154). Read and write is the default: no mode is
+ * sent, and the server makes the library read and write once its write and disk checks pass.
+ * Only administrators are offered the choice; anyone else connects read-only, as the server
+ * also decides.
+ */
+export function shareConnectBody({ name, path, kind, mode, isAdmin }) {
+  const body = { name, path, kind };
+  if (isAdmin !== true || mode === 'read_only') body.mode = 'read_only';
+  return body;
+}
+
+/** What the connect form says of the chosen mode. */
+export function shareModeNote(mode, isAdmin) {
+  return isAdmin === true && mode !== 'read_only'
+    ? 'ShareCraft checks that it may change the folder, then saves what people change here to the share. Until the checks pass, the library is read-only.'
+    : 'ShareCraft only reads from the folder: files open from the share and cannot be changed here.';
+}
+
+/** The first sentence of a file-share library's Source section, by its mode. */
+export function shareIntro(source) {
+  return source?.mode === 'read_write'
+    ? 'This library shows the files in a file share. Files stay on the share and open from it when someone asks for them; what people change here is saved to the share.'
+    : 'This library shows the files in a file share. Files stay on the share and open from it when someone asks for them. They cannot be changed in ShareCraft.';
 }
 
 /** What the bin says of an item from a read-and-write share library; empty for any other. */
