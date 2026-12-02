@@ -377,6 +377,8 @@ pub(crate) enum StageError {
     Blocked,
     /// The content is larger than a change to the library may be (see [`write_limit`]).
     TooLarge,
+    /// The file is one a GitHub library stores with Git LFS: read-only (D177).
+    LfsPath,
     /// The library no longer takes changes, or the records failed.
     Failed,
 }
@@ -504,6 +506,14 @@ pub(crate) async fn stage(state: &AppState, s: &StageRequest<'_>) -> Result<Stri
     {
         return Err(StageError::TooLarge);
     }
+    // GitHub track: every save of a file stored with Git LFS is refused, whatever made it (an
+    // editor's checkpoint, History's restore, an upload), not only a change to a new path.
+    if crate::github_queue::refuses_save(state, s.library, s.node, s.path)
+        .await
+        .map_err(|e| failed(&e))?
+    {
+        return Err(StageError::LfsPath);
+    }
     let now = OffsetDateTime::now_utc();
     db.pin_cached(&s.blob, now).await.map_err(|e| failed(&e))?;
     let revision = db
@@ -610,6 +620,7 @@ pub(crate) async fn create_staged(
         return Err(match e {
             StageError::Blocked => ApiError::SourceWriteBlocked,
             StageError::TooLarge => ApiError::TooLarge,
+            StageError::LfsPath => ApiError::GithubLfsPath,
             StageError::Failed => ApiError::Unavailable,
         });
     }
@@ -851,6 +862,7 @@ impl Checkpointer for ExternalCheckpointer {
             let revision = stage(&state, &request).await.map_err(|e| match e {
                 StageError::Blocked => failure("the library's writes are blocked"),
                 StageError::TooLarge => failure("the file is too large for the storage"),
+                StageError::LfsPath => failure("the file is stored with Git LFS"),
                 StageError::Failed => failure("the change could not be staged"),
             })?;
             RevisionId::from_str(&revision)

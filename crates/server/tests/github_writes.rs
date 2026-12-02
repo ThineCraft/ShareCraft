@@ -585,6 +585,33 @@ async fn an_lfs_path_is_read_only() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "github_lfs_path");
+    // An editor's save and History's restore are refused as an upload is.
+    let art = env.child(env.library, "art.psd").await;
+    let saved = server::source_write::checkpoint_for_tests(
+        &env.state,
+        collab_core::ids::DocId(art.0),
+        revisions::BlobRef {
+            sha256: [7; 32],
+            size: 5,
+        },
+        env.admin.id,
+    )
+    .await;
+    assert!(
+        saved.as_ref().is_err_and(|e| e.contains("Git LFS")),
+        "{saved:?}"
+    );
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::POST,
+            &format!("/api/docs/{}/history/restore", art.0),
+            Some(json!({ "revision": "0".repeat(40) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "github_lfs_path", "{body}");
+    assert_eq!(env.queued().await, 0, "nothing waits");
     env.drain().await;
     assert_eq!(env.commits(), before, "nothing committed");
 }

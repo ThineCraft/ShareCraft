@@ -1115,6 +1115,37 @@ pub(crate) async fn check_change(
     Ok(())
 }
 
+/// Whether a save of `node` at `path` (library-relative) in `library` is refused because the file
+/// is stored with Git LFS (D177): it is marked so, its path is, or an LFS pattern matches the
+/// path. False for a library that is not GitHub's.
+///
+/// # Errors
+/// A database failure.
+pub(crate) async fn refuses_save(
+    state: &AppState,
+    library: NodeId,
+    node: NodeId,
+    path: &str,
+) -> Result<bool, records::DbError> {
+    let db = state.db();
+    let github = db
+        .source_of(library)
+        .await?
+        .is_some_and(|(config, _)| config.kind == records::SourceKind::Github);
+    if !github {
+        return Ok(false);
+    }
+    let path = path.trim_matches('/');
+    if db.is_lfs(node).await? || db.is_lfs_path(library, path).await? {
+        return Ok(true);
+    }
+    Ok(db
+        .lfs_patterns(library)
+        .await?
+        .iter()
+        .any(|pattern| lfs_match(pattern, path)))
+}
+
 /// The LFS patterns of `.gitattributes` files: each `filter=lfs` line, as `<folder>//<pattern>`
 /// (`//<pattern>` at the root). `files` are `(path of the .gitattributes, its text)`.
 pub(crate) fn lfs_patterns_of(files: &[(String, String)]) -> Vec<String> {

@@ -559,6 +559,22 @@ pub(crate) async fn restore(
     let Place::External(Store::Queued(target)) = writable_place(db, user, node).await? else {
         return Err(ApiError::NotFound);
     };
+    // GitHub track: a file stored with Git LFS is read-only, its History's versions too (D177);
+    // refused before anything is written.
+    if target.kind == QueueKind::GitHub {
+        let path = db
+            .external_item(node)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .map(|item| item.repository_path)
+            .unwrap_or_default();
+        if crate::github_queue::refuses_save(&state, target.library, node, &path)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+        {
+            return Err(ApiError::GithubLfsPath);
+        }
+    }
     let version = db
         .version_by_revision(node, &body.revision)
         .await
