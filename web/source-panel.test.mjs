@@ -292,6 +292,37 @@ test('sourceActions refuses everything in read-only, blocked, GitHub, share and 
   assert.deepEqual(sourceActions('connected', null), NONE);
 });
 
+const SHAREPOINT_RW = { kind: 'sharepoint', state: 'ok', mode: 'read_write', write_state: 'ok' };
+
+test('sourceActions allows add, folder, rename, move, remove and copy in a read-and-write SharePoint library', () => {
+  assert.deepEqual(sourceActions('connected', SHAREPOINT_RW), ALL);
+  assert.deepEqual(sourceActions('connected', { ...SHAREPOINT_RW, state: 'syncing' }), ALL);
+  // Away: changes wait in the queue until SharePoint is back (D126).
+  assert.deepEqual(sourceActions('connected', { ...SHAREPOINT_RW, write_state: 'away' }), ALL);
+});
+
+test('sourceActions refuses everything in a read-only SharePoint library', () => {
+  assert.deepEqual(sourceActions('connected', { ...SHAREPOINT_RW, mode: 'read_only' }), NONE);
+  assert.deepEqual(sourceActions('connected', { kind: 'sharepoint', state: 'ok' }), NONE);
+});
+
+test('moveStaysInLibrary keeps SharePoint and S3 moves inside the library, others free', () => {
+  const inside = [{ id: 'site' }, { id: 'lib' }, { id: 'folder' }];
+  const outside = [{ id: 'site' }, { id: 'other' }];
+  for (const kind of ['sharepoint', 's3']) {
+    assert.equal(moveStaysInLibrary({ kind }, 'lib', inside), true);
+    assert.equal(moveStaysInLibrary({ kind }, 'lib', outside), false);
+  }
+  assert.equal(moveStaysInLibrary(null, 'lib', outside), true);
+  assert.equal(moveStaysInLibrary({ kind: 'share' }, 'lib', outside), true);
+});
+
+test('moveAcrossLibrariesText names where the library is stored', () => {
+  assert.match(moveAcrossLibrariesText({ kind: 'sharepoint' }), /SharePoint/);
+  assert.match(moveAcrossLibrariesText({ kind: 's3' }), /S3/);
+  assert.match(moveAcrossLibrariesText(null), /cannot be moved between libraries/);
+});
+
 test('sourceActions allows everything in a library with no source', () => {
   assert.deepEqual(sourceActions('none', null), { add: true, folder: true, rename: true, move: true, remove: true, copy: true });
 });

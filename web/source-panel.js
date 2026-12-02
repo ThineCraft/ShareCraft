@@ -32,14 +32,22 @@ export function s3Writable(source) {
 }
 
 /**
+ * Whether a connected source accepts changes from this page: a writable, unblocked S3 library, or
+ * a SharePoint library in read-and-write mode (changes queue while SharePoint is away).
+ */
+export function sourceWritable(source) {
+  return s3Writable(source) || (source?.kind === 'sharepoint' && source.mode === 'read_write');
+}
+
+/**
  * What a person may do here, as far as the library's source goes: everything in a library with
- * no source; everything a bucket can do in a writable, unblocked S3 library (moving stays inside
+ * no source; everything in a writable S3 or read-and-write SharePoint library (moving stays inside
  * the library, see moveStaysInLibrary); nothing otherwise.
  * (The server decides who may add; this only leaves out what it would refuse.)
  */
 export function sourceActions(access, source) {
   if (access === 'none') return { add: true, folder: true, rename: true, move: true, remove: true, copy: true };
-  if (access === 'connected' && s3Writable(source)) return { add: true, folder: true, rename: true, move: true, remove: true, copy: true };
+  if (access === 'connected' && sourceWritable(source)) return { add: true, folder: true, rename: true, move: true, remove: true, copy: true };
   return { ...NO_ACTIONS };
 }
 
@@ -551,15 +559,17 @@ export function leftBehindText(data) {
   return `Done. ${n.toLocaleString('en-GB')} of the original objects could not be removed from the bucket; they will show up as separate files until someone removes them.`;
 }
 
-/** Whether a move from this library's source stays in the library; a bucket cannot move between libraries. */
+/** Whether a move from this library's source stays in the library; a bucket or SharePoint library cannot move between libraries. */
 export function moveStaysInLibrary(source, libraryId, trail) {
-  if (source?.kind !== 's3') return true;
+  if (source?.kind !== 's3' && source?.kind !== 'sharepoint') return true;
   return (trail ?? []).some((step) => step.id === libraryId);
 }
 
-/** Why a move out of a bucket library is not offered. */
-export function moveAcrossLibrariesText() {
-  return 'Items in a library stored in S3 cannot be moved between libraries yet. Copy them instead, or choose a folder in this library.';
+/** Why a move out of an S3 or SharePoint library is not offered. */
+export function moveAcrossLibrariesText(source) {
+  const store = source?.kind === 'sharepoint' ? 'SharePoint' : source?.kind === 's3' ? 'S3' : null;
+  if (store === null) return 'Items cannot be moved between libraries here. Copy them instead, or choose a folder in this library.';
+  return `Items in a library stored in ${store} cannot be moved between libraries yet. Copy them instead, or choose a folder in this library.`;
 }
 
 /**

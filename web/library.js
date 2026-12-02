@@ -128,10 +128,11 @@ if (libraryStep) {
   sourceAccessState = 'none';
 }
 const sourceControls = () => sourceControlsEnabled(sourceAccessState);
-// What the library's source leaves open: adding files and folders in a writable bucket, all of
-// it with no source, nothing otherwise. A writable bucket takes rename, move, copy and delete too.
+// What the library's source leaves open: adding files and folders in a writable bucket or
+// read-and-write SharePoint library, all of it with no source, nothing otherwise. Those take
+// rename, move, copy and delete too.
 const sourceMay = () => sourceActions(sourceAccessState, source);
-// Rename, move, copy and delete: open with no source, and in a writable bucket (the server decides the rest).
+// Rename, move, copy and delete: open with no source, and in a writable bucket or SharePoint library (the server decides the rest).
 const structureOk = () => sourceControls() || sourceMay().rename;
 const errorText = (result) => sourceWriteErrorText(result.error, result.data) || messageFor(result.error);
 if (library?.description) {
@@ -1108,7 +1109,7 @@ function note(text, isError) {
 function setupNewMenu() {
   $('new-wrap').hidden = !canAdd;
   $('drop-hint').hidden = !canAdd;
-  // A bucket takes uploads and folders; a new blank file or a template copy is not offered there.
+  // A bucket or SharePoint library takes uploads and folders; a new blank file or a template copy is not offered there.
   const bucket = sourceAccessState !== 'none';
   const entries = newMenu({
     folders: library?.folders !== false && sourceMay().folder,
@@ -1607,7 +1608,7 @@ function showTrail() {
   const stays = moveMode === 'copy' || moveStaysInLibrary(source, libraryStep?.id, trail);
   $('move-here').disabled = !stays || !canPlaceHere(trail, movingIds(), nodeId, { copy: moveMode === 'copy' });
   // Said in words, not only by the disabled button.
-  if (!stays && trail.length > 0) showMessage($('move-error'), moveAcrossLibrariesText());
+  if (!stays && trail.length > 0) showMessage($('move-error'), moveAcrossLibrariesText(source));
 }
 
 $('move-here').addEventListener('click', async () => {
@@ -1807,11 +1808,17 @@ function saveCut() {
   }
 }
 
+/** Whether items of this source cannot leave their library (S3 and SharePoint). */
+function storeBound(src) {
+  return src?.kind === 's3' || src?.kind === 'sharepoint';
+}
+
 /** Whether the cut items may be pasted here, as `canDrop` answers. */
 function pasteVerdict() {
   if (!structureOk()) return { ok: false, reason: 'This library cannot be changed here.' };
-  if (cut.library && cut.library !== libraryStep?.id && (source?.kind === 's3' || cut.s3)) {
-    return { ok: false, reason: moveAcrossLibrariesText() };
+  // `cut.s3` is what a page from before SharePoint writes saved.
+  if (cut.library && cut.library !== libraryStep?.id && (storeBound(source) || cut.storeBound || cut.s3)) {
+    return { ok: false, reason: moveAcrossLibrariesText(source) };
   }
   const place = { id: nodeId, name: self.name, kind: self.kind, access: here.access };
   return canDrop(cut.items, place, here.path.map((step) => step.id), { from: cut.from });
@@ -1824,7 +1831,7 @@ function cutItems(list) {
     showToast(list.length === 1 ? `You cannot move ${list[0].name}.` : 'You cannot move these items.', { kind: 'error' });
     return;
   }
-  cut = { from: nodeId, library: libraryStep?.id ?? null, s3: source?.kind === 's3', fromName: self.name, items: movable.map(({ id, name }) => ({ id, name })) };
+  cut = { from: nodeId, library: libraryStep?.id ?? null, storeBound: storeBound(source), fromName: self.name, items: movable.map(({ id, name }) => ({ id, name })) };
   saveCut();
   showCut();
   const left = list.length - movable.length;
