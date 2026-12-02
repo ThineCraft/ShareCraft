@@ -68,6 +68,128 @@ async fn the_same_file_changed_outside_goes_under_ours_and_is_kept() {
     env.events("github.covered", 1).await;
 }
 
+async fn covered_count(env: &Env, node: collab_core::ids::NodeId) -> usize {
+    env.server
+        .records_db()
+        .versions_of(node)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.covered)
+        .count()
+}
+
+/// While the outside version cannot be kept, nothing goes on top of it; once it can, it is kept
+/// and ours goes on top, naming it.
+async fn nothing_overwrites_an_outside_version_not_kept(
+    env: &Env,
+    readme: collab_core::ids::NodeId,
+    heal: impl AsyncFnOnce(),
+) {
+    env.drain().await;
+    assert_eq!(
+        env.fake.file_at("main", "readme.md").as_deref(),
+        Some(&b"theirs"[..]),
+        "theirs stays the head while it is not kept"
+    );
+    assert_eq!(env.queued().await, 1, "ours waits");
+    assert_eq!(covered_count(env, readme).await, 0);
+    heal().await;
+    // Past the wait the refused tries left (github_move_wait after the turn's time).
+    env.send_at(std::time::Duration::from_secs(1200)).await;
+    assert_eq!(
+        env.fake.file_at("main", "readme.md").as_deref(),
+        Some(&b"ours"[..])
+    );
+    assert_eq!(covered_count(env, readme).await, 1);
+    let head = &env.fake.commits_on("main")[0];
+    assert!(
+        head.message.contains("readme.md replaces the version from"),
+        "{}",
+        head.message
+    );
+}
+
+#[tokio::test]
+async fn a_content_store_failure_keeps_the_outside_version_on_top() {
+    let env = Env::new().await;
+    let readme = env.upload(env.library, "readme.md", b"ours").await;
+    env.fake.push("main", &[("readme.md", b"theirs".to_vec())]);
+    server::github::set_keep_fails_for_tests(env.library, true);
+    nothing_overwrites_an_outside_version_not_kept(&env, readme, async || {
+        server::github::set_keep_fails_for_tests(env.library, false);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_records_failure_keeps_the_outside_version_on_top() {
+    let env = Env::new().await;
+    let readme = env.upload(env.library, "readme.md", b"ours").await;
+    env.fake.push("main", &[("readme.md", b"theirs".to_vec())]);
+    let db = env.server.records_db();
+    let pool = db.test_pool();
+    sqlx::query(
+        "create function refuse_covered() returns trigger language plpgsql as \
+         $$ begin if new.covered then raise exception 'refused'; end if; return new; end $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger refuse_covered before insert on source_versions \
+         for each row execute function refuse_covered()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    nothing_overwrites_an_outside_version_not_kept(&env, readme, async || {
+        sqlx::query("drop trigger refuse_covered on source_versions")
+            .execute(pool)
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_covered_version_is_named_after_a_restart() {
+    let env = Env::new().await;
+    let readme = env.upload(env.library, "readme.md", b"ours").await;
+    let theirs = env.fake.push("main", &[("readme.md", b"theirs".to_vec())]);
+    // As a server that kept theirs and took the head before it restarted left it: the covered
+    // version in History, the head recorded, nothing in memory.
+    let db = env.server.records_db();
+    let library = env.library;
+    db.record_version(&records::NewVersion {
+        library,
+        node: readme,
+        graph_version: Some(&theirs.sha),
+        label: Some(&server::github::git_blob_id(b"theirs")),
+        size: 6,
+        modified_ns: None,
+        modified_by: Some("Theo"),
+        by_user: None,
+        blob: None,
+        reason: records::VersionReason::Covered,
+        covered: true,
+        now: OffsetDateTime::now_utc(),
+    })
+    .await
+    .unwrap();
+    db.github_sent(library, &theirs.sha).await.unwrap();
+    env.drain().await;
+    assert_eq!(covered_count(&env, readme).await, 1, "kept once");
+    let head = &env.fake.commits_on("main")[0];
+    assert_eq!(head.parent.as_deref(), Some(theirs.sha.as_str()));
+    assert!(
+        head.message
+            .contains(&format!("readme.md replaces the version from {} by Theo", &theirs.sha[..7])),
+        "{}",
+        head.message
+    );
+}
+
 #[tokio::test]
 async fn a_file_deleted_on_github_that_we_edited_is_written_back() {
     let env = Env::new().await;

@@ -2144,7 +2144,8 @@ impl StorageSource for GithubSource {
                 listing.seen.author.as_deref(),
                 &listing.entries,
             )
-            .await;
+            .await
+            .map_err(failed)?;
         }
         Ok(())
     }

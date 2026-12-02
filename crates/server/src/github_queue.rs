@@ -97,25 +97,36 @@ fn asked_now(library: NodeId) -> bool {
         .remove(&library.0)
 }
 
-/// An outside version of a file with a change waiting, kept as a covered version (D180), until
-/// the commit that goes on top of it names it.
-#[derive(Clone, Debug)]
-struct Covered {
-    node: NodeId,
-    path: String,
-    sha: String,
-    /// "a1b2c3d by Name".
-    from: String,
+/// Test hook: the libraries whose outside versions fail to be kept, as the content store failing
+/// would.
+static KEEP_FAILS: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// While `fails`, every outside version the sync keeps for `library` fails as if the content
+/// store could not take it (tests only).
+pub fn set_keep_fails_for_tests(library: NodeId, fails: bool) {
+    let mut set = KEEP_FAILS.lock().unwrap_or_else(PoisonError::into_inner);
+    if fails {
+        set.insert(library.0);
+    } else {
+        set.remove(&library.0);
+    }
 }
 
-/// The covered versions not yet named in a commit, by library.
-static COVERED: LazyLock<Mutex<HashMap<Uuid, Vec<Covered>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Why an outside version could not be kept: the sync stops, so nothing goes on top of it.
+const NOT_KEPT: &str = "A version changed on GitHub could not be kept in History, so nothing was \
+     changed. ShareCraft tries again at the next update.";
 
 /// Keeps every outside change in `entries` (a read-and-write library's listing at `commit`, by
 /// `author`) to a file whose change waits in the queue: its bytes go to the content store and
-/// into the file's History as a covered version (`github.covered`); ShareCraft's version goes
-/// on top when its commit is made. Failures are logged; the next sync tries again.
+/// into the file's History as a covered version (`github.covered`, labelled with the outside Git
+/// blob id, so it is kept once and named by the commit that goes on top of it, also after a
+/// restart); ShareCraft's version goes on top when its commit is made.
+///
+/// # Errors
+/// When any of them could not be read from GitHub or kept (the content store or the records
+/// failed): the sync stops before it records the new head, so the sender builds nothing on top
+/// of a version not kept. A file over [`MAX_FILE_BYTES`] is left in Git's own history.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn cover_outside_changes(
     state: &AppState,
     library: NodeId,
@@ -124,31 +135,22 @@ pub(crate) async fn cover_outside_changes(
     commit: &str,
     author: Option<&str>,
     entries: &[crate::source::TreeEntry],
-) {
+) -> Result<(), &'static str> {
     let db = state.db();
-    let (items, queued) = match (
-        db.source_items(library).await,
-        db.queued_nodes(library).await,
-    ) {
-        (Ok(items), Ok(queued)) => (items, queued),
-        (Err(e), _) | (_, Err(e)) => {
-            eprintln!("sharecraft-server: cannot read a GitHub library's queue: {e}");
-            return;
-        }
+    let not_kept = |e: &dyn std::fmt::Display| {
+        eprintln!("sharecraft-server: an outside version could not be kept: {e}");
+        NOT_KEPT
     };
+    let items = db.source_items(library).await.map_err(|e| not_kept(&e))?;
+    let queued = db.queued_nodes(library).await.map_err(|e| not_kept(&e))?;
     if queued.nodes.is_empty() {
-        return;
+        return Ok(());
     }
     let waiting: HashMap<&str, &records::SourceItem> = items
         .iter()
         .filter(|item| queued.nodes.contains(&item.node) && item.blob_sha.is_some())
         .filter_map(|item| item.remote_id.as_deref().map(|path| (path, item)))
         .collect();
-    let short = commit.get(..7).unwrap_or(commit);
-    let from = match author {
-        Some(author) => format!("{short} by {author}"),
-        None => short.to_owned(),
-    };
     for entry in entries {
         let Some(path) = entry.remote_id.as_deref() else {
             continue;
@@ -159,14 +161,12 @@ pub(crate) async fn cover_outside_changes(
         if item.blob_sha.as_deref() == Some(entry.sha.as_str()) {
             continue;
         }
-        let known = COVERED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&library.0)
-            .is_some_and(|list| {
-                list.iter()
-                    .any(|c| c.node == item.node && c.sha == entry.sha)
-            });
+        let known = db
+            .versions_of(item.node)
+            .await
+            .map_err(|e| not_kept(&e))?
+            .iter()
+            .any(|v| v.covered && v.label.as_deref() == Some(entry.sha.as_str()));
         if known {
             continue;
         }
@@ -176,24 +176,32 @@ pub(crate) async fn cover_outside_changes(
             .await
         {
             Ok(bytes) => bytes,
-            Err(e) => {
-                eprintln!("sharecraft-server: an outside version could not be read: {e}");
+            Err(GithubError::TooLarge) => {
+                eprintln!(
+                    "sharecraft-server: an outside version over 50 MiB stays in Git's history only"
+                );
                 continue;
             }
+            Err(e) => return Err(not_kept(&e)),
         };
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let held = match state.blobs().write_bytes(bytes).await {
-            Ok(held) => held,
-            Err(e) => {
-                eprintln!("sharecraft-server: an outside version could not be kept: {e}");
-                continue;
-            }
-        };
+        if KEEP_FAILS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&library.0)
+        {
+            return Err(not_kept(&"the content store failed (test)"));
+        }
+        let held = state
+            .blobs()
+            .write_bytes(bytes)
+            .await
+            .map_err(|e| not_kept(&e))?;
         let version = NewVersion {
             library,
             node: item.node,
             graph_version: Some(commit),
-            label: None,
+            label: Some(&entry.sha),
             size,
             modified_ns: None,
             modified_by: author,
@@ -203,10 +211,9 @@ pub(crate) async fn cover_outside_changes(
             covered: true,
             now: OffsetDateTime::now_utc(),
         };
-        if let Err(e) = db.record_version(&version).await {
-            eprintln!("sharecraft-server: cannot record a covered version: {e}");
-            continue;
-        }
+        db.record_version(&version)
+            .await
+            .map_err(|e| not_kept(&e))?;
         drop(held);
         state.events().emit(NewEvent {
             kind: "github.covered",
@@ -216,44 +223,52 @@ pub(crate) async fn cover_outside_changes(
             node: Some(library),
             detail: serde_json::json!({ "path": path, "commit": commit }),
         });
-        COVERED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(library.0)
-            .or_default()
-            .push(Covered {
-                node: item.node,
-                path: path.to_owned(),
-                sha: entry.sha.clone(),
-                from: from.clone(),
-            });
     }
+    Ok(())
 }
 
-/// The covered versions of `nodes` in `library`, as a commit message names them.
-fn covered_of(library: NodeId, nodes: &HashSet<NodeId>) -> Vec<(String, String)> {
-    COVERED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&library.0)
-        .map(|list| {
-            list.iter()
-                .filter(|c| nodes.contains(&c.node))
-                .map(|c| (c.path.clone(), c.from.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The covered versions of `nodes` are named in a commit that landed.
-fn forget_covered(library: NodeId, nodes: &HashSet<NodeId>) {
-    if let Some(list) = COVERED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_mut(&library.0)
-    {
-        list.retain(|c| !nodes.contains(&c.node));
+/// The covered versions the commit of `saves` names, as `(path, "a1b2c3d by Name")`: each outside
+/// version kept since the file's last version sent, from its History (so a restart forgets
+/// none); `path` is where the commit puts the file.
+async fn covered_of(
+    state: &AppState,
+    view: &View,
+    saves: &[Save],
+) -> Result<Vec<(String, String)>, records::DbError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for save in saves {
+        if !seen.insert(save.node) {
+            continue;
+        }
+        let versions = state.db().versions_of(save.node).await?;
+        let sent = versions
+            .iter()
+            .filter(|v| v.reason == VersionReason::Sent)
+            .map(|v| v.recorded_at)
+            .max();
+        let path = view
+            .items
+            .get(&save.node)
+            .and_then(|item| item.branch.clone().or_else(|| Some(item.path.clone())))
+            .unwrap_or_default();
+        let mut covered: Vec<&records::SharePointVersion> = versions
+            .iter()
+            .filter(|v| v.covered && v.label.is_some() && v.graph_version.is_some())
+            .filter(|v| sent.is_none_or(|sent| v.recorded_at > sent))
+            .collect();
+        covered.sort_by_key(|v| v.recorded_at);
+        for v in covered {
+            let commit = v.graph_version.as_deref().unwrap_or_default();
+            let short = commit.get(..7).unwrap_or(commit);
+            let from = match v.modified_by.as_deref() {
+                Some(author) => format!("{short} by {author}"),
+                None => short.to_owned(),
+            };
+            out.push((path.clone(), from));
+        }
     }
+    Ok(out)
 }
 
 /// One library's connection for a turn.
@@ -868,8 +883,14 @@ async fn send(
             Ok(Some(user)) => user.name,
             _ => "Someone".to_owned(),
         };
-        let nodes: HashSet<NodeId> = saves.iter().map(|save| save.node).collect();
-        let text = message(&name, &planned.lines, &covered_of(library, &nodes));
+        let covered = match covered_of(state, &view, saves).await {
+            Ok(covered) => covered,
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read a file's covered versions: {e}");
+                return Err(Halt::Stop);
+            }
+        };
+        let text = message(&name, &planned.lines, &covered);
         let email = author_email(*by);
         paced(state, library, &conn, now).await?;
         let commit = match github
@@ -948,11 +969,6 @@ async fn send(
         state, library, &plans, &view, &start, &parent, &landed_in, now,
     )
     .await?;
-    let saved: HashSet<NodeId> = plans
-        .iter()
-        .flat_map(|(_, _, saves)| saves.iter().map(|save| save.node))
-        .collect();
-    forget_covered(library, &saved);
     for node in recreated {
         state.events().emit(NewEvent {
             kind: "github.recreated",
@@ -1032,7 +1048,9 @@ async fn finish(
                 blob: Some(save.blob),
                 reason: VersionReason::Sent,
                 covered: false,
-                now,
+                // The clock's time, not the turn's: the covered versions kept after it are the
+                // ones the next commit names (see `covered_of`).
+                now: OffsetDateTime::now_utc(),
             };
             if let Err(e) = db.record_version(&version).await {
                 eprintln!("sharecraft-server: cannot record a sent version: {e}");
