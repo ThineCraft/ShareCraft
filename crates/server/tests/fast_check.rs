@@ -630,3 +630,25 @@ async fn a_library_being_synced_is_not_peeked() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_peek_answered_with_410_wakes_the_library() {
+    let env = Env::open(true, SourceMode::ReadOnly).await;
+    let checked = env.status(env.library).await.last_checked_at;
+    assert!(env.fake.force_resync(&env.drive));
+    let _stream = env.watch(env.library).await;
+    // The 410 answers a peek, and the worker is woken (its own poll is two minutes away): the
+    // library is synced again.
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let gone = env
+            .delta_gets(&env.drive)
+            .iter()
+            .any(|(_, status)| *status == 410);
+        if gone && env.status(env.library).await.last_checked_at > checked {
+            break;
+        }
+        assert!(Instant::now() < end, "the 410 never woke the library");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

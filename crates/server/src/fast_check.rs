@@ -324,6 +324,12 @@ async fn settle(state: &AppState, pacing: &mut Pacing, flown: Flown) {
         Err(GraphError::Throttled { retry_after }) => {
             pacing.end(library, tenant, now, Some(retry_after), false);
         }
+        // The delta link is no longer good (410): only a sync can start the library over, so
+        // it is woken once (it is held back from peeks, as for any failure, until it has run).
+        Err(GraphError::Resync) => {
+            pacing.end(library, tenant, now, None, true);
+            state.sources().wake(library);
+        }
         // Whatever else went wrong, the normal sync meets it in its own time.
         Err(_) => pacing.end(library, tenant, now, None, true),
     }

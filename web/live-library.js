@@ -6,11 +6,20 @@
 //   once when that ends; the busy check repeats every 250 ms.
 // - After a reconnect, and when the tab becomes visible again, the page refreshes once, since
 //   events may have been missed. When the server ends the stream for good (signed out, access
-//   lost) nothing loops here: EventSource's own reconnect is refused and the next `open`, if it
-//   ever comes, refreshes once.
+//   lost) nothing loops here: a probe of the library answering 401 or 404 ends the retries.
+// - When the browser gives up on the stream for good (readyState CLOSED: a 502 or 521 while the
+//   server restarts behind a proxy, which EventSource never retries), the stream is dropped and
+//   reopened after 5 s, doubling to 60 s, by the same path as becoming visible (one refresh on
+//   open). Before each reopen a probe `GET /api/libraries/{id}` runs: 401 or 404 stops the
+//   retries (the session or the access is gone). A successful open resets the backoff.
+// - `onChanged` never overlaps itself: a change that arrives while it runs makes it run once
+//   more after it settles.
 // - `updating` events pass through to `onUpdating(on)`.
 
 const BUSY_RECHECK_MS = 250;
+const RETRY_FIRST_MS = 5000;
+const RETRY_MAX_MS = 60000;
+const CLOSED = 2;
 
 export function createLiveLibrary({
   libraryId,
@@ -21,23 +30,37 @@ export function createLiveLibrary({
   doc = globalThis.document,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
+  fetchImpl = globalThis.fetch,
 }) {
   let source = null;
   let stopped = false;
   let pending = false;
+  let running = false;
   let timer = null;
+  let retryTimer = null;
+  let retryDelay = RETRY_FIRST_MS;
 
   function run() {
     timer = null;
-    if (stopped || !pending) return;
+    if (stopped || !pending || running) return;
     if (isBusy()) {
       timer = setTimer(run, BUSY_RECHECK_MS);
       return;
     }
     pending = false;
+    running = true;
+    let outcome;
     try {
-      Promise.resolve(onChanged()).catch(() => {});
-    } catch {}
+      outcome = Promise.resolve(onChanged());
+    } catch {
+      outcome = Promise.resolve();
+    }
+    outcome
+      .catch(() => {})
+      .then(() => {
+        running = false;
+        if (!stopped && pending && timer === null) run();
+      });
   }
 
   function want() {
@@ -62,8 +85,13 @@ export function createLiveLibrary({
     });
     stream.addEventListener('error', () => {
       reconnecting = true;
+      if (stream.readyState === CLOSED && source === stream) {
+        close();
+        scheduleReopen();
+      }
     });
     stream.addEventListener('open', () => {
+      retryDelay = RETRY_FIRST_MS;
       if (!reconnecting) return;
       reconnecting = false;
       want();
@@ -75,6 +103,31 @@ export function createLiveLibrary({
     source = null;
   }
 
+  function cancelRetry() {
+    if (retryTimer !== null) clearTimer(retryTimer);
+    retryTimer = null;
+  }
+
+  // Reopens a stream the browser closed for good, after a backoff and a probe of the library.
+  function scheduleReopen() {
+    if (stopped || retryTimer !== null || doc.visibilityState !== 'visible') return;
+    const delay = retryDelay;
+    retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+    retryTimer = setTimer(async () => {
+      retryTimer = null;
+      if (stopped || source) return;
+      try {
+        const answer = await fetchImpl(`/api/libraries/${encodeURIComponent(libraryId)}`, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
+        if (answer.status === 401 || answer.status === 404) return;
+      } catch {}
+      if (stopped || source || retryTimer !== null) return;
+      visibility();
+    }, delay);
+  }
+
   function visibility() {
     if (stopped) return;
     if (doc.visibilityState === 'visible') {
@@ -82,6 +135,7 @@ export function createLiveLibrary({
       open();
       want();
     } else {
+      cancelRetry();
       close();
     }
   }
@@ -94,6 +148,7 @@ export function createLiveLibrary({
       stopped = true;
       pending = false;
       doc.removeEventListener('visibilitychange', visibility);
+      cancelRetry();
       close();
       if (timer !== null) clearTimer(timer);
       timer = null;

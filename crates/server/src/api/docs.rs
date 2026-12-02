@@ -120,6 +120,7 @@ pub(crate) async fn create(
         .doc_access(user, id)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
+    state.library_events().announce(state.db(), vec![parent]);
     let body = Json(serde_json::json!({
         "id": document.id.0.to_string(),
         "name": document.name,

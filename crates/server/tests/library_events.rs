@@ -859,3 +859,150 @@ async fn a_library_coming_back_sends_changed() {
         ]
     );
 }
+
+/// A second library, made by `admin`.
+async fn other_library(server: &TestServer, admin: &TestUser) -> NodeId {
+    let (status, site) = send(
+        server,
+        admin,
+        Method::POST,
+        "/api/sites",
+        Some(json!({ "name": "Elsewhere" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let (_, page) = send(
+        server,
+        admin,
+        Method::GET,
+        &format!("/api/nodes/{}/children", site["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    NodeId(page["items"][0]["id"].as_str().unwrap().parse().unwrap())
+}
+
+async fn bulk(server: &TestServer, admin: &TestUser, body: Value) {
+    let (status, answer) = send(server, admin, Method::POST, "/api/bulk", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer[0]["ok"].as_bool().unwrap(), "{answer}");
+}
+
+#[tokio::test]
+async fn a_bulk_delete_sends_changed() {
+    let (server, library, admin, viewer) = setup().await;
+    let folder = make_folder(&server, &admin, library, "Doomed").await;
+    let mut stream = watch(&server, &viewer, library).await;
+    bulk(
+        &server,
+        &admin,
+        json!({ "op": "delete", "items": [folder.0.to_string()] }),
+    )
+    .await;
+    let (seen, _) = stream.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(seen, vec![changed_text(library)]);
+}
+
+#[tokio::test]
+async fn a_bulk_move_to_another_library_tells_both() {
+    let (server, library, admin, _viewer) = setup().await;
+    let other = other_library(&server, &admin).await;
+    let folder = make_folder(&server, &admin, library, "Travelling").await;
+    let mut here = Stream::open(&server, Some(&admin), library).await;
+    let mut there = Stream::open(&server, Some(&admin), other).await;
+    wait_for_watchers(&server, library, 1, Duration::from_secs(2)).await;
+    wait_for_watchers(&server, other, 1, Duration::from_secs(2)).await;
+    bulk(
+        &server,
+        &admin,
+        json!({ "op": "move", "items": [folder.0.to_string()], "parent": other.0.to_string() }),
+    )
+    .await;
+    let (left, _) = here.events_for(Duration::from_millis(1500)).await;
+    let (arrived, _) = there.events_for(Duration::from_millis(500)).await;
+    assert_eq!(left, vec![changed_text(library)]);
+    assert_eq!(arrived, vec![changed_text(other)]);
+}
+
+#[tokio::test]
+async fn a_bulk_copy_into_another_library_tells_the_target() {
+    let (server, library, admin, _viewer) = setup().await;
+    let other = other_library(&server, &admin).await;
+    let folder = make_folder(&server, &admin, library, "Original").await;
+    let mut there = watch(&server, &admin, other).await;
+    bulk(
+        &server,
+        &admin,
+        json!({ "op": "copy", "items": [folder.0.to_string()], "parent": other.0.to_string() }),
+    )
+    .await;
+    let (arrived, _) = there.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(arrived, vec![changed_text(other)]);
+}
+
+#[tokio::test]
+async fn a_single_copy_into_another_library_tells_the_target() {
+    let (server, library, admin, _viewer) = setup().await;
+    let other = other_library(&server, &admin).await;
+    let folder = make_folder(&server, &admin, library, "Original").await;
+    let mut there = watch(&server, &admin, other).await;
+    let (status, body) = send(
+        &server,
+        &admin,
+        Method::POST,
+        &format!("/api/nodes/{}/copy", folder.0),
+        Some(json!({ "parent": other.0.to_string() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (arrived, _) = there.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(arrived, vec![changed_text(other)]);
+}
+
+#[tokio::test]
+async fn a_new_blank_file_sends_changed() {
+    let (server, library, admin, viewer) = setup().await;
+    let mut stream = watch(&server, &viewer, library).await;
+    let (status, body) = send(
+        &server,
+        &admin,
+        Method::POST,
+        "/api/docs",
+        Some(json!({ "parent": library.0.to_string() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (seen, _) = stream.events_for(Duration::from_millis(1500)).await;
+    assert_eq!(seen, vec![changed_text(library)]);
+}
+
+#[tokio::test]
+async fn a_request_without_a_session_costs_no_lookup() {
+    let (server, library, admin, viewer) = setup().await;
+    let _stream = watch(&server, &viewer, library).await;
+    let state = server.app_state().await;
+    let before = state.library_events().lookups();
+    let ids: Vec<String> = (0..50).map(|_| Uuid::new_v4().to_string()).collect();
+    let response = server
+        .http(None)
+        .delete(server.url(&format!("/api/nodes/{}?parent={}", ids.join("/"), ids[0])))
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    assert_eq!(state.library_events().lookups(), before);
+    // With a session, at most two nodes are asked about before and after.
+    let many: Vec<String> = (0..50).map(|_| Uuid::new_v4().to_string()).collect();
+    let query: Vec<String> = many.iter().map(|id| format!("parent={id}")).collect();
+    let _ = send(
+        &server,
+        &admin,
+        Method::DELETE,
+        &format!("/api/nodes/{}?{}", many.join("/"), query.join("&")),
+        None,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let used = state.library_events().lookups() - before;
+    assert!(used <= 2, "{used} lookups for one request");
+}

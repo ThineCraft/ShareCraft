@@ -991,9 +991,14 @@ pub(crate) async fn copy(
     let id = node_id(&id)?;
     let parent = node_id(&body.parent)?;
     let actor = signed.session.user;
+    let hub_state = state.clone();
     let copied =
         to_completion(async move { copy_checked(&state, &actor, id, parent, body.name).await })
             .await?;
+    // The library copied into hears of it (the source's is told by the announcer on the path).
+    hub_state
+        .library_events()
+        .announce(hub_state.db(), vec![parent]);
     Ok((StatusCode::CREATED, Json(copied)).into_response())
 }
 

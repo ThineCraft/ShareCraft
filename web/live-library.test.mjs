@@ -7,6 +7,7 @@ class FakeEventSource {
   constructor(url) {
     this.url = url;
     this.closed = false;
+    this.readyState = 1;
     this.listeners = {};
     FakeEventSource.all.push(this);
   }
@@ -242,4 +243,135 @@ test('overlapping_starts_need_one_end', () => {
   assert.equal(log.at(-1), 'hide');
   indicator.end();
   assert.equal(log.filter((entry) => entry === 'hide').length, 1);
+});
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function retrySetup(answers) {
+  FakeEventSource.all = [];
+  const doc = fakeDoc();
+  const timers = fakeTimers();
+  const calls = { changed: 0, probes: [] };
+  const queue = [...answers];
+  createLiveLibrary({
+    libraryId: 'lib 1',
+    onChanged: () => calls.changed++,
+    EventSourceImpl: FakeEventSource,
+    doc,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    fetchImpl: async (url) => {
+      calls.probes.push(url);
+      const next = queue.length > 1 ? queue.shift() : queue[0];
+      if (next === 'offline') throw new Error('offline');
+      return { status: next };
+    },
+  });
+  return { doc, timers, calls, sources: FakeEventSource.all };
+}
+
+function die(stream) {
+  stream.readyState = 2;
+  stream.emit('error');
+}
+
+test('a_stream_the_browser_closed_for_good_is_reopened_after_a_probe', async () => {
+  const { timers, calls, sources } = retrySetup([200]);
+  sources[0].emit('open');
+  die(sources[0]);
+  assert.equal(sources[0].closed, true);
+  assert.equal(timers.live().length, 1);
+  assert.equal(timers.live()[0].ms, 5000);
+  timers.fire();
+  await tick();
+  assert.deepEqual(calls.probes, ['/api/libraries/lib%201']);
+  assert.equal(sources.length, 2);
+  assert.equal(calls.changed, 1);
+});
+
+test('the_retry_backs_off_to_a_minute_and_resets_after_an_open', async () => {
+  const { timers, sources } = retrySetup([200]);
+  const delays = [];
+  for (let i = 0; i < 6; i++) {
+    die(sources[i]);
+    delays.push(timers.live()[0].ms);
+    timers.fire();
+    await tick();
+  }
+  assert.deepEqual(delays, [5000, 10000, 20000, 40000, 60000, 60000]);
+  sources[6].emit('open');
+  die(sources[6]);
+  assert.equal(timers.live()[0].ms, 5000);
+});
+
+test('a_probe_answering_401_or_404_ends_the_retries', async () => {
+  for (const status of [401, 404]) {
+    const { timers, calls, sources } = retrySetup([status]);
+    die(sources[0]);
+    timers.fire();
+    await tick();
+    assert.equal(calls.probes.length, 1);
+    assert.equal(sources.length, 1);
+    assert.equal(timers.live().length, 0);
+  }
+});
+
+test('an_unreachable_server_is_retried_again', async () => {
+  const { timers, sources } = retrySetup(['offline', 200]);
+  die(sources[0]);
+  timers.fire();
+  await tick();
+  assert.equal(sources.length, 2);
+  die(sources[1]);
+  assert.equal(timers.live()[0].ms, 10000);
+});
+
+test('an_error_on_a_stream_the_browser_still_retries_opens_nothing_new', () => {
+  const { timers, sources } = retrySetup([200]);
+  sources[0].readyState = 0;
+  sources[0].emit('error');
+  assert.equal(timers.live().length, 0);
+  assert.equal(sources[0].closed, false);
+});
+
+test('hiding_the_tab_cancels_a_pending_retry', async () => {
+  const { doc, timers, sources } = retrySetup([200]);
+  die(sources[0]);
+  doc.show('hidden');
+  assert.equal(timers.live().length, 0);
+});
+
+test('onChanged_never_overlaps_itself', async () => {
+  FakeEventSource.all = [];
+  let running = 0;
+  let most = 0;
+  let calls = 0;
+  const releases = [];
+  createLiveLibrary({
+    libraryId: 'lib',
+    onChanged: () => {
+      calls++;
+      running++;
+      most = Math.max(most, running);
+      return new Promise((resolve) =>
+        releases.push(() => {
+          running--;
+          resolve();
+        }),
+      );
+    },
+    EventSourceImpl: FakeEventSource,
+    doc: fakeDoc(),
+  });
+  const [stream] = FakeEventSource.all;
+  stream.emit('changed');
+  stream.emit('changed');
+  stream.emit('changed');
+  assert.equal(calls, 1);
+  releases.shift()();
+  await tick();
+  assert.equal(calls, 2);
+  releases.shift()();
+  await tick();
+  assert.equal(calls, 2);
+  assert.equal(most, 1);
 });

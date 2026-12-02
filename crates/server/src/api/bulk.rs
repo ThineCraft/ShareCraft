@@ -116,6 +116,28 @@ pub(crate) async fn run(
     };
     let actor = signed.session.user;
     let op = body.op;
+    // Where the items are before: a move or a delete leaves nothing to find there afterwards.
+    let mut before = Vec::new();
+    if state.library_events().any_watch() {
+        for item in &body.items {
+            if let Ok(id) = node_id(item)
+                && let Some(library) = state
+                    .library_events()
+                    .library_of_counted(state.db(), id)
+                    .await
+                && !before.contains(&library)
+            {
+                before.push(library);
+            }
+        }
+    }
+    let named: Vec<NodeId> = body
+        .items
+        .iter()
+        .filter_map(|item| node_id(item).ok())
+        .chain(parent)
+        .collect();
+    let hub_state = state.clone();
     let results = to_completion(async move {
         let mut results = Vec::with_capacity(body.items.len());
         // Where a move goes is judged once for every item: into a connected library, each is
@@ -171,6 +193,12 @@ pub(crate) async fn run(
         Ok(results)
     })
     .await?;
+    // Every library a change touched: where the items were, and where they are or went.
+    if results.iter().any(|result| result.ok) {
+        hub_state
+            .library_events()
+            .announce_libraries(hub_state.db(), before, named);
+    }
     Ok(Json(results))
 }
 
