@@ -41,7 +41,7 @@ test('queueTexts of each kind', () => {
   assert.equal(queueTexts('sharepoint').storeName, 'SharePoint');
   assert.equal(queueTexts('share').storeName, 'the file share');
   assert.equal(queueTexts('github').storeName, 'GitHub');
-  assert.equal(queueTexts('share').copyOut, false);
+  assert.equal(queueTexts('share').copyOut, true);
   assert.equal(queueTexts('github').copyOut, true);
   assert.equal(queueTexts('s3'), null);
 });

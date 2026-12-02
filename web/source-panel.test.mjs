@@ -793,14 +793,14 @@ const GH = conn({ repository: 'o/r', branch: 'main', state: 'ok' });
 const FILESHARE = conn({ kind: 'share', state: 'ok', mode: 'read_only' });
 const verdict = (mode, origin, destination, sameLibrary = false) => placeVerdict({ mode, origin, destination, sameLibrary });
 
-test('sourceCopyable offers Copy out of read-only S3, GitHub and read-only SharePoint, not a file share', () => {
+test('sourceCopyable offers Copy out of read-only S3, GitHub, read-only SharePoint and a file share', () => {
   assert.equal(sourceCopyable('none', null), true);
   assert.equal(sourceCopyable('connected', S3_RO.source), true);
   assert.equal(sourceCopyable('connected', S3_BLOCKED.source), true);
   assert.equal(sourceCopyable('connected', GH.source), true);
   assert.equal(sourceCopyable('connected', SP_RO.source), true);
   assert.equal(sourceCopyable('connected', SP_RW.source), true);
-  assert.equal(sourceCopyable('connected', FILESHARE.source), false);
+  assert.equal(sourceCopyable('connected', FILESHARE.source), true);
   assert.equal(sourceCopyable('unknown', null), false);
 });
 
@@ -841,16 +841,15 @@ test('a move inside one library is allowed where the library takes changes', () 
   }
 });
 
-test('copies come out of every library but a file share, into any library that takes items', () => {
-  // As the server's copy_place: out of S3 or SharePoint (either mode) through ShareCraft, out of
-  // GitHub as an ordinary copy (its files are in ShareCraft's store, so SharePoint takes them
-  // too), never out of a file share.
+test('copies come out of every library, into any library that takes items', () => {
+  // As the server's copy_place: out of S3, SharePoint or a file share (either mode) through
+  // ShareCraft, out of GitHub as an ordinary copy (its files are in ShareCraft's store, so
+  // SharePoint takes them too).
   for (const [from, origin] of Object.entries(PLACES)) {
     for (const [to, destination] of Object.entries(PLACES)) {
       const result = verdict('copy', origin, destination);
-      assert.equal(result.ok, from !== 'FILESHARE' && TAKES.has(to), `copy ${from} -> ${to}`);
+      assert.equal(result.ok, TAKES.has(to), `copy ${from} -> ${to}`);
       if (!TAKES.has(to)) assert.match(result.reason, /cannot take items/, `copy ${from} -> ${to}`);
-      else if (from === 'FILESHARE') assert.match(result.reason, /file-share/);
     }
   }
 });

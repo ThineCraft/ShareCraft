@@ -1509,6 +1509,29 @@ impl Env {
                     .await
                     .unwrap()
                     .expect("the missing share files were recycled");
+                    // sheet.xlsx opened once, so ShareCraft holds the share's version of it, as
+                    // the holder of a read-and-write share library would: History offers it
+                    // after a save.
+                    if source == SourceKind::Share {
+                        let response = self
+                            .server
+                            .http(Some(&self.admin))
+                            .get(
+                                self.server
+                                    .url(&format!("/api/docs/{}/content", items["sheet.xlsx"])),
+                            )
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        // Every item named by its path on the share, as the switch to read
+                        // and write names them (the read-and-write test sets the mode directly).
+                        self.server
+                            .records_db()
+                            .adopt_share_paths(library_id)
+                            .await
+                            .unwrap();
+                    }
                 }
             }
             let live = self.children(&docs).await;
@@ -2456,7 +2479,6 @@ async fn every_write_route_in_a_read_write_sharepoint_library() {
 /// The table against a read-and-write file-share library: as the SharePoint test, with the
 /// file-share track's decisions.
 #[tokio::test]
-#[ignore = "built by the file-share track"]
 async fn every_write_route_in_a_read_write_share_library() {
     every_write_route_in(SourceKind::Share, SHARE_RW).await;
 }

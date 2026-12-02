@@ -49,6 +49,7 @@ import { runLatestAction, showToast } from './toast.js';
 import { buildUndo, isUndoKey, performUndo } from './undo.js';
 import { settle, settleAll } from './skeleton.js';
 import { flyTo } from './flee.js';
+import { binHoldingText } from './share-writes.js';
 
 const PAGE = 500; // entries asked for at a time
 const LOAD = 2000; // entries loaded before "Show more" asks for the rest
@@ -73,6 +74,7 @@ const places = new Map(); // path key -> Promise of { href } or null: where a pa
 const childLists = new Map(); // node id -> Promise of its children (libraries and folders)
 const libraryVerdicts = new Map(); // library name -> Promise of { ok, reason }: whether it takes restored items back
 const restoreBlocks = new Map(); // entry id -> why it cannot be restored (it was in a library that cannot be changed)
+const holdingNotes = new Map(); // entry id -> where its copy waits in its store (a read-and-write file share's holding folder)
 let me = null;
 let siteId = null;
 let shownTimer = 0; // says "Showing 3 of 14" once typing pauses
@@ -333,6 +335,7 @@ function row(entry) {
         h('time', { datetime: entry.deleted_at ?? '', title: formatDate(entry.deleted_at) }, when),
       ),
       restoreBlocks.has(entry.id) ? h('small', { class: 'bin-who' }, `Cannot be restored. ${restoreBlocks.get(entry.id)}`) : null,
+      holdingNotes.has(entry.id) ? h('small', { class: 'bin-who' }, holdingNotes.get(entry.id)) : null,
     ),
     h('small', { class: 'bin-size' }, formatSize(entry.size)),
     h('span', { class: `bin-left ${level}` }, meter, h('small', { 'aria-hidden': 'true' }, left)),
@@ -369,11 +372,12 @@ async function judgeRestores(list) {
           name,
           (async () => {
             const library = (await childrenOf(siteId)).find((child) => child.kind === 'library' && child.name === name);
-            if (!library) return { ok: true, reason: '' };
+            if (!library) return { ok: true, reason: '', held: '' };
             const answer = await api('GET', `/libraries/${seg(library.id)}/source`);
             const access = sourceAccess(answer);
-            return restoreVerdict(access, access === 'connected' ? answer.data : null);
-          })().catch(() => ({ ok: true, reason: '' })),
+            const connected = access === 'connected' ? answer.data : null;
+            return { ...restoreVerdict(access, connected), held: binHoldingText(connected) };
+          })().catch(() => ({ ok: true, reason: '', held: '' })),
         );
       }
       verdicts.set(name, await libraryVerdicts.get(name));
@@ -383,6 +387,8 @@ async function judgeRestores(list) {
     const verdict = verdicts.get(entry.path?.[1]);
     if (verdict && !verdict.ok && entry.kind !== 'library') restoreBlocks.set(entry.id, verdict.reason);
     else restoreBlocks.delete(entry.id);
+    if (verdict?.held && entry.kind !== 'library') holdingNotes.set(entry.id, verdict.held);
+    else holdingNotes.delete(entry.id);
   }
 }
 

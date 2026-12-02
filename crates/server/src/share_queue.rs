@@ -1379,7 +1379,10 @@ pub(crate) async fn check_change(
     Ok(())
 }
 
-/// The rows this kind adds to a file's History, besides `source_versions`: none.
+/// The rows this kind adds to a file's History, besides `source_versions`: the share's own
+/// version of the file as last read, when ShareCraft holds its bytes and records no version with
+/// them yet. It is recorded then (pinned, so a later save does not lose it), so it can be opened
+/// and restored like any kept version; a share keeps no versions of its own.
 ///
 /// # Errors
 /// A database failure.
@@ -1387,8 +1390,70 @@ pub(crate) async fn history_rows(
     state: &AppState,
     node: NodeId,
 ) -> Result<Vec<HistoryRow>, ApiError> {
-    let _ = (state, node);
-    Ok(Vec::new())
+    let db = state.db();
+    let item = || async {
+        db.external_item(node)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))
+    };
+    let Some(mut found) = item().await? else {
+        return Ok(Vec::new());
+    };
+    if found.sha256.is_none() {
+        // Not held yet (the holder has not reached it): read it as an open would. A file that
+        // cannot be read now has no such row.
+        if let Ok(Some(ready)) = crate::external::materialise(state, node).await {
+            drop(ready);
+            match item().await? {
+                Some(again) => found = again,
+                None => return Ok(Vec::new()),
+            }
+        }
+    }
+    let item = found;
+    let Some(sha256) = item.sha256 else {
+        return Ok(Vec::new());
+    };
+    let stored = db
+        .versions_of(node)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    if stored.iter().any(|v| v.sha256 == Some(sha256)) {
+        return Ok(Vec::new());
+    }
+    let now = OffsetDateTime::now_utc();
+    let revision = db
+        .record_version(&records::NewVersion {
+            library: item.library,
+            node,
+            graph_version: None,
+            label: None,
+            size: item.size,
+            modified_ns: Some(item.mtime_ns),
+            modified_by: None,
+            by_user: None,
+            blob: Some(revisions::BlobRef {
+                sha256,
+                size: item.size,
+            }),
+            reason: records::VersionReason::Listed,
+            covered: false,
+            now,
+        })
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    Ok(vec![HistoryRow {
+        revision: Some(revision),
+        graph_version: None,
+        size: item.size,
+        modified_ns: Some(item.mtime_ns),
+        recorded_at: Some(now),
+        modified_by: None,
+        by_user: None,
+        held: true,
+        covered: false,
+        sha256: Some(sha256),
+    }])
 }
 
 /// Restores the bin entry `entry` of a read-and-write file-share library (D162), as the shared
