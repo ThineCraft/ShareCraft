@@ -1438,27 +1438,7 @@ async fn upload_external(
     choice: Option<NameConflict>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let db = state.db();
-    records::validate_node_name(&name)?;
-    let Some((library, path)) = staged_path(db, parent, &name).await? else {
-        return Err(ApiError::SourceActionUnavailable);
-    };
-    let nameable = path
-        .rsplit('/')
-        .next()
-        .is_some_and(|last| nameable_segment(last) && !records::reserved_name(last));
-    // Only a bucket has keys; SharePoint judges its own names when the change is sent.
-    let keyed = match &store {
-        Store::S3(_) => match state.s3().target(&state, library).await {
-            Ok(target) => object_key(&target, &path).is_some(),
-            // Not approved, or unreadable: the worker reports it; the name is judged on its own.
-            Err(_) => true,
-        },
-        Store::SharePoint(_) => true,
-    };
-    if !nameable || !keyed {
-        return Err(ApiError::InvalidName);
-    }
+    external_name_allowed(&state, parent, &store, &name).await?;
     let limit = write_limit(&state, &store)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
@@ -1532,6 +1512,81 @@ async fn upload_external(
                 discard(&state, held).await;
                 Err(ApiError::Unavailable)
             }
+        }
+    })
+    .await
+}
+
+/// Whether the new file `name` may go into `parent` of a read-and-write library of `store`: a
+/// valid name (`422`), a folder the store knows (`409 source_action_unavailable`), and a name
+/// the listing shows and, in a bucket, a key the bucket takes (`422 invalid_name`).
+async fn external_name_allowed(
+    state: &AppState,
+    parent: NodeId,
+    store: &Store,
+    name: &str,
+) -> Result<(), ApiError> {
+    records::validate_node_name(name)?;
+    let Some((library, path)) = staged_path(state.db(), parent, name).await? else {
+        return Err(ApiError::SourceActionUnavailable);
+    };
+    let nameable = path
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| nameable_segment(last) && !records::reserved_name(last));
+    // Only a bucket has keys; SharePoint judges its own names when the change is sent.
+    let keyed = match store {
+        Store::S3(_) => match state.s3().target(state, library).await {
+            Ok(target) => object_key(&target, &path).is_some(),
+            // Not approved, or unreadable: the worker reports it; the name is judged on its own.
+            Err(_) => true,
+        },
+        Store::SharePoint(_) => true,
+    };
+    if !nameable || !keyed {
+        return Err(ApiError::InvalidName);
+    }
+    Ok(())
+}
+
+/// A new blank document named `name` (already checked to end with `editor`'s extension), opened
+/// in `editor`, in `parent` of a read-and-write library of `store`, for `user`: an empty file,
+/// which every editor opens as its empty document, sent through the path an upload into that
+/// library takes ([`upload_external`]): the same name checks, the same `409 name_taken
+/// {suggested}` for a taken name (nothing is chosen for a blank file), and the same staging, so
+/// it is scanned and written to the bucket, or queued for SharePoint, as an upload is, with the
+/// upload's `document.created` event. Answers `201` as an upload into the library does, with
+/// `"saving": true`.
+pub(crate) async fn create_blank_external(
+    state: AppState,
+    user: User,
+    parent: NodeId,
+    store: Store,
+    name: String,
+    editor: Editor,
+) -> Result<Response, ApiError> {
+    external_name_allowed(&state, parent, &store, &name).await?;
+    let named = settle_name(&state, &user, parent, &name, editor, None, Some(0)).await?;
+    if let Some(answer) = named.answer() {
+        return Ok(answer);
+    }
+    let Named::New {
+        name: final_name,
+        editor,
+        ..
+    } = named
+    else {
+        return Err(ApiError::Unavailable);
+    };
+    let held = state
+        .blobs()
+        .write_bytes(Vec::new())
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    to_completion(async move {
+        match create_staged(&state, &user, parent, &final_name, editor, held, false).await? {
+            Created::Done { body, .. } => Ok((StatusCode::CREATED, Json(body)).into_response()),
+            Created::Failed(response) => Ok(response),
         }
     })
     .await
