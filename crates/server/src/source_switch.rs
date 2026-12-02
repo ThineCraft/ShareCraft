@@ -98,6 +98,22 @@ pub(crate) async fn made_read_write(
         .set_source_mode(library, SourceMode::ReadWrite)
         .await
         .map_err(ApiError::from)?;
+    announce_read_write(state, actor, library, changed, check_event, detail).await;
+    Ok(())
+}
+
+/// What follows a library's mode becoming read and write, once it is recorded (by
+/// [`made_read_write`], or by the caller's own transaction): when `changed`,
+/// `source.mode_changed` and the open files below rechecked; the check event; the holder woken
+/// when the library's kind holds its files. Nothing here can fail the switch.
+pub(crate) async fn announce_read_write(
+    state: &AppState,
+    actor: Option<&User>,
+    library: NodeId,
+    changed: bool,
+    check_event: &'static str,
+    detail: Value,
+) {
     if changed {
         event(
             state,
@@ -120,7 +136,6 @@ pub(crate) async fn made_read_write(
     if holds {
         state.holder().wake(library);
     }
-    Ok(())
 }
 
 /// Switches `library` back to read-only. The records refuse while changes wait

@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::api::ApiError;
 use crate::share_write::{ShareConn, ShareFault, write_check};
-use crate::source_switch::{disk_check, made_read_write, not_enough_disk_sentence};
+use crate::source_switch::{
+    announce_read_write, disk_check, made_read_write, not_enough_disk_sentence,
+};
 
 /// Why a library that wanted read and write is read-only when ShareCraft may not change the
 /// folder (D154).
@@ -194,35 +196,39 @@ pub(crate) async fn settle(state: &AppState, library: NodeId) {
         }
         Err(_) => Some(NOT_WRITABLE.to_owned()),
     };
-    match state.db().settle_mode(library, reason.as_deref()).await {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(e) => {
-            eprintln!("sharecraft-server: cannot settle a library's mode: {e}");
-            return;
-        }
-    }
     match answer {
         Ok(()) => {
-            if let Err(e) = state.db().adopt_share_paths(library).await {
-                eprintln!("sharecraft-server: cannot name a library's items on the share: {e}");
-                return;
-            }
-            if let Err(e) = made_read_write(
+            // The names on the share, the mode and the end of the wait in one transaction (F5):
+            // a failure leaves it settling, for the next listing to try again.
+            let changed = match state.db().settle_read_write(library).await {
+                Ok(Some(changed)) => changed,
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("sharecraft-server: cannot make a share library read and write: {e}");
+                    return;
+                }
+            };
+            announce_read_write(
                 state,
                 None,
                 library,
+                changed,
                 "source.write_check",
                 json!({ "passed": true }),
             )
-            .await
-            {
-                eprintln!("sharecraft-server: cannot make a share library read and write: {e:?}");
-            }
+            .await;
             // A listing under way when the mode changed records nothing: list again now.
             state.sources().wake(library);
         }
         Err(error) => {
+            match state.db().settle_mode(library, reason.as_deref()).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    eprintln!("sharecraft-server: cannot settle a library's mode: {e}");
+                    return;
+                }
+            }
             event(
                 state,
                 None,

@@ -391,3 +391,62 @@ async fn a_non_admin_never_sees_the_account() {
         "events never name the account: {events:?}"
     );
 }
+
+#[tokio::test]
+async fn a_settling_that_fails_part_way_stays_settling() {
+    let env = Env::new().await;
+    let library = env.connect(json!({"name": "Shared", "path": ROOT})).await;
+    // Making it read and write fails until the trigger goes.
+    let pool = env.server.records_db().test_pool().clone();
+    sqlx::query(
+        "create function refuse_mode() returns trigger language plpgsql as \
+         $$ begin raise exception 'refused for the test'; end $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger refuse_mode before update on library_sources for each row \
+         when (new.mode = 'read_write' and old.mode <> 'read_write') \
+         execute function refuse_mode()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sync_once(&env.state, library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let mode = env.server.records_db().mode_state(library).await.unwrap();
+    assert!(
+        mode.settling,
+        "still waiting to become read and write: {mode:?}"
+    );
+    assert_eq!(env.mode(library).await, SourceMode::ReadOnly);
+
+    sqlx::query("drop trigger refuse_mode on library_sources")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The next listing settles first; the mode it changes sets that listing aside, and the
+    // one after it records as usual.
+    let _ = sync_once(&env.state, library, OffsetDateTime::now_utc()).await;
+    let mode = env.server.records_db().mode_state(library).await.unwrap();
+    assert!(!mode.settling, "settled by the next listing: {mode:?}");
+    assert_eq!(env.mode(library).await, SourceMode::ReadWrite);
+    sync_once(&env.state, library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let item = env
+        .server
+        .records_db()
+        .source_items(library)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.repository_path == "Guide.txt")
+        .expect("listed");
+    assert_eq!(item.remote_id.as_deref(), Some("Guide.txt"));
+}

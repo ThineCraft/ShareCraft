@@ -55,6 +55,46 @@ impl Db {
         Ok(settled.unwrap_or(false))
     }
 
+    /// Makes the settling share library `library` read and write once its checks passed, in one
+    /// transaction (F5): its items take their paths on the share as their names there, the mode
+    /// becomes read and write (the generation moves on when it changes), and the wait ends.
+    /// `None` when it was not settling (someone else settled it; nothing changes); otherwise
+    /// whether the mode changed. On a failure nothing changes and it is still settling.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn settle_read_write(&self, library: NodeId) -> Result<Option<bool>, DbError> {
+        let mut tx = self.pool().begin().await?;
+        let row: Option<(bool, String)> = sqlx::query_as(
+            "select mode_settling, mode from library_sources where library_id = $1 for update",
+        )
+        .bind(library.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((true, mode)) = row else {
+            return Ok(None);
+        };
+        sqlx::query(
+            "update source_items set remote_id = repository_path \
+             where library_id = $1 and remote_id is null",
+        )
+        .bind(library.0)
+        .execute(&mut *tx)
+        .await?;
+        let changed = mode != "read_write";
+        sqlx::query(
+            "update library_sources set mode_settling = false, mode_reason = null, \
+                 mode = 'read_write', \
+                 generation = generation + case when mode = 'read_write' then 0 else 1 end \
+             where library_id = $1",
+        )
+        .bind(library.0)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(changed))
+    }
+
     /// Stores why `library` is read-only (`None`: forgets it), as after a refused switch or a
     /// switch made by hand.
     ///
