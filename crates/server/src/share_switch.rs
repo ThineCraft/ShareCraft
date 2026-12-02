@@ -320,10 +320,14 @@ pub(crate) async fn mode_status(state: &AppState, library: NodeId) -> Value {
     }
 }
 
-/// Whether `mode` as asked at connect wants read and write (the default) or read-only.
-pub(crate) fn wants_read_write(mode: Option<&str>) -> Result<bool, ApiError> {
+/// Whether `mode` as asked at connect wants read and write or read-only. Read and write is the
+/// default for administrators only, as for S3 and switching (O7): anyone else connects
+/// read-only, and asking for read and write is refused.
+pub(crate) fn wants_read_write(mode: Option<&str>, admin: bool) -> Result<bool, ApiError> {
     match mode {
-        None | Some("read_write") => Ok(true),
+        None => Ok(admin),
+        Some("read_write") if admin => Ok(true),
+        Some("read_write") => Err(ApiError::ReadWriteAdminOnly),
         Some("read_only") => Ok(false),
         Some(_) => Err(ApiError::InvalidRequest),
     }

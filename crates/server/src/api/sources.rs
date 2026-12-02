@@ -695,8 +695,9 @@ pub(crate) async fn connect_share(
         Some("image") => LibraryKind::Image,
         Some(_) => return Err(ApiError::InvalidRequest),
     };
-    // Read and write unless asked otherwise, once the first listing's checks pass (D154).
-    let read_write = crate::share_switch::wants_read_write(body.mode.as_deref())?;
+    // Read and write unless asked otherwise, once the first listing's checks pass (D154); for
+    // administrators only.
+    let read_write = crate::share_switch::wants_read_write(body.mode.as_deref(), actor.is_admin)?;
     let name = records::validate_node_name(&body.name)
         .map_err(ApiError::from)?
         .to_owned();
@@ -1689,11 +1690,12 @@ pub(crate) async fn change(
         return change_sharepoint(state, actor, library, &origin, body, &config).await;
     }
     let mut body = body;
-    if config.kind == SourceKind::Share
-        && let Some(mode) = body.mode.take()
-    {
-        change_share_mode(&state, &actor, library, config.mode, &mode).await?;
-    }
+    // A share library's mode switches only once every other field is known good (O8).
+    let share_mode = if config.kind == SourceKind::Share {
+        body.mode.take()
+    } else {
+        None
+    };
     if body.access_key_id.is_some()
         || body.secret_access_key.is_some()
         || body.budget.is_some()
@@ -1723,6 +1725,9 @@ pub(crate) async fn change(
     }
     let token = body.token.map(checked_token).transpose()?;
     let origin = origin(&state, &headers)?;
+    if let Some(mode) = share_mode {
+        change_share_mode(&state, &actor, library, config.mode, &mode).await?;
+    }
 
     let branch = body.branch.filter(|b| *b != config.branch);
     let folder = body.folder.filter(|f| *f != config.folder);

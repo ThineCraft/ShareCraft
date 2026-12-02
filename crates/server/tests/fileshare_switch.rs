@@ -450,3 +450,68 @@ async fn a_settling_that_fails_part_way_stays_settling() {
         .expect("listed");
     assert_eq!(item.remote_id.as_deref(), Some("Guide.txt"));
 }
+
+#[tokio::test]
+async fn a_site_owner_connects_read_only_unless_an_administrator() {
+    let env = Env::new().await;
+    let path = format!("/api/sites/{}/libraries/share", env.site.0);
+
+    let (status, answer) = env
+        .call(
+            &env.owner,
+            Method::POST,
+            &path,
+            Some(json!({"name": "Asked", "path": ROOT, "mode": "read_write"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"], "read_write_admin_only");
+
+    let (status, answer) = env
+        .call(
+            &env.owner,
+            Method::POST,
+            &path,
+            Some(json!({"name": "Shared", "path": ROOT})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let library = NodeId(answer["id"].as_str().unwrap().parse().unwrap());
+    sync_once(&env.state, library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(env.mode(library).await, SourceMode::ReadOnly);
+    assert_eq!(
+        env.status(&env.owner, library).await["mode_settling"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_switch_with_a_bad_field_changes_nothing() {
+    let env = Env::new().await;
+    let library = env.connect(json!({"name": "Shared", "path": ROOT})).await;
+    env.first_listing(library).await;
+    assert_eq!(env.mode(library).await, SourceMode::ReadWrite);
+
+    let (status, answer) = env
+        .patch(
+            &env.owner,
+            library,
+            json!({"mode": "read_only", "poll_seconds": 5}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let (status, answer) = env
+        .patch(
+            &env.owner,
+            library,
+            json!({"mode": "read_only", "branch": "main"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+
+    assert_eq!(env.mode(library).await, SourceMode::ReadWrite);
+}
