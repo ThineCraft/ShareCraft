@@ -244,6 +244,48 @@ async fn switch_fetches_every_file() {
 }
 
 #[tokio::test]
+async fn a_short_disk_passes_over_large_files_and_says_so() {
+    let env = Env::new(SourceMode::ReadOnly).await;
+    env.file("big.bin", &bytes_of(1, 4000));
+    for i in 0..3 {
+        env.file(&format!("small{i}.txt"), &bytes_of(i, 40));
+    }
+    env.sync(1).await;
+    env.db()
+        .set_source_mode(env.library, SourceMode::ReadWrite)
+        .await
+        .unwrap();
+    env.state.set_free_bytes_for_tests(Some(1000));
+
+    // Every small file is held whatever order the pass takes them in.
+    assert_eq!(hold_due(&env.state).await, 3);
+
+    let (status, answer) = call(
+        &env.server,
+        &env.admin,
+        Method::GET,
+        &format!("/api/libraries/{}/source", env.library.0),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["holding"]["files_held"], 3, "{answer}");
+    assert_eq!(answer["holding"]["out_of_room"], true, "{answer}");
+
+    env.state.set_free_bytes_for_tests(None);
+    assert_eq!(hold_due(&env.state).await, 1);
+    let (_, answer) = call(
+        &env.server,
+        &env.admin,
+        Method::GET,
+        &format!("/api/libraries/{}/source", env.library.0),
+        None,
+    )
+    .await;
+    assert_eq!(answer["holding"]["out_of_room"], false, "{answer}");
+}
+
+#[tokio::test]
 async fn a_read_only_library_holds_nothing() {
     let env = Env::new(SourceMode::ReadOnly).await;
     env.file("a.txt", b"alpha");

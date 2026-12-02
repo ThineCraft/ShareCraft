@@ -125,6 +125,8 @@ enum Outcome {
 async fn hold_library(state: &AppState, library: NodeId) -> usize {
     let mut fetched = 0;
     let mut tried: HashSet<NodeId> = HashSet::new();
+    // Whether a file of this pass did not fit on the server's disk.
+    let mut short = false;
     loop {
         match state.db().away(library).await {
             Ok(None) => {}
@@ -151,29 +153,31 @@ async fn hold_library(state: &AppState, library: NodeId) -> usize {
             }
         };
         if batch.is_empty() {
-            state.holder().note_room(library, false);
+            state.holder().note_room(library, short);
             return fetched;
         }
-        // Each file must fit on the server's disk: the pass stops at the first that would not,
-        // and the library's status says so (D164). Unknown free space does not stop it.
+        // Each file must fit on the server's disk: one that would not is passed over for this
+        // pass and the smaller ones are still held (O5); the library's status says the disk is
+        // short (D164). Unknown free space does not stop it.
         let mut room = state.free_bytes_of_data().await.unwrap_or(u64::MAX);
-        let mut short = false;
         let mut set = JoinSet::new();
         for node in batch {
+            tried.insert(node);
             let size = match state.db().external_item(node).await {
                 Ok(item) => item.map_or(0, |item| item.size),
                 Err(_) => 0,
             };
             if size > room {
                 short = true;
-                break;
+                continue;
             }
             room -= size;
-            tried.insert(node);
             let state = state.clone();
             set.spawn(async move { hold_one(&state, node).await });
         }
-        state.holder().note_room(library, short);
+        if short {
+            state.holder().note_room(library, true);
+        }
         let mut offline = false;
         while let Some(done) = set.join_next().await {
             match done {
@@ -182,7 +186,7 @@ async fn hold_library(state: &AppState, library: NodeId) -> usize {
                 Ok(Outcome::Offline) => offline = true,
             }
         }
-        if offline || short {
+        if offline {
             return fetched;
         }
     }

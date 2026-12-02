@@ -345,13 +345,7 @@ async fn answer_of(
         let mut queue = crate::source_switch::queue_status(state.db(), library)
             .await
             .map_err(|e| ApiError::unavailable(&e))?;
-        // The holder stopped because the server's disk had no room for the next file (D164).
-        if let Some(holding) = queue.get_mut("holding").and_then(Value::as_object_mut) {
-            holding.insert(
-                "out_of_room".into(),
-                json!(state.holder().out_of_room(library)),
-            );
-        }
+        note_out_of_room(state, library, &mut queue);
         object.extend(queue);
     }
     Ok(answer)
@@ -1342,6 +1336,17 @@ pub(crate) async fn approved_names(
 /// A SharePoint connection as the routes answer it. The address is shown only when
 /// `reveal_path`, as a share's path is. A library whose approval was withdrawn has no Graph
 /// state: it answers its status, with no names.
+/// Adds to a held library's `holding` whether the holder passed over files because the
+/// server's disk had no room for them (D164), for file-share and SharePoint libraries alike.
+fn note_out_of_room(state: &AppState, library: NodeId, queue: &mut serde_json::Map<String, Value>) {
+    if let Some(holding) = queue.get_mut("holding").and_then(Value::as_object_mut) {
+        holding.insert(
+            "out_of_room".into(),
+            json!(state.holder().out_of_room(library)),
+        );
+    }
+}
+
 async fn sharepoint_out(
     state: &AppState,
     config: &SourceConfig,
@@ -1363,9 +1368,10 @@ async fn sharepoint_out(
         None => None,
     };
     // What the library holds, whether SharePoint takes its changes now, and what waits.
-    let queue = crate::source_switch::queue_status(db, config.library)
+    let mut queue = crate::source_switch::queue_status(db, config.library)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
+    note_out_of_room(state, config.library, &mut queue);
     // A fast check of a watched library is kept in memory (D145): the library was checked at
     // the later of that and the stored time (a source whose check was reset has none yet, and an
     // old peek does not show for it).
