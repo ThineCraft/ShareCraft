@@ -976,7 +976,7 @@ async fn scheduled_purge_keeps_a_queued_change() {
         .await;
     assert!(status.is_success(), "{status} {body}");
     for statement in [
-        "delete from sharepoint_ops where node_id = $1",
+        "delete from source_ops where node_id = $1",
         "delete from source_writes where node_id = $1",
         "insert into source_writes select * from saved_writes where node_id = $1",
         "update source_writes set state = 'failed', error = 'in the bin' where node_id = $1",

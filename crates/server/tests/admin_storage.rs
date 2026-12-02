@@ -255,7 +255,7 @@ async fn a_library_lists_its_waiting_changes_failed_first() {
         ("failed", Some("The site refused it."), 10),
     ] {
         sqlx::query(
-            "insert into sharepoint_ops (library_id, node_id, kind, name, by_user, state, error, attempts, made_at) \
+            "insert into source_ops (library_id, node_id, kind, name, by_user, state, error, attempts, made_at) \
              values ($1, $1, 'rename', 'New name', $2, $3, $4, 2, now() - make_interval(secs => $5))",
         )
         .bind(library.0)

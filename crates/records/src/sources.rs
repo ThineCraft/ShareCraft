@@ -1045,6 +1045,11 @@ impl Db {
         if !poll_ok(s.poll_seconds) {
             return Err(AccessError::InvalidSetting);
         }
+        // A GitHub library is connected read-only; only a switch makes it read and write (the
+        // table allows it since migration 0037, for GitHub write-back).
+        if s.kind == SourceKind::Github && s.mode == SourceMode::ReadWrite {
+            return Err(AccessError::InvalidSetting);
+        }
         let share_location = match s.kind {
             SourceKind::Github | SourceKind::S3 | SourceKind::SharePoint => None,
             SourceKind::Share => Some(
@@ -2701,7 +2706,7 @@ async fn disconnect_in(
     let pending: i64 = sqlx::query_scalar(
         "select (select count(*) from source_writes where library_id = $1) \
                   + (select count(*) from source_multipart where library_id = $1) \
-                  + (select count(*) from sharepoint_ops where library_id = $1)",
+                  + (select count(*) from source_ops where library_id = $1)",
     )
     .bind(library.0)
     .fetch_one(&mut *conn)

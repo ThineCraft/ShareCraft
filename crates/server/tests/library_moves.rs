@@ -820,7 +820,7 @@ async fn a_sharepoint_delete_that_cannot_be_queued_fails_the_move_and_keeps_the_
         "create function refuse_sharepoint_delete() returns trigger language plpgsql as $$ \
          begin if new.kind = 'delete' then raise exception 'queue refused'; end if; \
          return new; end $$; \
-         create trigger refuse_sharepoint_delete before insert on sharepoint_ops \
+         create trigger refuse_sharepoint_delete before insert on source_ops \
          for each row execute function refuse_sharepoint_delete();",
     )
     .await;
@@ -845,7 +845,7 @@ async fn a_sharepoint_delete_that_cannot_be_queued_fails_the_move_and_keeps_the_
 
     // Once the queue takes it, the move goes through.
     env.sql(
-        "drop trigger refuse_sharepoint_delete on sharepoint_ops; \
+        "drop trigger refuse_sharepoint_delete on source_ops; \
          drop function refuse_sharepoint_delete();",
     )
     .await;

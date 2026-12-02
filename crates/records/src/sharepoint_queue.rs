@@ -3,8 +3,8 @@
 //! it holds.
 //!
 //! **One order.** A content change is a row of `source_writes` with a `seq`; a structure change
-//! (a new folder, a rename or move, a delete) is a row of `sharepoint_ops`. Both take their
-//! `seq` from one sequence, `sharepoint_queue_seq`, so the worker sends them in the order they
+//! (a new folder, a rename or move, a delete) is a row of `source_ops`. Both take their
+//! `seq` from one sequence, `source_queue_seq`, so the worker sends them in the order they
 //! were made. Each stage of a file takes a new `seq` (see [`Db::stage_write`]): the latest bytes
 //! go after every structure change made before them. S3 rows have no `seq` and are never part
 //! of this queue.
@@ -13,7 +13,7 @@
 //! reason, since when, and when the library was last probed. Nothing in the queue expires.
 //!
 //! **Keeping.** A version row with bytes, and the current bytes of every file, of a
-//! read-and-write library are *kept*: the view `sharepoint_kept` names them, and the cache
+//! read-and-write library are *kept*: the view `source_kept` names them, and the cache
 //! neither evicts nor counts them. Every held blob is also pinned in `source_cache`; a switch
 //! to read-only or a disconnect makes them ordinary cache again at once.
 
@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::blobs::{pin_row, upsert_blob};
 use crate::graph_sources::refused;
 use crate::source_writes::{COLUMNS, PendingWrite, column, cut, decode, write_from_row};
-use crate::sources::{SourceItem, new_external_revision};
+use crate::sources::{SourceItem, SourceKind, new_external_revision};
 use crate::{AccessError, Db, DbError};
 
 /// Why a SharePoint library cannot be written to for now.
@@ -51,6 +51,13 @@ pub enum AwayReason {
     MinorVersions,
     /// The library has columns that must be filled in.
     RequiredColumns,
+    /// The store is full (a file share's disk or quota).
+    Full,
+    /// The store's place is gone: a file share's connected folder, a GitHub branch or
+    /// repository.
+    Gone,
+    /// A rule of the store refuses ShareCraft's changes (a protected GitHub branch).
+    Protected,
 }
 
 impl AwayReason {
@@ -66,6 +73,9 @@ impl AwayReason {
             AwayReason::Approval => "approval",
             AwayReason::MinorVersions => "minor_versions",
             AwayReason::RequiredColumns => "required_columns",
+            AwayReason::Full => "full",
+            AwayReason::Gone => "gone",
+            AwayReason::Protected => "protected",
         }
     }
 
@@ -81,6 +91,9 @@ impl AwayReason {
             "approval" => Some(AwayReason::Approval),
             "minor_versions" => Some(AwayReason::MinorVersions),
             "required_columns" => Some(AwayReason::RequiredColumns),
+            "full" => Some(AwayReason::Full),
+            "gone" => Some(AwayReason::Gone),
+            "protected" => Some(AwayReason::Protected),
             _ => None,
         }
     }
@@ -95,6 +108,8 @@ pub struct Away {
     pub reason: AwayReason,
     /// When it was last probed since it went away.
     pub checked_at: Option<OffsetDateTime>,
+    /// The store's own "not before" time (GitHub's retry time), if it gave one.
+    pub until: Option<OffsetDateTime>,
 }
 
 /// What a structure change does.
@@ -106,6 +121,10 @@ pub enum OpKind {
     Rename,
     /// Deletes an item.
     Delete,
+    /// Restores an item from the bin (a file share sends it; SharePoint never queues it).
+    Restore,
+    /// Purges a binned item for good (a file share sends it; SharePoint never queues it).
+    Purge,
 }
 
 impl OpKind {
@@ -116,6 +135,8 @@ impl OpKind {
             OpKind::Folder => "folder",
             OpKind::Rename => "rename",
             OpKind::Delete => "delete",
+            OpKind::Restore => "restore",
+            OpKind::Purge => "purge",
         }
     }
 
@@ -126,6 +147,8 @@ impl OpKind {
             "folder" => Some(OpKind::Folder),
             "rename" => Some(OpKind::Rename),
             "delete" => Some(OpKind::Delete),
+            "restore" => Some(OpKind::Restore),
+            "purge" => Some(OpKind::Purge),
             _ => None,
         }
     }
@@ -189,7 +212,7 @@ impl EntryState {
 pub enum Queued {
     /// A content change: a row of `source_writes`.
     Content(PendingWrite),
-    /// A structure change: a row of `sharepoint_ops`.
+    /// A structure change: a row of `source_ops`.
     Op {
         kind: OpKind,
         name: Option<String>,
@@ -273,15 +296,15 @@ impl VersionReason {
     }
 }
 
-/// A version of a SharePoint file that ShareCraft knows of.
+/// A version of a file in a queued library that ShareCraft knows of.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SharePointVersion {
+pub struct SourceVersion {
     pub id: Uuid,
     pub library: NodeId,
     pub node: NodeId,
     /// ShareCraft's own 40-hex name for it, for `?revision=`.
     pub revision: String,
-    /// SharePoint's id for it, if it has one.
+    /// The store's id for it, if it has one (SharePoint's version id, a GitHub commit).
     pub graph_version: Option<String>,
     pub label: Option<String>,
     pub size: u64,
@@ -294,6 +317,9 @@ pub struct SharePointVersion {
     pub covered: bool,
     pub recorded_at: OffsetDateTime,
 }
+
+/// The name this record had while only SharePoint had versions.
+pub type SharePointVersion = SourceVersion;
 
 /// A version to record; see [`Db::record_version`].
 #[derive(Clone, Copy, Debug)]
@@ -325,6 +351,9 @@ pub struct Holding {
     /// The bytes of held versions that are not also a file's current bytes.
     pub version_bytes: u64,
 }
+
+/// The kinds of library whose changes wait in this queue when read and write.
+const QUEUED_KINDS: [&str; 3] = ["sharepoint", "share", "github"];
 
 const OP_COLUMNS: &str = "seq, library_id, node_id, kind, name, parent_id, old_name, \
     old_parent_id, base_tag, by_user, state, error, attempts, next_try_at, made_at";
@@ -361,11 +390,11 @@ fn entry_from_op_row(row: &PgRow) -> Result<QueueEntry, sqlx::Error> {
     })
 }
 
-fn version_from_row(row: &PgRow) -> Result<SharePointVersion, sqlx::Error> {
+fn version_from_row(row: &PgRow) -> Result<SourceVersion, sqlx::Error> {
     let size: i64 = row.try_get("size")?;
     let sha256: Option<String> = row.try_get("sha256")?;
     let reason: String = row.try_get("reason")?;
-    Ok(SharePointVersion {
+    Ok(SourceVersion {
         id: row.try_get("id")?,
         library: NodeId(row.try_get("library_id")?),
         node: NodeId(row.try_get("node_id")?),
@@ -398,15 +427,15 @@ async fn insert_version(
         pin_row(conn, blob, v.now).await?;
     }
     sqlx::query_scalar(
-        "insert into sharepoint_versions \
+        "insert into source_versions \
              (id, library_id, node_id, revision, graph_version, label, size, modified_ns, \
               modified_by, by_user, sha256, reason, covered, recorded_at) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
          on conflict (node_id, graph_version) do update set \
              label = excluded.label, size = excluded.size, \
              modified_ns = excluded.modified_ns, modified_by = excluded.modified_by, \
-             sha256 = coalesce(excluded.sha256, sharepoint_versions.sha256), \
-             covered = sharepoint_versions.covered or excluded.covered \
+             sha256 = coalesce(excluded.sha256, source_versions.sha256), \
+             covered = source_versions.covered or excluded.covered \
          returning revision",
     )
     .bind(Uuid::new_v4())
@@ -431,7 +460,7 @@ async fn insert_version(
 async fn pin_recorded(conn: &mut PgConnection, revisions: &[String]) -> Result<(), sqlx::Error> {
     sqlx::query(
         "insert into source_cache (sha256, size, last_used_at) \
-         select b.sha256, b.size, now() from sharepoint_versions v \
+         select b.sha256, b.size, now() from source_versions v \
          join blobs b on b.sha256 = v.sha256 \
          where v.revision = any($1) \
          on conflict (sha256) do nothing",
@@ -460,7 +489,7 @@ pub(crate) async fn retag_own_echo(
         "update source_items i set blob_sha = $2 \
          where i.node_id = $1 and i.blob_sha is distinct from $2 \
            and i.content_sha256 is not null \
-           and exists (select 1 from sharepoint_versions v \
+           and exists (select 1 from source_versions v \
                        where v.node_id = i.node_id and v.reason = 'sent' \
                          and v.sha256 = i.content_sha256 and v.size = $3 \
                          and v.modified_ns = $4)",
@@ -491,7 +520,7 @@ pub(crate) async fn record_replaced(
              where i.node_id = $1 and i.blob_sha = $2 and i.content_sha256 is not null \
                and s.kind = 'sharepoint' and s.mode = 'read_write' \
              for update of i) \
-         insert into sharepoint_versions \
+         insert into source_versions \
              (id, library_id, node_id, revision, size, modified_ns, sha256, reason, covered, \
               recorded_at) \
          select $3, o.library_id, o.node_id, $4, o.size, \
@@ -541,7 +570,7 @@ pub(crate) async fn record_replaced_by_items(
     let nodes: Vec<Uuid> = items.iter().map(|i| i.node.0).collect();
     let remotes: Vec<Option<&str>> = items.iter().map(|i| i.remote_id.as_deref()).collect();
     let inserted = sqlx::query(
-        "insert into sharepoint_versions \
+        "insert into source_versions \
              (id, library_id, node_id, revision, size, modified_ns, sha256, reason, covered, \
               recorded_at) \
          select distinct on (i.node_id) t.id, i.library_id, i.node_id, t.revision, i.size, \
@@ -621,11 +650,10 @@ async fn require_writable_with(
             .bind(library.0)
             .fetch_optional(&mut *conn)
             .await?;
-    if source
-        .as_ref()
-        .map(|(mode, kind)| (mode.as_str(), kind.as_str()))
-        != Some(("read_write", "sharepoint"))
-    {
+    let queued = source.as_ref().is_some_and(|(mode, kind)| {
+        mode == "read_write" && QUEUED_KINDS.contains(&kind.as_str())
+    });
+    if !queued {
         return Err(AccessError::LibraryReadOnly);
     }
     Ok(())
@@ -634,7 +662,7 @@ async fn require_writable_with(
 /// Inserts the structure change `op` after everything already queued; answers its `seq`.
 async fn insert_op_with(conn: &mut PgConnection, op: &NewOp<'_>) -> Result<i64, AccessError> {
     sqlx::query_scalar(
-        "insert into sharepoint_ops \
+        "insert into source_ops \
              (library_id, node_id, kind, name, parent_id, old_name, old_parent_id, \
               base_tag, by_user, made_at) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning seq",
@@ -680,7 +708,7 @@ async fn drop_entries_with(conn: &mut PgConnection, seqs: &[i64]) -> Result<u64,
             .execute(&mut *conn)
             .await?;
     }
-    let ops = sqlx::query("delete from sharepoint_ops where seq = any($1)")
+    let ops = sqlx::query("delete from source_ops where seq = any($1)")
         .bind(seqs)
         .execute(&mut *conn)
         .await?
@@ -692,6 +720,12 @@ impl Db {
     /// Every entry of `library`'s queue, content and structure changes, in the order they were
     /// made.
     pub async fn sharepoint_queue(&self, library: NodeId) -> Result<Vec<QueueEntry>, DbError> {
+        self.write_queue(library).await
+    }
+
+    /// Every entry of `library`'s queue, content and structure changes, in the order they were
+    /// made, whatever store the library is connected to.
+    pub async fn write_queue(&self, library: NodeId) -> Result<Vec<QueueEntry>, DbError> {
         let writes = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {COLUMNS} from source_writes where library_id = $1 and seq is not null"
         )))
@@ -699,7 +733,7 @@ impl Db {
         .fetch_all(self.pool())
         .await?;
         let ops = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {OP_COLUMNS} from sharepoint_ops where library_id = $1"
+            "select {OP_COLUMNS} from source_ops where library_id = $1"
         )))
         .bind(library.0)
         .fetch_all(self.pool())
@@ -783,7 +817,7 @@ impl Db {
                 next_try_at,
             } => {
                 sqlx::query(
-                    "insert into sharepoint_ops \
+                    "insert into source_ops \
                          (seq, library_id, node_id, kind, name, parent_id, old_name, \
                           old_parent_id, base_tag, by_user, state, error, attempts, next_try_at, \
                           made_at) \
@@ -819,7 +853,7 @@ impl Db {
     pub async fn entry_queued(&self, seq: i64) -> Result<bool, DbError> {
         let queued: bool = sqlx::query_scalar(
             "select exists (select 1 from source_writes where seq = $1) \
-                 or exists (select 1 from sharepoint_ops where seq = $1)",
+                 or exists (select 1 from source_ops where seq = $1)",
         )
         .bind(seq)
         .fetch_one(self.pool())
@@ -830,7 +864,7 @@ impl Db {
     /// Removes the structure change at `seq`: it was sent. Whether there was one. (A content
     /// entry is finished by [`Db::finish_write`].)
     pub async fn finish_op(&self, seq: i64) -> Result<bool, DbError> {
-        let done = sqlx::query("delete from sharepoint_ops where seq = $1")
+        let done = sqlx::query("delete from source_ops where seq = $1")
             .bind(seq)
             .execute(self.pool())
             .await?;
@@ -843,7 +877,7 @@ impl Db {
     pub async fn fail_entry(&self, seq: i64, why: &str) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
         sqlx::query(
-            "update sharepoint_ops set state = 'failed', error = $2, attempts = attempts + 1, \
+            "update source_ops set state = 'failed', error = $2, attempts = attempts + 1, \
                  next_try_at = null \
              where seq = $1",
         )
@@ -875,7 +909,7 @@ impl Db {
     ) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
         sqlx::query(
-            "update sharepoint_ops set state = 'waiting', error = $2, next_try_at = $3 \
+            "update source_ops set state = 'waiting', error = $2, next_try_at = $3 \
              where seq = $1",
         )
         .bind(seq)
@@ -921,7 +955,7 @@ impl Db {
         node: NodeId,
     ) -> Result<Vec<(EntryState, Option<String>)>, DbError> {
         let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            "select state, error from sharepoint_ops where node_id = $1 order by seq",
+            "select state, error from source_ops where node_id = $1 order by seq",
         )
         .bind(node.0)
         .fetch_all(self.pool())
@@ -947,7 +981,7 @@ impl Db {
     ) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         let ops = sqlx::query(
-            "update sharepoint_ops set state = 'ready', next_try_at = $3, attempts = 0 \
+            "update source_ops set state = 'ready', next_try_at = $3, attempts = 0 \
              where library_id = $1 and node_id = $2",
         )
         .bind(library.0)
@@ -989,7 +1023,7 @@ impl Db {
                     count(*) filter (where state = 'failed') \
              from (select state from source_writes where library_id = $1 and seq is not null \
                    union all \
-                   select state from sharepoint_ops where library_id = $1) q",
+                   select state from source_ops where library_id = $1) q",
         )
         .bind(library.0)
         .fetch_one(self.pool())
@@ -1000,21 +1034,28 @@ impl Db {
     /// The nodes `library`'s queue is about: every node with an entry, the folders whose
     /// create is still queued, and the SharePoint ids of the items whose delete is queued.
     pub async fn sharepoint_queued_nodes(&self, library: NodeId) -> Result<QueuedNodes, DbError> {
+        self.queued_nodes(library).await
+    }
+
+    /// The nodes `library`'s queue is about, whatever store it is connected to: every node with
+    /// an entry, the folders whose create is still queued, and the store's names (`remote_id`)
+    /// of the items whose delete is queued.
+    pub async fn queued_nodes(&self, library: NodeId) -> Result<QueuedNodes, DbError> {
         let nodes: Vec<Uuid> = sqlx::query_scalar(
             "select node_id from source_writes where library_id = $1 and seq is not null \
-             union select node_id from sharepoint_ops where library_id = $1",
+             union select node_id from source_ops where library_id = $1",
         )
         .bind(library.0)
         .fetch_all(self.pool())
         .await?;
         let new_folders: Vec<Uuid> = sqlx::query_scalar(
-            "select node_id from sharepoint_ops where library_id = $1 and kind = 'folder'",
+            "select node_id from source_ops where library_id = $1 and kind = 'folder'",
         )
         .bind(library.0)
         .fetch_all(self.pool())
         .await?;
         let deleted: Vec<String> = sqlx::query_scalar(
-            "select i.remote_id from sharepoint_ops o \
+            "select i.remote_id from source_ops o \
              join source_items i on i.node_id = o.node_id and i.library_id = o.library_id \
              where o.library_id = $1 and o.kind = 'delete' and i.remote_id is not null",
         )
@@ -1043,7 +1084,7 @@ impl Db {
             .bind(remote_id)
             .execute(&mut *tx)
             .await?;
-        let done = sqlx::query("delete from sharepoint_ops where seq = $1")
+        let done = sqlx::query("delete from source_ops where seq = $1")
             .bind(seq)
             .execute(&mut *tx)
             .await?;
@@ -1059,7 +1100,7 @@ impl Db {
             "delete from source_items i where i.node_id = $1 \
                and exists (select 1 from nodes n where n.id = i.node_id \
                            and n.purged_at is not null) \
-               and not exists (select 1 from sharepoint_ops o where o.node_id = i.node_id)",
+               and not exists (select 1 from source_ops o where o.node_id = i.node_id)",
         )
         .bind(node.0)
         .execute(self.pool())
@@ -1070,7 +1111,7 @@ impl Db {
     /// Holds the structure change at `seq` back until `until`, as it is (still ready, so the
     /// structure changes after it keep waiting for it), with no attempt counted.
     pub async fn defer_op(&self, seq: i64, until: OffsetDateTime) -> Result<(), DbError> {
-        sqlx::query("update sharepoint_ops set next_try_at = $2 where seq = $1")
+        sqlx::query("update source_ops set next_try_at = $2 where seq = $1")
             .bind(seq)
             .bind(until)
             .execute(self.pool())
@@ -1113,42 +1154,60 @@ impl Db {
 
     /// Takes `library` away for `reason`. Whether it went away just now: from `ok` it does,
     /// starting a spell at `now`; one that is away already keeps its start and takes the new
-    /// reason (`false`). A library that is not a SharePoint library open for writing, or whose
-    /// writes are blocked, changes nothing (`false`).
+    /// reason (`false`). A library that is not a queued library (SharePoint, file share,
+    /// GitHub) open for writing, or whose writes are blocked, changes nothing (`false`).
     pub async fn set_away(
         &self,
         library: NodeId,
         reason: AwayReason,
         now: OffsetDateTime,
     ) -> Result<bool, DbError> {
+        self.set_away_until(library, reason, now, None).await
+    }
+
+    /// Takes `library` away for `reason`, as [`Db::set_away`] does, and records `until`, the
+    /// store's own "not before" time (GitHub's retry time), or clears it when `None`.
+    pub async fn set_away_until(
+        &self,
+        library: NodeId,
+        reason: AwayReason,
+        now: OffsetDateTime,
+        until: Option<OffsetDateTime>,
+    ) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         let state: Option<String> = sqlx::query_scalar(
             "select write_state from library_sources \
-             where library_id = $1 and kind = 'sharepoint' and mode = 'read_write' for update",
+             where library_id = $1 and kind = any($2) and mode = 'read_write' for update",
         )
         .bind(library.0)
+        .bind(&QUEUED_KINDS[..])
         .fetch_optional(&mut *tx)
         .await?;
         let newly = match state.as_deref() {
             Some("ok") => {
                 sqlx::query(
                     "update library_sources set write_state = 'away', away_since = $3, \
-                         away_reason = $2, away_checked_at = null \
+                         away_reason = $2, away_checked_at = null, away_until = $4 \
                      where library_id = $1",
                 )
                 .bind(library.0)
                 .bind(reason.as_str())
                 .bind(now)
+                .bind(until)
                 .execute(&mut *tx)
                 .await?;
                 true
             }
             Some("away") => {
-                sqlx::query("update library_sources set away_reason = $2 where library_id = $1")
-                    .bind(library.0)
-                    .bind(reason.as_str())
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "update library_sources set away_reason = $2, away_until = $3 \
+                     where library_id = $1",
+                )
+                .bind(library.0)
+                .bind(reason.as_str())
+                .bind(until)
+                .execute(&mut *tx)
+                .await?;
                 false
             }
             _ => false,
@@ -1161,7 +1220,7 @@ impl Db {
     pub async fn clear_away(&self, library: NodeId) -> Result<bool, DbError> {
         let done = sqlx::query(
             "update library_sources set write_state = 'ok', away_since = null, \
-                 away_reason = null, away_checked_at = null \
+                 away_reason = null, away_checked_at = null, away_until = null \
              where library_id = $1 and write_state = 'away'",
         )
         .bind(library.0)
@@ -1176,20 +1235,22 @@ impl Db {
             Option<OffsetDateTime>,
             Option<String>,
             Option<OffsetDateTime>,
+            Option<OffsetDateTime>,
         )> = sqlx::query_as(
-            "select away_since, away_reason, away_checked_at from library_sources \
+            "select away_since, away_reason, away_checked_at, away_until from library_sources \
                  where library_id = $1 and write_state = 'away'",
         )
         .bind(library.0)
         .fetch_optional(self.pool())
         .await?;
-        row.map(|(since, reason, checked_at)| {
+        row.map(|(since, reason, checked_at, until)| {
             let reason = reason.ok_or_else(|| DbError::new("an away library has no reason"))?;
             Ok(Away {
                 since: since.ok_or_else(|| DbError::new("an away library has no start"))?,
                 reason: AwayReason::parse(&reason)
                     .ok_or_else(|| DbError::new(format!("unknown away reason {reason:?}")))?,
                 checked_at,
+                until,
             })
         })
         .transpose()
@@ -1234,7 +1295,7 @@ impl Db {
         let ids: Vec<&str> = listed.iter().filter_map(|v| v.graph_version).collect();
         let mut tx = self.pool().begin().await?;
         sqlx::query(
-            "delete from sharepoint_versions \
+            "delete from source_versions \
              where node_id = $1 and reason = 'listed' and sha256 is null \
                and (graph_version is null or graph_version <> all($2))",
         )
@@ -1251,9 +1312,9 @@ impl Db {
 
     /// The versions of `node`, newest first (by SharePoint's modification time, then by when
     /// they were recorded).
-    pub async fn versions_of(&self, node: NodeId) -> Result<Vec<SharePointVersion>, DbError> {
+    pub async fn versions_of(&self, node: NodeId) -> Result<Vec<SourceVersion>, DbError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {VERSION_COLUMNS} from sharepoint_versions where node_id = $1 \
+            "select {VERSION_COLUMNS} from source_versions where node_id = $1 \
              order by modified_ns desc nulls last, recorded_at desc, id"
         )))
         .bind(node.0)
@@ -1270,9 +1331,9 @@ impl Db {
         &self,
         node: NodeId,
         revision: &str,
-    ) -> Result<Option<SharePointVersion>, DbError> {
+    ) -> Result<Option<SourceVersion>, DbError> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {VERSION_COLUMNS} from sharepoint_versions \
+            "select {VERSION_COLUMNS} from source_versions \
              where node_id = $1 and revision = $2"
         )))
         .bind(node.0)
@@ -1295,7 +1356,7 @@ impl Db {
         upsert_blob(&mut tx, blob).await?;
         pin_row(&mut tx, blob, now).await?;
         sqlx::query(
-            "update sharepoint_versions set sha256 = $2, \
+            "update source_versions set sha256 = $2, \
                  reason = case when reason = 'listed' then 'opened' else reason end \
              where id = $1",
         )
@@ -1311,7 +1372,7 @@ impl Db {
     /// cache, as ordinary cache once nothing keeps them.
     pub async fn drop_versions(&self, nodes: &[NodeId]) -> Result<u64, DbError> {
         let ids: Vec<Uuid> = nodes.iter().map(|n| n.0).collect();
-        let done = sqlx::query("delete from sharepoint_versions where node_id = any($1)")
+        let done = sqlx::query("delete from source_versions where node_id = any($1)")
             .bind(&ids)
             .execute(self.pool())
             .await?;
@@ -1352,7 +1413,7 @@ impl Db {
         .await?;
         let version_bytes: i64 = sqlx::query_scalar(
             "select coalesce(sum(b.size), 0)::bigint \
-             from (select distinct v.sha256 from sharepoint_versions v \
+             from (select distinct v.sha256 from source_versions v \
                    where v.library_id = $1 and v.sha256 is not null \
                      and not exists (select 1 from source_items i \
                                      where i.library_id = $1 and i.content_sha256 = v.sha256)) d \
@@ -1392,6 +1453,41 @@ impl Db {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "select s.library_id from library_sources s join nodes n on n.id = s.library_id \
              where s.kind = 'sharepoint' and s.mode = 'read_write' and n.deleted_at is null \
+             order by s.library_id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(ids.into_iter().map(NodeId).collect())
+    }
+
+    /// The live libraries connected read and write whose changes wait in the queue
+    /// (SharePoint, file share, GitHub), by id, each with its kind.
+    pub async fn read_write_queued_libraries(&self) -> Result<Vec<(NodeId, SourceKind)>, DbError> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "select s.library_id, s.kind from library_sources s \
+             join nodes n on n.id = s.library_id \
+             where s.kind = any($1) and s.mode = 'read_write' and n.deleted_at is null \
+             order by s.library_id",
+        )
+        .bind(&QUEUED_KINDS[..])
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter()
+            .map(|(id, kind)| {
+                let kind = SourceKind::parse(&kind)
+                    .ok_or_else(|| DbError::new(format!("unknown source kind {kind:?}")))?;
+                Ok((NodeId(id), kind))
+            })
+            .collect()
+    }
+
+    /// The live libraries connected read and write that hold every file on this server
+    /// (SharePoint, file share), by id.
+    pub async fn read_write_held_libraries(&self) -> Result<Vec<NodeId>, DbError> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "select s.library_id from library_sources s join nodes n on n.id = s.library_id \
+             where s.kind in ('sharepoint', 'share') and s.mode = 'read_write' \
+               and n.deleted_at is null \
              order by s.library_id",
         )
         .fetch_all(self.pool())

@@ -519,7 +519,7 @@ async fn after_purge(
         .await?;
     // The versions a read-and-write SharePoint library kept of it go: nothing is kept for a
     // purged item (its bytes become ordinary cache).
-    sqlx::query("delete from sharepoint_versions where node_id = any($1)")
+    sqlx::query("delete from source_versions where node_id = any($1)")
         .bind(&ids)
         .execute(&mut *conn)
         .await?;
@@ -530,14 +530,14 @@ async fn after_purge(
     // item in SharePoint; the queue worker forgets the row once the change is sent.
     sqlx::query(
         "update source_items set content_sha256 = null where node_id = any($1) \
-           and node_id in (select node_id from sharepoint_ops)",
+           and node_id in (select node_id from source_ops)",
     )
     .bind(&ids)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
         "delete from source_items where node_id = any($1) \
-           and node_id not in (select node_id from sharepoint_ops)",
+           and node_id not in (select node_id from source_ops)",
     )
     .bind(&ids)
     .execute(&mut *conn)

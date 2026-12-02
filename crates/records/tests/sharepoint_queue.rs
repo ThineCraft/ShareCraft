@@ -425,12 +425,14 @@ async fn sharepoint_can_be_read_write_and_s3_rules_stand() {
         })
         .await
         .unwrap();
+    // Since migration 0037 a GitHub library may be read and write in the records (the server
+    // keeps it read-only until GitHub write-back is built).
     assert_eq!(
         f.test
             .db
             .set_source_mode(github, SourceMode::ReadWrite)
             .await,
-        Err(AccessError::InvalidSetting)
+        Ok(true)
     );
 
     // S3 stays as it was: read and write, blocked and unblocked, never away through the queue.

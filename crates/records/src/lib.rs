@@ -12,6 +12,7 @@ mod db;
 mod documents;
 mod events;
 mod explorer;
+mod github_writes;
 mod graph_setup_commands;
 mod graph_signin_callbacks;
 mod graph_signins;
@@ -32,6 +33,7 @@ mod scans;
 mod scopes;
 mod settings;
 mod share_paths;
+mod share_writes;
 mod sharepoint_queue;
 mod sites;
 mod source_writes;
@@ -61,6 +63,8 @@ pub use explorer::{
     AssignmentView, Break, ExplorerFilter, PrincipalView, RestorePreview, UserRef, breaks_csv,
     is_explorer_cursor,
 };
+#[allow(unused_imports)]
+pub use github_writes::*;
 pub use graph_setup_commands::{CommandState, SetupClient, SetupCommand, UseOutcome};
 pub use graph_signin_callbacks::{Delivered, WaitingCallback};
 pub use graph_signins::{
@@ -116,9 +120,11 @@ pub use share_paths::{
     ShareSettings, approved_root, hidden_by_default, reserved_name, usable_here, usable_on,
     valid_root, windows_safe_name,
 };
+#[allow(unused_imports)]
+pub use share_writes::*;
 pub use sharepoint_queue::{
     Away, AwayReason, EntryState, Holding, NewOp, NewVersion, OpKind, QueueEntry, Queued,
-    QueuedNodes, SharePointVersion, VersionReason,
+    QueuedNodes, SharePointVersion, SourceVersion, VersionReason,
 };
 pub use sites::{
     AdminSite, DEFAULT_LANGUAGE, DEFAULT_TIME_ZONE, GLOBAL_NAVIGATION, NavScope, RegionalDefaults,

@@ -326,6 +326,8 @@ pub(crate) fn decide(entry: &Queued, seen: Option<&GraphItem>, show_restricted: 
         Queued::Op { kind, base_tag, .. } => match (kind, seen) {
             (OpKind::Folder, None) => Before::Recreate,
             (OpKind::Folder, Some(_)) => send,
+            // SharePoint never queues these; `send_op` fails one for a person.
+            (OpKind::Restore | OpKind::Purge, _) => send,
             (_, Some(_)) if hidden => Before::Hold(RESTRICTED.to_owned()),
             (OpKind::Rename, None) => Before::Drop(RENAME_DROPPED),
             (OpKind::Rename, Some(_)) | (OpKind::Delete, None) => send,
@@ -354,7 +356,10 @@ fn strict_of(reason: AwayReason) -> Option<StrictSetting> {
         AwayReason::Unreachable
         | AwayReason::Throttled
         | AwayReason::SignIn
-        | AwayReason::Forbidden => None,
+        | AwayReason::Forbidden
+        | AwayReason::Full
+        | AwayReason::Gone
+        | AwayReason::Protected => None,
     }
 }
 
@@ -1670,6 +1675,12 @@ async fn send_op(
             send_rename(state, conn, entry, name, parent, now).await
         }
         OpKind::Delete => send_delete(state, conn, entry, now).await,
+        // SharePoint never queues these (a restore queues new items, a purge nothing); one
+        // found here waits for a person rather than being guessed at.
+        OpKind::Restore | OpKind::Purge => {
+            fail(state, entry.seq, "SharePoint cannot take this change.").await;
+            Step::Acted
+        }
     }
 }
 

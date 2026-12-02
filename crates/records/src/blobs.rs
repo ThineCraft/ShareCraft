@@ -157,12 +157,12 @@ impl Db {
     }
 
     /// The total bytes pinned in the external-content cache, not counting the bytes a
-    /// read-and-write SharePoint library keeps (`sharepoint_kept`): they are never evicted, so
+    /// read-and-write SharePoint library keeps (`source_kept`): they are never evicted, so
     /// they do not count against the cache.
     pub async fn cached_bytes(&self) -> Result<u64, DbError> {
         let bytes: i64 = sqlx::query_scalar(
             "select coalesce(sum(c.size), 0)::bigint from source_cache c \
-             where not exists (select 1 from sharepoint_kept k where k.sha256 = c.sha256)",
+             where not exists (select 1 from source_kept k where k.sha256 = c.sha256)",
         )
         .fetch_one(self.pool())
         .await?;
@@ -175,7 +175,7 @@ impl Db {
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "select c.sha256, c.size from source_cache c \
              where not exists (select 1 from source_writes w where w.sha256 = c.sha256) \
-               and not exists (select 1 from sharepoint_kept k where k.sha256 = c.sha256) \
+               and not exists (select 1 from source_kept k where k.sha256 = c.sha256) \
              order by c.last_used_at, c.sha256 limit $1",
         )
         .bind(limit)
@@ -197,7 +197,7 @@ impl Db {
         let done = sqlx::query(
             "delete from source_cache where sha256 = $1 \
              and not exists (select 1 from source_writes w where w.sha256 = $1) \
-             and not exists (select 1 from sharepoint_kept k where k.sha256 = $1)",
+             and not exists (select 1 from source_kept k where k.sha256 = $1)",
         )
         .bind(hex(sha256))
         .execute(self.pool())
