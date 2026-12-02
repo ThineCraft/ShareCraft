@@ -205,8 +205,6 @@ const mayRename = (item) => structureOk() && itemActions(item).rename;
 const mayMove = (item) => structureOk() && itemActions(item).move;
 const mayRemove = (item) => structureOk() && itemActions(item).remove;
 
-// The details pane beside the table (a sheet on narrow screens): preview, facts and access of
-// the selected row, with the row actions. Only for the list; the grid of an image library has none.
 // The glyph behind "Update now" (D151): shown once an update has run half a second.
 const updating = createUpdatingIndicator({
   show: () => $('source-glyph').classList.add('on'),
@@ -219,6 +217,8 @@ const updating = createUpdatingIndicator({
   },
 });
 
+// The details pane beside the table (a sheet on narrow screens): preview, facts and access of
+// the selected row, with the row actions. Only for the list; the grid of an image library has none.
 const details = createDetails({
   pane: $('details-pane'),
   sheet: $('details-sheet'),

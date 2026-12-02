@@ -138,14 +138,15 @@ select{padding-right:var(--space-2)}
 .source-copy{display:flex;flex:1 1 340px;min-width:0;flex-direction:column;gap:2px;overflow-wrap:anywhere}
 .source-copy>span{color:var(--muted)}
 .source-banner[data-tone=attention] .source-copy>span{color:inherit}
-/* The update glyph (D151): rests behind "Update now", slides out to its left and turns while an update runs. */
-.source-sync-wrap{position:relative;isolation:isolate;display:inline-flex;flex:none;align-items:center}
-.update-glyph{position:absolute;z-index:-1;left:0;top:50%;flex:none;color:var(--accent-ink);opacity:0;pointer-events:none;transform:translate(0,-50%);transition:transform 250ms var(--ease),opacity 250ms var(--ease)}
+/* The update glyph (D151): rests behind "Update now", slides out to its left and turns while an update runs.
+   The wrap keeps room on its left equal to the glyph's travel, so the glyph never covers the banner's text. */
+.source-sync-wrap{position:relative;isolation:isolate;display:inline-flex;flex:none;align-items:center;padding-left:calc(1.25em + var(--space-2))}
+.update-glyph{position:absolute;z-index:-1;left:calc(1.25em + var(--space-2));top:50%;flex:none;color:var(--accent-ink);opacity:0;pointer-events:none;transform:translate(0,-50%);transition:transform 250ms var(--ease),opacity 250ms var(--ease)}
 .update-glyph.on{opacity:1;transform:translate(calc(-100% - var(--space-2)),-50%)}
 .update-glyph-turn{transform-box:fill-box;transform-origin:center}
 .update-glyph.on .update-glyph-turn{animation:update-turn 1s linear infinite}
 @keyframes update-turn{to{transform:rotate(360deg)}}
-@media (max-width:480px){.source-sync-wrap{display:flex;width:100%;padding-left:calc(1.25em + var(--space-2))}.update-glyph{left:calc(1.25em + var(--space-2))}.update-glyph.on{transform:translate(calc(-100% - var(--space-2)),-50%)}}
+@media (max-width:480px){.source-sync-wrap{display:flex;width:100%}}
 @media (prefers-reduced-motion:reduce){.update-glyph{transition:none}.update-glyph.on .update-glyph-turn{animation:none}}
 @media (forced-colors:active){.update-glyph{color:CanvasText}}
 .accepts details{margin-top:var(--space-1)}
