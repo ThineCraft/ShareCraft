@@ -1199,3 +1199,51 @@ async fn switching_to_read_only_narrows_the_seat_at_the_next_check() {
         .await;
     editor.close().await;
 }
+
+#[tokio::test]
+async fn a_folder_move_is_recorded_whole_or_not_at_all() {
+    let env = Env::new(&[
+        ("Reports/q1.txt", b"first"),
+        ("Reports/deep/q2.txt", b"second"),
+    ])
+    .await;
+    let folder = env.node(env.library, "Reports").await;
+    let q1 = env.node(folder, "q1.txt").await;
+    let deep = env.node(folder, "deep").await;
+    let q2 = env.node(deep, "q2.txt").await;
+    // Recording the new paths of what is below the folder fails until the trigger goes.
+    let pool = env.db().test_pool().clone();
+    sqlx::query(
+        "create function refuse_rebase() returns trigger language plpgsql as \
+         $$ begin raise exception 'refused for the test'; end $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger refuse_rebase before update on source_items for each row \
+         when (new.remote_id like 'Archive/%') execute function refuse_rebase()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    env.rename(folder, "Archive").await;
+    send_all(&env.state, later(31)).await;
+
+    assert!(env.fake.exists("Archive/deep/q2.txt"), "moved on the share");
+    assert_eq!(env.queued().await, 1, "not taken as sent");
+    assert_eq!(env.remote(folder).await.as_deref(), Some("Reports"));
+    assert_eq!(env.remote(q1).await.as_deref(), Some("Reports/q1.txt"));
+
+    sqlx::query("drop trigger refuse_rebase on source_items")
+        .execute(&pool)
+        .await
+        .unwrap();
+    send_all(&env.state, later(62)).await;
+
+    assert_eq!(env.queued().await, 0);
+    assert_eq!(env.remote(folder).await.as_deref(), Some("Archive"));
+    assert_eq!(env.remote(q1).await.as_deref(), Some("Archive/q1.txt"));
+    assert_eq!(env.remote(q2).await.as_deref(), Some("Archive/deep/q2.txt"));
+}

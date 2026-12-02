@@ -1001,7 +1001,7 @@ async fn send_rename(
     if let Err(ShareFault::Gone) = stat_of(conn, &remote).await {
         let to = join(&folder_path, &base);
         if stat_of(conn, &to).await.is_ok() {
-            return renamed(state, conn, seq, entry.node, &remote, &to).await;
+            return renamed(state, conn, seq, entry.node, &remote, &to, now).await;
         }
         event(
             state,
@@ -1020,7 +1020,7 @@ async fn send_rename(
                 if n > 1 {
                     renamed_by_sharepoint(state, conn.library, entry.node, entry.by, &sent).await;
                 }
-                return renamed(state, conn, seq, entry.node, &remote, &to).await;
+                return renamed(state, conn, seq, entry.node, &remote, &to, now).await;
             }
             Err(ShareFault::NameTaken) => {}
             Err(fault) => {
@@ -1040,19 +1040,26 @@ async fn renamed(
     node: NodeId,
     from: &str,
     to: &str,
+    now: OffsetDateTime,
 ) -> Step {
     let db = state.db();
     let Some(lock) = finish_lock(state, conn.library).await else {
         return Step::Untouched;
     };
-    if let Err(e) = db.set_remote_id(node, to).await {
-        eprintln!("sharecraft-server: cannot record a sent rename: {e}");
-        return Step::Untouched;
-    }
-    if let Err(e) = db.rebase_share_paths(conn.library, from, to).await {
-        eprintln!("sharecraft-server: cannot record where a moved folder's items are: {e}");
-    }
-    let step = finish(state, seq).await;
+    unlocked(seq);
+    // The item, everything below it and the entry in one transaction (F3): a failure records
+    // nothing, and the next try finds the move made and adopts it.
+    let step = match db
+        .finish_share_rename(seq, conn.library, node, from, to)
+        .await
+    {
+        Ok(_) => Step::Acted,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot record a sent rename: {e}");
+            defer_op(state, seq, now + time::Duration::seconds(HELD_SECONDS)).await;
+            Step::Untouched
+        }
+    };
     drop(lock);
     step
 }
@@ -1231,7 +1238,7 @@ async fn send_restore(
                 if let Err(e) = db.forget_held(entry.node).await {
                     eprintln!("sharecraft-server: cannot forget a held item: {e}");
                 }
-                return renamed(state, conn, seq, entry.node, &held.root, &to).await;
+                return renamed(state, conn, seq, entry.node, &held.root, &to, now).await;
             }
             Err(ShareFault::NameTaken) => {}
             Err(fault) => {

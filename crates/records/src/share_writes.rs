@@ -169,6 +169,45 @@ impl Db {
         Ok(revision)
     }
 
+    /// Records that the structure change at `seq` moved the item `node` of the share library
+    /// `library` from `from` to `to` on the share, in one transaction (F3): the item takes its
+    /// new path, every item below it follows, and the entry leaves the queue. Whether the entry
+    /// was still there. On a failure nothing is recorded, and the next try adopts the move.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn finish_share_rename(
+        &self,
+        seq: i64,
+        library: NodeId,
+        node: NodeId,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("update source_items set remote_id = $2 where node_id = $1")
+            .bind(node.0)
+            .bind(to)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "update source_items \
+                set remote_id = $3 || substr(remote_id, char_length($2) + 1) \
+              where library_id = $1 and left(remote_id, char_length($2) + 1) = $2 || '/'",
+        )
+        .bind(library.0)
+        .bind(from)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+        let done = sqlx::query("delete from source_ops where seq = $1")
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Records where on the share a covered version of a file is kept (D158).
     ///
     /// # Errors
