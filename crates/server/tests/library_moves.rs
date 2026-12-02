@@ -26,12 +26,13 @@ use collab_core::ids::NodeId;
 use common::fake_s3::FakeS3;
 use common::{TestServer, TestUser, spawn_server_config_without_workers};
 use fake_graph::{Config, FakeGraph};
-use records::{NewGraphState, NewSource, S3_ENDPOINTS, SourceKind, SourceMode};
+use records::{NewGraphState, NewPendingWrite, NewSource, S3_ENDPOINTS, SourceKind, SourceMode};
 use reqwest::{Method, StatusCode};
+use revisions::BlobRef;
 use serde_json::{Value, json};
 use server::AppState;
 use server::graph::GraphBases;
-use server::move_fence::hold_next_move_for_tests;
+use server::move_fence::{hold_next_delete_for_tests, hold_next_move_for_tests};
 use server::sharepoint_queue::send_due;
 use server::source_sync::sync_once;
 use server::source_write::write_due;
@@ -944,4 +945,174 @@ async fn a_folder_copy_failing_on_its_second_child_leaves_nothing_behind() {
     let top = id_of(&body);
     assert_eq!(env.names(top).await, ["a.txt", "b.txt"]);
     assert!(env.deleted(two).await);
+}
+
+/// Stages a save of `node` in `library` with `blob`, as an editor's save would; its revision.
+async fn stage(env: &Env, node: NodeId, library: NodeId, path: &str, blob: BlobRef) -> String {
+    env.db()
+        .stage_write(&NewPendingWrite {
+            node,
+            library,
+            path,
+            blob,
+            base_tag: None,
+            seen_revision: None,
+            by: env.admin.id,
+            flush: true,
+            now: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_sharepoint_save_staged_after_the_fence_keeps_the_original_and_its_save() {
+    let env = Env::new().await;
+    env.graph
+        .add_file(&env.drive, &env.root, "kept.txt", b"kept bytes")
+        .unwrap();
+    env.sync(env.sharepoint).await;
+    let kept = env.child(env.sharepoint, "kept.txt").await;
+    // Content held in the cache, to save with.
+    let (status, body) = env.blank(env.sharepoint, "Other.docx", "wordcraft").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let blob = env
+        .db()
+        .pending_write(id_of(&body))
+        .await
+        .unwrap()
+        .unwrap()
+        .blob;
+
+    // The marks were compared under the lock; a save comes in before the queue is replaced.
+    let (at, go) = hold_next_delete_for_tests(kept);
+    let moving = env.spawn_move(kept, env.ordinary);
+    reached(&at).await;
+    let revision = stage(&env, kept, env.sharepoint, "kept.txt", blob).await;
+    go.notify_one();
+    let refused = moving.await.unwrap();
+    assert_error(&refused, StatusCode::CONFLICT, "move_item_changed");
+    assert!(!env.deleted(kept).await, "the original is back");
+    let pending = env.db().pending_write(kept).await.unwrap().expect("kept");
+    assert_eq!(pending.revision, revision, "the save is kept");
+    assert!(
+        env.names(env.ordinary).await.is_empty(),
+        "the copy is taken back"
+    );
+}
+
+#[tokio::test]
+async fn a_rollback_keeps_a_copy_edited_where_it_went() {
+    let env = Env::new().await;
+    env.sync(env.sharepoint).await;
+    let draft = env.upload(env.ordinary, "draft.txt", b"draft words").await;
+
+    let (at, go) = hold_next_move_for_tests(draft);
+    let moving = env.spawn_move(draft, env.sharepoint);
+    reached(&at).await;
+    let copy = env.child(env.sharepoint, "draft.txt").await;
+    // The copy is saved again where it went, and the original changes, so its delete fails.
+    let blob = env
+        .db()
+        .pending_write(copy)
+        .await
+        .unwrap()
+        .expect("the copy's save waits")
+        .blob;
+    let revision = stage(&env, copy, env.sharepoint, "draft.txt", blob).await;
+    let (status, body) = env
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{}", draft.0),
+            Some(json!({ "name": "draft 2.txt" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    go.notify_one();
+    let refused = moving.await.unwrap();
+    assert_error(&refused, StatusCode::CONFLICT, "move_copy_kept");
+    assert_eq!(refused.1["reason"], "move_item_changed", "{}", refused.1);
+    assert!(
+        refused.1["message"]
+            .as_str()
+            .unwrap()
+            .contains("both are kept")
+    );
+    assert!(!env.deleted(draft).await, "the original is kept");
+    assert!(!env.deleted(copy).await, "the edited copy is kept");
+    let pending = env.db().pending_write(copy).await.unwrap().expect("kept");
+    assert_eq!(pending.revision, revision, "its edit is kept");
+    env.drain().await;
+    let id = env
+        .graph
+        .child(&env.drive, &env.root, "draft.txt")
+        .expect("the copy is sent");
+    assert!(env.graph.content(&env.drive, &id).is_some());
+}
+
+#[tokio::test]
+async fn a_copy_by_someone_who_may_add_but_not_delete_is_taken_back_when_it_fails() {
+    let env = Env::new().await;
+    env.sync(env.sharepoint).await;
+    let (status, body) = env
+        .call(
+            Method::POST,
+            "/api/roles",
+            Some(json!({ "name": "Adder", "perms": ["view", "add"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let adder_role = body["id"].as_str().unwrap().to_owned();
+    let adder = env.server.user("Adder").await;
+    for (node, role) in [
+        (env.ordinary, "viewer"),
+        (env.sharepoint, adder_role.as_str()),
+    ] {
+        let (status, body) = env
+            .call(
+                Method::PUT,
+                &format!("/api/nodes/{}/access", node.0),
+                Some(json!({ "email": adder.email, "role": role })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let two = env.folder(env.ordinary, "two").await;
+    env.upload(two, "a.txt", b"first child").await;
+    env.upload(two, "b.txt", b"second child").await;
+    env.sql(
+        "create function refuse_second_copy() returns trigger language plpgsql as $$ \
+         begin if new.path like '%b.txt' then raise exception 'refused'; end if; \
+         return new; end $$; \
+         create trigger refuse_second_copy before insert on source_writes \
+         for each row execute function refuse_second_copy();",
+    )
+    .await;
+
+    let (status, body) = call(
+        &env.server,
+        &adder,
+        Method::POST,
+        &format!("/api/nodes/{}/copy", two.0),
+        Some(json!({ "parent": env.sharepoint.0.to_string() })),
+    )
+    .await;
+    assert!(!status.is_success(), "{body}");
+    assert_ne!(body["error"], "forbidden", "{body}");
+    assert!(
+        env.names(env.sharepoint).await.is_empty(),
+        "nothing is left"
+    );
+    assert_eq!(env.queue_len().await, 0);
+    // Taken back as the server, for the one who copied.
+    let purged = env
+        .db()
+        .events_of_kind("node.purged")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.detail["rollback"] == true)
+        .expect("a rollback event");
+    assert_eq!(purged.detail["for"], adder.id.0.to_string());
+    assert_eq!(purged.detail["name"], "two");
 }

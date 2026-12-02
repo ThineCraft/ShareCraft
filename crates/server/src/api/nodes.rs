@@ -27,7 +27,7 @@ use super::groups::SiteRef;
 use super::{ApiError, JsonBody, parse_id, recheck_below, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
-use crate::move_fence::MoveFence;
+use crate::move_fence::{Made, MoveFence};
 use crate::room::AccessChange;
 use crate::source_write::{
     Place, Store, copy_across, copy_within, create_folder, delete_to_holding, rename_or_move,
@@ -283,7 +283,9 @@ async fn require_deletable(db: &Db, actor: &User, id: NodeId) -> Result<(), ApiE
 /// # Errors
 /// What the copy refuses or fails with: nothing is deleted then, and whatever the copy made is
 /// taken back (see [`crate::source_write::undo_copy`]). If the delete then fails or is refused,
-/// the copy is taken back and the delete's error is answered: the original stays where it was.
+/// the copy is taken back as it was made and the delete's error is answered: the original stays
+/// where it was. Whatever of the copy was changed meanwhile (or could not be removed) is kept,
+/// and the answer is then `409 move_copy_kept {reason}`, the delete's code as `reason`.
 pub(crate) async fn move_across(
     state: &AppState,
     actor: &User,
@@ -294,6 +296,11 @@ pub(crate) async fn move_across(
     require_deletable(state.db(), actor, id).await?;
     let fence = MoveFence::take(state, id).await?;
     let copied = copy_routed(state, actor, id, parent, name, true).await?;
+    // The copy as it was made: only that is taken back.
+    let made = match copied.node_id() {
+        Some(copy) => Made::record(state, copy).await.ok(),
+        None => None,
+    };
     crate::move_fence::pause_for_tests(id).await;
     if let Err(e) = delete_fenced(state, actor, id, Some(&fence)).await {
         eprintln!(
@@ -301,8 +308,12 @@ pub(crate) async fn move_across(
              copy is taken back: {}",
             e.code()
         );
-        if let Some(copy) = copied.node_id() {
-            crate::source_write::undo_copy(state, actor, copy).await;
+        let left = match &made {
+            Some(made) => crate::source_write::undo_copy(state, actor, made).await,
+            None => 1,
+        };
+        if left > 0 {
+            return Err(ApiError::MoveCopyKept(e.code()));
         }
         return Err(e);
     }
@@ -380,8 +391,10 @@ pub(crate) async fn delete_checked(
 }
 
 /// [`delete_checked`] for a move between libraries, with its `fence` judged just before
-/// anything is deleted: under the library's source lock for a bucket or a SharePoint library;
-/// for an ordinary item just before the tree is asked (`409 move_item_changed`).
+/// anything is deleted (under the library's source lock for a bucket or a SharePoint library)
+/// and again after the tree's delete under the rows a save locks, the delete taken back when
+/// anything changed (`409 move_item_changed`). An ordinary file saved after the tree's delete
+/// keeps that save with the deleted original in the bin (a save takes no lock to hold off).
 async fn delete_fenced(
     state: &AppState,
     actor: &User,
@@ -398,10 +411,23 @@ async fn delete_fenced(
             Ok(())
         }
         None => {
-            if let Some(fence) = fence {
-                fence.check(state).await?;
+            let Some(fence) = fence else {
+                return delete_one(state, actor, id).await;
+            };
+            fence.check(state).await?;
+            delete_one(state, actor, id).await?;
+            // A save recorded since the marks were taken is seen here, under the rows a save
+            // locks; the delete is then taken back.
+            if let Err(e) = fence.holds_after_delete(state, true).await {
+                if let Err(undo) = tree::apply(state, actor, TreeOp::Restore { id }).await {
+                    eprintln!(
+                        "sharecraft-server: a moved item that changed stays in the bin: {undo}"
+                    );
+                }
+                recheck_below(state, id).await;
+                return Err(e);
             }
-            delete_one(state, actor, id).await
+            Ok(())
         }
     }
 }

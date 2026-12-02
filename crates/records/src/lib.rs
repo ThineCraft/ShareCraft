@@ -117,8 +117,8 @@ pub use share_paths::{
     valid_root, windows_safe_name,
 };
 pub use sharepoint_queue::{
-    Away, AwayReason, EntryState, Holding, NewOp, NewVersion, OpKind, QueueEntry, Queued,
-    QueuedNodes, SharePointVersion, VersionReason,
+    Away, AwayReason, EntryState, FenceMark, Holding, NewOp, NewVersion, OpKind, QueueEntry,
+    Queued, QueuedNodes, SharePointVersion, VersionReason,
 };
 pub use sites::{
     AdminSite, DEFAULT_LANGUAGE, DEFAULT_TIME_ZONE, GLOBAL_NAVIGATION, NavScope, RegionalDefaults,
