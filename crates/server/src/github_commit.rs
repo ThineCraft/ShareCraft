@@ -410,6 +410,8 @@ pub(crate) struct Planned {
     pub uploads: Vec<Upload>,
     pub lines: Vec<String>,
     pub skipped_folders: Vec<NodeId>,
+    /// The entry of each new folder of the run.
+    pub folder_seqs: HashMap<NodeId, i64>,
 }
 
 fn parent_path(view: &View, parent: Option<NodeId>) -> String {
@@ -602,7 +604,8 @@ pub(crate) fn plan_steps(view: &mut View, steps: &[Step]) -> Planned {
         }
     }
     // A new folder is on the branch once a file below it is; until then its entry waits.
-    for (_, node) in new_folders {
+    for (seq, node) in new_folders {
+        planned.folder_seqs.insert(node, seq);
         let Some(item) = view.items.get(&node).cloned() else {
             continue;
         };

@@ -406,6 +406,53 @@ impl GithubClient {
             .collect()
     }
 
+    /// Every file and folder under the tree `tree_sha`, recursively, with its mode and id, for
+    /// building a commit on it; links and submodules are left out (a commit never touches them).
+    ///
+    /// # Errors
+    /// `Truncated` when GitHub cut the listing short, and as any request.
+    pub async fn tree_index(
+        &self,
+        r: &RepoRef,
+        tree_sha: &str,
+        token: Option<&Secret>,
+    ) -> Result<Vec<(String, GitMode, String)>, GithubError> {
+        #[derive(Deserialize)]
+        struct Row {
+            path: String,
+            mode: String,
+            sha: String,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            tree: Vec<Row>,
+            #[serde(default)]
+            truncated: bool,
+        }
+        let mut url = self.url(r, &["git", "trees", object_id(tree_sha)?])?;
+        url.query_pairs_mut().append_pair("recursive", "1");
+        let response = self
+            .get(url, token, HeaderMap::new(), Some(REQUEST_TIMEOUT))
+            .await?;
+        let answer: Answer = read_json(response).await?;
+        if answer.truncated {
+            return Err(GithubError::Truncated);
+        }
+        Ok(answer
+            .tree
+            .into_iter()
+            .filter_map(|row| {
+                let mode = match row.mode.as_str() {
+                    "100644" => GitMode::File,
+                    "100755" => GitMode::Executable,
+                    "040000" | "40000" => GitMode::Folder,
+                    _ => return None,
+                };
+                Some((row.path, mode, row.sha))
+            })
+            .collect())
+    }
+
     /// The bytes of the blob `sha`, at most `limit` of them:
     /// `GET /repos/{owner}/{repo}/git/blobs/{sha}`, raw.
     ///

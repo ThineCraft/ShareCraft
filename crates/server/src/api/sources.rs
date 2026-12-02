@@ -2010,6 +2010,21 @@ pub(crate) async fn sync_now(
             .map_err(|e| ApiError::unavailable(&e))?;
         state.writes().wake();
     }
+    // GitHub track: "Update now" sends a read-and-write library's waiting changes at once,
+    // without waiting for the quiet time; an away library is tried at once, though never
+    // before GitHub's own retry time.
+    if config.kind == SourceKind::Github && config.mode == records::SourceMode::ReadWrite {
+        crate::github_queue::update_now(library);
+        let every = time::Duration::seconds(
+            i64::try_from(source_write::REPROBE_EVERY.as_secs()).unwrap_or(300),
+        );
+        state
+            .db()
+            .note_away_checked(library, time::OffsetDateTime::now_utc() - every)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        state.writes().wake();
+    }
     if matches!(
         status.state,
         records::SourceState::NotConnected | records::SourceState::Failed

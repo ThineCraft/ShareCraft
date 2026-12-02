@@ -322,6 +322,22 @@ impl Db {
         Ok(rows.into_iter().map(|(n, s)| (NodeId(n), s)).collect())
     }
 
+    /// The branch of `library` is at `commit`, made by ShareCraft: the sync takes it as mirrored
+    /// (it asks GitHub afresh next time, with no entity tag).
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn github_sent(&self, library: NodeId, commit: &str) -> Result<(), DbError> {
+        sqlx::query(
+            "update library_sources set last_commit = $2, etag = null where library_id = $1",
+        )
+        .bind(library.0)
+        .bind(commit)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     /// Lets go of every held content of library's items: it is mirrored again.
     ///
     /// # Errors

@@ -1,6 +1,6 @@
-//! Write-back to GitHub (D170 to D190; plans/2026-12-02-github-writes-design.html). Owned by the
-//! GitHub track. Plan 0 leaves one test: until the track is built, a GitHub library stays
-//! read-only whatever its records say. Against the fake GitHub only.
+//! Write-back to GitHub (D170 to D190; plans/2026-12-02-github-writes-design.html): queued
+//! changes become one commit per person after a pause. Owned by the GitHub track. Against the
+//! fake GitHub only.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,86 +11,528 @@
 
 mod common;
 
-use common::{spawn_server_config_without_workers, start_fake_github};
-use records::{NewSource, SourceKind, SourceMode};
+use std::time::Duration;
+
+use collab_core::ids::NodeId;
+use common::fake_github::FakeGithub;
+use common::{TIMEOUT, TestServer, TestUser, spawn_server_config_without_workers, start_fake_github};
+use records::{NewGithubCommit, SourceMode};
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use server::AppState;
 use server::source_sync::sync_once;
+use server::write_queue::send_due;
 use time::OffsetDateTime;
 
-const SEAT: &str = "x-sharecraft-seat";
+const TOKEN: &str = "github_pat_planted_write_token_2";
 
-#[tokio::test]
-async fn a_read_write_github_library_is_read_only_until_built() {
-    let fake = start_fake_github("octo-org", "docs").await;
-    fake.commit("main", &[("readme.md", b"hello".to_vec())]);
-    let origin = fake.origin();
-    let server = spawn_server_config_without_workers(|c| c.github_api = origin).await;
-    let admin = server.admin("Ada Admin").await;
-    let state = server.app_state().await;
-    let db = server.records_db();
-    let library = common::Site::library(&server).await;
-    db.connect_source(&NewSource {
-        library,
-        kind: SourceKind::Github,
-        owner: "octo-org".to_owned(),
-        repo: "docs".to_owned(),
-        branch: "main".to_owned(),
-        folder: String::new(),
-        location: None,
-        mode: SourceMode::ReadOnly,
-        token: None,
-        poll_seconds: 300,
-        connected_by: admin.id,
-    })
-    .await
-    .unwrap();
-    sync_once(&state, library, OffsetDateTime::now_utc())
-        .await
-        .unwrap();
-    assert!(
-        db.set_source_mode(library, SourceMode::ReadWrite)
+struct Env {
+    server: TestServer,
+    fake: FakeGithub,
+    admin: TestUser,
+    state: AppState,
+    library: NodeId,
+}
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+impl Env {
+    /// A read-and-write library on `octo-org/docs` (`readme.md`, `notes/a.md`), with the short
+    /// test windows: quiet 300 ms, oldest 1 s, pace gap 10 ms.
+    async fn new() -> Env {
+        Env::with(|_| {}).await
+    }
+
+    async fn with(change: impl FnOnce(&mut server::config::Config)) -> Env {
+        let fake = start_fake_github("octo-org", "docs").await;
+        fake.commit(
+            "main",
+            &[
+                ("readme.md", b"hello".to_vec()),
+                ("notes/a.md", b"a".to_vec()),
+            ],
+        );
+        fake.require_token(TOKEN);
+        let origin = fake.origin();
+        let server = spawn_server_config_without_workers(move |c| {
+            c.github_api = origin;
+            c.github_commit_quiet = ms(300);
+            c.github_commit_oldest = ms(1000);
+            c.github_pace_gap = ms(10);
+            c.github_room_commit_every = ms(1000);
+            c.github_move_retries = 5;
+            c.github_move_wait = ms(300);
+            change(c);
+        })
+        .await;
+        let admin = server.admin("Ada Admin").await;
+        let state = server.app_state().await;
+        let some = common::Site::library(&server).await;
+        let site = server.records_db().node(some).await.unwrap().unwrap().site;
+        let response = server
+            .http(Some(&admin))
+            .post(server.url(&format!("/api/sites/{}/libraries/github", site.0)))
+            .json(&json!({ "name": "Docs", "repository": "octo-org/docs", "token": TOKEN }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let answer: Value = response.json().await.unwrap();
+        let library = NodeId(answer["id"].as_str().unwrap().parse().unwrap());
+        sync_once(&state, library, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let env = Env {
+            server,
+            fake,
+            admin,
+            state,
+            library,
+        };
+        let (status, body) = env
+            .call(
+                &env.admin,
+                Method::PATCH,
+                &format!("/api/libraries/{}/source", library.0),
+                Some(json!({ "mode": "read_write" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        env
+    }
+
+    async fn call(
+        &self,
+        user: &TestUser,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = self
+            .server
+            .http(Some(user))
+            .request(method, self.server.url(path));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+
+    async fn child(&self, parent: NodeId, name: &str) -> NodeId {
+        self.server
+            .records_db()
+            .live_children(parent)
             .await
             .unwrap()
-    );
+            .into_iter()
+            .find(|node| node.name == name)
+            .unwrap_or_else(|| panic!("no node called {name}"))
+            .id
+    }
 
-    let refused = |response: reqwest::Response| async move {
-        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
-        let body: Value = response.json().await.unwrap();
-        assert_eq!(body["error"], "source_read_only", "{body}");
-    };
-    refused(
-        server
-            .http(Some(&admin))
-            .post(server.url(&format!("/api/nodes/{}/children", library.0)))
-            .json(&json!({ "kind": "folder", "name": "New folder" }))
+    /// Uploads `name` into `parent` as `user` (replacing one of that name); its node.
+    async fn upload_as(&self, user: &TestUser, parent: NodeId, name: &str, bytes: &[u8]) -> NodeId {
+        let parent_text = parent.0.to_string();
+        let response = self
+            .server
+            .http(Some(user))
+            .post(self.server.url("/api/docs/upload"))
+            .query(&[
+                ("parent", parent_text.as_str()),
+                ("name", name),
+                ("on_conflict", "replace"),
+            ])
+            .body(bytes.to_vec())
             .send()
             .await
-            .unwrap(),
-    )
-    .await;
-    let readme = db
-        .source_items(library)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|item| item.path == "readme.md")
-        .unwrap()
-        .node;
-    refused(
-        server
-            .http(Some(&admin))
-            .put(server.url(&format!("/api/docs/{}/content", readme.0)))
-            .header(SEAT, "no-seat")
-            .body(b"changed".to_vec())
-            .send()
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{status} {text}");
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        match body["id"].as_str() {
+            Some(id) => NodeId(id.parse().unwrap()),
+            None => self.child(parent, name).await,
+        }
+    }
+
+    async fn upload(&self, parent: NodeId, name: &str, bytes: &[u8]) -> NodeId {
+        self.upload_as(&self.admin, parent, name, bytes).await
+    }
+
+    async fn new_folder(&self, parent: NodeId, name: &str) -> NodeId {
+        let (status, body) = self
+            .call(
+                &self.admin,
+                Method::POST,
+                &format!("/api/nodes/{}/children", parent.0),
+                Some(json!({ "kind": "folder", "name": name })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        NodeId(body["id"].as_str().unwrap().parse().unwrap())
+    }
+
+    /// One turn of the write worker at `at` from now.
+    async fn send_at(&self, after: Duration) -> usize {
+        let at = OffsetDateTime::now_utc() + time::Duration::try_from(after).unwrap();
+        send_due(&self.state, at).await
+    }
+
+    /// Turns of the write worker well past every window, until nothing more goes.
+    async fn drain(&self) -> usize {
+        let mut acted = 0;
+        for _ in 0..10 {
+            let now = self.send_at(Duration::from_secs(600)).await;
+            if now == 0 {
+                break;
+            }
+            acted += now;
+        }
+        acted
+    }
+
+    async fn queued(&self) -> usize {
+        self.server
+            .records_db()
+            .write_queue(self.library)
             .await
-            .unwrap(),
-    )
-    .await;
-    let ops: i64 = sqlx::query_scalar("select count(*) from source_ops where library_id = $1")
-        .bind(library.0)
-        .fetch_one(db.test_pool())
+            .unwrap()
+            .len()
+    }
+
+    fn commits(&self) -> usize {
+        self.fake.commits_on("main").len()
+    }
+
+    async fn events(&self, kind: &str, count: usize) -> Vec<Value> {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let found: Vec<Value> = sqlx::query_scalar(
+                "select detail from events where kind = $1 and node_id = $2 order by id",
+            )
+            .bind(kind)
+            .bind(self.library.0)
+            .fetch_all(self.server.records_db().test_pool())
+            .await
+            .unwrap();
+            if found.len() >= count {
+                return found;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{kind}: {} of {count} events",
+                found.len()
+            );
+            tokio::time::sleep(ms(20)).await;
+        }
+    }
+
+    async fn event_count(&self, kind: &str) -> i64 {
+        sqlx::query_scalar("select count(*) from events where kind = $1 and node_id = $2")
+            .bind(kind)
+            .bind(self.library.0)
+            .fetch_one(self.server.records_db().test_pool())
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_read_write_github_library_commits() {
+    let env = Env::new().await;
+    assert_eq!(
+        env.server
+            .records_db()
+            .source_of(env.library)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .mode,
+        SourceMode::ReadWrite
+    );
+    let before = env.commits();
+    env.upload(env.library, "budget.txt", b"\0binary budget").await;
+    assert_eq!(env.send_at(ms(600)).await, 1);
+    let commits = env.fake.commits_on("main");
+    assert_eq!(commits.len(), before + 1);
+    let head = &commits[0];
+    assert_eq!(head.author_name, "Ada Admin");
+    assert!(
+        head.author_email.ends_with("@users.sharecraft.invalid"),
+        "{}",
+        head.author_email
+    );
+    assert!(head.message.starts_with("Upload budget.txt\n\n"), "{}", head.message);
+    assert!(
+        head.message
+            .ends_with("Edited-in: ShareCraft\nShareCraft-Person: Ada Admin"),
+        "{}",
+        head.message
+    );
+    assert_eq!(
+        env.fake.file_at("main", "budget.txt").as_deref(),
+        Some(&b"\0binary budget"[..])
+    );
+    assert_eq!(env.queued().await, 0);
+    let committed = env.events("github.committed", 1).await;
+    assert_eq!(committed[0]["commit"], head.sha.as_str());
+    // An edit of a file the branch has.
+    env.upload(env.library, "readme.md", b"hello again").await;
+    env.drain().await;
+    assert_eq!(
+        env.fake.file_at("main", "readme.md").as_deref(),
+        Some(&b"hello again"[..])
+    );
+    assert!(
+        env.fake.commits_on("main")[0]
+            .message
+            .starts_with("Update readme.md")
+    );
+}
+
+#[tokio::test]
+async fn changes_wait_for_the_quiet_time() {
+    let env = Env::new().await;
+    let before = env.commits();
+    env.upload(env.library, "a.txt", b"a").await;
+    assert_eq!(env.send_at(Duration::ZERO).await, 0);
+    assert_eq!(env.commits(), before);
+    assert_eq!(env.send_at(ms(400)).await, 1);
+    assert_eq!(env.commits(), before + 1);
+}
+
+#[tokio::test]
+async fn the_oldest_waits_at_most_two_minutes() {
+    let env = Env::new().await;
+    let before = env.commits();
+    let started = std::time::Instant::now();
+    let mut n = 0;
+    // A change every 200 ms keeps the 300 ms quiet time from ending.
+    while started.elapsed() < ms(1300) {
+        env.upload(env.library, &format!("f{n}.txt"), b"x").await;
+        n += 1;
+        let sent = env.send_at(Duration::ZERO).await;
+        if started.elapsed() < ms(900) {
+            assert_eq!(sent, 0, "sent before the oldest waited 1 s");
+        }
+        if sent > 0 {
+            break;
+        }
+        tokio::time::sleep(ms(200)).await;
+    }
+    assert_eq!(env.commits(), before + 1, "sent at github_commit_oldest");
+}
+
+#[tokio::test]
+async fn a_hundred_entries_send_at_once() {
+    let env = Env::with(|c| c.github_commit_max_entries = 5).await;
+    let before = env.commits();
+    for i in 0..4 {
+        env.upload(env.library, &format!("f{i}.txt"), b"x").await;
+    }
+    assert_eq!(env.send_at(Duration::ZERO).await, 0);
+    env.upload(env.library, "f4.txt", b"x").await;
+    assert_eq!(env.send_at(Duration::ZERO).await, 5);
+    assert_eq!(env.commits(), before + 1);
+}
+
+#[tokio::test]
+async fn update_now_sends_at_once() {
+    let env = Env::new().await;
+    let before = env.commits();
+    env.upload(env.library, "a.txt", b"a").await;
+    let (status, _) = env
+        .call(
+            &env.admin,
+            Method::POST,
+            &format!("/api/libraries/{}/source/sync", env.library.0),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(env.send_at(Duration::ZERO).await, 1);
+    assert_eq!(env.commits(), before + 1);
+}
+
+#[tokio::test]
+async fn two_people_make_two_chained_commits_and_one_move() {
+    let env = Env::new().await;
+    let bob = env.server.admin("Bob Builder").await;
+    let before = env.commits();
+    env.upload(env.library, "ada.txt", b"ada").await;
+    env.upload_as(&bob, env.library, "bob.txt", b"bob").await;
+    assert_eq!(env.send_at(ms(600)).await, 2);
+    let commits = env.fake.commits_on("main");
+    assert_eq!(commits.len(), before + 2);
+    assert_eq!(commits[0].author_name, "Bob Builder");
+    assert_eq!(commits[1].author_name, "Ada Admin");
+    assert_eq!(commits[0].parent.as_deref(), Some(commits[1].sha.as_str()));
+    assert_eq!(env.fake.moves().len(), 1, "one move of the branch");
+    assert!(env.fake.moves().iter().all(|(_, force)| !force));
+}
+
+#[tokio::test]
+async fn an_upload_waits_for_the_scan() {
+    let env = Env::new().await;
+    let before = env.commits();
+    env.upload(env.library, "held.txt", b"\0held").await;
+    let sha = sha256_hex(b"\0held");
+    sqlx::query("update blobs set scan = 'pending', scan_hold = true where sha256 = $1")
+        .bind(&sha)
+        .execute(env.server.records_db().test_pool())
         .await
         .unwrap();
-    assert_eq!(ops, 0);
+    env.upload(env.library, "free.txt", b"\0free").await;
+    assert_eq!(env.send_at(ms(600)).await, 1);
+    assert_eq!(env.commits(), before + 1);
+    assert!(env.fake.file_at("main", "held.txt").is_none());
+    assert!(env.fake.file_at("main", "free.txt").is_some());
+    let blobs = env
+        .fake
+        .content_requests()
+        .iter()
+        .filter(|(kind, _)| kind == "blob")
+        .count();
+    assert_eq!(blobs, 2, "the write check's blob and free.txt's, not held.txt's");
+    sqlx::query("update blobs set scan = 'clean', scan_hold = false where sha256 = $1")
+        .bind(&sha)
+        .execute(env.server.records_db().test_pool())
+        .await
+        .unwrap();
+    env.drain().await;
+    assert!(env.fake.file_at("main", "held.txt").is_some());
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test]
+async fn a_new_empty_folder_waits_for_its_first_file() {
+    let env = Env::new().await;
+    let before = env.commits();
+    let folder = env.new_folder(env.library, "Plans").await;
+    env.drain().await;
+    assert_eq!(env.commits(), before, "an empty folder makes no commit");
+    assert_eq!(env.queued().await, 1, "its entry waits");
+    env.upload(folder, "q1.txt", b"q1").await;
+    env.drain().await;
+    assert_eq!(env.commits(), before + 1);
+    assert!(env.fake.file_at("main", "Plans/q1.txt").is_some());
+    assert_eq!(env.queued().await, 0, "both done");
+}
+
+#[tokio::test]
+async fn a_commit_landed_before_a_restart_is_not_made_twice() {
+    let env = Env::new().await;
+    env.upload(env.library, "late.txt", b"late").await;
+    // As if the commit was made and the branch moved, and the server stopped before it
+    // finished the entries: the branch has it, recorded as ShareCraft's.
+    let parent = env.fake.last_commit("main");
+    let landed = env.fake.push("main", &[("late.txt", b"late".to_vec())]);
+    env.server
+        .records_db()
+        .record_github_commit(&NewGithubCommit {
+            library: env.library,
+            commit: landed.sha.clone(),
+            parent,
+            by: Some(env.admin.id),
+            entries: 1,
+            rebuilt: false,
+            made_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let before = env.commits();
+    env.drain().await;
+    assert_eq!(env.commits(), before, "no commit made twice");
+    assert_eq!(env.queued().await, 0, "the entry is finished");
+}
+
+#[tokio::test]
+async fn the_sync_after_our_commit_changes_nothing() {
+    let env = Env::new().await;
+    env.upload(env.library, "mine.txt", b"mine").await;
+    env.drain().await;
+    let node = env.child(env.library, "mine.txt").await;
+    let doc: Value = env
+        .call(&env.admin, Method::GET, &format!("/api/docs/{}", node.0), None)
+        .await
+        .1;
+    let synced = env.event_count("source.synced").await;
+    sync_once(&env.state, env.library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let again: Value = env
+        .call(&env.admin, Method::GET, &format!("/api/docs/{}", node.0), None)
+        .await
+        .1;
+    assert_eq!(doc["revision"], again["revision"], "no new revision");
+    assert_eq!(env.event_count("source.synced").await, synced, "no event");
+}
+
+#[tokio::test]
+async fn a_file_over_50_mib_is_refused() {
+    let env = Env::with(|c| c.max_file_bytes = 512 * 1024 * 1024).await;
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::POST,
+            "/api/uploads",
+            Some(json!({
+                "parent": env.library.0.to_string(),
+                "name": "big.bin",
+                "size": 50u64 * 1024 * 1024 + 1,
+                "sha256": "ab".repeat(32),
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["error"], "source_file_too_large", "{body}");
+    assert_eq!(body["limit"], 52_428_800, "{body}");
+}
+
+#[tokio::test]
+async fn a_200_file_drop_is_paced() {
+    let env = Env::with(|c| c.github_commit_max_entries = 1000).await;
+    let before = env.commits();
+    let drop = env.new_folder(env.library, "drop").await;
+    for i in 0..200 {
+        env.upload(drop, &format!("{i}.bin"), format!("\0{i}").as_bytes())
+            .await;
+    }
+    env.drain().await;
+    assert_eq!(env.commits(), before + 1, "one commit");
+    let requests = env.fake.content_requests();
+    let trees = requests.iter().filter(|(k, _)| k == "tree").count();
+    let commits = requests.iter().filter(|(k, _)| k == "commit").count();
+    let moves = requests.iter().filter(|(k, _)| k == "ref").count();
+    assert_eq!((trees, commits, moves), (1, 1, 1));
+    // Every content request at least the gap after the one before (the write check's blob
+    // came long before).
+    let sent: Vec<std::time::Instant> = requests.iter().skip(1).map(|(_, at)| *at).collect();
+    let first = sent.first().unwrap();
+    let last = sent.last().unwrap();
+    let n = u32::try_from(sent.len() - 1).unwrap();
+    assert!(last.duration_since(*first) >= ms(9) * n, "paced on the whole");
+    for pair in sent.windows(2) {
+        assert!(
+            pair[1].duration_since(pair[0]) >= ms(5),
+            "{:?}",
+            pair[1].duration_since(pair[0])
+        );
+    }
+    assert_eq!(env.queued().await, 0);
 }
