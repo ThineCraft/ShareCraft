@@ -39,6 +39,7 @@ use crate::share_write::{
     self, FAILED, ShareBase, ShareConn, ShareFault, Written, make_dir, rename, to_bin,
     write_content,
 };
+use crate::sharepoint_queue::Before;
 use crate::sharepoint_write::{nth_name, renamed_by_sharepoint};
 use crate::source_write::{Restored, finish_lock};
 use crate::write_queue::{self, EntrySender, QueueEvent, QueueKind, Step, claim_delete};
@@ -73,6 +74,8 @@ const BAD_NAME: &str = "The file server refuses this name. Rename the item.";
 const UNSUPPORTED: &str = "The file server cannot make this change.";
 const ESCAPED: &str =
     "This path leaves the connected folder on the share, so ShareCraft did not change it.";
+const NOT_RESTORED: &str = "The file share changed this file after it was deleted here, and \
+                            ShareCraft could not bring it back. Restore it from the bin.";
 const NO_FOLDER: &str =
     "Its folder is not on the share and is not being made there, so it cannot be sent.";
 
@@ -370,19 +373,22 @@ async fn send_row(
         }
     };
     let remote = item.as_ref().and_then(|item| item.remote_id.clone());
-    // What ShareCraft last knew of the file there, from its tag: a change there since is kept.
+    // What ShareCraft last knew of the file there, from its tag and the bytes it read: a change
+    // there since is kept; the same bytes with a new time are not a change (D158).
+    let known = match db.external_item(row.node).await {
+        Ok(found) => found.and_then(|item| item.sha256),
+        Err(_) => None,
+    };
+    // An item there whose tag says nothing is taken as changed there: what it has is kept.
     let base = match (&remote, &item) {
-        (Some(_), Some(item)) => {
-            let size = u64::try_from(item.size).unwrap_or(0);
-            item.blob_sha
-                .as_deref()
-                .and_then(|tag| external_tag_parts(tag, size))
-                .map(|parts| ShareBase {
-                    size,
-                    modified_ns: parts.mtime_ns,
-                    sha256: None,
-                })
-        }
+        (Some(_), Some(item)) => Some(item.blob_sha.as_deref().and_then(base_of).map_or(
+            UNKNOWN_BASE,
+            |base| ShareBase {
+                sha256: known.map(|sha| crate::s3_sign::hex(&sha)),
+                ..base
+            },
+        )),
+        (Some(_), None) => Some(UNKNOWN_BASE),
         _ => None,
     };
     let target = match &remote {
@@ -403,6 +409,17 @@ async fn send_row(
             }
         }
     };
+    // A file restored from the bin whose copy waits in the holding folder: it goes back there
+    // first (D162), and is not written again when its bytes are the ones restored.
+    let mut base = base;
+    if remote.is_none() {
+        match back_from_holding(state, conn, row.node, &target, seq, now).await {
+            Ok(Some(back)) => base = Some(back),
+            Ok(None) => {}
+            Err(step) => return step,
+        }
+    }
+    let new_file = base.is_none();
     let sha = crate::s3_sign::hex(&row.blob.sha256);
     // A step made before a restart and not recorded: the share holds these bytes already.
     if share_sha(conn, &target, row.blob.size).await.as_deref() == Some(sha.as_str()) {
@@ -456,14 +473,17 @@ async fn send_row(
                         json!({ "library": row.library.0.to_string() }),
                     );
                 }
+                if let Some(covered) = &written.covered {
+                    keep_covered(state, conn, row.library, row.node, covered, now).await;
+                }
                 return record_sent(state, row, &sent_to, &written, now).await;
             }
             // A new file whose name something else has there: numbered, here too.
-            Err(ShareFault::NameTaken) if remote.is_none() && n < LAST_NUMBER => {
+            Err(ShareFault::NameTaken) if new_file && n < LAST_NUMBER => {
                 n += 1;
                 sent_to = join(parent_path(&target), &nth_name(&node.name, false, n));
             }
-            Err(ShareFault::NameTaken) if remote.is_none() => {
+            Err(ShareFault::NameTaken) if new_file => {
                 fail(state, seq, ALL_NAMES_TAKEN).await;
                 return Step::Acted;
             }
@@ -473,6 +493,13 @@ async fn send_row(
                 if let Err(fault) = make_dir(conn, parent_path(&sent_to)).await {
                     return failed(state, conn, seq, Some(row.node), &fault, now).await;
                 }
+                event(
+                    state,
+                    QueueKind::FileShare.event(QueueEvent::Recreated),
+                    row.node,
+                    true,
+                    json!({ "library": row.library.0.to_string(), "folder": parent_path(&sent_to) }),
+                );
             }
             Err(fault) => {
                 return failed(state, conn, seq, Some(row.node), &fault, now).await;
@@ -534,6 +561,175 @@ async fn record_sent(
     }
     drop(lock);
     Step::Acted
+}
+
+/// The base of an item whose tag says nothing: never matched, so what the share has is kept.
+const UNKNOWN_BASE: ShareBase = ShareBase {
+    size: u64::MAX,
+    modified_ns: i64::MIN,
+    sha256: None,
+};
+
+/// What a file-share tag (`x{size}-{modified ns}`) says of the file.
+fn base_of(tag: &str) -> Option<ShareBase> {
+    let (size, _) = tag.strip_prefix('x')?.split_once('-')?;
+    let size: u64 = size.parse().ok()?;
+    let parts = external_tag_parts(tag, size)?;
+    Some(ShareBase {
+        size,
+        modified_ns: parts.mtime_ns,
+        sha256: None,
+    })
+}
+
+/// What to do with a queued entry before it is sent, by what the share has now (D158):
+/// `seen` is the item at its path there (`None`: gone), `base` what ShareCraft last knew of it,
+/// `same_bytes` whether the share's bytes are still the ones ShareCraft knew.
+///
+/// - a save: gone there, `Recreate` (with its folders); changed there, `Send { cover: true }`
+///   (its version is kept in the holding folder); else `Send`;
+/// - a delete of a file changed there: dropped (an edit beats a delete); else `Send` (one gone
+///   already is done when sent);
+/// - a rename or move of an item gone there: dropped; else `Send`;
+/// - a new folder whose folder is gone: `Recreate`.
+#[must_use]
+pub(crate) fn decide_share(
+    entry: &Queued,
+    seen: Option<&crate::share::FsStat>,
+    base: Option<&ShareBase>,
+    same_bytes: bool,
+) -> Before {
+    let send = |cover| Before::Send {
+        if_match: None,
+        cover,
+    };
+    let changed = |seen: &crate::share::FsStat| {
+        seen.kind == FsKind::File
+            && base.is_some_and(|base| {
+                (seen.size, seen.mtime_ns) != (base.size, base.modified_ns) && !same_bytes
+            })
+    };
+    match entry {
+        Queued::Content(_) => match seen {
+            None => Before::Recreate,
+            Some(seen) => send(changed(seen)),
+        },
+        Queued::Op { kind, .. } => match (kind, seen) {
+            (OpKind::Folder, None) => Before::Recreate,
+            (OpKind::Rename, None) => {
+                Before::Drop(QueueKind::FileShare.event(QueueEvent::RenameDropped))
+            }
+            (OpKind::Delete, Some(seen)) if changed(seen) => {
+                Before::Drop(QueueKind::FileShare.event(QueueEvent::DeleteDropped))
+            }
+            _ => send(false),
+        },
+    }
+}
+
+/// The share's own version a write went on top of, kept in the holding folder at `held`
+/// (D158): read into ShareCraft and recorded as a covered version of `node`, with its place in
+/// the holding folder; `share.covered` is logged. A copy that cannot be read stays there.
+async fn keep_covered(
+    state: &AppState,
+    conn: &ShareConn,
+    library: NodeId,
+    node: NodeId,
+    held: &str,
+    now: OffsetDateTime,
+) {
+    let stat = stat_of(conn, held).await.ok();
+    let fs = conn.fs.clone();
+    let root = conn.root.clone();
+    let at = conn.at(held);
+    let reader = tokio::task::spawn_blocking(move || fs.open_own(&root, &at)).await;
+    let stored = match reader {
+        Ok(Ok(reader)) => state
+            .blobs()
+            .write_reader(reader, state.config().max_file_bytes)
+            .await
+            .ok(),
+        _ => None,
+    };
+    let version = NewVersion {
+        library,
+        node,
+        graph_version: None,
+        label: None,
+        size: stat.as_ref().map_or(0, |s| s.size),
+        modified_ns: stat.as_ref().map(|s| s.mtime_ns),
+        modified_by: None,
+        by_user: None,
+        blob: stored.as_ref().map(crate::blobs::Held::blob),
+        reason: VersionReason::Covered,
+        covered: true,
+        now,
+    };
+    match state.db().record_version(&version).await {
+        Ok(revision) => {
+            if let Err(e) = state.db().set_held_path(&revision, held).await {
+                eprintln!("sharecraft-server: cannot record where a covered version is: {e}");
+            }
+        }
+        Err(e) => eprintln!("sharecraft-server: a covered file-share version was not kept: {e}"),
+    }
+    drop(stored);
+    eprintln!("sharecraft-server: a file-share version was kept before ShareCraft wrote over it");
+    event(
+        state,
+        QueueKind::FileShare.event(QueueEvent::Covered),
+        node,
+        true,
+        json!({
+            "library": library.0.to_string(),
+            "size": stat.map_or(0, |s| s.size),
+        }),
+    );
+}
+
+/// A restored file whose copy waits in the holding folder goes back to `target` (D162). Its
+/// base there is answered, so the bytes are written over it only when they differ; `None` when
+/// nothing is held, the copy is gone, or `target` is taken (then it goes as a new file).
+async fn back_from_holding(
+    state: &AppState,
+    conn: &ShareConn,
+    node: NodeId,
+    target: &str,
+    seq: i64,
+    now: OffsetDateTime,
+) -> Result<Option<ShareBase>, Step> {
+    let db = state.db();
+    let held = match db.held(node).await {
+        Ok(Some(held)) => held,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a held item: {e}");
+            return Err(Step::Untouched);
+        }
+    };
+    match share_write::from_bin(conn, &held.root, target).await {
+        Ok(()) => {
+            if let Err(e) = db.forget_held(node).await {
+                eprintln!("sharecraft-server: cannot forget a held item: {e}");
+            }
+            match stat_of(conn, target).await {
+                Ok(stat) => Ok(Some(ShareBase {
+                    size: stat.size,
+                    modified_ns: stat.mtime_ns,
+                    sha256: None,
+                })),
+                Err(fault) => Err(failed(state, conn, seq, Some(node), &fault, now).await),
+            }
+        }
+        Err(ShareFault::NameTaken) => Ok(None),
+        Err(ShareFault::Gone) => {
+            if let Err(e) = db.forget_held(node).await {
+                eprintln!("sharecraft-server: cannot forget a held item: {e}");
+            }
+            Ok(None)
+        }
+        Err(fault) => Err(failed(state, conn, seq, Some(node), &fault, now).await),
+    }
 }
 
 // ---- structure -----------------------------------------------------------------------------
@@ -610,10 +806,38 @@ async fn send_folder(
         }
         Err(()) => return Step::Untouched,
     };
+    // A folder restored from the bin whose copy waits in the holding folder goes back with
+    // everything in it (D162); its files then find their bytes there and are not written again.
+    let mut holding = match db.held(node.id).await {
+        Ok(held) => held.map(|held| held.root),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a held item: {e}");
+            return Step::Untouched;
+        }
+    };
     for n in 1..=LAST_NUMBER {
         let name = nth_name(&node.name, true, n);
         let path = join(&folder, &name);
-        match make_dir(conn, &path).await {
+        let made = match &holding {
+            Some(held) => match share_write::from_bin(conn, held, &path).await {
+                Ok(()) => {
+                    if let Err(e) = db.forget_held(node.id).await {
+                        eprintln!("sharecraft-server: cannot forget a held item: {e}");
+                    }
+                    Ok(())
+                }
+                Err(ShareFault::Gone) => {
+                    if let Err(e) = db.forget_held(node.id).await {
+                        eprintln!("sharecraft-server: cannot forget a held item: {e}");
+                    }
+                    holding = None;
+                    make_dir(conn, &path).await
+                }
+                Err(fault) => Err(fault),
+            },
+            None => make_dir(conn, &path).await,
+        };
+        match made {
             Ok(()) => {
                 if n > 1 {
                     renamed_by_sharepoint(state, conn.library, node.id, entry.by, &name).await;
@@ -773,10 +997,28 @@ async fn send_delete(
     let Ok(remote) = share_path(state, conn.library, entry.node).await else {
         return Step::Untouched;
     };
+    let remote = remote.filter(|r| !r.is_empty());
+    // A file changed there since it was deleted here is not deleted: an edit beats a delete.
+    if let Some(remote) = &remote
+        && let Queued::Op {
+            base_tag: Some(tag),
+            ..
+        } = &entry.what
+        && let Some(base) = base_of(tag)
+        && let Ok(seen) = stat_of(conn, remote).await
+    {
+        let same_bytes = match last_known_sha(state, entry.node).await {
+            Some(known) => share_sha(conn, remote, seen.size).await.as_deref() == Some(&known),
+            None => false,
+        };
+        if let Before::Drop(_) = decide_share(&entry.what, Some(&seen), Some(&base), same_bytes) {
+            return drop_delete(state, conn, entry).await;
+        }
+    }
     let Some(_claim) = claim_delete(state, conn.library, seq).await else {
         return Step::Untouched;
     };
-    if let Some(remote) = remote.filter(|r| !r.is_empty()) {
+    if let Some(remote) = remote {
         match to_bin(conn, &remote, entry.node.0, now.date()).await {
             Ok(held) => {
                 if let Err(e) = db
@@ -797,6 +1039,68 @@ async fn send_delete(
         eprintln!("sharecraft-server: cannot forget a purged item: {e}");
     }
     step
+}
+
+/// The SHA-256 (hex) of the bytes ShareCraft last had of the file `node`: its newest recorded
+/// version that holds bytes.
+async fn last_known_sha(state: &AppState, node: NodeId) -> Option<String> {
+    let versions = state.db().versions_of(node).await.ok()?;
+    versions
+        .iter()
+        .filter_map(|v| v.sha256.map(|sha| (v.recorded_at, sha)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, sha)| crate::s3_sign::hex(&sha))
+}
+
+/// A delete of a file the share changed since: not sent. The file is restored from
+/// ShareCraft's bin (as the person who deleted it, else as the one who connected the library),
+/// which withdraws the delete, and the next listing brings the share's version.
+/// `share.delete_dropped` is logged. When it cannot be restored, the delete fails for a person
+/// to look at; nothing is deleted on the share.
+async fn drop_delete(state: &AppState, conn: &ShareConn, entry: &QueueEntry) -> Step {
+    let db = state.db();
+    let mut actors = Vec::new();
+    if let Ok(Some(user)) = db.user(entry.by).await {
+        actors.push(user);
+    }
+    if let Ok(Some((config, _))) = db.source_of(conn.library).await
+        && let Ok(Some(user)) = db.user(config.connected_by).await
+    {
+        actors.push(user);
+    }
+    let mut restored = false;
+    for actor in actors.iter().filter(|user| !user.disabled) {
+        match restore(state, actor, entry.node).await {
+            Ok(_) => {
+                restored = true;
+                break;
+            }
+            Err(e) => eprintln!(
+                "sharecraft-server: a file whose delete was dropped could not be restored: {e:?}"
+            ),
+        }
+    }
+    if !restored {
+        fail(state, entry.seq, NOT_RESTORED).await;
+        return Step::Acted;
+    }
+    // Still queued only if the restore could not withdraw it: it goes now, unsent.
+    if let Err(e) = db.drop_entries(&[entry.seq]).await {
+        eprintln!("sharecraft-server: a dropped delete stays queued: {e}");
+    }
+    let file =
+        matches!(db.node(entry.node).await, Ok(Some(node)) if node.kind == NodeKind::Document);
+    eprintln!("sharecraft-server: a delete of a file the share changed meanwhile was dropped");
+    event(
+        state,
+        QueueKind::FileShare.event(QueueEvent::DeleteDropped),
+        entry.node,
+        file,
+        json!({ "library": conn.library.0.to_string() }),
+    );
+    // The share's version comes in with the next listing.
+    state.sources().wake(conn.library);
+    Step::Acted
 }
 
 /// A restore: the held item goes back from the holding folder to where the item is now in
@@ -1052,17 +1356,29 @@ pub(crate) async fn history_rows(
     Ok(Vec::new())
 }
 
-/// Restores the bin entry `entry` of a read-and-write file-share library (D162).
+/// Restores the bin entry `entry` of a read-and-write file-share library (D162), as the shared
+/// restore does under the library's source lock: a delete not sent yet is withdrawn and nothing
+/// reaches the share (the rename it queues finds the item where it is); an item the share holds
+/// in its holding folder is queued as new, and its sender moves the held copy back
+/// ([`back_from_holding`], [`send_folder`]) rather than writing it again.
 ///
 /// # Errors
-/// `409 sharepoint_action_unavailable` until restores are built (Task 6).
+/// As the shared restore; `409 source_busy` when the library's lock cannot be had.
 pub(crate) async fn restore(
     state: &AppState,
     actor: &User,
     entry: NodeId,
 ) -> Result<Restored, ApiError> {
-    let _ = (state, actor, entry);
-    Err(ApiError::SharePointActionUnavailable)
+    let library = state
+        .db()
+        .source_library_of(entry)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    let lock = crate::source_write::lock_source(state.db(), library).await?;
+    let restored = crate::sharepoint_write::restore_held(state, actor, entry).await;
+    drop(lock);
+    restored
 }
 
 /// Told when the bin entry `entry` of the file-share library `library` is purged.
@@ -1131,6 +1447,73 @@ mod tests {
         assert_eq!(lock_wait(3), 240);
         assert_eq!(lock_wait(4), 300);
         assert_eq!(lock_wait(40), 300);
+    }
+
+    fn op(kind: OpKind) -> Queued {
+        Queued::Op {
+            kind,
+            name: None,
+            parent: None,
+            old_name: None,
+            old_parent: None,
+            base_tag: Some("x3-100".to_owned()),
+            state: records::EntryState::Ready,
+            error: None,
+            attempts: 0,
+            next_try_at: None,
+        }
+    }
+
+    fn file(size: u64, mtime_ns: i64) -> crate::share::FsStat {
+        crate::share::FsStat {
+            kind: FsKind::File,
+            size,
+            mtime_ns,
+            attributes: 0,
+        }
+    }
+
+    #[test]
+    fn a_tag_gives_the_base() {
+        let base = base_of("x3-100");
+        assert_eq!(base.map(|b| (b.size, b.modified_ns)), Some((3, 100)));
+        assert!(base_of("nonsense").is_none());
+    }
+
+    #[test]
+    fn both_sides_changed_follows_the_table() {
+        let base = ShareBase {
+            size: 3,
+            modified_ns: 100,
+            sha256: None,
+        };
+        let same = file(3, 100);
+        let changed = file(5, 200);
+        let send = Before::Send {
+            if_match: None,
+            cover: false,
+        };
+        let delete = op(OpKind::Delete);
+        assert_eq!(
+            decide_share(&delete, Some(&changed), Some(&base), false),
+            Before::Drop("share.delete_dropped")
+        );
+        assert_eq!(
+            decide_share(&delete, Some(&changed), Some(&base), true),
+            send
+        );
+        assert_eq!(decide_share(&delete, Some(&same), Some(&base), false), send);
+        assert_eq!(decide_share(&delete, None, Some(&base), false), send);
+        let rename = op(OpKind::Rename);
+        assert_eq!(
+            decide_share(&rename, None, None, false),
+            Before::Drop("share.rename_dropped")
+        );
+        assert_eq!(decide_share(&rename, Some(&same), None, false), send);
+        assert_eq!(
+            decide_share(&op(OpKind::Folder), None, None, false),
+            Before::Recreate
+        );
     }
 
     #[test]

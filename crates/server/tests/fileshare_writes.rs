@@ -214,7 +214,16 @@ impl Env {
             .map(|away| away.reason)
     }
 
+    /// How many `kind` events were logged: events are written by their own task, so this waits
+    /// a moment for the first, then a little for any that follow it.
     async fn events(&self, kind: &str) -> usize {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while self.db().events_of_kind(kind).await.unwrap().is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
         self.db().events_of_kind(kind).await.unwrap().len()
     }
 
