@@ -1,4 +1,5 @@
 import { api, messageFor, safeNext, showMessage, tooManyAttemptsMessage } from './common.js';
+import { leave, motionNow } from './flee.js';
 
 const form = document.getElementById('form');
 const email = document.getElementById('email');
@@ -13,15 +14,32 @@ form.addEventListener('submit', async (event) => {
   event.preventDefault();
   showMessage(error, '');
   submit.disabled = true;
+  submit.textContent = 'Signing in…';
   const result = await api('POST', '/session', {
     email: email.value.trim(),
     password: password.value,
   });
   submit.disabled = false;
+  submit.textContent = 'Sign in';
   if (result.ok) {
     const next = new URLSearchParams(location.search).get('next');
-    location.assign(safeNext(next));
+    // The button stays lit while the rest of the page lifts away, then ShareCraft comes in.
+    submit.textContent = 'Welcome';
+    try {
+      sessionStorage.setItem('sharecraft-direction', 'deeper');
+    } catch {
+      // no direction: the page rises in
+    }
+    const go = () => location.assign(safeNext(next));
+    leave(submit).then(go, go);
     return;
+  }
+  // A refusal shakes the form, the way a game says "not that".
+  if (motionNow() === 'lively') {
+    form.animate(
+      [{ transform: 'none' }, { transform: 'translateX(-10px)' }, { transform: 'translateX(9px)' }, { transform: 'translateX(-6px)' }, { transform: 'translateX(4px)' }, { transform: 'none' }],
+      { duration: 420, easing: 'ease-out' },
+    );
   }
   password.value = '';
   showMessage(

@@ -10,6 +10,8 @@
 
 import { setupMenu } from './menu.js';
 import { openShortcutSheet } from './shortcuts.js';
+import { learn, progress, skillsNow } from './quests.js';
+import { motionNow } from './flee.js';
 
 /**
  * The avatar colours: a background and the ink of the initials on it, for light and for dark.
@@ -67,6 +69,13 @@ export const APPEARANCE_CHOICES = Object.freeze([
   { value: 'system', label: 'System' },
   { value: 'light', label: 'Light' },
   { value: 'dark', label: 'Dark' },
+]);
+
+/** The motion choices in the menu, in order (flee.js draws them). */
+export const MOTION_CHOICES = Object.freeze([
+  { value: 'lively', label: 'Lively' },
+  { value: 'calm', label: 'Calm' },
+  { value: 'off', label: 'Off' },
 ]);
 
 // ---- wiring (needs a page) ----
@@ -164,16 +173,46 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     radio.addEventListener('click', () => {
       globalThis.sharecraftAppearance?.set?.(value);
       markChecked();
+      learn('look');
+    });
+    return el('li', { role: 'none' }, radio);
+  });
+  const motions = MOTION_CHOICES.map(({ value, label }) => {
+    const radio = el('button', { type: 'button', role: 'menuitemradio', 'aria-checked': 'false', 'data-motion': value }, el('span', { class: 'radio-dot', 'aria-hidden': 'true' }), label);
+    radio.addEventListener('click', () => {
+      globalThis.sharecraftMotion?.set?.(value);
+      markChecked();
+      learn('look');
     });
     return el('li', { role: 'none' }, radio);
   });
   const markChecked = () => {
     const now = appearanceNow();
+    const motion = globalThis.sharecraftMotion?.get?.() ?? 'lively';
     for (const radio of menu.querySelectorAll('[role=menuitemradio]')) {
-      radio.setAttribute('aria-checked', String(radio.dataset.appearance === now));
+      const checked = radio.dataset.appearance ? radio.dataset.appearance === now : radio.dataset.motion === motion;
+      radio.setAttribute('aria-checked', String(checked));
     }
   };
   // The Keyboard shortcuts sheet (shortcuts.js), also opened with "?" and from the palette.
+  // How many skills (quests.js) this person has learned, opening the list on the start page.
+  const skillsLink = el('a', { role: 'menuitem', href: '/#skills', class: 'skills-item' });
+  const showSkills = () => {
+    const { done, total } = progress(skillsNow());
+    skillsLink.textContent = done === total ? `Skills: all ${total} learned` : `Skills: ${done} of ${total} learned`;
+    // All of them: a star on the avatar, for good.
+    const master = done === total;
+    const was = button.classList.contains('skills-master');
+    button.classList.toggle('skills-master', master);
+    button.setAttribute('aria-label', master ? `Account: ${name}, all skills learned` : `Account: ${name}`);
+    if (master && !was && skillsShown && motionNow() === 'lively') {
+      button.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.3) rotate(-8deg)' }, { transform: 'scale(.95)' }, { transform: 'none' }], { duration: 600, easing: 'ease-out' });
+    }
+    skillsShown = true;
+  };
+  let skillsShown = false;
+  showSkills();
+  globalThis.addEventListener?.('sharecraft-skill', showSkills);
   const keysItem = el('button', { type: 'button', role: 'menuitem', 'aria-keyshortcuts': '?' }, 'Keyboard shortcuts');
   keysItem.addEventListener('click', () => openShortcutSheet());
   const signOutItem = el('button', { type: 'button', role: 'menuitem' }, 'Sign out');
@@ -189,7 +228,10 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     brandItem,
     el('li', { role: 'none', class: 'menu-label', id: 'appearance-label', 'aria-hidden': 'true' }, 'Appearance'),
     el('li', { role: 'none' }, el('ul', { role: 'group', class: 'menu-group', 'aria-label': 'Appearance' }, ...radios)),
+    el('li', { role: 'none', class: 'menu-label', id: 'motion-label', 'aria-hidden': 'true' }, 'Motion'),
+    el('li', { role: 'none' }, el('ul', { role: 'group', class: 'menu-group', 'aria-label': 'Motion' }, ...motions)),
     separator(),
+    el('li', { role: 'none' }, skillsLink),
     el('li', { role: 'none' }, keysItem),
     el('li', { role: 'none' }, signOutItem),
   );

@@ -21,6 +21,7 @@
 import { REQUEST_MAX, api, formatDate, h, messageFor, pageFor, requestDecisionText, requestProblem, rolesWithin, seg } from './common.js';
 import { avatarColour, initials } from './account.js';
 import { fileIcon, fileKind, relativeTime } from './files.js';
+import { motionNow } from './flee.js';
 import { setupMenu } from './menu.js';
 import { dragToClose, phoneShellNow } from './sheet.js';
 import { showToast } from './toast.js';
@@ -296,7 +297,10 @@ export function setupInbox(me, { bar = document.querySelector('.topbar') } = {})
     const before = state.count;
     state.count = count;
     paintCounts();
-    if (count > before && loaded && !isOpen()) announcer.textContent = count === 1 ? 'One new notification.' : `${count} new notifications.`;
+    if (count > before && loaded && !isOpen()) {
+      announcer.textContent = count === 1 ? 'One new notification.' : `${count} new notifications.`;
+      ringBell(state.bell);
+    }
   }
 
   function render() {
@@ -484,6 +488,9 @@ export function setupInbox(me, { bar = document.querySelector('.topbar') } = {})
       panel.show();
     }
     title.focus();
+    // The notifications arrive one after another as it opens, not on every later redraw.
+    panel.classList.add('arriving');
+    setTimeout(() => panel.classList.remove('arriving'), 700);
     markSeen();
     if (roles === null) loadRoles();
     if (refreshOnShow(lastAt, Date.now())) load();
@@ -600,4 +607,14 @@ export function setupInbox(me, { bar = document.querySelector('.topbar') } = {})
   });
   if (document.visibilityState === 'visible') load();
   schedule();
+}
+
+/** The bell swings and its count pops when something new comes in (lively motion only). */
+function ringBell(bell) {
+  if (motionNow() !== 'lively' || typeof bell?.animate !== 'function') return;
+  bell.animate(
+    [{ transform: 'rotate(0)' }, { transform: 'rotate(16deg)' }, { transform: 'rotate(-13deg)' }, { transform: 'rotate(9deg)' }, { transform: 'rotate(-5deg)' }, { transform: 'rotate(0)' }],
+    { duration: 700, easing: 'ease-out' },
+  );
+  bell.querySelector('.inbox-count')?.animate([{ transform: 'scale(.3)' }, { transform: 'scale(1.4)' }, { transform: 'none' }], { duration: 450, easing: 'cubic-bezier(.2,.8,.3,1.4)' });
 }

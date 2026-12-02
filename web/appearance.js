@@ -80,6 +80,99 @@
     });
   }
 
+  // Motion (flee.js): Lively, Calm or Off, kept like the appearance; with no choice, Lively unless
+  // the device asks for reduced motion. Shown on <html data-motion>.
+  var MOTION_KEY = 'sharecraft-motion';
+  var MOTIONS = ['lively', 'calm', 'off'];
+  var reducedMedia = null;
+  try {
+    reducedMedia = globalThis.matchMedia('(prefers-reduced-motion: reduce)');
+  } catch (e) {
+    reducedMedia = null;
+  }
+
+  function readMotion() {
+    try {
+      var stored = globalThis.localStorage.getItem(MOTION_KEY);
+      return MOTIONS.indexOf(stored) >= 0 ? stored : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function motionNow() {
+    var stored = readMotion();
+    if (stored) return stored;
+    return reducedMedia && reducedMedia.matches ? 'off' : 'lively';
+  }
+
+  function applyMotion() {
+    var root = globalThis.document && globalThis.document.documentElement;
+    var motion = motionNow();
+    if (root) root.setAttribute('data-motion', motion);
+    return motion;
+  }
+
+  function setMotion(choice) {
+    try {
+      if (MOTIONS.indexOf(choice) >= 0) globalThis.localStorage.setItem(MOTION_KEY, choice);
+      else globalThis.localStorage.removeItem(MOTION_KEY);
+    } catch (e) {
+      // not kept: it still applies to this page
+    }
+    return applyMotion();
+  }
+
+  applyMotion();
+  if (reducedMedia && reducedMedia.addEventListener) reducedMedia.addEventListener('change', applyMotion);
+  if (globalThis.addEventListener) {
+    globalThis.addEventListener('storage', function (event) {
+      if (event.key === MOTION_KEY || event.key === null) applyMotion();
+    });
+  }
+
+  // The side this page comes in from (flee.js keeps it for one change of page): read here, in
+  // the head, because 'pagereveal' comes before the page's modules run. Motion Off drops the
+  // crossfade altogether.
+  var direction = null;
+  try {
+    direction = globalThis.sessionStorage.getItem('sharecraft-direction');
+    globalThis.sessionStorage.removeItem('sharecraft-direction');
+  } catch (e) {
+    direction = null;
+  }
+  if (globalThis.addEventListener) {
+    globalThis.addEventListener('pagereveal', function (event) {
+      var transition = event.viewTransition;
+      if (!transition) return;
+      transition.ready.catch(function () {});
+      transition.finished.catch(function () {});
+      if (motionNow() === 'off') return transition.skipTransition();
+      // Back and Forward in the browser: back comes in from the left, forward from the right.
+      // The stored side is for the first arrival only; a page shown again from memory goes by
+      // whether it was reached with Back or Forward.
+      var side = direction;
+      direction = null;
+      var nav = globalThis.navigation;
+      if (!side && nav) side = traverseDirection(nav.activation, nav.currentEntry ? nav.currentEntry.index : -1);
+      if (side && transition.types) transition.types.add(side);
+    });
+  }
+
+  /**
+   * The side a page reached with Back or Forward comes in from ('up' for back, 'deeper' for
+   * forward), from the Navigation API's activation; null for any other arrival.
+   */
+  function traverseDirection(activation, currentIndex) {
+    if (!activation || activation.navigationType !== 'traverse' || !activation.from) return null;
+    // The arrival's own entry may read -1; the current entry is the same place.
+    var to = activation.entry && activation.entry.index >= 0 ? activation.entry.index : currentIndex;
+    if (!(activation.from.index >= 0) || !(to >= 0)) return null;
+    return activation.from.index > to ? 'up' : 'deeper';
+  }
+
+  globalThis.sharecraftMotion = { KEY: MOTION_KEY, CHOICES: MOTIONS.slice(), get: motionNow, set: setMotion, traverseDirection: traverseDirection };
+
   globalThis.sharecraftAppearance = {
     KEY: KEY,
     CHOICES: CHOICES.slice(),

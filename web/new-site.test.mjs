@@ -250,3 +250,11 @@ test('template_card_shows_look', () => {
   // Until the package arrives there is no look either.
   assert.equal(templateSummary(template).look, null);
 });
+
+test('newlyDone names the steps done since the last look, none on a first look', async () => {
+  const { newlyDone } = await import('./new-site.js');
+  const model = { items: [{ key: 'people', done: true }, { key: 'upload', done: true }, { key: 'look', done: false }] };
+  assert.deepEqual(newlyDone(model, ['people']), ['upload']);
+  assert.deepEqual(newlyDone(model, ['people', 'upload']), []);
+  assert.deepEqual(newlyDone(model, null), []);
+});

@@ -56,10 +56,13 @@ import {
   mountFolderTree,
   parseCut,
 } from './tree.js';
-import { childrenQuery, fileIcon, fileKind, nextSort, parseSort, relativeTime, sortDescription, splitName, typeLabel } from './files.js';
+import { changedSince, childrenQuery, fileIcon, fileKind, nextSort, parseSort, relativeTime, sortDescription, splitName, typeLabel } from './files.js';
 import { addShortcut, isMacPlatform } from './shortcuts.js';
 import { extendSelection, moveIndex, selectionText, toggleSelection } from './selection.js';
 import { settleAll, softly } from './skeleton.js';
+import { learn, sparks } from './quests.js';
+import { flyTo, motionNow } from './flee.js';
+import { setupTour } from './tour.js';
 import { createPhotoView } from './photo-view.js';
 import { createPhotoViewer } from './photo-viewer.js';
 import {
@@ -96,6 +99,8 @@ const me = await requireMe();
 setupTopbar(me, error);
 // The folder shown. While uploads run, another folder of the same library is opened in this
 // page (see switchTo), so these change; everything else about the library stays.
+const visits = new Map(); // library id -> when it was last opened before this visit (lastVisitOf)
+let shownCount = 0; // the selection count last shown, to pop it when it changes
 let nodeId = queryId(location.search);
 if (!nodeId) fail(MISSING);
 let here = await showCrumbs($('crumbs'), nodeId, { linkLast: false });
@@ -261,6 +266,7 @@ setInterval(refreshTimes, 60_000);
 await setupTemplates();
 setupNewMenu();
 // The command palette offers the same uploads and New folder as the New menu, for people who may add.
+setupTour();
 addPaletteActions(() => {
   if (!canAdd) return [];
   const actions = [{ key: 'upload-files', label: 'Upload files', detail: `To ${self.name}`, keywords: 'add files', run: () => $('pick-files').click() }];
@@ -483,6 +489,7 @@ function takePage(result) {
 
 function render() {
   $('empty').hidden = items.length > 0;
+  if (items.length === 0) showEmpty();
   $('more').hidden = !next;
   watcher?.disconnect();
   watcher = null;
@@ -893,6 +900,17 @@ function showSelection() {
   $('bulk-cut').disabled = $('bulk-move').disabled;
   $('bulk-copy').disabled = state.count === 0;
   $('bulk-delete').disabled = state.count === 0 || !allowed.every((a) => a.remove);
+  // The count pops when it changes, and the buttons that wake up with the first choice light up.
+  if (state.count !== shownCount && motionNow() === 'lively') {
+    $('selected-count').animate([{ transform: 'scale(.7)', opacity: 0.4 }, { transform: 'scale(1.15)' }, { transform: 'none', opacity: 1 }], { duration: 320, easing: 'cubic-bezier(.2,.8,.3,1.4)' });
+    if (shownCount === 0) {
+      ['bulk-move', 'bulk-cut', 'bulk-copy', 'bulk-delete'].forEach((id, index) => {
+        if ($(id).disabled || $(id).hidden) return;
+        $(id).animate([{ boxShadow: '0 0 0 0 transparent' }, { boxShadow: '0 0 0 4px var(--accent-ink)' }, { boxShadow: '0 0 0 0 transparent' }], { duration: 500, delay: index * 60, easing: 'ease-out' });
+      });
+    }
+  }
+  shownCount = state.count;
 }
 
 function selectedItems() {
@@ -970,14 +988,57 @@ function row(item) {
   return tr;
 }
 
+/**
+ * When this person last opened library `id` in this browser, before this visit (null the first
+ * time); this visit is remembered for the next one.
+ */
+function lastVisitOf(id) {
+  if (!visits.has(id)) {
+    const key = `sharecraft-library-visit:${id}`;
+    let before = null;
+    try {
+      before = globalThis.localStorage.getItem(key);
+      globalThis.localStorage.setItem(key, new Date().toISOString());
+    } catch {
+      before = null;
+    }
+    visits.set(id, before);
+  }
+  return visits.get(id);
+}
+
+/**
+ * What an empty folder says: to someone who may add, an open invitation to drop files here (or
+ * pick them), with an arrow bobbing towards it; to anyone else, that there is nothing yet.
+ */
+function showEmpty() {
+  const box = $('empty');
+  const invite = canAdd && structureOk();
+  box.classList.toggle('drop-invite', invite);
+  if (!invite) {
+    box.replaceChildren('There is nothing here yet.');
+    return;
+  }
+  const pick = h('button', { type: 'button', class: 'plain' }, 'Choose files');
+  pick.addEventListener('click', () => $('pick-files').click());
+  box.replaceChildren(
+    h('span', { class: 'drop-arrow', 'aria-hidden': 'true' }, '↓'),
+    h('strong', {}, 'Nothing here yet'),
+    h('span', {}, 'Drop files anywhere on this page to put them here, or '),
+    pick,
+  );
+}
+
 /** The Modified cell: "5 minutes ago", with the exact time in its title and for screen readers. */
 function modifiedCell(item) {
   if (item.kind !== 'document') return { nodes: [h('span', { class: 'none', 'aria-hidden': 'true' }, '—')], short: '' };
   if (!item.revised_at) return { nodes: [h('span', { class: 'meta' }, 'Not saved yet')], short: 'Not saved yet' };
   const exact = formatDate(item.revised_at);
   const words = relativeTime(item.revised_at);
+  const fresh = libraryStep && changedSince(item.revised_at, lastVisitOf(libraryStep.id));
   return {
     nodes: [
+      fresh ? h('span', { class: 'changed-dot', title: 'Changed since your last visit' }, h('span', { class: 'visually-hidden' }, 'Changed since your last visit. ')) : null,
       h('time', { datetime: item.revised_at, title: exact, 'data-at': item.revised_at }, words),
       h('span', { class: 'visually-hidden' }, ` (${exact})`),
     ],
@@ -1180,8 +1241,33 @@ function startUploads(files) {
 function uploadsIdle() {
   tray.idle();
   const arrived = uploads.entries.filter((entry) => entry.status === 'done');
-  if (arrived.some((entry) => entry.destination.id === nodeId)) reload();
-  else if (arrived.length) tree?.refresh();
+  if (arrived.length) learn('upload');
+  if (arrived.some((entry) => entry.destination.id === nodeId)) {
+    // The new rows land with a pop, one after another, once the folder is read again.
+    const ids = new Set(arrived.map((entry) => entry.docId).filter(Boolean));
+    reload().then(() => {
+      const rows = [...document.querySelectorAll('#file-rows tr[data-id], #items [data-id]')].filter((row) => ids.has(row.dataset.id));
+      landRows(rows);
+    });
+  } else if (arrived.length) tree?.refresh();
+  if (arrived.length && arrived.length === uploads.entries.length) sparks(document.querySelector('.upload-tray .tray-title'));
+}
+
+/** Uploaded rows land: each drops in with a short accent glow, 60 ms apart (lively motion). */
+function landRows(rows) {
+  if (motionNow() !== 'lively') return;
+  rows.slice(0, 20).forEach((row, index) => {
+    // Instead of the plain arrival every new row gets (flee.js), not on top of it.
+    for (const animation of row.getAnimations()) animation.cancel();
+    row.animate(
+      [
+        { transform: 'translateY(-14px) scale(1.02)', opacity: 0, boxShadow: 'inset 3px 0 0 var(--accent-ink)' },
+        { transform: 'none', opacity: 1, boxShadow: 'inset 3px 0 0 var(--accent-ink)', offset: 0.5 },
+        { boxShadow: 'inset 3px 0 0 transparent' },
+      ],
+      { duration: 900, delay: index * 60, easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'backwards' },
+    );
+  });
 }
 
 // Leaving the page would stop the uploads, so the browser asks first.
@@ -1324,6 +1410,9 @@ $('bulk-copy').addEventListener('click', () => askMove(selectedItems(), 'copy'))
  */
 async function deleteItems(list) {
   if (list.length === 0) return;
+  // They fly into the recycle bin (the More menu holds it) while the server moves them there.
+  const rows = list.map((item) => document.querySelector(`#file-rows tr[data-id="${CSS.escape(item.id)}"], #items [data-id="${CSS.escape(item.id)}"]`));
+  flyTo(rows, bin-link.offsetParent ? bin-link : more-button);
   if (list.length === 1 && actionsFor === list[0].id) {
     const at = items.findIndex((item) => item.id === list[0].id);
     actionsFor = (items[at + 1] ?? items[at - 1])?.id ?? null;
@@ -1337,6 +1426,12 @@ async function deleteItems(list) {
  * some failed, or names had to change, every item is listed under the bar.
  */
 async function runBulk(op, list, place, from = nodeId) {
+  // A move or copy sends the rows flying into the folder in the tree, when it is on screen.
+  if (place && op !== 'delete') {
+    const folder = [...document.querySelectorAll('li[role=treeitem]')].find((li) => li.dataset.id === place.id);
+    const name = folder?.querySelector('.tree-name');
+    if (name?.offsetParent) flyTo(list.map((item) => document.querySelector(`#file-rows tr[data-id="${CSS.escape(item.id)}"], #items [data-id="${CSS.escape(item.id)}"]`)), name);
+  }
   note('', false);
   $('bulk-results-box').hidden = true;
   $('bulk-results').hidden = true;

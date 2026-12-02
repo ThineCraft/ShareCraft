@@ -48,6 +48,7 @@ import { addShortcut, isMacPlatform } from './shortcuts.js';
 import { runLatestAction, showToast } from './toast.js';
 import { buildUndo, isUndoKey, performUndo } from './undo.js';
 import { settle, settleAll } from './skeleton.js';
+import { flyTo } from './flee.js';
 
 const PAGE = 500; // entries asked for at a time
 const LOAD = 2000; // entries loaded before "Show more" asks for the rest
@@ -232,6 +233,8 @@ function render({ keepFocus = true } = {}) {
 
   const narrowed = filtering(filters);
   $('empty').hidden = shown.length > 0;
+  // Nothing at all in the bin (not just nothing matching): an all-clear mark.
+  $('empty').classList.toggle('all-clear', entries.length === 0);
   $('empty-text').textContent =
     entries.length === 0 ? emptyText(stage) : `Nothing matches${filters.text.trim() ? ` “${filters.text.trim()}”` : ' these filters'}.`;
   $('clear-filters').hidden = !(entries.length > 0 && narrowed);
@@ -487,6 +490,8 @@ async function refresh(focusId) {
 async function restoreEntries(list) {
   if (busy || list.length === 0) return;
   busy = true;
+  // They fly back up to the site they came from (the breadcrumb) while the server restores them.
+  flyTo(list.map((entry) => rowFor(entry.id)), [...$('crumbs').querySelectorAll('a')].at(-1) ?? $('crumbs'));
   note('', false);
   showSelection();
   const restored = [];

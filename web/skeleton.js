@@ -13,6 +13,8 @@
 // This module is loaded by a script tag of its own before the page's module, so it runs as soon
 // as the page's HTML is in, without waiting for the page's other modules.
 
+import { freshPick, leave, motionNow, watchArrivals } from './flee.js';
+
 // ---- the shapes (pure) ----
 
 /** An element of a shape: `tag.class.class` and its children. */
@@ -428,7 +430,19 @@ export function rememberChrome() {
  * browser has them and motion is welcome; otherwise just runs it. Answers when it has run.
  */
 export async function softly(update) {
-  const still = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  // Started by a click (flee.js): the page scatters from what was clicked, changes, and the parts
+  // that stay come back while the new ones arrive.
+  if (freshPick() && motionNow() !== 'off') {
+    const bringBack = await leave();
+    try {
+      await update();
+    } finally {
+      bringBack();
+      watchArrivals();
+    }
+    return undefined;
+  }
+  const still = motionNow() === 'off';
   if (typeof document === 'undefined' || !document.startViewTransition || still) return update();
   let ran = false;
   const transition = document.startViewTransition(() => {

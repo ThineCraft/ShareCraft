@@ -32,6 +32,8 @@ import {
 import { avatarColour, initials } from './account.js';
 import { setupMenu } from './menu.js';
 import { showToast } from './toast.js';
+import { learn } from './quests.js';
+import { motionNow } from './flee.js';
 import { accessSummary, comboboxFilter, looksLikeEmail, permsSentence, sortEntries } from './share.js';
 import { settle, settleAll } from './skeleton.js';
 
@@ -317,6 +319,20 @@ async function removeEntry(principal, name) {
   refocus = { index: Math.max(0, rows.indexOf(document.activeElement)) };
   const result = await api('DELETE', `/nodes/${seg(nodeId)}/access/${seg(principal.kind)}/${seg(principal.id)}`);
   note(result.ok ? `${name} was removed.` : messageFor(result.error), !result.ok);
+  // Someone removed folds out of the list before it is drawn again.
+  const entry = $('assignments').querySelector(`[data-key="${CSS.escape(`${principal.kind}:${principal.id}`)}"]`);
+  if (result.ok && entry && motionNow() === 'lively') {
+    const height = entry.offsetHeight;
+    const out = entry.animate(
+      [
+        { opacity: 1, transform: 'none', height: `${height}px` },
+        { opacity: 0, transform: 'translateX(32px)', height: `${height}px`, offset: 0.6 },
+        { opacity: 0, transform: 'translateX(32px)', height: '0px', paddingTop: '0px', paddingBottom: '0px' },
+      ],
+      { duration: 380, easing: 'ease-in', fill: 'forwards' },
+    );
+    await Promise.race([out.finished.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 500))]);
+  }
   await refresh();
 }
 
@@ -521,7 +537,22 @@ $('share-form').addEventListener('submit', async (event) => {
   const said = done.length ? `Shared with ${done.join(', ')} as ${roleName}.` : '';
   if (problems.length) note([said, ...problems].filter(Boolean).join(' '), true);
   else note(said, false);
+  // The people just given access slide into the list.
+  const before = new Set([...$('assignments').querySelectorAll('.share-entry')].map((entry) => entry.dataset.key));
   await refresh();
+  const added = [...$('assignments').querySelectorAll('.share-entry')].filter((entry) => !before.has(entry.dataset.key));
+  if (motionNow() === 'lively') {
+    added.forEach((entry, index) =>
+      entry.animate(
+        [
+          { opacity: 0, transform: 'translateX(-24px)', boxShadow: 'inset 3px 0 0 var(--accent-ink)' },
+          { opacity: 1, transform: 'none', boxShadow: 'inset 3px 0 0 var(--accent-ink)', offset: 0.5 },
+          { boxShadow: 'inset 3px 0 0 transparent' },
+        ],
+        { duration: 900, delay: index * 60, easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'backwards' },
+      ),
+    );
+  }
 });
 
 // ---- inheritance ----
@@ -616,6 +647,7 @@ $('link-form').addEventListener('submit', async (event) => {
   if (!result.ok) return showMessage($('link-error'), messageFor(result.error));
   // The address is shown now; the server keeps no copy, and this page keeps it only while open.
   madeNow.set(result.data.id, result.data.url);
+  learn('link');
   $('link-fields').hidden = true;
   $('link-url').value = result.data.url;
   $('link-notice').textContent = ANYONE_NOTICE;

@@ -368,6 +368,8 @@ export function openShortcutSheet() {
   );
   sheet.remember(document.activeElement);
   sheet.showModal();
+  // A skill learned (quests.js listens; this module imports nothing).
+  globalThis.dispatchEvent?.(new CustomEvent('sharecraft-learn', { detail: 'keys' }));
   sheet.querySelector('button').focus();
 }
 

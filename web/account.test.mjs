@@ -89,7 +89,7 @@ function loadAppearance({ stored = null, prefersDark = false, storageThrows = fa
     media.matches = dark;
     for (const fn of listeners) fn();
   };
-  return { api: context.sharecraftAppearance, props, attrs, store, change };
+  return { api: context.sharecraftAppearance, motion: context.sharecraftMotion, props, attrs, store, change };
 }
 
 test('resolveAppearance: System follows the device, Light and Dark do not', () => {
@@ -137,4 +137,27 @@ test('version_shown_at_the_foot_of_signed_in_pages', () => {
   for (const bad of [undefined, null, '', 42, '<b>1</b>', '1.0 beta', 'x'.repeat(41)]) {
     assert.equal(versionText(bad), null, String(bad));
   }
+});
+
+test('appearance.js shows the motion choice on <html> and keeps a new one', () => {
+  const page = loadAppearance();
+  assert.equal(page.attrs.get('data-motion'), 'lively');
+  assert.equal(page.motion.set('calm'), 'calm');
+  assert.equal(page.attrs.get('data-motion'), 'calm');
+  assert.equal(page.store.get('sharecraft-motion'), 'calm');
+});
+
+test('appearance.js brings Back in from the left and Forward from the right', () => {
+  const { traverseDirection } = loadAppearance().motion;
+  assert.equal(traverseDirection({ navigationType: 'traverse', from: { index: 3 }, entry: { index: 2 } }), 'up');
+  assert.equal(traverseDirection({ navigationType: 'traverse', from: { index: 2 }, entry: { index: 3 } }), 'deeper');
+  assert.equal(traverseDirection({ navigationType: 'push', from: { index: 2 }, entry: { index: 3 } }), null);
+  assert.equal(traverseDirection({ navigationType: 'traverse', from: null, entry: { index: 3 } }), null);
+  assert.equal(traverseDirection(null), null);
+});
+
+test('a Back whose arrival entry reads -1 goes by the current entry', () => {
+  const { traverseDirection } = loadAppearance().motion;
+  assert.equal(traverseDirection({ navigationType: 'traverse', from: { index: 30 }, entry: { index: -1 } }, 29), 'up');
+  assert.equal(traverseDirection({ navigationType: 'traverse', from: { index: 30 }, entry: { index: -1 } }, -1), null);
 });
