@@ -1801,6 +1801,15 @@ pub(crate) async fn change(
 
     let branch = body.branch.filter(|b| *b != config.branch);
     let folder = body.folder.filter(|f| *f != config.folder);
+    // GitHub track: a read-and-write library commits to its branch; a new branch or folder is
+    // taken only while it is read-only, so switching back runs D171's checks on it (a protected
+    // branch never receives a commit).
+    if config.kind == SourceKind::Github
+        && config.mode == records::SourceMode::ReadWrite
+        && (branch.is_some() || folder.is_some())
+    {
+        return Err(ApiError::GithubReadWrite);
+    }
     let poll_seconds = body.poll_seconds.filter(|s| *s != config.poll_seconds);
     // Clearing a token that is not there changes nothing.
     let clear = clear && config.token.is_some();

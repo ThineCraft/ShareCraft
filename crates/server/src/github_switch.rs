@@ -35,6 +35,11 @@ const UNREACHABLE: &str =
 const SLOW_DOWN: &str =
     "GitHub asked ShareCraft to slow down, so nothing was changed. Try again later.";
 
+/// The sentence of `409 github_read_write`: a read-and-write library's branch and folder change
+/// only while it is read-only, so the switch back runs its checks on the new branch.
+pub(crate) const READ_WRITE_KEEPS_BRANCH: &str = "Make the library read-only before changing its \
+     branch or folder. Making it read and write again checks the new branch first.";
+
 /// The few bytes of the write check's blob.
 const CHECK_BLOB: &[u8] = b"ShareCraft write check\n";
 

@@ -651,6 +651,70 @@ async fn back_to_read_only_discards_into_history_when_told() {
     assert_eq!(covered, 1, "the discarded bytes in History");
 }
 
+async fn change_source(env: &Env, body: Value) -> (StatusCode, Value) {
+    env.call(
+        &env.admin,
+        Method::PATCH,
+        &format!("/api/libraries/{}/source", env.library.0),
+        Some(body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_read_write_library_keeps_its_branch_and_folder() {
+    let env = Env::new().await;
+    env.fake.commit("dev", &[("dev.md", b"dev".to_vec())]);
+    for body in [json!({ "branch": "dev" }), json!({ "folder": "notes" })] {
+        let (status, answer) = change_source(&env, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}: {answer}");
+        assert_eq!(answer["error"], "github_read_write", "{answer}");
+    }
+    let (config, _) = env
+        .server
+        .records_db()
+        .source_of(env.library)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((config.branch.as_str(), config.folder.as_str()), ("main", ""));
+    // The poll time is not the branch: it still changes.
+    let (status, answer) = change_source(&env, json!({ "poll_seconds": 600 })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+#[tokio::test]
+async fn a_protected_branch_chosen_while_read_only_is_checked_on_the_way_back() {
+    let env = Env::new().await;
+    env.fake.commit("dev", &[("dev.md", b"dev".to_vec())]);
+    env.fake
+        .ruleset("dev", common::fake_github::FakeRule::PullRequests);
+    let (status, body) = switch_back(&env, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = change_source(&env, json!({ "branch": "dev" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = change_source(&env, json!({ "mode": "read_write" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "github_branch_protected", "{body}");
+    let before = env.fake.commits_on("dev").len();
+    sync_once(&env.state, env.library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    env.drain().await;
+    assert_eq!(env.fake.commits_on("dev").len(), before, "nothing committed");
+    assert_eq!(
+        env.server
+            .records_db()
+            .source_of(env.library)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .mode,
+        SourceMode::ReadOnly
+    );
+}
+
 #[tokio::test]
 async fn disconnect_asks_the_same() {
     let env = Env::new().await;

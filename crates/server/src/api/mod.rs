@@ -630,6 +630,9 @@ pub(crate) enum ApiError {
     GithubLfsPath,
     /// `409 source_writes_pending` with how many changes wait to go to GitHub.
     GithubWritesWaiting(u64),
+    /// 409 `github_read_write`: a read-and-write GitHub library keeps its branch and folder; it
+    /// is made read-only first, and the switch back checks the new branch (D171).
+    GithubReadWrite,
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -936,6 +939,7 @@ impl ApiError {
             ApiError::GithubBranchProtected(_) => (StatusCode::CONFLICT, "github_branch_protected"),
             ApiError::GithubLfsPath => (StatusCode::CONFLICT, "github_lfs_path"),
             ApiError::GithubWritesWaiting(_) => (StatusCode::CONFLICT, "source_writes_pending"),
+            ApiError::GithubReadWrite => (StatusCode::CONFLICT, "github_read_write"),
             ApiError::S3NotWritable => (StatusCode::UNPROCESSABLE_ENTITY, "s3_not_writable"),
             ApiError::ReadWriteAdminOnly => (StatusCode::FORBIDDEN, "read_write_admin_only"),
             ApiError::SharePointWriteCheckFailed(_) => (
@@ -1371,6 +1375,9 @@ impl IntoResponse for ApiError {
                 "message": crate::github_switch::WAITING,
                 "count": count,
             }),
+            ApiError::GithubReadWrite => {
+                json!({ "error": code, "message": crate::github_switch::READ_WRITE_KEEPS_BRANCH })
+            }
             ApiError::SourceCopyIncomplete { made, .. } => json!({
                 "error": code,
                 "made": made,
