@@ -286,14 +286,27 @@ fn entry_covers(c: &ShareConn, entry: Uuid) -> Vec<String> {
         .collect()
 }
 
-/// The covered files the tries of the entry `entry` left in the holding folder, any day: a try
-/// that wrote over the share's file and stopped before ShareCraft recorded it leaves one there,
-/// for the next try to keep (F4).
-pub async fn covers_of(c: &ShareConn, entry: Uuid) -> Vec<String> {
+/// The covered files the tries of the entry `entry` left in the holding folder, any day, to be
+/// kept: a try that wrote over the share's file and stopped before ShareCraft recorded it leaves
+/// one there, for the next try to keep (F4). One that needs no keeping (a reservation, the
+/// version ShareCraft knew, `base`) is removed.
+pub async fn covers_of(c: &ShareConn, entry: Uuid, base: Option<&ShareBase>) -> Vec<String> {
     let c = c.clone();
-    blocking(move || Ok(entry_covers(&c, entry)))
-        .await
-        .unwrap_or_default()
+    let base = base.cloned();
+    blocking(move || {
+        let mut keep = Vec::new();
+        for held in entry_covers(&c, entry) {
+            if nothing_to_keep(&c, &held, base.as_ref(), entry) {
+                let _ = c.fs.remove_file(&c.root, &c.at(&held));
+                remove_empty_up(&c, parent_of(&held), BIN);
+            } else {
+                keep.push(held);
+            }
+        }
+        Ok(keep)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// A free folder in the holding folder for this try's covered file: `<entry>`, or `<entry>-2`

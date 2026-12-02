@@ -430,8 +430,14 @@ async fn send_row(
     }
     let new_file = base.is_none();
     let sha = crate::s3_sign::hex(&row.blob.sha256);
-    // A step made before a restart and not recorded: the share holds these bytes already.
+    // A step made before a restart and not recorded: the share holds these bytes already. What
+    // that try covered is kept before the write is taken as sent (F4).
     if share_sha(conn, &target, row.blob.size).await.as_deref() == Some(sha.as_str()) {
+        let covers = share_write::covers_of(conn, entry_id(seq), base.as_ref()).await;
+        if !keep_all_covered(state, conn, row.library, row.node, &covers, now).await {
+            defer(state, row, now + time::Duration::seconds(HELD_SECONDS)).await;
+            return Step::Untouched;
+        }
         return match stat_of(conn, &target).await {
             Ok(stat) => {
                 let written = Written {
@@ -463,6 +469,20 @@ async fn send_row(
         .await;
         match answer {
             Ok(written) => {
+                // Every version this entry's tries covered is kept before the write is taken
+                // as sent; one that cannot be recorded leaves the entry waiting (F4).
+                let mut covers: Vec<String> = written.covered.iter().cloned().collect();
+                if written.covered.is_some() {
+                    for held in share_write::covers_of(conn, entry_id(seq), base.as_ref()).await {
+                        if !covers.contains(&held) {
+                            covers.push(held);
+                        }
+                    }
+                }
+                if !keep_all_covered(state, conn, row.library, row.node, &covers, now).await {
+                    defer(state, row, now + time::Duration::seconds(HELD_SECONDS)).await;
+                    return Step::Untouched;
+                }
                 if n > 1 {
                     renamed_by_sharepoint(
                         state,
@@ -481,9 +501,6 @@ async fn send_row(
                         true,
                         json!({ "library": row.library.0.to_string() }),
                     );
-                }
-                if let Some(covered) = &written.covered {
-                    keep_covered(state, conn, row.library, row.node, covered, now).await;
                 }
                 return record_sent(state, row, &sent_to, &written, now).await;
             }
@@ -636,9 +653,46 @@ pub(crate) fn decide_share(
     }
 }
 
+/// Keeps every one of `covers` ([`keep_covered`]); `false` when one could not be recorded, and
+/// the write is then not taken as sent: it is tried again, and finds them again (F4).
+async fn keep_all_covered(
+    state: &AppState,
+    conn: &ShareConn,
+    library: NodeId,
+    node: NodeId,
+    covers: &[String],
+    now: OffsetDateTime,
+) -> bool {
+    if covers.is_empty() {
+        return true;
+    }
+    let named: std::collections::HashSet<String> =
+        match state.db().share_holding_named(library).await {
+            Ok(named) => named.into_iter().collect(),
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read what the holding folder keeps: {e}");
+                return false;
+            }
+        };
+    for held in covers.iter().filter(|held| !named.contains(*held)) {
+        if keep_covered(state, conn, library, node, held, now)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// The share's own version a write went on top of, kept in the holding folder at `held`
 /// (D158): read into ShareCraft and recorded as a covered version of `node`, with its place in
-/// the holding folder; `share.covered` is logged. A copy that cannot be read stays there.
+/// the holding folder, in one transaction; `share.covered` is logged. A copy that cannot be
+/// read stays there, recorded.
+///
+/// # Errors
+/// The version could not be recorded: the copy stays in the holding folder, and the write
+/// waits (F4).
 async fn keep_covered(
     state: &AppState,
     conn: &ShareConn,
@@ -646,7 +700,7 @@ async fn keep_covered(
     node: NodeId,
     held: &str,
     now: OffsetDateTime,
-) {
+) -> Result<(), ()> {
     let stat = stat_of(conn, held).await.ok();
     let fs = conn.fs.clone();
     let root = conn.root.clone();
@@ -674,15 +728,12 @@ async fn keep_covered(
         covered: true,
         now,
     };
-    match state.db().record_version(&version).await {
-        Ok(revision) => {
-            if let Err(e) = state.db().set_held_path(&revision, held).await {
-                eprintln!("sharecraft-server: cannot record where a covered version is: {e}");
-            }
-        }
-        Err(e) => eprintln!("sharecraft-server: a covered file-share version was not kept: {e}"),
-    }
+    let recorded = state.db().record_held_version(&version, held).await;
     drop(stored);
+    if let Err(e) = recorded {
+        eprintln!("sharecraft-server: a covered file-share version was not kept: {e}");
+        return Err(());
+    }
     eprintln!("sharecraft-server: a file-share version was kept before ShareCraft wrote over it");
     event(
         state,
@@ -694,6 +745,7 @@ async fn keep_covered(
             "size": stat.map_or(0, |s| s.size),
         }),
     );
+    Ok(())
 }
 
 /// A restored file whose copy waits in the holding folder goes back to `target` (D162),

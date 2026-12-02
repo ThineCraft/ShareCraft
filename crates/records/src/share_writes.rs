@@ -147,6 +147,28 @@ impl Db {
         Ok(done.rows_affected())
     }
 
+    /// Records the covered version `v` of a file and where on the share it is kept (D158), in
+    /// one transaction, and answers its revision: the holding folder's sweep spares it only once
+    /// both are recorded (F4).
+    ///
+    /// # Errors
+    /// A database failure; nothing is recorded then.
+    pub async fn record_held_version(
+        &self,
+        v: &crate::NewVersion<'_>,
+        held_path: &str,
+    ) -> Result<String, DbError> {
+        let mut tx = self.pool().begin().await?;
+        let revision = crate::sharepoint_queue::insert_version(&mut tx, v).await?;
+        sqlx::query("update source_versions set held_path = $2 where revision = $1")
+            .bind(&revision)
+            .bind(held_path)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(revision)
+    }
+
     /// Records where on the share a covered version of a file is kept (D158).
     ///
     /// # Errors

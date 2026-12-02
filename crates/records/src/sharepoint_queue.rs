@@ -418,7 +418,7 @@ fn version_from_row(row: &PgRow) -> Result<SourceVersion, sqlx::Error> {
 /// Records `v` on `conn` and answers its revision. A version with a SharePoint version id that
 /// is already recorded for the node is updated and keeps its revision, its reason and any
 /// bytes it already holds. The bytes, if given, are pinned in the cache.
-async fn insert_version(
+pub(crate) async fn insert_version(
     conn: &mut PgConnection,
     v: &NewVersion<'_>,
 ) -> Result<String, sqlx::Error> {

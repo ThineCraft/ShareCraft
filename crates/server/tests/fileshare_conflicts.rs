@@ -355,3 +355,102 @@ async fn a_file_renamed_on_the_share_while_a_save_waits_ends_as_two() {
     assert_eq!(env.fake.bytes("a.txt").as_deref(), Some(b"ours".as_slice()));
     assert_eq!(env.fake.bytes("b.txt").as_deref(), Some(b"one".as_slice()));
 }
+
+/// The holding folder's id of the queued entry of `node`, as the sender names it.
+async fn entry_of(env: &Env, node: NodeId) -> Uuid {
+    let queue = env.db().write_queue(env.library).await.unwrap();
+    let seq = queue.iter().find(|e| e.node == node).expect("queued").seq;
+    Uuid::from_u128(u128::from(seq.unsigned_abs()))
+}
+
+#[tokio::test]
+async fn a_cover_left_by_a_stopped_try_is_kept_by_the_next() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    let node = env.node(env.library, "a.txt").await;
+    env.upload(env.library, "a.txt", b"ours").await;
+    let entry = entry_of(&env, node).await;
+    // An earlier try wrote over a changed file and stopped before anything was recorded.
+    let held = format!(
+        ".sharecraft-bin/covered/2026-12-01/{}/a.txt",
+        entry.simple()
+    );
+    env.fake.put(&held, b"changed outside");
+    env.fake.put("a.txt", b"ours");
+
+    env.send_all().await;
+
+    assert_eq!(env.queued().await, 0);
+    let versions = env.db().versions_of(node).await.unwrap();
+    let kept = versions
+        .iter()
+        .find(|v| v.covered)
+        .expect("the cover is kept in History");
+    assert_eq!(kept.sha256, Some(sha(b"changed outside")));
+    let named = env.db().share_holding_named(env.library).await.unwrap();
+    assert!(named.contains(&held), "{named:?}");
+    assert_eq!(env.events("share.covered").await, 1);
+}
+
+#[tokio::test]
+async fn a_write_whose_cover_cannot_be_recorded_waits_and_keeps_it() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    let node = env.node(env.library, "a.txt").await;
+    env.fake.put("a.txt", b"changed outside");
+    // Recording a covered version fails until the trigger goes.
+    let pool = env.db().test_pool().clone();
+    sqlx::query(
+        "create function refuse_covered() returns trigger language plpgsql as \
+         $$ begin raise exception 'refused for the test'; end $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger refuse_covered before insert on source_versions \
+         for each row when (new.covered) execute function refuse_covered()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    env.upload(env.library, "a.txt", b"ours").await;
+    env.send_all().await;
+
+    assert_eq!(env.queued().await, 1, "not taken as sent");
+    assert_eq!(env.covered().len(), 1, "{:?}", env.fake.paths());
+    assert!(
+        env.db()
+            .versions_of(node)
+            .await
+            .unwrap()
+            .iter()
+            .all(|v| !v.covered)
+    );
+
+    sqlx::query("drop trigger refuse_covered on source_versions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The next try finds the cover in the holding folder and keeps it.
+    let now = OffsetDateTime::now_utc() + time::Duration::seconds(62);
+    for _ in 0..8 {
+        if send_due(&env.state, now).await == 0 {
+            break;
+        }
+    }
+
+    assert_eq!(env.queued().await, 0);
+    let kept = env.db().versions_of(node).await.unwrap();
+    let kept = kept
+        .iter()
+        .find(|v| v.covered)
+        .expect("kept on the next try");
+    assert_eq!(kept.sha256, Some(sha(b"changed outside")));
+    let named = env.db().share_holding_named(env.library).await.unwrap();
+    assert_eq!(
+        named,
+        env.covered(),
+        "the held copy is named, so the sweep spares it"
+    );
+    assert_eq!(env.fake.bytes("a.txt").as_deref(), Some(b"ours".as_slice()));
+}
