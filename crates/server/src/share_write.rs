@@ -196,11 +196,136 @@ fn write_blocking(
         let _ = c.fs.remove_file(&c.root, &c.at(&temp));
         return Err(fault);
     }
-    let answer = put_in_place(c, path, &temp, name, base, entry, today);
+    let answer = put_in_place(c, path, &temp, name, sha256, base, entry, today);
     if answer.is_err() {
         let _ = c.fs.remove_file(&c.root, &c.at(&temp));
     }
     answer
+}
+
+/// What ShareCraft writes in a name it reserves for a new file (D156): it tells a reader what
+/// the file is, and lets a later try of the same entry know the name as its own (O9).
+fn reservation(entry: Uuid) -> Vec<u8> {
+    format!(
+        "ShareCraft reserved this name for a file it is writing ({}).\n",
+        entry.simple()
+    )
+    .into_bytes()
+}
+
+/// Reserves the name `path` for the entry `entry`: `NameTaken` when something has it.
+fn reserve_name(c: &ShareConn, path: &str, entry: Uuid) -> Result<(), ShareFault> {
+    let mut writer = c.fault(c.fs.create_new(&c.root, &c.at(path)))?;
+    let written = writer
+        .write_all(&reservation(entry))
+        .and_then(|()| writer.flush());
+    drop(writer);
+    if let Err(e) = written {
+        let _ = c.fs.remove_file(&c.root, &c.at(path));
+        return Err(fault_of(&e));
+    }
+    Ok(())
+}
+
+/// Whether the file at `path` is the reservation of the entry `entry`.
+fn is_reservation(c: &ShareConn, path: &str, entry: Uuid) -> bool {
+    let wanted = reservation(entry);
+    let Ok(stat) = c.fs.stat_own(&c.root, &c.at(path)) else {
+        return false;
+    };
+    if stat.kind != FsKind::File || stat.size != wanted.len() as u64 {
+        return false;
+    }
+    let mut read = Vec::new();
+    c.fs.open_own(&c.root, &c.at(path))
+        .and_then(|mut reader| reader.read_to_end(&mut read))
+        .is_ok()
+        && read == wanted
+}
+
+/// Removes the reservation of `entry` at `path`, and nothing else that has the name by then.
+fn remove_reservation(c: &ShareConn, path: &str, entry: Uuid) {
+    if is_reservation(c, path, entry) {
+        let _ = c.fs.remove_file(&c.root, &c.at(path));
+    }
+}
+
+/// The folders of the holding folder that tries of the entry `entry` kept a covered file in,
+/// any day: `covered/<day>/<entry>`, and `<entry>-2` on up when a later try needed its own.
+fn entry_dirs(c: &ShareConn, entry: Uuid) -> Vec<String> {
+    let id = entry.simple().to_string();
+    let covered = format!("{BIN}/covered");
+    let mut found = Vec::new();
+    for (day, _) in folders(c, &covered) {
+        let day_dir = join(&covered, &day);
+        for (name, _) in folders(c, &day_dir) {
+            let lower = name.to_lowercase();
+            let ours = lower == id
+                || lower
+                    .strip_prefix(&id)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|n| n.parse::<u32>().is_ok());
+            if ours {
+                found.push(join(&day_dir, &name));
+            }
+        }
+    }
+    found
+}
+
+/// The files the tries of the entry `entry` kept in the holding folder (any day).
+fn entry_covers(c: &ShareConn, entry: Uuid) -> Vec<String> {
+    entry_dirs(c, entry)
+        .into_iter()
+        .flat_map(|dir| {
+            children(c, &dir)
+                .into_iter()
+                .filter(|(_, kind)| *kind == FsKind::File)
+                .map(move |(name, _)| join(&dir, &name))
+        })
+        .collect()
+}
+
+/// The covered files the tries of the entry `entry` left in the holding folder, any day: a try
+/// that wrote over the share's file and stopped before ShareCraft recorded it leaves one there,
+/// for the next try to keep (F4).
+pub async fn covers_of(c: &ShareConn, entry: Uuid) -> Vec<String> {
+    let c = c.clone();
+    blocking(move || Ok(entry_covers(&c, entry)))
+        .await
+        .unwrap_or_default()
+}
+
+/// A free folder in the holding folder for this try's covered file: `<entry>`, or `<entry>-2`
+/// on up when an earlier try of the entry kept one there today.
+fn free_entry_dir(c: &ShareConn, entry: Uuid, today: Date) -> String {
+    let base = format!("{BIN}/covered/{today}/{}", entry.simple());
+    let mut candidate = base.clone();
+    let mut n = 1;
+    while n < 100 && c.fs.stat_own(&c.root, &c.at(&candidate)).is_ok() {
+        n += 1;
+        candidate = format!("{base}-{n}");
+    }
+    candidate
+}
+
+/// Whether the file at `relative` holds the bytes `sha256` (of `size` bytes).
+fn holds(c: &ShareConn, relative: &str, sha256: &str) -> bool {
+    let Ok(stat) = c.fs.stat_own(&c.root, &c.at(relative)) else {
+        return false;
+    };
+    stat.kind == FsKind::File
+        && stat.size <= READ_BACK_LIMIT
+        && c.fs
+            .open_own(&c.root, &c.at(relative))
+            .and_then(|mut reader| sha256_of(&mut reader))
+            .is_ok_and(|sha| sha.eq_ignore_ascii_case(sha256))
+}
+
+/// Whether the held file `held` needs no keeping: it is a try's reservation, or the version
+/// ShareCraft knew (`base`).
+fn nothing_to_keep(c: &ShareConn, held: &str, base: Option<&ShareBase>, entry: Uuid) -> bool {
+    is_reservation(c, held, entry) || base.is_some_and(|base| matches_base(c, held, base))
 }
 
 fn copy_to_temp(
@@ -229,61 +354,90 @@ fn copy_to_temp(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments, reason = "see write_content")]
 fn put_in_place(
     c: &ShareConn,
     path: &str,
     temp: &str,
     name: &str,
+    sha256: &str,
     base: Option<&ShareBase>,
     entry: Uuid,
     today: Date,
 ) -> Result<Written, ShareFault> {
-    let entry_dir = format!("{BIN}/covered/{today}/{}", entry.simple());
+    let mut there = match c.fs.stat_own(&c.root, &c.at(path)) {
+        Ok(_) => true,
+        Err(e) if fault_of(&e) == ShareFault::Gone => false,
+        Err(e) => return Err(fault_of(&e)),
+    };
+    let earlier = entry_covers(c, entry);
+    if !there && let Some(held) = earlier.iter().find(|held| last_name(held) == name) {
+        // An earlier try stopped between its two renames (F2): the share's file is in the
+        // holding folder and its name is free. It goes back first, and this try is made whole.
+        match c.fs.rename(&c.root, &c.at(held), &c.at(path)) {
+            Ok(()) => remove_empty_up(c, parent_of(held), BIN),
+            Err(e) if fault_of(&e) == ShareFault::NameTaken => {}
+            Err(e) => return Err(fault_of(&e)),
+        }
+        there = c.fs.stat_own(&c.root, &c.at(path)).is_ok();
+    } else if there && !earlier.is_empty() && holds(c, path, sha256) {
+        // An earlier try put these bytes there and stopped before it was recorded: done. What
+        // it covered is answered, unless it needs no keeping.
+        let _ = c.fs.remove_file(&c.root, &c.at(temp));
+        let covered = earlier
+            .into_iter()
+            .find(|held| !nothing_to_keep(c, held, base, entry));
+        let stat = c.fault(c.fs.stat_own(&c.root, &c.at(path)))?;
+        return Ok(Written {
+            size: stat.size,
+            modified_ns: stat.mtime_ns,
+            covered,
+            recreated: false,
+        });
+    }
+    let entry_dir = free_entry_dir(c, entry, today);
     let backup = join(&entry_dir, name);
     let mut recreated = false;
     let reserve = match base {
         None => true,
-        Some(_) => match c.fs.stat_own(&c.root, &c.at(path)) {
-            Ok(_) => false,
-            Err(e) if fault_of(&e) == ShareFault::Gone => {
-                recreated = true;
-                true
-            }
-            Err(e) => return Err(fault_of(&e)),
-        },
+        Some(_) if there => false,
+        Some(_) => {
+            recreated = true;
+            true
+        }
     };
     if reserve {
-        // The name is taken now, so nobody's file is replaced by a new one.
-        let reservation = c.fault(c.fs.create_new(&c.root, &c.at(path)))?;
-        drop(reservation);
+        // The name is taken now, so nobody's file is replaced by a new one. A reservation an
+        // earlier try of this entry left is this try's own (O9).
+        match reserve_name(c, path, entry) {
+            Ok(()) => {}
+            Err(ShareFault::NameTaken) if is_reservation(c, path, entry) => {}
+            Err(fault) => return Err(fault),
+        }
     }
     ensure_dirs(c, &entry_dir).inspect_err(|_| {
         if reserve {
-            let _ = c.fs.remove_file(&c.root, &c.at(path));
+            remove_reservation(c, path, entry);
         }
     })?;
     let replaced =
         c.fs.replace(&c.root, &c.at(path), &c.at(temp), &c.at(&backup));
-    match replaced {
-        Ok(Replaced::WithBackup | Replaced::TwoRenames) => {}
+    let failed = match replaced {
+        Ok(Replaced::WithBackup | Replaced::TwoRenames) => None,
         Err(e) if fault_of(&e) == ShareFault::Unsupported => {
-            two_renames(c, path, temp, &backup)?;
+            two_renames(c, path, temp, &backup).err()
         }
-        Err(e) => {
-            if reserve {
-                let _ = c.fs.remove_file(&c.root, &c.at(path));
-            }
-            remove_empty_up(c, &entry_dir, BIN);
-            return Err(fault_of(&e));
+        Err(e) => Some(fault_of(&e)),
+    };
+    if let Some(fault) = failed {
+        if reserve {
+            remove_reservation(c, path, entry);
         }
+        remove_empty_up(c, &entry_dir, BIN);
+        return Err(fault);
     }
     // Judged after the replace, so a change made meanwhile is never lost (D158).
-    let unchanged = if reserve {
-        c.fs.stat_own(&c.root, &c.at(&backup))
-            .is_ok_and(|stat| stat.size == 0)
-    } else {
-        base.is_some_and(|base| matches_base(c, &backup, base))
-    };
+    let unchanged = nothing_to_keep(c, &backup, base, entry);
     let covered = if unchanged {
         let _ = c.fs.remove_file(&c.root, &c.at(&backup));
         remove_empty_up(c, &entry_dir, BIN);

@@ -554,3 +554,210 @@ fn our_names_are_ours() {
     assert!(!is_ours("sharecraft-tmp-0a1b"));
     assert!(!is_ours("report.docx"));
 }
+
+/// Writes `bytes` over docs/a.txt (or as docs/new.txt when `base` is `None`) for `entry`.
+async fn write_a(
+    c: &ShareConn,
+    path: &str,
+    file: &Held,
+    base: Option<&ShareBase>,
+    entry: Uuid,
+) -> Result<server::share::write::Written, ShareFault> {
+    write_content(
+        c,
+        path,
+        &file.path,
+        &file.sha,
+        file.size,
+        base,
+        entry,
+        today(),
+    )
+    .await
+}
+
+fn covered_paths(share: &FakeShare) -> Vec<String> {
+    share
+        .paths()
+        .into_iter()
+        .filter(|p| p.starts_with(".sharecraft-bin/covered/") && p.ends_with(".txt"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_try_stopped_between_the_two_renames_is_made_whole() {
+    let share = share();
+    share.no_replace_file();
+    let c = conn(&share);
+    let file = held(b"new a");
+    let entry = Uuid::new_v4();
+    share.go_offline_after_renames(1);
+
+    let fault = write_a(&c, "docs/a.txt", &file, Some(&base_of_a()), entry)
+        .await
+        .unwrap_err();
+    assert_eq!(fault, ShareFault::Offline);
+    // As a crash leaves it: the share's file in the holding folder, its name free.
+    assert!(!share.exists("docs/a.txt"));
+    assert_eq!(covered_paths(&share).len(), 1);
+
+    share.offline(false);
+    let written = write_a(&c, "docs/a.txt", &file, Some(&base_of_a()), entry)
+        .await
+        .unwrap();
+
+    assert_eq!(share.bytes("docs/a.txt").unwrap(), b"new a");
+    assert_eq!(written.covered, None, "the share's file was the one known");
+    assert!(covered_paths(&share).is_empty(), "{:?}", share.paths());
+}
+
+#[tokio::test]
+async fn a_stopped_try_over_a_changed_file_keeps_the_share_version() {
+    let share = share();
+    share.put_at("docs/a.txt", b"someone's edit", 77);
+    share.no_replace_file();
+    let c = conn(&share);
+    let file = held(b"new a");
+    let entry = Uuid::new_v4();
+    share.go_offline_after_renames(1);
+    write_a(&c, "docs/a.txt", &file, Some(&base_of_a()), entry)
+        .await
+        .unwrap_err();
+
+    share.offline(false);
+    let written = write_a(&c, "docs/a.txt", &file, Some(&base_of_a()), entry)
+        .await
+        .unwrap();
+
+    assert_eq!(share.bytes("docs/a.txt").unwrap(), b"new a");
+    let covered = written.covered.expect("the share's version is kept");
+    assert_eq!(share.bytes(&covered).unwrap(), b"someone's edit");
+    assert_eq!(covered_paths(&share), vec![covered]);
+}
+
+#[tokio::test]
+async fn a_try_stopped_after_both_renames_is_adopted() {
+    let share = share();
+    share.put_at("docs/a.txt", b"someone's edit", 77);
+    share.no_replace_file();
+    let c = conn(&share);
+    let file = held(b"new a");
+    let entry = Uuid::new_v4();
+    share.go_offline_after_renames(2);
+    write_a(&c, "docs/a.txt", &file, Some(&base_of_a()), entry)
+        .await
+        .unwrap_err();
+    assert_eq!(share.bytes("docs/a.txt").unwrap(), b"new a");
+
+    share.offline(false);
+    share.clear_calls();
+    let written = write_a(&c, "docs/a.txt", &file, Some(&base_of_a()), entry)
+        .await
+        .unwrap();
+
+    assert_eq!(share.bytes("docs/a.txt").unwrap(), b"new a");
+    let covered = written
+        .covered
+        .expect("the earlier try's cover is answered");
+    assert_eq!(share.bytes(&covered).unwrap(), b"someone's edit");
+    assert!(
+        share
+            .calls()
+            .iter()
+            .all(|call| !matches!(call, FakeCall::Rename(..) | FakeCall::Replace { .. })),
+        "nothing is put in place twice: {:?}",
+        share.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_later_try_never_writes_over_an_earlier_cover() {
+    let share = share();
+    share.put_at("docs/a.txt", b"first edit", 77);
+    share.no_replace_file();
+    let c = conn(&share);
+    let file = held(b"new a");
+    let entry = Uuid::new_v4();
+    share.go_offline_after_renames(2);
+    write_a(&c, "docs/a.txt", &file, Some(&base_of_a()), entry)
+        .await
+        .unwrap_err();
+    // Someone writes over ShareCraft's bytes before the next try.
+    share.offline(false);
+    share.put_at("docs/a.txt", b"second edit", 78);
+
+    let written = write_a(&c, "docs/a.txt", &file, Some(&base_of_a()), entry)
+        .await
+        .unwrap();
+
+    assert_eq!(share.bytes("docs/a.txt").unwrap(), b"new a");
+    let covered = written.covered.expect("the second edit is kept");
+    assert_eq!(share.bytes(&covered).unwrap(), b"second edit");
+    let kept: Vec<Vec<u8>> = covered_paths(&share)
+        .iter()
+        .map(|p| share.bytes(p).unwrap())
+        .collect();
+    assert!(
+        kept.contains(&b"first edit".to_vec()),
+        "{:?}",
+        share.paths()
+    );
+}
+
+#[tokio::test]
+async fn a_reservation_left_by_a_stopped_try_is_its_own() {
+    let share = share();
+    let c = conn(&share);
+    let file = held(b"new file");
+    let entry = Uuid::new_v4();
+    // The temporary file, the reservation, then the share is gone.
+    share.go_offline_after(2);
+    write_a(&c, "docs/new.txt", &file, None, entry)
+        .await
+        .unwrap_err();
+    assert!(share.exists("docs/new.txt"), "the reservation is left");
+
+    share.offline(false);
+    let written = write_a(&c, "docs/new.txt", &file, None, entry)
+        .await
+        .unwrap();
+
+    assert_eq!(share.bytes("docs/new.txt").unwrap(), b"new file");
+    assert_eq!(written.covered, None);
+    assert!(!share.exists("docs/new (2).txt"));
+    assert!(covered_paths(&share).is_empty(), "{:?}", share.paths());
+}
+
+#[tokio::test]
+async fn another_entry_never_takes_a_reservation() {
+    let share = share();
+    let c = conn(&share);
+    let file = held(b"new file");
+    share.go_offline_after(2);
+    write_a(&c, "docs/new.txt", &file, None, Uuid::new_v4())
+        .await
+        .unwrap_err();
+    share.offline(false);
+
+    let fault = write_a(&c, "docs/new.txt", &file, None, Uuid::new_v4())
+        .await
+        .unwrap_err();
+
+    assert_eq!(fault, ShareFault::NameTaken);
+}
+
+#[tokio::test]
+async fn without_replace_file_a_refused_rename_removes_the_reservation() {
+    let share = share();
+    share.no_replace_file();
+    share.refuse_rename_to_once("docs/new.txt");
+    let c = conn(&share);
+    let file = held(b"new file");
+
+    write_a(&c, "docs/new.txt", &file, None, Uuid::new_v4())
+        .await
+        .unwrap_err();
+
+    assert!(!share.exists("docs/new.txt"), "{:?}", share.paths());
+    assert!(covered_paths(&share).is_empty(), "{:?}", share.paths());
+}

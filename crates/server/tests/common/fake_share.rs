@@ -63,6 +63,8 @@ struct Writes {
     take_names: Mutex<HashSet<PathBuf>>,
     change_before_replace: Mutex<HashMap<PathBuf, Vec<u8>>>,
     no_replace: AtomicBool,
+    offline_after_renames: Mutex<Option<usize>>,
+    refuse_rename_to: Mutex<HashSet<PathBuf>>,
     clock: AtomicU64,
 }
 
@@ -495,6 +497,19 @@ impl FakeShare {
     #[allow(dead_code)]
     pub fn no_replace_file(&self) {
         self.inner.writes.no_replace.store(true, Ordering::SeqCst);
+    }
+
+    /// After `renames` more renames are made, the share goes offline: as if ShareCraft stopped
+    /// right after the last of them.
+    #[allow(dead_code)]
+    pub fn go_offline_after_renames(&self, renames: usize) {
+        *lock(&self.inner.writes.offline_after_renames) = Some(renames);
+    }
+
+    /// The next rename onto `path` is refused (the account may not), once.
+    #[allow(dead_code)]
+    pub fn refuse_rename_to_once(&self, path: &str) {
+        lock(&self.inner.writes.refuse_rename_to).insert(self.path(path));
     }
 
     /// The bytes of the file at `path`, if there is one.
@@ -1227,6 +1242,9 @@ impl ShareFs for FakeShare {
                 return Err(io::Error::new(io::ErrorKind::ResourceBusy, "locked"));
             }
         }
+        if lock(&self.inner.writes.refuse_rename_to).remove(&to) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+        }
         self.take_if_asked(&to);
         let case_only =
             from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
@@ -1234,6 +1252,14 @@ impl ShareFs for FakeShare {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "taken"));
         }
         self.move_tree(&from, &to);
+        let mut after = lock(&self.inner.writes.offline_after_renames);
+        if let Some(left) = after.as_mut() {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                self.inner.offline.store(true, Ordering::SeqCst);
+                *after = None;
+            }
+        }
         Ok(())
     }
 
