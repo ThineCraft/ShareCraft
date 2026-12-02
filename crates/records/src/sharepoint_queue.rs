@@ -1230,12 +1230,14 @@ impl Db {
 
     /// Whether `library` is away, since when and why.
     pub async fn away(&self, library: NodeId) -> Result<Option<Away>, DbError> {
-        let row: Option<(
+        /// Since, reason, last checked, and the store's own retry time.
+        type AwayRow = (
             Option<OffsetDateTime>,
             Option<String>,
             Option<OffsetDateTime>,
             Option<OffsetDateTime>,
-        )> = sqlx::query_as(
+        );
+        let row: Option<AwayRow> = sqlx::query_as(
             "select away_since, away_reason, away_checked_at, away_until from library_sources \
                  where library_id = $1 and write_state = 'away'",
         )

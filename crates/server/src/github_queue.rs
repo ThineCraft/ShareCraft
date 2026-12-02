@@ -61,6 +61,6 @@ pub(crate) async fn history_rows(
 mod tests {
     #[test]
     fn stubs_are_not_built() {
-        assert!(!super::BUILT);
+        assert!(!crate::write_queue::QueueKind::GitHub.built());
     }
 }

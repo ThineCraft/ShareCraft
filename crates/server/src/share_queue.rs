@@ -81,6 +81,6 @@ pub(crate) async fn purged(state: &AppState, library: NodeId, entry: NodeId) {
 mod tests {
     #[test]
     fn stubs_are_not_built() {
-        assert!(!super::BUILT);
+        assert!(!crate::write_queue::QueueKind::FileShare.built());
     }
 }
