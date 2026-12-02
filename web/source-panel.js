@@ -86,30 +86,22 @@ function unchangeableName(source) {
  * whether both are the one library. A library whose source could not be read ('unknown') is left
  * to the server.
  *
- * - Anything goes only into an ordinary library or a writable S3 or read-and-write SharePoint one.
- * - A move between libraries is for two ordinary libraries; an S3 or SharePoint library on either
- *   side is refused (see moveAcrossLibrariesText).
- * - A copy OUT of a library that cannot be changed: from S3 and GitHub into any library that takes
- *   items; from a read-only SharePoint library only into a read-and-write SharePoint library;
- *   never from a file share.
+ * - Anything goes only into an ordinary library or a writable S3 or read-and-write SharePoint one
+ *   (away included: its changes wait in the queue).
+ * - A move between libraries comes out of an ordinary library or a writable S3 or read-and-write
+ *   SharePoint one; the server copies, then deletes the original. Out of a read-only, blocked,
+ *   GitHub or file-share library it is refused (see moveAcrossLibrariesText).
+ * - A copy OUT of a library that cannot be changed: from S3 (read-only or blocked), GitHub and
+ *   read-only SharePoint into any library that takes items; never from a file share.
  */
 export function placeVerdict({ mode, origin, destination, sameLibrary = false }) {
   const takes = destination.access !== 'connected' || sourceWritable(destination.source);
   if (!takes) return { ok: false, reason: cannotTakeText(destination.source) };
-  if (mode !== 'copy') {
-    if (sameLibrary) return { ok: true, reason: '' };
-    const store = [origin.source, destination.source].find((s) => s?.kind === 's3' || s?.kind === 'sharepoint');
-    if (store && (origin.access === 'connected' || destination.access === 'connected')) {
-      return { ok: false, reason: moveAcrossLibrariesText(store) };
-    }
-    return { ok: true, reason: '' };
-  }
   if (origin.access !== 'connected' || sourceWritable(origin.source)) return { ok: true, reason: '' };
-  const from = origin.source;
-  if (from?.kind === 'share') return { ok: false, reason: 'Items in a file-share library cannot be copied out yet.' };
-  if (from?.kind === 'sharepoint' && !(destination.source?.kind === 'sharepoint' && sourceWritable(destination.source))) {
-    return { ok: false, reason: 'Items in a read-only SharePoint library can only be copied into a read-and-write SharePoint library.' };
+  if (mode !== 'copy') {
+    return sameLibrary ? { ok: true, reason: '' } : { ok: false, reason: moveAcrossLibrariesText(origin.source) };
   }
+  if (origin.source?.kind === 'share') return { ok: false, reason: 'Items in a file-share library cannot be copied out yet.' };
   return { ok: true, reason: '' };
 }
 

@@ -73,7 +73,6 @@ import {
   sourceWriteErrorText,
   overwriteNote,
   leftBehindText,
-  moveAcrossLibrariesText,
   placeVerdict,
   sourceCopyable,
   savingMark,
