@@ -894,6 +894,13 @@ async fn send_folder(
         let made = match &holding {
             Some(held) => match share_write::from_bin(conn, held, &path).await {
                 Ok(()) => {
+                    // What came back in it whose bytes ShareCraft never held is named there.
+                    if let Err(e) = db
+                        .adopt_share_paths_below(conn.library, node.id, &path)
+                        .await
+                    {
+                        eprintln!("sharecraft-server: a restored folder's files stay unnamed: {e}");
+                    }
                     if let Err(e) = db.forget_held(node.id).await {
                         eprintln!("sharecraft-server: cannot forget a held item: {e}");
                     }

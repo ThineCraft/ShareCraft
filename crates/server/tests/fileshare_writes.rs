@@ -731,6 +731,55 @@ async fn a_restore_when_the_holding_copy_is_gone_writes_the_held_bytes() {
 }
 
 #[tokio::test]
+async fn a_file_never_held_here_comes_back_from_the_holding_folder() {
+    let env = Env::new(&[("a.txt", b"only on the share")]).await;
+    let node = env.node(env.library, "a.txt").await;
+    env.delete(node).await;
+    send_all(&env.state, later(31)).await;
+    assert!(!env.fake.exists("a.txt"));
+
+    env.restore(node).await;
+    send_all(&env.state, later(62)).await;
+
+    assert_eq!(
+        env.fake.bytes("a.txt").as_deref(),
+        Some(b"only on the share".as_slice())
+    );
+    assert!(env.held_paths().is_empty(), "{:?}", env.fake.paths());
+    assert_eq!(env.remote(node).await.as_deref(), Some("a.txt"));
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_folder_of_files_never_held_here_comes_back_whole() {
+    let env = Env::new(&[("docs/a.txt", b"one"), ("docs/inner/b.txt", b"two")]).await;
+    let docs = env.node(env.library, "docs").await;
+    let a = env.node(docs, "a.txt").await;
+    let inner = env.node(docs, "inner").await;
+    let b = env.node(inner, "b.txt").await;
+    env.delete(docs).await;
+    send_all(&env.state, later(31)).await;
+    assert!(!env.fake.exists("docs"));
+
+    env.restore(docs).await;
+    send_all(&env.state, later(62)).await;
+
+    assert_eq!(
+        env.fake.bytes("docs/a.txt").as_deref(),
+        Some(b"one".as_slice())
+    );
+    assert_eq!(
+        env.fake.bytes("docs/inner/b.txt").as_deref(),
+        Some(b"two".as_slice())
+    );
+    assert_eq!(env.remote(docs).await.as_deref(), Some("docs"));
+    assert_eq!(env.remote(a).await.as_deref(), Some("docs/a.txt"));
+    assert_eq!(env.remote(inner).await.as_deref(), Some("docs/inner"));
+    assert_eq!(env.remote(b).await.as_deref(), Some("docs/inner/b.txt"));
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
 async fn a_restore_to_a_taken_name_is_numbered() {
     let env = Env::new(&[]).await;
     let node = sent_file(&env, "a.txt", b"ours").await;
@@ -1132,6 +1181,38 @@ async fn the_holder_stops_when_the_disk_is_short() {
     assert_eq!(server::sharepoint_hold::hold_due(&env.state).await, 1);
     let status = env.status().await;
     assert_eq!(status["holding"]["out_of_room"], false, "{status}");
+}
+
+#[tokio::test]
+async fn the_holder_passes_over_a_file_too_large_and_holds_the_rest() {
+    let env = Env::new(&[
+        ("a.txt", b"a".as_slice()),
+        ("b.txt", b"b".as_slice()),
+        ("c.txt", b"c".as_slice()),
+    ])
+    .await;
+    // The holder takes files in id order: the first is counted too large for the disk.
+    let mut ids = vec![
+        env.node(env.library, "a.txt").await,
+        env.node(env.library, "b.txt").await,
+        env.node(env.library, "c.txt").await,
+    ];
+    ids.sort_by_key(|id| id.0);
+    sqlx::query(
+        "update source_items set size = 1000, \
+         blob_sha = regexp_replace(blob_sha, '^x[0-9]+-', 'x1000-') where node_id = $1",
+    )
+    .bind(ids[0].0)
+    .execute(env.db().test_pool())
+    .await
+    .unwrap();
+    env.state.set_free_bytes_for_tests(Some(4));
+
+    assert_eq!(server::sharepoint_hold::hold_due(&env.state).await, 2);
+
+    let status = env.status().await;
+    assert_eq!(status["holding"]["out_of_room"], true, "{status}");
+    assert_eq!(status["holding"]["files_held"], 2, "{status}");
 }
 
 #[tokio::test]

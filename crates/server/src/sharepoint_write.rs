@@ -935,8 +935,10 @@ async fn restore_with(
     lock_held: bool,
 ) -> Result<Restored, ApiError> {
     let db = state.db();
-    let library = match writable_place(db, actor.id, entry).await? {
-        Place::External(Store::Queued(target)) => target.library,
+    let (library, share) = match writable_place(db, actor.id, entry).await? {
+        Place::External(Store::Queued(target)) => {
+            (target.library, target.kind == QueueKind::FileShare)
+        }
         _ => return Err(ApiError::SharePointActionUnavailable),
     };
     let bin = db
@@ -1045,6 +1047,27 @@ async fn restore_with(
             remote && (deletes.contains_key(&member.id) || inside_alive),
         );
     }
+    // A file share keeps what was deleted there in its holding folder (D162): the items whose
+    // copy waits there, and a file in one of them comes back from there with it even when
+    // ShareCraft holds no bytes of it (O6).
+    let mut on_share: HashSet<NodeId> = HashSet::new();
+    if share {
+        for (_, member) in &ordered {
+            if db.held(member.id).await.map_err(unavailable)?.is_some() {
+                on_share.insert(member.id);
+            }
+        }
+    }
+    let kept_on_share = |member: &Node| {
+        let mut at = Some(member.id);
+        while let Some(id) = at.filter(|id| ids.contains(id)) {
+            if on_share.contains(&id) {
+                return true;
+            }
+            at = members.iter().find(|n| n.id == id).and_then(|n| n.parent);
+        }
+        false
+    };
     let mut bytes: HashMap<NodeId, BlobRef> = HashMap::new();
     for (_, member) in &ordered {
         if member.kind != NodeKind::Document {
@@ -1054,7 +1077,7 @@ async fn restore_with(
             Some(blob) => {
                 bytes.insert(member.id, blob);
             }
-            None if !alive.get(&member.id).copied().unwrap_or(false) => {
+            None if !alive.get(&member.id).copied().unwrap_or(false) && !kept_on_share(member) => {
                 return Err(ApiError::SourceItemNotHeld);
             }
             None => {}
@@ -1132,6 +1155,14 @@ async fn restore_with(
             db.queue_op(&op(OpKind::Rename)).await.map(|_| ())
         } else if !is_alive && current.kind == NodeKind::Folder {
             db.queue_op(&op(OpKind::Folder)).await.map(|_| ())
+        } else if !is_alive
+            && current.kind == NodeKind::Document
+            && !bytes.contains_key(&current.id)
+            && on_share.contains(&current.id)
+        {
+            // A file share's file with no bytes here goes back from the holding folder; one
+            // inside a folder that does goes back with that folder.
+            db.queue_op(&op(OpKind::Restore)).await.map(|_| ())
         } else {
             Ok(())
         };

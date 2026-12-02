@@ -147,6 +147,41 @@ impl Db {
         Ok(done.rows_affected())
     }
 
+    /// After the folder `folder` of the share library `library` came back from the holding
+    /// folder to `path` with everything in it: each live item below it that has no name on the
+    /// share and nothing of its own queued (a file whose bytes ShareCraft never held, O6) takes
+    /// its path there. Answers how many did.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn adopt_share_paths_below(
+        &self,
+        library: NodeId,
+        folder: NodeId,
+        path: &str,
+    ) -> Result<u64, DbError> {
+        let done = sqlx::query(
+            "with recursive below(id, rel) as ( \
+                 select n.id, n.name from nodes n \
+                  where n.parent_id = $2 and n.deleted_at is null \
+                 union all \
+                 select n.id, below.rel || '/' || n.name from nodes n \
+                   join below on n.parent_id = below.id \
+                  where n.deleted_at is null) \
+             update source_items i set remote_id = $3 || '/' || below.rel \
+               from below \
+              where i.node_id = below.id and i.library_id = $1 and i.remote_id is null \
+                and not exists (select 1 from source_ops o where o.node_id = i.node_id) \
+                and not exists (select 1 from source_writes w where w.node_id = i.node_id)",
+        )
+        .bind(library.0)
+        .bind(folder.0)
+        .bind(path)
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected())
+    }
+
     /// Forgets the names on the share of every item of the share library `library`, as a library
     /// becoming read-only has them: its listings find outside renames by content again.
     ///
