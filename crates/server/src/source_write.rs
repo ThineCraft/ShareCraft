@@ -406,15 +406,81 @@ pub(crate) async fn bucket_write_limit(state: &AppState) -> Result<u64, records:
 
 /// [`write_limit`] of the connected library `library`, as its connection says now.
 async fn library_write_limit(state: &AppState, library: NodeId) -> Result<u64, records::DbError> {
-    let sharepoint = matches!(
-        state.db().source_of(library).await?,
-        Some((config, _)) if config.kind == SourceKind::SharePoint
-    );
-    if sharepoint {
-        Ok(state.config().max_file_bytes)
-    } else {
-        bucket_write_limit(state).await
+    let kind = state
+        .db()
+        .source_of(library)
+        .await?
+        .and_then(|(config, _)| QueueKind::of(config.kind));
+    match kind {
+        Some(kind) => write_limit(state, &Store::Queued(QueuedTarget { library, kind })).await,
+        None => bucket_write_limit(state).await,
     }
+}
+
+/// The limit an upload to `library` meets (through [`write_limit`] of its store) and the limit a
+/// staged checkpoint meets (through [`stage`]), as a pair. For tests.
+///
+/// # Errors
+/// The records' failure, as text.
+#[doc(hidden)]
+pub async fn write_limits_for_tests(
+    state: &AppState,
+    library: NodeId,
+) -> Result<(u64, u64), String> {
+    let kind = state
+        .db()
+        .source_of(library)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|(config, _)| QueueKind::of(config.kind))
+        .ok_or("not a queued library")?;
+    let upload = write_limit(state, &Store::Queued(QueuedTarget { library, kind }))
+        .await
+        .map_err(|e| e.to_string())?;
+    let checkpoint = library_write_limit(state, library)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((upload, checkpoint))
+}
+
+/// Saves `blob` as `doc`'s next revision through the [`ExternalCheckpointer`], from the
+/// revision the records hold now, as `by`. For tests.
+///
+/// # Errors
+/// The checkpointer's refusal, as text.
+#[doc(hidden)]
+pub async fn checkpoint_for_tests(
+    state: &AppState,
+    doc: DocId,
+    blob: BlobRef,
+    by: UserId,
+) -> Result<(), String> {
+    let checkpointer =
+        ExternalCheckpointer::new(state.clone(), Arc::clone(&state.shared.checkpointer));
+    let now = Now::read(state.db(), NodeId(doc.0))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let base = now.revision().map_err(|e| format!("{e:?}"))?;
+    tokio::task::spawn_blocking(move || {
+        let author = revisions::Author {
+            id: by.0.to_string(),
+            name: "Test".to_owned(),
+        };
+        let fields = Map::new();
+        checkpointer
+            .write(&Checkpoint {
+                doc,
+                file_name: "test.txt",
+                blob,
+                base: base.as_ref(),
+                authors: std::slice::from_ref(&author),
+                fields: &fields,
+            })
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Stages `s`: the content is pinned in the external-content cache and a pending row names it,
@@ -761,8 +827,9 @@ impl Checkpointer for ExternalCheckpointer {
             let by = by.ok_or(CheckpointError::InvalidAuthor)?;
             let writable = matches!(
                 db.source_of(library).await.map_err(failure)?,
-                Some((config, _)) if matches!(config.kind, SourceKind::S3 | SourceKind::SharePoint)
-                    && config.mode == SourceMode::ReadWrite
+                Some((config, _)) if config.mode == SourceMode::ReadWrite
+                    && (config.kind == SourceKind::S3
+                        || QueueKind::of(config.kind).is_some_and(QueueKind::built))
             );
             if !writable {
                 return Err(failure("the library does not take changes"));
