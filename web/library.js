@@ -86,6 +86,7 @@ import {
   unavailableMarkFor,
 } from './source-panel.js';
 import { sharePointHiddenLines } from './sharepoint.js';
+import { queuedKind, queueTexts } from './write-queue.js';
 
 const BULK_MAX = 500;
 const GRID_PAGE = 200; // the grid's page, the most the server answers at once
@@ -380,17 +381,19 @@ function renderSource() {
   const summary = sourceSummary(source);
   banner.dataset.tone = summary.tone;
   const blocked = source.kind === 's3' && source.mode === 'read_write' && source.write_state === 'blocked';
-  // A read-and-write SharePoint library SharePoint does not take changes from now says so first.
-  const away = source.kind === 'sharepoint' && source.mode === 'read_write' && source.write_state === 'away';
+  // A read-and-write queued library (SharePoint, a file share, GitHub) whose store does not take
+  // changes from now says so first.
+  const kind = queuedKind(source);
+  const away = kind !== null && source.mode === 'read_write' && source.write_state === 'away';
   $('source-state').textContent = blocked
     ? 'Read only'
     : away || (source.kind === 'sharepoint' && source.state === 'rate_limited')
-      ? 'Waiting for SharePoint'
+      ? `Waiting for ${kind === null ? 'SharePoint' : queueTexts(kind).storeName}`
       : sourceStateText(source.state);
   $('source-headline').textContent = summary.headline;
   // "Saving 3 files…" and "2 files could not be saved." follow the banner's own sentence.
-  // An away SharePoint library's headline already counts what waits.
-  const counts = (source.kind === 's3' || (source.kind === 'sharepoint' && !away)) && source.mode === 'read_write' ? writeCountsText(source.writes) : '';
+  // An away queued library's headline already counts what waits.
+  const counts = (source.kind === 's3' || (kind !== null && !away)) && source.mode === 'read_write' ? writeCountsText(source.writes) : '';
   // A storage that cannot refuse a conflicting save says so, for a library that takes changes.
   const overwrite = source.kind === 's3' && source.mode === 'read_write' && source.conditional !== 'yes' ? overwriteNote(source.conditional) : '';
   $('source-detail').textContent = [summary.detail, counts, overwrite].filter(Boolean).join(' ');

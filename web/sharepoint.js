@@ -3,6 +3,12 @@
 // library-settings.js and library.js (the source). A client secret never passes through here: the
 // server never answers one, only whether it is set and when it ends.
 
+import {
+  awayText as queuedAwayText,
+  fileWaitingText as queuedFileWaitingText,
+  sharePointAwayWords,
+} from './write-queue.js';
+
 export const SETUP_STEPS = [
   'In Microsoft Entra, create an app registration for ShareCraft. Choose a single tenant.',
   'Add the application permission Sites.Selected for Microsoft Graph.',
@@ -523,28 +529,14 @@ export function awayWhen(iso, now = Date.now()) {
   return days < 6 ? `${WEEKDAYS[at.getDay()]} ${clock}` : `${at.getDate()} ${MONTHS[at.getMonth()]} ${clock}`;
 }
 
-/** The first sentence of an away library, by why SharePoint stopped taking its changes. */
-const AWAY_WORDS = {
-  unreachable: "SharePoint can't be reached",
-  throttled: 'SharePoint asked ShareCraft to slow down',
-  sign_in: "Microsoft 365 stopped accepting ShareCraft's sign-in",
-  forbidden: "ShareCraft's app lost its write access to this site",
-};
-
 /**
  * What a read-and-write library says while SharePoint does not take its changes: why and since
  * when, how many changes wait, and that editing carries on. A strict setting turned on in
  * SharePoint has the server's own sentence, which says what to do. Empty when it is not away.
+ * (write-queue.js's awayText with SharePoint's words.)
  */
 export function awayText(source, now = Date.now()) {
-  if (source?.mode !== 'read_write' || source.write_state !== 'away') return '';
-  const count = Number(source.writes?.saving);
-  const waiting = Number.isFinite(count) && count > 0 ? `${count.toLocaleString('en-GB')} ${count === 1 ? 'change' : 'changes'} waiting.` : '';
-  const strict = typeof source.write_error === 'string' ? source.write_error.trim() : '';
-  if (!Object.hasOwn(AWAY_WORDS, source.away_reason) && strict !== '') return [strict, waiting].filter(Boolean).join(' ');
-  const why = AWAY_WORDS[source.away_reason] ?? AWAY_WORDS.unreachable;
-  const when = awayWhen(source.away_since, now);
-  return [`${why}${when ? ` since ${when}` : ''}.`, waiting, 'Editing carries on.'].filter(Boolean).join(' ');
+  return queuedAwayText(source, sharePointAwayWords(), 'SharePoint', now);
 }
 
 /**
@@ -553,10 +545,7 @@ export function awayText(source, now = Date.now()) {
  * waits, or when the change failed (the failed banner says that).
  */
 export function fileWaitingText(external) {
-  if (external?.waiting !== true) return '';
-  if (typeof external.failed === 'string' && external.failed.trim() !== '') return '';
-  const why = typeof external.waiting_reason === 'string' ? external.waiting_reason.trim() : '';
-  return why ? `Waiting to go to SharePoint. ${why}` : 'Waiting to go to SharePoint';
+  return queuedFileWaitingText(external, 'SharePoint');
 }
 
 /**

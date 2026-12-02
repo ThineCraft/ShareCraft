@@ -41,7 +41,8 @@ import {
   siteChrome,
 } from './common.js';
 import { forgetOpened, rememberOpened } from './start.js';
-import { fileWaitingText, sharePointFileNote } from './sharepoint.js';
+import { sharePointFileNote } from './sharepoint.js';
+import { fileWaitingText as queuedWaitingText, queueTexts } from './write-queue.js';
 import { activityPanel } from './activity.js';
 import { historyPanel, historyRows, restoresHere, restoreVersion, versionBar, versionId } from './history.js';
 import { downloadNote, liveLook, liveStatus, setupEditorFrame } from './editor-frame.js';
@@ -263,6 +264,15 @@ async function main() {
 }
 
 // ---- a change accepted for a bucket and not yet written ----
+
+/**
+ * "Waiting to go to {store}" for a file with a queued change: SharePoint unless the answer names
+ * another store (`store`: 'share' or 'github').
+ */
+function fileWaitingText(external) {
+  const texts = queueTexts(typeof external?.store === 'string' ? external.store : 'sharepoint') ?? queueTexts('sharepoint');
+  return queuedWaitingText(external, texts.storeName);
+}
 
 /**
  * "Saving…" while the change waits for the bucket; "Not saved: why" with Retry and Discard when

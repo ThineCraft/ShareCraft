@@ -44,6 +44,7 @@ import {
   writeCountsText,
 } from './source-panel.js';
 import { RESTRICTED_NOTE, SOURCE_DISCONNECT, SOURCE_INTRO, sharePointHiddenLines } from './sharepoint.js';
+import { queuedKind, queueTexts } from './write-queue.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -325,6 +326,7 @@ function showSource() {
   $('source-settings').hidden = s3 || share || sharePoint;
   $('webhook-box').hidden = s3 || share || sharePoint;
   $('s3-source').hidden = !s3;
+  showQueueModePanel();
   if (sharePoint) return showSharePointSource();
   if (share) return showShareSource();
   if (s3) return showS3Source();
@@ -338,6 +340,18 @@ function showSource() {
   $('webhook-state').textContent = source.webhook?.configured
     ? 'A webhook secret is configured. Creating another replaces it.'
     : 'No webhook secret is configured.';
+}
+
+/**
+ * The read-and-write panel a file share or GitHub library's own module offers (modePanel, a node
+ * or null); hidden when it offers none. SharePoint keeps its own section.
+ */
+function showQueueModePanel() {
+  const box = $('queue-mode-panel');
+  const kind = queuedKind(source);
+  const panel = kind === 'share' || kind === 'github' ? queueTexts(kind).modePanel(source, me?.is_admin === true) : null;
+  box.replaceChildren(...(panel ? [panel] : []));
+  box.hidden = !panel;
 }
 
 $('source-settings').addEventListener('submit', async (event) => {
