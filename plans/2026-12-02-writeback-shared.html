@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shared write-back plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:22px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+.scroll{overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+table.banded tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:6px;overflow-x:auto;font-size:.86em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+</style>
+</head>
+<body>
+<main>
+<h1>Write-back, Plan 0: the shared queue (built first, alone)</h1>
+<p class="sub">2 December 2026. Written on <code>writeback-plans</code> from <code>main</code> 3616b6d. For agentic workers: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans, task by task. Plans 1 (<code>2026-12-02-fileshare-writes.html</code>) and 2 (<code>2026-12-02-github-writes.html</code>) build on this one only, in parallel, in separate worktrees.</p>
+
+<div class="note">
+<p><b>Goal.</b> Make the ordered write queue, the &ldquo;away&rdquo; state, held files, the disk check and the page&rsquo;s writable-library hooks serve three stores (SharePoint, file share, GitHub) instead of one, with SharePoint behaving exactly as today, and leave each of the two later tracks a set of files that only it edits.</p>
+<p><b>Architecture.</b> A new <code>write_queue.rs</code> holds what is not SharePoint&rsquo;s: <code>QueueKind</code>, the ordering rule (<code>runnable</code>, <code>dependents</code>), the claims, the away gate and re-probe, <code>go_away</code>/<code>back</code>, and a generic per-entry loop (<code>drive_entries</code>) over an <code>EntrySender</code> trait; <code>send_due</code> dispatches each read-and-write library to its kind&rsquo;s sender. <code>Store::SharePoint</code> becomes <code>Store::Queued(QueuedTarget { library, kind })</code>, so every request arm that today applies-and-queues for SharePoint does so for any queued kind. The file-share and GitHub arms are stub modules whose <code>BUILT</code> constant is <code>false</code>, so nothing changes for those libraries until their track flips it. Tables become neutral (<code>source_ops</code>, <code>source_versions</code>, <code>source_kept</code>), one migration adds every away reason and op kind both tracks need.</p>
+<p><b>Tech.</b> Rust (axum, tokio, sqlx/PostgreSQL), browser JavaScript modules with <code>node --test</code>.</p>
+<p><b>Spec.</b> <code>plans/2026-12-02-fileshare-writes-design.html</code> (D153&ndash;D169) and <code>plans/2026-12-02-github-writes-design.html</code> (D170&ndash;D190); the parts both reuse: D153, D158, D160, D165, D168 and D170, D173, D180, D182, D189.</p>
+<p><b>Base.</b> Plan 0 must be built on top of <code>library-actions-everywhere</code> (head <code>f94fb58</code>): that branch adds the page hooks <code>sourceWritable</code>, <code>sourceActions</code>, <code>placeVerdict</code> and <code>restoreVerdict</code> in <code>web/source-panel.js</code> and changes <code>source_readonly.rs</code>, <code>source_write.rs</code>, <code>sharepoint_write.rs</code> and the route arms. <code>writeback-plans</code> branches from <code>main</code>, which lacks it. Start Plan 0 on a branch <code>writeback-shared</code> cut from <code>main</code> once <code>library-actions-everywhere</code> is merged there; if it is not merged yet, cut from <code>f94fb58</code> and rebase onto <code>main</code> after the merge. Do not start before that branch&rsquo;s code is in the base.</p>
+</div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Never use the Bash or Monitor tools (they print environment variables). PowerShell for commands; Read, Edit, Grep, Glob, Write for files. Never print or edit <code>.env</code>, database URLs, tokens or passwords.</li>
+<li>Commit on <code>writeback-shared</code> only. No merge, push, deploy or tool install without the owner&rsquo;s go-ahead. Commit messages end with a blank line and <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>; write the message with <code>[IO.File]::WriteAllText(path, text, (New-Object Text.UTF8Encoding $false))</code> and commit with <code>git commit -F &lt;path&gt;</code>.</li>
+<li>Build target <code>$env:CARGO_TARGET_DIR='J:\cargo-target\sharecraft-writeback-shared'</code>. Database tests: <code>cargo xtask test -p server --test &lt;file&gt;</code> (plain <code>cargo test</code> panics). Web tests: <code>node --test (Get-ChildItem web\*.test.mjs).FullName</code>. Run targeted tests locally; the full suite runs on the GitHub check (<code>check.yml</code>).</li>
+<li><b>SharePoint behaviour must not change.</b> Every existing SharePoint test passes with no edit except the two SQL strings named in Task 1 (<code>sharepoint_ops</code> &rarr; <code>source_ops</code> in <code>admin_storage.rs</code> and <code>sharepoint_failures.rs</code>). Public paths the tests import stay valid: <code>server::sharepoint_queue::{send_due, runnable, adopt, Adopt, hold_next_delete_for_tests, hold_next_discard_for_tests, hold_next_recount_for_tests}</code>, <code>server::sharepoint_hold::hold_due</code>, <code>server::sharepoint_switch::hold_next_read_only_for_tests</code>.</li>
+<li>Values from the designs, verbatim: re-probe of an away library every <b>5 minutes</b> (<code>REPROBE_EVERY</code>); numbered names <code>name (2)</code> to <code>name (20)</code>; disk check &ldquo;the size of the connected folder&rsquo;s files &hellip; plus a tenth, against the free space of the server&rsquo;s data folder&rdquo;; saves of one file coalesce (<b>30 seconds</b>); bin entries <b>93 days</b>, sweep after <b>94 days</b>; nothing in the queue expires, only a person discards an entry.</li>
+<li>One server process per database (D141): claims are in memory.</li>
+<li>No new crate. No token, UNC path, login name or word of a store&rsquo;s answer in a log, event or error.</li>
+<li>Migrations are LF line endings. Plan 0 owns <b>0037</b>; the file-share track owns <b>0038</b>; the GitHub track owns <b>0039</b>. 0036 is the highest in <code>main</code> and on every branch today.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ol class="band">
+<li>A SharePoint library away for a strict setting, then the queue code moved: it still re-probes every 5 minutes, still comes back only on a sent entry, never on a sync (Task 2 test <code>sharepoint_strict_away_is_not_cleared_by_a_read</code>, plus the unchanged <code>sharepoint_away.rs</code>).</li>
+<li>A file-share or GitHub library set to <code>read_write</code> in the database before its track is built (an upgrade, a hand edit): every write route still answers <code>409 source_read_only</code> and the worker sends nothing (Task 3 tests <code>a_read_write_share_library_is_read_only_until_built</code>, <code>a_read_write_github_library_is_read_only_until_built</code>).</li>
+<li>An upgrade over a database with SharePoint entries waiting: they survive the table and sequence renames with their order, and the next turn sends them (Task 1 test <code>queued_entries_survive_the_rename_in_order</code>).</li>
+<li>A GitHub library away as <code>throttled</code> with a retry time later than 5 minutes: the gate does not try before it (Task 2 test <code>away_until_holds_back_the_probe</code>).</li>
+<li>A read-and-write share library&rsquo;s bytes under cache pressure: never evicted and not counted against the cache limit (Task 4 test <code>a_read_write_share_librarys_files_are_kept_not_cached</code>).</li>
+</ol>
+
+<h2>Files</h2>
+<div class="scroll"><table class="banded">
+<thead><tr><th>File</th><th>Responsibility in Plan 0</th></tr></thead>
+<tbody>
+<tr><td><code>crates/records/migrations/0037_write_queue_shared.sql</code> (new)</td><td>Neutral tables, new away reasons and op kinds, <code>away_until</code>, GitHub may be <code>read_write</code>.</td></tr>
+<tr><td><code>crates/records/src/sharepoint_queue.rs</code>, <code>blobs.rs</code>, <code>source_writes.rs</code>, <code>storage_admin.rs</code>, <code>tree.rs</code>, <code>sites.rs</code>, <code>sources.rs</code>, <code>lib.rs</code></td><td>SQL follows the renames; <code>AwayReason</code>, <code>OpKind</code> widen; new <code>Db</code> listings; stubs <code>share_writes.rs</code> and <code>github_writes.rs</code> declared.</td></tr>
+<tr><td><code>crates/server/src/write_queue.rs</code> (new)</td><td><code>QueueKind</code>, ordering, claims, away gate, <code>go_away</code>/<code>back</code>, <code>EntrySender</code>, <code>drive_entries</code>, <code>send_due</code> dispatch, the <code>purged</code> and <code>history_rows</code> hooks.</td></tr>
+<tr><td><code>crates/server/src/sharepoint_queue.rs</code></td><td>Keeps Graph&rsquo;s parts (<code>disposition</code>, <code>decide</code>, <code>adopt</code>, the senders); implements <code>EntrySender</code>; re-exports what tests import.</td></tr>
+<tr><td><code>crates/server/src/source_write.rs</code>, <code>sharepoint_write.rs</code>, <code>api/nodes.rs</code>, <code>api/content.rs</code>, <code>api/bulk.rs</code>, <code>api/history.rs</code>, <code>api/docs.rs</code>, <code>room.rs</code>, <code>s3.rs</code></td><td><code>Store::Queued</code>; request side for any queued kind; kind hooks.</td></tr>
+<tr><td><code>crates/server/src/source_switch.rs</code> (new), <code>sharepoint_switch.rs</code>, <code>sharepoint_hold.rs</code>, <code>source_sync.rs</code>, <code>api/sources.rs</code></td><td>Disk check, <code>made_read_write</code>, <code>to_read_only</code>, <code>queue_status</code>; the holder and the listing&rsquo;s queue protection for held kinds.</td></tr>
+<tr><td><code>crates/server/src/share_queue.rs</code>, <code>share_write.rs</code>, <code>share_switch.rs</code> (new stubs, owned by the file-share track)</td><td><code>BUILT = false</code> and the hook signatures.</td></tr>
+<tr><td><code>crates/server/src/github_queue.rs</code>, <code>github_commit.rs</code>, <code>github_switch.rs</code> (new stubs, owned by the GitHub track)</td><td><code>BUILT = false</code> and the hook signatures.</td></tr>
+<tr><td><code>crates/server/src/lib.rs</code>, <code>config.rs</code>, <code>api/mod.rs</code></td><td>Module declarations, every config value both tracks need, track markers in <code>ApiError</code>.</td></tr>
+<tr><td><code>crates/server/tests/common/mod.rs</code>, <code>tests/tree.rs</code></td><td>Test values of the new config fields.</td></tr>
+<tr><td><code>crates/server/tests/write_queue_shared.rs</code> (new), <code>tests/fileshare_writes.rs</code> (new, then the file-share track&rsquo;s), <code>tests/github_writes.rs</code> (new, then the GitHub track&rsquo;s), <code>tests/source_readonly.rs</code></td><td>Tests; two per-kind decision tables and two ignored route tests.</td></tr>
+<tr><td><code>web/write-queue.js</code> (new), <code>web/share-writes.js</code> (new stub), <code>web/github-writes.js</code> (new stub), their <code>.test.mjs</code>, <code>web/source-panel.js</code>, <code>web/sharepoint.js</code>, <code>web/library.js</code>, <code>web/library-settings.js</code>, <code>web/file.js</code></td><td>Page hooks for <code>'share'</code> and GitHub libraries.</td></tr>
+<tr><td><code>BUILDING.html</code>, <code>scope.html</code>, <code>sequencing.html</code></td><td>One section and one row per track, empty, for each to fill.</td></tr>
+</tbody>
+</table></div>
+
+<h2>Who owns which shared file afterwards</h2>
+<p>Plans 1 and 2 run in parallel and are merged one after the other. This table is binding: a track that needs to edit a file outside its column stops and asks.</p>
+<div class="scroll"><table class="banded">
+<thead><tr><th>File</th><th>File-share track (Plan 1)</th><th>GitHub track (Plan 2)</th></tr></thead>
+<tbody>
+<tr><td>Migrations</td><td><code>0038_fileshare_writes.sql</code> only</td><td><code>0039_github_writes.sql</code> only</td></tr>
+<tr><td><code>crates/server/src/lib.rs</code>, <code>config.rs</code>, <code>crates/records/src/lib.rs</code></td><td>no edit (Plan 0 declared every module and value)</td><td>no edit</td></tr>
+<tr><td><code>tests/common/mod.rs</code></td><td>no edit</td><td>one line: <code>pub mod fake_github;</code> becomes a <code>#[path]</code> to <code>xtask/src/fake_github.rs</code></td></tr>
+<tr><td><code>xtask/src/main.rs</code></td><td>no edit</td><td>the <code>fake-github</code> subcommand</td></tr>
+<tr><td><code>api/mod.rs</code> (<code>ApiError</code>)</td><td>only below the marker <code>// File-share track</code> in each of the three places</td><td>only below the marker <code>// GitHub track</code></td></tr>
+<tr><td><code>api/sources.rs</code></td><td>the share functions only (connect, change, status)</td><td>the GitHub functions only, plus one field <code>discard_waiting</code> on the shared <code>ChangeBody</code> and the GitHub branch of the disconnect handler (D186)</td></tr>
+<tr><td><code>source_sync.rs</code></td><td>no edit (its listing lives in <code>share.rs</code>)</td><td><code>impl StorageSource for GithubSource</code> only</td></tr>
+<tr><td><code>external.rs</code>, <code>api/nodes.rs</code>, <code>source_write.rs</code></td><td>the share copy-out refusal and the share read path only</td><td>no edit</td></tr>
+<tr><td><code>tests/source_readonly.rs</code></td><td><code>SHARE_RW</code>, the <code>Share</code> arms of <code>fixture_for</code>/<code>connect</code>, its own <code>#[ignore]</code></td><td><code>GITHUB_RW</code>, the <code>Github</code> arms, its own <code>#[ignore]</code></td></tr>
+<tr><td>Route count (184 in <code>ROUTES</code>)</td><td colspan="2">Unchanged: neither track adds an HTTP route. The waiting list, Retry and Discard are the routes <code>/libraries/{id}/source/writes/{node}</code> and <code>/retry</code>, generalised here.</td></tr>
+<tr><td><code>web/*.js</code></td><td><code>share-writes.js</code> and its test, <code>bin.js</code></td><td><code>github-writes.js</code> and its test</td></tr>
+<tr><td><code>BUILDING.html</code>, <code>scope.html</code>, <code>sequencing.html</code></td><td>its own section and row only</td><td>its own section and row only</td></tr>
+</tbody>
+</table></div>
+
+<h2>Tasks</h2>
+
+<h3>Task 1: migration 0037 and the records</h3>
+<p><b>Files:</b> create <code>crates/records/migrations/0037_write_queue_shared.sql</code>, <code>crates/records/src/share_writes.rs</code>, <code>crates/records/src/github_writes.rs</code> (stubs: a <code>//!</code> line naming the owning track), <code>crates/server/tests/write_queue_shared.rs</code>; modify <code>crates/records/src/sharepoint_queue.rs</code>, <code>blobs.rs</code>, <code>source_writes.rs</code>, <code>storage_admin.rs</code>, <code>tree.rs</code>, <code>sites.rs</code>, <code>sources.rs</code>, <code>lib.rs</code>; the SQL string in <code>tests/admin_storage.rs:258</code> and <code>tests/sharepoint_failures.rs:979</code>.</p>
+<p><b>Produces</b> (schema): <code>sharepoint_ops</code> renamed <code>source_ops</code> (indexes <code>source_ops_library</code>, <code>source_ops_node</code>), its <code>kind</code> check <code>('folder','rename','delete','restore','purge')</code>; sequence <code>sharepoint_queue_seq</code> renamed <code>source_queue_seq</code> (the column default follows); <code>sharepoint_versions</code> renamed <code>source_versions</code> (columns unchanged; <code>graph_version</code> now means &ldquo;the store&rsquo;s version id&rdquo;); view <code>sharepoint_kept</code> replaced by <code>source_kept</code> over kinds <code>'sharepoint'</code> and <code>'share'</code> in <code>read_write</code>; <code>away_reason</code> check adds <code>'full'</code>, <code>'gone'</code>, <code>'protected'</code>; new column <code>library_sources.away_until timestamptz</code>; <code>library_sources_kind_mode_check</code> becomes <code>kind in ('share','s3','sharepoint','github') or mode = 'read_only'</code>.</p>
+<p><b>Produces</b> (Rust, re-exported from <code>records</code>):</p>
+<pre>pub enum AwayReason { ..existing.., Full, Gone, Protected }      // "full", "gone", "protected"
+pub struct Away { pub since, pub reason, pub checked_at, pub until: Option&lt;OffsetDateTime&gt; }
+pub enum OpKind { Folder, Rename, Delete, Restore, Purge }        // SharePoint never queues the last two
+pub struct SourceVersion { ..fields of SharePointVersion.. }      // pub type SharePointVersion = SourceVersion;
+impl Db {
+    pub async fn write_queue(&amp;self, library: NodeId) -&gt; Result&lt;Vec&lt;QueueEntry&gt;, DbError&gt;;   // was sharepoint_queue
+    pub async fn queued_nodes(&amp;self, library: NodeId) -&gt; Result&lt;QueuedNodes, DbError&gt;;     // was sharepoint_queued_nodes
+    pub async fn read_write_queued_libraries(&amp;self) -&gt; Result&lt;Vec&lt;(NodeId, SourceKind)&gt;, DbError&gt;; // sharepoint, share, github
+    pub async fn read_write_held_libraries(&amp;self) -&gt; Result&lt;Vec&lt;NodeId&gt;, DbError&gt;;   // sharepoint, share
+    pub async fn set_away_until(&amp;self, library: NodeId, reason: AwayReason, now: OffsetDateTime,
+                                until: Option&lt;OffsetDateTime&gt;) -&gt; Result&lt;bool, DbError&gt;;
+}</pre>
+<p>Keep <code>sharepoint_queue</code>, <code>sharepoint_queued_nodes</code> and <code>read_write_sharepoint_libraries</code> only if a test calls them (Grep <code>crates/server/tests</code>); otherwise rename every caller. <code>set_away</code> stays and calls <code>set_away_until(.., None)</code>; <code>clear_away</code> also clears <code>away_until</code>. Records lib.rs gets <code>mod share_writes; mod github_writes;</code> with <code>#[allow(unused_imports)] pub use share_writes::*;</code> and the same for GitHub (each track removes its own <code>allow</code> once it adds an item).</p>
+<ol class="band">
+<li>Write tests in <code>tests/write_queue_shared.rs</code>: <code>away_reasons_full_gone_protected_round_trip</code> (for each of the three: <code>set_away</code> then <code>away()</code> answers that reason; <code>AwayReason::parse(r.as_str()) == Some(r)</code>); <code>away_until_is_kept_and_cleared</code> (set with <code>until = now + 1 h</code>: <code>away().until == Some(..)</code>; <code>clear_away</code>: <code>None</code>); <code>queued_entries_survive_the_rename_in_order</code> (queue a folder op and a staged write on a SharePoint library through <code>queue_op</code>/<code>stage_write</code>: <code>write_queue</code> answers both in <code>seq</code> order, and <code>select count(*) from source_ops</code> is 1); <code>source_kept_names_a_read_write_share_librarys_bytes</code> (a share library with one <code>source_items.content_sha256</code>: absent from <code>source_kept</code> read-only, present after <code>set_source_mode(ReadWrite)</code>); <code>a_github_library_may_be_read_write_in_the_records</code> (<code>set_source_mode</code> on a GitHub library answers <code>Ok(true)</code>); <code>queued_and_held_libraries_by_kind</code> (one read-write SharePoint, share, GitHub and S3 library: <code>read_write_queued_libraries</code> has the first three with their kinds, <code>read_write_held_libraries</code> the first two).</li>
+<li>Run <code>cargo xtask test -p server --test write_queue_shared</code>: fails to compile.</li>
+<li>Write the migration (rename with <code>alter table .. rename to</code>, <code>alter sequence .. rename to</code>, <code>alter index .. rename to</code>; drop and create the view; drop and re-add each check by name) and follow the renames through every SQL string in the records crate (Grep <code>sharepoint_ops|sharepoint_versions|sharepoint_kept|sharepoint_queue_seq</code> in <code>crates/</code>). Add the variants, the field, the listings.</li>
+<li>Run the new tests: pass. Run <code>cargo xtask test -p server --test admin_storage</code>, <code>--test sharepoint_queue</code>, <code>--test sharepoint_failures</code>, <code>--test sharepoint_hold</code>: pass. Commit &ldquo;Records: one write queue for every store (migration 0037)&rdquo;.</li>
+</ol>
+
+<h3>Task 2: the generic queue core</h3>
+<p><b>Files:</b> create <code>crates/server/src/write_queue.rs</code>, stubs <code>share_queue.rs</code>, <code>share_write.rs</code>, <code>share_switch.rs</code>, <code>github_queue.rs</code>, <code>github_commit.rs</code>, <code>github_switch.rs</code>; modify <code>sharepoint_queue.rs</code>, <code>source_write.rs</code> (the writer calls <code>write_queue::send_due</code>), <code>graph_source.rs</code> (calls <code>write_queue::back_after_read</code>), <code>lib.rs</code> (every new <code>mod</code>; <code>pub mod write_queue</code>), <code>config.rs</code>, <code>tests/common/mod.rs</code>, <code>tests/tree.rs</code>, the <code>Config</code> literal in <code>api/mod.rs</code>; tests in <code>tests/write_queue_shared.rs</code> and unit tests in <code>write_queue.rs</code>.</p>
+<p><b>Consumes:</b> Task 1. <b>Produces:</b></p>
+<pre>// write_queue.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QueueKind { SharePoint, FileShare, GitHub }
+pub enum QueueEvent { Away, Back, Covered, Recreated, DeleteDropped, RenameDropped }
+impl QueueKind {
+    pub fn of(kind: SourceKind) -&gt; Option&lt;QueueKind&gt;;
+    pub fn built(self) -&gt; bool;                 // true; crate::share_queue::BUILT; crate::github_queue::BUILT
+    pub fn holds_files(self) -&gt; bool;           // SharePoint, FileShare
+    pub fn event(self, e: QueueEvent) -&gt; &amp;'static str;   // "sharepoint.away", "share.away", "github.away", ...
+    pub fn store_name(self) -&gt; &amp;'static str;    // "SharePoint", "the file share", "GitHub"
+    pub fn back_after_read(self, reason: AwayReason) -&gt; bool;
+        // SharePoint: Unreachable | Throttled | SignIn (as today)
+        // FileShare:  Unreachable | SignIn                 (D160, D161)
+        // GitHub:     Unreachable | Throttled              (D182)
+}
+pub(crate) enum Step { Acted, Untouched, Stop }        // moved from sharepoint_queue
+pub(crate) enum Gate { Skip, Probe, Normal }
+pub(crate) async fn away_gate(state: &amp;AppState, library: NodeId, now: OffsetDateTime) -&gt; Gate;
+    // Skip while max(checked_at.unwrap_or(since) + REPROBE_EVERY, until) &gt; now
+pub(crate) async fn go_away(state: &amp;AppState, library: NodeId, kind: QueueKind, reason: AwayReason,
+                            until: Option&lt;OffsetDateTime&gt;, now: OffsetDateTime) -&gt; Step;
+pub(crate) async fn back(state: &amp;AppState, library: NodeId, kind: QueueKind);
+pub(crate) async fn back_after_read(state: &amp;AppState, library: NodeId, kind: QueueKind);
+pub fn runnable(queue: &amp;[QueueEntry], ancestors: &amp;HashMap&lt;NodeId, Vec&lt;NodeId&gt;&gt;, now: OffsetDateTime) -&gt; Vec&lt;i64&gt;;  // moved
+pub(crate) fn dependents(..);                     // moved, same signature
+pub(crate) async fn ancestors_of(..);             // moved
+pub(crate) async fn claim_entry(state: &amp;AppState, library: NodeId, seq: i64) -&gt; Option&lt;Claim&gt;;  // moved
+pub(crate) trait EntrySender: Sized + Send {
+    fn connect(state: &amp;AppState, library: NodeId) -&gt; impl Future&lt;Output = Option&lt;Self&gt;&gt; + Send;
+    fn send(&amp;mut self, state: &amp;AppState, entry: &amp;QueueEntry, now: OffsetDateTime)
+        -&gt; impl Future&lt;Output = Step&gt; + Send;
+}
+pub(crate) async fn drive_entries&lt;S: EntrySender&gt;(state: &amp;AppState, library: NodeId, kind: QueueKind,
+                                                  now: OffsetDateTime) -&gt; usize;   // today's send_library loop
+pub async fn send_due(state: &amp;AppState, now: OffsetDateTime) -&gt; usize;
+    // for (library, kind) in read_write_queued_libraries() where kind.built():
+    //   SharePoint =&gt; drive_entries::&lt;SharePointSender&gt;, FileShare =&gt; share_queue::send_library,
+    //   GitHub =&gt; github_queue::send_library
+
+// share_queue.rs and github_queue.rs (stubs, each track owns its own)
+pub(crate) const BUILT: bool = false;
+pub(crate) async fn send_library(state: &amp;AppState, library: NodeId, now: OffsetDateTime) -&gt; usize { 0 }
+
+// config.rs, new fields (production value; value in tests/common/mod.rs and tests/tree.rs)
+pub share_lock_retry_first: Duration,   // 30 s;   200 ms   (D159)
+pub share_lock_retry_max: Duration,     // 5 min;  1 s      (D159)
+pub share_temp_stale: Duration,         // 30 min; 1 s      (D165)
+pub github_commit_quiet: Duration,      // 20 s;   300 ms   (D174)
+pub github_commit_oldest: Duration,     // 2 min;  1 s      (D174)
+pub github_commit_max_entries: usize,   // 100;    100      (D174)
+pub github_pace_gap: Duration,          // 1 s;    10 ms    (D183)
+pub github_pace_hourly: u32,            // 400;    400      (D183)
+pub github_room_commit_every: Duration, // 10 min; 1 s      (D178)
+pub github_move_retries: u32,           // 5;      5        (D180)
+pub github_move_wait: Duration,         // 60 s;   300 ms   (D180)</pre>
+<p><code>sharepoint_queue.rs</code> keeps <code>disposition</code>, <code>decide</code>, <code>adopt</code>, <code>Before</code>, the send functions and <code>retry</code>/<code>discard</code>; its <code>Connection</code> becomes <code>SharePointSender</code> implementing <code>EntrySender</code>; it re-exports <code>pub use crate::write_queue::{runnable, send_due};</code> so the tests&rsquo; imports hold. Its event names come from <code>QueueKind::SharePoint.event(..)</code> and equal today&rsquo;s strings.</p>
+<ol class="band">
+<li>Unit tests in <code>write_queue.rs</code>: <code>kinds_of_sources</code> (<code>of(S3) == None</code>, the three others map); <code>event_names</code> (<code>SharePoint.event(Away) == "sharepoint.away"</code>, <code>FileShare.event(Covered) == "share.covered"</code>, <code>GitHub.event(DeleteDropped) == "github.delete_dropped"</code>); <code>back_after_read_table</code> (each row of the table above, and <code>GitHub.back_after_read(SignIn) == false</code>, <code>FileShare.back_after_read(Forbidden) == false</code>); <code>stubs_are_not_built</code>.</li>
+<li>Database tests in <code>write_queue_shared.rs</code>: <code>away_until_holds_back_the_probe</code> (a SharePoint library away with <code>until = now + 10 min</code>, <code>checked_at = now - 6 min</code>: <code>send_due(now)</code> makes no Graph request (fake log count unchanged); at <code>now + 11 min</code> it probes once); <code>sharepoint_strict_away_is_not_cleared_by_a_read</code> (away <code>check_out</code>; a successful sync: still away); <code>send_due_skips_kinds_not_built</code> (a share and a GitHub library forced to <code>read_write</code> with a <code>source_ops</code> row each: <code>send_due</code> answers 0, rows still there).</li>
+<li>Run <code>cargo test -p server --lib write_queue</code> and <code>cargo xtask test -p server --test write_queue_shared</code>: fail.</li>
+<li>Move the code; no behaviour change for SharePoint. The config fields are read by nothing yet (they are plain fields, no dead-code warning).</li>
+<li>Run the new tests, then the SharePoint guard: <code>cargo xtask test -p server --test sharepoint_queue</code>, <code>--test sharepoint_away</code>, <code>--test sharepoint_conflicts</code>, <code>--test sharepoint_failures</code>, <code>--test sharepoint_structure</code>, <code>--test sharepoint_content</code>: pass. Commit &ldquo;Write queue: one ordered queue for every store&rdquo;.</li>
+</ol>
+
+<h3>Task 3: <code>Store::Queued</code> and the request side</h3>
+<p><b>Files:</b> modify <code>source_write.rs</code>, <code>sharepoint_write.rs</code>, <code>api/nodes.rs</code>, <code>api/content.rs</code>, <code>api/bulk.rs</code>, <code>api/history.rs</code>, <code>api/docs.rs</code>, <code>room.rs</code>, <code>s3.rs</code>, <code>api/mod.rs</code> (markers only); fill the hook signatures in the six stubs; create <code>crates/server/tests/fileshare_writes.rs</code> and <code>crates/server/tests/github_writes.rs</code> (one test each, below; each track then owns its file).</p>
+<p><b>Consumes:</b> Task 2. <b>Produces:</b></p>
+<pre>// source_write.rs
+pub(crate) enum Store { S3(S3WriteTarget), Queued(QueuedTarget) }     // was SharePoint(SharePointTarget)
+pub(crate) struct QueuedTarget { pub library: NodeId, pub kind: QueueKind }
+pub(crate) enum SavesTo { Git, Bucket, Queued(QueueKind), SharePointReadOnly }  // was SharePoint
+// writable_place: a read-and-write SharePoint library as today; a read-and-write share or GitHub
+// library is Store::Queued when kind.built(), else 409 source_read_only (as today).
+// write_limit(Store::Queued(t)): SharePoint as today; else share_queue::write_limit / github_queue::write_limit.
+
+// Hooks each stub declares (Plan 0 bodies in brackets; the tracks replace them)
+pub(crate) async fn write_limit(state: &amp;AppState) -&gt; Result&lt;u64, DbError&gt;   [Ok(state.config().max_file_bytes)]
+pub(crate) async fn check_change(state: &amp;AppState, library: NodeId, path: &amp;str, name: &amp;str,
+                                 folder: bool) -&gt; Result&lt;(), ApiError&gt;   [Ok(())]
+    // called by create_folder, rename_or_move, stage and copy_into for that kind, after ShareCraft's own
+    // rules; `path` is the library-relative path the item will have (share: Windows names; GitHub: LFS paths)
+pub(crate) async fn restore(state: &amp;AppState, actor: &amp;User, entry: NodeId)
+    -&gt; Result&lt;Restored, ApiError&gt;   [share: Err(ApiError::SharePointActionUnavailable); GitHub: not declared,
+                                      GitHub restores as SharePoint does (D175: the blob it had)]
+pub(crate) async fn purged(state: &amp;AppState, library: NodeId, entry: NodeId)   [share only; ()]
+pub(crate) async fn history_rows(state: &amp;AppState, node: NodeId)
+    -&gt; Result&lt;Vec&lt;HistoryRow&gt;, ApiError&gt;   [Ok(Vec::new())]
+</pre>
+<p><code>sharepoint_write::library_of</code> accepts any <code>Store::Queued</code>; restore dispatches <code>FileShare</code> to <code>share_queue::restore</code>, the others to today&rsquo;s <code>restore_with</code>. <code>api/history.rs</code> serves History for a file of any queued library: SharePoint as today; the other two list <code>source_versions</code> rows plus the kind&rsquo;s <code>history_rows</code>, never ask the store. <code>api/docs.rs</code> offers <code>history: true</code> for a file in a read-and-write queued library of a built kind. In <code>api/mod.rs</code> put the comment lines <code>// File-share track: its variants go below.</code> and <code>// GitHub track: its variants go below.</code> at least five lines apart in the <code>ApiError</code> enum, in the status/code match and in the body match.</p>
+<ol class="band">
+<li>Tests: in <code>fileshare_writes.rs</code>, <code>a_read_write_share_library_is_read_only_until_built</code> (connect a share library on the fake share, set <code>read_write</code> in the database: <code>POST /api/nodes/{lib}/children</code> answers <code>409 source_read_only</code>; <code>source_ops</code> stays empty); in <code>github_writes.rs</code>, <code>a_read_write_github_library_is_read_only_until_built</code> (the same on the fake GitHub, plus <code>PUT</code> of a file&rsquo;s content: <code>409 source_read_only</code>). Unit test in <code>source_write.rs</code>: <code>saves_to_is_queued_for_a_read_write_sharepoint_file</code> if none covers it already.</li>
+<li>Run <code>cargo xtask test -p server --test fileshare_writes</code> and <code>--test github_writes</code>: fail to compile.</li>
+<li>Rename and generalise; follow every <code>Store::SharePoint</code> and <code>SavesTo::SharePoint</code> (Grep in <code>crates/server/src</code>).</li>
+<li>Run the two new files, then <code>--test source_readonly</code>, <code>--test sharepoint_structure</code>, <code>--test sharepoint_history</code>, <code>--test sharepoint_live</code>, <code>--test library_moves</code>, <code>--test s3_structure</code>: pass. Commit &ldquo;Writes: any queued store takes changes at once&rdquo;.</li>
+</ol>
+
+<h3>Task 4: holding, the disk check, switching and the listing</h3>
+<p><b>Files:</b> create <code>crates/server/src/source_switch.rs</code>; modify <code>sharepoint_switch.rs</code>, <code>sharepoint_hold.rs</code>, <code>source_sync.rs</code> (<code>protect_queued</code> and <code>holds_all</code>), <code>api/sources.rs</code> (SharePoint status uses <code>queue_status</code>; retry and discard routes accept any queued kind); tests in <code>tests/write_queue_shared.rs</code>.</p>
+<p><b>Consumes:</b> Tasks 1&ndash;3. <b>Produces:</b></p>
+<pre>// source_switch.rs
+pub(crate) async fn disk_check(state: &amp;AppState, size: u64) -&gt; Result&lt;(), ApiError&gt;;
+    // needed = size + size / 10; ApiError::NotEnoughDisk { needed, free } when needed &gt; free
+pub(crate) fn not_enough_disk_sentence(needed: u64, free: u64) -&gt; String;   // moved; sharepoint_switch re-exports
+pub(crate) async fn made_read_write(state: &amp;AppState, actor: Option&lt;&amp;User&gt;, library: NodeId,   // None: settled by the server
+                                    check_event: &amp;'static str, detail: serde_json::Value) -&gt; Result&lt;(), ApiError&gt;;
+    // mode, source.mode_changed, recheck below, the check event, holder wake when the kind holds files
+pub(crate) async fn to_read_only(state: &amp;AppState, actor: &amp;User, library: NodeId) -&gt; Result&lt;(), ApiError&gt;;
+    // moved unchanged (rooms, unsaved edits, the test gate); sharepoint_switch re-exports it and its test hook
+pub(crate) async fn queue_status(db: &amp;Db, library: NodeId) -&gt; Result&lt;serde_json::Map&lt;String, Value&gt;, DbError&gt;;
+    // write_state, away_reason, away_since, away_until, write_error, writes{saving, failed}, holding: the
+    // keys today's SharePoint status answer carries, with the same values</pre>
+<p><b>Listing contract, for the tracks:</b> in a read-and-write queued library a listing sets <code>entry.remote_id</code> to the store&rsquo;s name for the item (SharePoint: its Graph id; file share: its path on the share; GitHub: its path on the branch), and <code>source_items.remote_id</code> null means &ldquo;the store does not have it yet&rdquo;. <code>protect_queued</code> then runs for any read-and-write queued library (SharePoint in either mode, as today); <code>holds_all</code> is true for any read-and-write kind that <code>holds_files()</code>. The holder&rsquo;s <code>hold_due</code> walks <code>read_write_held_libraries()</code>; <code>keep_covered</code> stays SharePoint&rsquo;s.</p>
+<ol class="band">
+<li>Tests: <code>disk_check_needs_a_tenth_more</code> (free space from the test hook: size 1000, free 1099 refused with <code>needed 1100</code>; free 1100 passes); <code>a_read_write_share_librarys_files_are_kept_not_cached</code> (fake share with three files, library forced <code>read_write</code>: <code>hold_due</code> answers 3; their blobs are in <code>source_kept</code>; the cache&rsquo;s counted size excludes them); <code>a_queued_share_entry_is_protected_from_the_listing</code> (a share library forced <code>read_write</code>; rename a file&rsquo;s node and its <code>source_items</code> row in the database and insert a matching <code>source_ops</code> rename row, while the fake share keeps the old name; run a sync: the node keeps its new name and its row. Dropping the listing&rsquo;s entry at the old name needs the listing to carry <code>remote_id</code>, which is the file-share track&rsquo;s (its Task 7). <code>protect_queued</code> runs for a read-and-write queued library whether or not its kind is built); <code>queue_status_matches_the_sharepoint_answer</code> (an away SharePoint library with two waiting entries: the source status JSON is byte-for-byte what it was before this task, checked against a literal).</li>
+<li>Run: fail.</li>
+<li>Implement.</li>
+<li>Run the new tests and <code>--test sharepoint_switch</code>, <code>--test sharepoint_hold</code>, <code>--test sharepoint_sync</code>, <code>--test sharepoint_api</code>, <code>--test share_sync</code>, <code>--test source_api</code>: pass. Commit &ldquo;Holding, the disk check and switching for every queued store&rdquo;.</li>
+</ol>
+
+<h3>Task 5: the page hooks</h3>
+<p><b>Files:</b> create <code>web/write-queue.js</code>, <code>web/write-queue.test.mjs</code>, <code>web/share-writes.js</code>, <code>web/share-writes.test.mjs</code>, <code>web/github-writes.js</code>, <code>web/github-writes.test.mjs</code>; modify <code>web/source-panel.js</code>, <code>web/source-panel.test.mjs</code>, <code>web/sharepoint.js</code>, <code>web/library.js</code>, <code>web/library-settings.js</code>, <code>web/file.js</code>.</p>
+<p><b>Produces:</b></p>
+<pre>// write-queue.js
+export function queuedKind(source)             // 'sharepoint' | 'share' | 'github' | null (GitHub: no kind, a repository)
+export function queuedWritable(source)         // queuedKind(source) !== null &amp;&amp; source.mode === 'read_write'
+export function awayText(source, words, storeName, now = Date.now())   // today's sharepoint.js awayText, words passed in
+export function fileWaitingText(external, storeName)                    // "Waiting to go to {storeName}"
+export function queueTexts(kind)               // { storeName, awayWords, summary(source, age, now), fileNote(external),
+                                               //   modePanel(source, isAdmin), copyOut: boolean }
+// share-writes.js and github-writes.js (stubs; each track owns its own)
+export const STORE_NAME = 'the file share' | 'GitHub';
+export const AWAY_WORDS = {};                  // filled by the track
+export function summary(source, age, now) { return null; }   // null: source-panel keeps today's summary
+export function modePanel(source, isAdmin) { return null; }
+export const COPY_OUT = false;                 // share: today's refusal; GitHub: true (already allowed)</pre>
+<p><code>sourceWritable(source)</code> becomes <code>s3Writable(source) || queuedWritable(source)</code>; <code>sourceActions</code>, <code>placeVerdict</code>, <code>restoreVerdict</code>, <code>moveStaysInLibrary</code> and <code>modeSwitchText</code> follow from it; <code>sourceCopyable</code> and the copy-out branch of <code>placeVerdict</code> read <code>COPY_OUT</code> of the kind&rsquo;s module. <code>sharepoint.js</code>&rsquo;s <code>awayText</code> and <code>fileWaitingText</code> become wrappers with SharePoint&rsquo;s words and name, so its tests pass unchanged. <code>library.js</code> shows the away banner, counts and waiting list for any <code>queuedKind</code> in read-and-write mode; <code>library-settings.js</code> calls <code>queueTexts(kind).modePanel</code> for <code>'share'</code> and GitHub and shows it when not <code>null</code>; <code>file.js</code> uses <code>fileWaitingText(external, queueTexts(kind).storeName)</code>.</p>
+<ol class="band">
+<li>Tests: <code>source-panel.test.mjs</code> gains <code>a read-and-write share library takes every action</code> (<code>sourceActions('connected', {kind:'share', mode:'read_write'})</code> all true), <code>a read-only share library takes none</code>, <code>a read-and-write GitHub library takes every action</code> (<code>{repository:'o/r', mode:'read_write'}</code>), <code>a GitHub answer without a mode is not writable</code>, <code>placeVerdict takes into a read-and-write share library</code>, <code>restoreVerdict restores into a read-and-write GitHub library</code>; <code>write-queue.test.mjs</code>: <code>awayText names the store and the count</code> (<code>awayText({mode:'read_write', write_state:'away', away_reason:'unreachable', away_since:..., writes:{saving:37}}, {unreachable:"The file share can't be reached"}, 'the file share')</code> starts with <code>"The file share can't be reached since "</code> and contains <code>"37 changes waiting. Editing carries on."</code>), <code>fileWaitingText names the store</code> (<code>"Waiting to go to GitHub"</code>), <code>queuedKind of each answer</code>; each stub test: <code>the stub offers no summary</code>.</li>
+<li>Run <code>node --test (Get-ChildItem web\*.test.mjs).FullName</code>: fail.</li>
+<li>Implement.</li>
+<li>Run all web tests: pass (every existing SharePoint and S3 page test unchanged). Commit &ldquo;Pages: writable share and GitHub libraries take every action&rdquo;.</li>
+</ol>
+
+<h3>Task 6: the route table, the records sections, and the full check</h3>
+<p><b>Files:</b> modify <code>crates/server/tests/source_readonly.rs</code>, <code>BUILDING.html</code>, <code>scope.html</code>, <code>sequencing.html</code>.</p>
+<p><b>Produces:</b> in <code>source_readonly.rs</code>, two tables, placed apart (one after <code>ROWS</code>, one after <code>fixture_for</code>):</p>
+<pre>/// What a read-and-write file-share library does with each row (owned by the file-share track).
+const SHARE_RW: &amp;[(Act, S3rw)] = &amp;[ /* one entry per Act, starting as the row's sprw */ ];
+/// What a read-and-write GitHub library does with each row (owned by the GitHub track).
+const GITHUB_RW: &amp;[(Act, S3rw)] = &amp;[ /* the same start */ ];
+#[tokio::test] #[ignore = "built by the file-share track"]
+async fn every_write_route_in_a_read_write_share_library() { every_write_route_in(SourceKind::Share, SHARE_RW).await }
+#[tokio::test] #[ignore = "built by the GitHub track"]
+async fn every_write_route_in_a_read_write_github_library() { every_write_route_in(SourceKind::Github, GITHUB_RW).await }</pre>
+<p><code>every_write_route_in(kind, table)</code> is today&rsquo;s SharePoint test body, parameterised; the SharePoint test calls it with a table built from <code>sprw</code> and still passes. A unit test <code>every_act_has_one_decision_per_kind</code> checks each table lists every <code>Act</code> exactly once. In the records add, empty, &ldquo;File-share write-back (D153&ndash;D169)&rdquo; and &ldquo;GitHub write-back (D170&ndash;D190)&rdquo; sections to <code>BUILDING.html</code>, a row for each in <code>scope.html</code> and <code>sequencing.html</code>, and fill a &ldquo;Shared write queue&rdquo; section (the module map, the ownership table above, the listing contract of Task 4, migration 0037).</p>
+<ol class="band">
+<li>Run <code>cargo xtask test -p server --test source_readonly</code>: pass, with the two new tests reported ignored.</li>
+<li>Run <code>cargo clippy -p server -p records -p xtask --all-targets</code> and <code>cargo fmt --all -- --check</code>: clean apart from the known patch warnings.</li>
+<li>Commit &ldquo;Records: the shared write queue, and a place for each track&rdquo;. Ask the owner to push <code>writeback-shared</code> for the GitHub check (the full suite, every SharePoint test unchanged, must be green) before Plans 1 and 2 branch from its head.</li>
+</ol>
+
+<h2>Self-review</h2>
+<ul class="band">
+<li>Coverage: the queue (D153, D170, D173), away and re-probe (D160, D182, with <code>away_until</code> for GitHub&rsquo;s retry time), the neutral tables and new reasons (D168, D189), held files (D165), the disk check (D155), the conflict rule&rsquo;s shared event names (D158, D180), the page hooks (D166, D187). What only one store does is left to its track.</li>
+<li>Design gap ruled: both designs ask for &ldquo;a column for the library&rsquo;s kind&rdquo; on the renamed structure queue. Plan 0 adds none: <code>source_ops.library_id</code> already names a library whose <code>library_sources.kind</code> says it, and a copy could disagree. <code>QueueKind::of(kind)</code> reads it.</li>
+<li>Design gap ruled: identity on a share and on a branch (D157, D173) uses <code>source_items.remote_id</code> as the store&rsquo;s name (a path), with SharePoint&rsquo;s meaning of null kept, so the request side and <code>protect_queued</code> serve all three unchanged.</li>
+<li>Design gap ruled: <code>restore</code> and <code>purge</code> join the op kinds in 0037 (the file share sends both, D162); SharePoint never queues them.</li>
+<li>Design gap ruled: both designs refuse moves into or out of the library (D71); <code>library-actions-everywhere</code>, the base of this plan, moves between writable libraries by copying then deleting. Because <code>sourceWritable</code> and <code>Store::Queued</code> cover share and GitHub libraries, they follow the newer rule, as SharePoint does. Flagged for the owner; each track tests it.</li>
+<li>Design gap ruled: the error codes <code>sharepoint_room_open</code> and <code>sharepoint_unsaved_edits</code> keep their names for every kind (the pages already handle them).</li>
+</ul>
+</main>
+</body>
+</html>

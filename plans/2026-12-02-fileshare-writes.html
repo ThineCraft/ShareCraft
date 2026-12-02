@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>File-share write-back plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:22px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+.scroll{overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+table.banded tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:6px;overflow-x:auto;font-size:.86em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+</style>
+</head>
+<body>
+<main>
+<h1>File-share write-back: implementation plan (Plan 1)</h1>
+<p class="sub">2 December 2026. Branch <code>fileshare-writes</code>, cut from the head of <code>writeback-shared</code> once Plan 0 (<code>plans/2026-12-02-writeback-shared.html</code>) is green on the GitHub check, in its own worktree. Built in parallel with Plan 2 (GitHub); the two are merged one after the other. For agentic workers: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans, task by task.</p>
+
+<div class="note">
+<p><b>Goal.</b> A read-and-write file-share library takes every change an ordinary library takes, applies it in ShareCraft at once, and the queue sends it to the share in order: content through a verified temporary file and one replace, structure as single renames, deletes into a hidden holding folder; ShareCraft&rsquo;s version goes on top and the share&rsquo;s is kept; an unreachable share is &ldquo;away&rdquo; and nothing is lost.</p>
+<p><b>Architecture.</b> Plan 0 already routes every request for a read-and-write share library through the queued request side and the shared queue, gated by <code>share_queue::BUILT</code>. This plan adds the share&rsquo;s write calls to the <code>ShareFs</code> seam, makes <code>share_write.rs</code> the only module that changes a share, gives <code>share_queue.rs</code> an <code>EntrySender</code> that turns each queue entry into share steps (with one <code>share_disposition</code> deciding what every failure means), adds the write and disk checks to connect and switch (<code>share_switch.rs</code>), teaches the share listing the queue&rsquo;s contract, and fills the page module <code>web/share-writes.js</code>.</p>
+<p><b>Tech.</b> Rust (tokio <code>spawn_blocking</code> for file calls, <code>windows-sys</code> <code>Win32_Storage_FileSystem</code> already enabled), PostgreSQL, browser JavaScript with <code>node --test</code>.</p>
+<p><b>Spec.</b> <code>plans/2026-12-02-fileshare-writes-design.html</code>, D153 to D169.</p>
+</div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Never use the Bash or Monitor tools. PowerShell for commands; Read, Edit, Grep, Glob, Write for files. Never print or edit <code>.env</code>, database URLs, tokens or passwords.</li>
+<li>Commit on <code>fileshare-writes</code> only; no merge, push or deploy without the owner. Messages end with a blank line and <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>, written with <code>[IO.File]::WriteAllText(path, text, (New-Object Text.UTF8Encoding $false))</code>, committed with <code>git commit -F</code>.</li>
+<li><code>$env:CARGO_TARGET_DIR='J:\cargo-target\sharecraft-writeback-fileshare'</code>. <code>cargo xtask test -p server --test &lt;file&gt;</code>; <code>node --test (Get-ChildItem web\*.test.mjs).FullName</code>; local runs targeted, the full run on the GitHub check.</li>
+<li><b>Files this track may edit</b> are those in the File map and Plan 0&rsquo;s ownership table, column &ldquo;File-share track&rdquo;. Not <code>lib.rs</code>, <code>config.rs</code>, records <code>lib.rs</code>, <code>tests/common/mod.rs</code>, <code>source_sync.rs</code>, <code>xtask/</code>, <code>web/github-writes.js</code>, or anything GitHub. Migration number <b>0038</b> only.</li>
+<li>From the design, verbatim: no per-machine admin work on Windows; &ldquo;Linux mounts stay the administrator&rsquo;s job&rdquo;; disk &ldquo;about equal to the connected folder&rsquo;s size, plus a tenth&rdquo;, not counted against the site&rsquo;s quota; one server process per database; secrets never in the executable, no new secret; no new dependency (the one Windows call, <code>ReplaceFileW</code>, is in <code>Win32_Storage_FileSystem</code>); containment on every call (every path checked inside the approved root after links are resolved, before it acts); no stable file ids, so the share is matched by path and ShareCraft by node.</li>
+<li>Names, from the design: <code>.sharecraft-tmp-&lt;uuid&gt;</code>, <code>.sharecraft-write-check-&lt;uuid&gt;.tmp</code>, holding folder <code>.sharecraft-bin</code> with <code>deleted/&lt;date&gt;/&lt;bin entry id&gt;/&lt;name&gt;</code> and <code>covered/&lt;date&gt;/&lt;entry&gt;/&lt;name&gt;</code>. Windows name rules: no <code>&lt; &gt; : " / \ | ? *</code>, no trailing dot or space, no device names, at most 400 characters of path; a name differing only in case is <code>409 name_taken</code>.</li>
+<li>Numbers, from the design: write check of <b>16 bytes</b>; SHA-256 read-back for files up to <b>256 MiB</b>; locked file retried after <b>30 seconds, doubling to 5 minutes</b> (<code>share_lock_retry_first</code>, <code>share_lock_retry_max</code>); away re-probe every <b>5 minutes</b>; leftover temporary files removed after <b>30 minutes</b> (<code>share_temp_stale</code>); bin <b>93 days</b>, sweep after <b>94 days</b>; one copy at most <b>1,000 items</b>; saves coalesce over <b>30 seconds</b>.</li>
+<li>Sentences, verbatim: &ldquo;Connected read-only: the server&rsquo;s account may read this folder but not change it.&rdquo;; &ldquo;Checking whether ShareCraft can write here&hellip;&rdquo;; &ldquo;The server&rsquo;s account (&lt;account&gt;) may read this folder but not change it. Give that account permission to modify the folder, or keep the library read-only.&rdquo;; &ldquo;This server needs &lt;size&gt; of free disk to hold this library and has &lt;free&gt;. Free some room, then try again.&rdquo;; &ldquo;Open in another program on the share. It goes to the share when that program closes it.&rdquo;; &ldquo;The server&rsquo;s account may not change this item on the share.&rdquo;; &ldquo;The file share is full.&rdquo;; &ldquo;The file share can&rsquo;t be reached since Tue 14:02. 37 changes waiting. Editing carries on.&rdquo;; &ldquo;3 changes waiting to go to the share&rdquo;; &ldquo;Stored on a file share. Changes you make here are saved to the share.&rdquo;; &ldquo;Waiting to go to the share&rdquo;; &ldquo;Holding files on this server: 1,204 of 3,310&rdquo;; &ldquo;This server has run out of room to hold this library&rdquo;; &ldquo;In the holding folder on the share&rdquo;.</li>
+<li>Audit events with the library and library-relative path only, never the UNC path or a login name: <code>source.write_check</code>, <code>share.away</code>, <code>share.back</code>, <code>share.covered</code>, <code>share.recreated</code>, <code>share.delete_dropped</code>, <code>share.rename_dropped</code>, <code>share.locked</code> (once per entry), and the reused <code>source.*</code> events of D167.</li>
+<li>Rulings for this plan (see Self-review): a move between libraries follows <code>library-actions-everywhere</code> (copy, then a queued delete), not the design&rsquo;s refusal; the copy cap answers the existing <code>409 source_too_many_objects</code>; a share that cannot be reached at a switch answers the existing <code>share_unreachable</code> code with its existing status.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ol class="band">
+<li>A save queued after a rename, and a rename queued after a save, of the same file: the save lands at the new name, the rename moves the file the save wrote (Task 4 tests <code>a_save_after_a_rename_goes_to_the_new_name</code>, <code>a_rename_after_a_save_moves_the_saved_file</code>).</li>
+<li>A crash between the share step and its record: the next turn adopts it, nothing is written twice and no second <code>name (2)</code> appears (Task 4 test <code>an_entry_in_flight_at_a_restart_is_adopted_not_repeated</code>).</li>
+<li>A file held open in Word on the share: only its own entries and what depends on them wait; the rest go out (Task 4 test <code>a_locked_file_holds_back_only_its_own_entries</code>).</li>
+<li>A path that leaves the approved root through a junction or <code>..</code> at write time: refused before anything is written, <code>source.escape_refused</code> logged (Task 2 test <code>a_write_through_a_link_out_of_the_root_is_refused</code>).</li>
+<li>A share that fills while the holder is fetching, or a share larger than the free disk after the switch: the holder stops, the banner says so, editing carries on for held files (Task 7 test <code>the_holder_stops_when_the_disk_is_short</code>).</li>
+</ol>
+
+<h2>File map</h2>
+<div class="scroll"><table class="banded">
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>crates/server/src/share.rs</code></td><td><code>ShareFs</code> write calls, <code>OsFs</code> on Windows and Unix; <code>ShareSource</code> listing in read-and-write mode.</td></tr>
+<tr><td><code>crates/server/src/share_write.rs</code> (stub from Plan 0)</td><td>The only module that changes a share: content write, folders, renames, the holding folder, the write check, the temp sweep, fault classification.</td></tr>
+<tr><td><code>crates/server/src/share_queue.rs</code> (stub from Plan 0)</td><td><code>BUILT</code>, <code>ShareSender</code>, <code>share_disposition</code>, the conflict table, name rules, restore and purge hooks, History rows.</td></tr>
+<tr><td><code>crates/server/src/share_switch.rs</code> (stub from Plan 0)</td><td>Connect read and write by default; switch both ways; the checks.</td></tr>
+<tr><td><code>crates/server/src/api/sources.rs</code></td><td>The share&rsquo;s connect, change and status functions only.</td></tr>
+<tr><td><code>crates/server/src/api/mod.rs</code></td><td><code>ApiError::ShareNotWritable(String)</code> (<code>422 share_not_writable</code>), below the file-share markers only.</td></tr>
+<tr><td><code>crates/server/src/external.rs</code>, <code>api/nodes.rs</code>, <code>source_write.rs</code></td><td>The share read path&rsquo;s per-file limit in read-and-write mode; the copy-out refusal for shares lifted (D163).</td></tr>
+<tr><td><code>crates/records/migrations/0038_fileshare_writes.sql</code>, <code>crates/records/src/share_writes.rs</code></td><td>Connect settling and covered copies on the share.</td></tr>
+<tr><td><code>crates/server/tests/common/fake_share.rs</code></td><td>Write calls recorded in order, and faults.</td></tr>
+<tr><td><code>crates/server/tests/share_fs_writes.rs</code>, <code>share_write.rs</code>, <code>fileshare_writes.rs</code> (from Plan 0), <code>fileshare_conflicts.rs</code>, <code>fileshare_switch.rs</code> (new)</td><td>Tests.</td></tr>
+<tr><td><code>crates/server/tests/source_readonly.rs</code></td><td><code>SHARE_RW</code>, the <code>Share</code> fixture arms, its <code>#[ignore]</code>.</td></tr>
+<tr><td><code>web/share-writes.js</code>, <code>web/share-writes.test.mjs</code>, <code>web/bin.js</code></td><td>Banner, away words, mode panel, copy out, the bin&rsquo;s place line.</td></tr>
+<tr><td><code>BUILDING.html</code>, <code>scope.html</code>, <code>sequencing.html</code></td><td>The &ldquo;File-share write-back&rdquo; section and row only.</td></tr>
+</tbody>
+</table></div>
+
+<h2>Tasks</h2>
+
+<h3>Task 1: the seam&rsquo;s write calls and the fake share&rsquo;s faults</h3>
+<p><b>Files:</b> modify <code>share.rs</code>, <code>tests/common/fake_share.rs</code>; fill <code>fault_of</code> in <code>share_write.rs</code>; create <code>tests/share_fs_writes.rs</code>.</p>
+<p><b>Produces:</b></p>
+<pre>// share.rs, on trait ShareFs (each checks containment first: canonical parent inside approved_root)
+fn create_new(&amp;self, root: &amp;Path, path: &amp;Path) -&gt; io::Result&lt;Box&lt;dyn Write + Send&gt;&gt;;  // AlreadyExists if taken
+fn replace(&amp;self, root: &amp;Path, target: &amp;Path, with: &amp;Path, backup: &amp;Path) -&gt; io::Result&lt;Replaced&gt;;
+fn rename(&amp;self, root: &amp;Path, from: &amp;Path, to: &amp;Path) -&gt; io::Result&lt;()&gt;;      // never replaces: AlreadyExists
+fn create_dir(&amp;self, root: &amp;Path, path: &amp;Path) -&gt; io::Result&lt;()&gt;;
+fn remove_file(&amp;self, root: &amp;Path, path: &amp;Path) -&gt; io::Result&lt;()&gt;;
+fn remove_dir(&amp;self, root: &amp;Path, path: &amp;Path) -&gt; io::Result&lt;()&gt;;             // empty folders only
+fn set_hidden(&amp;self, root: &amp;Path, path: &amp;Path) -&gt; io::Result&lt;()&gt;;             // no-op off Windows
+pub enum Replaced { WithBackup, TwoRenames }   // ReplaceFileW took a backup, or the fallback ran (D156, D157)
+
+// share_write.rs
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShareFault { Locked, Denied, Full, Offline, Gone, NameTaken, BadName, Unsupported, Escape, Other(String) }
+pub(crate) fn fault_of(e: &amp;io::Error) -&gt; ShareFault;
+
+// fake_share.rs (test support)
+pub enum FakeCall { CreateNew(String), Replace { target: String, backup: String }, Rename(String, String),
+                    CreateDir(String), RemoveFile(String), RemoveDir(String), SetHidden(String) }
+impl FakeShare {
+    pub fn calls(&amp;self) -&gt; Vec&lt;FakeCall&gt;;                 // in order
+    pub fn lock(&amp;self, path: &amp;str); pub fn unlock(&amp;self, path: &amp;str);   // readable, not replaceable
+    pub fn deny(&amp;self, path: &amp;str);                       // reads and writes refused
+    pub fn fill(&amp;self, full: bool);                       // ENOSPC on any write
+    pub fn go_offline_after(&amp;self, calls: usize);         // then every call: Offline
+    pub fn short_temp_next(&amp;self); pub fn corrupt_temp_next(&amp;self);
+    pub fn take_name_before_rename(&amp;self, path: &amp;str);    // appears between check and rename
+    pub fn change_before_replace(&amp;self, path: &amp;str, bytes: &amp;[u8]);
+    pub fn no_replace_file(&amp;self);                        // replace answers Unsupported
+}</pre>
+<p><code>fault_of</code> maps Windows codes 32 and 33 to <code>Locked</code>; 5 to <code>Denied</code>; 39 and 112 to <code>Full</code>; 53, 64, 67, 121, 1231 to <code>Offline</code>; 80 and 183 to <code>NameTaken</code>; 123 to <code>BadName</code>; 2 and 3 to <code>Gone</code>; 50 to <code>Unsupported</code>; Unix <code>EACCES</code>, <code>EPERM</code>, <code>EROFS</code> to <code>Denied</code>, <code>ENOSPC</code>, <code>EDQUOT</code> to <code>Full</code>, <code>EEXIST</code> to <code>NameTaken</code>, <code>ENOENT</code> to <code>Gone</code>, <code>EIO</code>, <code>ETIMEDOUT</code>, <code>EHOSTDOWN</code>, <code>ENOTCONN</code> to <code>Offline</code>; the CIFS sharing violation on Linux to <code>Locked</code>. Codes marked <em>to confirm</em> in the design (the quota code, <code>ReplaceFileW</code>&rsquo;s partial-failure answers 1175, 1176, 1177) are checked against Microsoft Learn before they are relied on; record the findings in the task&rsquo;s commit message. <code>OsFs::replace</code> on Windows calls <code>ReplaceFileW(target, with, backup, REPLACEFILE_IGNORE_MERGE_ERRORS, ..)</code> in the existing <code>unsafe</code> allowance; when it answers <code>Unsupported</code>, and always on Unix, it renames the target to <code>backup</code> then <code>with</code> onto the target (<code>TwoRenames</code>).</p>
+<ol class="band">
+<li>Tests on a temporary folder with <code>OsFs</code>: <code>create_new_refuses_a_taken_name</code>; <code>rename_never_replaces</code> (<code>to</code> exists: <code>AlreadyExists</code>, both files unchanged); <code>replace_keeps_the_old_file_as_the_backup</code> (target bytes now <code>with</code>&rsquo;s; backup bytes the old target&rsquo;s; the result is <code>WithBackup</code> on Windows, <code>TwoRenames</code> elsewhere); <code>a_path_through_a_link_out_of_the_root_is_refused</code> (a junction on Windows, a symlink on Unix, and <code>..</code>: each call answers <code>PermissionDenied</code>, nothing made outside); <code>a_file_held_open_without_delete_sharing_is_locked</code> (Windows: open with share mode read only, <code>fault_of(replace error) == Locked</code>; Unix: skipped with a note); <code>set_hidden_marks_the_folder</code> (Windows: the attribute has <code>FILE_ATTRIBUTE_HIDDEN</code>). Fake: <code>the_fake_records_calls_in_order</code>; one test per fault method, asserting the <code>ShareFault</code> it gives.</li>
+<li>Run <code>cargo xtask test -p server --test share_fs_writes</code>: fail.</li>
+<li>Implement. A search for the seven call names in <code>crates/server/src</code> finds them only in <code>share.rs</code> and <code>share_write.rs</code>.</li>
+<li>Run, and <code>--test share_fs</code>, <code>--test share_sync</code>: pass. Commit &ldquo;File shares: write calls on the seam, and a fake share that fails on cue&rdquo;.</li>
+</ol>
+
+<h3>Task 2: <code>share_write.rs</code>, every step on the share</h3>
+<p><b>Files:</b> fill <code>share_write.rs</code>; create <code>tests/share_write.rs</code>.</p>
+<p><b>Consumes:</b> Task 1. <b>Produces:</b></p>
+<pre>pub(crate) struct ShareConn { pub library: NodeId, pub root: PathBuf, pub fs: Arc&lt;dyn ShareFs&gt; }
+pub(crate) struct ShareBase { pub size: u64, pub modified_ns: i64, pub sha256: Option&lt;String&gt; }
+pub(crate) struct Written { pub size: u64, pub modified_ns: i64, pub covered: Option&lt;String&gt; }  // held path of a kept copy
+pub(crate) async fn write_content(c: &amp;ShareConn, path: &amp;str, held: &amp;Path, sha256: &amp;str, size: u64,
+                                  base: Option&lt;&amp;ShareBase&gt;, entry: Uuid, today: Date) -&gt; Result&lt;Written, ShareFault&gt;;
+    // base None: new file (reserve with create_new, then replace over the reservation)
+pub(crate) async fn make_dir(c: &amp;ShareConn, path: &amp;str) -&gt; Result&lt;(), ShareFault&gt;;          // an existing folder is Ok
+pub(crate) async fn rename(c: &amp;ShareConn, from: &amp;str, to: &amp;str) -&gt; Result&lt;(), ShareFault&gt;;
+pub(crate) async fn to_bin(c: &amp;ShareConn, path: &amp;str, entry: Uuid, today: Date) -&gt; Result&lt;String, ShareFault&gt;;
+pub(crate) async fn from_bin(c: &amp;ShareConn, held: &amp;str, to: &amp;str) -&gt; Result&lt;(), ShareFault&gt;;
+pub(crate) async fn purge_held(c: &amp;ShareConn, held: &amp;str) -&gt; Result&lt;(), ShareFault&gt;;   // then its empty date folder
+pub(crate) async fn write_check(c: &amp;ShareConn) -&gt; Result&lt;(), ShareFault&gt;;              // D155
+pub(crate) async fn sweep_temps(c: &amp;ShareConn, older_than: Duration) -&gt; usize;
+pub(crate) async fn sweep_holding(c: &amp;ShareConn, older_than_days: u32, keep: &amp;HashSet&lt;String&gt;) -&gt; usize;
+pub(crate) fn is_ours(name: &amp;str) -&gt; bool;   // .sharecraft-tmp-*, .sharecraft-write-check-*, .sharecraft-bin</pre>
+<p><code>write_content</code> follows D156 step by step: temporary file in the target&rsquo;s folder, copy, flush, close; size check, and for files up to 256 MiB a read-back SHA-256 compare; compare the target with <code>base</code> (a file with the same SHA-256 counts as unchanged); replace with the backup at <code>.sharecraft-bin/covered/&lt;today&gt;/&lt;entry&gt;/&lt;name&gt;</code>; remove the backup when the replaced file matched <code>base</code>, else keep it and answer its path in <code>covered</code>; stat and answer size and modified time. Every failure removes the temporary file before it returns. Every function runs its file calls in <code>spawn_blocking</code>.</p>
+<ol class="band">
+<li>Tests on the fake share: <code>a_new_file_is_reserved_then_replaced</code> (calls in order: <code>CreateNew(tmp)</code>, <code>CreateNew(target)</code>, <code>Replace</code>; no <code>.sharecraft-tmp-</code> left); <code>a_short_temp_is_removed_and_refused</code> and <code>a_corrupt_temp_is_removed_and_refused</code> (<code>Other</code>, temp gone, target untouched); <code>an_unchanged_target_leaves_no_backup</code>; <code>a_changed_target_is_kept_as_covered</code> (<code>change_before_replace</code>: <code>covered == Some(".sharecraft-bin/covered/…")</code> and its bytes are the outside ones); <code>a_name_taken_meanwhile_is_name_taken</code>; <code>without_replace_file_two_renames_are_used</code>; <code>write_check_leaves_only_the_holding_folder</code> (16 bytes written and read back, two check names, both gone; <code>.sharecraft-bin</code> exists and <code>SetHidden</code> was called); <code>a_write_through_a_link_out_of_the_root_is_refused</code> (<code>Escape</code>, and the event <code>source.escape_refused</code>); <code>to_bin_and_from_bin_round_trip</code>; <code>sweep_temps_removes_only_old_ours</code>; <code>sweep_holding_spares_what_is_kept</code> (an item named in <code>keep</code> stays; one older than 94 days and not named goes; nothing outside <code>.sharecraft-bin</code> is touched).</li>
+<li>Run <code>cargo xtask test -p server --test share_write</code>: fail.</li>
+<li>Implement.</li>
+<li>Run: pass. Commit &ldquo;File shares: every step ShareCraft takes on a share&rdquo;.</li>
+</ol>
+
+<h3>Task 3: connecting read and write, the checks, and switching</h3>
+<p><b>Files:</b> create <code>crates/records/migrations/0038_fileshare_writes.sql</code>, <code>tests/fileshare_switch.rs</code>; fill <code>share_switch.rs</code>, <code>crates/records/src/share_writes.rs</code> (remove its <code>allow</code> in records <code>lib.rs</code> only on that one line); modify the share functions of <code>api/sources.rs</code>, and <code>api/mod.rs</code> below the file-share markers.</p>
+<p><b>Consumes:</b> Task 2; Plan 0&rsquo;s <code>source_switch::{disk_check, made_read_write, to_read_only}</code>. <b>Produces:</b></p>
+<pre>-- 0038: library_sources.mode_settling boolean not null default false   -- connected, wants read and write
+--       library_sources.mode_reason text check (char_length(mode_reason) &lt;= 300)  -- why it is read-only
+--       source_versions.held_path text check (char_length(held_path) &lt;= 1024)     -- a covered copy on the share
+impl Db { pub async fn settle_mode(&amp;self, library: NodeId, mode: SourceMode, reason: Option&lt;&amp;str&gt;) -&gt; Result&lt;bool, DbError&gt;;
+          pub async fn settling_share_libraries(&amp;self) -&gt; Result&lt;Vec&lt;NodeId&gt;, DbError&gt;; }
+// share_switch.rs
+pub(crate) async fn checks(state: &amp;AppState, library: NodeId, size: u64) -&gt; Result&lt;(), ApiError&gt;;
+    // write check, then Plan 0's disk_check; ShareNotWritable(sentence) or NotEnoughDisk
+pub(crate) async fn settle(state: &amp;AppState, library: NodeId);   // after the first listing of a settling library
+pub(crate) async fn to_read_write(state: &amp;AppState, actor: &amp;User, library: NodeId) -&gt; Result&lt;(), ApiError&gt;;  // admins
+ApiError::ShareNotWritable(String)   // 422 share_not_writable, body {error, message}</pre>
+<p>A new share connection with no <code>mode</code> asks for read and write: it is stored <code>read_only</code> with <code>mode_settling = true</code>; after its first listing <code>settle</code> runs the checks and either calls <code>made_read_write(state, None, library, "source.write_check", {"passed": true})</code> (an administrator&rsquo;s switch passes <code>Some(actor)</code>) or stores <code>mode_reason</code> and logs <code>source.write_check</code> with the reason word (<code>not_writable</code>, <code>not_enough_disk</code>, <code>unreachable</code>). <code>mode: "read_only"</code> at connect stores read-only with no settling. Libraries connected before this is built are untouched. The account named in the refusal is the stored login&rsquo;s user name or the server&rsquo;s account, to administrators only; others read &ldquo;the server&rsquo;s account&rdquo;; a read-only Linux mount says &ldquo;the mount&rdquo;. Switching to read-only uses Plan 0&rsquo;s <code>to_read_only</code> (refused while changes wait: <code>409 source_writes_pending</code>; while a room is open). <code>BUILT</code> stays <code>false</code> until Task 4.</p>
+<ol class="band">
+<li>Tests: <code>a_new_share_library_settles_read_and_write</code> (status first shows <code>mode_settling: true</code>; after the first listing <code>mode == "read_write"</code>, event <code>source.write_check</code> passed); <code>a_folder_the_account_cannot_change_settles_read_only_with_the_reason</code> (fake <code>deny</code> on writes: <code>read_only</code>, <code>mode_reason</code> is the first sentence above, verbatim); <code>too_little_disk_settles_read_only_with_the_disk_sentence</code>; <code>read_only_at_connect_never_writes</code> (fake <code>calls()</code> empty); <code>an_owner_cannot_switch_to_read_write</code> (<code>403 read_write_admin_only</code>); <code>an_admin_switch_runs_the_checks</code> (<code>422 share_not_writable</code> with the account named; <code>507 not_enough_disk</code>); <code>switching_back_is_refused_while_changes_wait</code> (after Task 4 builds; mark <code>#[ignore]</code> here and remove it in Task 4); <code>an_old_share_library_stays_read_only</code>; <code>a_non_admin_never_sees_the_account</code>.</li>
+<li>Run <code>cargo xtask test -p server --test fileshare_switch</code>: fail.</li>
+<li>Implement.</li>
+<li>Run, and <code>--test share_api</code>, <code>--test share_logins_connect</code>: pass. Commit &ldquo;File shares: read and write by default once ShareCraft can write and hold them&rdquo;.</li>
+</ol>
+
+<h3>Task 4: the share sender</h3>
+<p><b>Files:</b> fill <code>share_queue.rs</code>; tests in <code>tests/fileshare_writes.rs</code> (Plan 0&rsquo;s test there is replaced by <code>a_read_write_share_library_takes_changes</code>).</p>
+<p><b>Consumes:</b> Tasks 1&ndash;3; Plan 0&rsquo;s <code>EntrySender</code>, <code>drive_entries</code>, <code>go_away</code>, <code>back</code>, <code>claim_entry</code>, <code>runnable</code>. <b>Produces:</b></p>
+<pre>pub(crate) const BUILT: bool = true;
+pub(crate) struct ShareSender { conn: ShareConn }
+impl EntrySender for ShareSender { .. }       // connect: ShareLogins::ensure, then the approved root
+pub(crate) async fn send_library(state, library, now) -&gt; usize   // drive_entries::&lt;ShareSender&gt;(.., QueueKind::FileShare, ..)
+pub(crate) enum ShareDisposition { Away(AwayReason), Wait(&amp;'static str), Fail(String), Numbered, Recheck }
+pub(crate) fn share_disposition(f: &amp;ShareFault) -&gt; ShareDisposition;
+    // Offline: Away(Unreachable); Full: Away(Full); the root gone: Away(Gone); sign-in refused: Away(SignIn);
+    // Locked: Wait(LOCKED); Denied: Recheck (fail the entry with "The server's account may not change this
+    // item on the share.", run write_check now, Away(Forbidden) only if it fails); NameTaken: Numbered;
+    // BadName | Unsupported | Escape | Other: Fail(sentence)
+pub(crate) async fn check_change(state: &amp;AppState, library: NodeId, path: &amp;str, name: &amp;str,
+                                 folder: bool) -&gt; Result&lt;(), ApiError&gt;;  // Windows rules, 400 chars of path
+pub(crate) async fn write_limit(state: &amp;AppState) -&gt; Result&lt;u64, DbError&gt;;   // the server's largest file (D165)</pre>
+<p>Each entry becomes the design&rsquo;s section 6 row: Folder &rarr; <code>make_dir</code>; Content &rarr; <code>write_content</code> after the scan (an entry still scanning is <code>Untouched</code>); Rename &rarr; <code>rename</code>; Delete &rarr; <code>to_bin</code>; Restore &rarr; <code>from_bin</code>, or <code>write_content</code> from held bytes when the held item is gone; Purge &rarr; <code>purge_held</code>. The path is <code>source_items.remote_id</code> of the node (and of its folders) at the moment of sending, and is written back after the step, under the source lock, with the size and modified time from <code>Written</code> (<code>source_items.modified_at</code>, <code>size</code>), so the next listing sees no change. A taken name is numbered <code>(2)</code> to <code>(20)</code> and the node renamed in ShareCraft too. A locked entry waits <code>share_lock_retry_first</code>, doubling each try up to <code>share_lock_retry_max</code>, logs <code>share.locked</code> once. At a restart an entry in flight is adopted when its effect is already there (target with the entry&rsquo;s SHA-256; old path gone and new there; folder exists; item in the holding folder).</p>
+<ol class="band">
+<li>Tests (fake share): <code>a_read_write_share_library_takes_changes</code> (new folder, upload, rename, delete through the routes; <code>send_due</code>: <code>calls()</code> in that order); <code>a_save_after_a_rename_goes_to_the_new_name</code>; <code>a_rename_after_a_save_moves_the_saved_file</code>; <code>saves_of_one_file_coalesce</code> (three saves within 30 s: one <code>Replace</code>); <code>a_taken_name_is_numbered_here_too</code> (<code>take_name_before_rename</code>: share and ShareCraft both show <code>name (2)</code>); <code>a_locked_file_holds_back_only_its_own_entries</code> (lock a.docx; queue a save of it, then a folder elsewhere: the folder goes, the save waits with the locked sentence; unlock and advance past the retry: it goes; <code>share.locked</code> once); <code>a_denied_item_fails_alone_when_the_folder_is_writable</code>; <code>a_denied_folder_takes_the_library_away_forbidden</code>; <code>an_offline_share_goes_away_and_everything_queues</code> (<code>go_offline_after(1)</code>: away <code>unreachable</code>, the routes still answer 2xx, entries stay; back online, after <code>REPROBE_EVERY</code> one probe then the rest in order; <code>share.away</code> then <code>share.back</code>); <code>a_full_share_goes_away_full</code>; <code>a_refused_login_goes_away_sign_in</code>; <code>a_gone_root_goes_away_gone</code>; <code>an_entry_in_flight_at_a_restart_is_adopted_not_repeated</code> (drop the worker after the share step, before the record; next <code>send_due</code>: no second <code>Replace</code>/<code>Rename</code>, no <code>(2)</code>); <code>a_bad_windows_name_is_refused_at_once</code> (<code>name:</code> <code>"a:b"</code>, <code>"con"</code>, <code>"x."</code>: <code>422 invalid_name</code>); <code>a_case_only_clash_is_name_taken</code>. Remove the <code>#[ignore]</code> on <code>switching_back_is_refused_while_changes_wait</code>.</li>
+<li>Run <code>cargo xtask test -p server --test fileshare_writes</code> and <code>--test fileshare_switch</code>: fail.</li>
+<li>Implement; set <code>BUILT = true</code>.</li>
+<li>Run, and the SharePoint guard (<code>--test sharepoint_queue</code>, <code>--test sharepoint_away</code>): pass. Commit &ldquo;File shares: the queue sends every change in order&rdquo;.</li>
+</ol>
+
+<h3>Task 5: when both sides changed</h3>
+<p><b>Files:</b> <code>share_queue.rs</code>, <code>crates/records/src/share_writes.rs</code>; create <code>tests/fileshare_conflicts.rs</code>.</p>
+<p><b>Produces:</b></p>
+<pre>pub(crate) fn decide_share(entry: &amp;Queued, seen: Option&lt;&amp;FsStat&gt;, base: Option&lt;&amp;ShareBase&gt;, same_bytes: bool) -&gt; Before;
+    // Plan 0 / sharepoint_queue's Before; the D158 table:
+    // content, gone there: Recreate (with missing folders); changed there: Send { cover: true }; else Send
+    // delete of a file changed there: Drop(DELETE_DROPPED); gone already: done; else Send
+    // rename of an item gone there: Drop(RENAME_DROPPED); else Send
+    // folder whose parent is gone: Recreate
+pub(crate) async fn history_rows(state: &amp;AppState, node: NodeId) -&gt; Result&lt;Vec&lt;HistoryRow&gt;, ApiError&gt;;
+    // covered versions marked "covered by a ShareCraft change", plus the waiting change</pre>
+<p>A covered copy is read into ShareCraft (through <code>materialise</code>&rsquo;s scan path) and recorded in <code>source_versions</code> with <code>reason = covered</code>, <code>covered = true</code>, <code>held_path</code> its place in <code>.sharecraft-bin/covered/</code>; <code>share.covered</code> is logged. A delete dropped restores the file in ShareCraft and logs <code>share.delete_dropped</code>; an editor session on the file is not interrupted.</p>
+<ol class="band">
+<li>Tests: <code>sharecraft_goes_on_top_and_the_share_version_is_kept</code> (outside change before the replace: share has ShareCraft&rsquo;s bytes; the old bytes are in the holding folder and in History with &ldquo;covered by a ShareCraft change&rdquo;; event <code>share.covered</code>); <code>a_change_in_the_instant_before_the_replace_is_kept</code> (<code>change_before_replace</code>); <code>same_bytes_with_a_new_time_is_not_a_change</code>; <code>an_edit_of_a_file_deleted_on_the_share_writes_it_back</code> (<code>share.recreated</code>); <code>a_delete_of_a_file_changed_on_the_share_is_dropped</code> (the file is back in ShareCraft, <code>share.delete_dropped</code>); <code>a_rename_of_an_item_gone_from_the_share_is_dropped</code>; <code>new_files_in_a_folder_deleted_on_the_share_make_it_again</code>; <code>a_file_renamed_on_the_share_while_a_save_waits_ends_as_two</code> (D157, stated: the save lands at the old name, the renamed copy is untouched).</li>
+<li>Run <code>cargo xtask test -p server --test fileshare_conflicts</code>: fail.</li>
+<li>Implement.</li>
+<li>Run, and <code>--test sharepoint_conflicts</code>: pass. Commit &ldquo;File shares: ShareCraft goes on top, the share&rsquo;s version is kept&rdquo;.</li>
+</ol>
+
+<h3>Task 6: delete, restore, purge and copies</h3>
+<p><b>Files:</b> <code>share_queue.rs</code> (<code>restore</code>, <code>purged</code>), <code>share_write.rs</code> (the daily sweep), the copy-out refusal for shares in <code>api/nodes.rs</code> or <code>source_write.rs</code> (Grep <code>SourceCopyUnavailable</code>), <code>external.rs</code> if the copy read needs it; tests in <code>tests/fileshare_writes.rs</code>.</p>
+<p><b>Produces:</b> <code>pub(crate) async fn restore(state, actor, entry) -&gt; Result&lt;Restored, ApiError&gt;</code> (a delete not yet sent is withdrawn and nothing reaches the share; else one <code>Restore</code> op); <code>pub(crate) async fn purged(state, library, entry)</code> (queues a <code>Purge</code> op in a read-and-write library; in a read-only one forgets the entry and writes nothing); <code>pub async fn sweep_share_holding(state: &amp;AppState, now: OffsetDateTime) -&gt; usize</code>, called once a day by the existing hold sweep&rsquo;s timer in <code>share_queue.rs</code>&rsquo;s own task (started from <code>send_library</code>&rsquo;s first call, not from <code>lib.rs</code>).</p>
+<ol class="band">
+<li>Tests: <code>a_delete_moves_into_the_holding_folder</code> (<code>.sharecraft-bin/deleted/&lt;date&gt;/&lt;entry&gt;/name</code>; one bin entry; <code>source_held</code> row); <code>a_restore_before_the_delete_went_out_touches_nothing</code> (<code>calls()</code> empty); <code>a_restore_after_renames_it_back</code>; <code>a_restore_when_the_holding_copy_is_gone_writes_the_held_bytes</code> (SHA-256 matches); <code>a_restore_to_a_taken_name_is_numbered</code>; <code>a_purge_removes_the_held_item_and_its_empty_day</code>; <code>a_purge_while_away_waits_in_the_queue</code>; <code>a_purge_in_a_read_only_library_writes_nothing</code>; <code>the_sweep_removes_only_unnamed_items_older_than_94_days</code>; <code>copy_out_of_a_share_library_works</code> (read-only and read-write: <code>201</code>, bytes match); <code>copy_in_and_within_queue_new_files</code>; <code>a_copy_of_more_than_1000_items_is_refused_before_anything</code> (<code>409 source_too_many_objects</code> with the count); <code>moving_between_libraries_copies_then_deletes</code> (per the ruling above).</li>
+<li>Run: fail. Implement. Run, and <code>--test library_moves</code>: pass.</li>
+<li>Commit &ldquo;File shares: delete into a holding folder, restore, purge and copy&rdquo;.</li>
+</ol>
+
+<h3>Task 7: listing, holding, editors</h3>
+<p><b>Files:</b> <code>share.rs</code> (<code>impl StorageSource for ShareSource</code>), <code>share_queue.rs</code>, <code>external.rs</code> (per-file limit); tests in <code>tests/fileshare_writes.rs</code>.</p>
+<p><b>Consumes:</b> Plan 0&rsquo;s listing contract and holder. <b>Produces:</b> in a read-and-write share library the listing sets each entry&rsquo;s <code>remote_id</code> to its path on the share; never lists <code>is_ours</code> names; calls <code>write_queue::back_after_read</code> after a successful look; then removes temporary files older than <code>share_temp_stale</code>. The read path&rsquo;s per-file limit is the server&rsquo;s largest file for a read-and-write share library (half the cache for read-only, as today).</p>
+<ol class="band">
+<li>Tests: <code>our_own_write_is_not_an_outside_change</code> (after a sent save, a listing changes nothing and records no event); <code>a_listing_leaves_an_item_with_a_waiting_entry_alone</code> (rename queued, fake still has the old name: no second node; this completes Plan 0&rsquo;s protection test); <code>our_names_are_never_listed</code>; <code>stale_temps_are_swept_after_a_listing</code>; <code>a_listing_brings_an_unreachable_library_back</code>; <code>the_holder_holds_every_file_and_the_cache_limit_does_not_count_them</code>; <code>the_holder_stops_when_the_disk_is_short</code> (free space hook below the next file: holder stops, status <code>holding.out_of_room == true</code>); <code>a_file_larger_than_half_the_cache_opens_in_a_read_write_library</code>; <code>an_editor_save_queues_and_answers_a_new_revision_at_once</code>; <code>a_gridcraft_live_room_checkpoints_to_the_queue</code>; <code>switching_to_read_only_narrows_the_seat_at_the_next_check</code>.</li>
+<li>Run: fail. Implement. Run, and <code>--test share_sync</code>, <code>--test share_content</code>, <code>--test share_serving</code>: pass.</li>
+<li>Commit &ldquo;File shares: listings, holding and editors in read-and-write libraries&rdquo;.</li>
+</ol>
+
+<h3>Task 8: the pages and the route table</h3>
+<p><b>Files:</b> <code>web/share-writes.js</code>, <code>web/share-writes.test.mjs</code>, <code>web/bin.js</code>; in <code>tests/source_readonly.rs</code> only <code>SHARE_RW</code>, the <code>Share</code> arms of <code>fixture_for</code> and <code>connect</code>, and the <code>#[ignore]</code> on <code>every_write_route_in_a_read_write_share_library</code>.</p>
+<p><b>Produces:</b> <code>STORE_NAME = 'the file share'</code>; <code>AWAY_WORDS = { unreachable: "The file share can't be reached", forbidden: "The server's account may no longer change this folder", sign_in: 'The stored login for this file server was refused', full: 'The file share is full', gone: 'The connected folder is gone from the file share' }</code>; <code>summary(source, age, now)</code> (away first, else waiting count &ldquo;N changes waiting to go to the share&rdquo;, else &ldquo;Stored on a file share. Changes you make here are saved to the share.&rdquo;, the holding line while filling, the out-of-room line); <code>modePanel(source, isAdmin)</code> (&ldquo;Allow changes&rdquo; for administrators with the checks&rsquo; answers, &ldquo;Make read-only&rdquo; for owners, the read-only reason, &ldquo;Checking whether ShareCraft can write here&hellip;&rdquo; while settling, the disk held); <code>COPY_OUT = true</code>. <code>bin.js</code> shows &ldquo;In the holding folder on the share&rdquo; for a share entry.</p>
+<ol class="band">
+<li>Web tests, one per sentence of the Global constraints the module produces, verbatim, plus <code>summary leads with away</code>, <code>a read-only library shows why</code>, <code>owners see Make read-only, admins Allow changes</code>, <code>nothing told by colour alone</code> (every <code>tone: 'attention'</code> has a headline). Fill <code>SHARE_RW</code> from the design&rsquo;s section 6 (every row <code>Succeeds</code> that SharePoint&rsquo;s does; History&rsquo;s SharePoint-only row as SharePoint&rsquo;s; the library itself <code>source_read_only</code>).</li>
+<li>Run the web tests and <code>cargo xtask test -p server --test source_readonly</code>: the share route test now runs and fails until the fixture arms connect a read-and-write share library on the fake share; implement; pass.</li>
+<li>Check by eye on the test server (light, dark, 375 px; banded tables). Commit &ldquo;Pages: read-and-write file-share libraries&rdquo;.</li>
+</ol>
+
+<h3>Task 9: records and the real share check</h3>
+<p><b>Files:</b> <code>BUILDING.html</code> (the &ldquo;File-share write-back&rdquo; section Plan 0 left), <code>scope.html</code> and <code>sequencing.html</code> (their file-share rows).</p>
+<ol class="band">
+<li>Record D153&ndash;D169 as built, the rulings, what is atomic and what is not (D157, the Linux and no-<code>ReplaceFileW</code> window), the residual containment window of the design&rsquo;s risks, the tests and the config values.</li>
+<li>Run <code>cargo clippy -p server -p records --all-targets</code>, <code>cargo fmt --all -- --check</code>: clean apart from the known patch warnings. Ask the owner to push the branch for the GitHub check (Linux runs the <code>OsFs</code> tests); green before the next step.</li>
+<li><b>Needs the owner:</b> the real-share check on <code>\\NEWHORIZONS\TestShare</code> with a throwaway server and database (target <code>J:\cargo-target\sharecraft-writeback-fileshare-t1</code>): connect (read and write by default; read-only with the reason on a read-only folder and with too little disk), new folder, upload small and over 100 MB with matching SHA-256, an editor save seen in Excel, rename and move of a file and a folder, delete and restore with matching bytes, a conflict made from Explorer (the share&rsquo;s version in the holding folder and in History), a file held open in Word, the share taken away while saves, renames and deletes are made and then brought back, and the same with a stored login. Start the server the way the memory note &ldquo;Claude app container redirects AppData&rdquo; says, so it sees the real PC&rsquo;s network logins.</li>
+<li>Commit &ldquo;Records: file-share write-back&rdquo;.</li>
+</ol>
+
+<h2>Self-review</h2>
+<ul class="band">
+<li>Coverage: D153 (Task 1, 2, 4), D154 and D155 (Task 3), D156 and D157 (Task 2, 5), D158 (Task 5), D159 (Task 4), D160 and D161 (Task 4), D162 and D163 (Task 6), D164 and D165 (Task 7), D166 (Task 8), D167 (events in Tasks 2&ndash;6), D168 (Plan 0 and 0038), D169 (every task&rsquo;s fake tests, Task 9&rsquo;s real check).</li>
+<li>Ruling: the design refuses moves into or out of a share library (<code>source_move_unavailable</code>, D71); <code>library-actions-everywhere</code>, which Plan 0 builds on, now moves between writable libraries by copying then deleting. A read-and-write share library follows the newer rule, so it matches SharePoint. Flagged for the owner.</li>
+<li>Ruling: the design&rsquo;s <code>409 copy_too_large</code> is the existing <code>409 source_too_many_objects</code> (same cap, same sentence as S3 and SharePoint). The design&rsquo;s <code>503 share_unreachable</code> at a switch keeps the existing code&rsquo;s status, so connect and switch answer alike.</li>
+<li>Ruling: covered copies on the share are recorded in <code>source_versions.held_path</code> (0038) so the 94-day sweep knows what is still named.</li>
+<li>Types: <code>ShareFault</code>, <code>ShareConn</code>, <code>ShareBase</code>, <code>Written</code>, <code>ShareDisposition</code> are defined in Tasks 1&ndash;4 and used with the same names after.</li>
+</ul>
+</main>
+</body>
+</html>
