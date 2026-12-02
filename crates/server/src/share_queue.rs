@@ -1092,7 +1092,7 @@ async fn send_delete(
             None => false,
         };
         if let Before::Drop(_) = decide_share(&entry.what, Some(&seen), Some(&base), same_bytes) {
-            return drop_delete(state, conn, entry).await;
+            return drop_delete(state, conn, entry, now).await;
         }
     }
     let Some(_claim) = claim_delete(state, conn.library, seq).await else {
@@ -1144,9 +1144,15 @@ async fn last_known_sha(state: &AppState, node: NodeId) -> Option<String> {
 /// A delete of a file the share changed since: not sent. The file is restored from
 /// ShareCraft's bin (as the person who deleted it, else as the one who connected the library),
 /// which withdraws the delete, and the next listing brings the share's version.
-/// `share.delete_dropped` is logged. When it cannot be restored, the delete fails for a person
-/// to look at; nothing is deleted on the share.
-async fn drop_delete(state: &AppState, conn: &ShareConn, entry: &QueueEntry) -> Step {
+/// `share.delete_dropped` is logged. A restore that may pass later (the library busy with a
+/// listing, the database or the share away for a moment) waits and tries again (O3). When it
+/// cannot be restored, the delete fails for a person to look at; nothing is deleted on the share.
+async fn drop_delete(
+    state: &AppState,
+    conn: &ShareConn,
+    entry: &QueueEntry,
+    now: OffsetDateTime,
+) -> Step {
     let db = state.db();
     let mut actors = Vec::new();
     if let Ok(Some(user)) = db.user(entry.by).await {
@@ -1158,16 +1164,29 @@ async fn drop_delete(state: &AppState, conn: &ShareConn, entry: &QueueEntry) -> 
         actors.push(user);
     }
     let mut restored = false;
+    let mut later = false;
     for actor in actors.iter().filter(|user| !user.disabled) {
         match restore(state, actor, entry.node).await {
             Ok(_) => {
                 restored = true;
                 break;
             }
-            Err(e) => eprintln!(
-                "sharecraft-server: a file whose delete was dropped could not be restored: {e:?}"
-            ),
+            Err(e) => {
+                later |= restore_may_pass_later(&e);
+                eprintln!(
+                    "sharecraft-server: a file whose delete was dropped could not be restored: {e:?}"
+                );
+            }
         }
+    }
+    if !restored && later {
+        defer_op(
+            state,
+            entry.seq,
+            now + time::Duration::seconds(HELD_SECONDS),
+        )
+        .await;
+        return Step::Untouched;
     }
     if !restored {
         fail(state, entry.seq, NOT_RESTORED).await;
@@ -1190,6 +1209,19 @@ async fn drop_delete(state: &AppState, conn: &ShareConn, entry: &QueueEntry) -> 
     // The share's version comes in with the next listing.
     state.sources().wake(conn.library);
     Step::Acted
+}
+
+/// Whether a restore refused with `error` may pass if tried again: the library busy with a
+/// listing or another change, or the database, the secret store or the share away for now.
+fn restore_may_pass_later(error: &ApiError) -> bool {
+    matches!(
+        error,
+        ApiError::SourceBusy
+            | ApiError::Unavailable
+            | ApiError::SecretStoreUnavailable
+            | ApiError::SourceUnavailable(..)
+            | ApiError::ShareUnreachable(_)
+    )
 }
 
 /// A restore: the held item goes back from the holding folder to where the item is now in
@@ -1739,6 +1771,17 @@ mod tests {
     #[test]
     fn the_queue_is_built() {
         assert!(crate::write_queue::QueueKind::FileShare.built());
+    }
+
+    #[test]
+    fn a_busy_or_away_restore_is_tried_again() {
+        assert!(restore_may_pass_later(&ApiError::SourceBusy));
+        assert!(restore_may_pass_later(&ApiError::Unavailable));
+        assert!(restore_may_pass_later(&ApiError::ShareUnreachable(
+            "offline"
+        )));
+        assert!(!restore_may_pass_later(&ApiError::NotFound));
+        assert!(!restore_may_pass_later(&ApiError::SourceItemNotHeld));
     }
 
     #[test]
