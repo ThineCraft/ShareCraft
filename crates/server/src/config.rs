@@ -76,6 +76,10 @@ pub struct Config {
     /// How often an open library event stream sends a keep-alive line and checks again that the
     /// session may still open the library. Cloudflare closes connections idle for 100 seconds.
     pub library_keepalive: Duration,
+    /// How often a watched SharePoint library's change feed is peeked at (design D144).
+    pub fast_check_every: Duration,
+    /// The least time between two fast checks of one tenant's libraries (D146).
+    pub fast_check_tenant_gap: Duration,
     /// A live checkpoint is asked for once the log has been quiet this long after a change.
     pub live_checkpoint_quiet: Duration,
     /// ... or once the first unsaved live change is this old, whichever comes first.
@@ -436,6 +440,8 @@ impl Config {
             live_editors: Vec::new(),
             live_heartbeat: Duration::from_secs(60),
             library_keepalive: Duration::from_secs(25),
+            fast_check_every: Duration::from_secs(3),
+            fast_check_tenant_gap: Duration::from_secs(1),
             live_checkpoint_quiet: crate::live_room::CHECKPOINT_QUIET,
             live_checkpoint_wait: crate::live_room::CHECKPOINT_WAIT,
             live_ticket_lifetime: crate::live_room::TICKET_LIFETIME,

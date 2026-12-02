@@ -219,6 +219,8 @@ pub struct LogEntry {
     pub method: String,
     pub path: String,
     pub status: u16,
+    /// When the request arrived.
+    pub at: Instant,
 }
 
 /// What the fake has counted since it started.
@@ -1595,11 +1597,13 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: Port) -> std::io::Result<
             return Ok(());
         }
         let wrote = st.writes;
+        let at = Instant::now();
         let response = answer(&mut st, &shared.context, &request, port);
         st.log.push(LogEntry {
             method: request.method.clone(),
             path: request.path().to_owned(),
             status: response.status,
+            at,
         });
         // A write that was made but whose answer never arrives.
         let lost = st.lose_next && st.writes > wrote;

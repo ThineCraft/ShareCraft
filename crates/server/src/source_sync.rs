@@ -1137,6 +1137,11 @@ impl Sources {
         }
     }
 
+    /// Whether `library` is being synced, or is woken and waits for its turn.
+    pub(crate) fn is_running(&self, library: NodeId) -> bool {
+        lock(&self.running).contains_key(&library) || lock(&self.pending).contains(&library)
+    }
+
     /// Whether `library` is being disconnected (see [`Sources::stop`]).
     pub(crate) fn is_stopping(&self, library: NodeId) -> bool {
         lock(&self.stopping).contains_key(&library)

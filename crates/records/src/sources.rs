@@ -2183,6 +2183,28 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Records that a fast check looked at the source of `library` at `at`, as "last checked":
+    /// only for a source that is well (`ok`), and never moving the time back.
+    ///
+    /// # Errors
+    /// Returns an error if the database fails.
+    pub async fn note_source_peeked(
+        &self,
+        library: NodeId,
+        at: OffsetDateTime,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "update library_sources set last_checked_at = $2 \
+             where library_id = $1 and state = 'ok' \
+               and (last_checked_at is null or last_checked_at < $2)",
+        )
+        .bind(library.0)
+        .bind(at)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     /// Notes the listed nodes missing and answers those whose grace period has elapsed.
     pub async fn note_missing(
         &self,

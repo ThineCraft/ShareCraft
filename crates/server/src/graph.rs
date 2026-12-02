@@ -445,6 +445,17 @@ impl Graph {
         rule: Rule,
         make: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, GraphError> {
+        self.send_up_to(auth, rule, self.max_attempts, make).await
+    }
+
+    /// [`Graph::send_as`], giving up after `max_attempts` attempts.
+    async fn send_up_to(
+        &self,
+        auth: Auth,
+        rule: Rule,
+        max_attempts: u32,
+        make: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, GraphError> {
         let mut attempt = 0u32;
         let mut renewed = false;
         loop {
@@ -473,7 +484,7 @@ impl Graph {
             self.requests.fetch_add(1, Ordering::Relaxed);
             // A sending error is dropped: its text can carry the address.
             let Ok(response) = client.execute(request).await else {
-                if attempt >= self.max_attempts {
+                if attempt >= max_attempts {
                     eprintln!(
                         "sharecraft-server: Graph {what} could not be sent after {attempt} attempts"
                     );
@@ -498,7 +509,7 @@ impl Graph {
                     let delay =
                         retry_after(response.headers()).unwrap_or_else(|| self.backoff(attempt));
                     self.hold_off(delay);
-                    if delay > LONGEST_WAIT || attempt >= self.max_attempts {
+                    if delay > LONGEST_WAIT || attempt >= max_attempts {
                         eprintln!(
                             "sharecraft-server: Graph answered {code} to {what}; asked to wait {}s",
                             delay.as_secs()
@@ -512,7 +523,7 @@ impl Graph {
                     let _ = self.pacer.slow_down(Instant::now(), delay);
                 }
                 code @ (500 | 502 | 504) => {
-                    if attempt >= self.max_attempts {
+                    if attempt >= max_attempts {
                         eprintln!(
                             "sharecraft-server: Graph answered {code} to {what} {attempt} times"
                         );
@@ -755,28 +766,30 @@ impl Graph {
                 c.get(url.clone()).header("Prefer", DELTA_PREFER)
             })
             .await?;
-        let value = read_json(response).await?;
-        let raw: &[Value] = value
-            .get("value")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let items: Vec<GraphItem> = raw.iter().filter_map(parse_item).collect();
-        let shared_changed = raw
-            .iter()
-            .filter(|v| match v.get(SHARED_CHANGED) {
-                Some(Value::Bool(flag)) => *flag,
-                Some(Value::String(word)) => word.eq_ignore_ascii_case("true"),
-                _ => false,
+        delta_page(response).await
+    }
+
+    /// A quick look at the change feed from `link`, for a fast check: one attempt, never waiting
+    /// out a throttle (nor a server error, nor a pause another request set up). A pause already
+    /// in force answers `Throttled` without any request; a throttled answer sets one, as any
+    /// request does.
+    ///
+    /// # Errors
+    /// As [`Graph::delta`]; `Throttled` at once instead of waiting.
+    pub async fn peek_delta(&self, link: &str) -> Result<DeltaPage, GraphError> {
+        let url = self.trusted_link(link)?;
+        let wait = self.gate().saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            return Err(GraphError::Throttled {
+                retry_after: whole_seconds(wait),
+            });
+        }
+        let response = self
+            .send_up_to(Auth::Token, Rule::Read, 1, |c| {
+                c.get(url.clone()).header("Prefer", DELTA_PREFER)
             })
-            .filter_map(|v| text(v, "/id"))
-            .collect();
-        Ok(DeltaPage {
-            items,
-            shared_changed,
-            next_link: text(&value, "/@odata.nextLink"),
-            delta_link: text(&value, "/@odata.deltaLink"),
-        })
+            .await?;
+        delta_page(response).await
     }
 
     /// One item, and the pre-authenticated address its bytes download from (files only).
@@ -1410,6 +1423,32 @@ impl std::fmt::Debug for Download {
 /// `wait` rounded up to whole seconds.
 fn whole_seconds(wait: Duration) -> Duration {
     Duration::from_secs(wait.as_secs() + u64::from(wait.subsec_nanos() > 0))
+}
+
+/// The change-feed page an answer holds.
+async fn delta_page(response: reqwest::Response) -> Result<DeltaPage, GraphError> {
+    let value = read_json(response).await?;
+    let raw: &[Value] = value
+        .get("value")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let items: Vec<GraphItem> = raw.iter().filter_map(parse_item).collect();
+    let shared_changed = raw
+        .iter()
+        .filter(|v| match v.get(SHARED_CHANGED) {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(word)) => word.eq_ignore_ascii_case("true"),
+            _ => false,
+        })
+        .filter_map(|v| text(v, "/id"))
+        .collect();
+    Ok(DeltaPage {
+        items,
+        shared_changed,
+        next_link: text(&value, "/@odata.nextLink"),
+        delta_link: text(&value, "/@odata.deltaLink"),
+    })
 }
 
 /// The body of a successful answer as JSON.

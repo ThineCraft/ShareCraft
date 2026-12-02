@@ -1331,6 +1331,13 @@ async fn sharepoint_out(
         .queue_counts(config.library)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
+    // A fast check of a watched library is kept in memory (D145): the library was checked at
+    // the later of that and the stored time (a source whose check was reset has none yet, and an
+    // old peek does not show for it).
+    let peeked = state.library_events().last_peek(config.library);
+    let last_checked_at = status
+        .last_checked_at
+        .map(|stored| peeked.map_or(stored, |peeked| stored.max(peeked)));
     Ok(json!({
         "kind": "sharepoint",
         "mode": config.mode.as_str(),
@@ -1349,7 +1356,7 @@ async fn sharepoint_out(
         "show_restricted": graph.as_ref().is_some_and(|g| g.show_restricted),
         "state": status.state.as_str(),
         "last_synced_at": rfc3339(status.last_synced_at),
-        "last_checked_at": rfc3339(status.last_checked_at),
+        "last_checked_at": rfc3339(last_checked_at),
         "last_error": status.last_error,
         "files": status.files,
         "bytes": status.bytes,

@@ -1701,6 +1701,8 @@ mod tests {
             live_editors: Vec::new(),
             live_heartbeat: Duration::from_secs(60),
             library_keepalive: Duration::from_secs(25),
+            fast_check_every: Duration::from_secs(3),
+            fast_check_tenant_gap: Duration::from_secs(1),
             live_checkpoint_quiet: Duration::from_secs(15),
             live_checkpoint_wait: Duration::from_secs(120),
             live_ticket_lifetime: Duration::from_secs(120),

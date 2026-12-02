@@ -333,6 +333,8 @@ fn config(data_dir: &Path, db: &TestDb) -> Config {
         live_editors: Vec::new(),
         live_heartbeat: Duration::from_secs(60),
         library_keepalive: Duration::from_millis(200),
+        fast_check_every: Duration::from_millis(300),
+        fast_check_tenant_gap: Duration::from_millis(100),
         live_checkpoint_quiet: Duration::from_secs(15),
         live_checkpoint_wait: Duration::from_secs(120),
         live_ticket_lifetime: Duration::from_secs(120),

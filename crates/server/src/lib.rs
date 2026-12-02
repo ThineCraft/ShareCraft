@@ -20,6 +20,7 @@ pub mod disk;
 pub mod editors;
 mod events;
 pub mod external;
+pub mod fast_check;
 mod file_room;
 pub mod github;
 pub mod graph;
@@ -938,6 +939,8 @@ pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Res
     let _writer = source_write::start_writer(state.clone());
     // Read-and-write SharePoint libraries hold every file, from the first step.
     let _holder = sharepoint_hold::start_holder(state.clone());
+    // Watched SharePoint libraries are peeked at every few seconds.
+    let _fast_checks = fast_check::spawn_fast_checks(state.clone());
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
