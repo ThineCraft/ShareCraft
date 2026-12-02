@@ -520,7 +520,7 @@ const ROUTES: &[(&str, Decision)] = &[
 const MOUNTS: &[&str] = &[
     // lib.rs: the static files of `web/`, read only.
     "fallback_service(ServeDir::new(&state.config().web_dir))",
-    "nest(\"/api\",api::router())",
+    "nest(\"/api\",api::router().layer(middleware::from_fn_with_state(state.clone(),library_events::announce_changes,)),)",
     "merge(editors::router(state.clone()))",
     "fallback_service(files)",
     // api/mod.rs: the link routes, parsed from links.rs.
