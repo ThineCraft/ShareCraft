@@ -63,7 +63,6 @@ pub use explorer::{
     AssignmentView, Break, ExplorerFilter, PrincipalView, RestorePreview, UserRef, breaks_csv,
     is_explorer_cursor,
 };
-#[allow(unused_imports)]
 pub use github_writes::*;
 pub use graph_setup_commands::{CommandState, SetupClient, SetupCommand, UseOutcome};
 pub use graph_signin_callbacks::{Delivered, WaitingCallback};

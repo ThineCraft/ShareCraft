@@ -14,6 +14,10 @@ use crate::api::history::HistoryRow;
 /// its records say, and the queue sends nothing for it.
 pub(crate) const BUILT: bool = false;
 
+/// The sentence of `409 github_lfs_path` (D177).
+pub(crate) const LFS_SENTENCE: &str =
+    "This file is stored with Git LFS, so ShareCraft can only read it.";
+
 /// Sends what waits in the GitHub library `library` at `now`, as commits; how many entries were
 /// acted on. The track builds it on `write_queue`'s runnable, claims and away helpers.
 pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetDateTime) -> usize {

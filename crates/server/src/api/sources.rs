@@ -327,6 +327,11 @@ async fn answer_of(
         return sharepoint_out(state, &config, &status, reveal_path).await;
     }
     let mut answer = source_out(origin, &config, &status, reveal_path);
+    if config.kind == SourceKind::Github
+        && let Some(object) = answer.as_object_mut()
+    {
+        github_status(state, &config, object).await?;
+    }
     if config.kind == SourceKind::Share
         && status.state == records::SourceState::Syncing
         && let Some(files) = state.shares().listing_progress(library)
@@ -335,6 +340,63 @@ async fn answer_of(
         object.insert("listing_now".to_owned(), json!({ "files_so_far": files }));
     }
     Ok(answer)
+}
+
+/// A GitHub library's write-back part of its status answer (D187): `mode`, the queue's keys
+/// (see [`crate::source_switch::queue_status`]; `write_error` names the rule while away as
+/// protected), `token_kind` (`classic` or `fine_grained`, from the token's prefix, never the
+/// token) and `last_sent {commit, at, url}`, the last commit ShareCraft made (`url` only for
+/// github.com, an https address).
+async fn github_status(
+    state: &AppState,
+    config: &SourceConfig,
+    out: &mut serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    let db = state.db();
+    let library = config.library;
+    out.insert("mode".into(), json!(config.mode.as_str()));
+    let mut queue = crate::source_switch::queue_status(db, library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let away = db.away(library).await.map_err(|e| ApiError::unavailable(&e))?;
+    if away.is_some_and(|a| a.reason == records::AwayReason::Protected) {
+        let rule = db
+            .github_rule(library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        queue.insert("write_error".into(), json!(rule));
+    }
+    out.extend(queue);
+    let kind = if config.token.is_some() {
+        token_of(state, config)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|token| crate::github_switch::token_kind(&token))
+    } else {
+        None
+    };
+    out.insert("token_kind".into(), json!(kind));
+    let last = db
+        .last_github_commit(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let on_github = state.config().github_api == crate::config::DEFAULT_GITHUB_API;
+    out.insert(
+        "last_sent".into(),
+        match last {
+            Some(last) => json!({
+                "commit": last.commit.get(..7).unwrap_or(&last.commit),
+                "at": rfc3339(Some(last.made_at)),
+                "url": on_github.then(|| format!(
+                    "https://github.com/{}/{}/commit/{}",
+                    config.owner, config.repo, last.commit
+                )),
+            }),
+            None => Value::Null,
+        },
+    );
+    Ok(())
 }
 
 /// Records `kind` about `library`, done by `actor`.
@@ -1597,6 +1659,71 @@ pub(crate) struct ChangeBody {
     show_restricted: Option<bool>,
 }
 
+/// `PATCH /api/libraries/{id}/source {mode}` for a GitHub library (D171, D186): `read_write` is
+/// for administrators only (`403 read_write_admin_only`, before GitHub is asked), after the
+/// checks of [`crate::github_switch::checks`], each a plain refusal that changes nothing (`422
+/// github_write_check_failed`, `409 github_branch_protected`); the answer then says
+/// `write_check {lfs_paths, classic_token}`. `read_only` is for owners. `mode` goes alone: with
+/// any other field it is `422 invalid_request`.
+async fn change_github_mode(
+    state: AppState,
+    actor: User,
+    library: NodeId,
+    origin: &str,
+    body: ChangeBody,
+    config: &SourceConfig,
+) -> Result<Json<Value>, ApiError> {
+    if body.branch.is_some()
+        || body.folder.is_some()
+        || body.token.is_some()
+        || body.clear_token.is_some()
+        || body.poll_seconds.is_some()
+        || body.access_key_id.is_some()
+        || body.secret_access_key.is_some()
+        || body.budget.is_some()
+    {
+        return Err(ApiError::InvalidRequest);
+    }
+    let mode = match body.mode.as_deref() {
+        Some("read_only") => SourceMode::ReadOnly,
+        Some("read_write") => SourceMode::ReadWrite,
+        _ => return Err(ApiError::InvalidRequest),
+    };
+    // Before GitHub is asked anything.
+    if mode == SourceMode::ReadWrite && !actor.is_admin {
+        return Err(ApiError::ReadWriteAdminOnly);
+    }
+    let admin = actor.is_admin;
+    let mut checked = None;
+    if mode != config.mode {
+        let (state, actor) = (state.clone(), actor.clone());
+        match mode {
+            SourceMode::ReadWrite => {
+                checked = Some(
+                    to_completion(async move {
+                        crate::github_switch::to_read_write(&state, &actor, library).await
+                    })
+                    .await?,
+                );
+            }
+            SourceMode::ReadOnly => {
+                to_completion(async move {
+                    crate::source_switch::to_read_only(&state, &actor, library).await
+                })
+                .await?;
+            }
+        }
+    }
+    let mut answer = answer_of(&state, origin, library, true, admin).await?;
+    if let (Some(done), Value::Object(map)) = (checked, &mut answer) {
+        map.insert(
+            "write_check".to_owned(),
+            json!({ "lfs_paths": done.lfs_paths, "classic_token": done.classic_token }),
+        );
+    }
+    Ok(Json(answer))
+}
+
 /// `PATCH /api/libraries/{id}/source {branch?, folder?, poll_seconds?, token?,
 /// clear_token?}`: changes the connection, for owners of the library (`404` for those who
 /// cannot see it, `403` for the others). A new branch, folder or token is probed first, as
@@ -1631,6 +1758,10 @@ pub(crate) async fn change(
     if config.kind == SourceKind::SharePoint {
         let origin = origin(&state, &headers)?;
         return change_sharepoint(state, actor, library, &origin, body, &config).await;
+    }
+    if config.kind == SourceKind::Github && body.mode.is_some() {
+        let origin = origin(&state, &headers)?;
+        return change_github_mode(state, actor, library, &origin, body, &config).await;
     }
     if body.access_key_id.is_some()
         || body.secret_access_key.is_some()

@@ -1,2 +1,313 @@
 //! The checks before a GitHub library becomes read and write, and switching both ways (D171,
-//! D181, D186). Owned by the GitHub track (Plan 2); empty until it is built.
+//! D172, D181, D186). Owned by the GitHub track (Plan 2).
+//!
+//! Before the switch ShareCraft checks, changing nothing on the branch: (1) a token is stored;
+//! (2) the repository is not archived and the branch exists; (3) the token may write, proved by
+//! creating one small blob, which adds nothing to any branch; (4) the branch's rules allow a
+//! direct commit; (5) the paths under Git LFS are counted (marked, never a refusal). Each
+//! failed check is a plain sentence and changes nothing; the check is logged as
+//! `github.write_check`.
+
+use std::sync::Arc;
+
+use collab_core::ids::{DocId, NodeId};
+use revisions::Content;
+use records::{NewEvent, SourceConfig, SourceKind, User};
+use serde_json::{Value, json};
+
+use crate::AppState;
+use crate::api::ApiError;
+use crate::github::{GithubError, RepoRef};
+use crate::secrets::Secret;
+use crate::source_sync::{SyncError, token_of};
+
+pub(crate) const NO_TOKEN: &str =
+    "This library has no token. Add a token that may write to the repository, then try again.";
+pub(crate) const ARCHIVED: &str =
+    "The repository is archived on GitHub, so ShareCraft can only read it.";
+pub(crate) const BRANCH_GONE: &str = "The branch is gone from GitHub.";
+pub(crate) const MAY_NOT_WRITE: &str = "The token may read this repository but not write to it. Give it Contents: read and write.";
+const REPOSITORY_GONE: &str =
+    "The repository is gone from GitHub, or the token cannot see it.";
+const TOKEN_REFUSED: &str = "GitHub refused the token: it is wrong, expired or revoked. Enter a token that may write to the repository, then try again.";
+const UNREACHABLE: &str =
+    "GitHub could not be asked just now, so nothing was changed. Try again in a minute.";
+const SLOW_DOWN: &str =
+    "GitHub asked ShareCraft to slow down, so nothing was changed. Try again later.";
+
+/// The few bytes of the write check's blob.
+const CHECK_BLOB: &[u8] = b"ShareCraft write check\n";
+
+/// What a passed check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WriteCheck {
+    /// The files of the library stored in Git LFS (read-only).
+    pub lfs_paths: u64,
+    /// Whether the token is a classic token, which may write to every repository its owner can.
+    pub classic_token: bool,
+}
+
+/// The kind of a GitHub token, read from its prefix (never shown): `classic`, `fine_grained`, or
+/// `None` for another (an app's token, say).
+pub(crate) fn token_kind(token: &Secret) -> Option<&'static str> {
+    let text = token.expose();
+    if text.starts_with("ghp_") {
+        Some("classic")
+    } else if text.starts_with("github_pat_") {
+        Some("fine_grained")
+    } else {
+        None
+    }
+}
+
+/// The sentence for a branch rule that refuses direct commits: "The branch requires pull
+/// requests, so ShareCraft can only read it."
+pub(crate) fn rule_sentence(obstacle: &str) -> String {
+    format!("The branch {obstacle}, so ShareCraft can only read it.")
+}
+
+/// The repository of a GitHub connection.
+pub(crate) fn repo_of(config: &SourceConfig) -> Result<RepoRef, ApiError> {
+    RepoRef::parse(&format!("{}/{}", config.owner, config.repo))
+        .map_err(|_| ApiError::GithubWriteCheckFailed(REPOSITORY_GONE.to_owned()))
+}
+
+/// Which check failed, as `github.write_check` names it.
+fn failed(
+    state: &AppState,
+    actor: Option<&User>,
+    library: NodeId,
+    check: &'static str,
+    error: ApiError,
+) -> ApiError {
+    emit(
+        state,
+        actor,
+        library,
+        json!({ "passed": false, "check": check }),
+    );
+    error
+}
+
+fn emit(state: &AppState, actor: Option<&User>, library: NodeId, detail: Value) {
+    state.events().emit(NewEvent {
+        kind: "github.write_check",
+        actor: actor.map(|actor| actor.id),
+        subject: None,
+        document: None,
+        node: Some(library),
+        detail,
+    });
+}
+
+/// The checks of D171 for `library`, changing nothing on the branch; a failure is logged as
+/// `github.write_check` with the check that failed.
+///
+/// # Errors
+/// `GithubWriteCheckFailed` for (1) to (3); `GithubBranchProtected` for (4), naming the rule;
+/// `SecretStoreUnavailable` when the token cannot be opened just now; a database failure.
+pub(crate) async fn checks(
+    state: &AppState,
+    actor: Option<&User>,
+    library: NodeId,
+) -> Result<WriteCheck, ApiError> {
+    let (config, _) = state
+        .db()
+        .source_of(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    if config.kind != SourceKind::Github {
+        return Err(ApiError::InvalidRequest);
+    }
+    let fail = |check, sentence: &str| {
+        failed(
+            state,
+            actor,
+            library,
+            check,
+            ApiError::GithubWriteCheckFailed(sentence.to_owned()),
+        )
+    };
+    // (1) a token is stored.
+    let token = match token_of(state, &config).await {
+        Ok(Some(token)) => token,
+        Ok(None) | Err(SyncError::NotConnected(_)) => return Err(fail("token", NO_TOKEN)),
+        Err(_) => return Err(ApiError::SecretStoreUnavailable),
+    };
+    let repo = repo_of(&config)?;
+    let github = state.github();
+    let unreachable = |check, e: &GithubError| match e {
+        GithubError::Unauthorized => fail(check, TOKEN_REFUSED),
+        GithubError::RateLimited { .. } | GithubError::SecondaryLimit { .. } => {
+            fail(check, SLOW_DOWN)
+        }
+        GithubError::Archived => fail(check, ARCHIVED),
+        _ => fail(check, UNREACHABLE),
+    };
+    // (2) not archived; the branch exists.
+    match github.repo(&repo, Some(&token)).await {
+        Ok(info) if info.archived => return Err(fail("repository", ARCHIVED)),
+        Ok(_) => {}
+        Err(GithubError::NotFound) => return Err(fail("repository", REPOSITORY_GONE)),
+        Err(e) => return Err(unreachable("repository", &e)),
+    }
+    match github.head(&repo, &config.branch, Some(&token), None).await {
+        Ok(_) => {}
+        Err(GithubError::NotFound) => return Err(fail("branch", BRANCH_GONE)),
+        Err(e) => return Err(unreachable("branch", &e)),
+    }
+    // (3) the token may write: one small blob, on no branch.
+    let cfg = state.config();
+    let key = config.token.map_or(library.0, |id| id.0);
+    if crate::github_commit::pace(key, cfg.github_pace_gap, cfg.github_pace_hourly)
+        .await
+        .is_err()
+    {
+        return Err(fail("write", SLOW_DOWN));
+    }
+    match github.create_blob(&repo, &token, CHECK_BLOB).await {
+        Ok(_) => {}
+        Err(GithubError::Forbidden | GithubError::NotFound) => {
+            return Err(fail("write", MAY_NOT_WRITE));
+        }
+        Err(e) => return Err(unreachable("write", &e)),
+    }
+    // (4) the branch's rules allow a direct commit.
+    match github.branch_rules(&repo, &token, &config.branch).await {
+        Ok(rules) => {
+            if let Some(obstacle) = rules.obstacle() {
+                return Err(failed(
+                    state,
+                    actor,
+                    library,
+                    "rules",
+                    ApiError::GithubBranchProtected(rule_sentence(obstacle)),
+                ));
+            }
+        }
+        Err(GithubError::NotFound) => return Err(fail("branch", BRANCH_GONE)),
+        Err(e) => return Err(unreachable("rules", &e)),
+    }
+    // (5) LFS paths are marked by the sync; counted, never refused.
+    let lfs_paths = state
+        .db()
+        .lfs_count(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    Ok(WriteCheck {
+        lfs_paths,
+        classic_token: token_kind(&token) == Some("classic"),
+    })
+}
+
+/// Switches `library` to read and write after [`checks`] pass: every item takes its repository
+/// path as its name on the branch, then the mode changes (`source.mode_changed`,
+/// `github.write_check` passed). Nothing is committed.
+///
+/// # Errors
+/// As [`checks`]; a database failure.
+pub(crate) async fn to_read_write(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+) -> Result<WriteCheck, ApiError> {
+    let check = checks(state, Some(actor), library).await?;
+    let db = state.db();
+    hold_contents(state, library).await?;
+    db.name_items_by_path(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    db.set_github_rule(library, None)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    crate::source_switch::made_read_write(
+        state,
+        Some(actor),
+        library,
+        "github.write_check",
+        json!({
+            "passed": true,
+            "lfs_paths": check.lfs_paths,
+            "token": if check.classic_token { "classic" } else { "fine_grained" },
+        }),
+    )
+    .await?;
+    // A sync that ran in between named items by its read-only rule: name them again.
+    db.name_items_by_path(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    Ok(check)
+}
+
+/// Holds the current content of every file of `library` as ShareCraft's (see
+/// [`records::Db::hold_github_content`]), from the mirrored revisions: from the switch on, a file's
+/// revision and bytes are the item's, as in a SharePoint library, so an open file session keeps
+/// its revision across the switch and every commit.
+///
+/// # Errors
+/// Busy when a revision cannot be read or stored; a database failure.
+pub(crate) async fn hold_contents(state: &AppState, library: NodeId) -> Result<(), ApiError> {
+    let db = state.db();
+    let nodes = db
+        .github_files_not_held(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    for node in nodes {
+        let store = Arc::clone(state.checkpointer());
+        let doc = DocId(node.0);
+        let stored = tokio::task::spawn_blocking(move || store.load(doc))
+            .await
+            .map_err(|_| ApiError::Busy)?
+            .map_err(|e| {
+                eprintln!("sharecraft-server: a GitHub file's revision could not be read: {e}");
+                ApiError::Busy
+            })?;
+        let Some(stored) = stored else {
+            continue;
+        };
+        let (blob, held) = match stored.content {
+            Content::Blob(blob) => (blob, None),
+            Content::Inline(bytes) => {
+                let held = state.blobs().write_bytes(bytes).await.map_err(|e| {
+                    eprintln!("sharecraft-server: a GitHub file could not be held: {e}");
+                    ApiError::Busy
+                })?;
+                (held.blob(), Some(held))
+            }
+        };
+        db.hold_github_content(
+            node,
+            &stored.revision.to_string(),
+            &blob,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+        drop(held);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_kinds_come_from_the_prefix() {
+        assert_eq!(token_kind(&Secret::new("ghp_abc")), Some("classic"));
+        assert_eq!(
+            token_kind(&Secret::new("github_pat_abc")),
+            Some("fine_grained")
+        );
+        assert_eq!(token_kind(&Secret::new("ghs_abc")), None);
+    }
+
+    #[test]
+    fn rule_sentences_name_the_rule() {
+        assert_eq!(
+            rule_sentence("requires pull requests"),
+            "The branch requires pull requests, so ShareCraft can only read it."
+        );
+    }
+}
