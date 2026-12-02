@@ -1136,12 +1136,16 @@ function note(text, isError) {
 function setupNewMenu() {
   $('new-wrap').hidden = !canAdd;
   $('drop-hint').hidden = !canAdd;
-  // A bucket or SharePoint library takes uploads and folders; a new blank file or a template copy is not offered there.
-  const bucket = sourceAccessState !== 'none';
+  // A connected library that takes changes takes a new blank file too, sent to its store as an
+  // upload is; a plain text document lives only in ShareCraft's own storage, and a template copy
+  // is not offered in a connected library.
+  const connected = sourceAccessState !== 'none';
+  const writableStore = sourceAccessState === 'connected' && sourceMay().add;
+  const storeEditors = writableStore ? docEditors.filter((id) => id !== 'text') : [];
   const entries = newMenu({
     folders: library?.folders !== false && sourceMay().folder,
-    editors: bucket ? [] : docEditors,
-    templates: bucket ? 0 : templates.length,
+    editors: connected ? storeEditors : docEditors,
+    templates: connected ? 0 : templates.length,
   });
   $('new-menu').replaceChildren(
     ...entries.map(({ key, label }) => {
@@ -1919,18 +1923,12 @@ function saveCut() {
   }
 }
 
-/** Whether items of this source cannot leave their library (S3 and SharePoint). */
-function storeBound(src) {
-  return src?.kind === 's3' || src?.kind === 'sharepoint';
-}
-
 /** Whether the cut items may be pasted here, as `canDrop` answers. */
 function pasteVerdict() {
+  // Items are cut only where they may be moved (an ordinary library, or a writable S3 or
+  // read-and-write SharePoint one), so they may go to any library that takes changes: between
+  // libraries the server copies and then deletes the original.
   if (!structureOk()) return { ok: false, reason: 'This library cannot be changed here.' };
-  // `cut.s3` is what a page from before SharePoint writes saved.
-  if (cut.library && cut.library !== libraryStep?.id && (storeBound(source) || cut.storeBound || cut.s3)) {
-    return { ok: false, reason: moveAcrossLibrariesText(source) };
-  }
   const place = { id: nodeId, name: self.name, kind: self.kind, access: here.access };
   return canDrop(cut.items, place, here.path.map((step) => step.id), { from: cut.from });
 }
@@ -1942,7 +1940,7 @@ function cutItems(list) {
     showToast(list.length === 1 ? `You cannot move ${list[0].name}.` : 'You cannot move these items.', { kind: 'error' });
     return;
   }
-  cut = { from: nodeId, library: libraryStep?.id ?? null, storeBound: storeBound(source), fromName: self.name, items: movable.map(({ id, name }) => ({ id, name })) };
+  cut = { from: nodeId, library: libraryStep?.id ?? null, fromName: self.name, items: movable.map(({ id, name }) => ({ id, name })) };
   saveCut();
   showCut();
   const left = list.length - movable.length;

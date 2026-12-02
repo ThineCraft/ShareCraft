@@ -1158,7 +1158,9 @@ async function loadEditor() {
       setNotice({ text: `The file could not be downloaded. ${messageFor(result.error)}`, actions: ['reload'] });
       return;
     }
-    bytes = result.bytes;
+    // An empty file (a new blank document in a bucket or SharePoint library) starts the editor
+    // empty, as a document never saved does.
+    bytes = result.bytes?.length ? result.bytes : null;
   }
   initialBytes = bytes;
   startEditor();

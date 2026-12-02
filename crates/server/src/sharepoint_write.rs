@@ -1112,7 +1112,7 @@ struct CopyItem {
 /// the external-content cache, an ordinary file's stored content (which the scanner must not
 /// hold). `409 source_item_not_held` for a SharePoint file not held while its library is away;
 /// `409 source_copy_unavailable` out of a file share.
-async fn copy_bytes(state: &AppState, node: NodeId) -> Result<Held, ApiError> {
+pub(crate) async fn copy_bytes(state: &AppState, node: NodeId) -> Result<Held, ApiError> {
     let db = state.db();
     let kind = match db.source_library_of(node).await.map_err(unavailable)? {
         Some(library) => match db.source_of(library).await.map_err(unavailable)? {

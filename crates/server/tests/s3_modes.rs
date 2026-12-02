@@ -226,7 +226,7 @@ impl Env {
         .await
     }
 
-    /// A new blank file in `parent`, as `user`: still unavailable in a bucket.
+    /// A new blank text document in `parent`, as `user`: never made in a bucket.
     async fn blank(&self, user: &TestUser, parent: NodeId) -> (StatusCode, Value) {
         self.call(
             user,
@@ -537,13 +537,11 @@ async fn switching_modes_changes_what_the_guard_answers_at_once() {
     let docs = env.child(library, "docs").await;
     let file = env.child(docs, "a.txt").await;
 
+    // A plain text document lives only in ShareCraft's own storage (a blank WordCraft, GridCraft
+    // or SolidCraft file is made in a bucket: see `library_moves.rs`).
     let refused = env.blank(&env.owner, docs).await;
-    assert_error(
-        &refused,
-        StatusCode::CONFLICT,
-        "source_action_unavailable",
-        ACTION_UNAVAILABLE,
-    );
+    assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{}", refused.1);
+    assert_eq!(refused.1["error"], "upload_required");
     // A new folder goes through in a read-and-write library (since Task 6), and a rename
     // (since slice 2).
     let through = env.make_folder(&env.owner, docs).await;
@@ -568,7 +566,7 @@ async fn switching_modes_changes_what_the_guard_answers_at_once() {
         .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let refused = env.blank(&env.owner, docs).await;
-    assert_eq!(refused.1["error"], "source_action_unavailable");
+    assert_eq!(refused.1["error"], "upload_required");
 }
 
 #[tokio::test]
@@ -597,9 +595,14 @@ async fn a_blocked_library_answers_source_write_blocked_and_still_reads() {
             WRITE_BLOCKED,
         );
     }
-    // A refused action stays refused as unavailable, whatever the state.
+    // A new blank file in a blocked bucket stays refused as unavailable.
     let refused = env.blank(&env.owner, docs).await;
-    assert_eq!(refused.1["error"], "source_action_unavailable");
+    assert_error(
+        &refused,
+        StatusCode::CONFLICT,
+        "source_action_unavailable",
+        ACTION_UNAVAILABLE,
+    );
 
     let response = env
         .server

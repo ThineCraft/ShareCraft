@@ -859,8 +859,8 @@ const NOT_HELD: S3rw = Refused("source_item_not_held");
 ///
 /// In a read-and-write SharePoint library the content rows (uploads, upload sessions, saves) and
 /// the structure rows (new folders, renames, moves and copies inside it, copies into it,
-/// deletes) are made at once and queued for SharePoint, and succeed; moves into or out of it
-/// stay unavailable. The fixture's binned files were put in the bin by the listing, which held
+/// deletes) are made at once and queued for SharePoint, and succeed, as do moves into or out of
+/// it (a copy, then a delete of the original). The fixture's binned files were put in the bin by the listing, which held
 /// none of their bytes, so they cannot be made again in SharePoint (`source_item_not_held`). The
 /// library itself is refused as read-only, as in S3, and so are the live checkpoints until a
 /// SharePoint file opens in a live room (Task 12).
@@ -872,14 +872,8 @@ const ROWS: &[Row] = &[
         Succeeds,
         Succeeds,
     ),
-    // A blank file has no bytes to store.
-    row(
-        Act::CreateDoc,
-        "POST /api/docs",
-        201,
-        UNAVAILABLE,
-        UNAVAILABLE,
-    ),
+    // A blank file is an empty file sent as an upload is.
+    row(Act::CreateDoc, "POST /api/docs", 201, Succeeds, Succeeds),
     row(
         Act::Upload,
         "POST /api/docs/upload",
@@ -917,8 +911,8 @@ const ROWS: &[Row] = &[
         Succeeds,
     ),
     // Renames, moves and copies inside the library go through the bucket (slice 2); copies into
-    // it go through ShareCraft, their files staged for the worker; moves into or between
-    // libraries stay unavailable.
+    // it go through ShareCraft, their files staged for the worker; moves into or out of the
+    // library are a copy and then a delete of the original.
     row(
         Act::Rename,
         "PATCH /api/nodes/{id}",
@@ -937,15 +931,15 @@ const ROWS: &[Row] = &[
         Act::MoveIn,
         "PATCH /api/nodes/{id}",
         200,
-        UNAVAILABLE,
-        UNAVAILABLE,
+        Succeeds,
+        Succeeds,
     ),
     row(
         Act::MoveOut,
         "PATCH /api/nodes/{id}",
         200,
-        UNAVAILABLE,
-        UNAVAILABLE,
+        Succeeds,
+        Succeeds,
     ),
     row(
         Act::CopyIn,
@@ -979,20 +973,8 @@ const ROWS: &[Row] = &[
         NOT_HELD,
     ),
     row(Act::BulkMove, "POST /api/bulk", 200, Succeeds, Succeeds),
-    row(
-        Act::BulkMoveIn,
-        "POST /api/bulk",
-        200,
-        UNAVAILABLE,
-        UNAVAILABLE,
-    ),
-    row(
-        Act::BulkMoveOut,
-        "POST /api/bulk",
-        200,
-        UNAVAILABLE,
-        UNAVAILABLE,
-    ),
+    row(Act::BulkMoveIn, "POST /api/bulk", 200, Succeeds, Succeeds),
+    row(Act::BulkMoveOut, "POST /api/bulk", 200, Succeeds, Succeeds),
     row(Act::BulkCopyIn, "POST /api/bulk", 200, Succeeds, Succeeds),
     row(Act::BulkDelete, "POST /api/bulk", 200, Succeeds, Succeeds),
     row(
@@ -1743,7 +1725,13 @@ impl Env {
             Act::CreateDoc => (
                 Method::POST,
                 "/api/docs".to_owned(),
-                json!({ "parent": fx.docs, "name": "Notes" }),
+                // A blank WordCraft file, one per person: a plain text document is made only in
+                // ShareCraft's own storage.
+                json!({
+                    "parent": fx.docs,
+                    "name": format!("Notes {}.docx", user.id.0),
+                    "editor": "wordcraft",
+                }),
             ),
             Act::Upload | Act::UploadReplacing => {
                 // One new file per person: the S3 table runs every row for two on one fixture.
@@ -1991,6 +1979,14 @@ fn is_bulk(act: Act) -> bool {
     )
 }
 
+/// Whether `act` moves an item across the edge of the fixture's library.
+fn moves_across(act: Act) -> bool {
+    matches!(
+        act,
+        Act::MoveIn | Act::MoveOut | Act::BulkMoveIn | Act::BulkMoveOut
+    )
+}
+
 /// Fails unless `answer` is the refusal (for a bulk request, its one item's).
 fn assert_refused(act: Act, who: &str, (status, body): &(StatusCode, Value)) {
     if is_bulk(act) {
@@ -2202,6 +2198,11 @@ async fn every_guarded_route_follows_its_s3_read_write_decision() {
         (&env.admin, "s3 read-write administrator"),
     ] {
         for row in ROWS {
+            // A move across the library's edge is a copy and a delete: the item is gone for the
+            // next person, so these rows are checked in `library_moves.rs`.
+            if moves_across(row.act) {
+                continue;
+            }
             let (status, body) = env.perform(&fx, user, row.act).await;
             let code = match row.s3rw.unwrap() {
                 Succeeds => {
@@ -2310,6 +2311,8 @@ async fn every_guarded_route_follows_its_s3_read_write_decision() {
         assert_eq!(method, "PUT", "{key}");
         assert!(
             key.starts_with("docs/uploaded-")
+                // The blank documents, written as uploads are.
+                || key.starts_with("docs/Notes ")
                 || key.starts_with("finish-")
                 || key.starts_with("docs/New folder ")
                 || key == "docs/replace-me.txt"
@@ -2350,6 +2353,11 @@ async fn every_write_route_in_a_read_write_sharepoint_library() {
         (&env.admin, "sharepoint read-write administrator"),
     ] {
         for row in ROWS {
+            // A move across the library's edge is a copy and a delete: the item is gone for the
+            // next person, so these rows are checked in `library_moves.rs`.
+            if moves_across(row.act) {
+                continue;
+            }
             let (status, body) = env.perform(&fx, user, row.act).await;
             let code = match row.sprw.unwrap() {
                 Succeeds => {

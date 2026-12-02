@@ -41,8 +41,8 @@ export function sourceWritable(source) {
 
 /**
  * What a person may do here, as far as the library's source goes: everything in a library with
- * no source; everything in a writable S3 or read-and-write SharePoint library (moving stays inside
- * the library, see moveStaysInLibrary); nothing otherwise.
+ * no source; everything in a writable S3 or read-and-write SharePoint library (moving between
+ * libraries included, see placeVerdict); nothing otherwise.
  * (The server decides who may add; this only leaves out what it would refuse.)
  */
 export function sourceActions(access, source) {
@@ -631,17 +631,20 @@ export function leftBehindText(data) {
   return `Done. ${n.toLocaleString('en-GB')} of the original objects could not be removed from the bucket; they will show up as separate files until someone removes them.`;
 }
 
-/** Whether a move from this library's source stays in the library; a bucket or SharePoint library cannot move between libraries. */
+/**
+ * Whether a move from this library's source may go where `trail` ends. A writable S3 or
+ * read-and-write SharePoint library moves anywhere (between libraries the server copies, then
+ * deletes the original); an S3 or SharePoint library that does not take changes keeps its items
+ * in the library (the server refuses moves out of it). Other sources are judged by sourceActions.
+ */
 export function moveStaysInLibrary(source, libraryId, trail) {
-  if (source?.kind !== 's3' && source?.kind !== 'sharepoint') return true;
+  if ((source?.kind !== 's3' && source?.kind !== 'sharepoint') || sourceWritable(source)) return true;
   return (trail ?? []).some((step) => step.id === libraryId);
 }
 
-/** Why a move out of an S3 or SharePoint library is not offered. */
+/** Why items of a library that takes no changes cannot be moved to another library. */
 export function moveAcrossLibrariesText(source) {
-  const store = source?.kind === 'sharepoint' ? 'SharePoint' : source?.kind === 's3' ? 'S3' : null;
-  if (store === null) return 'Items cannot be moved between libraries here. Copy them instead, or choose a folder in this library.';
-  return `Items in a library stored in ${store} cannot be moved between libraries yet. Copy them instead, or choose a folder in this library.`;
+  return `Items in ${unchangeableName(source)} cannot be moved to another library. Copy them instead.`;
 }
 
 /**
