@@ -544,8 +544,9 @@ impl AppState {
                 db: self.shared.db.clone(),
                 store: Arc::clone(&self.shared.checkpointer),
                 blobs: Arc::clone(&self.shared.blobs),
-                stage: (saves == source_write::SavesTo::SharePoint)
-                    .then(|| sharepoint_live::LiveStager::new(self.clone())),
+                stage: (saves
+                    == source_write::SavesTo::Queued(crate::write_queue::QueueKind::SharePoint))
+                .then(|| sharepoint_live::LiveStager::new(self.clone())),
             },
             self.shared.events.clone(),
             LiveTiming {

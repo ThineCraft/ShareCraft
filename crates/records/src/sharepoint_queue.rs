@@ -650,9 +650,9 @@ async fn require_writable_with(
             .bind(library.0)
             .fetch_optional(&mut *conn)
             .await?;
-    let queued = source.as_ref().is_some_and(|(mode, kind)| {
-        mode == "read_write" && QUEUED_KINDS.contains(&kind.as_str())
-    });
+    let queued = source
+        .as_ref()
+        .is_some_and(|(mode, kind)| mode == "read_write" && QUEUED_KINDS.contains(&kind.as_str()));
     if !queued {
         return Err(AccessError::LibraryReadOnly);
     }
@@ -954,12 +954,11 @@ impl Db {
         &self,
         node: NodeId,
     ) -> Result<Vec<(EntryState, Option<String>)>, DbError> {
-        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            "select state, error from source_ops where node_id = $1 order by seq",
-        )
-        .bind(node.0)
-        .fetch_all(self.pool())
-        .await?;
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("select state, error from source_ops where node_id = $1 order by seq")
+                .bind(node.0)
+                .fetch_all(self.pool())
+                .await?;
         rows.into_iter()
             .map(|(state, error)| {
                 let state = EntryState::parse(&state)

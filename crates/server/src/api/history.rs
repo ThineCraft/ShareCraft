@@ -35,6 +35,7 @@ use crate::auth::Signed;
 use crate::external::{ExternalError, Ready, list_versions, version_bytes};
 use crate::graph::GraphVersion;
 use crate::source_write::{Place, Store, writable_place};
+use crate::write_queue::QueueKind;
 
 /// Body of `POST /api/docs/{id}/history/restore`.
 #[derive(Deserialize)]
@@ -224,6 +225,33 @@ async fn sharepoint_file(
     Ok((item, config.mode == SourceMode::ReadWrite))
 }
 
+/// A file of a read-and-write file-share or GitHub library whose write-back is built, as History
+/// needs it: its item, and that its library keeps versions. `404` for anything else.
+async fn queued_file(
+    state: &AppState,
+    doc: DocId,
+) -> Result<(records::ExternalItem, bool), ApiError> {
+    let db = state.db();
+    let item = db
+        .external_item(NodeId(doc.0))
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .filter(|item| {
+            QueueKind::of(item.kind)
+                .is_some_and(|kind| kind != QueueKind::SharePoint && kind.built())
+        })
+        .ok_or(ApiError::NotFound)?;
+    let (config, _) = db
+        .source_of(item.library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    if config.mode != SourceMode::ReadWrite {
+        return Err(ApiError::NotFound);
+    }
+    Ok((item, true))
+}
+
 /// Whether a failed version list means SharePoint cannot be reached now (History then shows
 /// what is stored), rather than a refusal of the file.
 fn away(error: ExternalError) -> bool {
@@ -261,9 +289,26 @@ pub(crate) async fn history(
         .await
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
-    let (item, kept) = sharepoint_file(&state, doc).await?;
-    let listed = list_versions(&state, node).await;
-    let (online, rows) = if kept {
+    let (item, kept) = match sharepoint_file(&state, doc).await {
+        Err(ApiError::NotFound) => queued_file(&state, doc).await?,
+        found => found?,
+    };
+    let (online, rows) = if item.kind != SourceKind::SharePoint {
+        // A file share or GitHub: what ShareCraft recorded and the kind's own rows; the store
+        // is never asked.
+        let stored = db
+            .versions_of(node)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        let mut rows = match_versions(&[], &stored);
+        rows.extend(match QueueKind::of(item.kind) {
+            Some(QueueKind::FileShare) => crate::share_queue::history_rows(&state, node).await?,
+            Some(QueueKind::GitHub) => crate::github_queue::history_rows(&state, node).await?,
+            _ => Vec::new(),
+        });
+        (true, rows)
+    } else if kept {
+        let listed = list_versions(&state, node).await;
         let online = match listed {
             Ok(listed) => {
                 let now = OffsetDateTime::now_utc();
@@ -310,7 +355,9 @@ pub(crate) async fn history(
             .collect();
         (online, match_versions(&listed, &stored))
     } else {
-        let listed = listed.map_err(|error| external_error(error, SourceKind::SharePoint))?;
+        let listed = list_versions(&state, node)
+            .await
+            .map_err(|error| external_error(error, SourceKind::SharePoint))?;
         let rows = match_versions(&listed, &[])
             .into_iter()
             .map(|mut row| {
@@ -509,7 +556,7 @@ pub(crate) async fn restore(
         return Err(access.refusal().into());
     }
     // History is SharePoint's: any other file has no such version.
-    let Place::External(Store::SharePoint(target)) = writable_place(db, user, node).await? else {
+    let Place::External(Store::Queued(target)) = writable_place(db, user, node).await? else {
         return Err(ApiError::NotFound);
     };
     let version = db

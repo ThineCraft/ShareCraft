@@ -43,8 +43,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::{NodeId, UserId};
 use records::{
-    AwayReason, EntryState, GraphItem, GraphKind, NewEvent, NewVersion, OpKind,
-    PendingWrite, QueueEntry, Queued, ScanState, User, VersionReason, graph_tag,
+    AwayReason, EntryState, GraphItem, GraphKind, NewEvent, NewVersion, OpKind, PendingWrite,
+    QueueEntry, Queued, ScanState, User, VersionReason, graph_tag,
 };
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt as _;
@@ -59,9 +59,9 @@ use crate::graph::{
 use crate::quickxor::QuickXor;
 use crate::sharepoint_switch::strict_sentence;
 use crate::sharepoint_write::renamed_by_sharepoint;
-use crate::source_write::{finish_lock, numbered_name};
 #[cfg(doc)]
 use crate::source_write::{REPROBE_EVERY, WRITES_AT_ONCE};
+use crate::source_write::{finish_lock, numbered_name};
 use crate::write_queue::{
     self, EntrySender, QueueEvent, QueueKind, Step, ancestors_of, below_of, claim_delete,
     is_folder_op, stuck,

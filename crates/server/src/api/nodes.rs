@@ -96,7 +96,7 @@ pub(crate) async fn require_not_connected_for(
 ) -> Result<(), ApiError> {
     match writable_place(db, user, node).await {
         Ok(Place::Ordinary) => Ok(()),
-        Ok(Place::External(Store::SharePoint(_))) => Err(ApiError::SharePointActionUnavailable),
+        Ok(Place::External(Store::Queued(_))) => Err(ApiError::SharePointActionUnavailable),
         Ok(Place::External(Store::S3(_))) | Err(ApiError::SourceWriteBlocked) => {
             Err(ApiError::SourceActionUnavailable)
         }
@@ -110,16 +110,16 @@ pub(crate) async fn require_not_connected_for(
 pub(crate) enum InStore {
     /// The bucket of a read-and-write S3 library, during the request ([`rename_or_move`]).
     S3,
-    /// The queue of a read-and-write SharePoint library
-    /// ([`crate::sharepoint_write::rename_or_move`]).
-    SharePoint,
+    /// The queue of a read-and-write queued library (SharePoint; a file share or GitHub once
+    /// built) ([`crate::sharepoint_write::rename_or_move`]).
+    Queued,
 }
 
 /// Where a rename of `id`, or a move of it into `parent` (or, with no `parent`, a delete of
 /// it), by `user` is made: `Ok(None)` in the
 /// ordinary tree (a `parent` in a connected library is refused as [`require_not_connected_for`]
 /// refuses it), `Ok(Some(InStore::S3))` in the bucket of the read-and-write S3 library `id` is
-/// in (see [`rename_or_move`]), `Ok(Some(InStore::SharePoint))` through the queue of the
+/// in (see [`rename_or_move`]), `Ok(Some(InStore::Queued))` through the queue of the
 /// read-and-write SharePoint library it is in. Refused inside a connected library: what
 /// [`writable_place`] tells someone who cannot see `id` (`404`) and a library that is not read
 /// and write (`409 source_read_only`); `409 source_write_blocked` while its writes are blocked;
@@ -142,19 +142,18 @@ pub(crate) async fn restructure_place(
         Ok(Place::External(Store::S3(target))) => target.library,
         // A SharePoint library's renames, moves and deletes go through its queue; the library
         // itself is refused as S3's is, and so is a move out of it.
-        Ok(Place::External(Store::SharePoint(target))) => {
+        Ok(Place::External(Store::Queued(target))) => {
             if target.library == id {
                 return Err(ApiError::SourceReadOnly);
             }
             if let Some(parent) = parent {
                 match writable_place(db, user, parent).await {
-                    Ok(Place::External(Store::SharePoint(into)))
-                        if into.library == target.library => {}
+                    Ok(Place::External(Store::Queued(into))) if into.library == target.library => {}
                     Err(ApiError::NotFound) => return Err(ApiError::NotFound),
                     _ => return Err(ApiError::SharePointActionUnavailable),
                 }
             }
-            return Ok(Some(InStore::SharePoint));
+            return Ok(Some(InStore::Queued));
         }
         Err(ApiError::SourceWriteBlocked) => {
             let library = db
@@ -393,7 +392,7 @@ async fn delete_fenced(
             delete_to_holding(state, actor, id, fence).await?;
             Ok(())
         }
-        Some(InStore::SharePoint) => {
+        Some(InStore::Queued) => {
             crate::sharepoint_write::delete(state, actor, id, fence).await?;
             Ok(())
         }
@@ -977,7 +976,7 @@ pub(crate) async fn create(
             return Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response());
         }
         // In SharePoint a folder is made here at once and its create queued.
-        Place::External(Store::SharePoint(target)) if kind == NodeKind::Folder => {
+        Place::External(Store::Queued(target)) if kind == NodeKind::Folder => {
             let node = to_completion(async move {
                 crate::sharepoint_write::create_folder(
                     &state,
@@ -991,7 +990,7 @@ pub(crate) async fn create(
             .await?;
             return Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response());
         }
-        Place::External(Store::SharePoint(_)) => {
+        Place::External(Store::Queued(_)) => {
             return Err(ApiError::SharePointActionUnavailable);
         }
         Place::External(_) => return Err(ApiError::SourceActionUnavailable),
@@ -1068,7 +1067,7 @@ pub(crate) async fn change(
             let name = change.name.as_deref();
             let done = match store {
                 InStore::S3 => rename_or_move(&state, &actor, id, name, parent).await?,
-                InStore::SharePoint => {
+                InStore::Queued => {
                     crate::sharepoint_write::rename_or_move(&state, &actor, id, name, parent)
                         .await?
                 }
@@ -1202,7 +1201,7 @@ pub(crate) async fn copy_place(
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     match writable_place(db, user, parent).await? {
         // A copy into a SharePoint library is queued there as new items.
-        Place::External(Store::SharePoint(_)) => Ok(CopyRoute::SharePoint),
+        Place::External(Store::Queued(_)) => Ok(CopyRoute::SharePoint),
         Place::External(Store::S3(target)) => match writable_place(db, user, id).await {
             Ok(Place::External(Store::S3(source))) if source.library == target.library => {
                 Ok(CopyRoute::Within)

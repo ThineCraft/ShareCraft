@@ -20,6 +20,7 @@ use crate::AppState;
 use crate::auth::Signed;
 use crate::source_write::{Place, writable_place};
 use crate::tree;
+use crate::write_queue::QueueKind;
 
 /// The name a document gets when the request gives none.
 const DEFAULT_NAME: &str = "Untitled";
@@ -249,6 +250,10 @@ struct QueuedMark {
     /// How many queued changes depend on it, and go with it on a Discard: for those who may.
     #[serde(skip_serializing_if = "Option::is_none")]
     dependents: Option<u64>,
+    /// The store the change waits for, for a file share (`share`) or GitHub (`github`); absent
+    /// for SharePoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<&'static str>,
 }
 
 /// The [`QueuedMark`] of `node` in `library`, whose content change (if any) is `pending`, as
@@ -304,6 +309,7 @@ async fn queued_mark(
         failed,
         may_resolve,
         dependents,
+        store: None,
     }))
 }
 
@@ -432,11 +438,23 @@ pub(crate) async fn open(
         Some(item) => sharepoint_facts(&state, &signed, item).await?,
         None => (None, None),
     };
-    // Only a SharePoint file has entries in a SharePoint queue.
-    let sharepoint = pending.as_ref().is_some_and(|write| write.seq.is_some())
-        || external
-            .as_ref()
-            .is_some_and(|item| item.kind == records::SourceKind::SharePoint);
+    // Only a file of a queued library (SharePoint, or a file share or GitHub once built) has
+    // entries in a queue.
+    let queue_kind = external
+        .as_ref()
+        .and_then(|item| QueueKind::of(item.kind))
+        .filter(|kind| *kind == QueueKind::SharePoint || kind.built());
+    let sharepoint =
+        pending.as_ref().is_some_and(|write| write.seq.is_some()) || queue_kind.is_some();
+    // A file of a read-and-write file-share or GitHub library of a built kind has a History.
+    let queued_history = match (&external, queue_kind) {
+        (Some(item), Some(kind)) if kind != QueueKind::SharePoint => db
+            .source_of(item.library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .is_some_and(|(config, _)| config.mode == records::SourceMode::ReadWrite),
+        _ => false,
+    };
     let mut queued = if sharepoint {
         let library = pending
             .as_ref()
@@ -453,6 +471,14 @@ pub(crate) async fn open(
     } else {
         None
     };
+    // The store a file share's or GitHub's change waits for (SharePoint's answer is unchanged).
+    if let Some(mark) = queued.as_mut() {
+        mark.store = match queue_kind {
+            Some(QueueKind::FileShare) => Some("share"),
+            Some(QueueKind::GitHub) => Some("github"),
+            _ => None,
+        };
+    }
     // Why a change failed is for its author and the library's owners.
     if let Some(mark) = queued.as_mut()
         && mark.failed.is_some()
@@ -481,7 +507,8 @@ pub(crate) async fn open(
             history: None,
         }),
         (external, _) => external.map(|item| ExternalDetail {
-            history: (item.kind == records::SourceKind::SharePoint).then_some(true),
+            history: (item.kind == records::SourceKind::SharePoint || queued_history)
+                .then_some(true),
             queued,
             checked_out_by,
             sharepoint_url,

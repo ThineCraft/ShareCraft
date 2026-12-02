@@ -446,7 +446,8 @@ pub(crate) async fn live_base(
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
     let query = query_of(query)?;
-    if crate::source_write::saves_to(&state, doc).await? == crate::source_write::SavesTo::SharePoint
+    if crate::source_write::saves_to(&state, doc).await?
+        == crate::source_write::SavesTo::Queued(crate::write_queue::QueueKind::SharePoint)
     {
         crate::sharepoint_live::align_base(&state, doc).await?;
     }
@@ -1541,10 +1542,15 @@ async fn external_name_allowed(
             // Not approved, or unreadable: the worker reports it; the name is judged on its own.
             Err(_) => true,
         },
-        Store::SharePoint(_) => true,
+        Store::Queued(_) => true,
     };
     if !nameable || !keyed {
         return Err(ApiError::InvalidName);
+    }
+    // A file share and GitHub judge the path a new file will have (see
+    // `write_queue::check_change`); SharePoint judges its names when the change is sent.
+    if let Store::Queued(target) = store {
+        crate::write_queue::check_change(state, target.kind, library, &path, name, false).await?;
     }
     Ok(())
 }

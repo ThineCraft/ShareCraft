@@ -82,15 +82,6 @@ impl QueueKind {
         matches!(self, QueueKind::SharePoint | QueueKind::FileShare)
     }
 
-    /// The word events of this kind start with.
-    fn prefix(self) -> &'static str {
-        match self {
-            QueueKind::SharePoint => "sharepoint",
-            QueueKind::FileShare => "share",
-            QueueKind::GitHub => "github",
-        }
-    }
-
     /// The name of `e` for this kind: `sharepoint.away`, `share.covered`,
     /// `github.delete_dropped` and so on.
     #[must_use]
@@ -755,6 +746,32 @@ pub async fn send_due(state: &AppState, now: OffsetDateTime) -> usize {
     acted
 }
 
+/// A queued kind's own rules on a change that puts an item at `path` (library-relative) under
+/// `name`, after ShareCraft's own: called by the folder create, the rename or move, the stage
+/// and the copy into a library of that kind. SharePoint judges its names when the change is
+/// sent.
+///
+/// # Errors
+/// The kind's refusal.
+pub(crate) async fn check_change(
+    state: &AppState,
+    kind: QueueKind,
+    library: NodeId,
+    path: &str,
+    name: &str,
+    folder: bool,
+) -> Result<(), crate::api::ApiError> {
+    match kind {
+        QueueKind::SharePoint => Ok(()),
+        QueueKind::FileShare => {
+            crate::share_queue::check_change(state, library, path, name, folder).await
+        }
+        QueueKind::GitHub => {
+            crate::github_queue::check_change(state, library, path, name, folder).await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,7 +808,11 @@ mod tests {
             "github.delete_dropped"
         );
         // Every name is the kind's prefix, a dot, and the event's word.
-        for kind in [QueueKind::SharePoint, QueueKind::FileShare, QueueKind::GitHub] {
+        for (kind, prefix) in [
+            (QueueKind::SharePoint, "sharepoint"),
+            (QueueKind::FileShare, "share"),
+            (QueueKind::GitHub, "github"),
+        ] {
             for (event, word) in [
                 (QueueEvent::Away, "away"),
                 (QueueEvent::Back, "back"),
@@ -800,7 +821,7 @@ mod tests {
                 (QueueEvent::DeleteDropped, "delete_dropped"),
                 (QueueEvent::RenameDropped, "rename_dropped"),
             ] {
-                assert_eq!(kind.event(event), format!("{}.{word}", kind.prefix()));
+                assert_eq!(kind.event(event), format!("{prefix}.{word}"));
             }
         }
     }

@@ -602,6 +602,7 @@ pub(crate) enum ApiError {
     /// read-only while a file in it has live edits after its last saved checkpoint (the room
     /// emptied before saving them): they reach the queue only when the file opens again.
     SharePointUnsavedEdits,
+    // File-share track: its variants go below.
     /// 409 `move_item_busy`: a move between libraries (a copy, then a delete of the original)
     /// waits while a file in what is moved is open in a room, has live edits not yet saved, or
     /// has a save still waiting to be written: the delete would lose them.
@@ -609,6 +610,7 @@ pub(crate) enum ApiError {
     /// 409 `move_item_changed`: what was moved between libraries changed between its copy and
     /// the delete of the original; the copy was taken back and the original kept.
     MoveItemChanged,
+    // GitHub track: its variants go below.
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -899,12 +901,14 @@ impl ApiError {
             ApiError::SharePointRoomOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SharePointFileOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SharePointUnsavedEdits => (StatusCode::CONFLICT, "sharepoint_unsaved_edits"),
+            // File-share track: its variants go below.
             ApiError::MoveItemBusy => (StatusCode::CONFLICT, "move_item_busy"),
             ApiError::MoveItemChanged => (StatusCode::CONFLICT, "move_item_changed"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
             ApiError::SourceWriteBlocked => (StatusCode::CONFLICT, "source_write_blocked"),
+            // GitHub track: its variants go below.
             ApiError::S3NotWritable => (StatusCode::UNPROCESSABLE_ENTITY, "s3_not_writable"),
             ApiError::ReadWriteAdminOnly => (StatusCode::FORBIDDEN, "read_write_admin_only"),
             ApiError::SharePointWriteCheckFailed(_) => (
@@ -1317,12 +1321,14 @@ impl IntoResponse for ApiError {
             ApiError::SharePointUnsavedEdits => {
                 json!({ "error": code, "message": SHAREPOINT_UNSAVED_EDITS })
             }
+            // File-share track: its variants go below.
             ApiError::MoveItemBusy => json!({ "error": code, "message": MOVE_ITEM_BUSY }),
             ApiError::MoveItemChanged => json!({ "error": code, "message": MOVE_ITEM_CHANGED }),
             ApiError::SourceTooLargeToMove => {
                 json!({ "error": code, "message": SOURCE_TOO_LARGE_TO_MOVE })
             }
             ApiError::SourceChanged => json!({ "error": code, "message": SOURCE_CHANGED }),
+            // GitHub track: its variants go below.
             ApiError::SourceCopyIncomplete { made, .. } => json!({
                 "error": code,
                 "made": made,
