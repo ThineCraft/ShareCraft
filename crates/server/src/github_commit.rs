@@ -63,7 +63,11 @@ static PACERS: LazyLock<Mutex<HashMap<Uuid, Pacer>>> = LazyLock::new(|| Mutex::n
 ///
 /// # Errors
 /// When this hour's count is spent: the time the next hour starts.
-pub(crate) async fn pace(token_key: Uuid, gap: Duration, hourly: u32) -> Result<(), OffsetDateTime> {
+pub(crate) async fn pace(
+    token_key: Uuid,
+    gap: Duration,
+    hourly: u32,
+) -> Result<(), OffsetDateTime> {
     let at = {
         let mut pacers = PACERS.lock().unwrap_or_else(PoisonError::into_inner);
         let now = OffsetDateTime::now_utc();
@@ -233,7 +237,8 @@ fn join(parent: &str, name: &str) -> String {
 }
 
 fn is_below(path: &str, folder: &str) -> bool {
-    path.len() > folder.len() && path.starts_with(folder) && path.as_bytes()[folder.len()] == b'/'
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// What the branch holds, by path below the connection's folder: every file with its mode and
@@ -315,7 +320,12 @@ impl BranchTree {
             .entries
             .iter()
             .filter(|(p, _)| p.as_str() == old || is_below(p, old))
-            .map(|(p, e)| (format!("{new}{}", p.get(old.len()..).unwrap_or_default()), e.clone()))
+            .map(|(p, e)| {
+                (
+                    format!("{new}{}", p.get(old.len()..).unwrap_or_default()),
+                    e.clone(),
+                )
+            })
             .collect();
         self.remove(old);
         self.touch_above(new);
@@ -622,7 +632,10 @@ pub(crate) fn plan_steps(view: &mut View, steps: &[Step]) -> Planned {
     for item in view.items.values_mut() {
         if item.folder
             && item.branch.is_none()
-            && matches!(view.tree.entries.get(&item.path), Some((GitMode::Folder, _)))
+            && matches!(
+                view.tree.entries.get(&item.path),
+                Some((GitMode::Folder, _))
+            )
         {
             item.branch = Some(item.path.clone());
         }
@@ -725,7 +738,7 @@ pub(crate) fn in_folder(changes: Vec<TreeChange>, folder: &str) -> Vec<TreeChang
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -811,8 +824,7 @@ mod tests {
             items: HashMap::new(),
             blobs: HashSet::new(),
         };
-        let mut n = 100;
-        for (path, blob, mode) in files {
+        for (n, (path, blob, mode)) in (100..).zip(files) {
             v.tree
                 .entries
                 .insert((*path).to_owned(), (*mode, (*blob).to_owned()));
@@ -826,7 +838,6 @@ mod tests {
                     folder: false,
                 },
             );
-            n += 1;
             let mut at = parent_of(path);
             while !at.is_empty() {
                 v.tree
@@ -891,7 +902,10 @@ mod tests {
     fn a_save_is_one_blob_and_one_path() {
         let mut v = view(&[("budget.xlsx", &sha('a'), GitMode::File)]);
         let p = plan_steps(&mut v, &[save(1, node(100), "budget.xlsx", &sha('b'))]);
-        assert_eq!(p.changes, vec![blob("budget.xlsx", GitMode::File, &sha('b'))]);
+        assert_eq!(
+            p.changes,
+            vec![blob("budget.xlsx", GitMode::File, &sha('b'))]
+        );
         assert_eq!(p.uploads.len(), 1);
         assert_eq!(p.uploads[0].git_sha, sha('b'));
         assert_eq!(p.lines, vec!["Update budget.xlsx".to_owned()]);
@@ -901,7 +915,10 @@ mod tests {
     fn an_executable_stays_executable() {
         let mut v = view(&[("run.sh", &sha('a'), GitMode::Executable)]);
         let p = plan_steps(&mut v, &[save(1, node(100), "run.sh", &sha('b'))]);
-        assert_eq!(p.changes, vec![blob("run.sh", GitMode::Executable, &sha('b'))]);
+        assert_eq!(
+            p.changes,
+            vec![blob("run.sh", GitMode::Executable, &sha('b'))]
+        );
     }
 
     #[test]
@@ -917,7 +934,10 @@ mod tests {
                 blob("archive/notes.md", GitMode::File, &sha('a')),
             ]
         );
-        assert_eq!(p.lines, vec!["Rename notes.md to archive/notes.md".to_owned()]);
+        assert_eq!(
+            p.lines,
+            vec!["Rename notes.md to archive/notes.md".to_owned()]
+        );
     }
 
     #[test]
@@ -984,7 +1004,10 @@ mod tests {
         let mut v = view(&[("a.md", &sha('a'), GitMode::File)]);
         let p = plan_steps(&mut v, &[save(1, node(7), "copy of a.md", &sha('a'))]);
         assert!(p.uploads.is_empty(), "{:?}", p.uploads);
-        assert_eq!(p.changes, vec![blob("copy of a.md", GitMode::File, &sha('a'))]);
+        assert_eq!(
+            p.changes,
+            vec![blob("copy of a.md", GitMode::File, &sha('a'))]
+        );
     }
 
     #[test]
@@ -1009,7 +1032,10 @@ mod tests {
         );
         assert_eq!(
             p.changes,
-            vec![remove("old", GitMode::Folder), remove("a.md", GitMode::File)]
+            vec![
+                remove("old", GitMode::Folder),
+                remove("a.md", GitMode::File)
+            ]
         );
         assert_eq!(v.items[&node(101)].branch, None);
     }
@@ -1163,7 +1189,11 @@ mod tests {
 
     #[test]
     fn message_of_a_rename() {
-        let text = message("Ada", &["Rename notes.md to archive/notes.md".to_owned()], &[]);
+        let text = message(
+            "Ada",
+            &["Rename notes.md to archive/notes.md".to_owned()],
+            &[],
+        );
         assert!(text.starts_with("Rename notes.md to archive/notes.md\n\n"));
     }
 
@@ -1202,7 +1232,9 @@ mod tests {
 
     #[test]
     fn author_email_is_not_mail() {
-        let email = author_email(UserId(Uuid::from_u128(0xabcd_ef01_2345_6789_0000_0000_0000_0000)));
+        let email = author_email(UserId(Uuid::from_u128(
+            0xabcd_ef01_2345_6789_0000_0000_0000_0000,
+        )));
         assert_eq!(email, "abcdef01@users.sharecraft.invalid");
     }
 

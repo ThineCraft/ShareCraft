@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use collab_core::ids::{DocId, NodeId};
-use revisions::Content;
 use records::{NewEvent, SourceConfig, SourceKind, User};
+use revisions::Content;
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -26,9 +26,9 @@ pub(crate) const NO_TOKEN: &str =
 pub(crate) const ARCHIVED: &str =
     "The repository is archived on GitHub, so ShareCraft can only read it.";
 pub(crate) const BRANCH_GONE: &str = "The branch is gone from GitHub.";
-pub(crate) const MAY_NOT_WRITE: &str = "The token may read this repository but not write to it. Give it Contents: read and write.";
-const REPOSITORY_GONE: &str =
-    "The repository is gone from GitHub, or the token cannot see it.";
+pub(crate) const MAY_NOT_WRITE: &str =
+    "The token may read this repository but not write to it. Give it Contents: read and write.";
+const REPOSITORY_GONE: &str = "The repository is gone from GitHub, or the token cannot see it.";
 const TOKEN_REFUSED: &str = "GitHub refused the token: it is wrong, expired or revoked. Enter a token that may write to the repository, then try again.";
 const UNREACHABLE: &str =
     "GitHub could not be asked just now, so nothing was changed. Try again in a minute.";
@@ -289,6 +289,108 @@ pub(crate) async fn hold_contents(state: &AppState, library: NodeId) -> Result<(
     Ok(())
 }
 
+/// The sentence of `409 source_writes_pending` for a GitHub library.
+pub(crate) const WAITING: &str = "Changes are still waiting to go to GitHub. Send them first, or \
+     switch back and keep them only in History.";
+
+/// Switches `library` back to read-only (D185, D186): refused while a live room is open or
+/// live edits are unsaved (as SharePoint); with changes waiting and `discard_waiting` false,
+/// `409 source_writes_pending` with their count; with it true, each waiting change is
+/// discarded (its bytes kept in History as a covered version, `source.write_discarded`). The
+/// files then return to the branch's version: the held contents are let go and the branch is
+/// mirrored afresh.
+///
+/// # Errors
+/// As above; a database failure.
+pub(crate) async fn to_read_only(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    discard_waiting: bool,
+) -> Result<(), ApiError> {
+    let db = state.db();
+    let queue = db
+        .write_queue(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    if !queue.is_empty() && !discard_waiting {
+        return Err(ApiError::GithubWritesWaiting(
+            u64::try_from(queue.len()).unwrap_or(u64::MAX),
+        ));
+    }
+    // A file session opened while the library was read and write saves to its queue: one nobody
+    // is in any more is ended now, so the next one opens on Git; one somebody is in refuses.
+    let open = state.rooms().open_documents();
+    if !open.is_empty() {
+        let items = db
+            .source_items(library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        for item in items {
+            let doc = collab_core::ids::DocId(item.node.0);
+            if open.contains(&doc) && !state.rooms().end_empty_file(doc).await {
+                return Err(ApiError::Busy);
+            }
+        }
+    }
+    if !queue.is_empty() {
+        if !discard_waiting {
+            return Err(ApiError::GithubWritesWaiting(
+                u64::try_from(queue.len()).unwrap_or(u64::MAX),
+            ));
+        }
+        let _deciding = crate::write_queue::deciding().await;
+        if queue
+            .iter()
+            .any(|entry| crate::write_queue::delete_in_flight(library, entry.seq))
+        {
+            return Err(ApiError::Busy);
+        }
+        let now = time::OffsetDateTime::now_utc();
+        for entry in &queue {
+            if let records::Queued::Content(write) = &entry.what {
+                let version = records::NewVersion {
+                    library,
+                    node: entry.node,
+                    graph_version: None,
+                    label: None,
+                    size: write.blob.size,
+                    modified_ns: None,
+                    modified_by: None,
+                    by_user: Some(entry.by),
+                    blob: Some(write.blob),
+                    reason: records::VersionReason::Covered,
+                    covered: true,
+                    now,
+                };
+                db.record_version(&version)
+                    .await
+                    .map_err(|e| ApiError::unavailable(&e))?;
+            }
+            state.events().emit(NewEvent {
+                kind: "source.write_discarded",
+                actor: Some(actor.id),
+                subject: None,
+                document: None,
+                node: Some(entry.node),
+                detail: json!({ "library": library.0.to_string() }),
+            });
+        }
+        let seqs: Vec<i64> = queue.iter().map(|entry| entry.seq).collect();
+        db.drop_entries(&seqs)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+    }
+    crate::source_switch::to_read_only(state, actor, library).await?;
+    db.release_github_content(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    db.github_remirror(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    state.sources().wake(library);
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

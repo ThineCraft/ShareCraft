@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use collab_core::ids::NodeId;
 use common::fake_github::{FakeGithub, FakeRule};
-use common::{TIMEOUT, TestServer, TestUser, spawn_server_config_without_workers, start_fake_github};
+use common::{
+    TIMEOUT, TestServer, TestUser, spawn_server_config_without_workers, start_fake_github,
+};
 use records::{Principal, SourceMode};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -284,7 +286,10 @@ async fn a_passing_check_switches_and_records() {
         .unwrap();
     assert!(!items.is_empty());
     for item in items {
-        assert_eq!(item.remote_id.as_deref(), Some(item.repository_path.as_str()));
+        assert_eq!(
+            item.remote_id.as_deref(),
+            Some(item.repository_path.as_str())
+        );
     }
     // No commit on the branch: the check's blob is on no branch.
     assert_eq!(env.fake.last_commit("main"), head);
@@ -359,13 +364,12 @@ async fn no_token_text_in_any_answer() {
     assert_ne!(got, StatusCode::OK);
     let (got, _) = env.switch(&env.admin, "read_write").await;
     assert_eq!(got, StatusCode::OK);
-    let details: Vec<Value> = sqlx::query_scalar(
-        "select detail from events where node_id = $1 order by id",
-    )
-    .bind(env.library.0)
-    .fetch_all(env.server.records_db().test_pool())
-    .await
-    .unwrap();
+    let details: Vec<Value> =
+        sqlx::query_scalar("select detail from events where node_id = $1 order by id")
+            .bind(env.library.0)
+            .fetch_all(env.server.records_db().test_pool())
+            .await
+            .unwrap();
     for detail in details {
         let text = detail.to_string();
         assert!(!text.contains(TOKEN), "{text}");

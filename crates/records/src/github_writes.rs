@@ -134,10 +134,27 @@ impl Db {
     /// # Errors
     /// A database failure.
     pub async fn is_lfs(&self, node: NodeId) -> Result<bool, DbError> {
-        let lfs: Option<bool> = sqlx::query_scalar("select lfs from source_items where node_id = $1")
-            .bind(node.0)
-            .fetch_optional(self.pool())
-            .await?;
+        let lfs: Option<bool> =
+            sqlx::query_scalar("select lfs from source_items where node_id = $1")
+                .bind(node.0)
+                .fetch_optional(self.pool())
+                .await?;
+        Ok(lfs.unwrap_or(false))
+    }
+
+    /// Whether the item of `library` at `path` (a repository path) is marked as stored in Git
+    /// LFS.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn is_lfs_path(&self, library: NodeId, path: &str) -> Result<bool, DbError> {
+        let lfs: Option<bool> = sqlx::query_scalar(
+            "select lfs from source_items where library_id = $1 and repository_path = $2",
+        )
+        .bind(library.0)
+        .bind(path)
+        .fetch_optional(self.pool())
+        .await?;
         Ok(lfs.unwrap_or(false))
     }
 
@@ -154,7 +171,7 @@ impl Db {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
-    /// Keeps `library`'s LFS patterns, each `<folder>/<pattern>` (`/<pattern>` at the root).
+    /// Keeps `library`'s LFS patterns, each `<folder>//<pattern>` (`//<pattern>` at the root).
     ///
     /// # Errors
     /// A database failure.
@@ -338,14 +355,39 @@ impl Db {
         Ok(())
     }
 
+    /// The branch of `library` is mirrored afresh at its next sync (the switch back to
+    /// read-only): its last commit and entity tag are forgotten.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn github_remirror(&self, library: NodeId) -> Result<(), DbError> {
+        sqlx::query(
+            "update library_sources set last_commit = null, etag = null where library_id = $1",
+        )
+        .bind(library.0)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     /// Lets go of every held content of library's items: it is mirrored again.
     ///
     /// # Errors
     /// A database failure.
     pub async fn release_github_content(&self, library: NodeId) -> Result<(), DbError> {
+        // A file whose content changed while it was read and write takes no blob id the branch
+        // can have, so the next sync stores the branch's version as its new revision.
         sqlx::query(
-            "update source_items set revision = null, content_sha256 = null, read_at = null \
-             where library_id = $1",
+            "update source_items i set blob_sha = '0000000000000000000000000000000000000000' \
+             from documents d where d.id = i.node_id and i.library_id = $1 \
+               and i.content_sha256 is not null and i.revision is distinct from d.revision",
+        )
+        .bind(library.0)
+        .execute(self.pool())
+        .await?;
+        sqlx::query(
+            "update source_items set revision = null, content_sha256 = null, read_at = null, \
+             remote_id = null where library_id = $1",
         )
         .bind(library.0)
         .execute(self.pool())

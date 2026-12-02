@@ -628,6 +628,8 @@ pub(crate) enum ApiError {
     GithubBranchProtected(String),
     /// 409 `github_lfs_path`: a path the repository stores in Git LFS is read-only.
     GithubLfsPath,
+    /// `409 source_writes_pending` with how many changes wait to go to GitHub.
+    GithubWritesWaiting(u64),
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -927,11 +929,13 @@ impl ApiError {
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
             ApiError::SourceWriteBlocked => (StatusCode::CONFLICT, "source_write_blocked"),
             // GitHub track: its variants go below.
-            ApiError::GithubWriteCheckFailed(_) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, "github_write_check_failed")
-            }
+            ApiError::GithubWriteCheckFailed(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "github_write_check_failed",
+            ),
             ApiError::GithubBranchProtected(_) => (StatusCode::CONFLICT, "github_branch_protected"),
             ApiError::GithubLfsPath => (StatusCode::CONFLICT, "github_lfs_path"),
+            ApiError::GithubWritesWaiting(_) => (StatusCode::CONFLICT, "source_writes_pending"),
             ApiError::S3NotWritable => (StatusCode::UNPROCESSABLE_ENTITY, "s3_not_writable"),
             ApiError::ReadWriteAdminOnly => (StatusCode::FORBIDDEN, "read_write_admin_only"),
             ApiError::SharePointWriteCheckFailed(_) => (
@@ -1355,10 +1359,18 @@ impl IntoResponse for ApiError {
             }
             ApiError::SourceChanged => json!({ "error": code, "message": SOURCE_CHANGED }),
             // GitHub track: its variants go below.
-            ApiError::GithubWriteCheckFailed(sentence) | ApiError::GithubBranchProtected(sentence) => {
+            ApiError::GithubWriteCheckFailed(sentence)
+            | ApiError::GithubBranchProtected(sentence) => {
                 json!({ "error": code, "message": sentence })
             }
-            ApiError::GithubLfsPath => json!({ "error": code, "message": crate::github_queue::LFS_SENTENCE }),
+            ApiError::GithubLfsPath => {
+                json!({ "error": code, "message": crate::github_queue::LFS_SENTENCE })
+            }
+            ApiError::GithubWritesWaiting(count) => json!({
+                "error": code,
+                "message": crate::github_switch::WAITING,
+                "count": count,
+            }),
             ApiError::SourceCopyIncomplete { made, .. } => json!({
                 "error": code,
                 "made": made,

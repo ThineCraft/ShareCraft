@@ -2011,6 +2011,12 @@ pub(crate) struct GithubSeen {
     commit: String,
     tree: String,
     whole: Option<Whole>,
+    /// GitHub track: the library, whether it is read and write, its connection's folder, and
+    /// the head commit's author.
+    library: NodeId,
+    read_write: bool,
+    folder: String,
+    author: Option<String>,
 }
 
 /// GitHub as a connected-library storage source.
@@ -2057,12 +2063,26 @@ impl StorageSource for GithubSource {
                 author,
             } => (commit, tree, etag, author),
         };
+        // GitHub track: ShareCraft's own commit is never an outside change.
+        let read_write = config.mode == SourceMode::ReadWrite;
+        if read_write
+            && status.last_commit.as_deref() != Some(commit.as_str())
+            && state
+                .db()
+                .is_our_commit(config.library, &commit)
+                .await
+                .map_err(db_failed)?
+        {
+            return Ok(Look::Unchanged {
+                etag: status.etag.clone(),
+            });
+        }
         Ok(Look::Listing(Box::new(Listing {
             entries: Vec::new(),
             protected: HashSet::new(),
             bookmark: commit.clone(),
             etag,
-            credit: author,
+            credit: author.clone(),
             hidden: Hidden::default(),
             took: started.elapsed(),
             modified: HashMap::new(),
@@ -2073,6 +2093,10 @@ impl StorageSource for GithubSource {
                 commit,
                 tree: tree_sha,
                 whole: None,
+                library: config.library,
+                read_write,
+                folder: config.folder.trim_matches('/').to_owned(),
+                author,
             },
         })))
     }
@@ -2093,6 +2117,35 @@ impl StorageSource for GithubSource {
             .map_err(github_error)?;
         listing.seen.whole = Some(Whole::of(&entries).ok_or_else(too_big_to_add)?);
         listing.entries = entries;
+        // GitHub track: paths sent to Git LFS are marked read-only (D177).
+        crate::github_queue::mark_lfs(
+            state,
+            listing.seen.library,
+            &listing.seen.repo,
+            listing.seen.token.as_ref(),
+            &listing.entries,
+            &listing.seen.folder,
+        )
+        .await;
+        // GitHub track: in a read-and-write library an item is named by its path on the branch
+        // (the listing contract of a queued library), and an outside change to a file with a
+        // change waiting is kept as a covered version.
+        if listing.seen.read_write {
+            let folder = listing.seen.folder.clone();
+            for entry in &mut listing.entries {
+                entry.remote_id = below(&entry.path, &folder).map(str::to_owned);
+            }
+            crate::github_queue::cover_outside_changes(
+                state,
+                listing.seen.library,
+                &listing.seen.repo,
+                listing.seen.token.as_ref(),
+                &listing.seen.commit,
+                listing.seen.author.as_deref(),
+                &listing.entries,
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -2540,6 +2593,14 @@ async fn run<S: StorageSource>(
         applying: true,
     })?;
     drop(fetched);
+    // GitHub track: a file the sync added to a read-and-write GitHub library has its content
+    // held as the item's at once, as the switch holds every file's (D172).
+    if config.kind == SourceKind::Github
+        && config.mode == SourceMode::ReadWrite
+        && let Err(e) = crate::github_switch::hold_contents(state, library).await
+    {
+        eprintln!("sharecraft-server: a GitHub file's content could not be held: {e:?}");
+    }
     Ok(Outcome::Synced {
         report: SyncReport {
             commit: listing.bookmark,
@@ -3851,10 +3912,39 @@ impl Applying<'_> {
         self.record(node, &entry).await
     }
 
+    /// Whether this is a GitHub library connected read and write (GitHub track).
+    async fn github_read_write(&self) -> Result<bool, SyncError> {
+        Ok(self
+            .state
+            .db()
+            .source_of(self.library)
+            .await
+            .map_err(db_failed)?
+            .is_some_and(|(config, _)| config.mode == SourceMode::ReadWrite))
+    }
+
     /// Stores the content of `entry` as a new version of the file `node`, through its file
     /// session as an uploaded version is, and records it.
     async fn new_version(&self, node: NodeId, entry: &Entry) -> Result<(), SyncError> {
         if matches!(self.mode, ContentMode::External) {
+            return self.record(node, entry).await;
+        }
+        // GitHub track: a read-and-write GitHub library holds each file's content as the item's
+        // (see `github_switch::hold_contents`); an outside change becomes the held content at
+        // once, never a change of ShareCraft's to send back.
+        if self.kind == SourceKind::Github && self.github_read_write().await? {
+            let held = self.held(&entry.sha, &entry.path).await?;
+            self.state
+                .db()
+                .hold_github_content(
+                    node,
+                    &records::new_external_revision(),
+                    &held.blob(),
+                    OffsetDateTime::now_utc(),
+                )
+                .await
+                .map_err(db_failed)?;
+            drop(held);
             return self.record(node, entry).await;
         }
         let db = self.state.db();

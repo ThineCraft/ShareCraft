@@ -665,8 +665,14 @@ impl GithubClient {
         });
         let url = self.url(r, &["git", "blobs"])?;
         let created: Created = read_json(
-            self.write(reqwest::Method::POST, url, token, &body, BLOB_UPLOAD_TIMEOUT)
-                .await?,
+            self.write(
+                reqwest::Method::POST,
+                url,
+                token,
+                &body,
+                BLOB_UPLOAD_TIMEOUT,
+            )
+            .await?,
         )
         .await?;
         if created.sha != git_blob_id(bytes) {
@@ -691,29 +697,31 @@ impl GithubClient {
     ) -> Result<String, GithubError> {
         let entries: Vec<serde_json::Value> = changes
             .iter()
-            .map(|change| {
-                let mut entry = serde_json::json!({
+            .map(|change| match &change.to {
+                TreeTo::Blob(sha) => serde_json::json!({
+                    "path": change.path,
+                    "mode": change.mode.as_str(),
+                    "type": "blob",
+                    "sha": sha,
+                }),
+                TreeTo::Tree(sha) => serde_json::json!({
+                    "path": change.path,
+                    "mode": GitMode::Folder.as_str(),
+                    "type": "tree",
+                    "sha": sha,
+                }),
+                TreeTo::Inline(text) => serde_json::json!({
+                    "path": change.path,
+                    "mode": change.mode.as_str(),
+                    "type": "blob",
+                    "content": text,
+                }),
+                TreeTo::Remove => serde_json::json!({
                     "path": change.path,
                     "mode": change.mode.as_str(),
                     "type": change.mode.kind(),
-                });
-                match &change.to {
-                    TreeTo::Blob(sha) => {
-                        entry["type"] = "blob".into();
-                        entry["sha"] = sha.as_str().into();
-                    }
-                    TreeTo::Tree(sha) => {
-                        entry["type"] = "tree".into();
-                        entry["mode"] = GitMode::Folder.as_str().into();
-                        entry["sha"] = sha.as_str().into();
-                    }
-                    TreeTo::Inline(text) => {
-                        entry["type"] = "blob".into();
-                        entry["content"] = text.as_str().into();
-                    }
-                    TreeTo::Remove => entry["sha"] = serde_json::Value::Null,
-                }
-                entry
+                    "sha": serde_json::Value::Null,
+                }),
             })
             .collect();
         let body = serde_json::json!({ "base_tree": object_id(base_tree)?, "tree": entries });
@@ -843,7 +851,8 @@ impl GithubClient {
             {
                 Ok(response) => {
                     let p: Protection = read_json(response).await?;
-                    let set = |v: &Option<serde_json::Value>| v.as_ref().is_some_and(|v| !v.is_null());
+                    let set =
+                        |v: &Option<serde_json::Value>| v.as_ref().is_some_and(|v| !v.is_null());
                     rules.pull_requests = set(&p.required_pull_request_reviews);
                     rules.status_checks = set(&p.required_status_checks);
                     rules.signed_commits = p.required_signatures.is_some_and(|s| s.enabled);
@@ -893,8 +902,8 @@ impl GithubClient {
         body: &serde_json::Value,
         whole_request: Duration,
     ) -> Result<reqwest::Response, GithubError> {
-        let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-            .map_err(|_| {
+        let mut value =
+            HeaderValue::from_str(&format!("Bearer {}", token.expose())).map_err(|_| {
                 GithubError::Other("the token holds characters that cannot be sent".to_owned())
             })?;
         value.set_sensitive(true);

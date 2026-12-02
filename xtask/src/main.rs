@@ -32,9 +32,9 @@ mod editors;
 #[allow(dead_code)]
 mod fake_icap;
 // Also included by the server's tests, which use the parts the command does not.
+mod fake_github;
 #[allow(dead_code)]
 mod fake_graph;
-mod fake_github;
 mod fake_secret_provider;
 mod package;
 mod tls_proxy;

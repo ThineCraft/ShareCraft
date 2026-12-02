@@ -34,7 +34,10 @@ impl Api {
         }
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> (u16, Value, reqwest::header::HeaderMap) {
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> (u16, Value, reqwest::header::HeaderMap) {
         let response = request
             .header("authorization", format!("Bearer {TOKEN}"))
             .send()
@@ -137,7 +140,10 @@ async fn a_tree_on_a_base_changes_only_what_it_lists() {
     let api = Api::new(&fake);
     let before = api.files(&base).await;
     let (status, blob) = api
-        .post("/git/blobs", json!({ "content": "aGkgdGhlcmU=", "encoding": "base64" }))
+        .post(
+            "/git/blobs",
+            json!({ "content": "aGkgdGhlcmU=", "encoding": "base64" }),
+        )
         .await;
     assert_eq!(status, 201);
     let blob = blob["sha"].as_str().unwrap().to_owned();

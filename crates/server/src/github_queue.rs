@@ -13,7 +13,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::{NodeId, UserId};
-use records::{NewEvent, NewGithubCommit, NewVersion, OpKind, QueueEntry, Queued, ScanState, SourceConfig, VersionReason};
+use records::{
+    NewEvent, NewGithubCommit, NewVersion, OpKind, QueueEntry, Queued, ScanState, SourceConfig,
+    VersionReason,
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -40,6 +43,11 @@ pub(crate) const LFS_SENTENCE: &str =
 /// The largest file ShareCraft sends to GitHub (D177): GitHub warns above it and its blob API
 /// is not meant for more.
 pub(crate) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// The sentence of a branch whose rules refuse ShareCraft's commits, when the rule itself cannot
+/// be read.
+const PROTECTED: &str =
+    "The branch's rules no longer take ShareCraft's commits, so its changes wait.";
 
 const CONTENT_MISSING: &str = "The content of this change is missing from this server.";
 const SCAN_TOO_LARGE: &str =
@@ -89,6 +97,165 @@ fn asked_now(library: NodeId) -> bool {
         .remove(&library.0)
 }
 
+/// An outside version of a file with a change waiting, kept as a covered version (D180), until
+/// the commit that goes on top of it names it.
+#[derive(Clone, Debug)]
+struct Covered {
+    node: NodeId,
+    path: String,
+    sha: String,
+    /// "a1b2c3d by Name".
+    from: String,
+}
+
+/// The covered versions not yet named in a commit, by library.
+static COVERED: LazyLock<Mutex<HashMap<Uuid, Vec<Covered>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Keeps every outside change in `entries` (a read-and-write library's listing at `commit`, by
+/// `author`) to a file whose change waits in the queue: its bytes go to the content store and
+/// into the file's History as a covered version (`github.covered`); ShareCraft's version goes
+/// on top when its commit is made. Failures are logged; the next sync tries again.
+pub(crate) async fn cover_outside_changes(
+    state: &AppState,
+    library: NodeId,
+    repo: &RepoRef,
+    token: Option<&Secret>,
+    commit: &str,
+    author: Option<&str>,
+    entries: &[crate::source::TreeEntry],
+) {
+    let db = state.db();
+    let (items, queued) = match (
+        db.source_items(library).await,
+        db.queued_nodes(library).await,
+    ) {
+        (Ok(items), Ok(queued)) => (items, queued),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("sharecraft-server: cannot read a GitHub library's queue: {e}");
+            return;
+        }
+    };
+    if queued.nodes.is_empty() {
+        return;
+    }
+    let waiting: HashMap<&str, &records::SourceItem> = items
+        .iter()
+        .filter(|item| queued.nodes.contains(&item.node) && item.blob_sha.is_some())
+        .filter_map(|item| item.remote_id.as_deref().map(|path| (path, item)))
+        .collect();
+    let short = commit.get(..7).unwrap_or(commit);
+    let from = match author {
+        Some(author) => format!("{short} by {author}"),
+        None => short.to_owned(),
+    };
+    for entry in entries {
+        let Some(path) = entry.remote_id.as_deref() else {
+            continue;
+        };
+        let Some(item) = waiting.get(path) else {
+            continue;
+        };
+        if item.blob_sha.as_deref() == Some(entry.sha.as_str()) {
+            continue;
+        }
+        let known = COVERED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&library.0)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|c| c.node == item.node && c.sha == entry.sha)
+            });
+        if known {
+            continue;
+        }
+        let bytes = match state
+            .github()
+            .blob(repo, &entry.sha, token, MAX_FILE_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("sharecraft-server: an outside version could not be read: {e}");
+                continue;
+            }
+        };
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let held = match state.blobs().write_bytes(bytes).await {
+            Ok(held) => held,
+            Err(e) => {
+                eprintln!("sharecraft-server: an outside version could not be kept: {e}");
+                continue;
+            }
+        };
+        let version = NewVersion {
+            library,
+            node: item.node,
+            graph_version: Some(commit),
+            label: None,
+            size,
+            modified_ns: None,
+            modified_by: author,
+            by_user: None,
+            blob: Some(held.blob()),
+            reason: VersionReason::Covered,
+            covered: true,
+            now: OffsetDateTime::now_utc(),
+        };
+        if let Err(e) = db.record_version(&version).await {
+            eprintln!("sharecraft-server: cannot record a covered version: {e}");
+            continue;
+        }
+        drop(held);
+        state.events().emit(NewEvent {
+            kind: "github.covered",
+            actor: None,
+            subject: None,
+            document: Some(collab_core::ids::DocId(item.node.0)),
+            node: Some(library),
+            detail: serde_json::json!({ "path": path, "commit": commit }),
+        });
+        COVERED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(library.0)
+            .or_default()
+            .push(Covered {
+                node: item.node,
+                path: path.to_owned(),
+                sha: entry.sha.clone(),
+                from: from.clone(),
+            });
+    }
+}
+
+/// The covered versions of `nodes` in `library`, as a commit message names them.
+fn covered_of(library: NodeId, nodes: &HashSet<NodeId>) -> Vec<(String, String)> {
+    COVERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&library.0)
+        .map(|list| {
+            list.iter()
+                .filter(|c| nodes.contains(&c.node))
+                .map(|c| (c.path.clone(), c.from.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The covered versions of `nodes` are named in a commit that landed.
+fn forget_covered(library: NodeId, nodes: &HashSet<NodeId>) {
+    if let Some(list) = COVERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&library.0)
+    {
+        list.retain(|c| !nodes.contains(&c.node));
+    }
+}
+
 /// One library's connection for a turn.
 struct Conn {
     config: SourceConfig,
@@ -128,8 +295,10 @@ async fn connect(state: &AppState, library: NodeId) -> Option<Conn> {
 
 /// How a turn ended early.
 enum Halt {
-    /// Away (recorded), or waiting for the sync: nothing more this turn.
+    /// Away (recorded), or failed: nothing more this turn.
     Stop,
+    /// The branch moved: the sync takes it, and the commits are made again on it.
+    Rebuild,
 }
 
 /// What failed while the commits were made: the library goes away, the commits are made again
@@ -145,20 +314,34 @@ async fn answer(
         GithubDisposition::Away(reason, until) => {
             write_queue::go_away(state, library, QueueKind::GitHub, reason, until, now).await;
         }
-        GithubDisposition::Rebuild => {}
+        GithubDisposition::Rebuild => return Halt::Rebuild,
         GithubDisposition::Fail(why) => {
+            // Only the entry fails; what depends on it waits behind it (D182).
             for seq in run {
                 if let Err(e) = state.db().fail_entry(*seq, &why).await {
                     eprintln!("sharecraft-server: cannot record a failed change: {e}");
                 }
             }
+            state.events().emit(NewEvent {
+                kind: "github.write_failed",
+                actor: None,
+                subject: None,
+                document: None,
+                node: Some(library),
+                detail: serde_json::json!({ "entries": run.len(), "error": why }),
+            });
         }
     }
     Halt::Stop
 }
 
 /// Waits for the token's pacer; past the hour's count the library is away until it renews.
-async fn paced(state: &AppState, library: NodeId, conn: &Conn, now: OffsetDateTime) -> Result<(), Halt> {
+async fn paced(
+    state: &AppState,
+    library: NodeId,
+    conn: &Conn,
+    now: OffsetDateTime,
+) -> Result<(), Halt> {
     let cfg = state.config();
     match pace(conn.key, cfg.github_pace_gap, cfg.github_pace_hourly).await {
         Ok(()) => Ok(()),
@@ -213,7 +396,9 @@ async fn ready(
                         Ok(None) => false,
                         Ok(Some(ScanState::Infected)) => {
                             if let Err(e) = db.drop_entries(&[entry.seq]).await {
-                                eprintln!("sharecraft-server: cannot withdraw an infected change: {e}");
+                                eprintln!(
+                                    "sharecraft-server: cannot withdraw an infected change: {e}"
+                                );
                             }
                             acted += 1;
                             true
@@ -256,7 +441,10 @@ struct Save {
 }
 
 /// The planning steps of `run`, and its saves.
-async fn steps_of(state: &AppState, run: &[&QueueEntry]) -> Result<(Vec<Step>, Vec<Save>), (i64, &'static str)> {
+async fn steps_of(
+    state: &AppState,
+    run: &[&QueueEntry],
+) -> Result<(Vec<Step>, Vec<Save>), (i64, &'static str)> {
     let mut steps = Vec::new();
     let mut saves = Vec::new();
     for entry in run {
@@ -369,17 +557,123 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
     if taken.is_empty() {
         return acted;
     }
-    match send(state, library, &taken, now).await {
-        Ok(sent) => {
-            acted += sent;
-            if probing {
-                write_queue::back(state, library, QueueKind::GitHub).await;
+    let cfg = state.config();
+    let mut turn = Turn::default();
+    for attempt in 0..=cfg.github_move_retries {
+        match send(state, library, &taken, now, &mut turn).await {
+            Ok(sent) => {
+                acted += sent;
+                if probing {
+                    // A commit went through: away for any reason, the library is back.
+                    if let Err(e) = state.db().set_github_rule(library, None).await {
+                        eprintln!("sharecraft-server: cannot clear a branch's rule: {e}");
+                    }
+                    write_queue::back(state, library, QueueKind::GitHub).await;
+                }
+                break;
+            }
+            Err(Halt::Stop) => break,
+            Err(Halt::Rebuild) => {
+                // Never by force: the sync takes what moved the branch, and the commits are
+                // made again on top of it (D180, D184).
+                if let Err(e) = crate::source_sync::sync_once(state, library, now).await {
+                    eprintln!("sharecraft-server: a moved GitHub branch could not be synced: {e}");
+                }
+                if attempt == cfg.github_move_retries {
+                    defer_all(state, &taken, now + span(cfg.github_move_wait)).await;
+                }
             }
         }
-        Err(Halt::Stop) => {}
     }
     drop(claims);
+    for entry in turn.dropped_deletes {
+        acted += drop_delete(state, library, &entry).await;
+    }
     acted
+}
+
+/// What a turn carries from one try to the next.
+#[derive(Default)]
+struct Turn {
+    /// The commits are made again on a moved branch.
+    rebuilt: bool,
+    /// Blobs sent this turn: never sent twice.
+    uploaded: HashSet<String>,
+    /// Deletes of files GitHub changed meanwhile: dropped once the claims end.
+    dropped_deletes: Vec<QueueEntry>,
+}
+
+/// Every entry of `taken` waits until `until` (the branch kept moving).
+async fn defer_all(state: &AppState, taken: &[QueueEntry], until: OffsetDateTime) {
+    let db = state.db();
+    for entry in taken {
+        let done = match &entry.what {
+            Queued::Content(write) => db
+                .defer_write(entry.node, &write.blob.sha256, until)
+                .await
+                .map(|_| ()),
+            Queued::Op { .. } => db.defer_op(entry.seq, until).await,
+        };
+        if let Err(e) = done {
+            eprintln!("sharecraft-server: cannot hold a queued change back: {e}");
+        }
+    }
+}
+
+/// A delete of a file GitHub changed meanwhile is dropped (D180): the file comes back in
+/// ShareCraft, and the sync brings GitHub's version (github.delete_dropped).
+async fn drop_delete(state: &AppState, library: NodeId, entry: &QueueEntry) -> usize {
+    let db = state.db();
+    if let Err(e) = db.drop_entries(&[entry.seq]).await {
+        eprintln!("sharecraft-server: cannot drop a delete: {e}");
+        return 0;
+    }
+    let mut actors = Vec::new();
+    if let Ok(Some(user)) = db.user(entry.by).await {
+        actors.push(user);
+    }
+    if let Ok(Some((config, _))) = db.source_of(library).await
+        && let Ok(Some(user)) = db.user(config.connected_by).await
+    {
+        actors.push(user);
+    }
+    // A sync meanwhile may have put its folder in the bin too (Git keeps no empty folder, and
+    // the file was the folder's last): the folders above it come back first, top down.
+    let mut chain = vec![entry.node];
+    let mut above = db
+        .node(entry.node)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|n| n.parent);
+    while let Some(parent) = above {
+        match db.node(parent).await {
+            Ok(Some(found)) if found.deleted => {
+                chain.push(parent);
+                above = found.parent;
+            }
+            _ => break,
+        }
+    }
+    for node in chain.into_iter().rev() {
+        for actor in actors.iter().filter(|user| !user.disabled) {
+            match crate::sharepoint_write::restore(state, actor, node).await {
+                Ok(_) => break,
+                Err(e) => eprintln!(
+                    "sharecraft-server: a file whose delete was dropped could not be restored: {e:?}"
+                ),
+            }
+        }
+    }
+    state.events().emit(NewEvent {
+        kind: "github.delete_dropped",
+        actor: None,
+        subject: None,
+        document: Some(collab_core::ids::DocId(entry.node.0)),
+        node: Some(library),
+        detail: serde_json::json!({}),
+    });
+    1
 }
 
 /// Makes the commits of `taken` and moves the branch; finishes the entries.
@@ -388,6 +682,7 @@ async fn send(
     library: NodeId,
     taken: &[QueueEntry],
     now: OffsetDateTime,
+    turn: &mut Turn,
 ) -> Result<usize, Halt> {
     let db = state.db();
     let Some(conn) = connect(state, library).await else {
@@ -411,11 +706,8 @@ async fn send(
         }
     };
     if conn.last_commit.as_deref() != Some(head.as_str()) && !ours {
-        // Moved outside: the sync takes it first; the next turn sends on top of it.
-        if let Err(e) = crate::source_sync::sync_once(state, library, now).await {
-            eprintln!("sharecraft-server: a GitHub library could not be synced before a commit: {e}");
-        }
-        return Err(Halt::Stop);
+        // Moved outside: the sync takes it first, then the commits go on top of it.
+        return Err(Halt::Rebuild);
     }
     let listing = match github
         .tree_index(&conn.repo, &head_tree, Some(&conn.token))
@@ -451,11 +743,63 @@ async fn send(
             },
         );
     }
+    view.blobs.extend(turn.uploaded.iter().cloned());
     let start: HashMap<NodeId, Option<String>> = view
         .items
         .iter()
         .map(|(node, item)| (*node, item.branch.clone()))
         .collect();
+    // What GitHub changed meanwhile decides some entries first (D180): a rename of something
+    // GitHub deleted is dropped; a delete of a file GitHub changed is dropped and the file comes
+    // back; a save of a file GitHub deleted writes it back.
+    let mut kept: Vec<QueueEntry> = Vec::new();
+    let mut recreated: Vec<NodeId> = Vec::new();
+    let mut dropped = 0;
+    for entry in taken {
+        let item = view.items.get(&entry.node);
+        let at = item.and_then(|item| item.branch.clone());
+        let on_branch = at
+            .as_ref()
+            .and_then(|path| view.tree.entries.get(path).cloned());
+        match &entry.what {
+            Queued::Op {
+                kind: OpKind::Rename,
+                ..
+            } if at.is_some() && on_branch.is_none() => {
+                if let Err(e) = db.drop_entries(&[entry.seq]).await {
+                    eprintln!("sharecraft-server: cannot drop a rename: {e}");
+                    return Err(Halt::Stop);
+                }
+                state.events().emit(NewEvent {
+                    kind: "github.rename_dropped",
+                    actor: None,
+                    subject: None,
+                    document: None,
+                    node: Some(library),
+                    detail: serde_json::json!({ "node": entry.node.0.to_string() }),
+                });
+                dropped += 1;
+            }
+            Queued::Op {
+                kind: OpKind::Delete,
+                ..
+            } if item.is_some_and(|item| !item.folder)
+                && on_branch.as_ref().is_some_and(|(_, sha)| {
+                    item.and_then(|item| item.blob_sha.as_deref()) != Some(sha.as_str())
+                }) =>
+            {
+                turn.dropped_deletes.push(entry.clone());
+            }
+            Queued::Content(_) => {
+                if at.is_some() && on_branch.is_none() {
+                    recreated.push(entry.node);
+                }
+                kept.push(entry.clone());
+            }
+            _ => kept.push(entry.clone()),
+        }
+    }
+    let taken = kept.as_slice();
     // Plan every run first: a content missing fails its entry, and the turn ends.
     let mut plans: Vec<(UserId, Planned, Vec<Save>)> = Vec::new();
     for run in runs_by_person(taken) {
@@ -484,6 +828,9 @@ async fn send(
             continue;
         }
         for upload in planned.uploads.iter().filter(|upload| !upload.inline) {
+            if turn.uploaded.contains(&upload.git_sha) {
+                continue;
+            }
             let Some(save) = saves.iter().find(|save| save.git_sha == upload.git_sha) else {
                 continue;
             };
@@ -502,6 +849,7 @@ async fn send(
             if let Err(e) = github.create_blob(&conn.repo, &conn.token, &bytes).await {
                 return Err(answer(state, library, &[save.seq], &e, now).await);
             }
+            turn.uploaded.insert(upload.git_sha.clone());
         }
         paced(state, library, &conn, now).await?;
         let tree = match github
@@ -520,7 +868,8 @@ async fn send(
             Ok(Some(user)) => user.name,
             _ => "Someone".to_owned(),
         };
-        let text = message(&name, &planned.lines, &[]);
+        let nodes: HashSet<NodeId> = saves.iter().map(|save| save.node).collect();
+        let text = message(&name, &planned.lines, &covered_of(library, &nodes));
         let email = author_email(*by);
         paced(state, library, &conn, now).await?;
         let commit = match github
@@ -561,7 +910,7 @@ async fn send(
                 parent: m.parent.clone(),
                 by: Some(m.by),
                 entries: u32::try_from(m.seqs.len()).unwrap_or(u32::MAX),
-                rebuilt: false,
+                rebuilt: turn.rebuilt,
                 made_at: now,
             };
             if let Err(e) = db.record_github_commit(&record).await {
@@ -574,10 +923,46 @@ async fn send(
             .move_branch(&conn.repo, &conn.token, &conn.config.branch, &parent)
             .await
         {
-            return Err(answer(state, library, &[], &e, now).await);
+            if e == GithubError::Protected {
+                // A rule turned on after the switch: named while the library is away (D181).
+                let rule = match github
+                    .branch_rules(&conn.repo, &conn.token, &conn.config.branch)
+                    .await
+                {
+                    Ok(rules) => rules.obstacle().map(crate::github_switch::rule_sentence),
+                    Err(_) => None,
+                }
+                .unwrap_or_else(|| PROTECTED.to_owned());
+                if let Err(e) = db.set_github_rule(library, Some(&rule)).await {
+                    eprintln!("sharecraft-server: cannot record a branch's rule: {e}");
+                }
+            }
+            let halt = answer(state, library, &[], &e, now).await;
+            if matches!(halt, Halt::Rebuild) {
+                turn.rebuilt = true;
+            }
+            return Err(halt);
         }
     }
-    finish(state, library, &plans, &view, &start, &parent, &landed_in, now).await?;
+    finish(
+        state, library, &plans, &view, &start, &parent, &landed_in, now,
+    )
+    .await?;
+    let saved: HashSet<NodeId> = plans
+        .iter()
+        .flat_map(|(_, _, saves)| saves.iter().map(|save| save.node))
+        .collect();
+    forget_covered(library, &saved);
+    for node in recreated {
+        state.events().emit(NewEvent {
+            kind: "github.recreated",
+            actor: None,
+            subject: None,
+            document: Some(collab_core::ids::DocId(node.0)),
+            node: Some(library),
+            detail: serde_json::json!({}),
+        });
+    }
     for m in &made {
         state.events().emit(NewEvent {
             kind: "github.committed",
@@ -592,7 +977,7 @@ async fn send(
         });
     }
     let skipped: usize = plans.iter().map(|(_, p, _)| p.skipped_folders.len()).sum();
-    Ok(taken.len().saturating_sub(skipped))
+    Ok(taken.len().saturating_sub(skipped) + dropped)
 }
 
 /// Finishes the entries of `plans` once the branch is at `head`, under the source lock: each
@@ -695,10 +1080,11 @@ pub(crate) async fn write_limit(state: &AppState) -> Result<u64, records::DbErro
 }
 
 /// GitHub's own rules on a change that puts an item at `path` (library-relative) under `name`,
-/// after ShareCraft's own (see `write_queue::check_change`). Task 8 adds LFS.
+/// after ShareCraft's own (see `write_queue::check_change`): a path stored with Git LFS, or one
+/// an LFS pattern of the repository would send there, is read-only (D177).
 ///
 /// # Errors
-/// The kind's refusal.
+/// `GithubLfsPath`; a database failure.
 pub(crate) async fn check_change(
     state: &AppState,
     library: NodeId,
@@ -706,11 +1092,152 @@ pub(crate) async fn check_change(
     name: &str,
     folder: bool,
 ) -> Result<(), ApiError> {
-    let _ = (state, library, path, name, folder);
+    let _ = name;
+    if folder {
+        return Ok(());
+    }
+    let db = state.db();
+    let path = path.trim_matches('/');
+    if db
+        .is_lfs_path(library, path)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+    {
+        return Err(ApiError::GithubLfsPath);
+    }
+    let patterns = db
+        .lfs_patterns(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    if patterns.iter().any(|pattern| lfs_match(pattern, path)) {
+        return Err(ApiError::GithubLfsPath);
+    }
     Ok(())
 }
 
-/// The rows this kind adds to a file's History, besides `source_versions`.
+/// The LFS patterns of `.gitattributes` files: each `filter=lfs` line, as `<folder>//<pattern>`
+/// (`//<pattern>` at the root). `files` are `(path of the .gitattributes, its text)`.
+pub(crate) fn lfs_patterns_of(files: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, text) in files {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(pattern) = parts.next() else {
+                continue;
+            };
+            if parts.any(|attr| attr == "filter=lfs") {
+                out.push(format!("{folder}//{}", pattern.trim_start_matches('/')));
+            }
+        }
+    }
+    out
+}
+
+/// Whether `path` matches the LFS `pattern` (`<folder>//<glob>`): a glob without `/` matches the
+/// name of any file below the folder; one with `/` matches the path below it. `*` stops at `/`,
+/// `**` does not.
+pub(crate) fn lfs_match(pattern: &str, path: &str) -> bool {
+    let (folder, glob) = pattern.split_once("//").unwrap_or(("", pattern));
+    let below = if folder.is_empty() {
+        path
+    } else {
+        match path.strip_prefix(folder).and_then(|p| p.strip_prefix('/')) {
+            Some(below) => below,
+            None => return false,
+        }
+    };
+    if glob.contains('/') {
+        glob_match(glob.as_bytes(), below.as_bytes())
+    } else {
+        let name = below.rsplit('/').next().unwrap_or(below);
+        glob_match(glob.as_bytes(), name.as_bytes())
+    }
+}
+fn glob_match(glob: &[u8], text: &[u8]) -> bool {
+    match glob.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) if rest.first() == Some(&b'*') => {
+            let rest = rest.get(1..).unwrap_or_default();
+            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+            (0..=text.len()).any(|i| glob_match(rest, text.get(i..).unwrap_or_default()))
+        }
+        Some((b'*', rest)) => (0..=text.len())
+            .take_while(|i| *i == 0 || text.get(i - 1) != Some(&b'/'))
+            .any(|i| glob_match(rest, text.get(i..).unwrap_or_default())),
+        Some((b'?', rest)) => text
+            .split_first()
+            .is_some_and(|(c, tail)| *c != b'/' && glob_match(rest, tail)),
+        Some((c, rest)) => text
+            .split_first()
+            .is_some_and(|(t, tail)| t == c && glob_match(rest, tail)),
+    }
+}
+
+/// Reads the `.gitattributes` files of a GitHub library's listing (below its folder) and marks
+/// the paths they send to Git LFS, keeping the patterns for paths not made yet (D177). Failures
+/// are logged; the marks stay as they were.
+pub(crate) async fn mark_lfs(
+    state: &AppState,
+    library: NodeId,
+    repo: &RepoRef,
+    token: Option<&Secret>,
+    entries: &[crate::source::TreeEntry],
+    folder: &str,
+) {
+    let below = |path: &str| -> Option<String> {
+        if folder.is_empty() {
+            Some(path.to_owned())
+        } else {
+            path.strip_prefix(folder)
+                .and_then(|p| p.strip_prefix('/'))
+                .map(str::to_owned)
+        }
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Some(path) = below(&entry.path) else {
+            continue;
+        };
+        if path.rsplit('/').next() != Some(".gitattributes") {
+            continue;
+        }
+        match state
+            .github()
+            .blob(repo, &entry.sha, token, 1024 * 1024)
+            .await
+        {
+            Ok(bytes) => files.push((path, String::from_utf8_lossy(&bytes).into_owned())),
+            Err(e) => {
+                eprintln!("sharecraft-server: a .gitattributes could not be read: {e}");
+                return;
+            }
+        }
+    }
+    let patterns = lfs_patterns_of(&files);
+    let paths: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.kind == crate::source::EntryKind::File)
+        .filter_map(|entry| below(&entry.path))
+        .filter(|path| patterns.iter().any(|pattern| lfs_match(pattern, path)))
+        .collect();
+    let db = state.db();
+    if let Err(e) = db.set_lfs_patterns(library, &patterns).await {
+        eprintln!("sharecraft-server: cannot keep a library's LFS patterns: {e}");
+    }
+    if let Err(e) = db.set_lfs_paths(library, &paths).await {
+        eprintln!("sharecraft-server: cannot mark a library's LFS paths: {e}");
+    }
+}
+
+/// The rows this kind adds to a file's History, besides `source_versions` (D185): while a change
+/// of the file waits, the version GitHub has now (the held content), so it can be opened and
+/// restored. It is recorded as a version the first time it is shown (`replaced`, by GitHub),
+/// so a restore finds it by its revision; once recorded, `source_versions` shows it.
 ///
 /// # Errors
 /// A database failure.
@@ -718,14 +1245,96 @@ pub(crate) async fn history_rows(
     state: &AppState,
     node: NodeId,
 ) -> Result<Vec<HistoryRow>, ApiError> {
-    let _ = (state, node);
-    Ok(Vec::new())
+    let db = state.db();
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    if db.pending_write(node).await.map_err(unavailable)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let Some(item) = db.external_item(node).await.map_err(unavailable)? else {
+        return Ok(Vec::new());
+    };
+    let Some(sha256) = item.sha256 else {
+        return Ok(Vec::new());
+    };
+    let shown = db
+        .versions_of(node)
+        .await
+        .map_err(unavailable)?
+        .iter()
+        .any(|v| v.sha256 == Some(sha256));
+    if shown {
+        return Ok(Vec::new());
+    }
+    let now = OffsetDateTime::now_utc();
+    let revision = db
+        .record_version(&NewVersion {
+            library: item.library,
+            node,
+            graph_version: None,
+            label: None,
+            size: item.size,
+            modified_ns: None,
+            modified_by: Some(GITHUB_NAME),
+            by_user: None,
+            blob: Some(revisions::BlobRef {
+                sha256,
+                size: item.size,
+            }),
+            reason: VersionReason::Replaced,
+            covered: false,
+            now,
+        })
+        .await
+        .map_err(unavailable)?;
+    Ok(vec![HistoryRow {
+        revision: Some(revision),
+        graph_version: None,
+        size: item.size,
+        modified_ns: None,
+        recorded_at: Some(now),
+        modified_by: Some(GITHUB_NAME.to_owned()),
+        by_user: None,
+        held: true,
+        covered: false,
+        sha256: Some(sha256),
+    }])
 }
 
+/// How History names a version GitHub had.
+const GITHUB_NAME: &str = "GitHub";
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lfs_patterns_and_matches() {
+        let patterns = lfs_patterns_of(&[
+            (
+                ".gitattributes".to_owned(),
+                "*.psd filter=lfs diff=lfs
+# no
+*.md text
+"
+                .to_owned(),
+            ),
+            (
+                "art/.gitattributes".to_owned(),
+                "raw/** filter=lfs
+"
+                .to_owned(),
+            ),
+        ]);
+        assert_eq!(
+            patterns,
+            vec!["//*.psd".to_owned(), "art//raw/**".to_owned()]
+        );
+        assert!(lfs_match(&patterns[0], "a/b/c.psd"));
+        assert!(!lfs_match(&patterns[0], "c.md"));
+        assert!(lfs_match(&patterns[1], "art/raw/x/y.bin"));
+        assert!(!lfs_match(&patterns[1], "raw/y.bin"));
+    }
 
     #[test]
     fn built() {

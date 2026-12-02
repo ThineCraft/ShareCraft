@@ -10,241 +10,16 @@
 )]
 
 mod common;
+mod github_env;
 
 use std::time::Duration;
 
-use collab_core::ids::NodeId;
-use common::fake_github::FakeGithub;
-use common::{TIMEOUT, TestServer, TestUser, spawn_server_config_without_workers, start_fake_github};
+use github_env::{Env, ms};
 use records::{NewGithubCommit, SourceMode};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use server::AppState;
 use server::source_sync::sync_once;
-use server::write_queue::send_due;
 use time::OffsetDateTime;
-
-const TOKEN: &str = "github_pat_planted_write_token_2";
-
-struct Env {
-    server: TestServer,
-    fake: FakeGithub,
-    admin: TestUser,
-    state: AppState,
-    library: NodeId,
-}
-
-fn ms(n: u64) -> Duration {
-    Duration::from_millis(n)
-}
-
-impl Env {
-    /// A read-and-write library on `octo-org/docs` (`readme.md`, `notes/a.md`), with the short
-    /// test windows: quiet 300 ms, oldest 1 s, pace gap 10 ms.
-    async fn new() -> Env {
-        Env::with(|_| {}).await
-    }
-
-    async fn with(change: impl FnOnce(&mut server::config::Config)) -> Env {
-        let fake = start_fake_github("octo-org", "docs").await;
-        fake.commit(
-            "main",
-            &[
-                ("readme.md", b"hello".to_vec()),
-                ("notes/a.md", b"a".to_vec()),
-            ],
-        );
-        fake.require_token(TOKEN);
-        let origin = fake.origin();
-        let server = spawn_server_config_without_workers(move |c| {
-            c.github_api = origin;
-            c.github_commit_quiet = ms(300);
-            c.github_commit_oldest = ms(1000);
-            c.github_pace_gap = ms(10);
-            c.github_room_commit_every = ms(1000);
-            c.github_move_retries = 5;
-            c.github_move_wait = ms(300);
-            change(c);
-        })
-        .await;
-        let admin = server.admin("Ada Admin").await;
-        let state = server.app_state().await;
-        let some = common::Site::library(&server).await;
-        let site = server.records_db().node(some).await.unwrap().unwrap().site;
-        let response = server
-            .http(Some(&admin))
-            .post(server.url(&format!("/api/sites/{}/libraries/github", site.0)))
-            .json(&json!({ "name": "Docs", "repository": "octo-org/docs", "token": TOKEN }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let answer: Value = response.json().await.unwrap();
-        let library = NodeId(answer["id"].as_str().unwrap().parse().unwrap());
-        sync_once(&state, library, OffsetDateTime::now_utc())
-            .await
-            .unwrap();
-        let env = Env {
-            server,
-            fake,
-            admin,
-            state,
-            library,
-        };
-        let (status, body) = env
-            .call(
-                &env.admin,
-                Method::PATCH,
-                &format!("/api/libraries/{}/source", library.0),
-                Some(json!({ "mode": "read_write" })),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        env
-    }
-
-    async fn call(
-        &self,
-        user: &TestUser,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> (StatusCode, Value) {
-        let mut request = self
-            .server
-            .http(Some(user))
-            .request(method, self.server.url(path));
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request.send().await.unwrap();
-        let status = response.status();
-        let text = response.text().await.unwrap();
-        (
-            status,
-            serde_json::from_str(&text).unwrap_or(Value::String(text)),
-        )
-    }
-
-    async fn child(&self, parent: NodeId, name: &str) -> NodeId {
-        self.server
-            .records_db()
-            .live_children(parent)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|node| node.name == name)
-            .unwrap_or_else(|| panic!("no node called {name}"))
-            .id
-    }
-
-    /// Uploads `name` into `parent` as `user` (replacing one of that name); its node.
-    async fn upload_as(&self, user: &TestUser, parent: NodeId, name: &str, bytes: &[u8]) -> NodeId {
-        let parent_text = parent.0.to_string();
-        let response = self
-            .server
-            .http(Some(user))
-            .post(self.server.url("/api/docs/upload"))
-            .query(&[
-                ("parent", parent_text.as_str()),
-                ("name", name),
-                ("on_conflict", "replace"),
-            ])
-            .body(bytes.to_vec())
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
-        let text = response.text().await.unwrap();
-        assert!(status.is_success(), "{status} {text}");
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        match body["id"].as_str() {
-            Some(id) => NodeId(id.parse().unwrap()),
-            None => self.child(parent, name).await,
-        }
-    }
-
-    async fn upload(&self, parent: NodeId, name: &str, bytes: &[u8]) -> NodeId {
-        self.upload_as(&self.admin, parent, name, bytes).await
-    }
-
-    async fn new_folder(&self, parent: NodeId, name: &str) -> NodeId {
-        let (status, body) = self
-            .call(
-                &self.admin,
-                Method::POST,
-                &format!("/api/nodes/{}/children", parent.0),
-                Some(json!({ "kind": "folder", "name": name })),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        NodeId(body["id"].as_str().unwrap().parse().unwrap())
-    }
-
-    /// One turn of the write worker at `at` from now.
-    async fn send_at(&self, after: Duration) -> usize {
-        let at = OffsetDateTime::now_utc() + time::Duration::try_from(after).unwrap();
-        send_due(&self.state, at).await
-    }
-
-    /// Turns of the write worker well past every window, until nothing more goes.
-    async fn drain(&self) -> usize {
-        let mut acted = 0;
-        for _ in 0..10 {
-            let now = self.send_at(Duration::from_secs(600)).await;
-            if now == 0 {
-                break;
-            }
-            acted += now;
-        }
-        acted
-    }
-
-    async fn queued(&self) -> usize {
-        self.server
-            .records_db()
-            .write_queue(self.library)
-            .await
-            .unwrap()
-            .len()
-    }
-
-    fn commits(&self) -> usize {
-        self.fake.commits_on("main").len()
-    }
-
-    async fn events(&self, kind: &str, count: usize) -> Vec<Value> {
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        loop {
-            let found: Vec<Value> = sqlx::query_scalar(
-                "select detail from events where kind = $1 and node_id = $2 order by id",
-            )
-            .bind(kind)
-            .bind(self.library.0)
-            .fetch_all(self.server.records_db().test_pool())
-            .await
-            .unwrap();
-            if found.len() >= count {
-                return found;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{kind}: {} of {count} events",
-                found.len()
-            );
-            tokio::time::sleep(ms(20)).await;
-        }
-    }
-
-    async fn event_count(&self, kind: &str) -> i64 {
-        sqlx::query_scalar("select count(*) from events where kind = $1 and node_id = $2")
-            .bind(kind)
-            .bind(self.library.0)
-            .fetch_one(self.server.records_db().test_pool())
-            .await
-            .unwrap()
-    }
-}
 
 #[tokio::test]
 async fn a_read_write_github_library_commits() {
@@ -261,7 +36,8 @@ async fn a_read_write_github_library_commits() {
         SourceMode::ReadWrite
     );
     let before = env.commits();
-    env.upload(env.library, "budget.txt", b"\0binary budget").await;
+    env.upload(env.library, "budget.txt", b"\0binary budget")
+        .await;
     assert_eq!(env.send_at(ms(600)).await, 1);
     let commits = env.fake.commits_on("main");
     assert_eq!(commits.len(), before + 1);
@@ -272,7 +48,11 @@ async fn a_read_write_github_library_commits() {
         "{}",
         head.author_email
     );
-    assert!(head.message.starts_with("Upload budget.txt\n\n"), "{}", head.message);
+    assert!(
+        head.message.starts_with("Upload budget.txt\n\n"),
+        "{}",
+        head.message
+    );
     assert!(
         head.message
             .ends_with("Edited-in: ShareCraft\nShareCraft-Person: Ada Admin"),
@@ -403,7 +183,10 @@ async fn an_upload_waits_for_the_scan() {
         .iter()
         .filter(|(kind, _)| kind == "blob")
         .count();
-    assert_eq!(blobs, 2, "the write check's blob and free.txt's, not held.txt's");
+    assert_eq!(
+        blobs, 2,
+        "the write check's blob and free.txt's, not held.txt's"
+    );
     sqlx::query("update blobs set scan = 'clean', scan_hold = false where sha256 = $1")
         .bind(&sha)
         .execute(env.server.records_db().test_pool())
@@ -468,7 +251,12 @@ async fn the_sync_after_our_commit_changes_nothing() {
     env.drain().await;
     let node = env.child(env.library, "mine.txt").await;
     let doc: Value = env
-        .call(&env.admin, Method::GET, &format!("/api/docs/{}", node.0), None)
+        .call(
+            &env.admin,
+            Method::GET,
+            &format!("/api/docs/{}", node.0),
+            None,
+        )
         .await
         .1;
     let synced = env.event_count("source.synced").await;
@@ -476,7 +264,12 @@ async fn the_sync_after_our_commit_changes_nothing() {
         .await
         .unwrap();
     let again: Value = env
-        .call(&env.admin, Method::GET, &format!("/api/docs/{}", node.0), None)
+        .call(
+            &env.admin,
+            Method::GET,
+            &format!("/api/docs/{}", node.0),
+            None,
+        )
         .await
         .1;
     assert_eq!(doc["revision"], again["revision"], "no new revision");
@@ -526,13 +319,350 @@ async fn a_200_file_drop_is_paced() {
     let first = sent.first().unwrap();
     let last = sent.last().unwrap();
     let n = u32::try_from(sent.len() - 1).unwrap();
-    assert!(last.duration_since(*first) >= ms(9) * n, "paced on the whole");
-    for pair in sent.windows(2) {
-        assert!(
-            pair[1].duration_since(pair[0]) >= ms(5),
-            "{:?}",
-            pair[1].duration_since(pair[0])
-        );
+    assert!(
+        last.duration_since(*first) >= ms(9) * n,
+        "paced on the whole"
+    );
+    // And never in a burst: any ten gaps in a row take at least half their paced time (one
+    // arrival may follow another closely when the one before it was late).
+    for run in sent.windows(11) {
+        let span = run[10].duration_since(run[0]);
+        assert!(span >= ms(50), "ten requests in {span:?}");
     }
     assert_eq!(env.queued().await, 0);
+}
+
+// ---- Away, limits and rules after the switch (Task 7) ----
+
+async fn away_reason(env: &Env) -> Option<String> {
+    env.server
+        .records_db()
+        .away(env.library)
+        .await
+        .unwrap()
+        .map(|a| a.reason.as_str().to_owned())
+}
+
+async fn status(env: &Env) -> Value {
+    let (code, body) = env
+        .call(
+            &env.admin,
+            reqwest::Method::GET,
+            &format!("/api/libraries/{}/source", env.library.0),
+            None,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn github_down_takes_it_away_and_editing_carries_on() {
+    let env = Env::new().await;
+    env.upload(env.library, "a.bin", b"\0a").await;
+    env.fake.fail_next(502);
+    env.send_at(ms(600)).await;
+    assert_eq!(away_reason(&env).await.as_deref(), Some("unreachable"));
+    // Editing carries on: the routes answer, the entries stay.
+    env.upload(env.library, "b.bin", b"\0b").await;
+    assert_eq!(env.queued().await, 2);
+    env.events("github.away", 1).await;
+    // The re-probe five minutes on sends them and brings it back.
+    env.send_at(std::time::Duration::from_secs(400)).await;
+    assert_eq!(away_reason(&env).await, None);
+    assert_eq!(env.queued().await, 0);
+    env.events("github.back", 1).await;
+}
+
+#[tokio::test]
+async fn a_secondary_limit_waits_for_its_retry_time() {
+    let env = Env::new().await;
+    env.upload(env.library, "a.bin", b"\0a").await;
+    env.fake.secondary_limit_next(600);
+    env.send_at(ms(600)).await;
+    assert_eq!(away_reason(&env).await.as_deref(), Some("throttled"));
+    let before = env.fake.content_requests().len();
+    let (code, _) = env
+        .call(
+            &env.admin,
+            reqwest::Method::POST,
+            &format!("/api/libraries/{}/source/sync", env.library.0),
+            None,
+        )
+        .await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    env.send_at(std::time::Duration::from_secs(400)).await;
+    assert_eq!(
+        env.fake.content_requests().len(),
+        before,
+        "no request before GitHub's retry time, even with Update now"
+    );
+    env.send_at(std::time::Duration::from_secs(700)).await;
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_revoked_token_is_away_sign_in_until_a_commit_goes_through() {
+    let env = Env::new().await;
+    env.upload(env.library, "a.bin", b"\0a").await;
+    env.fake.refuse_write_next(401);
+    env.send_at(ms(600)).await;
+    assert_eq!(away_reason(&env).await.as_deref(), Some("sign_in"));
+    sync_once(&env.state, env.library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(
+        away_reason(&env).await.as_deref(),
+        Some("sign_in"),
+        "a read does not bring it back"
+    );
+    env.send_at(std::time::Duration::from_secs(400)).await;
+    assert_eq!(away_reason(&env).await, None);
+}
+
+#[tokio::test]
+async fn a_lost_write_permission_is_away_forbidden() {
+    let env = Env::new().await;
+    env.upload(env.library, "a.bin", b"\0a").await;
+    env.fake.refuse_write_next(403);
+    env.send_at(ms(600)).await;
+    assert_eq!(away_reason(&env).await.as_deref(), Some("forbidden"));
+    assert_eq!(env.queued().await, 1);
+}
+
+#[tokio::test]
+async fn a_rule_added_after_the_switch_takes_it_away_protected() {
+    let env = Env::new().await;
+    env.upload(env.library, "a.txt", b"a").await;
+    env.fake
+        .ruleset("main", common::fake_github::FakeRule::PullRequests);
+    env.send_at(ms(600)).await;
+    assert_eq!(away_reason(&env).await.as_deref(), Some("protected"));
+    assert_eq!(env.queued().await, 1, "the queue kept");
+    let body = status(&env).await;
+    assert_eq!(
+        body["write_error"], "The branch requires pull requests, so ShareCraft can only read it.",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn an_archived_or_deleted_branch_is_away_gone() {
+    let env = Env::new().await;
+    env.upload(env.library, "a.txt", b"a").await;
+    env.fake.archive();
+    env.send_at(ms(600)).await;
+    assert_eq!(away_reason(&env).await.as_deref(), Some("gone"));
+    let env = Env::new().await;
+    env.upload(env.library, "a.txt", b"a").await;
+    env.fake.delete_branch("main");
+    env.send_at(ms(600)).await;
+    assert_eq!(away_reason(&env).await.as_deref(), Some("gone"));
+}
+
+#[tokio::test]
+async fn an_entry_git_cannot_hold_fails_alone() {
+    let env = Env::new().await;
+    env.upload(env.library, "bad.bin", b"\0bad").await;
+    env.upload(env.library, "good.txt", b"good").await;
+    env.fake.refuse_write_next(422);
+    env.send_at(ms(600)).await;
+    env.drain().await;
+    assert!(
+        env.fake.file_at("main", "good.txt").is_some(),
+        "the others commit"
+    );
+    assert!(env.fake.file_at("main", "bad.bin").is_none());
+    let queue = env
+        .server
+        .records_db()
+        .write_queue(env.library)
+        .await
+        .unwrap();
+    assert_eq!(queue.len(), 1);
+    match &queue[0].what {
+        records::Queued::Content(write) => {
+            assert_eq!(write.state, records::PendingState::Failed);
+            assert_eq!(write.error.as_deref(), Some(server::github::REJECTED));
+        }
+        other => panic!("{other:?}"),
+    }
+    env.events("github.write_failed", 1).await;
+    // Retry works through the shared route.
+    let node = queue[0].node;
+    let (code, body) = env
+        .call(
+            &env.admin,
+            reqwest::Method::POST,
+            &format!(
+                "/api/libraries/{}/source/writes/{}/retry",
+                env.library.0, node.0
+            ),
+            None,
+        )
+        .await;
+    assert!(code.is_success(), "{code} {body}");
+    env.drain().await;
+    assert!(env.fake.file_at("main", "bad.bin").is_some());
+}
+
+#[tokio::test]
+async fn nothing_in_the_queue_expires() {
+    let env = Env::new().await;
+    env.upload(env.library, "a.txt", b"a").await;
+    env.fake
+        .ruleset("main", common::fake_github::FakeRule::PullRequests);
+    env.send_at(ms(600)).await;
+    env.send_at(std::time::Duration::from_secs(86_400)).await;
+    assert_eq!(
+        env.queued().await,
+        1,
+        "a day later the entry is still there"
+    );
+}
+// ---- LFS and the way back (Task 8) ----
+
+async fn upload_refused(env: &Env, name: &str) -> (StatusCode, Value) {
+    let parent = env.library.0.to_string();
+    let response = env
+        .server
+        .http(Some(&env.admin))
+        .post(env.server.url("/api/docs/upload"))
+        .query(&[
+            ("parent", parent.as_str()),
+            ("name", name),
+            ("on_conflict", "replace"),
+        ])
+        .body(b"x".to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+#[tokio::test]
+async fn an_lfs_path_is_read_only() {
+    let env = Env::new().await;
+    env.fake.push(
+        "main",
+        &[
+            (
+                ".gitattributes",
+                b"*.psd filter=lfs diff=lfs merge=lfs -text\n".to_vec(),
+            ),
+            (
+                "art.psd",
+                b"version https://git-lfs.github.com/spec/v1\n".to_vec(),
+            ),
+        ],
+    );
+    sync_once(&env.state, env.library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let before = env.commits();
+    for name in ["art.psd", "new.psd"] {
+        let (status, body) = upload_refused(&env, name).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}: {body}");
+        assert_eq!(body["error"], "github_lfs_path", "{body}");
+        assert_eq!(
+            body["message"],
+            "This file is stored with Git LFS, so ShareCraft can only read it."
+        );
+    }
+    let readme = env.child(env.library, "readme.md").await;
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::PATCH,
+            &format!("/api/nodes/{}", readme.0),
+            Some(json!({ "name": "readme.psd" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "github_lfs_path");
+    env.drain().await;
+    assert_eq!(env.commits(), before, "nothing committed");
+}
+
+async fn switch_back(env: &Env, discard: bool) -> (StatusCode, Value) {
+    let mut body = json!({ "mode": "read_only" });
+    if discard {
+        body["discard_waiting"] = true.into();
+    }
+    env.call(
+        &env.admin,
+        Method::PATCH,
+        &format!("/api/libraries/{}/source", env.library.0),
+        Some(body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn back_to_read_only_asks_while_changes_wait() {
+    let env = Env::new().await;
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        env.upload(env.library, name, b"x").await;
+    }
+    let (status, body) = switch_back(&env, false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "source_writes_pending");
+    assert_eq!(body["count"], 3);
+}
+
+#[tokio::test]
+async fn back_to_read_only_discards_into_history_when_told() {
+    let env = Env::new().await;
+    let readme = env.upload(env.library, "readme.md", b"not sent").await;
+    let (status, body) = switch_back(&env, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mode"], "read_only");
+    assert_eq!(env.queued().await, 0);
+    sync_once(&env.state, env.library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let response = env
+        .server
+        .http(Some(&env.admin))
+        .get(env.server.url(&format!("/api/docs/{}/content", readme.0)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        &response.bytes().await.unwrap()[..],
+        b"hello",
+        "the branch's version"
+    );
+    let covered = env
+        .server
+        .records_db()
+        .versions_of(readme)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.covered)
+        .count();
+    assert_eq!(covered, 1, "the discarded bytes in History");
+}
+
+#[tokio::test]
+async fn disconnect_asks_the_same() {
+    let env = Env::new().await;
+    env.upload(env.library, "a.txt", b"x").await;
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::DELETE,
+            &format!("/api/libraries/{}/source", env.library.0),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["count"], 1);
 }

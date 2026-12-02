@@ -358,7 +358,10 @@ async fn github_status(
     let mut queue = crate::source_switch::queue_status(db, library)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
-    let away = db.away(library).await.map_err(|e| ApiError::unavailable(&e))?;
+    let away = db
+        .away(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
     if away.is_some_and(|a| a.reason == records::AwayReason::Protected) {
         let rule = db
             .github_rule(library)
@@ -1657,6 +1660,8 @@ pub(crate) struct ChangeBody {
     /// SharePoint, administrators only: show the items that have SharePoint permissions of
     /// their own.
     show_restricted: Option<bool>,
+    /// GitHub, switching back to read-only: discard the changes still waiting (kept in History).
+    discard_waiting: Option<bool>,
 }
 
 /// `PATCH /api/libraries/{id}/source {mode}` for a GitHub library (D171, D186): `read_write` is
@@ -1707,8 +1712,9 @@ async fn change_github_mode(
                 );
             }
             SourceMode::ReadOnly => {
+                let discard = body.discard_waiting.unwrap_or(false);
                 to_completion(async move {
-                    crate::source_switch::to_read_only(&state, &actor, library).await
+                    crate::github_switch::to_read_only(&state, &actor, library, discard).await
                 })
                 .await?;
             }
@@ -2151,6 +2157,20 @@ pub(crate) async fn disconnect(
     let actor = signed.session.user;
     require_manager(state.db(), actor.id, library).await?;
     let (config, _) = source_of(&state, library).await?;
+    // GitHub track: a read-and-write GitHub library asks as its switch back does, with the count.
+    if config.kind == SourceKind::Github && config.mode == records::SourceMode::ReadWrite {
+        let waiting = state
+            .db()
+            .write_queue(library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .len();
+        if waiting > 0 {
+            return Err(ApiError::GithubWritesWaiting(
+                u64::try_from(waiting).unwrap_or(u64::MAX),
+            ));
+        }
+    }
     // Changes accepted for the store and not yet written are not dropped by a disconnect.
     writes_settled(&state, library).await?;
     // A file share and a bucket are listed in long passes that a disconnect stops: their

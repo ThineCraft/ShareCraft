@@ -103,7 +103,10 @@ impl FakeRule {
     fn blocks(self) -> bool {
         matches!(
             self,
-            FakeRule::PullRequests | FakeRule::StatusChecks | FakeRule::Signed | FakeRule::PushLimited
+            FakeRule::PullRequests
+                | FakeRule::StatusChecks
+                | FakeRule::Signed
+                | FakeRule::PushLimited
         )
     }
 
@@ -188,8 +191,8 @@ struct Model {
     fail_next: Option<u16>,
     /// A status the next write request is answered with.
     refuse_write_next: Option<u16>,
-    /// Files an outside push commits on the branch just before the next ref move.
-    push_before_next_move: Option<Vec<(String, Vec<u8>)>>,
+    /// Files outside pushes commit on the branch just before the next ref moves, one each.
+    push_before_next_move: Vec<Vec<(String, Vec<u8>)>>,
     /// Where tarball downloads are redirected; this fake itself when unset.
     redirect_tarballs_to: Option<String>,
     counts: HashMap<String, usize>,
@@ -331,7 +334,13 @@ impl Model {
     /// Commits `leaves` as the whole tree of `branch` by the fake's own author.
     fn commit_leaves(&mut self, branch: &str, leaves: &[TreeRow]) -> CommitId {
         let tree = self.store_tree(leaves);
-        let parents = self.repo.branches.get(branch).cloned().into_iter().collect();
+        let parents = self
+            .repo
+            .branches
+            .get(branch)
+            .cloned()
+            .into_iter()
+            .collect();
         let message = format!("Outside change {}", self.made + 1);
         let sha = self.make_commit(&tree, parents, AUTHOR_NAME, AUTHOR_EMAIL, &message);
         self.repo.branches.insert(branch.to_owned(), sha.clone());
@@ -342,9 +351,10 @@ impl Model {
     fn push(&mut self, branch: &str, files: &[(String, Vec<u8>)], removed: &[String]) -> CommitId {
         let mut leaves = self.head_leaves(branch);
         leaves.retain(|leaf| {
-            !removed.iter().any(|gone| {
-                leaf.path == *gone || leaf.path.starts_with(&format!("{gone}/"))
-            }) && !files.iter().any(|(path, _)| leaf.path == *path)
+            !removed
+                .iter()
+                .any(|gone| leaf.path == *gone || leaf.path.starts_with(&format!("{gone}/")))
+                && !files.iter().any(|(path, _)| leaf.path == *path)
         });
         for (path, bytes) in files {
             let sha = self.add_blob(bytes);
@@ -604,9 +614,10 @@ impl FakeGithub {
         self.model.lock().unwrap().secondary_limit_next = Some(retry_after);
     }
 
-    /// Just before the next ref move, an outside push commits `files` on the branch.
+    /// Just before the next ref move, an outside push commits `files` on the branch. Called
+    /// again, the move after that is preceded by another push, and so on.
     pub fn push_before_next_move(&self, files: &[(&str, Vec<u8>)]) {
-        self.model.lock().unwrap().push_before_next_move = Some(
+        self.model.lock().unwrap().push_before_next_move.push(
             files
                 .iter()
                 .map(|(path, bytes)| ((*path).to_owned(), bytes.clone()))
@@ -1266,7 +1277,10 @@ fn create_commit(model: &mut Model, input: &serde_json::Value) -> Response {
         parents.push(parent.to_owned());
     }
     let message_text = input["message"].as_str().unwrap_or_default().to_owned();
-    let author_name = input["author"]["name"].as_str().unwrap_or(AUTHOR_NAME).to_owned();
+    let author_name = input["author"]["name"]
+        .as_str()
+        .unwrap_or(AUTHOR_NAME)
+        .to_owned();
     let author_email = input["author"]["email"]
         .as_str()
         .unwrap_or(AUTHOR_EMAIL)
@@ -1281,7 +1295,8 @@ fn move_ref(model: &mut Model, branch: &str, input: &serde_json::Value) -> Respo
     };
     let force = input["force"].as_bool().unwrap_or(false);
     model.moves.push((sha.clone(), force));
-    if let Some(files) = model.push_before_next_move.take()
+    if !model.push_before_next_move.is_empty()
+        && let files = model.push_before_next_move.remove(0)
         && model.repo.branches.contains_key(branch)
     {
         model.push(branch, &files, &[]);
