@@ -330,7 +330,7 @@ async fn answer_of(
     if config.kind == SourceKind::Github
         && let Some(object) = answer.as_object_mut()
     {
-        github_status(state, &config, object).await?;
+        github_status(state, &config, object, reveal_path).await?;
     }
     if config.kind == SourceKind::Share
         && status.state == records::SourceState::Syncing
@@ -345,12 +345,14 @@ async fn answer_of(
 /// A GitHub library's write-back part of its status answer (D187): `mode`, the queue's keys
 /// (see [`crate::source_switch::queue_status`]; `write_error` names the rule while away as
 /// protected), `token_kind` (`classic` or `fine_grained`, from the token's prefix, never the
-/// token) and `last_sent {commit, at, url}`, the last commit ShareCraft made (`url` only for
-/// github.com, an https address).
+/// token; only for those who manage the library, `manager`, and read from the secret store once
+/// per stored token) and `last_sent {commit, at, url}`, the last commit ShareCraft made (`url`
+/// only for github.com, an https address).
 async fn github_status(
     state: &AppState,
     config: &SourceConfig,
     out: &mut serde_json::Map<String, Value>,
+    manager: bool,
 ) -> Result<(), ApiError> {
     let db = state.db();
     let library = config.library;
@@ -370,14 +372,9 @@ async fn github_status(
         queue.insert("write_error".into(), json!(rule));
     }
     out.extend(queue);
-    let kind = if config.token.is_some() {
-        token_of(state, config)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|token| crate::github_switch::token_kind(&token))
-    } else {
-        None
+    let kind = match config.token {
+        Some(id) if manager => crate::github_switch::stored_token_kind(state, config, id.0).await,
+        _ => None,
     };
     out.insert("token_kind".into(), json!(kind));
     let last = db

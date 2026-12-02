@@ -8,9 +8,11 @@
 //! failed check is a plain sentence and changes nothing; the check is logged as
 //! `github.write_check`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::{DocId, NodeId};
+use uuid::Uuid;
 use records::{NewEvent, SourceConfig, SourceKind, User};
 use revisions::Content;
 use serde_json::{Value, json};
@@ -63,6 +65,34 @@ pub(crate) fn token_kind(token: &Secret) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The kind of each stored token read so far, by the id of its sealed row: a status answer opens
+/// the secret store once per token, not on every request. A replaced token has a new id.
+static TOKEN_KINDS: LazyLock<Mutex<HashMap<Uuid, Option<&'static str>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The kind of `config`'s stored token (sealed row `token_id`), see [`token_kind`]; `None` when it
+/// cannot be opened just now (asked again next time).
+pub(crate) async fn stored_token_kind(
+    state: &AppState,
+    config: &SourceConfig,
+    token_id: Uuid,
+) -> Option<&'static str> {
+    if let Some(kind) = TOKEN_KINDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&token_id)
+    {
+        return *kind;
+    }
+    let token = token_of(state, config).await.ok().flatten()?;
+    let kind = token_kind(&token);
+    TOKEN_KINDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(token_id, kind);
+    kind
 }
 
 /// The sentence for a branch rule that refuses direct commits: "The branch requires pull

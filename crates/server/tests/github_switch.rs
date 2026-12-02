@@ -338,6 +338,38 @@ async fn a_classic_token_is_named_classic() {
 }
 
 #[tokio::test]
+async fn the_token_kind_is_for_those_who_manage_the_library() {
+    let env = Env::new(Some(TOKEN)).await;
+    let vic = env.server.user("Vic Viewer").await;
+    env.server
+        .records_db()
+        .set_node_access(
+            env.admin.id,
+            env.library,
+            Principal::User(vic.id),
+            Some("viewer"),
+        )
+        .await
+        .unwrap();
+    let status_as = |user: &TestUser| {
+        let request = env
+            .server
+            .http(Some(user))
+            .get(
+                env.server
+                    .url(&format!("/api/libraries/{}/source", env.library.0)),
+            );
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response.json::<Value>().await.unwrap()
+        }
+    };
+    assert_eq!(status_as(&env.admin).await["token_kind"], "fine_grained");
+    assert_eq!(status_as(&vic).await["token_kind"], Value::Null);
+}
+
+#[tokio::test]
 async fn lfs_paths_are_marked_not_refused() {
     let env = Env::new(Some(TOKEN)).await;
     env.server
