@@ -123,8 +123,8 @@ pub use share_paths::{
 #[allow(unused_imports)]
 pub use share_writes::*;
 pub use sharepoint_queue::{
-    Away, AwayReason, EntryState, Holding, NewOp, NewVersion, OpKind, QueueEntry, Queued,
-    QueuedNodes, SharePointVersion, SourceVersion, VersionReason,
+    Away, AwayReason, EntryState, FenceMark, Holding, NewOp, NewVersion, OpKind, QueueEntry,
+    Queued, QueuedNodes, SharePointVersion, SourceVersion, VersionReason,
 };
 pub use sites::{
     AdminSite, DEFAULT_LANGUAGE, DEFAULT_TIME_ZONE, GLOBAL_NAVIGATION, NavScope, RegionalDefaults,

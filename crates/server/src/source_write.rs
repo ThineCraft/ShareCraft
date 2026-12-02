@@ -43,6 +43,7 @@ use crate::api::ApiError;
 use crate::api::content::{Created, discard};
 use crate::blobs::Held;
 use crate::checkpoint::Checkpointer;
+use crate::move_fence::Made;
 use crate::s3::{COPY_MAX, PutBody, S3Error, S3Target};
 use crate::s3_source::nameable_segment;
 use crate::s3_write::{
@@ -3430,11 +3431,11 @@ async fn across_make(
 /// quota as its bytes arrive (`507 quota_exceeded`, and the copy stops) before anything is made
 /// of it.
 ///
-/// If a step fails part way, a copy out deletes and purges what it made (best effort, see
-/// [`remove_partial`]) and answers the error; a copy into a bucket leaves what it made (its
-/// files are accepted saves) and answers `SourceCopyIncomplete` with the error's status and
-/// code and how many items it made, unless it is `whole` (a move), when what it made is taken
-/// back too ([`undo_copy`]) and the error answered.
+/// If a step fails part way, a copy out takes back what it made ([`undo_copy`]) and answers the
+/// error; a copy into a bucket leaves what it made (its files are accepted saves), unless it is
+/// `whole` (a move), when what it made is taken back too. Whatever is left (kept, or not taken
+/// back) is answered as `SourceCopyIncomplete` with the error's status and code and how many
+/// items are left.
 pub(crate) async fn copy_across(
     state: &AppState,
     actor: &User,
@@ -3510,138 +3511,210 @@ pub(crate) async fn copy_across(
     let Some(error) = failed else {
         return top.ok_or(ApiError::Unavailable);
     };
-    if whole && let (AcrossInto::Bucket(_), Some(top)) = (plan.into, top) {
-        undo_copy(state, actor, top).await;
-        return Err(error);
-    }
-    match plan.into {
-        AcrossInto::Tree { .. } => {
-            // Everything it made is below the top; a top file whose content could not be
-            // stored is the stray one.
-            if let Some(made) = top.or(stray) {
-                remove_partial(state, actor, made).await;
-            }
-            Err(error)
-        }
-        AcrossInto::Bucket(_) if count == 0 => Err(error),
-        AcrossInto::Bucket(_) => {
-            eprintln!(
-                "sharecraft-server: a copy into S3 storage stopped after {count} items: {}",
-                error.code()
-            );
-            let (status, code) = error.status_and_code();
-            Err(ApiError::SourceCopyIncomplete {
-                made: u64::try_from(count).unwrap_or(u64::MAX),
-                status,
-                code,
-            })
-        }
-    }
-}
-
-/// Removes `made`, what a copy out made before it failed, with everything in it: deleted and
-/// purged at once, so its bytes are freed and nothing the person did not delete shows in the
-/// recycle bin. Best effort: a failure is logged.
-async fn remove_partial(state: &AppState, actor: &User, made: NodeId) {
-    if let Err(e) = tree::apply(state, actor, TreeOp::Delete { id: made }).await {
-        eprintln!("sharecraft-server: a copy that failed part way was not removed: {e}");
-        return;
-    }
-    if let Err(e) = tree::purge_now(state, made).await {
-        eprintln!("sharecraft-server: a copy that failed part way was not purged: {e}");
-    }
-}
-
-/// Takes back `top`, a copy just made by a move between libraries (one that stopped part way,
-/// or whose original changed before it could be deleted), with everything in it, wherever it was
-/// made, so a retry does not find its name taken:
-///
-/// - in an ordinary place, deleted and purged ([`remove_partial`]);
-/// - in a read-and-write S3 library, under its source lock: each file's staged save withdrawn,
-///   the object of anything the bucket already has deleted (a folder's marker, a file the write
-///   worker wrote meanwhile), then deleted and purged with its tracking rows. A marker that was
-///   already in the bucket before the copy (accepted, not written) is deleted too: it held no
-///   bytes, and a listing shows the folder again if anything else is in it;
-/// - in a read-and-write SharePoint library, see [`crate::sharepoint_write::undo_copy`].
-///
-/// Best effort: a failure is logged.
-pub(crate) async fn undo_copy(state: &AppState, actor: &User, top: NodeId) {
-    let db = state.db();
-    let library = match db.source_library_of(top).await {
-        Ok(library) => library,
-        Err(e) => {
-            eprintln!("sharecraft-server: a copy to take back was not found: {e}");
-            return;
-        }
+    // Everything it made is below the top; a top file whose content could not be stored is the
+    // stray one.
+    let take_back = match plan.into {
+        AcrossInto::Tree { .. } => top.or(stray),
+        AcrossInto::Bucket(_) if whole => top,
+        AcrossInto::Bucket(_) => None,
     };
-    let kind = match library {
-        Some(library) => match db.source_of(library).await {
-            Ok(found) => found.map(|(config, _)| (library, config.kind)),
+    let left = match take_back {
+        Some(made) => match Made::record(state, made).await {
+            Ok(made) => undo_copy(state, actor, &made).await,
             Err(e) => {
-                eprintln!("sharecraft-server: a copy to take back was not found: {e}");
-                return;
+                eprintln!(
+                    "sharecraft-server: a copy that failed part way was not read to be taken back: {}",
+                    e.code()
+                );
+                count.max(1)
             }
         },
-        None => None,
+        None => count,
     };
-    match kind {
-        Some((library, SourceKind::S3)) => undo_bucket_copy(state, actor, library, top).await,
-        Some((_, kind)) if QueueKind::of(kind).is_some() => {
-            crate::sharepoint_write::undo_copy(state, actor, top).await;
-        }
-        _ => remove_partial(state, actor, top).await,
+    if left == 0 {
+        return Err(error);
     }
+    eprintln!(
+        "sharecraft-server: a copy between libraries stopped and left {left} items: {}",
+        error.code()
+    );
+    let (status, code) = error.status_and_code();
+    Err(ApiError::SourceCopyIncomplete {
+        made: u64::try_from(left).unwrap_or(u64::MAX),
+        status,
+        code,
+    })
 }
 
-/// [`undo_copy`] in the read-and-write S3 library `library`.
-async fn undo_bucket_copy(state: &AppState, actor: &User, library: NodeId, top: NodeId) {
+/// Takes back what a copy (or a move) made for `actor`, recorded as it was made in `made`,
+/// wherever it was made, so a retry does not find its name taken. Only what is still exactly as
+/// it was made goes (its place, name, content, waiting save and tags, and not open in a room),
+/// with nothing changed or added below it: an edit made to the copy meanwhile is never lost,
+/// and what holds one stays, with every folder above it. What goes is removed by
+/// [`tree::take_back_made`], as the server (no permission of `actor` is needed; the copy needed
+/// only `add`), which purges its waiting saves and tracking rows with it. Besides:
+///
+/// - in a read-and-write queued library (SharePoint, file share, GitHub; under its source
+///   lock), the queued creates of the folders that go are withdrawn first. A create the queue
+///   worker already sent changed the item's store id, so that item stays;
+/// - in a read-and-write S3 library (under its source lock), the marker of each folder that went
+///   is deleted from the bucket. A marker that was already in the bucket before the copy
+///   (accepted, not written) is deleted too: it held no bytes, and a listing shows the folder
+///   again if anything else is in it. A file the write worker already wrote changed, so it
+///   stays.
+///
+/// Answers how many items are left (changed, or not removed: each failure is logged); `0` when
+/// all of it went.
+pub(crate) async fn undo_copy(state: &AppState, actor: &User, made: &Made) -> usize {
     let db = state.db();
-    let lock = match lock_source(db, library).await {
-        Ok(lock) => Some(lock),
+    let store = match db.source_library_of(made.top).await {
+        Ok(Some(library)) => match db.source_of(library).await {
+            Ok(found) => found.map(|(config, _)| (library, config.kind)),
+            Err(e) => {
+                eprintln!("sharecraft-server: a copy to take back was not read: {e}");
+                return made.count();
+            }
+        },
+        Ok(None) => None,
         Err(e) => {
-            eprintln!(
-                "sharecraft-server: a copy is taken back without its library's lock: {}",
-                e.code()
-            );
-            None
+            eprintln!("sharecraft-server: a copy to take back was not read: {e}");
+            return made.count();
         }
     };
-    let mut nodes = vec![top];
-    let mut at = 0;
-    while let Some(&node) = nodes.get(at) {
-        at += 1;
-        match db.live_children(node).await {
-            Ok(children) => nodes.extend(children.into_iter().map(|child| child.id)),
-            Err(e) => eprintln!("sharecraft-server: part of a copy to take back was not read: {e}"),
-        }
-    }
-    let target = bucket(state, library).await.ok();
-    for node in &nodes {
-        match db.pending_write(*node).await {
-            Ok(Some(pending)) => {
-                if let Err(e) = db.drop_write(*node, &pending.blob.sha256).await {
-                    eprintln!("sharecraft-server: a copied file's save was not withdrawn: {e}");
+    let lock = match store {
+        Some((library, kind)) if kind == SourceKind::S3 || QueueKind::of(kind).is_some() => {
+            match lock_source(db, library).await {
+                Ok(lock) => Some(lock),
+                Err(e) => {
+                    eprintln!(
+                        "sharecraft-server: a copy is taken back without its library's lock: {}",
+                        e.code()
+                    );
+                    None
                 }
             }
-            Ok(None) => {}
-            Err(e) => eprintln!("sharecraft-server: a copied file's save was not read: {e}"),
         }
-        let Ok(Some(row)) = db.source_item_of(*node).await else {
-            continue;
-        };
-        let Some(target) = &target else { continue };
-        let key = match row.repository_path.strip_suffix('/') {
-            Some(folder) => object_key(target, folder).map(|key| format!("{key}/")),
-            None => object_key(target, &row.repository_path),
-        };
-        if let Some(key) = key
-            && let Err(e) = state.s3().delete(target, &key).await
-        {
-            eprintln!("sharecraft-server: an object a copy made was not deleted: {e}");
+        _ => None,
+    };
+    let now = match made.now(state).await {
+        Ok(now) => now,
+        Err(e) => {
+            eprintln!(
+                "sharecraft-server: a copy to take back was not read: {}",
+                e.code()
+            );
+            return made.count();
+        }
+    };
+    // What may go: unchanged, with everything live below it able to go too.
+    let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for (mark, _) in &now {
+        if let Some(parent) = mark.parent {
+            children.entry(parent).or_default().push(mark.node);
         }
     }
-    remove_partial(state, actor, top).await;
+    let mut going: HashSet<NodeId> = HashSet::new();
+    for (mark, same) in now.iter().rev() {
+        let below_go = children
+            .get(&mark.node)
+            .is_none_or(|kids| kids.iter().all(|kid| going.contains(kid)));
+        if *same && below_go {
+            going.insert(mark.node);
+        }
+    }
+    let going_ids: Vec<NodeId> = now
+        .iter()
+        .map(|(mark, _)| mark.node)
+        .filter(|node| going.contains(node))
+        .collect();
+    // A bucket folder's marker, read before its tracking row is purged.
+    let mut markers = Vec::new();
+    match store {
+        Some((library, kind)) if QueueKind::of(kind).is_some() => {
+            match db.write_queue(library).await {
+                Ok(queue) => {
+                    let creates: Vec<i64> = queue
+                        .iter()
+                        .filter(|entry| {
+                            going.contains(&entry.node)
+                                && matches!(
+                                    entry.what,
+                                    records::Queued::Op {
+                                        kind: records::OpKind::Folder,
+                                        ..
+                                    }
+                                )
+                        })
+                        .map(|entry| entry.seq)
+                        .collect();
+                    if let Err(e) = db.drop_entries(&creates).await {
+                        eprintln!(
+                            "sharecraft-server: the creates of a copy taken back stay queued: {e}"
+                        );
+                    }
+                }
+                Err(e) => eprintln!("sharecraft-server: a copy's queue was not read: {e}"),
+            }
+        }
+        Some((_, SourceKind::S3)) => {
+            for (mark, _) in &now {
+                if !going.contains(&mark.node) || mark.kind != NodeKind::Folder {
+                    continue;
+                }
+                if let Ok(Some(row)) = db.source_item_of(mark.node).await {
+                    markers.push((mark.node, row.repository_path));
+                }
+            }
+        }
+        _ => {}
+    }
+    let removed = if going_ids.is_empty() {
+        Vec::new()
+    } else {
+        match tree::take_back_made(state, actor, &going_ids).await {
+            Ok(removed) => removed,
+            Err(e) => {
+                eprintln!("sharecraft-server: a copy could not be taken back: {e}");
+                Vec::new()
+            }
+        }
+    };
+    let removed: HashSet<NodeId> = removed.into_iter().collect();
+    for node in &removed {
+        if let Err(e) = db.forget_purged_item(*node).await {
+            eprintln!("sharecraft-server: the tracking of a copy taken back stays: {e}");
+        }
+    }
+    if let Some((library, SourceKind::S3)) = store
+        && !markers.is_empty()
+    {
+        match bucket(state, library).await {
+            Ok(target) => {
+                for (node, path) in &markers {
+                    if !removed.contains(node) {
+                        continue;
+                    }
+                    let key = object_key(&target, path.trim_end_matches('/'))
+                        .map(|key| format!("{key}/"));
+                    if let Some(key) = key
+                        && let Err(e) = state.s3().delete(&target, &key).await
+                    {
+                        eprintln!("sharecraft-server: a folder marker a copy made stays: {e}");
+                    }
+                }
+            }
+            Err(e) => eprintln!(
+                "sharecraft-server: the folder markers of a copy taken back stay: {}",
+                e.code()
+            ),
+        }
+    }
     drop(lock);
+    let left = now.len().saturating_sub(removed.len());
+    if left > 0 {
+        eprintln!("sharecraft-server: {left} items of a copy are kept where it was made");
+    }
+    left
 }
 
 /// Everything about deleting `node` inside its read-and-write S3 library that is judged before
@@ -3761,10 +3834,19 @@ pub(crate) async fn delete_to_holding(
     if let Err(e) = crate::api::nodes::delete_one(state, actor, node).await {
         return Err(undo.run(state, e).await);
     }
-    // A save staged after the look above and before the tree's delete took its node.
-    if !matches!(saving_below(db, &plan).await, Ok(false)) {
+    // A save staged after the look above and before the tree's delete took its node; for a
+    // move, anything else that changed since its copy (judged under the rows a save locks).
+    let refused = match saving_below(db, &plan).await {
+        Ok(false) => match fence {
+            Some(fence) => fence.holds_after_delete(state, false).await.err(),
+            None => None,
+        },
+        Ok(true) => Some(ApiError::SourceItemSaving),
+        Err(e) => Some(e),
+    };
+    if let Some(refused) = refused {
         match tree::apply(state, actor, TreeOp::Restore { id: node }).await {
-            Ok(_) => return Err(undo.run(state, ApiError::SourceItemSaving).await),
+            Ok(_) => return Err(undo.run(state, refused).await),
             Err(e) => eprintln!(
                 "sharecraft-server: a delete with a save staged meanwhile could not be taken \
                  back ({e}); the save stays with the deleted item"

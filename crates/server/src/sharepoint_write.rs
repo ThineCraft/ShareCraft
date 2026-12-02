@@ -31,6 +31,7 @@ use crate::AppState;
 use crate::api::ApiError;
 use crate::api::content::Created;
 use crate::blobs::Held;
+use crate::move_fence::Made;
 use crate::source_write::{
     Place, Restored, Restructured, StageRequest, Store, checked_name, create_staged, folders_off,
     lock_source, numbered_name, stage, writable_place,
@@ -173,14 +174,15 @@ async fn live_subtree(db: &Db, node: &Node) -> Result<Vec<Node>, ApiError> {
     Ok(out)
 }
 
-/// Removes `made`, made by a change that could not be queued: deleted and purged at once.
+/// Removes `made`, made for `actor` by a change that could not be queued: purged at once, as
+/// the server (see [`tree::take_back_made`]; `actor` needed only `add` to make it).
 async fn take_back(state: &AppState, actor: &User, made: NodeId) {
-    if let Err(e) = tree::apply(state, actor, TreeOp::Delete { id: made }).await {
-        eprintln!("sharecraft-server: an item that could not be queued was not removed: {e}");
-        return;
-    }
-    if let Err(e) = tree::purge_now(state, made).await {
-        eprintln!("sharecraft-server: an item that could not be queued was not purged: {e}");
+    match tree::take_back_made(state, actor, &[made]).await {
+        Ok(removed) if removed.contains(&made) => {}
+        Ok(_) => eprintln!("sharecraft-server: an item that could not be queued was not removed"),
+        Err(e) => {
+            eprintln!("sharecraft-server: an item that could not be queued was not removed: {e}");
+        }
     }
 }
 
@@ -745,6 +747,7 @@ pub(crate) async fn delete(
     let lock = lock_source(db, library).await?;
     if let Some(fence) = fence {
         fence.check(state).await?;
+        crate::move_fence::pause_in_delete_for_tests(node).await;
     }
     let members = live_subtree(db, &item).await?;
     let rows: HashMap<NodeId, SourceItem> = db
@@ -811,8 +814,21 @@ pub(crate) async fn delete(
         });
     }
     crate::api::nodes::delete_one(state, actor, node).await?;
-    if let Err(e) = db.replace_queued(&withdrawn, &deletes).await {
-        eprintln!("sharecraft-server: a SharePoint delete could not be queued: {e}");
+    // From here no save of the deleted items is staged; one made since the marks were taken is
+    // seen by the fence, in the transaction that would withdraw it.
+    let marks = fence.map(crate::move_fence::MoveFence::records);
+    let replaced = match db
+        .replace_queued(&withdrawn, &deletes, marks.as_deref())
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ApiError::MoveItemChanged),
+        Err(e) => {
+            eprintln!("sharecraft-server: a SharePoint delete could not be queued: {e}");
+            Err(e.into())
+        }
+    };
+    if let Err(e) = replaced {
         // Nothing was withdrawn or queued: the item comes back, as SharePoint still has it.
         if let Err(undo) = tree::apply(state, actor, TreeOp::Restore { id: node }).await {
             eprintln!(
@@ -822,7 +838,7 @@ pub(crate) async fn delete(
             state.sources().wake(library);
         }
         crate::api::recheck_below(state, node).await;
-        return Err(e.into());
+        return Err(e);
     }
     for (member, blob) in &kept {
         let version = NewVersion {
@@ -1367,35 +1383,33 @@ pub(crate) async fn copy_into(
         match new {
             Ok(new) => made.push(new),
             Err(e) => {
-                // Everything made is inside the top: it goes, with what was queued for it.
-                if let Some(top) = made.first().copied().flatten() {
-                    undo_copy(state, actor, top).await;
+                // Everything made is inside the top: what is still as it was made goes, as the
+                // server (see `crate::source_write::undo_copy`); what is left is answered.
+                let Some(top) = made.first().copied().flatten() else {
+                    return Err(e);
+                };
+                let count = made.iter().flatten().count();
+                let left = match Made::record(state, top).await {
+                    Ok(made) => crate::source_write::undo_copy(state, actor, &made).await,
+                    Err(read) => {
+                        eprintln!(
+                            "sharecraft-server: a SharePoint copy that stopped was not read to be taken back: {}",
+                            read.code()
+                        );
+                        count.max(1)
+                    }
+                };
+                if left == 0 {
+                    return Err(e);
                 }
-                return Err(e);
+                let (status, code) = e.status_and_code();
+                return Err(ApiError::SourceCopyIncomplete {
+                    made: u64::try_from(left).unwrap_or(u64::MAX),
+                    status,
+                    code,
+                });
             }
         }
     }
     made.first().copied().flatten().ok_or(ApiError::Unavailable)
-}
-
-/// Takes back `top`, a copy just made in a read-and-write SharePoint library (one that stopped
-/// part way, or a move whose original could not be deleted), with everything in it: deleted as
-/// [`delete`] deletes an item, so whatever was queued for it is withdrawn (its folder creates
-/// and its new files' bytes), then purged at once, so its name is free again and nothing of it
-/// shows in the bin.
-///
-/// SharePoint cannot be asked to forget a create the queue worker already sent; for anything it
-/// sent meanwhile a delete is queued instead (as [`delete`] queues one), and the purge keeps
-/// that item's tracking row until the delete is sent. Best effort: a failure is logged.
-pub(crate) async fn undo_copy(state: &AppState, actor: &User, top: NodeId) {
-    if let Err(e) = delete(state, actor, top, None).await {
-        eprintln!(
-            "sharecraft-server: a SharePoint copy could not be taken back: {}",
-            e.code()
-        );
-        return;
-    }
-    if let Err(e) = tree::purge_now(state, top).await {
-        eprintln!("sharecraft-server: a SharePoint copy taken back was not purged: {e}");
-    }
 }

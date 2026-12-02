@@ -95,6 +95,11 @@ const MOVE_ITEM_BUSY: &str = "This is open for editing, or has changes still bei
 const MOVE_ITEM_CHANGED: &str =
     "This changed while it was being moved, so it was left where it was. Try again.";
 
+/// The `message` of `409 move_copy_kept`.
+const MOVE_COPY_KEPT: &str = "This could not be moved, and its copy was changed where it went \
+     (or could not all be removed), so both are kept: the original where it was, and the copy \
+     where it was going.";
+
 /// The `message` of `409 source_too_large_to_move`.
 const SOURCE_TOO_LARGE_TO_MOVE: &str = "Files over 5 GiB in S3 storage cannot be renamed, moved, copied or deleted from ShareCraft yet.";
 
@@ -610,6 +615,10 @@ pub(crate) enum ApiError {
     /// 409 `move_item_changed`: what was moved between libraries changed between its copy and
     /// the delete of the original; the copy was taken back and the original kept.
     MoveItemChanged,
+    /// 409 `move_copy_kept`: a move between libraries did not delete the original (for the
+    /// `reason` code given), and its copy could not all be taken back (part of it was changed
+    /// where it went, or the clean-up failed): both are kept.
+    MoveCopyKept(&'static str),
     // GitHub track: its variants go below.
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
@@ -904,6 +913,7 @@ impl ApiError {
             // File-share track: its variants go below.
             ApiError::MoveItemBusy => (StatusCode::CONFLICT, "move_item_busy"),
             ApiError::MoveItemChanged => (StatusCode::CONFLICT, "move_item_changed"),
+            ApiError::MoveCopyKept(_) => (StatusCode::CONFLICT, "move_copy_kept"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
@@ -1324,6 +1334,9 @@ impl IntoResponse for ApiError {
             // File-share track: its variants go below.
             ApiError::MoveItemBusy => json!({ "error": code, "message": MOVE_ITEM_BUSY }),
             ApiError::MoveItemChanged => json!({ "error": code, "message": MOVE_ITEM_CHANGED }),
+            ApiError::MoveCopyKept(reason) => {
+                json!({ "error": code, "reason": reason, "message": MOVE_COPY_KEPT })
+            }
             ApiError::SourceTooLargeToMove => {
                 json!({ "error": code, "message": SOURCE_TOO_LARGE_TO_MOVE })
             }
