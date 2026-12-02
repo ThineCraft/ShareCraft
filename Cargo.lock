@@ -4180,14 +4180,19 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.23.1",
  "brotli",
  "dotenvy",
  "flate2",
+ "futures-util",
+ "gix",
  "protocol",
  "rcgen",
  "serde_json",
  "sha2 0.11.1",
+ "tar",
+ "time",
  "tokio",
  "tokio-rustls",
  "toml",
