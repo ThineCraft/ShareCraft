@@ -968,7 +968,9 @@ impl StorageSource for ShareSource {
         status: &SourceStatus,
         _dirty: bool,
     ) -> Result<Look<Self::Seen>, SyncError> {
-        if status.last_synced_at.is_some() {
+        // A listing that found nothing to change records only that it looked.
+        let listed_before = status.last_synced_at.is_some() || status.last_checked_at.is_some();
+        if listed_before {
             // A library still waiting to become read and write (one whose first settling was
             // cut off by a restart) settles with the size its last listing counted.
             crate::share_switch::settle(state, config.library).await;
@@ -1065,7 +1067,7 @@ impl StorageSource for ShareSource {
                 .sort_by(|left, right| left.path.cmp(&right.path));
         }
 
-        if status.last_synced_at.is_none() {
+        if !listed_before {
             crate::share_switch::settle_after_first_listing(state, config.library).await;
         }
 

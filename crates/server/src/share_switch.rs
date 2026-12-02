@@ -148,8 +148,9 @@ pub(crate) async fn settle_after_first_listing(state: &AppState, library: NodeId
         while started.elapsed() < FIRST_LISTING_WAIT {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             match state.db().source_of(library).await {
+                // A listing that found nothing to change records only that it looked.
                 Ok(Some((_, status)))
-                    if status.last_synced_at.is_some()
+                    if (status.last_synced_at.is_some() || status.last_checked_at.is_some())
                         && status.state != records::SourceState::Syncing =>
                 {
                     break;

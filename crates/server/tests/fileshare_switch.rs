@@ -330,7 +330,6 @@ async fn an_admin_switch_runs_the_checks() {
 }
 
 #[tokio::test]
-#[ignore = "needs the queue (Task 4)"]
 async fn switching_back_is_refused_while_changes_wait() {
     let env = Env::new().await;
     let library = env.connect(json!({"name": "Shared", "path": ROOT})).await;
