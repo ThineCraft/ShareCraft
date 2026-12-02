@@ -189,9 +189,11 @@ fn a_file_held_open_without_delete_sharing_is_locked() {
 fn set_hidden_marks_the_folder() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    OsFs.create_dir(root, &root.join(".sharecraft-bin")).unwrap();
+    OsFs.create_dir(root, &root.join(".sharecraft-bin"))
+        .unwrap();
 
-    OsFs.set_hidden(root, &root.join(".sharecraft-bin")).unwrap();
+    OsFs.set_hidden(root, &root.join(".sharecraft-bin"))
+        .unwrap();
 
     #[cfg(windows)]
     {
@@ -218,7 +220,9 @@ fn removes_a_file_and_an_empty_folder() {
 
     assert!(!root.join("empty").exists());
     assert!(!root.join("full").join("one.txt").exists());
-    let gone = OsFs.remove_file(root, &root.join("nothing.txt")).unwrap_err();
+    let gone = OsFs
+        .remove_file(root, &root.join("nothing.txt"))
+        .unwrap_err();
     assert_eq!(fault_of(&gone), ShareFault::Gone);
 }
 
@@ -233,7 +237,9 @@ fn fake() -> (FakeShare, std::path::PathBuf) {
 }
 
 fn at(root: &Path, relative: &str) -> std::path::PathBuf {
-    relative.split('/').fold(root.to_path_buf(), |path, name| path.join(name))
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |path, name| path.join(name))
 }
 
 #[test]
@@ -242,7 +248,12 @@ fn the_fake_records_calls_in_order() {
 
     ShareFs::create_dir(&share, &root, &at(&root, ".sharecraft-bin")).unwrap();
     ShareFs::set_hidden(&share, &root, &at(&root, ".sharecraft-bin")).unwrap();
-    write_new(&share, &root, &at(&root, "docs/.sharecraft-tmp-1"), b"new a");
+    write_new(
+        &share,
+        &root,
+        &at(&root, "docs/.sharecraft-tmp-1"),
+        b"new a",
+    );
     ShareFs::replace(
         &share,
         &root,
@@ -288,11 +299,15 @@ fn a_locked_file_is_not_replaced_renamed_or_removed() {
         &at(&root, "docs/backup.txt"),
     )
     .unwrap_err();
-    let renamed =
-        ShareFs::rename(&share, &root, &at(&root, "docs/a.txt"), &at(&root, "docs/b.txt"))
-            .unwrap_err();
-    let folder = ShareFs::rename(&share, &root, &at(&root, "docs"), &at(&root, "papers"))
-        .unwrap_err();
+    let renamed = ShareFs::rename(
+        &share,
+        &root,
+        &at(&root, "docs/a.txt"),
+        &at(&root, "docs/b.txt"),
+    )
+    .unwrap_err();
+    let folder =
+        ShareFs::rename(&share, &root, &at(&root, "docs"), &at(&root, "papers")).unwrap_err();
     let removed = ShareFs::remove_file(&share, &root, &at(&root, "docs/a.txt")).unwrap_err();
 
     for error in [&replaced, &renamed, &folder, &removed] {
@@ -361,8 +376,13 @@ fn someone_takes_the_name_first() {
     let (share, root) = fake();
     share.take_name_before_rename("docs/b.txt");
 
-    let error = ShareFs::rename(&share, &root, &at(&root, "docs/a.txt"), &at(&root, "docs/b.txt"))
-        .unwrap_err();
+    let error = ShareFs::rename(
+        &share,
+        &root,
+        &at(&root, "docs/a.txt"),
+        &at(&root, "docs/b.txt"),
+    )
+    .unwrap_err();
 
     assert_eq!(fault_of(&error), ShareFault::NameTaken);
     assert_eq!(share.bytes("docs/a.txt").unwrap(), b"a");
@@ -374,11 +394,22 @@ fn a_rename_refuses_a_name_that_differs_only_in_case() {
     let (share, root) = fake();
     share.put("docs/B.txt", b"b");
 
-    let error = ShareFs::rename(&share, &root, &at(&root, "docs/a.txt"), &at(&root, "docs/b.txt"))
-        .unwrap_err();
+    let error = ShareFs::rename(
+        &share,
+        &root,
+        &at(&root, "docs/a.txt"),
+        &at(&root, "docs/b.txt"),
+    )
+    .unwrap_err();
     assert_eq!(fault_of(&error), ShareFault::NameTaken);
 
-    ShareFs::rename(&share, &root, &at(&root, "docs/a.txt"), &at(&root, "docs/A.txt")).unwrap();
+    ShareFs::rename(
+        &share,
+        &root,
+        &at(&root, "docs/a.txt"),
+        &at(&root, "docs/A.txt"),
+    )
+    .unwrap();
     assert!(share.exists("docs/A.txt"));
 }
 

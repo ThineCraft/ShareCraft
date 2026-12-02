@@ -107,9 +107,7 @@ async fn a_new_file_is_reserved_then_replaced() {
     let kinds: Vec<FakeCall> = share
         .calls()
         .into_iter()
-        .filter(|call| {
-            matches!(call, FakeCall::CreateNew(_) | FakeCall::Replace { .. })
-        })
+        .filter(|call| matches!(call, FakeCall::CreateNew(_) | FakeCall::Replace { .. }))
         .collect();
     assert_eq!(kinds.len(), 3);
     assert!(matches!(&kinds[0], FakeCall::CreateNew(p) if p.starts_with("docs/.sharecraft-tmp-")));
@@ -247,7 +245,10 @@ async fn a_changed_target_is_kept_as_covered() {
     let covered = written.covered.unwrap();
     assert_eq!(
         covered,
-        format!(".sharecraft-bin/covered/2026-12-02/{}/a.txt", entry.simple())
+        format!(
+            ".sharecraft-bin/covered/2026-12-02/{}/a.txt",
+            entry.simple()
+        )
     );
     assert_eq!(share.bytes(&covered).unwrap(), b"someone's edit");
     assert_eq!(share.bytes("docs/a.txt").unwrap(), b"new a");
@@ -496,7 +497,11 @@ async fn sweep_temps_removes_only_old_ours() {
     share.put_at(".sharecraft-write-check-old.tmp", b"x", 5);
     share.put_at("docs/.sharecraft-tmp-new", b"x", now);
     share.put_at("docs/someone's.tmp", b"x", 5);
-    share.put_at(".sharecraft-bin/covered/2026-12-01/e/.sharecraft-tmp-held", b"x", 5);
+    share.put_at(
+        ".sharecraft-bin/covered/2026-12-01/e/.sharecraft-tmp-held",
+        b"x",
+        5,
+    );
     let c = conn(&share);
 
     let removed = sweep_temps(&c, Duration::from_secs(30 * 60)).await;
@@ -514,9 +519,15 @@ async fn sweep_holding_spares_what_is_kept() {
     let share = share();
     share.put(".sharecraft-bin/deleted/2020-01-01/e1/old.txt", b"old");
     share.put(".sharecraft-bin/deleted/2020-01-01/e2/kept.txt", b"kept");
-    share.put(".sharecraft-bin/covered/2020-01-01/e3/covered.txt", b"covered");
+    share.put(
+        ".sharecraft-bin/covered/2020-01-01/e3/covered.txt",
+        b"covered",
+    );
     let recent = time::OffsetDateTime::now_utc().date();
-    share.put(&format!(".sharecraft-bin/deleted/{recent}/e4/recent.txt"), b"recent");
+    share.put(
+        &format!(".sharecraft-bin/deleted/{recent}/e4/recent.txt"),
+        b"recent",
+    );
     share.put("2020-01-01/e5/outside.txt", b"outside");
     let c = conn(&share);
     let keep: HashSet<String> =

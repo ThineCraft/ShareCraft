@@ -334,7 +334,54 @@ async fn answer_of(
     {
         object.insert("listing_now".to_owned(), json!({ "files_so_far": files }));
     }
+    if config.kind == SourceKind::Share
+        && let Some(object) = answer.as_object_mut()
+    {
+        let mode = crate::share_switch::mode_status(state, library).await;
+        // The kept reason never names the account (D155): it is the same for everyone.
+        if let Some(mode) = mode.as_object() {
+            object.extend(mode.clone());
+        }
+        let queue = crate::source_switch::queue_status(state.db(), library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        object.extend(queue);
+    }
     Ok(answer)
+}
+
+/// A share library's switch (D154): to read and write for administrators, after the checks;
+/// back to read-only for its owners. Asking for the mode it has changes nothing.
+async fn change_share_mode(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    current: SourceMode,
+    mode: &str,
+) -> Result<(), ApiError> {
+    let wanted = match mode {
+        "read_only" => SourceMode::ReadOnly,
+        "read_write" => SourceMode::ReadWrite,
+        _ => return Err(ApiError::InvalidRequest),
+    };
+    if wanted == SourceMode::ReadWrite && !actor.is_admin {
+        return Err(ApiError::ReadWriteAdminOnly);
+    }
+    if wanted == current {
+        return Ok(());
+    }
+    let (state, actor) = (state.clone(), actor.clone());
+    to_completion(async move {
+        match wanted {
+            SourceMode::ReadWrite => {
+                crate::share_switch::to_read_write(&state, &actor, library).await
+            }
+            SourceMode::ReadOnly => {
+                crate::share_switch::to_read_only(&state, &actor, library).await
+            }
+        }
+    })
+    .await
 }
 
 /// Records `kind` about `library`, done by `actor`.
@@ -641,9 +688,8 @@ pub(crate) async fn connect_share(
         Some("image") => LibraryKind::Image,
         Some(_) => return Err(ApiError::InvalidRequest),
     };
-    if body.mode.as_deref().is_some_and(|mode| mode != "read_only") {
-        return Err(ApiError::InvalidRequest);
-    }
+    // Read and write unless asked otherwise, once the first listing's checks pass (D154).
+    let read_write = crate::share_switch::wants_read_write(body.mode.as_deref())?;
     let name = records::validate_node_name(&body.name)
         .map_err(ApiError::from)?
         .to_owned();
@@ -858,6 +904,9 @@ pub(crate) async fn connect_share(
             {
                 purge_new_library(&state, &actor, library).await;
                 return Err(error.into());
+            }
+            if read_write && let Err(e) = state.db().ask_read_write(library).await {
+                eprintln!("sharecraft-server: cannot ask for read and write: {e}");
             }
             abandon_uploads_into(&state, library).await;
             emit(
@@ -1631,6 +1680,12 @@ pub(crate) async fn change(
     if config.kind == SourceKind::SharePoint {
         let origin = origin(&state, &headers)?;
         return change_sharepoint(state, actor, library, &origin, body, &config).await;
+    }
+    let mut body = body;
+    if config.kind == SourceKind::Share
+        && let Some(mode) = body.mode.take()
+    {
+        change_share_mode(&state, &actor, library, config.mode, &mode).await?;
     }
     if body.access_key_id.is_some()
         || body.secret_access_key.is_some()

@@ -152,7 +152,10 @@ fn now_ns() -> i64 {
 ///
 /// # Errors
 /// What the share refused; the temporary file is gone whenever this answers an error.
-#[expect(clippy::too_many_arguments, reason = "the steps of D156 need each of them")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the steps of D156 need each of them"
+)]
 pub async fn write_content(
     c: &ShareConn,
     path: &str,
@@ -185,7 +188,10 @@ fn write_blocking(
 ) -> Result<Written, ShareFault> {
     let folder = parent_of(path);
     let name = last_name(path);
-    let temp = join(folder, &format!(".sharecraft-tmp-{}", Uuid::new_v4().simple()));
+    let temp = join(
+        folder,
+        &format!(".sharecraft-tmp-{}", Uuid::new_v4().simple()),
+    );
     if let Err(fault) = copy_to_temp(c, &temp, held, sha256, size) {
         let _ = c.fs.remove_file(&c.root, &c.at(&temp));
         return Err(fault);
@@ -204,8 +210,7 @@ fn copy_to_temp(
     sha256: &str,
     size: u64,
 ) -> Result<(), ShareFault> {
-    let mut source = std::fs::File::open(held)
-        .map_err(|_| ShareFault::Other(FAILED.to_owned()))?;
+    let mut source = std::fs::File::open(held).map_err(|_| ShareFault::Other(FAILED.to_owned()))?;
     let mut writer = c.fault(c.fs.create_new(&c.root, &c.at(temp)))?;
     c.fault(io::copy(&mut source, &mut writer))?;
     c.fault(writer.flush())?;
@@ -257,7 +262,8 @@ fn put_in_place(
             let _ = c.fs.remove_file(&c.root, &c.at(path));
         }
     })?;
-    let replaced = c.fs.replace(&c.root, &c.at(path), &c.at(temp), &c.at(&backup));
+    let replaced =
+        c.fs.replace(&c.root, &c.at(path), &c.at(temp), &c.at(&backup));
     match replaced {
         Ok(Replaced::WithBackup | Replaced::TwoRenames) => {}
         Err(e) if fault_of(&e) == ShareFault::Unsupported => {
@@ -331,18 +337,16 @@ fn matches_base(c: &ShareConn, relative: &str, base: &ShareBase) -> bool {
 pub async fn make_dir(c: &ShareConn, path: &str) -> Result<(), ShareFault> {
     let c = c.clone();
     let path = path.to_owned();
-    blocking(move || {
-        match c.fs.create_dir(&c.root, &c.at(&path)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                match c.fs.stat_own(&c.root, &c.at(&path)) {
-                    Ok(stat) if stat.kind == FsKind::Dir => Ok(()),
-                    _ => Err(ShareFault::NameTaken),
-                }
+    blocking(move || match c.fs.create_dir(&c.root, &c.at(&path)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            match c.fs.stat_own(&c.root, &c.at(&path)) {
+                Ok(stat) if stat.kind == FsKind::Dir => Ok(()),
+                _ => Err(ShareFault::NameTaken),
             }
-            Err(e) if fault_of(&e) == ShareFault::Gone => ensure_dirs(&c, &path),
-            Err(e) => Err(fault_of(&e)),
         }
+        Err(e) if fault_of(&e) == ShareFault::Gone => ensure_dirs(&c, &path),
+        Err(e) => Err(fault_of(&e)),
     })
     .await
 }
@@ -682,20 +686,20 @@ const WINDOWS_CODES: &[(i32, ShareFault)] = &[
 /// Linux codes (`errno`) and what they mean; a CIFS mount answers a sharing violation with
 /// `EBUSY` or `ETXTBSY`.
 const UNIX_CODES: &[(i32, ShareFault)] = &[
-    (13, ShareFault::Denied),     // EACCES
-    (1, ShareFault::Denied),      // EPERM
-    (30, ShareFault::Denied),     // EROFS
-    (28, ShareFault::Full),       // ENOSPC
-    (122, ShareFault::Full),      // EDQUOT
-    (17, ShareFault::NameTaken),  // EEXIST
-    (2, ShareFault::Gone),        // ENOENT
-    (5, ShareFault::Offline),     // EIO
-    (110, ShareFault::Offline),   // ETIMEDOUT
-    (112, ShareFault::Offline),   // EHOSTDOWN
-    (107, ShareFault::Offline),   // ENOTCONN
-    (16, ShareFault::Locked),     // EBUSY
-    (26, ShareFault::Locked),     // ETXTBSY
-    (36, ShareFault::BadName),    // ENAMETOOLONG
+    (13, ShareFault::Denied),      // EACCES
+    (1, ShareFault::Denied),       // EPERM
+    (30, ShareFault::Denied),      // EROFS
+    (28, ShareFault::Full),        // ENOSPC
+    (122, ShareFault::Full),       // EDQUOT
+    (17, ShareFault::NameTaken),   // EEXIST
+    (2, ShareFault::Gone),         // ENOENT
+    (5, ShareFault::Offline),      // EIO
+    (110, ShareFault::Offline),    // ETIMEDOUT
+    (112, ShareFault::Offline),    // EHOSTDOWN
+    (107, ShareFault::Offline),    // ENOTCONN
+    (16, ShareFault::Locked),      // EBUSY
+    (26, ShareFault::Locked),      // ETXTBSY
+    (36, ShareFault::BadName),     // ENAMETOOLONG
     (95, ShareFault::Unsupported), // EOPNOTSUPP
 ];
 
@@ -748,5 +752,7 @@ pub const BIN: &str = ".sharecraft-bin";
 #[must_use]
 pub fn is_ours(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower == BIN || lower.starts_with(".sharecraft-tmp-") || lower.starts_with(".sharecraft-write-check-")
+    lower == BIN
+        || lower.starts_with(".sharecraft-tmp-")
+        || lower.starts_with(".sharecraft-write-check-")
 }

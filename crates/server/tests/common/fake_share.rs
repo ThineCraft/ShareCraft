@@ -528,7 +528,9 @@ impl FakeShare {
     /// The attributes of `path`.
     #[allow(dead_code)]
     pub fn attributes(&self, path: &str) -> Option<u32> {
-        self.nodes().get(&self.path(path)).map(|node| node.attributes)
+        self.nodes()
+            .get(&self.path(path))
+            .map(|node| node.attributes)
     }
 
     fn relative(&self, path: &Path) -> String {
@@ -595,7 +597,11 @@ impl FakeShare {
         if !parent.starts_with(&root) {
             return Err(path_refused());
         }
-        if self.nodes().get(&parent).is_some_and(|n| n.kind != FsKind::Dir) {
+        if self
+            .nodes()
+            .get(&parent)
+            .is_some_and(|n| n.kind != FsKind::Dir)
+        {
             return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
         }
         Ok(parent.join(name))
@@ -1124,7 +1130,11 @@ impl ShareFs for FakeShare {
             .copied())
     }
 
-    fn create_new(&self, approved_root: &Path, path: &Path) -> io::Result<Box<dyn std::io::Write + Send>> {
+    fn create_new(
+        &self,
+        approved_root: &Path,
+        path: &Path,
+    ) -> io::Result<Box<dyn std::io::Write + Send>> {
         let path = self.contained_new(approved_root, path)?;
         self.record(FakeCall::CreateNew(self.relative(&path)));
         self.write_gate(&path)?;
@@ -1218,7 +1228,8 @@ impl ShareFs for FakeShare {
             }
         }
         self.take_if_asked(&to);
-        let case_only = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
+        let case_only =
+            from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
         if self.nodes().contains_key(&to) || (!case_only && self.exists_ignoring_case(&to)) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "taken"));
         }

@@ -120,7 +120,6 @@ pub use share_paths::{
     ShareSettings, approved_root, hidden_by_default, reserved_name, usable_here, usable_on,
     valid_root, windows_safe_name,
 };
-#[allow(unused_imports)]
 pub use share_writes::*;
 pub use sharepoint_queue::{
     Away, AwayReason, EntryState, FenceMark, Holding, NewOp, NewVersion, OpKind, QueueEntry,

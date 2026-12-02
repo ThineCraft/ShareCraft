@@ -444,7 +444,10 @@ fn os_replace(target: &Path, with: &Path, backup: &Path) -> io::Result<Replaced>
             os_rename_no_replace(with, target)?;
             Ok(Replaced::WithBackup)
         }
-        Err(e) if e.raw_os_error().is_some_and(|c| REPLACE_UNSUPPORTED.contains(&c)) => {
+        Err(e)
+            if e.raw_os_error()
+                .is_some_and(|c| REPLACE_UNSUPPORTED.contains(&c)) =>
+        {
             two_renames(target, with, backup)
         }
         Err(e) => Err(e),
@@ -965,7 +968,11 @@ impl StorageSource for ShareSource {
         status: &SourceStatus,
         _dirty: bool,
     ) -> Result<Look<Self::Seen>, SyncError> {
-        let _ = status;
+        if status.last_synced_at.is_some() {
+            // A library still waiting to become read and write (one whose first settling was
+            // cut off by a restart) settles with the size its last listing counted.
+            crate::share_switch::settle(state, config.library).await;
+        }
         let settings = state.db().share_settings().await.map_err(database_failed)?;
         let location = config.location.as_deref().ok_or_else(not_approved)?;
         let root = SharePath::parse(location).map_err(|_| not_approved())?;
@@ -1056,6 +1063,10 @@ impl StorageSource for ShareSource {
             listed
                 .entries
                 .sort_by(|left, right| left.path.cmp(&right.path));
+        }
+
+        if status.last_synced_at.is_none() {
+            crate::share_switch::settle_after_first_listing(state, config.library).await;
         }
 
         Ok(Look::Listing(Box::new(Listing {

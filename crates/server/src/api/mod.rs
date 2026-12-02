@@ -608,6 +608,9 @@ pub(crate) enum ApiError {
     /// emptied before saving them): they reach the queue only when the file opens again.
     SharePointUnsavedEdits,
     // File-share track: its variants go below.
+    /// 422 `share_not_writable`: the write check found that ShareCraft may not change the
+    /// connected folder (D155); the sentence names the account to administrators.
+    ShareNotWritable(String),
     /// 409 `move_item_busy`: a move between libraries (a copy, then a delete of the original)
     /// waits while a file in what is moved is open in a room, has live edits not yet saved, or
     /// has a save still waiting to be written: the delete would lose them.
@@ -911,6 +914,9 @@ impl ApiError {
             ApiError::SharePointFileOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SharePointUnsavedEdits => (StatusCode::CONFLICT, "sharepoint_unsaved_edits"),
             // File-share track: its variants go below.
+            ApiError::ShareNotWritable(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "share_not_writable")
+            }
             ApiError::MoveItemBusy => (StatusCode::CONFLICT, "move_item_busy"),
             ApiError::MoveItemChanged => (StatusCode::CONFLICT, "move_item_changed"),
             ApiError::MoveCopyKept(_) => (StatusCode::CONFLICT, "move_copy_kept"),
@@ -1332,6 +1338,7 @@ impl IntoResponse for ApiError {
                 json!({ "error": code, "message": SHAREPOINT_UNSAVED_EDITS })
             }
             // File-share track: its variants go below.
+            ApiError::ShareNotWritable(sentence) => json!({ "error": code, "message": sentence }),
             ApiError::MoveItemBusy => json!({ "error": code, "message": MOVE_ITEM_BUSY }),
             ApiError::MoveItemChanged => json!({ "error": code, "message": MOVE_ITEM_CHANGED }),
             ApiError::MoveCopyKept(reason) => {
