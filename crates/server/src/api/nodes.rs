@@ -358,6 +358,13 @@ async fn writable_library(db: &Db, doc: DocId) -> Result<bool, records::DbError>
     match config.kind {
         SourceKind::S3 => {}
         SourceKind::SharePoint => return Ok(true),
+        // A read-and-write file-share or GitHub library of a built track: its saves wait in the
+        // queue, as SharePoint's do.
+        kind if crate::write_queue::QueueKind::of(kind)
+            .is_some_and(crate::write_queue::QueueKind::built) =>
+        {
+            return Ok(true);
+        }
         _ => return Ok(false),
     }
     Ok(!matches!(

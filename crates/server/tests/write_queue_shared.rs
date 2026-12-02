@@ -715,14 +715,17 @@ async fn checkpoint_accepted_and_limited(kind: SourceKind, queue: QueueKind) {
     };
     let doc = staged_document(&env, library, &first).await;
 
-    let refused =
-        server::source_write::checkpoint_for_tests(&env.state, doc, second, env.admin.id).await;
-    assert!(
-        refused
-            .as_ref()
-            .is_err_and(|e| e.contains("does not take changes")),
-        "not built: {refused:?}"
-    );
+    // Until its track is built, the kind takes no changes.
+    if !queue.built() {
+        let refused =
+            server::source_write::checkpoint_for_tests(&env.state, doc, second, env.admin.id).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("does not take changes")),
+            "not built: {refused:?}"
+        );
+    }
 
     let _built = Built::on(queue);
     server::source_write::checkpoint_for_tests(&env.state, doc, second, env.admin.id)
@@ -754,7 +757,14 @@ async fn checkpoint_accepted_and_limited(kind: SourceKind, queue: QueueKind) {
         .await
         .unwrap();
     assert_eq!(upload, checkpoint);
-    assert_eq!(upload, env.state.config().max_file_bytes);
+    // The server's largest file, and for GitHub no more than its 50 MiB (D176).
+    let largest = env.state.config().max_file_bytes;
+    let expected = if queue == QueueKind::GitHub {
+        largest.min(50 * 1024 * 1024)
+    } else {
+        largest
+    };
+    assert_eq!(upload, expected);
     let at_limit = BlobRef {
         sha256: [3; 32],
         size: checkpoint,
