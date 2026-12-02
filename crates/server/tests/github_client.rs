@@ -398,6 +398,13 @@ async fn token_never_appears_in_any_error_text() {
             GithubError::TooLarge => "too large",
             GithubError::Network(_) => "network",
             GithubError::Other(_) => "other",
+            // Answers to writes only.
+            GithubError::Forbidden
+            | GithubError::NotFastForward
+            | GithubError::SecondaryLimit { .. }
+            | GithubError::Archived
+            | GithubError::Protected
+            | GithubError::Rejected(_) => "write",
         })
         .collect();
     assert_eq!(

@@ -1,4 +1,5 @@
-//! The fake GitHub's write side, checked with plain HTTP. Against the fake only.
+//! The fake GitHub's write side, checked with plain HTTP, and (from Task 2) the client's write
+//! calls against it. Against the fake only.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,6 +13,11 @@ mod common;
 use common::fake_github::{FakeGithub, FakeRule};
 use common::start_fake_github;
 use serde_json::{Value, json};
+use server::github::{
+    BranchRules, GitMode, GithubClient, GithubError, NewCommit, RepoRef, TreeChange, TreeTo,
+};
+use server::secrets::Secret;
+use time::OffsetDateTime;
 
 const TOKEN: &str = "test-token";
 
@@ -365,4 +371,250 @@ async fn secondary_limit_answers_403_with_retry_after() {
     assert_eq!(status, 403);
     assert_eq!(body["message"], "Repository was archived so is read-only.");
     assert_eq!(api.get("").await.1["archived"], true);
+}
+
+// ---- The client's write calls (Task 2) ----
+
+fn client_for(fake: &FakeGithub) -> (GithubClient, RepoRef, Secret) {
+    (
+        GithubClient::new(&fake.origin()).unwrap(),
+        RepoRef::parse("octo-org/docs").unwrap(),
+        Secret::new(TOKEN),
+    )
+}
+
+#[tokio::test]
+async fn create_blob_tree_commit_and_move() {
+    let (fake, base) = fake_with_files().await;
+    let (client, repo, token) = client_for(&fake);
+    let blob = client
+        .create_blob(&repo, &token, b"new bytes")
+        .await
+        .unwrap();
+    assert_eq!(blob, server::github::git_blob_id(b"new bytes"));
+    let notes = fake.tree_at("main", "notes").unwrap();
+    let tree = client
+        .create_tree(
+            &repo,
+            &token,
+            &base,
+            &[
+                TreeChange {
+                    path: "readme.md".into(),
+                    mode: GitMode::File,
+                    to: TreeTo::Blob(blob.clone()),
+                },
+                TreeChange {
+                    path: "small.txt".into(),
+                    mode: GitMode::File,
+                    to: TreeTo::Inline("small".into()),
+                },
+                TreeChange {
+                    path: "run.sh".into(),
+                    mode: GitMode::Executable,
+                    to: TreeTo::Inline("#!/bin/sh\n".into()),
+                },
+                TreeChange {
+                    path: "notes".into(),
+                    mode: GitMode::Folder,
+                    to: TreeTo::Remove,
+                },
+                TreeChange {
+                    path: "archive/notes".into(),
+                    mode: GitMode::Folder,
+                    to: TreeTo::Tree(notes),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let head = fake.last_commit("main");
+    let commit = client
+        .create_commit(
+            &repo,
+            &token,
+            &NewCommit {
+                message: "Update readme.md\n\nEdited-in: ShareCraft\nShareCraft-Person: Ada",
+                tree: &tree,
+                parent: &head,
+                author_name: "Ada",
+                author_email: "0123abcd@users.sharecraft.invalid",
+            },
+        )
+        .await
+        .unwrap();
+    // Nothing on the branch until it moves.
+    assert_eq!(fake.last_commit("main"), head);
+    client
+        .move_branch(&repo, &token, "main", &commit)
+        .await
+        .unwrap();
+    assert_eq!(fake.last_commit("main"), commit);
+    let top = &fake.commits_on("main")[0];
+    assert_eq!(top.author_name, "Ada");
+    assert_eq!(top.author_email, "0123abcd@users.sharecraft.invalid");
+    assert_eq!(top.parent.as_deref(), Some(head.as_str()));
+    assert_eq!(
+        top.paths,
+        [
+            "archive/notes/a.md",
+            "archive/notes/deep/b.md",
+            "readme.md",
+            "run.sh",
+            "small.txt"
+        ]
+    );
+    assert_eq!(fake.file_at("main", "readme.md").unwrap(), b"new bytes");
+    assert_eq!(fake.mode_at("main", "run.sh").as_deref(), Some("100755"));
+}
+
+#[tokio::test]
+async fn move_branch_never_forces() {
+    let (fake, base) = fake_with_files().await;
+    let (client, repo, token) = client_for(&fake);
+    let old = fake.last_commit("main");
+    fake.push("main", &[("theirs.md", b"theirs".to_vec())]);
+    let commit = client
+        .create_commit(
+            &repo,
+            &token,
+            &NewCommit {
+                message: "Mine",
+                tree: &base,
+                parent: &old,
+                author_name: "Ada",
+                author_email: "0123abcd@users.sharecraft.invalid",
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client.move_branch(&repo, &token, "main", &commit).await,
+        Err(GithubError::NotFastForward)
+    );
+    assert!(fake.moves().iter().all(|(_, force)| !force));
+    let body = fake.last_headers();
+    assert!(body.contains_key("authorization"));
+}
+
+#[tokio::test]
+async fn write_errors_map() {
+    let (fake, _) = fake_with_files().await;
+    let (client, repo, token) = client_for(&fake);
+    fake.refuse_write_next(401);
+    assert_eq!(
+        client.create_blob(&repo, &token, b"x").await,
+        Err(GithubError::Unauthorized)
+    );
+    fake.refuse_write_next(403);
+    assert_eq!(
+        client.create_blob(&repo, &token, b"x").await,
+        Err(GithubError::Forbidden)
+    );
+    fake.refuse_write_next(422);
+    assert_eq!(
+        client.create_blob(&repo, &token, b"x").await,
+        Err(GithubError::Rejected(server::github::REJECTED))
+    );
+    fake.secondary_limit_next(30);
+    let before = OffsetDateTime::now_utc();
+    match client.create_blob(&repo, &token, b"x").await {
+        Err(GithubError::SecondaryLimit { retry_at }) => {
+            assert!(retry_at >= before + time::Duration::seconds(29));
+            assert!(retry_at <= OffsetDateTime::now_utc() + time::Duration::seconds(31));
+        }
+        other => panic!("{other:?}"),
+    }
+    fake.protect("main", FakeRule::PullRequests);
+    let head = fake.last_commit("main");
+    assert_eq!(
+        client.move_branch(&repo, &token, "main", &head).await,
+        Err(GithubError::Protected)
+    );
+    fake.archive();
+    assert_eq!(
+        client.create_blob(&repo, &token, b"x").await,
+        Err(GithubError::Archived)
+    );
+    assert_eq!(
+        client.move_branch(&repo, &token, "gone", &head).await,
+        Err(GithubError::Archived)
+    );
+}
+
+#[tokio::test]
+async fn no_token_in_any_error() {
+    let (fake, _) = fake_with_files().await;
+    let (client, repo, token) = client_for(&fake);
+    let mut errors = Vec::new();
+    for status in [401, 403, 422, 500] {
+        fake.refuse_write_next(status);
+        errors.push(client.create_blob(&repo, &token, b"x").await.unwrap_err());
+    }
+    fake.fail_next(502);
+    errors.push(client.create_blob(&repo, &token, b"x").await.unwrap_err());
+    fake.secondary_limit_next(5);
+    errors.push(client.create_blob(&repo, &token, b"x").await.unwrap_err());
+    errors.push(
+        client
+            .move_branch(&repo, &token, "nope", &"a".repeat(40))
+            .await
+            .unwrap_err(),
+    );
+    errors.extend([
+        GithubError::Forbidden,
+        GithubError::NotFastForward,
+        GithubError::Archived,
+        GithubError::Protected,
+    ]);
+    let address = fake.addr.to_string();
+    for error in errors {
+        let text = error.to_string();
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(!text.contains(&address), "{text}");
+        assert!(!text.contains("127.0.0.1"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn branch_rules_reads_protection_and_rulesets() {
+    let (fake, _) = fake_with_files().await;
+    let (client, repo, token) = client_for(&fake);
+    let none = client.branch_rules(&repo, &token, "main").await.unwrap();
+    assert_eq!(none, BranchRules::default());
+    assert_eq!(none.obstacle(), None);
+    assert_eq!(
+        client.branch_rules(&repo, &token, "gone").await,
+        Err(GithubError::NotFound)
+    );
+    for (rule, ruleset, words) in [
+        (FakeRule::PullRequests, false, "requires pull requests"),
+        (FakeRule::StatusChecks, false, "requires status checks"),
+        (FakeRule::Signed, false, "requires signed commits"),
+        (FakeRule::PushLimited, false, "limits who may push"),
+        (FakeRule::PullRequests, true, "requires pull requests"),
+        (FakeRule::StatusChecks, true, "requires status checks"),
+        (FakeRule::Signed, true, "requires signed commits"),
+        (FakeRule::PushLimited, true, "limits who may push"),
+    ] {
+        let fake = start_fake_github("octo-org", "docs").await;
+        fake.commit("main", &[("readme.md", b"hello".to_vec())]);
+        if ruleset {
+            fake.ruleset("main", rule);
+        } else {
+            fake.protect("main", rule);
+        }
+        let (client, repo, token) = client_for(&fake);
+        let rules = client.branch_rules(&repo, &token, "main").await.unwrap();
+        assert_eq!(rules.obstacle(), Some(words), "{rule:?} {ruleset}");
+    }
+    let fake = start_fake_github("octo-org", "docs").await;
+    fake.commit("main", &[("readme.md", b"hello".to_vec())]);
+    fake.protect("main", FakeRule::LinearHistory);
+    fake.protect("main", FakeRule::NoForcePush);
+    fake.ruleset("main", FakeRule::LinearHistory);
+    fake.ruleset("main", FakeRule::NoForcePush);
+    let (client, repo, token) = client_for(&fake);
+    let rules = client.branch_rules(&repo, &token, "main").await.unwrap();
+    assert_eq!(rules.obstacle(), None);
 }

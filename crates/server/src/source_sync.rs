@@ -2626,6 +2626,15 @@ fn github_error(e: GithubError) -> SyncError {
         GithubError::Other(_) => {
             failed("GitHub's answer could not be used, so nothing was changed.")
         }
+        // Answers to writes only; a read never gets them.
+        GithubError::SecondaryLimit { retry_at } => SyncError::RateLimited(retry_at),
+        GithubError::Forbidden
+        | GithubError::NotFastForward
+        | GithubError::Archived
+        | GithubError::Protected
+        | GithubError::Rejected(_) => {
+            failed("GitHub's answer could not be used, so nothing was changed.")
+        }
     }
 }
 
