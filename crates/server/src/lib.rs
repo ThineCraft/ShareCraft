@@ -38,6 +38,7 @@ mod live_room;
 mod live_store;
 mod looks;
 mod members;
+pub mod move_fence;
 mod pace;
 pub mod photos;
 pub mod previews;

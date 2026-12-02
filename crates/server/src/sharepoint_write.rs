@@ -676,12 +676,22 @@ async fn held_bytes(db: &Db, node: NodeId) -> Result<Option<BlobRef>, ApiError> 
 /// does not have); whatever was queued for the items deleted is withdrawn. Judged as
 /// [`tree::apply`] judges a delete (`delete` on it). Runs under the library's source lock.
 ///
+/// The withdrawals and the queued deletes are made in one transaction after the tree's delete;
+/// if they cannot be made, the tree's delete is taken back (the item restored from the bin) and
+/// the error answered, so an item is never gone from ShareCraft while SharePoint keeps it with
+/// nothing queued to delete it there (a later listing would bring it back).
+///
+/// A move between libraries passes its `fence` (see [`crate::move_fence`]): judged once the
+/// lock is held, before anything changes (`409 move_item_changed`).
+///
 /// # Errors
-/// `404`, `403`, a library itself `409 source_read_only`, `409 source_busy`.
+/// `404`, `403`, a library itself `409 source_read_only`, `409 source_busy`; what the queue
+/// answers when the deletes could not be queued (nothing is deleted then).
 pub(crate) async fn delete(
     state: &AppState,
     actor: &User,
     node: NodeId,
+    fence: Option<&crate::move_fence::MoveFence>,
 ) -> Result<Restructured, ApiError> {
     let db = state.db();
     let library = library_of(state, actor, node).await?;
@@ -691,6 +701,9 @@ pub(crate) async fn delete(
     }
     tree::require(&access, Perms::DELETE)?;
     let lock = lock_source(db, library).await?;
+    if let Some(fence) = fence {
+        fence.check(state).await?;
+    }
     let members = live_subtree(db, &item).await?;
     let rows: HashMap<NodeId, SourceItem> = db
         .source_items(library)
@@ -705,29 +718,10 @@ pub(crate) async fn delete(
             kept.push((member.id, blob));
         }
     }
-    crate::api::nodes::delete_one(state, actor, node).await?;
-    let now = OffsetDateTime::now_utc();
-    for (member, blob) in &kept {
-        let version = NewVersion {
-            library,
-            node: *member,
-            graph_version: None,
-            label: None,
-            size: blob.size,
-            modified_ns: None,
-            modified_by: None,
-            by_user: Some(actor.id),
-            blob: Some(*blob),
-            reason: VersionReason::Binned,
-            covered: false,
-            now,
-        };
-        if let Err(e) = db.record_version(&version).await {
-            eprintln!("sharecraft-server: the bytes of a deleted file could not be kept: {e}");
-        }
-    }
     // What was queued for the items deleted goes; a delete is queued for each item SharePoint
-    // holds that no delete above it takes with it.
+    // holds that no delete above it takes with it. Both are planned before the tree's delete
+    // and made, in one transaction, after it.
+    let now = OffsetDateTime::now_utc();
     let inside: HashSet<NodeId> = members.iter().map(|m| m.id).collect();
     let queue = db.sharepoint_queue(library).await.map_err(unavailable)?;
     let moving: HashSet<NodeId> = queue
@@ -748,10 +742,8 @@ pub(crate) async fn delete(
         .filter(|e| inside.contains(&e.node))
         .map(|e| e.seq)
         .collect();
-    if let Err(e) = db.drop_entries(&withdrawn).await {
-        eprintln!("sharecraft-server: the changes of a deleted SharePoint item stay queued: {e}");
-    }
     let remote = |id: NodeId| rows.get(&id).and_then(|row| row.remote_id.as_ref());
+    let mut deletes = Vec::new();
     for member in &members {
         let Some(_) = remote(member.id) else {
             continue;
@@ -763,22 +755,50 @@ pub(crate) async fn delete(
             continue;
         }
         let tag = rows.get(&member.id).and_then(|row| row.blob_sha.as_deref());
-        if let Err(e) = db
-            .queue_op(&NewOp {
-                library,
-                node: member.id,
-                kind: OpKind::Delete,
-                name: None,
-                parent: None,
-                old_name: None,
-                old_parent: None,
-                base_tag: tag,
-                by: actor.id,
-                now,
-            })
-            .await
-        {
-            eprintln!("sharecraft-server: a SharePoint delete could not be queued: {e}");
+        deletes.push(NewOp {
+            library,
+            node: member.id,
+            kind: OpKind::Delete,
+            name: None,
+            parent: None,
+            old_name: None,
+            old_parent: None,
+            base_tag: tag,
+            by: actor.id,
+            now,
+        });
+    }
+    crate::api::nodes::delete_one(state, actor, node).await?;
+    if let Err(e) = db.replace_queued(&withdrawn, &deletes).await {
+        eprintln!("sharecraft-server: a SharePoint delete could not be queued: {e}");
+        // Nothing was withdrawn or queued: the item comes back, as SharePoint still has it.
+        if let Err(undo) = tree::apply(state, actor, TreeOp::Restore { id: node }).await {
+            eprintln!(
+                "sharecraft-server: a SharePoint item whose delete could not be queued stays in \
+                 the bin: {undo}"
+            );
+            state.sources().wake(library);
+        }
+        crate::api::recheck_below(state, node).await;
+        return Err(e.into());
+    }
+    for (member, blob) in &kept {
+        let version = NewVersion {
+            library,
+            node: *member,
+            graph_version: None,
+            label: None,
+            size: blob.size,
+            modified_ns: None,
+            modified_by: None,
+            by_user: Some(actor.id),
+            blob: Some(*blob),
+            reason: VersionReason::Binned,
+            covered: false,
+            now,
+        };
+        if let Err(e) = db.record_version(&version).await {
+            eprintln!("sharecraft-server: the bytes of a deleted file could not be kept: {e}");
         }
     }
     if let Some(row) = rows.get(&node) {
@@ -1169,7 +1189,8 @@ pub(crate) async fn copy_bytes(state: &AppState, node: NodeId) -> Result<Held, A
 /// [`tree::apply`] judges a copy: `view` on it, `add` on `parent`, a library or folder, never
 /// into itself, folders on for a folder; the name is valid and free there ignoring case (`409
 /// name_taken`: a copy into SharePoint is never numbered). What the person may not view is left
-/// out. Answers the new node.
+/// out. Answers the new node. If making stops part way, everything already made is taken back
+/// with what was queued for it ([`undo_copy`]) before the error is answered.
 ///
 /// # Errors
 /// As judged; `409 source_item_not_held`, `409 source_copy_unavailable`, `423 held`, `413
@@ -1275,19 +1296,49 @@ pub(crate) async fn copy_into(
             None => parent,
         };
         let new = match item.file {
-            None => Some(
-                create_folder(state, actor, library, into, &item.name)
-                    .await?
-                    .id,
-            ),
+            None => create_folder(state, actor, library, into, &item.name)
+                .await
+                .map(|folder| Some(folder.id)),
             Some((editor, held)) => {
-                match create_staged(state, actor, into, &item.name, editor, held, false).await? {
-                    Created::Done { doc, .. } => Some(NodeId(doc.0)),
-                    Created::Failed(_) => None,
+                match create_staged(state, actor, into, &item.name, editor, held, false).await {
+                    Ok(Created::Done { doc, .. }) => Ok(Some(NodeId(doc.0))),
+                    Ok(Created::Failed(_)) => Ok(None),
+                    Err(e) => Err(e),
                 }
             }
         };
-        made.push(new);
+        match new {
+            Ok(new) => made.push(new),
+            Err(e) => {
+                // Everything made is inside the top: it goes, with what was queued for it.
+                if let Some(top) = made.first().copied().flatten() {
+                    undo_copy(state, actor, top).await;
+                }
+                return Err(e);
+            }
+        }
     }
     made.first().copied().flatten().ok_or(ApiError::Unavailable)
+}
+
+/// Takes back `top`, a copy just made in a read-and-write SharePoint library (one that stopped
+/// part way, or a move whose original could not be deleted), with everything in it: deleted as
+/// [`delete`] deletes an item, so whatever was queued for it is withdrawn (its folder creates
+/// and its new files' bytes), then purged at once, so its name is free again and nothing of it
+/// shows in the bin.
+///
+/// SharePoint cannot be asked to forget a create the queue worker already sent; for anything it
+/// sent meanwhile a delete is queued instead (as [`delete`] queues one), and the purge keeps
+/// that item's tracking row until the delete is sent. Best effort: a failure is logged.
+pub(crate) async fn undo_copy(state: &AppState, actor: &User, top: NodeId) {
+    if let Err(e) = delete(state, actor, top, None).await {
+        eprintln!(
+            "sharecraft-server: a SharePoint copy could not be taken back: {}",
+            e.code()
+        );
+        return;
+    }
+    if let Err(e) = tree::purge_now(state, top).await {
+        eprintln!("sharecraft-server: a SharePoint copy taken back was not purged: {e}");
+    }
 }

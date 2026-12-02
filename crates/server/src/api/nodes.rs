@@ -27,6 +27,7 @@ use super::groups::SiteRef;
 use super::{ApiError, JsonBody, parse_id, recheck_below, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
+use crate::move_fence::MoveFence;
 use crate::room::AccessChange;
 use crate::source_write::{
     Place, Store, copy_across, copy_within, create_folder, delete_to_holding, rename_or_move,
@@ -273,10 +274,16 @@ async fn require_deletable(db: &Db, actor: &User, id: NodeId) -> Result<(), ApiE
 /// a file never saved inside a folder; what is not kept stays restorable with the original in
 /// the recycle bin.
 ///
+/// The move is fenced (see [`MoveFence`]): refused at once while a file in what is moved is
+/// open in a room, has live edits not yet saved or a save still waiting (`409 move_item_busy`);
+/// and if anything in it changed between the copy and the delete (a file saved, an item added,
+/// renamed or removed inside), the original is kept and the copy taken back (`409
+/// move_item_changed`).
+///
 /// # Errors
-/// What the copy refuses or fails with: nothing is deleted then (a copy into a bucket that
-/// stopped part way keeps what it made, as a copy does). If the delete then fails, the copy
-/// stays beside the original and the delete's error is answered.
+/// What the copy refuses or fails with: nothing is deleted then, and whatever the copy made is
+/// taken back (see [`crate::source_write::undo_copy`]). If the delete then fails or is refused,
+/// the copy is taken back and the delete's error is answered: the original stays where it was.
 pub(crate) async fn move_across(
     state: &AppState,
     actor: &User,
@@ -285,13 +292,18 @@ pub(crate) async fn move_across(
     name: Option<String>,
 ) -> Result<Copied, ApiError> {
     require_deletable(state.db(), actor, id).await?;
-    let copied = copy_checked(state, actor, id, parent, name).await?;
-    if let Err(e) = delete_checked(state, actor, id).await {
+    let fence = MoveFence::take(state, id).await?;
+    let copied = copy_routed(state, actor, id, parent, name, true).await?;
+    crate::move_fence::pause_for_tests(id).await;
+    if let Err(e) = delete_fenced(state, actor, id, Some(&fence)).await {
         eprintln!(
-            "sharecraft-server: a move between libraries made its copy but could not delete the \
-             original: {}",
+            "sharecraft-server: a move between libraries could not delete the original, so its \
+             copy is taken back: {}",
             e.code()
         );
+        if let Some(copy) = copied.node_id() {
+            crate::source_write::undo_copy(state, actor, copy).await;
+        }
         return Err(e);
     }
     Ok(copied)
@@ -364,16 +376,33 @@ pub(crate) async fn delete_checked(
     actor: &User,
     id: NodeId,
 ) -> Result<(), ApiError> {
+    delete_fenced(state, actor, id, None).await
+}
+
+/// [`delete_checked`] for a move between libraries, with its `fence` judged just before
+/// anything is deleted: under the library's source lock for a bucket or a SharePoint library;
+/// for an ordinary item just before the tree is asked (`409 move_item_changed`).
+async fn delete_fenced(
+    state: &AppState,
+    actor: &User,
+    id: NodeId,
+    fence: Option<&MoveFence>,
+) -> Result<(), ApiError> {
     match restructure_place(state.db(), actor.id, id, None).await? {
         Some(InStore::S3) => {
-            delete_to_holding(state, actor, id).await?;
+            delete_to_holding(state, actor, id, fence).await?;
             Ok(())
         }
         Some(InStore::SharePoint) => {
-            crate::sharepoint_write::delete(state, actor, id).await?;
+            crate::sharepoint_write::delete(state, actor, id, fence).await?;
             Ok(())
         }
-        None => delete_one(state, actor, id).await,
+        None => {
+            if let Some(fence) = fence {
+                fence.check(state).await?;
+            }
+            delete_one(state, actor, id).await
+        }
     }
 }
 
@@ -1207,11 +1236,24 @@ pub(crate) async fn copy_checked(
     parent: NodeId,
     name: Option<String>,
 ) -> Result<Copied, ApiError> {
+    copy_routed(state, actor, id, parent, name, false).await
+}
+
+/// [`copy_checked`]; with `whole` (a move), a copy into a bucket that stops part way takes
+/// back what it made rather than keeping it (see [`copy_across`]).
+async fn copy_routed(
+    state: &AppState,
+    actor: &User,
+    id: NodeId,
+    parent: NodeId,
+    name: Option<String>,
+    whole: bool,
+) -> Result<Copied, ApiError> {
     let route = copy_place(state.db(), actor.id, id, parent).await?;
     let copy = match route {
         CopyRoute::Ordinary => return copy_one(state, actor, id, parent, name).await,
         CopyRoute::Within => copy_within(state, actor, id, parent, name.as_deref()).await?,
-        CopyRoute::Across => copy_across(state, actor, id, parent, name.as_deref()).await?,
+        CopyRoute::Across => copy_across(state, actor, id, parent, name.as_deref(), whole).await?,
         CopyRoute::SharePoint => {
             crate::sharepoint_write::copy_into(state, actor, id, parent, name.as_deref()).await?
         }
@@ -1318,6 +1360,11 @@ impl Copied {
     /// The new item's id.
     pub(crate) fn id(&self) -> &str {
         &self.node.id
+    }
+
+    /// The new item's node.
+    fn node_id(&self) -> Option<NodeId> {
+        self.node.id.parse().ok().map(NodeId)
     }
 
     /// The name asked for and the one given, if they differ.

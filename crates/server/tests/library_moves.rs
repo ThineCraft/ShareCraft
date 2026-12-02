@@ -31,6 +31,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use server::AppState;
 use server::graph::GraphBases;
+use server::move_fence::hold_next_move_for_tests;
 use server::sharepoint_queue::send_due;
 use server::source_sync::sync_once;
 use server::source_write::write_due;
@@ -373,6 +374,35 @@ impl Env {
             .object(BUCKET, &key(path))
             .map(|stored| stored.bytes)
     }
+
+    /// Runs `sql` against the test database (a fault planted for one test).
+    async fn sql(&self, sql: &'static str) {
+        sqlx::raw_sql(sql)
+            .execute(self.db().test_pool())
+            .await
+            .unwrap();
+    }
+
+    /// Starts a move of `node` into `parent` in the background; its answer.
+    fn spawn_move(
+        &self,
+        node: NodeId,
+        parent: NodeId,
+    ) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+        let request = self
+            .server
+            .http(Some(&self.admin))
+            .patch(self.server.url(&format!("/api/nodes/{}", node.0)))
+            .json(&json!({ "parent": parent.0.to_string() }));
+        tokio::spawn(async move { answer(request.send().await.unwrap()).await })
+    }
+}
+
+/// Waits for `notify`, at most five seconds.
+async fn reached(notify: &tokio::sync::Notify) {
+    tokio::time::timeout(Duration::from_secs(5), notify.notified())
+        .await
+        .expect("the move did not reach its pause");
 }
 
 async fn call(
@@ -671,4 +701,247 @@ async fn moving_out_of_a_read_only_library_is_refused() {
     assert!(env.names(env.ordinary).await.is_empty());
     assert_eq!(env.object("docs/a.txt").unwrap(), b"alpha");
     assert_eq!(env.queue_len().await, 0);
+}
+
+// ---- the fence and the rollbacks ----
+
+#[tokio::test]
+async fn a_move_waits_while_a_file_in_it_is_saving_or_has_unsaved_live_edits() {
+    let env = Env::new().await;
+    env.sync(env.sharepoint).await;
+    let library = env.bucket_library("Busy", PREFIX, "read_write").await;
+
+    // A SharePoint file whose save waits in the queue.
+    let (status, body) = env.blank(env.sharepoint, "Budget.xlsx", "gridcraft").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let saving = id_of(&body);
+    let queued = env.queue_len().await;
+    let refused = env.move_to(saving, env.ordinary).await;
+    assert_error(&refused, StatusCode::CONFLICT, "move_item_busy");
+    assert!(refused.1["message"].as_str().unwrap().contains("saved"));
+    assert!(!env.deleted(saving).await);
+    assert!(env.names(env.ordinary).await.is_empty());
+    assert_eq!(env.queue_len().await, queued);
+
+    // An ordinary file inside a folder, with live edits after its last saved checkpoint.
+    let plans = env.folder(env.ordinary, "plans").await;
+    let live = env.upload(plans, "live.txt", b"live words").await;
+    sqlx::query("insert into live_logs (document_id, head, format) values ($1, 3, 'test')")
+        .bind(live.0)
+        .execute(env.db().test_pool())
+        .await
+        .unwrap();
+    let body = env.bulk_move(&[plans], library).await;
+    assert_eq!(body[0]["ok"], false, "{body}");
+    assert_eq!(body[0]["error"], "move_item_busy", "{body}");
+    assert!(!env.deleted(plans).await);
+    assert!(!env.deleted(live).await);
+    assert!(env.names(library).await.is_empty());
+    assert_eq!(env.write().await, 0);
+    assert!(env.object("plans/").is_none());
+}
+
+#[tokio::test]
+async fn a_change_between_the_copy_and_the_delete_keeps_the_original_and_takes_the_copy_back() {
+    let env = Env::new().await;
+    env.sync(env.sharepoint).await;
+    let library = env.bucket_library("Fenced", PREFIX, "read_write").await;
+
+    // Into SharePoint: a file is added inside the folder after it was copied.
+    let plans = env.folder(env.ordinary, "plans").await;
+    env.upload(plans, "p.txt", b"plan p").await;
+    let (at, go) = hold_next_move_for_tests(plans);
+    let moving = env.spawn_move(plans, env.sharepoint);
+    reached(&at).await;
+    assert_eq!(
+        env.names(env.sharepoint).await,
+        ["plans"],
+        "the copy is made"
+    );
+    env.upload(plans, "late.txt", b"late words").await;
+    go.notify_one();
+    let refused = moving.await.unwrap();
+    assert_error(&refused, StatusCode::CONFLICT, "move_item_changed");
+    assert!(
+        refused.1["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed while it was being moved")
+    );
+    assert!(!env.deleted(plans).await);
+    assert_eq!(env.names(plans).await, ["late.txt", "p.txt"]);
+    assert!(env.names(env.sharepoint).await.is_empty());
+    assert_eq!(env.queue_len().await, 0, "the copy's creates are withdrawn");
+
+    // Into a bucket: the copied file is saved again after it was copied.
+    let notes = env.folder(env.ordinary, "notes").await;
+    let note = env.upload(notes, "n.txt", b"first").await;
+    let (at, go) = hold_next_move_for_tests(notes);
+    let moving = env.spawn_move(notes, library);
+    reached(&at).await;
+    assert_eq!(env.names(library).await, ["notes"], "the copy is made");
+    assert!(
+        env.object("notes/").is_some(),
+        "its folder marker is written"
+    );
+    sqlx::query("update documents set revised_at = now() + interval '1 second' where id = $1")
+        .bind(note.0)
+        .execute(env.db().test_pool())
+        .await
+        .unwrap();
+    go.notify_one();
+    let refused = moving.await.unwrap();
+    assert_error(&refused, StatusCode::CONFLICT, "move_item_changed");
+    assert!(!env.deleted(notes).await);
+    assert!(!env.deleted(note).await);
+    assert!(env.names(library).await.is_empty());
+    assert!(
+        env.object("notes/").is_none(),
+        "its folder marker is deleted"
+    );
+    assert_eq!(env.write().await, 0, "its staged file is withdrawn");
+    assert!(env.object("notes/n.txt").is_none());
+
+    // Unchanged, the same move goes through.
+    let (status, body) = env.move_to(notes, library).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(env.deleted(notes).await);
+}
+
+#[tokio::test]
+async fn a_sharepoint_delete_that_cannot_be_queued_fails_the_move_and_keeps_the_original() {
+    let env = Env::new().await;
+    env.graph
+        .add_file(&env.drive, &env.root, "kept.txt", b"kept bytes")
+        .unwrap();
+    env.sync(env.sharepoint).await;
+    let kept = env.child(env.sharepoint, "kept.txt").await;
+    env.sql(
+        "create function refuse_sharepoint_delete() returns trigger language plpgsql as $$ \
+         begin if new.kind = 'delete' then raise exception 'queue refused'; end if; \
+         return new; end $$; \
+         create trigger refuse_sharepoint_delete before insert on sharepoint_ops \
+         for each row execute function refuse_sharepoint_delete();",
+    )
+    .await;
+
+    let refused = env.move_to(kept, env.ordinary).await;
+    assert!(!refused.0.is_success(), "{}", refused.1);
+    assert!(!env.deleted(kept).await, "the original is back");
+    assert!(
+        env.names(env.ordinary).await.is_empty(),
+        "the copy is taken back"
+    );
+    assert_eq!(env.queue_len().await, 0);
+    env.drain().await;
+    assert!(env.graph.child(&env.drive, &env.root, "kept.txt").is_some());
+
+    // A plain delete is refused the same way.
+    let (status, body) = env
+        .call(Method::DELETE, &format!("/api/nodes/{}", kept.0), None)
+        .await;
+    assert!(!status.is_success(), "{body}");
+    assert!(!env.deleted(kept).await);
+
+    // Once the queue takes it, the move goes through.
+    env.sql(
+        "drop trigger refuse_sharepoint_delete on sharepoint_ops; \
+         drop function refuse_sharepoint_delete();",
+    )
+    .await;
+    let (status, body) = env.move_to(kept, env.ordinary).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(env.deleted(kept).await);
+    assert_eq!(env.names(env.ordinary).await, ["kept.txt"]);
+    env.drain().await;
+    assert!(env.graph.child(&env.drive, &env.root, "kept.txt").is_none());
+}
+
+#[tokio::test]
+async fn a_sharepoint_file_of_unknown_size_cannot_push_a_site_over_its_quota() {
+    let env = Env::new().await;
+    let id = env
+        .graph
+        .add_file(&env.drive, &env.root, "big.bin", b"small")
+        .unwrap();
+    env.sync(env.sharepoint).await;
+    let big = env.child(env.sharepoint, "big.bin").await;
+    // It grew in SharePoint since it was listed: the size ShareCraft knows says nothing of it.
+    assert!(env.graph.set_content(&env.drive, &id, &[7u8; 4096]));
+    env.db()
+        .set_site_quota(env.admin.id, env.site, Some(1024))
+        .await
+        .unwrap();
+
+    let refused = env.move_to(big, env.ordinary).await;
+    assert_error(&refused, StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded");
+    assert!(!env.deleted(big).await);
+    assert!(env.names(env.ordinary).await.is_empty());
+
+    // A plain copy is refused the same way.
+    let (status, body) = env
+        .call(
+            Method::POST,
+            &format!("/api/nodes/{}/copy", big.0),
+            Some(json!({ "parent": env.ordinary.0.to_string() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+    assert!(env.names(env.ordinary).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_folder_copy_failing_on_its_second_child_leaves_nothing_behind() {
+    let env = Env::new().await;
+    env.sync(env.sharepoint).await;
+    let library = env.bucket_library("Partial", PREFIX, "read_write").await;
+    let two = env.folder(env.ordinary, "two").await;
+    env.upload(two, "a.txt", b"first child").await;
+    env.upload(two, "b.txt", b"second child").await;
+    // The second child's save is refused, in a bucket and in SharePoint alike.
+    env.sql(
+        "create function refuse_second_child() returns trigger language plpgsql as $$ \
+         begin if new.path like '%b.txt' then raise exception 'refused'; end if; \
+         return new; end $$; \
+         create trigger refuse_second_child before insert on source_writes \
+         for each row execute function refuse_second_child();",
+    )
+    .await;
+
+    let refused = env.move_to(two, env.sharepoint).await;
+    assert!(!refused.0.is_success(), "{}", refused.1);
+    assert!(!env.deleted(two).await);
+    assert!(env.names(env.sharepoint).await.is_empty());
+    assert_eq!(env.queue_len().await, 0);
+
+    let refused = env.move_to(two, library).await;
+    assert!(!refused.0.is_success(), "{}", refused.1);
+    assert!(!env.deleted(two).await);
+    assert!(env.names(library).await.is_empty());
+    assert!(env.object("two/").is_none());
+    assert_eq!(env.write().await, 0);
+
+    // A plain copy into SharePoint takes back what it made too.
+    let (status, body) = env
+        .call(
+            Method::POST,
+            &format!("/api/nodes/{}/copy", two.0),
+            Some(json!({ "parent": env.sharepoint.0.to_string() })),
+        )
+        .await;
+    assert!(!status.is_success(), "{body}");
+    assert!(env.names(env.sharepoint).await.is_empty());
+    assert_eq!(env.queue_len().await, 0);
+
+    // With the fault gone, a retry finds its name free.
+    env.sql(
+        "drop trigger refuse_second_child on source_writes; \
+         drop function refuse_second_child();",
+    )
+    .await;
+    let (status, body) = env.move_to(two, env.sharepoint).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let top = id_of(&body);
+    assert_eq!(env.names(top).await, ["a.txt", "b.txt"]);
+    assert!(env.deleted(two).await);
 }
