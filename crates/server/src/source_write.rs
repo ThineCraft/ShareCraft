@@ -2840,6 +2840,10 @@ enum AcrossFrom {
     Tree,
     /// The bucket of the S3 library, in either mode, read through the external-content cache.
     Bucket(NodeId),
+    /// The SharePoint library, in either mode: each file's held bytes (a change waiting to be
+    /// sent, else the content read), or read from SharePoint through the external-content cache
+    /// (see [`crate::sharepoint_write::copy_bytes`]).
+    SharePoint,
 }
 
 /// Where the items of a copy between libraries are made.
@@ -2883,8 +2887,8 @@ struct AcrossPlan {
 }
 
 /// Where `node` of a connected library is read from for a copy out of it: `409
-/// source_copy_unavailable` for a file share or a SharePoint library, whose files are not copied
-/// yet (they have no stored revision to copy from).
+/// source_copy_unavailable` for a file share, whose files are not copied yet (they have no
+/// stored revision to copy from).
 async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let Some(library) = db.source_library_of(node).await.map_err(unavailable)? else {
@@ -2892,11 +2896,27 @@ async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     };
     match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _)) if config.kind == SourceKind::S3 => Ok(AcrossFrom::Bucket(library)),
-        Some((config, _)) if matches!(config.kind, SourceKind::Share | SourceKind::SharePoint) => {
+        Some((config, _)) if config.kind == SourceKind::SharePoint => Ok(AcrossFrom::SharePoint),
+        Some((config, _)) if config.kind == SourceKind::Share => {
             Err(ApiError::SourceCopyUnavailable)
         }
         _ => Ok(AcrossFrom::Tree),
     }
+}
+
+/// The size of the SharePoint file `node` as ShareCraft knows it: the change waiting to be sent,
+/// else what the listing recorded; `0` when neither says (its bytes are read when it is copied,
+/// and held to the limit then).
+async fn sharepoint_size(db: &Db, node: NodeId) -> Result<u64, ApiError> {
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    if let Some(pending) = db.pending_write(node).await.map_err(unavailable)? {
+        return Ok(pending.blob.size);
+    }
+    Ok(db
+        .external_item(node)
+        .await
+        .map_err(unavailable)?
+        .map_or(0, |item| item.size))
 }
 
 /// The items below `node` (which is `top` in the plan) that a copy takes, as the ordinary copy
@@ -2937,6 +2957,7 @@ async fn across_walk(
                             Some(size) => *size,
                             None => continue,
                         },
+                        AcrossFrom::SharePoint => sharepoint_size(db, child.id).await?,
                         AcrossFrom::Tree => 0,
                     };
                     Some(AcrossFile {
@@ -3083,7 +3104,7 @@ async fn across_allowed(
                 .map(|row| (row.node, u64::try_from(row.size).unwrap_or(0)))
                 .collect()
         }
-        AcrossFrom::Tree => HashMap::new(),
+        AcrossFrom::SharePoint | AcrossFrom::Tree => HashMap::new(),
     };
     let top = match item.kind {
         NodeKind::Document => {
@@ -3096,6 +3117,7 @@ async fn across_allowed(
                 AcrossFrom::Bucket(_) => *tracked
                     .get(&node)
                     .ok_or(ApiError::SourceActionUnavailable)?,
+                AcrossFrom::SharePoint => sharepoint_size(db, node).await?,
                 AcrossFrom::Tree => 0,
             };
             Some(AcrossFile {
@@ -3225,6 +3247,9 @@ async fn across_content(
                 Err(e) => return Err(crate::api::content::external_error(e, SourceKind::S3)),
             }
         }
+        (AcrossFrom::SharePoint, _) => {
+            crate::sharepoint_write::copy_bytes(state, item.source).await?
+        }
         (AcrossFrom::Tree, Some(Content::Blob(blob))) => state
             .blobs()
             .hold_stored(blob)
@@ -3341,8 +3366,9 @@ async fn across_make(
 }
 
 /// Copies `node` into `parent` of another library, for `actor`, named `name` or as it is:
-/// out of an S3 library into an ordinary place, from an ordinary place into a read-and-write
-/// S3 library, or from one S3 library into another. Answers the new node.
+/// out of an S3 or SharePoint library into an ordinary place, from an ordinary place or a
+/// SharePoint library into a read-and-write S3 library, or from one S3 library into another.
+/// Answers the new node; a copy into a bucket answers once every file is staged.
 ///
 /// Everything that can be refused is judged first, before a byte is read (see
 /// [`across_allowed`]); a copy out is then reserved against the destination site's quota

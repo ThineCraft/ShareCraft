@@ -123,7 +123,8 @@ pub(crate) enum InStore {
 /// [`writable_place`] tells someone who cannot see `id` (`404`) and a library that is not read
 /// and write (`409 source_read_only`); `409 source_write_blocked` while its writes are blocked;
 /// a library node itself `409 source_read_only`; a `parent` anywhere but that same library `409
-/// source_action_unavailable` (moves between libraries stay refused).
+/// source_action_unavailable` (a move between libraries is judged by [`move_route`] first and
+/// made by [`move_across`]).
 pub(crate) async fn restructure_place(
     db: &Db,
     user: UserId,
@@ -178,6 +179,122 @@ pub(crate) async fn restructure_place(
         }
     }
     Ok(Some(InStore::S3))
+}
+
+/// How a move of an item into a library or folder is made (see [`move_route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveRoute {
+    /// Inside the ordinary tree (`None`) or inside one read-and-write library's store, as
+    /// [`restructure_place`] says.
+    Within(Option<InStore>),
+    /// Into, out of or between read-and-write S3 and SharePoint libraries: a copy, then a
+    /// delete of the original (see [`move_across`]).
+    Across,
+}
+
+/// How a move of `id` into `parent` by `user` is made. Inside the ordinary tree, or inside one
+/// connected library, as [`restructure_place`] judges it. Across the edge of a connected
+/// library: the origin must be one whose items may be deleted from ShareCraft (the ordinary
+/// tree, or a read-and-write S3 or SharePoint library; otherwise what [`writable_place`] says of
+/// it: `404`, `409 source_read_only` for a GitHub, file-share or read-only library, `409
+/// source_write_blocked`; a library node itself `409 source_read_only`), and `parent` must take a
+/// copy (what [`writable_place`] says of it). Then [`MoveRoute::Across`].
+pub(crate) async fn move_route(
+    db: &Db,
+    user: UserId,
+    id: NodeId,
+    parent: NodeId,
+) -> Result<MoveRoute, ApiError> {
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let from = db.source_library_of(id).await.map_err(unavailable)?;
+    let to = db.source_library_of(parent).await.map_err(unavailable)?;
+    if from == to {
+        return restructure_place(db, user, id, Some(parent))
+            .await
+            .map(MoveRoute::Within);
+    }
+    let origin = match writable_place(db, user, id).await {
+        Ok(place) => place,
+        Err(ApiError::SourceWriteBlocked) if from == Some(id) => {
+            return Err(ApiError::SourceReadOnly);
+        }
+        Err(e) => return Err(e),
+    };
+    if from == Some(id) {
+        return Err(ApiError::SourceReadOnly);
+    }
+    let destination = writable_place(db, user, parent).await?;
+    if origin == Place::Ordinary && destination == Place::Ordinary {
+        // Both ends ordinary after all (a library disconnected a moment ago).
+        return restructure_place(db, user, id, Some(parent))
+            .await
+            .map(MoveRoute::Within);
+    }
+    Ok(MoveRoute::Across)
+}
+
+/// Whether `actor` may delete `id` to the recycle bin, judged as [`tree::apply`] judges a
+/// delete of a file or folder: `404` for someone who cannot see it, `delete` on it, and on
+/// every place inside a folder with permissions of its own (`403 forbidden_below`).
+async fn require_deletable(db: &Db, actor: &User, id: NodeId) -> Result<(), ApiError> {
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let (node, access) = tree::visible(db, actor, id).await?;
+    if !matches!(node.kind, NodeKind::Folder | NodeKind::Document) {
+        return Err(AccessError::WrongPlace.into());
+    }
+    tree::require(&access, Perms::DELETE)?;
+    if node.kind == NodeKind::Folder {
+        for scope in db.scopes_below(id).await.map_err(unavailable)? {
+            let may = db
+                .effective_access(actor.id, scope)
+                .await
+                .map_err(unavailable)?
+                .is_some_and(|a| a.perms.contains(Perms::DELETE));
+            if !may {
+                return Err(AccessError::ForbiddenBelow.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves `id` into `parent` of another library for `actor`, where one end is a read-and-write
+/// S3 or SharePoint library ([`MoveRoute::Across`]), named `name` or as it is: a copy, then a
+/// delete of the original. The copy is made as [`copy_checked`] makes one, through the
+/// destination's own path (queued for SharePoint, staged for a bucket, an ordinary file
+/// elsewhere); only once it has been accepted is the original deleted, through its own path
+/// ([`delete_checked`]: the holding folder of a bucket, the SharePoint queue, or the recycle
+/// bin), so it can be restored. Whether `actor` may delete the original is judged before
+/// anything is copied. Answers the copy, which is the moved item: a new item, with a new id.
+///
+/// What the move keeps is what the copy keeps: the current content of each file, not its
+/// version history, nor permissions of its own (the item takes its access from where it goes),
+/// nor what `actor` may not view inside a folder, nor (from an ordinary library into a bucket)
+/// a file never saved inside a folder; what is not kept stays restorable with the original in
+/// the recycle bin.
+///
+/// # Errors
+/// What the copy refuses or fails with: nothing is deleted then (a copy into a bucket that
+/// stopped part way keeps what it made, as a copy does). If the delete then fails, the copy
+/// stays beside the original and the delete's error is answered.
+pub(crate) async fn move_across(
+    state: &AppState,
+    actor: &User,
+    id: NodeId,
+    parent: NodeId,
+    name: Option<String>,
+) -> Result<Copied, ApiError> {
+    require_deletable(state.db(), actor, id).await?;
+    let copied = copy_checked(state, actor, id, parent, name).await?;
+    if let Err(e) = delete_checked(state, actor, id).await {
+        eprintln!(
+            "sharecraft-server: a move between libraries made its copy but could not delete the \
+             original: {}",
+            e.code()
+        );
+        return Err(e);
+    }
+    Ok(copied)
 }
 
 /// `access` to a file of a connected library, as its editor's seat gets it: without `add`,
@@ -879,8 +996,10 @@ pub(crate) struct NodeChange {
 ///
 /// In a read-and-write S3 library the bucket is changed first and the tree second, under the
 /// library's source lock (see [`rename_or_move`]); the answer then carries `left_behind` when
-/// originals could not be deleted. Moves into, out of or between connected libraries stay
-/// refused (see [`restructure_place`]).
+/// originals could not be deleted. A move into, out of or between read-and-write S3 and
+/// SharePoint libraries is a copy and then a delete of the original (see [`move_across`]): the
+/// answer is the copy, with a new id. A move out of any other connected library, or into one,
+/// stays refused (see [`move_route`]).
 pub(crate) async fn change(
     State(state): State<AppState>,
     signed: Signed,
@@ -894,7 +1013,27 @@ pub(crate) async fn change(
     }
     let actor = signed.session.user;
     // Both the item and where it would go: nothing is renamed if the move would be refused.
-    let in_bucket = restructure_place(state.db(), actor.id, id, parent).await?;
+    let route = match parent {
+        Some(parent) => move_route(state.db(), actor.id, id, parent).await?,
+        None => MoveRoute::Within(restructure_place(state.db(), actor.id, id, None).await?),
+    };
+    let in_bucket = match (route, parent) {
+        (MoveRoute::Within(in_bucket), _) => in_bucket,
+        (MoveRoute::Across, Some(parent)) => {
+            // The name asked for is the copy's.
+            let hub_state = state.clone();
+            let copied =
+                to_completion(
+                    async move { move_across(&state, &actor, id, parent, change.name).await },
+                )
+                .await?;
+            hub_state
+                .library_events()
+                .announce(hub_state.db(), vec![parent]);
+            return Ok(Json(copied.node));
+        }
+        (MoveRoute::Across, None) => return Err(ApiError::InvalidRequest),
+    };
     let (node, left_behind) = to_completion(async move {
         if let Some(store) = in_bucket {
             let name = change.name.as_deref();
@@ -1009,8 +1148,8 @@ pub(crate) enum CopyRoute {
     Ordinary,
     /// Inside one read-and-write S3 library, in its bucket ([`copy_within`]).
     Within,
-    /// Between libraries through ShareCraft: out of an S3 library, or into a read-and-write S3
-    /// library ([`copy_across`]).
+    /// Between libraries through ShareCraft: out of an S3 or SharePoint library, or into a
+    /// read-and-write S3 library ([`copy_across`]).
     Across,
     /// Into a read-and-write SharePoint library, from inside it or anywhere else: new items
     /// queued with their bytes ([`crate::sharepoint_write::copy_into`]).
@@ -1018,8 +1157,9 @@ pub(crate) enum CopyRoute {
 }
 
 /// How a copy of `id` into `parent` by `user` is made: inside one read-and-write S3 library in
-/// its bucket; into a read-and-write S3 library from anywhere else, or out of an S3 library
-/// (either mode) into an ordinary place, through ShareCraft; anything else as an ordinary
+/// its bucket; into a read-and-write S3 library from anywhere else, or out of an S3 or
+/// SharePoint library (either mode) into an ordinary place, through ShareCraft (their files'
+/// bytes are not in the ordinary content store); anything else as an ordinary
 /// copy (a copy out of a GitHub library is one; out of a file share it is refused there, see
 /// [`require_share_copyable_for`]). Refused as [`writable_place`] judges `parent`: `404`,
 /// `409 source_read_only` into any other connected library, `409 source_write_blocked` into
@@ -1046,7 +1186,11 @@ pub(crate) async fn copy_place(
                 return Ok(CopyRoute::Ordinary);
             };
             match db.source_of(library).await.map_err(unavailable)? {
-                Some((config, _)) if config.kind == SourceKind::S3 => Ok(CopyRoute::Across),
+                Some((config, _))
+                    if matches!(config.kind, SourceKind::S3 | SourceKind::SharePoint) =>
+                {
+                    Ok(CopyRoute::Across)
+                }
                 _ => Ok(CopyRoute::Ordinary),
             }
         }
