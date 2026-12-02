@@ -13,10 +13,12 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-use super::nodes::{require_not_connected_for, require_reading_manager};
+use super::content::create_blank_external;
+use super::nodes::require_reading_manager;
 use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
+use crate::source_write::{Place, writable_place};
 use crate::tree;
 
 /// The name a document gets when the request gives none.
@@ -63,8 +65,13 @@ fn refused(code: &str, message: &str) -> Response {
 /// `parent`, of which the caller must be an editor. The document inherits its access from
 /// there. `201` with the document and the caller's access to it. Its name is checked against
 /// the file policies there (`422 blocked_file_type {extension}`). An empty PDF, or an empty
-/// file no editor opens (`other`), is `400 upload_required`. `409 source_read_only` in a
-/// library connected to a source.
+/// file no editor opens (`other`), is `400 upload_required`.
+///
+/// In a read-and-write S3 library (writes not blocked) or a read-and-write SharePoint library
+/// (away or not), the document is an empty file sent through the upload path (see
+/// [`create_blank_external`]); a plain text document is `400 upload_required` there, and a name
+/// without the editor's extension `400 wrong_extension`. `409 source_read_only` in any other
+/// connected library, `409 source_action_unavailable` in a bucket whose writes are blocked.
 pub(crate) async fn create(
     State(state): State<AppState>,
     signed: Signed,
@@ -94,7 +101,40 @@ pub(crate) async fn create(
     let name = new.name.unwrap_or_else(|| DEFAULT_NAME.to_owned());
     let actor = signed.session.user;
     let user = actor.id;
-    require_not_connected_for(state.db(), user, parent).await?;
+    match writable_place(state.db(), user, parent).await {
+        Ok(Place::Ordinary) => {}
+        Ok(Place::External(store)) => {
+            // A plain text document lives only in ShareCraft's own storage: in a store its file
+            // would be a `.txt` file no editor opens.
+            if editor == Editor::Text {
+                return Ok(refused(
+                    "upload_required",
+                    "a text document is not made in a library stored outside ShareCraft: \
+                     upload a text file instead",
+                ));
+            }
+            let extension = editor.native_extension().unwrap_or_default();
+            // More than the extension, ending with it in any ASCII case.
+            let ends = name
+                .len()
+                .checked_sub(extension.len())
+                .filter(|start| *start > 0)
+                .and_then(|start| name.get(start..))
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(extension));
+            if !ends {
+                let message = format!(
+                    "the name of a {} document must end with {extension}",
+                    editor.id()
+                );
+                return Ok(refused("wrong_extension", &message));
+            }
+            return create_blank_external(state, actor, parent, store, name, editor).await;
+        }
+        // A blocked bucket refuses a new blank file as it refused it before such files were
+        // made there.
+        Err(ApiError::SourceWriteBlocked) => return Err(ApiError::SourceActionUnavailable),
+        Err(e) => return Err(e),
+    }
     let created =
         to_completion({
             let state = state.clone();

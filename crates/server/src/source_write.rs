@@ -24,8 +24,8 @@ use std::time::Duration;
 use collab_core::ids::{DocId, NodeId, UserId};
 use records::{
     Access, AccessError, BinStage, Db, Editor, ExternalEntry, NewEvent, NewPendingWrite, Node,
-    NodeKind, PendingWrite, Perms, QuotaError, ScanState, SourceItem, SourceKind, SourceLock,
-    SourceMode, Tri, User, WriteState, object_tag,
+    NodeKind, PendingWrite, Perms, QuotaError, Reservation, ScanState, SourceItem, SourceKind,
+    SourceLock, SourceMode, Tri, User, WriteState, object_tag,
 };
 use revisions::{
     BlobRef, Checkpoint, CheckpointError, Content, GitError, Meta, Outcome, RevisionId,
@@ -43,6 +43,7 @@ use crate::api::ApiError;
 use crate::api::content::{Created, discard};
 use crate::blobs::Held;
 use crate::checkpoint::Checkpointer;
+use crate::move_fence::Made;
 use crate::s3::{COPY_MAX, PutBody, S3Error, S3Target};
 use crate::s3_source::nameable_segment;
 use crate::s3_write::{
@@ -2840,6 +2841,10 @@ enum AcrossFrom {
     Tree,
     /// The bucket of the S3 library, in either mode, read through the external-content cache.
     Bucket(NodeId),
+    /// The SharePoint library, in either mode: each file's held bytes (a change waiting to be
+    /// sent, else the content read), or read from SharePoint through the external-content cache
+    /// (see [`crate::sharepoint_write::copy_bytes`]).
+    SharePoint,
 }
 
 /// Where the items of a copy between libraries are made.
@@ -2883,8 +2888,8 @@ struct AcrossPlan {
 }
 
 /// Where `node` of a connected library is read from for a copy out of it: `409
-/// source_copy_unavailable` for a file share or a SharePoint library, whose files are not copied
-/// yet (they have no stored revision to copy from).
+/// source_copy_unavailable` for a file share, whose files are not copied yet (they have no
+/// stored revision to copy from).
 async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let Some(library) = db.source_library_of(node).await.map_err(unavailable)? else {
@@ -2892,11 +2897,28 @@ async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     };
     match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _)) if config.kind == SourceKind::S3 => Ok(AcrossFrom::Bucket(library)),
-        Some((config, _)) if matches!(config.kind, SourceKind::Share | SourceKind::SharePoint) => {
+        Some((config, _)) if config.kind == SourceKind::SharePoint => Ok(AcrossFrom::SharePoint),
+        Some((config, _)) if config.kind == SourceKind::Share => {
             Err(ApiError::SourceCopyUnavailable)
         }
         _ => Ok(AcrossFrom::Tree),
     }
+}
+
+/// The size of the SharePoint file `node` as ShareCraft knows it: the change waiting to be sent,
+/// else what the listing recorded; `0` when neither says (its bytes are read when it is copied,
+/// and held to the limit then, and what they come to beyond this is reserved against the quota
+/// then: see [`across_make`]).
+async fn sharepoint_size(db: &Db, node: NodeId) -> Result<u64, ApiError> {
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    if let Some(pending) = db.pending_write(node).await.map_err(unavailable)? {
+        return Ok(pending.blob.size);
+    }
+    Ok(db
+        .external_item(node)
+        .await
+        .map_err(unavailable)?
+        .map_or(0, |item| item.size))
 }
 
 /// The items below `node` (which is `top` in the plan) that a copy takes, as the ordinary copy
@@ -2937,6 +2959,7 @@ async fn across_walk(
                             Some(size) => *size,
                             None => continue,
                         },
+                        AcrossFrom::SharePoint => sharepoint_size(db, child.id).await?,
                         AcrossFrom::Tree => 0,
                     };
                     Some(AcrossFile {
@@ -3083,7 +3106,7 @@ async fn across_allowed(
                 .map(|row| (row.node, u64::try_from(row.size).unwrap_or(0)))
                 .collect()
         }
-        AcrossFrom::Tree => HashMap::new(),
+        AcrossFrom::SharePoint | AcrossFrom::Tree => HashMap::new(),
     };
     let top = match item.kind {
         NodeKind::Document => {
@@ -3096,6 +3119,7 @@ async fn across_allowed(
                 AcrossFrom::Bucket(_) => *tracked
                     .get(&node)
                     .ok_or(ApiError::SourceActionUnavailable)?,
+                AcrossFrom::SharePoint => sharepoint_size(db, node).await?,
                 AcrossFrom::Tree => 0,
             };
             Some(AcrossFile {
@@ -3225,6 +3249,9 @@ async fn across_content(
                 Err(e) => return Err(crate::api::content::external_error(e, SourceKind::S3)),
             }
         }
+        (AcrossFrom::SharePoint, _) => {
+            crate::sharepoint_write::copy_bytes(state, item.source).await?
+        }
         (AcrossFrom::Tree, Some(Content::Blob(blob))) => state
             .blobs()
             .hold_stored(blob)
@@ -3258,8 +3285,9 @@ async fn across_one(
     item: &AcrossItem,
     parent: NodeId,
     limit: u64,
+    extra: &mut Vec<Reservation>,
 ) -> Result<NodeId, (ApiError, Option<NodeId>)> {
-    let made = across_make(state, actor, plan, item, parent, limit)
+    let made = across_make(state, actor, plan, item, parent, limit, extra)
         .await
         .map_err(|e| (e, None))?;
     match made {
@@ -3283,7 +3311,9 @@ async fn across_one(
     }
 }
 
-/// [`across_one`]'s work: the folder made (as a finished creation) or the file's creation.
+/// [`across_one`]'s work: the folder made (as a finished creation) or the file's creation. A
+/// file copied into an ordinary place whose bytes are more than the plan reserved has the
+/// difference reserved now, into `extra` (`507 quota_exceeded` before anything is made of it).
 async fn across_make(
     state: &AppState,
     actor: &User,
@@ -3291,6 +3321,7 @@ async fn across_make(
     item: &AcrossItem,
     parent: NodeId,
     limit: u64,
+    extra: &mut Vec<Reservation>,
 ) -> Result<Created, ApiError> {
     let folder_made = |id: NodeId| Created::Done {
         doc: DocId(id.0),
@@ -3321,6 +3352,24 @@ async fn across_make(
         };
     };
     let held = across_content(state, plan, item, limit).await?;
+    if let AcrossInto::Tree { site } = plan.into
+        && held.blob().size > file.size
+    {
+        match state
+            .db()
+            .reserve_bytes(site, held.blob().size - file.size)
+            .await
+        {
+            Ok(reservation) => extra.push(reservation),
+            Err(e) => {
+                discard(state, held).await;
+                return Err(match e {
+                    QuotaError::Exceeded => ApiError::QuotaExceeded,
+                    QuotaError::Db(e) => ApiError::unavailable(&e),
+                });
+            }
+        }
+    }
     match plan.into {
         AcrossInto::Bucket(_) => {
             create_staged(state, actor, parent, &item.name, file.editor, held, false).await
@@ -3341,8 +3390,9 @@ async fn across_make(
 }
 
 /// Copies `node` into `parent` of another library, for `actor`, named `name` or as it is:
-/// out of an S3 library into an ordinary place, from an ordinary place into a read-and-write
-/// S3 library, or from one S3 library into another. Answers the new node.
+/// out of an S3 or SharePoint library into an ordinary place, from an ordinary place or a
+/// SharePoint library into a read-and-write S3 library, or from one S3 library into another.
+/// Answers the new node; a copy into a bucket answers once every file is staged.
 ///
 /// Everything that can be refused is judged first, before a byte is read (see
 /// [`across_allowed`]); a copy out is then reserved against the destination site's quota
@@ -3358,15 +3408,23 @@ async fn across_make(
 ///   just read, so the write worker writes them after the scan gate; nothing else is written
 ///   in the request.
 ///
-/// If a step fails part way, a copy out deletes and purges what it made (best effort, see
-/// [`remove_partial`]) and answers the error; a copy into a bucket leaves what it made (its files are accepted saves) and answers
-/// `SourceCopyIncomplete` with the error's status and code and how many items it made.
+/// A file whose bytes turn out larger than planned (a SharePoint file whose size ShareCraft did
+/// not know, a bucket object grown since it was listed) has the difference reserved against the
+/// quota as its bytes arrive (`507 quota_exceeded`, and the copy stops) before anything is made
+/// of it.
+///
+/// If a step fails part way, a copy out takes back what it made ([`undo_copy`]) and answers the
+/// error; a copy into a bucket leaves what it made (its files are accepted saves), unless it is
+/// `whole` (a move), when what it made is taken back too. Whatever is left (kept, or not taken
+/// back) is answered as `SourceCopyIncomplete` with the error's status and code and how many
+/// items are left.
 pub(crate) async fn copy_across(
     state: &AppState,
     actor: &User,
     node: NodeId,
     parent: NodeId,
     name: Option<&str>,
+    whole: bool,
 ) -> Result<NodeId, ApiError> {
     let db = state.db();
     let plan = across_allowed(state, actor, node, parent, name).await?;
@@ -3392,6 +3450,8 @@ pub(crate) async fn copy_across(
     let mut failed = None;
     // A file made whose content could not be stored.
     let mut stray = None;
+    // What files larger than planned reserved besides.
+    let mut extra = Vec::new();
     for item in &plan.items {
         if plan.from == AcrossFrom::Tree
             && item
@@ -3412,7 +3472,7 @@ pub(crate) async fn copy_across(
             },
             None => parent,
         };
-        match across_one(state, actor, &plan, item, into, limit).await {
+        match across_one(state, actor, &plan, item, into, limit, &mut extra).await {
             Ok(new) => made.push(Some(new)),
             Err((e, left)) => {
                 failed = Some(e);
@@ -3425,47 +3485,216 @@ pub(crate) async fn copy_across(
     if let Some(reservation) = reservation {
         crate::blobs::release(db, reservation).await;
     }
+    for reservation in extra {
+        crate::blobs::release(db, reservation).await;
+    }
     let top = made.first().copied().flatten();
     let count = made.iter().flatten().count();
     let Some(error) = failed else {
         return top.ok_or(ApiError::Unavailable);
     };
-    match plan.into {
-        AcrossInto::Tree { .. } => {
-            // Everything it made is below the top; a top file whose content could not be
-            // stored is the stray one.
-            if let Some(made) = top.or(stray) {
-                remove_partial(state, actor, made).await;
+    // Everything it made is below the top; a top file whose content could not be stored is the
+    // stray one.
+    let take_back = match plan.into {
+        AcrossInto::Tree { .. } => top.or(stray),
+        AcrossInto::Bucket(_) if whole => top,
+        AcrossInto::Bucket(_) => None,
+    };
+    let left = match take_back {
+        Some(made) => match Made::record(state, made).await {
+            Ok(made) => undo_copy(state, actor, &made).await,
+            Err(e) => {
+                eprintln!(
+                    "sharecraft-server: a copy that failed part way was not read to be taken back: {}",
+                    e.code()
+                );
+                count.max(1)
             }
-            Err(error)
-        }
-        AcrossInto::Bucket(_) if count == 0 => Err(error),
-        AcrossInto::Bucket(_) => {
-            eprintln!(
-                "sharecraft-server: a copy into S3 storage stopped after {count} items: {}",
-                error.code()
-            );
-            let (status, code) = error.status_and_code();
-            Err(ApiError::SourceCopyIncomplete {
-                made: u64::try_from(count).unwrap_or(u64::MAX),
-                status,
-                code,
-            })
-        }
+        },
+        None => count,
+    };
+    if left == 0 {
+        return Err(error);
     }
+    eprintln!(
+        "sharecraft-server: a copy between libraries stopped and left {left} items: {}",
+        error.code()
+    );
+    let (status, code) = error.status_and_code();
+    Err(ApiError::SourceCopyIncomplete {
+        made: u64::try_from(left).unwrap_or(u64::MAX),
+        status,
+        code,
+    })
 }
 
-/// Removes `made`, what a copy out made before it failed, with everything in it: deleted and
-/// purged at once, so its bytes are freed and nothing the person did not delete shows in the
-/// recycle bin. Best effort: a failure is logged.
-async fn remove_partial(state: &AppState, actor: &User, made: NodeId) {
-    if let Err(e) = tree::apply(state, actor, TreeOp::Delete { id: made }).await {
-        eprintln!("sharecraft-server: a copy that failed part way was not removed: {e}");
-        return;
+/// Takes back what a copy (or a move) made for `actor`, recorded as it was made in `made`,
+/// wherever it was made, so a retry does not find its name taken. Only what is still exactly as
+/// it was made goes (its place, name, content, waiting save and tags, and not open in a room),
+/// with nothing changed or added below it: an edit made to the copy meanwhile is never lost,
+/// and what holds one stays, with every folder above it. What goes is removed by
+/// [`tree::take_back_made`], as the server (no permission of `actor` is needed; the copy needed
+/// only `add`), which purges its waiting saves and tracking rows with it. Besides:
+///
+/// - in a read-and-write SharePoint library (under its source lock), the queued creates of the
+///   folders that go are withdrawn first. A create the queue worker already sent changed the
+///   item's SharePoint id, so that item stays;
+/// - in a read-and-write S3 library (under its source lock), the marker of each folder that went
+///   is deleted from the bucket. A marker that was already in the bucket before the copy
+///   (accepted, not written) is deleted too: it held no bytes, and a listing shows the folder
+///   again if anything else is in it. A file the write worker already wrote changed, so it
+///   stays.
+///
+/// Answers how many items are left (changed, or not removed: each failure is logged); `0` when
+/// all of it went.
+pub(crate) async fn undo_copy(state: &AppState, actor: &User, made: &Made) -> usize {
+    let db = state.db();
+    let store = match db.source_library_of(made.top).await {
+        Ok(Some(library)) => match db.source_of(library).await {
+            Ok(found) => found.map(|(config, _)| (library, config.kind)),
+            Err(e) => {
+                eprintln!("sharecraft-server: a copy to take back was not read: {e}");
+                return made.count();
+            }
+        },
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("sharecraft-server: a copy to take back was not read: {e}");
+            return made.count();
+        }
+    };
+    let lock = match store {
+        Some((library, SourceKind::S3 | SourceKind::SharePoint)) => {
+            match lock_source(db, library).await {
+                Ok(lock) => Some(lock),
+                Err(e) => {
+                    eprintln!(
+                        "sharecraft-server: a copy is taken back without its library's lock: {}",
+                        e.code()
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let now = match made.now(state).await {
+        Ok(now) => now,
+        Err(e) => {
+            eprintln!(
+                "sharecraft-server: a copy to take back was not read: {}",
+                e.code()
+            );
+            return made.count();
+        }
+    };
+    // What may go: unchanged, with everything live below it able to go too.
+    let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for (mark, _) in &now {
+        if let Some(parent) = mark.parent {
+            children.entry(parent).or_default().push(mark.node);
+        }
     }
-    if let Err(e) = tree::purge_now(state, made).await {
-        eprintln!("sharecraft-server: a copy that failed part way was not purged: {e}");
+    let mut going: HashSet<NodeId> = HashSet::new();
+    for (mark, same) in now.iter().rev() {
+        let below_go = children
+            .get(&mark.node)
+            .is_none_or(|kids| kids.iter().all(|kid| going.contains(kid)));
+        if *same && below_go {
+            going.insert(mark.node);
+        }
     }
+    let going_ids: Vec<NodeId> = now
+        .iter()
+        .map(|(mark, _)| mark.node)
+        .filter(|node| going.contains(node))
+        .collect();
+    // A bucket folder's marker, read before its tracking row is purged.
+    let mut markers = Vec::new();
+    match store {
+        Some((library, SourceKind::SharePoint)) => match db.sharepoint_queue(library).await {
+            Ok(queue) => {
+                let creates: Vec<i64> = queue
+                    .iter()
+                    .filter(|entry| {
+                        going.contains(&entry.node)
+                            && matches!(
+                                entry.what,
+                                records::Queued::Op {
+                                    kind: records::OpKind::Folder,
+                                    ..
+                                }
+                            )
+                    })
+                    .map(|entry| entry.seq)
+                    .collect();
+                if let Err(e) = db.drop_entries(&creates).await {
+                    eprintln!(
+                        "sharecraft-server: the creates of a copy taken back stay queued: {e}"
+                    );
+                }
+            }
+            Err(e) => eprintln!("sharecraft-server: a copy's queue was not read: {e}"),
+        },
+        Some((_, SourceKind::S3)) => {
+            for (mark, _) in &now {
+                if !going.contains(&mark.node) || mark.kind != NodeKind::Folder {
+                    continue;
+                }
+                if let Ok(Some(row)) = db.source_item_of(mark.node).await {
+                    markers.push((mark.node, row.repository_path));
+                }
+            }
+        }
+        _ => {}
+    }
+    let removed = if going_ids.is_empty() {
+        Vec::new()
+    } else {
+        match tree::take_back_made(state, actor, &going_ids).await {
+            Ok(removed) => removed,
+            Err(e) => {
+                eprintln!("sharecraft-server: a copy could not be taken back: {e}");
+                Vec::new()
+            }
+        }
+    };
+    let removed: HashSet<NodeId> = removed.into_iter().collect();
+    for node in &removed {
+        if let Err(e) = db.forget_purged_item(*node).await {
+            eprintln!("sharecraft-server: the tracking of a copy taken back stays: {e}");
+        }
+    }
+    if let Some((library, SourceKind::S3)) = store
+        && !markers.is_empty()
+    {
+        match bucket(state, library).await {
+            Ok(target) => {
+                for (node, path) in &markers {
+                    if !removed.contains(node) {
+                        continue;
+                    }
+                    let key = object_key(&target, path.trim_end_matches('/'))
+                        .map(|key| format!("{key}/"));
+                    if let Some(key) = key
+                        && let Err(e) = state.s3().delete(&target, &key).await
+                    {
+                        eprintln!("sharecraft-server: a folder marker a copy made stays: {e}");
+                    }
+                }
+            }
+            Err(e) => eprintln!(
+                "sharecraft-server: the folder markers of a copy taken back stay: {}",
+                e.code()
+            ),
+        }
+    }
+    drop(lock);
+    let left = now.len().saturating_sub(removed.len());
+    if left > 0 {
+        eprintln!("sharecraft-server: {left} items of a copy are kept where it was made");
+    }
+    left
 }
 
 /// Everything about deleting `node` inside its read-and-write S3 library that is judged before
@@ -3517,6 +3746,9 @@ async fn delete_allowed(
 /// deleted items; one staged in between takes the delete back (the entry is restored and the
 /// objects moved back). Either way the save is written where the file still is.
 ///
+/// A move between libraries passes its `fence` (see [`crate::move_fence`]): judged once the
+/// lock is held, before the bucket is asked (`409 move_item_changed`).
+///
 /// # Errors
 /// As [`delete_allowed`]; `409 source_too_many_objects {count}`, `409 source_too_large_to_move`,
 /// `409 source_changed` (a listing is woken), `409 source_write_blocked` (the store refused: the
@@ -3526,10 +3758,15 @@ pub(crate) async fn delete_to_holding(
     state: &AppState,
     actor: &User,
     node: NodeId,
+    fence: Option<&crate::move_fence::MoveFence>,
 ) -> Result<Restructured, ApiError> {
     let db = state.db();
     let first = delete_allowed(state, actor, node).await?;
     let lock = lock_source(db, first.library).await?;
+    // A move between libraries: what was copied must be what is deleted.
+    if let Some(fence) = fence {
+        fence.check(state).await?;
+    }
     // Judged again once the lock is held: a listing or a write may have run meanwhile.
     let mut plan = delete_allowed(state, actor, node).await?;
     let target = bucket(state, plan.library).await?;
@@ -3577,10 +3814,19 @@ pub(crate) async fn delete_to_holding(
     if let Err(e) = crate::api::nodes::delete_one(state, actor, node).await {
         return Err(undo.run(state, e).await);
     }
-    // A save staged after the look above and before the tree's delete took its node.
-    if !matches!(saving_below(db, &plan).await, Ok(false)) {
+    // A save staged after the look above and before the tree's delete took its node; for a
+    // move, anything else that changed since its copy (judged under the rows a save locks).
+    let refused = match saving_below(db, &plan).await {
+        Ok(false) => match fence {
+            Some(fence) => fence.holds_after_delete(state, false).await.err(),
+            None => None,
+        },
+        Ok(true) => Some(ApiError::SourceItemSaving),
+        Err(e) => Some(e),
+    };
+    if let Some(refused) = refused {
         match tree::apply(state, actor, TreeOp::Restore { id: node }).await {
-            Ok(_) => return Err(undo.run(state, ApiError::SourceItemSaving).await),
+            Ok(_) => return Err(undo.run(state, refused).await),
             Err(e) => eprintln!(
                 "sharecraft-server: a delete with a save staged meanwhile could not be taken \
                  back ({e}); the save stays with the deleted item"

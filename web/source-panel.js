@@ -32,15 +32,87 @@ export function s3Writable(source) {
 }
 
 /**
+ * Whether a connected source accepts changes from this page: a writable, unblocked S3 library, or
+ * a SharePoint library in read-and-write mode (changes queue while SharePoint is away).
+ */
+export function sourceWritable(source) {
+  return s3Writable(source) || (source?.kind === 'sharepoint' && source.mode === 'read_write');
+}
+
+/**
  * What a person may do here, as far as the library's source goes: everything in a library with
- * no source; everything a bucket can do in a writable, unblocked S3 library (moving stays inside
- * the library, see moveStaysInLibrary); nothing otherwise.
+ * no source; everything in a writable S3 or read-and-write SharePoint library (moving between
+ * libraries included, see placeVerdict); nothing otherwise.
  * (The server decides who may add; this only leaves out what it would refuse.)
  */
 export function sourceActions(access, source) {
   if (access === 'none') return { add: true, folder: true, rename: true, move: true, remove: true, copy: true };
-  if (access === 'connected' && s3Writable(source)) return { add: true, folder: true, rename: true, move: true, remove: true, copy: true };
+  if (access === 'connected' && sourceWritable(source)) return { add: true, folder: true, rename: true, move: true, remove: true, copy: true };
   return { ...NO_ACTIONS };
+}
+
+/** Whether the source is a GitHub repository (its answer carries a repository, no kind). */
+function isGithub(source) {
+  return typeof source?.repository === 'string' && !['s3', 'share', 'sharepoint'].includes(source.kind);
+}
+
+/**
+ * Whether Copy is offered on the items of a library that cannot be changed: its items may be
+ * copied OUT (never changed) from a read-only or blocked S3 library, a GitHub library and a
+ * read-only SharePoint library, but not from a file share (the server refuses that).
+ */
+export function sourceCopyable(access, source) {
+  if (access === 'none' || (access === 'connected' && sourceWritable(source))) return true;
+  if (access !== 'connected') return false;
+  return source?.kind === 's3' || source?.kind === 'sharepoint' || isGithub(source);
+}
+
+/** Why a library of this source takes nothing (it is read-only, blocked, GitHub or a share). */
+export function cannotTakeText(source) {
+  return `This is ${unchangeableName(source)}, so it cannot take items.`;
+}
+
+function unchangeableName(source) {
+  if (source?.kind === 's3') return source.mode === 'read_write' ? 'an S3 library whose writes are blocked' : 'a read-only S3 library';
+  if (source?.kind === 'sharepoint') return 'a read-only SharePoint library';
+  if (source?.kind === 'share') return 'a file-share library';
+  return isGithub(source) ? 'a GitHub library' : 'a library that cannot be changed here';
+}
+
+/**
+ * Whether a place in a library may take what the move or copy dialog (or a drop) carries, as the
+ * server would judge it: `{ ok, reason }`. `origin` and `destination` are `{ access, source }` as
+ * the library page keeps them (`access` is 'none', 'connected' or 'unknown'); `sameLibrary` is
+ * whether both are the one library. A library whose source could not be read ('unknown') is left
+ * to the server.
+ *
+ * - Anything goes only into an ordinary library or a writable S3 or read-and-write SharePoint one
+ *   (away included: its changes wait in the queue).
+ * - A move between libraries comes out of an ordinary library or a writable S3 or read-and-write
+ *   SharePoint one; the server copies, then deletes the original. Out of a read-only, blocked,
+ *   GitHub or file-share library it is refused (see moveAcrossLibrariesText).
+ * - A copy OUT of a library that cannot be changed: from S3 (read-only or blocked), GitHub and
+ *   read-only SharePoint into any library that takes items; never from a file share.
+ */
+export function placeVerdict({ mode, origin, destination, sameLibrary = false }) {
+  const takes = destination.access !== 'connected' || sourceWritable(destination.source);
+  if (!takes) return { ok: false, reason: cannotTakeText(destination.source) };
+  if (origin.access !== 'connected' || sourceWritable(origin.source)) return { ok: true, reason: '' };
+  if (mode !== 'copy') {
+    return sameLibrary ? { ok: true, reason: '' } : { ok: false, reason: moveAcrossLibrariesText(origin.source) };
+  }
+  if (origin.source?.kind === 'share') return { ok: false, reason: 'Items in a file-share library cannot be copied out yet.' };
+  return { ok: true, reason: '' };
+}
+
+/**
+ * Whether a deleted item may be restored from the recycle bin, judged by the library it was in
+ * (`access` as sourceAccess answers, `source` its source): only a library with no source or a
+ * writable one takes it back (the server refuses the rest). `{ ok, reason }`.
+ */
+export function restoreVerdict(access, source) {
+  if (access !== 'connected' || sourceWritable(source)) return { ok: true, reason: '' };
+  return { ok: false, reason: `It was in ${unchangeableName(source)}, so it cannot be restored here.` };
 }
 
 /** Whether a refreshed source status means the visible folder may have changed. */
@@ -551,15 +623,20 @@ export function leftBehindText(data) {
   return `Done. ${n.toLocaleString('en-GB')} of the original objects could not be removed from the bucket; they will show up as separate files until someone removes them.`;
 }
 
-/** Whether a move from this library's source stays in the library; a bucket cannot move between libraries. */
+/**
+ * Whether a move from this library's source may go where `trail` ends. A writable S3 or
+ * read-and-write SharePoint library moves anywhere (between libraries the server copies, then
+ * deletes the original); an S3 or SharePoint library that does not take changes keeps its items
+ * in the library (the server refuses moves out of it). Other sources are judged by sourceActions.
+ */
 export function moveStaysInLibrary(source, libraryId, trail) {
-  if (source?.kind !== 's3') return true;
+  if ((source?.kind !== 's3' && source?.kind !== 'sharepoint') || sourceWritable(source)) return true;
   return (trail ?? []).some((step) => step.id === libraryId);
 }
 
-/** Why a move out of a bucket library is not offered. */
-export function moveAcrossLibrariesText() {
-  return 'Items in a library stored in S3 cannot be moved between libraries yet. Copy them instead, or choose a folder in this library.';
+/** Why items of a library that takes no changes cannot be moved to another library. */
+export function moveAcrossLibrariesText(source) {
+  return `Items in ${unchangeableName(source)} cannot be moved to another library. Copy them instead.`;
 }
 
 /**

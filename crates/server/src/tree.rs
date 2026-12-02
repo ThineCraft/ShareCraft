@@ -994,6 +994,111 @@ pub(crate) async fn purge_now(state: &AppState, id: NodeId) -> Result<(), Access
     Ok(())
 }
 
+/// Removes exactly `ids`, items a copy (or a move) made for `actor` and now takes back, each
+/// deleted and purged at once, as the server: no permission of `actor` is needed (the copy
+/// needed only `add`), and each removal is recorded as `node.purged` with no actor, `rollback:
+/// true` and `for` naming `actor`. An id with a live item below it that is not among `ids` is
+/// left, and so is every id above it, so nothing is orphaned; what is in the bin below a removed
+/// id (a file the copy made and deleted again when its content could not be stored) is purged
+/// with it. Answers the ids removed.
+///
+/// # Errors
+/// `OutOfStep` while the tree needs repair; otherwise the Git or database error (what was
+/// removed before it stays removed).
+pub(crate) async fn take_back_made(
+    state: &AppState,
+    actor: &User,
+    ids: &[NodeId],
+) -> Result<Vec<NodeId>, AccessError> {
+    let _turn = state.tree_lock().lock().await;
+    ensure_in_step(state).await?;
+    let tree = read_tree(state.checkpointer()).await.map_err(git_failure)?;
+    let wanted: HashSet<Uuid> = ids.iter().map(|id| id.0).collect();
+    let live = |r: &TreeRecord| r.deleted.is_none() && r.purged.is_none();
+    // An id may go when every live item below it is wanted too.
+    let removable: HashSet<Uuid> = tree
+        .iter()
+        .filter(|r| wanted.contains(&r.id) && live(r))
+        .filter(|r| {
+            below(&tree, r.id)
+                .iter()
+                .all(|b| !live(b) || wanted.contains(&b.id))
+        })
+        .map(|r| r.id)
+        .collect();
+    let tops: Vec<&TreeRecord> = tree
+        .iter()
+        .filter(|r| removable.contains(&r.id))
+        .filter(|r| r.parent.is_none_or(|parent| !removable.contains(&parent)))
+        .collect();
+    let mut removed = Vec::new();
+    for top in tops {
+        let stamp = Stamp {
+            at: now_text(),
+            by: server_author(),
+        };
+        let mut undo: Vec<TreeRecord> = vec![top.clone()];
+        undo.extend(
+            below(&tree, top.id)
+                .into_iter()
+                .filter(|r| r.purged.is_none())
+                .cloned(),
+        );
+        let mut documents = Vec::new();
+        let records: Vec<TreeRecord> = undo
+            .iter()
+            .map(|r| {
+                let mut gone = r.clone();
+                if gone.deleted.is_none() {
+                    gone.deleted = Some(stamp.clone());
+                    gone.deleted_with = Some(top.id);
+                }
+                gone.purged = Some(stamp.clone());
+                gone.bin_stage = None;
+                if gone.kind == kind_word(NodeKind::Document) {
+                    documents.push(DocId(gone.id));
+                }
+                gone
+            })
+            .collect();
+        let id = NodeId(top.id);
+        let kind = parse_kind(&top.kind).unwrap_or(NodeKind::Folder);
+        let plan = Plan {
+            id,
+            message: format!("Take back {} {}", kind_word(kind), top.name),
+            events: vec![NewEvent {
+                kind: "node.purged",
+                actor: None,
+                subject: None,
+                document: document_of(kind, id),
+                node: Some(id),
+                detail: json!({
+                    "name": top.name,
+                    "items": records.len(),
+                    "rollback": true,
+                    "for": actor.id.0.to_string(),
+                }),
+            }],
+            records,
+            undo,
+            ..Plan::default()
+        };
+        let done = commit(state, None, plan).await?;
+        erase_released(state, done).await;
+        for doc in documents {
+            state.rooms().send_to(doc, AccessChange::Deleted);
+        }
+        removed.push(id);
+        removed.extend(
+            below(&tree, top.id)
+                .into_iter()
+                .filter(|r| removable.contains(&r.id))
+                .map(|r| NodeId(r.id)),
+        );
+    }
+    Ok(removed)
+}
+
 /// Purges, as the server, every deleted site whose purge a stop interrupted, then every site
 /// deleted [`records::BIN_DAYS`] days or more before `now` (see [`purge_site`]), one at a time.
 /// Answers how many it purged; a failure is logged and the site left for the next sweep.

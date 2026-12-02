@@ -35,7 +35,6 @@ const PREFIX: &str = "team-structure/";
 
 const ITEM_SAVING: &str = "This is still being saved to the storage. Try again when saving has finished, or discard the save that failed.";
 const CHANGED: &str = "This changed in the storage since ShareCraft last looked. ShareCraft is checking it again; try again in a minute.";
-const UNAVAILABLE: &str = "This cannot be done yet in a library stored in S3.";
 const SEAT: &str = "x-sharecraft-seat";
 
 fn key(path: &str) -> String {
@@ -600,37 +599,39 @@ async fn left_behind_originals_are_reported_and_the_listing_is_woken() {
 }
 
 #[tokio::test]
-async fn moving_into_another_library_is_still_refused() {
+async fn moving_into_another_library_is_a_copy_then_a_delete() {
     let env = Env::new().await;
     env.fake.put(BUCKET, &key("docs/a.txt"), b"a");
     env.fake.put(BUCKET, "elsewhere/inbox/x.txt", b"x");
     let library = env.library("Here").await;
     let other = env.library_at("There", "elsewhere/", "read_write").await;
+    let read_only = env.library_at("Read only", "read-only/", "read_only").await;
     let inbox = env.child(other, "inbox").await;
-    let ordinary = common::Site::library(&env.server).await;
     let docs = env.child(library, "docs").await;
     let file = env.child(docs, "a.txt").await;
 
-    for parent in [inbox, other, ordinary] {
-        let refused = env.move_to(file, parent).await;
-        assert_error(&refused, StatusCode::CONFLICT, "source_action_unavailable");
-        assert_eq!(refused.1["message"], UNAVAILABLE);
-    }
-    // And out of an ordinary library into this one.
-    let (status, body) = env
-        .call(
-            &env.owner,
-            Method::POST,
-            &format!("/api/nodes/{}/children", ordinary.0),
-            Some(json!({ "kind": "folder", "name": "Plain" })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let plain = id_of(&body);
-    let refused = env.move_to(plain, docs).await;
-    assert_error(&refused, StatusCode::CONFLICT, "source_action_unavailable");
+    // Into a library that takes no changes: refused, nothing written (see `library_moves.rs`
+    // for the other directions).
+    let refused = env.move_to(file, read_only).await;
+    assert_error(&refused, StatusCode::CONFLICT, "source_read_only");
     assert!(env.writes().is_empty(), "{:?}", env.writes());
     assert_eq!(env.child(docs, "a.txt").await, file);
+
+    // Into another writable bucket library: copied there, the original held for the bin.
+    let (status, body) = env.move_to(file, inbox).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let moved = id_of(&body);
+    assert_ne!(moved, file);
+    assert_eq!(env.child(inbox, "a.txt").await, moved);
+    assert!(env.object("docs/a.txt").is_none());
+    env.write_now().await;
+    assert_eq!(
+        env.fake
+            .object(BUCKET, "elsewhere/inbox/a.txt")
+            .unwrap()
+            .bytes,
+        b"a"
+    );
 }
 
 #[tokio::test]

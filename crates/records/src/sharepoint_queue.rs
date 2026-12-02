@@ -582,42 +582,214 @@ impl Db {
     /// does not exist, `InvalidSetting` for a name the table refuses.
     pub async fn queue_op(&self, op: &NewOp<'_>) -> Result<i64, AccessError> {
         let mut tx = self.pool().begin().await?;
-        let source: Option<(String, String)> = sqlx::query_as(
-            "select mode, kind from library_sources where library_id = $1 for share",
-        )
-        .bind(op.library.0)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if source
-            .as_ref()
-            .map(|(mode, kind)| (mode.as_str(), kind.as_str()))
-            != Some(("read_write", "sharepoint"))
-        {
-            return Err(AccessError::LibraryReadOnly);
-        }
-        let seq: i64 = sqlx::query_scalar(
-            "insert into sharepoint_ops \
-                 (library_id, node_id, kind, name, parent_id, old_name, old_parent_id, \
-                  base_tag, by_user, made_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning seq",
-        )
-        .bind(op.library.0)
-        .bind(op.node.0)
-        .bind(op.kind.as_str())
-        .bind(op.name)
-        .bind(op.parent.map(|p| p.0))
-        .bind(op.old_name)
-        .bind(op.old_parent.map(|p| p.0))
-        .bind(op.base_tag)
-        .bind(op.by.0)
-        .bind(op.now)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(refused)?;
+        require_writable_with(&mut tx, op.library).await?;
+        let seq = insert_op_with(&mut tx, op).await?;
         tx.commit().await?;
         Ok(seq)
     }
 
+    /// Withdraws the entries at `seqs` (as [`Db::drop_entries`] does) and queues each of `ops`
+    /// after everything already queued (as [`Db::queue_op`] does), in one transaction: either
+    /// every entry is withdrawn and every op queued, or nothing changes. `LibraryReadOnly`
+    /// unless every op's library is a SharePoint library connected read and write.
+    ///
+    /// With a `fence` (a move between libraries), the items are first judged as
+    /// [`Db::fence_holds`] judges them, with their tracking rows' tags, in the same transaction
+    /// and under the same row locks a save takes, before anything is withdrawn: `Ok(false)`, and
+    /// nothing changed, when anything differs or a save is waiting.
+    pub async fn replace_queued(
+        &self,
+        seqs: &[i64],
+        ops: &[NewOp<'_>],
+        fence: Option<&[FenceMark]>,
+    ) -> Result<bool, AccessError> {
+        let mut tx = self.pool().begin().await?;
+        let mut libraries: Vec<NodeId> = ops.iter().map(|op| op.library).collect();
+        libraries.sort_by_key(|library| library.0);
+        libraries.dedup();
+        for library in libraries {
+            require_writable_with(&mut tx, library).await?;
+        }
+        if let Some(fence) = fence
+            && !fence_holds_with(&mut tx, fence, true).await?
+        {
+            return Ok(false);
+        }
+        drop_entries_with(&mut tx, seqs).await?;
+        for op in ops {
+            insert_op_with(&mut tx, op).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Whether the items `marks` names are still as marked, judged in one transaction with the
+    /// rows a save locks locked `FOR UPDATE` (documents, live logs, tracking rows), so a save
+    /// still being made is waited for and seen: each file's stored revision and live log head as
+    /// marked, no save of any file waiting, and with `tags` each tracking row's tag as marked.
+    /// Meant to be asked after the items were deleted from the tree, which from then on refuses
+    /// every new save of them (a stage locks the node's row `FOR SHARE` and refuses a deleted
+    /// one).
+    pub async fn fence_holds(&self, marks: &[FenceMark], tags: bool) -> Result<bool, DbError> {
+        let mut tx = self.pool().begin().await?;
+        let holds = fence_holds_with(&mut tx, marks, tags).await?;
+        tx.commit().await?;
+        Ok(holds)
+    }
+}
+
+/// What one item of something moved between libraries was when it was copied (see
+/// [`Db::fence_holds`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FenceMark {
+    pub node: NodeId,
+    /// Whether it is a file.
+    pub document: bool,
+    /// A file's stored revision.
+    pub revision: Option<String>,
+    /// The head of a file's live log, when it has kept entries.
+    pub live_head: Option<u64>,
+    /// The tag of its tracking row.
+    pub tag: Option<String>,
+}
+
+/// [`Db::fence_holds`] inside the caller's transaction.
+async fn fence_holds_with(
+    conn: &mut PgConnection,
+    marks: &[FenceMark],
+    tags: bool,
+) -> Result<bool, DbError> {
+    let all: Vec<Uuid> = marks.iter().map(|m| m.node.0).collect();
+    let docs: Vec<Uuid> = marks
+        .iter()
+        .filter(|m| m.document)
+        .map(|m| m.node.0)
+        .collect();
+    let revisions: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "select id, revision from documents where id = any($1) order by id for update",
+    )
+    .bind(&docs)
+    .fetch_all(&mut *conn)
+    .await?;
+    let heads: Vec<(Uuid, i64)> = sqlx::query_as(
+        "select document_id, head from live_logs where document_id = any($1) \
+         and format is not null order by document_id for update",
+    )
+    .bind(&docs)
+    .fetch_all(&mut *conn)
+    .await?;
+    let items: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "select node_id, blob_sha from source_items where node_id = any($1) \
+         order by node_id for update",
+    )
+    .bind(&all)
+    .fetch_all(&mut *conn)
+    .await?;
+    let saving: bool =
+        sqlx::query_scalar("select exists (select 1 from source_writes where node_id = any($1))")
+            .bind(&docs)
+            .fetch_one(&mut *conn)
+            .await?;
+    if saving {
+        return Ok(false);
+    }
+    let revisions: std::collections::HashMap<Uuid, Option<String>> =
+        revisions.into_iter().collect();
+    let heads: std::collections::HashMap<Uuid, u64> = heads
+        .into_iter()
+        .map(|(doc, head)| (doc, u64::try_from(head).unwrap_or(0)))
+        .collect();
+    let items: std::collections::HashMap<Uuid, Option<String>> = items.into_iter().collect();
+    Ok(marks.iter().all(|mark| {
+        let id = mark.node.0;
+        let file = !mark.document
+            || (revisions.get(&id).cloned().flatten() == mark.revision
+                && heads.get(&id).copied() == mark.live_head);
+        let tagged = !tags || items.get(&id).cloned().flatten() == mark.tag;
+        file && tagged
+    }))
+}
+
+/// `LibraryReadOnly` unless `library` is a SharePoint library connected read and write; its
+/// connection row is locked `FOR SHARE` for the rest of the transaction, so a switch to
+/// read-only cannot slip between (the switch counts the queue under the same lock).
+async fn require_writable_with(
+    conn: &mut PgConnection,
+    library: NodeId,
+) -> Result<(), AccessError> {
+    let source: Option<(String, String)> =
+        sqlx::query_as("select mode, kind from library_sources where library_id = $1 for share")
+            .bind(library.0)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if source
+        .as_ref()
+        .map(|(mode, kind)| (mode.as_str(), kind.as_str()))
+        != Some(("read_write", "sharepoint"))
+    {
+        return Err(AccessError::LibraryReadOnly);
+    }
+    Ok(())
+}
+
+/// Inserts the structure change `op` after everything already queued; answers its `seq`.
+async fn insert_op_with(conn: &mut PgConnection, op: &NewOp<'_>) -> Result<i64, AccessError> {
+    sqlx::query_scalar(
+        "insert into sharepoint_ops \
+             (library_id, node_id, kind, name, parent_id, old_name, old_parent_id, \
+              base_tag, by_user, made_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning seq",
+    )
+    .bind(op.library.0)
+    .bind(op.node.0)
+    .bind(op.kind.as_str())
+    .bind(op.name)
+    .bind(op.parent.map(|p| p.0))
+    .bind(op.old_name)
+    .bind(op.old_parent.map(|p| p.0))
+    .bind(op.base_tag)
+    .bind(op.by.0)
+    .bind(op.now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(refused)
+}
+
+/// Removes the entries at `seqs`, of either kind, as [`Db::drop_entries`] does, inside the
+/// caller's transaction; answers how many there were.
+async fn drop_entries_with(conn: &mut PgConnection, seqs: &[i64]) -> Result<u64, DbError> {
+    // The tracking rows first, then the pending rows: the order [`Db::stage_write`] takes.
+    let nodes: Vec<Uuid> = sqlx::query_scalar(
+        "select node_id from source_writes where seq = any($1) order by node_id",
+    )
+    .bind(seqs)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query("select 1 from source_items where node_id = any($1) order by node_id for update")
+        .bind(&nodes)
+        .fetch_all(&mut *conn)
+        .await?;
+    let writes: Vec<Uuid> =
+        sqlx::query_scalar("delete from source_writes where seq = any($1) returning node_id")
+            .bind(seqs)
+            .fetch_all(&mut *conn)
+            .await?;
+    for node in &writes {
+        sqlx::query("update source_items set revision = $2 where node_id = $1")
+            .bind(node)
+            .bind(new_external_revision())
+            .execute(&mut *conn)
+            .await?;
+    }
+    let ops = sqlx::query("delete from sharepoint_ops where seq = any($1)")
+        .bind(seqs)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    Ok(ops + u64::try_from(writes.len()).unwrap_or(0))
+}
+
+impl Db {
     /// Every entry of `library`'s queue, content and structure changes, in the order they were
     /// made.
     pub async fn sharepoint_queue(&self, library: NodeId) -> Result<Vec<QueueEntry>, DbError> {
@@ -905,38 +1077,9 @@ impl Db {
     /// bytes are withdrawn; its content is SharePoint's again), as [`Db::drop_write`] does.
     pub async fn drop_entries(&self, seqs: &[i64]) -> Result<u64, DbError> {
         let mut tx = self.pool().begin().await?;
-        // The tracking rows first, then the pending rows: the order [`Db::stage_write`] takes.
-        let nodes: Vec<Uuid> = sqlx::query_scalar(
-            "select node_id from source_writes where seq = any($1) order by node_id",
-        )
-        .bind(seqs)
-        .fetch_all(&mut *tx)
-        .await?;
-        sqlx::query(
-            "select 1 from source_items where node_id = any($1) order by node_id for update",
-        )
-        .bind(&nodes)
-        .fetch_all(&mut *tx)
-        .await?;
-        let writes: Vec<Uuid> =
-            sqlx::query_scalar("delete from source_writes where seq = any($1) returning node_id")
-                .bind(seqs)
-                .fetch_all(&mut *tx)
-                .await?;
-        for node in &writes {
-            sqlx::query("update source_items set revision = $2 where node_id = $1")
-                .bind(node)
-                .bind(new_external_revision())
-                .execute(&mut *tx)
-                .await?;
-        }
-        let ops = sqlx::query("delete from sharepoint_ops where seq = any($1)")
-            .bind(seqs)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        let dropped = drop_entries_with(&mut tx, seqs).await?;
         tx.commit().await?;
-        Ok(ops + u64::try_from(writes.len()).unwrap_or(0))
+        Ok(dropped)
     }
 
     /// How many entries of `library`'s queue are waiting to be sent (any that is not failed,

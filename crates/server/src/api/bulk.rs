@@ -8,7 +8,9 @@
 //! (`source_read_only`). A move or copy inside a read-and-write S3 library goes through the bucket, as
 //! the single-item route does, taking the library's source lock once for each item; a copy out of
 //! an S3 library or into a read-and-write one goes through ShareCraft, as the single-item route
-//! copies it.
+//! copies it. A move into, out of or between read-and-write S3 and SharePoint libraries is a copy
+//! and then a delete of the original, as the single-item route makes it; its `new_id` names the
+//! moved item.
 
 use axum::Json;
 use axum::extract::State;
@@ -17,8 +19,8 @@ use records::{FileType, ScanState};
 use serde::{Deserialize, Serialize};
 
 use super::nodes::{
-    InStore, copy_checked, delete_checked, move_one, node_id, require_not_connected_for,
-    restore_checked, restructure_place,
+    InStore, MoveRoute, copy_checked, delete_checked, move_across, move_one, move_route, node_id,
+    restore_checked,
 };
 use super::{ApiError, JsonBody, to_completion};
 use crate::AppState;
@@ -68,7 +70,7 @@ pub(crate) struct ItemResult {
     /// For `held`, the scan state that holds the file's content.
     #[serde(skip_serializing_if = "Option::is_none")]
     scan: Option<ScanState>,
-    /// For a copy, the new item.
+    /// For a copy, or a move between libraries, the new item.
     #[serde(skip_serializing_if = "Option::is_none")]
     new_id: Option<String>,
     /// For a copy or a restore whose name had to change, the name before and after.
@@ -140,18 +142,9 @@ pub(crate) async fn run(
     let hub_state = state.clone();
     let results = to_completion(async move {
         let mut results = Vec::with_capacity(body.items.len());
-        // Where a move goes is judged once for every item: into a connected library, each is
-        // refused as the single-item route refuses it. A copy is judged with its item (it may
-        // go into the library its item is in).
-        let into = match (op, parent) {
-            (BulkOp::Move, Some(parent)) => require_not_connected_for(state.db(), actor.id, parent)
-                .await
-                .err(),
-            _ => None,
-        };
         for item in body.items {
             let done = match node_id(&item) {
-                Ok(id) => one(&state, &actor, op, id, parent, into.clone()).await,
+                Ok(id) => one(&state, &actor, op, id, parent).await,
                 Err(e) => Err(e),
             };
             results.push(match done {
@@ -202,21 +195,33 @@ pub(crate) async fn run(
     Ok(Json(results))
 }
 
-/// Does `op` to `id` for `actor`. `into` is the refusal of `parent`, judged once by the caller
-/// (`source_read_only` for a connected library).
+/// Does `op` to `id` for `actor`.
 async fn one(
     state: &AppState,
     actor: &records::User,
     op: BulkOp,
     id: NodeId,
     parent: Option<NodeId>,
-    into: Option<ApiError>,
 ) -> Result<Done, ApiError> {
     match (op, parent) {
         (BulkOp::Move, Some(parent)) => {
-            // Out of, into or between connected libraries: refused as the single-item route
-            // refuses it. Inside a read-and-write S3 library: through the bucket.
-            if let Some(store) = restructure_place(state.db(), actor.id, id, Some(parent)).await? {
+            // As the single-item route moves it: inside a read-and-write library through its
+            // store; into, out of or between read-and-write S3 and SharePoint libraries as a copy
+            // and then a delete of the original; out of or into any other connected library
+            // refused.
+            let route = move_route(state.db(), actor.id, id, parent).await?;
+            let store = match route {
+                MoveRoute::Across => {
+                    let copied = move_across(state, actor, id, parent, None).await?;
+                    return Ok(Done {
+                        new_id: Some(copied.id().to_owned()),
+                        renamed: copied.renamed().map(|(from, to)| Renamed { from, to }),
+                        left_behind: None,
+                    });
+                }
+                MoveRoute::Within(store) => store,
+            };
+            if let Some(store) = store {
                 let done = match store {
                     InStore::S3 => rename_or_move(state, actor, id, None, Some(parent)).await?,
                     InStore::SharePoint => {
@@ -234,9 +239,6 @@ async fn one(
                     left_behind: (done.left_behind > 0).then_some(done.left_behind),
                     ..Done::default()
                 });
-            }
-            if let Some(refused) = into {
-                return Err(refused);
             }
             move_one(state, actor, id, parent)
                 .await

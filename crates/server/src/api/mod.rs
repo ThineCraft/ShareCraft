@@ -87,6 +87,19 @@ const SHAREPOINT_FILE_OPEN: &str = "This file is open for editing, or was a mome
 /// The `message` of `409 source_item_saving`.
 const SOURCE_ITEM_SAVING: &str = "This is still being saved to the storage. Try again when saving has finished, or discard the save that failed.";
 
+/// The `message` of `409 move_item_busy`.
+const MOVE_ITEM_BUSY: &str = "This is open for editing, or has changes still being saved. Try \
+     again once it is closed and everything is saved.";
+
+/// The `message` of `409 move_item_changed`.
+const MOVE_ITEM_CHANGED: &str =
+    "This changed while it was being moved, so it was left where it was. Try again.";
+
+/// The `message` of `409 move_copy_kept`.
+const MOVE_COPY_KEPT: &str = "This could not be moved, and its copy was changed where it went \
+     (or could not all be removed), so both are kept: the original where it was, and the copy \
+     where it was going.";
+
 /// The `message` of `409 source_too_large_to_move`.
 const SOURCE_TOO_LARGE_TO_MOVE: &str = "Files over 5 GiB in S3 storage cannot be renamed, moved, copied or deleted from ShareCraft yet.";
 
@@ -594,6 +607,17 @@ pub(crate) enum ApiError {
     /// read-only while a file in it has live edits after its last saved checkpoint (the room
     /// emptied before saving them): they reach the queue only when the file opens again.
     SharePointUnsavedEdits,
+    /// 409 `move_item_busy`: a move between libraries (a copy, then a delete of the original)
+    /// waits while a file in what is moved is open in a room, has live edits not yet saved, or
+    /// has a save still waiting to be written: the delete would lose them.
+    MoveItemBusy,
+    /// 409 `move_item_changed`: what was moved between libraries changed between its copy and
+    /// the delete of the original; the copy was taken back and the original kept.
+    MoveItemChanged,
+    /// 409 `move_copy_kept`: a move between libraries did not delete the original (for the
+    /// `reason` code given), and its copy could not all be taken back (part of it was changed
+    /// where it went, or the clean-up failed): both are kept.
+    MoveCopyKept(&'static str),
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -884,6 +908,9 @@ impl ApiError {
             ApiError::SharePointRoomOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SharePointFileOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SharePointUnsavedEdits => (StatusCode::CONFLICT, "sharepoint_unsaved_edits"),
+            ApiError::MoveItemBusy => (StatusCode::CONFLICT, "move_item_busy"),
+            ApiError::MoveItemChanged => (StatusCode::CONFLICT, "move_item_changed"),
+            ApiError::MoveCopyKept(_) => (StatusCode::CONFLICT, "move_copy_kept"),
             ApiError::SourceTooLargeToMove => (StatusCode::CONFLICT, "source_too_large_to_move"),
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
@@ -1299,6 +1326,11 @@ impl IntoResponse for ApiError {
             }
             ApiError::SharePointUnsavedEdits => {
                 json!({ "error": code, "message": SHAREPOINT_UNSAVED_EDITS })
+            }
+            ApiError::MoveItemBusy => json!({ "error": code, "message": MOVE_ITEM_BUSY }),
+            ApiError::MoveItemChanged => json!({ "error": code, "message": MOVE_ITEM_CHANGED }),
+            ApiError::MoveCopyKept(reason) => {
+                json!({ "error": code, "reason": reason, "message": MOVE_COPY_KEPT })
             }
             ApiError::SourceTooLargeToMove => {
                 json!({ "error": code, "message": SOURCE_TOO_LARGE_TO_MOVE })

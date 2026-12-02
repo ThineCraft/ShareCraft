@@ -292,6 +292,29 @@ test('sourceActions refuses everything in read-only, blocked, GitHub, share and 
   assert.deepEqual(sourceActions('connected', null), NONE);
 });
 
+const SHAREPOINT_RW = { kind: 'sharepoint', state: 'ok', mode: 'read_write', write_state: 'ok' };
+
+test('sourceActions allows add, folder, rename, move, remove and copy in a read-and-write SharePoint library', () => {
+  assert.deepEqual(sourceActions('connected', SHAREPOINT_RW), ALL);
+  assert.deepEqual(sourceActions('connected', { ...SHAREPOINT_RW, state: 'syncing' }), ALL);
+  // Away: changes wait in the queue until SharePoint is back (D126).
+  assert.deepEqual(sourceActions('connected', { ...SHAREPOINT_RW, write_state: 'away' }), ALL);
+});
+
+test('sourceActions refuses everything in a read-only SharePoint library', () => {
+  assert.deepEqual(sourceActions('connected', { ...SHAREPOINT_RW, mode: 'read_only' }), NONE);
+  assert.deepEqual(sourceActions('connected', { kind: 'sharepoint', state: 'ok' }), NONE);
+});
+
+test('moveAcrossLibrariesText names the library that takes no changes', () => {
+  assert.match(moveAcrossLibrariesText({ kind: 'sharepoint', mode: 'read_only' }), /read-only SharePoint/);
+  assert.match(moveAcrossLibrariesText({ kind: 's3', mode: 'read_only' }), /read-only S3/);
+  assert.match(moveAcrossLibrariesText({ kind: 's3', mode: 'read_write', write_state: 'blocked' }), /blocked/);
+  assert.match(moveAcrossLibrariesText({ repository: 'o/r' }), /GitHub/);
+  assert.match(moveAcrossLibrariesText({ kind: 'share' }), /file-share/);
+  assert.match(moveAcrossLibrariesText(null), /cannot be moved to another library/);
+});
+
 test('sourceActions allows everything in a library with no source', () => {
   assert.deepEqual(sourceActions('none', null), { add: true, folder: true, rename: true, move: true, remove: true, copy: true });
 });
@@ -470,13 +493,32 @@ test('left_behind has its own sentence', () => {
   assert.equal(leftBehindText(null), '');
 });
 
-test('a move stays inside its S3 library, and says why when it would leave', () => {
-  assert.equal(moveStaysInLibrary(WRITABLE, 'lib1', [{ id: 's' }, { id: 'lib1' }, { id: 'f' }]), true);
-  assert.equal(moveStaysInLibrary(WRITABLE, 'lib1', [{ id: 's' }, { id: 'lib2' }]), false);
-  assert.equal(moveStaysInLibrary(WRITABLE, 'lib1', []), false);
-  assert.equal(moveStaysInLibrary(null, 'lib1', [{ id: 'lib2' }]), true);
-  assert.equal(moveStaysInLibrary({ repository: 'o/r' }, 'lib1', [{ id: 'lib2' }]), true);
-  assert.match(moveAcrossLibrariesText(), /between libraries/);
+test('a writable store moves anywhere; an S3 or SharePoint library that takes no changes keeps its items', () => {
+  // Between libraries the server copies, then deletes the original.
+  const inside = [{ id: 's' }, { id: 'lib1' }, { id: 'f' }];
+  const outside = [{ id: 's' }, { id: 'lib2' }];
+  const free = [
+    null, // ordinary
+    WRITABLE,
+    { kind: 'sharepoint', state: 'ok', mode: 'read_write' },
+    { kind: 'sharepoint', state: 'away', mode: 'read_write' },
+    { repository: 'o/r' }, // GitHub and file shares offer no move at all (sourceActions)
+    { kind: 'share', mode: 'read_write' },
+  ];
+  for (const source of free) {
+    assert.equal(moveStaysInLibrary(source, 'lib1', inside), true);
+    assert.equal(moveStaysInLibrary(source, 'lib1', outside), true);
+  }
+  assert.equal(moveStaysInLibrary(WRITABLE, 'lib1', []), true);
+  const closed = [
+    { kind: 's3', mode: 'read_only' },
+    { kind: 's3', mode: 'read_write', write_state: 'blocked' },
+    { kind: 'sharepoint', mode: 'read_only' },
+  ];
+  for (const source of closed) {
+    assert.equal(moveStaysInLibrary(source, 'lib1', inside), true);
+    assert.equal(moveStaysInLibrary(source, 'lib1', outside), false);
+  }
 });
 
 test('modeSwitchText offers only the switch the person may make', () => {
@@ -729,4 +771,110 @@ test('contentRevision uses the share tag only for an external file with no sessi
 test('shareConnectErrorText words the folder-in-use refusal and leaves other codes empty', () => {
   assert.match(shareConnectErrorText('share_location_in_use'), /Another library already shows this folder/);
   assert.equal(shareConnectErrorText('name_taken'), '');
+});
+
+// ---- destinations, copy-out and restore ----
+
+import {
+  placeVerdict,
+  restoreVerdict,
+  sourceCopyable,
+  cannotTakeText,
+} from './source-panel.js';
+
+const PLAIN = { access: 'none', source: null };
+const conn = (source) => ({ access: 'connected', source });
+const S3_RW = conn({ kind: 's3', state: 'ok', mode: 'read_write', write_state: 'ok' });
+const S3_RO = conn({ kind: 's3', state: 'ok', mode: 'read_only' });
+const S3_BLOCKED = conn({ kind: 's3', state: 'ok', mode: 'read_write', write_state: 'blocked' });
+const SP_RW = conn({ kind: 'sharepoint', state: 'ok', mode: 'read_write', write_state: 'away' });
+const SP_RO = conn({ kind: 'sharepoint', state: 'ok', mode: 'read_only' });
+const GH = conn({ repository: 'o/r', branch: 'main', state: 'ok' });
+const FILESHARE = conn({ kind: 'share', state: 'ok', mode: 'read_write', write_state: 'ok' });
+const verdict = (mode, origin, destination, sameLibrary = false) => placeVerdict({ mode, origin, destination, sameLibrary });
+
+test('sourceCopyable offers Copy out of read-only S3, GitHub and read-only SharePoint, not a file share', () => {
+  assert.equal(sourceCopyable('none', null), true);
+  assert.equal(sourceCopyable('connected', S3_RO.source), true);
+  assert.equal(sourceCopyable('connected', S3_BLOCKED.source), true);
+  assert.equal(sourceCopyable('connected', GH.source), true);
+  assert.equal(sourceCopyable('connected', SP_RO.source), true);
+  assert.equal(sourceCopyable('connected', SP_RW.source), true);
+  assert.equal(sourceCopyable('connected', FILESHARE.source), false);
+  assert.equal(sourceCopyable('unknown', null), false);
+});
+
+test('a library that cannot be changed takes no move or copy, with a reason', () => {
+  for (const mode of ['move', 'copy']) {
+    for (const destination of [S3_RO, S3_BLOCKED, SP_RO, GH, FILESHARE]) {
+      const result = verdict(mode, PLAIN, destination);
+      assert.equal(result.ok, false);
+      assert.match(result.reason, /cannot take items/);
+    }
+  }
+  assert.match(cannotTakeText(S3_RO.source), /read-only S3/);
+  assert.match(cannotTakeText(S3_BLOCKED.source), /blocked/);
+  assert.match(cannotTakeText(GH.source), /GitHub/);
+  assert.match(cannotTakeText(FILESHARE.source), /file-share/);
+});
+
+// Every kind of library, and which of them take items and may be moved out of.
+const SP_OK = conn({ kind: 'sharepoint', state: 'ok', mode: 'read_write', write_state: 'ok' });
+const PLACES = { PLAIN, S3_RW, S3_BLOCKED, S3_RO, SP_OK, SP_AWAY: SP_RW, SP_RO, GH, FILESHARE };
+const TAKES = new Set(['PLAIN', 'S3_RW', 'SP_OK', 'SP_AWAY']);
+
+test('a move between libraries comes out of and goes into ordinary or writable libraries only', () => {
+  // As the server's move_route: the origin may be deleted from, the destination takes a copy.
+  for (const [from, origin] of Object.entries(PLACES)) {
+    for (const [to, destination] of Object.entries(PLACES)) {
+      const result = verdict('move', origin, destination);
+      assert.equal(result.ok, TAKES.has(from) && TAKES.has(to), `move ${from} -> ${to}`);
+      if (!TAKES.has(to)) assert.match(result.reason, /cannot take items/, `move ${from} -> ${to}`);
+      else if (!TAKES.has(from)) assert.match(result.reason, /cannot be moved to another library/, `move ${from} -> ${to}`);
+    }
+  }
+});
+
+test('a move inside one library is allowed where the library takes changes', () => {
+  for (const [name, place] of Object.entries(PLACES)) {
+    assert.equal(verdict('move', place, place, true).ok, TAKES.has(name), name);
+  }
+});
+
+test('copies come out of every library but a file share, into any library that takes items', () => {
+  // As the server's copy_place: out of S3 or SharePoint (either mode) through ShareCraft, out of
+  // GitHub as an ordinary copy (its files are in ShareCraft's store, so SharePoint takes them
+  // too), never out of a file share.
+  for (const [from, origin] of Object.entries(PLACES)) {
+    for (const [to, destination] of Object.entries(PLACES)) {
+      const result = verdict('copy', origin, destination);
+      assert.equal(result.ok, from !== 'FILESHARE' && TAKES.has(to), `copy ${from} -> ${to}`);
+      if (!TAKES.has(to)) assert.match(result.reason, /cannot take items/, `copy ${from} -> ${to}`);
+      else if (from === 'FILESHARE') assert.match(result.reason, /file-share/);
+    }
+  }
+});
+
+test('copies inside one library are allowed where the library takes changes', () => {
+  for (const [name, place] of Object.entries(PLACES)) {
+    assert.equal(verdict('copy', place, place, true).ok, TAKES.has(name), name);
+  }
+});
+
+test('a library whose source could not be read is left to the server', () => {
+  const unknown = { access: 'unknown', source: null };
+  assert.equal(verdict('copy', PLAIN, unknown).ok, true);
+  assert.equal(verdict('move', PLAIN, unknown).ok, true);
+});
+
+test('restoreVerdict refuses read-only, blocked, GitHub and share libraries only', () => {
+  assert.equal(restoreVerdict('none', null).ok, true);
+  assert.equal(restoreVerdict('unknown', null).ok, true);
+  assert.equal(restoreVerdict('connected', S3_RW.source).ok, true);
+  assert.equal(restoreVerdict('connected', SP_RW.source).ok, true);
+  for (const place of [S3_RO, S3_BLOCKED, SP_RO, GH, FILESHARE]) {
+    const result = restoreVerdict('connected', place.source);
+    assert.equal(result.ok, false);
+    assert.match(result.reason, /cannot be restored/);
+  }
 });
