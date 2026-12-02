@@ -550,17 +550,13 @@ fn collect_temps(c: &ShareConn, relative: &str, found: &mut Vec<(String, i64)>) 
     }
 }
 
-/// Removes the held items in the holding folder whose date folder is older than
-/// `older_than_days`, except those named in `keep` (D162); answers how many went. Nothing
-/// outside the holding folder is touched.
-pub async fn sweep_holding(c: &ShareConn, older_than_days: u32, keep: &HashSet<String>) -> usize {
+/// Removes the held items in the holding folder whose date folder is before `cutoff`, except
+/// those named in `keep` (D162); answers how many went. Nothing outside the holding folder is
+/// touched.
+pub async fn sweep_holding(c: &ShareConn, cutoff: Date, keep: &HashSet<String>) -> usize {
     let c = c.clone();
     let keep = keep.clone();
     blocking(move || {
-        let today = time::OffsetDateTime::now_utc().date();
-        let cutoff = today
-            .checked_sub(time::Duration::days(i64::from(older_than_days)))
-            .unwrap_or(Date::MIN);
         let mut removed = 0;
         for kind in ["deleted", "covered"] {
             let kind_dir = format!("{BIN}/{kind}");

@@ -2972,9 +2972,8 @@ struct AcrossPlan {
     bytes: u64,
 }
 
-/// Where `node` of a connected library is read from for a copy out of it: `409
-/// source_copy_unavailable` for a file share, whose files are not copied yet (they have no
-/// stored revision to copy from).
+/// Where `node` of a connected library is read from for a copy out of it. A file share's files
+/// are read as SharePoint's are (held bytes, else read through the external-content cache).
 async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let Some(library) = db.source_library_of(node).await.map_err(unavailable)? else {
@@ -2982,9 +2981,8 @@ async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     };
     match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _)) if config.kind == SourceKind::S3 => Ok(AcrossFrom::Bucket(library)),
-        Some((config, _)) if config.kind == SourceKind::SharePoint => Ok(AcrossFrom::SharePoint),
-        Some((config, _)) if config.kind == SourceKind::Share => {
-            Err(ApiError::SourceCopyUnavailable)
+        Some((config, _)) if matches!(config.kind, SourceKind::SharePoint | SourceKind::Share) => {
+            Ok(AcrossFrom::SharePoint)
         }
         _ => Ok(AcrossFrom::Tree),
     }
@@ -3125,7 +3123,7 @@ async fn ordinary_copy_name(
 /// that is judged before a byte is read or anything is made:
 ///
 /// - where it comes from: `404` for someone who cannot see it, `view` on it, a file or folder,
-///   `409 source_copy_unavailable` out of a file share; out of a bucket `409
+///   out of a bucket `409
 ///   source_item_saving` while it or anything inside has a change not yet written and `409
 ///   source_unavailable {reason: archived}` for anything in archive storage;
 /// - where it goes: what [`writable_place`] says of `parent` (`409 source_read_only`, `409
@@ -4298,13 +4296,18 @@ pub(crate) async fn release_held(
     let Some(held) = db.held(entry).await.map_err(unavailable)? else {
         return Ok(true);
     };
-    let writable = db
-        .source_of(held.library)
-        .await
-        .map_err(unavailable)?
-        .is_some_and(|(config, _)| {
-            config.kind == SourceKind::S3 && config.mode == SourceMode::ReadWrite
-        });
+    let source = db.source_of(held.library).await.map_err(unavailable)?;
+    // A file share's holding folder is emptied through its queue (D162).
+    if source
+        .as_ref()
+        .is_some_and(|(config, _)| config.kind == SourceKind::Share)
+    {
+        crate::share_queue::purged(state, held.library, entry).await;
+        return Ok(true);
+    }
+    let writable = source.is_some_and(|(config, _)| {
+        config.kind == SourceKind::S3 && config.mode == SourceMode::ReadWrite
+    });
     // A library whose writes are blocked is not written either: the purge goes ahead as in a
     // read-only one.
     let blocked = matches!(

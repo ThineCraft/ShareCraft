@@ -144,6 +144,37 @@ impl Db {
         Ok(())
     }
 
+    /// The places in the holding folder of the share library `library` that something still
+    /// names: a bin entry's held item, a kept version's covered copy. The daily sweep spares them.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn share_holding_named(&self, library: NodeId) -> Result<Vec<String>, DbError> {
+        let named: Vec<String> = sqlx::query_scalar(
+            "select root from source_held where library_id = $1 \
+             union \
+             select held_path from source_versions \
+              where library_id = $1 and held_path is not null",
+        )
+        .bind(library.0)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(named)
+    }
+
+    /// Whether `node` was purged from the bin.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn is_purged(&self, node: NodeId) -> Result<bool, DbError> {
+        let purged: Option<bool> =
+            sqlx::query_scalar("select purged_at is not null from nodes where id = $1")
+                .bind(node.0)
+                .fetch_optional(self.pool())
+                .await?;
+        Ok(purged.unwrap_or(false))
+    }
+
     /// The share libraries waiting to become read and write.
     ///
     /// # Errors

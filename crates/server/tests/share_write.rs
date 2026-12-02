@@ -533,7 +533,8 @@ async fn sweep_holding_spares_what_is_kept() {
     let keep: HashSet<String> =
         [".sharecraft-bin/deleted/2020-01-01/e2/kept.txt".to_owned()].into();
 
-    let removed = sweep_holding(&c, 94, &keep).await;
+    let cutoff = recent - time::Duration::days(94);
+    let removed = sweep_holding(&c, cutoff, &keep).await;
 
     assert_eq!(removed, 2);
     assert!(!share.exists(".sharecraft-bin/deleted/2020-01-01/e1"));

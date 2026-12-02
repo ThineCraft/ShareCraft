@@ -132,8 +132,9 @@ impl EntrySender for ShareSender {
 }
 
 /// Sends the entries of the file-share library `library` that may go at `now`; how many were
-/// acted on.
+/// acted on. The first call starts the holding folders' daily sweep ([`sweep_share_holding`]).
 pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetDateTime) -> usize {
+    start_sweep(state);
     write_queue::drive_entries::<ShareSender>(state, library, QueueKind::FileShare, now).await
 }
 
@@ -412,9 +413,17 @@ async fn send_row(
     // A file restored from the bin whose copy waits in the holding folder: it goes back there
     // first (D162), and is not written again when its bytes are the ones restored.
     let mut base = base;
+    let mut target = target;
     if remote.is_none() {
         match back_from_holding(state, conn, row.node, &target, seq, now).await {
-            Ok(Some(back)) => base = Some(back),
+            Ok(Some((back, path))) => {
+                if path != target {
+                    renamed_by_sharepoint(state, row.library, row.node, row.by, last_name(&path))
+                        .await;
+                }
+                base = Some(back);
+                target = path;
+            }
             Ok(None) => {}
             Err(step) => return step,
         }
@@ -687,9 +696,10 @@ async fn keep_covered(
     );
 }
 
-/// A restored file whose copy waits in the holding folder goes back to `target` (D162). Its
-/// base there is answered, so the bytes are written over it only when they differ; `None` when
-/// nothing is held, the copy is gone, or `target` is taken (then it goes as a new file).
+/// A restored file whose copy waits in the holding folder goes back to `target` (D162),
+/// numbered `(2)` to `(20)` when that name is taken there. Its base there and the path it went
+/// to are answered, so the bytes are written over it only when they differ; `None` when nothing
+/// is held, the copy is gone, or every name is taken (then it goes as a new file).
 async fn back_from_holding(
     state: &AppState,
     conn: &ShareConn,
@@ -697,7 +707,7 @@ async fn back_from_holding(
     target: &str,
     seq: i64,
     now: OffsetDateTime,
-) -> Result<Option<ShareBase>, Step> {
+) -> Result<Option<(ShareBase, String)>, Step> {
     let db = state.db();
     let held = match db.held(node).await {
         Ok(Some(held)) => held,
@@ -707,29 +717,40 @@ async fn back_from_holding(
             return Err(Step::Untouched);
         }
     };
-    match share_write::from_bin(conn, &held.root, target).await {
-        Ok(()) => {
-            if let Err(e) = db.forget_held(node).await {
-                eprintln!("sharecraft-server: cannot forget a held item: {e}");
+    for n in 1..=LAST_NUMBER {
+        let to = if n == 1 {
+            target.to_owned()
+        } else {
+            join(parent_path(target), &nth_name(last_name(target), false, n))
+        };
+        match share_write::from_bin(conn, &held.root, &to).await {
+            Ok(()) => {
+                if let Err(e) = db.forget_held(node).await {
+                    eprintln!("sharecraft-server: cannot forget a held item: {e}");
+                }
+                return match stat_of(conn, &to).await {
+                    Ok(stat) => Ok(Some((
+                        ShareBase {
+                            size: stat.size,
+                            modified_ns: stat.mtime_ns,
+                            sha256: None,
+                        },
+                        to,
+                    ))),
+                    Err(fault) => Err(failed(state, conn, seq, Some(node), &fault, now).await),
+                };
             }
-            match stat_of(conn, target).await {
-                Ok(stat) => Ok(Some(ShareBase {
-                    size: stat.size,
-                    modified_ns: stat.mtime_ns,
-                    sha256: None,
-                })),
-                Err(fault) => Err(failed(state, conn, seq, Some(node), &fault, now).await),
+            Err(ShareFault::NameTaken) => {}
+            Err(ShareFault::Gone) => {
+                if let Err(e) = db.forget_held(node).await {
+                    eprintln!("sharecraft-server: cannot forget a held item: {e}");
+                }
+                return Ok(None);
             }
+            Err(fault) => return Err(failed(state, conn, seq, Some(node), &fault, now).await),
         }
-        Err(ShareFault::NameTaken) => Ok(None),
-        Err(ShareFault::Gone) => {
-            if let Err(e) = db.forget_held(node).await {
-                eprintln!("sharecraft-server: cannot forget a held item: {e}");
-            }
-            Ok(None)
-        }
-        Err(fault) => Err(failed(state, conn, seq, Some(node), &fault, now).await),
     }
+    Ok(None)
 }
 
 // ---- structure -----------------------------------------------------------------------------
@@ -1020,6 +1041,15 @@ async fn send_delete(
     };
     if let Some(remote) = remote {
         match to_bin(conn, &remote, entry.node.0, now.date()).await {
+            // Purged from the bin before its delete went out: nothing is held for it.
+            Ok(held) if is_purged(state, entry.node).await => {
+                if let Err(fault) = share_write::purge_held(conn, &held).await {
+                    eprintln!(
+                        "sharecraft-server: a purged item stays in the holding folder until the \
+                         sweep: {fault:?}"
+                    );
+                }
+            }
             Ok(held) => {
                 if let Err(e) = db
                     .hold_record(entry.node, conn.library, &held, 1, now)
@@ -1161,7 +1191,8 @@ async fn send_restore(
     Step::Acted
 }
 
-/// A purge: the held item is removed from the holding folder.
+/// A purge: the held item (its path in the holding folder is the op's `name`, kept when the
+/// purge was queued) is removed from the holding folder.
 async fn send_purge(
     state: &AppState,
     conn: &ShareConn,
@@ -1170,14 +1201,18 @@ async fn send_purge(
 ) -> Step {
     let db = state.db();
     let held = match db.held(entry.node).await {
-        Ok(held) => held,
+        Ok(held) => held.map(|held| held.root),
         Err(e) => {
             eprintln!("sharecraft-server: cannot read a held item: {e}");
             return Step::Untouched;
         }
     };
-    if let Some(held) = held {
-        if let Err(fault) = share_write::purge_held(conn, &held.root).await {
+    let queued = match &entry.what {
+        Queued::Op { name, .. } => name.clone(),
+        Queued::Content(_) => None,
+    };
+    if let Some(root) = held.or(queued) {
+        if let Err(fault) = share_write::purge_held(conn, &root).await {
             return failed(state, conn, entry.seq, Some(entry.node), &fault, now).await;
         }
         if let Err(e) = db.forget_held(entry.node).await {
@@ -1381,13 +1416,196 @@ pub(crate) async fn restore(
     restored
 }
 
-/// Told when the bin entry `entry` of the file-share library `library` is purged.
-#[expect(
-    dead_code,
-    reason = "the file-share track calls it from the purge (Task 6)"
-)]
+/// Whether the node `node` was purged from the bin.
+async fn is_purged(state: &AppState, node: NodeId) -> bool {
+    state.db().is_purged(node).await.unwrap_or(false)
+}
+
+/// Told when the bin entry `entry` of the file-share library `library` is purged (D162). In a
+/// read-and-write library whose writes are not blocked, a purge is queued (once) and removes the
+/// held item from the holding folder when it goes, waiting with the rest while the share is
+/// away. In any other, nothing is written: the hold is forgotten, `source.held_left` is logged,
+/// and the held files stay for an administrator.
 pub(crate) async fn purged(state: &AppState, library: NodeId, entry: NodeId) {
-    let _ = (state, library, entry);
+    let db = state.db();
+    let config = match db.source_of(library).await {
+        Ok(found) => found.map(|(config, _)| config),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a library's source: {e}");
+            return;
+        }
+    };
+    let blocked = matches!(
+        db.write_state(library).await,
+        Ok(Some((records::WriteState::Blocked, _)))
+    );
+    let queued = match config {
+        Some(config) if config.mode == records::SourceMode::ReadWrite && !blocked => {
+            queue_purge(state, library, entry, config.connected_by).await
+        }
+        _ => false,
+    };
+    if queued {
+        return;
+    }
+    let objects = match db.held(entry).await {
+        Ok(Some(held)) => held.objects,
+        _ => 0,
+    };
+    if let Err(e) = db.forget_held(entry).await {
+        eprintln!("sharecraft-server: cannot forget a held item: {e}");
+    }
+    state.events().emit(NewEvent {
+        kind: "source.held_left",
+        actor: None,
+        subject: None,
+        document: None,
+        node: Some(library),
+        detail: json!({ "node": entry.0.to_string(), "objects": objects }),
+    });
+}
+
+/// Queues the purge of the held item of `entry`, unless one is queued already; whether it is.
+async fn queue_purge(
+    state: &AppState,
+    library: NodeId,
+    entry: NodeId,
+    by: collab_core::ids::UserId,
+) -> bool {
+    let db = state.db();
+    match db.write_queue(library).await {
+        Ok(entries) => {
+            let waiting = entries.iter().any(|queued| {
+                queued.node == entry
+                    && matches!(
+                        queued.what,
+                        Queued::Op {
+                            kind: OpKind::Purge,
+                            ..
+                        }
+                    )
+            });
+            if waiting {
+                return true;
+            }
+        }
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a library's queue: {e}");
+            return false;
+        }
+    }
+    // The held path goes with the purge: the bin's purge may forget the hold before it is sent.
+    let root = match db.held(entry).await {
+        Ok(Some(held)) => held.root,
+        Ok(None) => return true,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a held item: {e}");
+            return false;
+        }
+    };
+    let op = records::NewOp {
+        library,
+        node: entry,
+        kind: OpKind::Purge,
+        name: Some(&root),
+        parent: None,
+        old_name: None,
+        old_parent: None,
+        base_tag: None,
+        by,
+        now: OffsetDateTime::now_utc(),
+    };
+    match db.queue_op(&op).await {
+        Ok(_) => {
+            state.writes().wake();
+            true
+        }
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot queue a purge: {e}");
+            false
+        }
+    }
+}
+
+// ---- the holding folder's sweep ------------------------------------------------------------
+
+/// How old a day folder of a share's holding folder must be before the sweep empties it.
+const SWEEP_AFTER_DAYS: i64 = 94;
+/// How often the sweep runs, and how long after the queue's first turn it first runs.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const SWEEP_FIRST: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Whether the daily sweep's task was started.
+static SWEEP_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the daily sweep of the holding folders, once (from the queue's first turn).
+fn start_sweep(state: &AppState) {
+    if SWEEP_STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(SWEEP_FIRST).await;
+        loop {
+            sweep_share_holding(&state, OffsetDateTime::now_utc()).await;
+            tokio::time::sleep(SWEEP_EVERY).await;
+        }
+    });
+}
+
+/// The daily sweep of every read-and-write file-share library's holding folder that can be
+/// reached (D162): removes the held and covered items whose day folder is more than 94 days
+/// before `now` and that no bin entry or kept version names; nothing outside `.sharecraft-bin`
+/// is touched. Logs `source.holding_swept {count}` for a library it removed any from. Answers
+/// how many it removed; a library away or failing is left for the next day.
+pub async fn sweep_share_holding(state: &AppState, now: OffsetDateTime) -> usize {
+    let db = state.db();
+    let libraries = match db.read_write_held_libraries().await {
+        Ok(libraries) => libraries,
+        Err(e) => {
+            eprintln!("sharecraft-server: database failure: {e}");
+            return 0;
+        }
+    };
+    let Some(older_than) = now
+        .to_offset(time::UtcOffset::UTC)
+        .checked_sub(time::Duration::days(SWEEP_AFTER_DAYS))
+        .map(OffsetDateTime::date)
+    else {
+        return 0;
+    };
+    let mut swept = 0;
+    for library in libraries {
+        if !matches!(db.source_of(library).await, Ok(Some((config, _))) if config.kind == records::SourceKind::Share)
+        {
+            continue;
+        }
+        if matches!(db.away(library).await, Ok(Some(_))) {
+            continue;
+        }
+        let keep = match db.share_holding_named(library).await {
+            Ok(named) => named.into_iter().collect(),
+            Err(e) => {
+                eprintln!("sharecraft-server: database failure: {e}");
+                continue;
+            }
+        };
+        let Ok(conn) = crate::share_switch::conn_for(state, library).await else {
+            continue;
+        };
+        let count = share_write::sweep_holding(&conn, older_than, &keep).await;
+        if count > 0 {
+            swept += count;
+            state.events().emit(NewEvent {
+                kind: "source.holding_swept",
+                actor: None,
+                subject: None,
+                document: None,
+                node: Some(library),
+                detail: json!({ "count": count }),
+            });
+        }
+    }
+    swept
 }
 
 #[cfg(test)]

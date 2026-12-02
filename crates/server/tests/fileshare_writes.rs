@@ -40,6 +40,9 @@ struct Env {
     admin: TestUser,
     state: AppState,
     library: NodeId,
+    /// The site the library is in, and an ordinary library there.
+    site: NodeId,
+    ordinary: NodeId,
 }
 
 fn seconds(n: i64) -> time::Duration {
@@ -79,6 +82,8 @@ impl Env {
             admin,
             state,
             library,
+            site,
+            ordinary: site_library,
         };
         env.settle().await;
         env.fake.clear_calls();
@@ -225,6 +230,70 @@ impl Env {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         self.db().events_of_kind(kind).await.unwrap().len()
+    }
+
+    /// Restores the bin entry `entry`.
+    async fn restore(&self, entry: NodeId) -> Value {
+        let (status, body) = self
+            .call(Method::POST, &format!("/api/bin/{}/restore", entry.0), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// Purges the bin entry `entry` (to the second stage, then out).
+    async fn purge(&self, entry: NodeId) {
+        for _ in 0..2 {
+            let (status, body) = self
+                .call(Method::DELETE, &format!("/api/bin/{}", entry.0), None)
+                .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    }
+
+    /// The first stage of the site's bin.
+    async fn bin(&self) -> Vec<Value> {
+        let (status, body) = self
+            .call(
+                Method::GET,
+                &format!("/api/sites/{}/bin", self.site.0),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["items"].as_array().unwrap().clone()
+    }
+
+    /// Copies `node` into `parent`.
+    async fn copy(&self, node: NodeId, parent: NodeId) -> (StatusCode, Value) {
+        self.call(
+            Method::POST,
+            &format!("/api/nodes/{}/copy", node.0),
+            Some(json!({"parent": parent.0.to_string()})),
+        )
+        .await
+    }
+
+    /// The bytes ShareCraft serves for the file `node`.
+    async fn download(&self, node: NodeId) -> Vec<u8> {
+        let response = self
+            .server
+            .http(Some(&self.admin))
+            .get(self.server.url(&format!("/api/docs/{}/content", node.0)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap().to_vec()
+    }
+
+    /// The paths in the holding folder's deleted part.
+    fn held_paths(&self) -> Vec<String> {
+        self.fake
+            .paths()
+            .into_iter()
+            .filter(|p| p.starts_with(".sharecraft-bin/deleted/"))
+            .collect()
     }
 
     /// Every write call but the holding folder's own housekeeping.
@@ -562,4 +631,343 @@ async fn a_case_only_clash_is_name_taken() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "name_taken", "{body}");
+}
+
+// ---- delete, restore, purge and copies (D162, D163) ----------------------------------------
+
+/// A file made through ShareCraft and sent, so ShareCraft holds its bytes.
+async fn sent_file(env: &Env, name: &str, bytes: &[u8]) -> NodeId {
+    let node = env.file(env.library, name, bytes).await;
+    send_all(&env.state, later(31)).await;
+    assert_eq!(env.fake.bytes(name).as_deref(), Some(bytes));
+    node
+}
+
+#[tokio::test]
+async fn a_delete_moves_into_the_holding_folder() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    let node = env.node(env.library, "a.txt").await;
+
+    env.delete(node).await;
+    let now = later(31);
+    send_all(&env.state, now).await;
+
+    let held = format!(
+        ".sharecraft-bin/deleted/{}/{}/a.txt",
+        now.date(),
+        node.0.simple()
+    );
+    assert!(!env.fake.exists("a.txt"));
+    assert_eq!(env.fake.bytes(&held).as_deref(), Some(b"one".as_slice()));
+    assert_eq!(env.bin().await.len(), 1);
+    let record = env.db().held(node).await.unwrap().expect("a held row");
+    assert_eq!(record.root, held);
+    assert_eq!(record.library, env.library);
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_restore_before_the_delete_went_out_touches_nothing() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    let node = env.node(env.library, "a.txt").await;
+    env.delete(node).await;
+
+    env.restore(node).await;
+    send_all(&env.state, later(31)).await;
+
+    assert!(env.fake.calls().is_empty(), "{:?}", env.fake.calls());
+    assert_eq!(env.fake.bytes("a.txt").as_deref(), Some(b"one".as_slice()));
+    assert_eq!(env.queued().await, 0);
+    assert!(env.bin().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_restore_after_renames_it_back() {
+    let env = Env::new(&[]).await;
+    let node = sent_file(&env, "a.txt", b"ours").await;
+    env.delete(node).await;
+    send_all(&env.state, later(31)).await;
+    assert!(!env.fake.exists("a.txt"));
+    env.fake.clear_calls();
+
+    env.restore(node).await;
+    send_all(&env.state, later(62)).await;
+
+    assert_eq!(env.fake.bytes("a.txt").as_deref(), Some(b"ours".as_slice()));
+    assert!(env.held_paths().is_empty(), "{:?}", env.fake.paths());
+    assert!(env.db().held(node).await.unwrap().is_none());
+    assert_eq!(env.queued().await, 0);
+    // Put back with one rename, not written again.
+    assert!(
+        env.fake
+            .calls()
+            .iter()
+            .all(|call| !matches!(call, FakeCall::CreateNew(_) | FakeCall::Replace { .. })),
+        "{:?}",
+        env.fake.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_restore_when_the_holding_copy_is_gone_writes_the_held_bytes() {
+    let env = Env::new(&[]).await;
+    let node = sent_file(&env, "a.txt", b"held bytes").await;
+    env.delete(node).await;
+    send_all(&env.state, later(31)).await;
+    for path in env.held_paths().into_iter().rev() {
+        env.fake.remove(&path);
+    }
+
+    env.restore(node).await;
+    send_all(&env.state, later(62)).await;
+
+    let bytes = env.fake.bytes("a.txt").expect("written back");
+    use sha2::Digest as _;
+    assert_eq!(
+        sha2::Sha256::digest(&bytes),
+        sha2::Sha256::digest(b"held bytes")
+    );
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_restore_to_a_taken_name_is_numbered() {
+    let env = Env::new(&[]).await;
+    let node = sent_file(&env, "a.txt", b"ours").await;
+    env.delete(node).await;
+    send_all(&env.state, later(31)).await;
+    // Someone puts another a.txt on the share before ShareCraft lists it.
+    env.fake.put("a.txt", b"theirs");
+
+    env.restore(node).await;
+    send_all(&env.state, later(62)).await;
+
+    assert_eq!(
+        env.fake.bytes("a.txt").as_deref(),
+        Some(b"theirs".as_slice())
+    );
+    assert_eq!(
+        env.fake.bytes("a (2).txt").as_deref(),
+        Some(b"ours".as_slice())
+    );
+    assert_eq!(env.name_of(node).await, "a (2).txt");
+    assert_eq!(env.remote(node).await.as_deref(), Some("a (2).txt"));
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_purge_removes_the_held_item_and_its_empty_day() {
+    let env = Env::new(&[("a.txt", b"one"), ("b.txt", b"two")]).await;
+    let a = env.node(env.library, "a.txt").await;
+    env.delete(a).await;
+    send_all(&env.state, later(31)).await;
+    assert!(!env.held_paths().is_empty());
+
+    env.purge(a).await;
+    send_all(&env.state, later(62)).await;
+
+    assert!(env.held_paths().is_empty(), "{:?}", env.fake.paths());
+    assert!(
+        !env.fake.exists(".sharecraft-bin/deleted"),
+        "{:?}",
+        env.fake.paths()
+    );
+    assert!(env.db().held(a).await.unwrap().is_none());
+    assert_eq!(env.fake.bytes("b.txt").as_deref(), Some(b"two".as_slice()));
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_purge_while_away_waits_in_the_queue() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    let a = env.node(env.library, "a.txt").await;
+    env.delete(a).await;
+    send_all(&env.state, later(31)).await;
+    env.fake.offline(true);
+
+    env.purge(a).await;
+    let now = later(62);
+    send_all(&env.state, now).await;
+    assert_eq!(
+        env.away_reason().await,
+        Some(records::AwayReason::Unreachable)
+    );
+    assert_eq!(env.queued().await, 1);
+
+    env.fake.offline(false);
+    send_all(&env.state, now + seconds(301)).await;
+    assert!(env.held_paths().is_empty(), "{:?}", env.fake.paths());
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_purge_in_a_read_only_library_writes_nothing() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    let a = env.node(env.library, "a.txt").await;
+    env.delete(a).await;
+    send_all(&env.state, later(31)).await;
+    let held = env.held_paths();
+    let (status, body) = env
+        .call(
+            Method::PATCH,
+            &format!("/api/libraries/{}/source", env.library.0),
+            Some(json!({"mode": "read_only"})),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    env.fake.clear_calls();
+
+    env.purge(a).await;
+    send_all(&env.state, later(62)).await;
+
+    assert!(env.fake.calls().is_empty(), "{:?}", env.fake.calls());
+    assert_eq!(env.held_paths(), held);
+    assert!(env.db().held(a).await.unwrap().is_none());
+    assert_eq!(env.events("source.held_left").await, 1);
+}
+
+#[tokio::test]
+async fn the_sweep_removes_only_unnamed_items_older_than_94_days() {
+    let env = Env::new(&[("a.txt", b"one")]).await;
+    let a = env.node(env.library, "a.txt").await;
+    let now = OffsetDateTime::now_utc();
+    let old = (now - time::Duration::days(95)).date();
+    let recent = (now - time::Duration::days(93)).date();
+    let unnamed = format!(".sharecraft-bin/deleted/{old}/e1/old.txt");
+    let named = format!(".sharecraft-bin/deleted/{old}/e2/kept.txt");
+    let covered = format!(".sharecraft-bin/covered/{old}/e3/covered.txt");
+    let young = format!(".sharecraft-bin/deleted/{recent}/e4/young.txt");
+    for path in [&unnamed, &named, &covered, &young] {
+        env.fake.put(path, b"held");
+    }
+    env.fake.put(&format!("{old}/e5/outside.txt"), b"outside");
+    env.db()
+        .hold_record(a, env.library, &named, 1, now)
+        .await
+        .unwrap();
+
+    let swept = server::share::sweep_share_holding(&env.state, now).await;
+
+    assert_eq!(swept, 2, "{:?}", env.fake.paths());
+    assert!(!env.fake.exists(&unnamed));
+    assert!(!env.fake.exists(&covered));
+    assert!(env.fake.exists(&named));
+    assert!(env.fake.exists(&young));
+    assert!(env.fake.exists(&format!("{old}/e5/outside.txt")));
+    assert_eq!(env.fake.bytes("a.txt").as_deref(), Some(b"one".as_slice()));
+    assert_eq!(env.events("source.holding_swept").await, 1);
+}
+
+#[tokio::test]
+async fn copy_out_of_a_share_library_works() {
+    let env = Env::new(&[("a.txt", b"share bytes")]).await;
+    let a = env.node(env.library, "a.txt").await;
+
+    let (status, body) = env.copy(a, env.ordinary).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let copy = NodeId(body["node"]["id"].as_str().unwrap().parse().unwrap());
+    assert_eq!(env.download(copy).await, b"share bytes");
+
+    let (status, body) = env
+        .call(
+            Method::PATCH,
+            &format!("/api/libraries/{}/source", env.library.0),
+            Some(json!({"mode": "read_only"})),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (status, body) = env.copy(a, env.ordinary).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let copy = NodeId(body["node"]["id"].as_str().unwrap().parse().unwrap());
+    assert_eq!(env.download(copy).await, b"share bytes");
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn copy_in_and_within_queue_new_files() {
+    let env = Env::new(&[("a.txt", b"share bytes")]).await;
+    let a = env.node(env.library, "a.txt").await;
+    let docs = env.folder(env.library, "Docs").await;
+    let outside = env
+        .file(env.ordinary, "outside.txt", b"ordinary bytes")
+        .await;
+
+    let (status, body) = env.copy(outside, env.library).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = env.copy(a, docs).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(env.queued().await, 3);
+    send_all(&env.state, later(31)).await;
+
+    assert_eq!(
+        env.fake.bytes("outside.txt").as_deref(),
+        Some(b"ordinary bytes".as_slice())
+    );
+    assert_eq!(
+        env.fake.bytes("Docs/a.txt").as_deref(),
+        Some(b"share bytes".as_slice())
+    );
+    assert_eq!(
+        env.fake.bytes("a.txt").as_deref(),
+        Some(b"share bytes".as_slice())
+    );
+    assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_copy_of_more_than_1000_items_is_refused_before_anything() {
+    let files: Vec<(String, Vec<u8>)> = (0..1000)
+        .map(|n| (format!("Big/f{n}.txt"), b"x".to_vec()))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    let env = Env::new(&refs).await;
+    let big = env.node(env.library, "Big").await;
+
+    let (status, body) = env.copy(big, env.ordinary).await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "source_too_many_objects", "{body}");
+    assert_eq!(body["count"], 1001, "{body}");
+    let made: i64 = sqlx::query_scalar("select count(*) from nodes where parent_id = $1")
+        .bind(env.ordinary.0)
+        .fetch_one(env.db().test_pool())
+        .await
+        .unwrap();
+    assert_eq!(made, 0);
+}
+
+#[tokio::test]
+async fn moving_between_libraries_copies_then_deletes() {
+    let env = Env::new(&[("a.txt", b"share bytes")]).await;
+    let a = env.node(env.library, "a.txt").await;
+    let outside = env.file(env.ordinary, "in.txt", b"ordinary bytes").await;
+
+    // Out of the share: a copy in the ordinary library, the original into the holding folder.
+    let (status, body) = env
+        .change(a, json!({"parent": env.ordinary.0.to_string()}))
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let moved = env.node(env.ordinary, "a.txt").await;
+    assert_eq!(env.download(moved).await, b"share bytes");
+    // Into the share: queued as a new file, the original in the bin.
+    let (status, body) = env
+        .change(outside, json!({"parent": env.library.0.to_string()}))
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    send_all(&env.state, later(31)).await;
+
+    assert!(!env.fake.exists("a.txt"));
+    assert!(
+        env.held_paths().iter().any(|p| p.ends_with("/a.txt")),
+        "{:?}",
+        env.fake.paths()
+    );
+    assert_eq!(
+        env.fake.bytes("in.txt").as_deref(),
+        Some(b"ordinary bytes".as_slice())
+    );
+    assert_eq!(env.queued().await, 0);
 }

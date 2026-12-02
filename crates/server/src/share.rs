@@ -25,6 +25,8 @@ pub mod write {
     pub use crate::share_write::*;
 }
 
+pub use crate::share_queue::sweep_share_holding;
+
 const HIDDEN_ATTRIBUTE: u32 = 0x2;
 const SYSTEM_ATTRIBUTE: u32 = 0x4;
 const OFFLINE_ATTRIBUTES: u32 = 0x1000 | 0x40000 | 0x400000;

@@ -116,9 +116,6 @@ const S3_NOT_WRITABLE: &str = "This access key may read the bucket but not write
 const READ_WRITE_ADMIN_ONLY: &str =
     "Only an administrator may let people change the files in a bucket.";
 
-const SOURCE_COPY_UNAVAILABLE: &str = "Files in this library are read from outside storage when \
-opened and cannot be copied here yet. Download the file instead.";
-
 /// The `/api` routes, to be nested under `/api`. Unknown paths answer `404 {"error":"not_found"}`
 /// and pass the same guard as the others. File content is the only thing allowed a body larger
 /// than [`MAX_BODY`]: it is streamed into the content store, up to the largest file allowed
@@ -657,8 +654,6 @@ pub(crate) enum ApiError {
     /// stable public classification and never operating-system text, a path, a bucket or a key;
     /// the kind of source picks the message's wording.
     SourceUnavailable(&'static str, SourceKind),
-    /// 409: Phase 1 cannot copy a file or folder out of a file-share or S3 library.
-    SourceCopyUnavailable,
     /// 422: GitHub has no such repository, or the token given (or none) cannot see it; the
     /// answer's `message` says so in words.
     RepositoryNotFound,
@@ -940,7 +935,6 @@ impl ApiError {
                 (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable")
             }
             ApiError::SourceUnavailable(..) => (StatusCode::CONFLICT, "source_unavailable"),
-            ApiError::SourceCopyUnavailable => (StatusCode::CONFLICT, "source_copy_unavailable"),
             ApiError::RepositoryNotFound => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "repository_not_found")
             }
@@ -1375,9 +1369,6 @@ impl IntoResponse for ApiError {
                 "reason": reason,
                 "message": source_unavailable_message(reason, kind),
             }),
-            ApiError::SourceCopyUnavailable => {
-                json!({ "error": code, "message": SOURCE_COPY_UNAVAILABLE })
-            }
             ApiError::RepositoryNotFound => json!({
                 "error": code,
                 "message": "The repository was not found, or the token cannot see it.",

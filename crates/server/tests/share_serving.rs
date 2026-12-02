@@ -507,7 +507,7 @@ async fn the_listing_shows_the_modified_time_and_marks_unavailable_files() {
 }
 
 #[tokio::test]
-async fn copying_a_share_file_or_folder_is_refused_and_copying_out_of_github_still_works() {
+async fn copying_a_share_file_or_folder_works_and_copying_out_of_github_still_works() {
     let env = Env::new(&[("folder/file.txt", b"copy", 1)]).await;
     let item = env.item("folder/file.txt").await;
     let folder = env
@@ -529,14 +529,14 @@ async fn copying_a_share_file_or_folder_is_refused_and_copying_out_of_github_sti
                 .unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"], "source_copy_unavailable");
+        // Copies out of a file share are made through ShareCraft since write-back (D163).
+        assert_eq!(status, StatusCode::CREATED, "{body}");
     }
     let response = env.server.http(Some(&env.admin)).post(env.server.url("/api/bulk"))
         .json(&json!({ "op": "copy", "items": [item.node.0.to_string()], "parent": env.ordinary.0.to_string() }))
         .send().await.unwrap();
     let (_, body) = body_json(response).await;
-    assert_eq!(body[0]["error"], "source_copy_unavailable");
+    assert!(body[0]["error"].is_null(), "{body}");
 
     let github = start_fake_github("copy-owner", "copy-repo").await;
     github.commit("main", &[("github.txt", b"github".to_vec())]);

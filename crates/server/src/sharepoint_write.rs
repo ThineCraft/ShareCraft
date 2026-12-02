@@ -1195,8 +1195,8 @@ struct CopyItem {
 /// The bytes of the file `node` for a copy into a SharePoint library, held: a SharePoint file's
 /// kept bytes (or, with the library not away, read from SharePoint), a bucket file's through
 /// the external-content cache, an ordinary file's stored content (which the scanner must not
-/// hold). `409 source_item_not_held` for a SharePoint file not held while its library is away;
-/// `409 source_copy_unavailable` out of a file share.
+/// hold); a file share's as SharePoint's. `409 source_item_not_held` for a SharePoint file not
+/// held while its library is away.
 pub(crate) async fn copy_bytes(state: &AppState, node: NodeId) -> Result<Held, ApiError> {
     let db = state.db();
     let kind = match db.source_library_of(node).await.map_err(unavailable)? {
@@ -1207,8 +1207,7 @@ pub(crate) async fn copy_bytes(state: &AppState, node: NodeId) -> Result<Held, A
         None => None,
     };
     match kind {
-        Some((_, SourceKind::Share)) => Err(ApiError::SourceCopyUnavailable),
-        Some((library, source @ (SourceKind::SharePoint | SourceKind::S3))) => {
+        Some((library, source @ (SourceKind::SharePoint | SourceKind::S3 | SourceKind::Share))) => {
             if source == SourceKind::SharePoint
                 && held_bytes(db, node).await?.is_none()
                 && db.away(library).await.map_err(unavailable)?.is_some()
@@ -1258,7 +1257,7 @@ pub(crate) async fn copy_bytes(state: &AppState, node: NodeId) -> Result<Held, A
 /// with what was queued for it ([`undo_copy`]) before the error is answered.
 ///
 /// # Errors
-/// As judged; `409 source_item_not_held`, `409 source_copy_unavailable`, `423 held`, `413
+/// As judged; `409 source_item_not_held`, `423 held`, `413
 /// source_file_too_large {limit}` over the organisation's largest file.
 pub(crate) async fn copy_into(
     state: &AppState,
