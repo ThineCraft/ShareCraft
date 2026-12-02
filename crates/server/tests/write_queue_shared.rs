@@ -25,8 +25,8 @@ use common::fake_share::FakeShare;
 use common::{TestServer, TestUser, spawn_server_config_without_workers};
 use fake_graph::{Config, FakeGraph};
 use records::{
-    AwayReason, BlobRef, NewGraphState, NewOp, NewPendingWrite, NewSource, OpKind, Queued,
-    S3Place, SHARE_ROOTS, SourceKind, SourceMode, Tri, Versioning, s3_location,
+    AwayReason, BlobRef, NewGraphState, NewOp, NewPendingWrite, NewSource, OpKind, Queued, S3Place,
+    SHARE_ROOTS, SourceKind, SourceMode, Tri, Versioning, s3_location,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -345,7 +345,10 @@ async fn away_until_is_kept_and_cleared() {
     let away = env.db().away(library).await.unwrap().unwrap();
     // PostgreSQL keeps microseconds.
     let kept = away.until.unwrap();
-    assert!((kept - until).abs() < time::Duration::milliseconds(1), "{kept}");
+    assert!(
+        (kept - until).abs() < time::Duration::milliseconds(1),
+        "{kept}"
+    );
     // Without a time, set_away clears it.
     env.db()
         .set_away(library, AwayReason::Unreachable, at)
@@ -461,7 +464,11 @@ async fn source_kept_names_a_read_write_share_librarys_bytes() {
             n
         }
     };
-    assert_eq!(kept(sha.clone()).await, 0, "a read-only share keeps nothing");
+    assert_eq!(
+        kept(sha.clone()).await,
+        0,
+        "a read-only share keeps nothing"
+    );
     env.read_write(library).await;
     assert_eq!(kept(sha).await, 1);
 }
@@ -553,16 +560,31 @@ async fn away_until_holds_back_the_probe() {
     // Five minutes have passed since the last try, but the store's own time has not come.
     let before = env.graph.log().len();
     assert_eq!(send_due(&env.state, at).await, 0);
-    assert_eq!(env.graph.log().len(), before, "no request before the store's time");
+    assert_eq!(
+        env.graph.log().len(),
+        before,
+        "no request before the store's time"
+    );
     assert!(env.db().away(library).await.unwrap().is_some());
 
     // Past it, the library is tried.
     send_due(&env.state, at + time::Duration::minutes(11)).await;
     assert!(env.graph.log().len() > before, "the probe asked Graph");
-    let checked = env.db().away(library).await.unwrap().map(|away| away.checked_at);
+    let checked = env
+        .db()
+        .away(library)
+        .await
+        .unwrap()
+        .map(|away| away.checked_at);
     // Either back (the store took the entry) or tried just now.
+    // PostgreSQL keeps microseconds.
     if let Some(checked) = checked {
-        assert_eq!(checked, Some(at + time::Duration::minutes(11)));
+        let tried = at + time::Duration::minutes(11);
+        assert!(
+            checked
+                .is_some_and(|checked| (checked - tried).abs() < time::Duration::milliseconds(1)),
+            "{checked:?}"
+        );
     }
 }
 
@@ -582,7 +604,11 @@ async fn sharepoint_strict_away_is_not_cleared_by_a_read() {
         .unwrap();
     env.sync(library, 2).await;
     let away = env.db().away(library).await.unwrap().unwrap();
-    assert_eq!(away.reason, AwayReason::CheckOut, "a read says nothing of a strict setting");
+    assert_eq!(
+        away.reason,
+        AwayReason::CheckOut,
+        "a read says nothing of a strict setting"
+    );
 
     // One away because SharePoint could not be reached is back after a read.
     env.db()
@@ -602,7 +628,10 @@ async fn send_due_skips_kinds_not_built() {
         env.read_write(library).await;
         queue_folder(&env, library, library).await;
     }
-    assert_eq!(send_due(&env.state, now() + time::Duration::hours(1)).await, 0);
+    assert_eq!(
+        send_due(&env.state, now() + time::Duration::hours(1)).await,
+        0
+    );
     for library in [share, github] {
         assert_eq!(
             env.scalar(
@@ -614,4 +643,183 @@ async fn send_due_skips_kinds_not_built() {
         );
         assert_eq!(env.db().away(library).await.unwrap(), None);
     }
+}
+// --- Task 4: holding, the disk check, switching and the listing ---
+
+#[tokio::test]
+async fn disk_check_needs_a_tenth_more() {
+    let env = Env::new().await;
+    env.state.set_free_bytes_for_tests(Some(1099));
+    assert_eq!(
+        server::source_switch::disk_check_for_tests(&env.state, 1000).await,
+        Err(Some((1100, 1099)))
+    );
+    env.state.set_free_bytes_for_tests(Some(1100));
+    assert_eq!(
+        server::source_switch::disk_check_for_tests(&env.state, 1000).await,
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn a_read_write_share_librarys_files_are_kept_not_cached() {
+    let env = Env::new().await;
+    let library = env.share_library().await;
+    env.share.put("one.txt", b"first file");
+    env.share.put("two.txt", b"second file");
+    env.share.put("three.txt", b"third file");
+    env.sync(library, 1).await;
+    let cached = env.db().cached_bytes().await.unwrap();
+    env.read_write(library).await;
+
+    assert_eq!(server::sharepoint_hold::hold_due(&env.state).await, 3);
+    let held = env.db().holding(library).await.unwrap();
+    assert_eq!(held.files, 3);
+    assert_eq!(held.files_held, 3);
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        let node = env.node(library, name).await;
+        assert_eq!(
+            env.scalar(
+                "select count(*) from source_kept k join source_items i on i.content_sha256 = k.sha256 \
+                 where i.node_id = $1",
+                node.0
+            )
+            .await,
+            1,
+            "{name} is kept"
+        );
+    }
+    assert_eq!(
+        env.db().cached_bytes().await.unwrap(),
+        cached,
+        "held bytes are not counted against the cache"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_share_entry_is_protected_from_the_listing() {
+    let env = Env::new().await;
+    let library = env.share_library().await;
+    env.share.put("a.txt", b"alpha");
+    env.sync(library, 1).await;
+    env.read_write(library).await;
+    let file = env.node(library, "a.txt").await;
+
+    // A rename made here and not yet sent: the share still has the old name.
+    sqlx::query("update nodes set name = 'b.txt' where id = $1")
+        .bind(file.0)
+        .execute(env.db().test_pool())
+        .await
+        .unwrap();
+    env.db()
+        .move_source_items(library, "a.txt", "b.txt")
+        .await
+        .unwrap();
+    env.db()
+        .queue_op(&NewOp {
+            library,
+            node: file,
+            kind: OpKind::Rename,
+            name: Some("b.txt"),
+            parent: Some(library),
+            old_name: Some("a.txt"),
+            old_parent: Some(library),
+            base_tag: None,
+            by: env.admin.id,
+            now: now(),
+        })
+        .await
+        .unwrap();
+
+    env.sync(library, 2).await;
+    let node = env.db().node(file).await.unwrap().expect("the node stays");
+    assert_eq!(node.name, "b.txt");
+    assert!(!node.deleted, "the node is not deleted");
+    assert_eq!(
+        env.node(library, "b.txt").await,
+        file,
+        "its row keeps the new name"
+    );
+}
+
+#[tokio::test]
+async fn queue_status_matches_the_sharepoint_answer() {
+    let env = Env::new().await;
+    let library = env.sharepoint_library().await;
+    env.graph.add_folder(&env.drive, &env.root, "f").unwrap();
+    env.graph.add_folder(&env.drive, &env.root, "g").unwrap();
+    env.sync(library, 1).await;
+    env.read_write(library).await;
+    for name in ["f", "g"] {
+        let folder = env.node(library, name).await;
+        queue_folder(&env, library, folder).await;
+    }
+    let since = time::macros::datetime!(2026-12-01 10:00:00 UTC);
+    env.db()
+        .set_away(library, AwayReason::CheckOut, since)
+        .await
+        .unwrap();
+
+    let (status, mut answer) = env
+        .call(
+            Method::GET,
+            &format!("/api/libraries/{}/source", library.0),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    // The times of the reads change from run to run.
+    for key in ["last_synced_at", "last_checked_at", "next_check_at"] {
+        assert!(answer.get(key).is_some(), "{key} is answered");
+        answer[key] = Value::Null;
+    }
+    assert_eq!(
+        answer,
+        json!({
+            "kind": "sharepoint",
+            "mode": "read_write",
+            "holding": {
+                "files": 0,
+                "files_held": 0,
+                "bytes": 0,
+                "bytes_held": 0,
+                "version_bytes": 0,
+                "ready": true,
+            },
+            "write_state": "away",
+            "away_since": "2026-12-01T10:00:00Z",
+            "away_reason": "check_out",
+            "write_error": "This library requires files to be checked out before editing in SharePoint, so ShareCraft can only read it. A SharePoint owner can turn off Require check out in the library's versioning settings. Turn the setting off in SharePoint, or discard the waiting changes and switch the library back to read-only.",
+            "writes": { "saving": 2, "failed": 0 },
+            "library_name": "Documents",
+            "site": "team",
+            "web_url": "https://fake.sharepoint.com/sites/team/Documents",
+            "approved": true,
+            "show_restricted": false,
+            "state": "ok",
+            "last_synced_at": null,
+            "last_checked_at": null,
+            "last_error": null,
+            "files": 0,
+            "bytes": 0,
+            "hidden": 0,
+            "hidden_by": {
+                "archived": 0,
+                "flagged": 0,
+                "links": 0,
+                "long": 0,
+                "names": 0,
+                "offline": 0,
+                "packages": 0,
+                "restricted": 0,
+                "size": 0,
+                "submodules": 0,
+                "system": 0,
+                "types": 0,
+                "unreadable": 0,
+            },
+            "poll_seconds": 300,
+            "next_check_at": null,
+        })
+    );
 }

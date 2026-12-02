@@ -69,6 +69,7 @@ pub mod sharepoint_switch;
 mod sharepoint_write;
 pub mod sites;
 pub mod source;
+pub mod source_switch;
 pub mod source_sync;
 pub mod source_write;
 pub mod templates;

@@ -2164,10 +2164,7 @@ async fn protect_queued<T>(
     recorded: &[SourceItem],
     listing: &mut Listing<T>,
 ) -> Result<(), SyncError> {
-    let queued = db
-        .sharepoint_queued_nodes(library)
-        .await
-        .map_err(db_failed)?;
+    let queued = db.queued_nodes(library).await.map_err(db_failed)?;
     if queued.nodes.is_empty() && queued.deleted_remote_ids.is_empty() {
         return Ok(());
     }
@@ -2297,10 +2294,14 @@ async fn run<S: StorageSource>(
             below(&entry.path, folder).is_none_or(|path| !new_paths.contains(path))
         });
     }
-    // A read-and-write SharePoint library's queue is left alone in the same way: every item
-    // with an entry, and everything below a folder whose create is queued, keeps its recorded
-    // entry; an item whose delete is queued is not taken from the listing again.
-    if config.kind == SourceKind::SharePoint {
+    // A read-and-write queued library's queue (SharePoint, file share, GitHub) is left alone in
+    // the same way: every item with an entry, and everything below a folder whose create is
+    // queued, keeps its recorded entry; an item whose delete is queued is not taken from the
+    // listing again.
+    let queued_kind = crate::write_queue::QueueKind::of(config.kind);
+    if queued_kind.is_some_and(|kind| kind == crate::write_queue::QueueKind::SharePoint)
+        || (queued_kind.is_some() && config.mode == SourceMode::ReadWrite)
+    {
         protect_queued(db, library, &recorded, &mut listing).await?;
     }
     let protected_paths: HashSet<String> = recorded
@@ -2319,9 +2320,11 @@ async fn run<S: StorageSource>(
         failed("The library's file policies could not be read, so nothing was changed.")
     })?;
     let mut largest = state.config().max_file_bytes;
-    // A SharePoint library connected read and write holds every file: the organisation's
-    // largest file limits one there, not half the cache.
-    let holds_all = config.kind == SourceKind::SharePoint && config.mode == SourceMode::ReadWrite;
+    // A library connected read and write whose store holds its files (SharePoint, file share)
+    // holds every file: the store's largest file limits one there, not half the cache.
+    let holds_all = config.mode == SourceMode::ReadWrite
+        && crate::write_queue::QueueKind::of(config.kind)
+            .is_some_and(crate::write_queue::QueueKind::holds_files);
     if matches!(source.content(), ContentMode::External) && !holds_all {
         let settings = db.share_settings().await.map_err(db_failed)?;
         largest = largest.min(settings.cache_max_bytes / 2);

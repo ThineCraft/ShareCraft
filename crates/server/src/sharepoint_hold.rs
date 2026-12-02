@@ -70,10 +70,11 @@ pub(crate) fn start_holder(state: AppState) -> Holder {
     Holder { task }
 }
 
-/// One pass over every read-and-write SharePoint library that is not away: fetches the files
-/// whose bytes are not held. Answers how many files were fetched.
+/// One pass over every read-and-write library whose store holds its files (SharePoint, file
+/// share) that is not away: fetches the files whose bytes are not held. Answers how many files
+/// were fetched.
 pub async fn hold_due(state: &AppState) -> usize {
-    let libraries = match state.db().read_write_sharepoint_libraries().await {
+    let libraries = match state.db().read_write_held_libraries().await {
         Ok(libraries) => libraries,
         Err(e) => {
             eprintln!("sharecraft-server: cannot list the libraries to hold: {e}");

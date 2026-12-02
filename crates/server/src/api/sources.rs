@@ -1305,30 +1305,8 @@ async fn sharepoint_out(
             .find(|approved| approved.id == graph.approval),
         None => None,
     };
-    // What a read-and-write library has fetched of its files, and holds of their versions.
-    let holding = if config.mode == SourceMode::ReadWrite {
-        let held = db
-            .holding(config.library)
-            .await
-            .map_err(|e| ApiError::unavailable(&e))?;
-        json!({
-            "files": held.files,
-            "files_held": held.files_held,
-            "bytes": held.bytes,
-            "bytes_held": held.bytes_held,
-            "version_bytes": held.version_bytes,
-            "ready": held.files_held == held.files,
-        })
-    } else {
-        Value::Null
-    };
-    // Whether SharePoint takes the library's changes now, and what waits to go there.
-    let away = db
-        .away(config.library)
-        .await
-        .map_err(|e| ApiError::unavailable(&e))?;
-    let (saving, failed) = db
-        .queue_counts(config.library)
+    // What the library holds, whether SharePoint takes its changes now, and what waits.
+    let queue = crate::source_switch::queue_status(db, config.library)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
     // A fast check of a watched library is kept in memory (D145): the library was checked at
@@ -1338,17 +1316,11 @@ async fn sharepoint_out(
     let last_checked_at = status
         .last_checked_at
         .map(|stored| peeked.map_or(stored, |peeked| stored.max(peeked)));
-    Ok(json!({
-        "kind": "sharepoint",
-        "mode": config.mode.as_str(),
-        "holding": holding,
-        "write_state": if away.is_some() { "away" } else { "ok" },
-        "away_since": rfc3339(away.as_ref().map(|a| a.since)),
-        "away_reason": away.as_ref().map(|a| a.reason.as_str()),
-        "write_error": away
-            .as_ref()
-            .and_then(|a| crate::sharepoint_queue::away_sentence(a.reason)),
-        "writes": { "saving": saving, "failed": failed },
+    let mut out = serde_json::Map::new();
+    out.insert("kind".into(), json!("sharepoint"));
+    out.insert("mode".into(), json!(config.mode.as_str()));
+    out.extend(queue);
+    let rest = json!({
         "library_name": approved.as_ref().map(|a| a.name.clone()),
         "site": approved.as_ref().map(|a| site_of(&a.web_url)),
         "web_url": if reveal_path { approved.as_ref().map(|a| a.web_url.clone()) } else { None },
@@ -1364,7 +1336,11 @@ async fn sharepoint_out(
         "hidden_by": status.hidden_detail,
         "poll_seconds": config.poll_seconds,
         "next_check_at": rfc3339(status.next_check_at),
-    }))
+    });
+    if let Value::Object(rest) = rest {
+        out.extend(rest);
+    }
+    Ok(Value::Object(out))
 }
 
 /// `PATCH /api/libraries/{id}/source` for a SharePoint library: `mode`, `poll_seconds` (60 to
