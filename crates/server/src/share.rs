@@ -514,14 +514,509 @@ fn os_rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Elsewhere a look, then the rename: a name taken in between is replaced, a window the
-/// standard library cannot close (`renameat2` would need another crate).
+/// Elsewhere the steps of [`no_replace::rename`] on the operating system: one call that refuses
+/// a taken name (`renameat2` with `RENAME_NOREPLACE` on Linux), else a hard link or a claimed
+/// folder; never a look followed by a rename that could replace what appeared in between.
 #[cfg(not(windows))]
 fn os_rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(to).is_ok() {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "name taken"));
+    no_replace::rename(&no_replace::OsSteps, from, to)
+}
+
+/// A rename that never replaces anything, built from steps that each refuse a taken name
+/// themselves (F1), so a file made at the target by someone else at any moment is never lost.
+/// A change of case on a case-insensitive share (`Report.docx` to `report.docx`), where both
+/// names reach one file, goes through a free name in between (O2). Used on every platform but
+/// Windows (where `MoveFileExW` does all of this); compiled everywhere so it is tested
+/// everywhere.
+#[cfg_attr(windows, allow(dead_code))]
+mod no_replace {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use super::FileIdentity;
+
+    /// The steps [`rename`] is made of.
+    pub(super) trait Steps {
+        /// Renames in one call that answers `AlreadyExists` when `to` is taken; `Unsupported`
+        /// where the file system has no such call.
+        fn rename_exclusive(&self, from: &Path, to: &Path) -> io::Result<()>;
+        /// A second name `to` for the file `from`; `AlreadyExists` when `to` is taken.
+        fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
+        fn remove_file(&self, path: &Path) -> io::Result<()>;
+        /// Makes the empty folder `path`; `AlreadyExists` when something has that name.
+        fn create_dir(&self, path: &Path) -> io::Result<()>;
+        fn remove_dir(&self, path: &Path) -> io::Result<()>;
+        /// A plain rename of the folder `from` onto the empty folder `to`, which it replaces; it
+        /// fails when `to` is no longer an empty folder.
+        fn rename_onto_empty_dir(&self, from: &Path, to: &Path) -> io::Result<()>;
+        /// Whether `path` is a folder (its last name not followed).
+        fn is_dir(&self, path: &Path) -> io::Result<bool>;
+        /// What `path` reaches (its last name not followed); `None` when nothing does or the
+        /// platform cannot say.
+        fn identity(&self, path: &Path) -> io::Result<Option<FileIdentity>>;
     }
-    fs::rename(from, to)
+
+    /// Renames `from` to `to`; `AlreadyExists` when `to` is another item, whatever happens
+    /// meanwhile; `Unsupported` when the file system offers no step that could refuse.
+    pub(super) fn rename(steps: &impl Steps, from: &Path, to: &Path) -> io::Result<()> {
+        if from != to
+            && let Some(source) = steps.identity(from)?
+            && steps.identity(to)? == Some(source)
+        {
+            return rename_same(steps, from, to);
+        }
+        exclusive(steps, from, to)
+    }
+
+    /// One item under two names (a change of case on a case-insensitive share): moved to a free
+    /// name, then to `to`, which is free once it has gone. If the second step fails, the item
+    /// goes back. The name in between is visible and never swept, so a crash loses nothing.
+    fn rename_same(steps: &impl Steps, from: &Path, to: &Path) -> io::Result<()> {
+        let name = from
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let between = format!(
+            "{name}.sharecraft-renaming-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let between = from
+            .parent()
+            .map_or_else(|| PathBuf::from(&between), |parent| parent.join(&between));
+        exclusive(steps, from, &between)?;
+        if let Err(e) = exclusive(steps, &between, to) {
+            if let Err(back) = exclusive(steps, &between, from) {
+                eprintln!("sharecraft-server: a renamed item could not take its name back: {back}");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// One rename that refuses a taken name: the platform's own call, else a hard link and the
+    /// old name removed (a file), else the name claimed by an empty folder and the folder
+    /// renamed onto it (a folder: a rename replaces only an empty folder).
+    fn exclusive(steps: &impl Steps, from: &Path, to: &Path) -> io::Result<()> {
+        match steps.rename_exclusive(from, to) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            done => return done,
+        }
+        if steps.is_dir(from)? {
+            steps.create_dir(to)?;
+            if let Err(e) = steps.rename_onto_empty_dir(from, to) {
+                let _ = steps.remove_dir(to);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        steps.hard_link(from, to)?;
+        if let Err(e) = steps.remove_file(from) {
+            let _ = steps.remove_file(to);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The steps on the operating system.
+    pub(super) struct OsSteps;
+
+    impl Steps for OsSteps {
+        fn rename_exclusive(&self, from: &Path, to: &Path) -> io::Result<()> {
+            os_rename_exclusive(from, to)
+        }
+
+        fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+            std::fs::hard_link(from, to)
+        }
+
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            std::fs::remove_file(path)
+        }
+
+        fn create_dir(&self, path: &Path) -> io::Result<()> {
+            std::fs::create_dir(path)
+        }
+
+        fn remove_dir(&self, path: &Path) -> io::Result<()> {
+            std::fs::remove_dir(path)
+        }
+
+        fn rename_onto_empty_dir(&self, from: &Path, to: &Path) -> io::Result<()> {
+            std::fs::rename(from, to)
+        }
+
+        fn is_dir(&self, path: &Path) -> io::Result<bool> {
+            Ok(std::fs::symlink_metadata(path)?.file_type().is_dir())
+        }
+
+        fn identity(&self, path: &Path) -> io::Result<Option<FileIdentity>> {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => Ok(identity_of(&meta)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn identity_of(meta: &std::fs::Metadata) -> Option<FileIdentity> {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn identity_of(_meta: &std::fs::Metadata) -> Option<FileIdentity> {
+        None
+    }
+
+    /// `renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE)`: the kernel refuses a taken
+    /// name (`EEXIST`) in the same step as the rename. A file system without it answers
+    /// `EINVAL` (or the kernel `ENOSYS`), given as `Unsupported`.
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn os_rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+        use std::ffi::{CString, c_char, c_int, c_uint};
+        use std::os::unix::ffi::OsStrExt;
+
+        unsafe extern "C" {
+            fn renameat2(
+                olddirfd: c_int,
+                oldpath: *const c_char,
+                newdirfd: c_int,
+                newpath: *const c_char,
+                flags: c_uint,
+            ) -> c_int;
+        }
+        const AT_FDCWD: c_int = -100;
+        const RENAME_NOREPLACE: c_uint = 1;
+        const EINVAL: i32 = 22;
+        const ENOSYS: i32 = 38;
+        const EOPNOTSUPP: i32 = 95;
+
+        let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "path refused");
+        let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| refused())?;
+        let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| refused())?;
+        // SAFETY: both paths are NUL-ended C strings that outlive the call; the flag asks only
+        // that a taken name be refused.
+        let done = unsafe {
+            renameat2(
+                AT_FDCWD,
+                from.as_ptr(),
+                AT_FDCWD,
+                to.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if done == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(EINVAL | ENOSYS | EOPNOTSUPP) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no rename that refuses a taken name",
+            )),
+            _ => Err(error),
+        }
+    }
+
+    /// Elsewhere no one call: the hard link or the claimed folder.
+    #[cfg(not(target_os = "linux"))]
+    fn os_rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no rename that refuses a taken name",
+        ))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::expect_used)]
+    mod tests {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        use super::*;
+
+        /// A folder tree in memory: case-insensitive or not, with or without the one-call
+        /// rename and hard links, and someone who takes a name at a chosen step.
+        #[derive(Default)]
+        struct Model {
+            /// Key (the path, lower case when case-insensitive) to (name as given, object, folder).
+            items: RefCell<HashMap<String, (String, u64, bool)>>,
+            next: RefCell<u64>,
+            case_insensitive: bool,
+            no_exclusive: bool,
+            no_links: bool,
+            /// Someone makes a file at this path just before the next step that names it.
+            racer: RefCell<Option<String>>,
+        }
+
+        impl Model {
+            fn key(&self, path: &Path) -> String {
+                let text = path.to_string_lossy().replace('\\', "/");
+                if self.case_insensitive {
+                    text.to_lowercase()
+                } else {
+                    text
+                }
+            }
+
+            fn put(&self, path: &str, dir: bool) {
+                let mut next = self.next.borrow_mut();
+                *next += 1;
+                let key = self.key(Path::new(path));
+                self.items
+                    .borrow_mut()
+                    .insert(key, (path.to_owned(), *next, dir));
+            }
+
+            fn race(&self, to: &Path) {
+                let wanted = self.racer.borrow().clone();
+                if wanted.is_some_and(|w| self.key(Path::new(&w)) == self.key(to)) {
+                    self.racer.borrow_mut().take();
+                    self.put(&to.to_string_lossy(), false);
+                    let key = self.key(to);
+                    if let Some(item) = self.items.borrow_mut().get_mut(&key) {
+                        item.1 = 999;
+                    }
+                }
+            }
+
+            fn taken(&self, path: &Path) -> io::Result<()> {
+                if self.items.borrow().contains_key(&self.key(path)) {
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, "taken"))
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn missing() -> io::Error {
+                io::Error::new(io::ErrorKind::NotFound, "missing")
+            }
+
+            /// The names there, as given.
+            fn names(&self) -> Vec<String> {
+                let mut names: Vec<String> =
+                    self.items.borrow().values().map(|v| v.0.clone()).collect();
+                names.sort();
+                names
+            }
+
+            fn object(&self, path: &str) -> Option<u64> {
+                self.items
+                    .borrow()
+                    .get(&self.key(Path::new(path)))
+                    .map(|v| v.1)
+            }
+
+            fn move_item(&self, from: &Path, to: &Path) -> io::Result<()> {
+                let item = self
+                    .items
+                    .borrow_mut()
+                    .remove(&self.key(from))
+                    .ok_or_else(Self::missing)?;
+                self.items.borrow_mut().insert(
+                    self.key(to),
+                    (to.to_string_lossy().into_owned(), item.1, item.2),
+                );
+                Ok(())
+            }
+        }
+
+        impl Steps for Model {
+            fn rename_exclusive(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if self.no_exclusive {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "no"));
+                }
+                self.race(to);
+                self.taken(to)?;
+                self.move_item(from, to)
+            }
+
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if self.no_links {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "no links"));
+                }
+                self.race(to);
+                self.taken(to)?;
+                let item = self
+                    .items
+                    .borrow()
+                    .get(&self.key(from))
+                    .cloned()
+                    .ok_or_else(Self::missing)?;
+                self.items.borrow_mut().insert(
+                    self.key(to),
+                    (to.to_string_lossy().into_owned(), item.1, item.2),
+                );
+                Ok(())
+            }
+
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                self.items
+                    .borrow_mut()
+                    .remove(&self.key(path))
+                    .map(|_| ())
+                    .ok_or_else(Self::missing)
+            }
+
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                self.race(path);
+                self.taken(path)?;
+                self.put(&path.to_string_lossy(), true);
+                Ok(())
+            }
+
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                self.remove_file(path)
+            }
+
+            fn rename_onto_empty_dir(&self, from: &Path, to: &Path) -> io::Result<()> {
+                match self.items.borrow().get(&self.key(to)) {
+                    Some((_, _, true)) => {}
+                    _ => return Err(io::Error::other("not an empty folder")),
+                }
+                self.items.borrow_mut().remove(&self.key(to));
+                self.move_item(from, to)
+            }
+
+            fn is_dir(&self, path: &Path) -> io::Result<bool> {
+                self.items
+                    .borrow()
+                    .get(&self.key(path))
+                    .map(|v| v.2)
+                    .ok_or_else(Self::missing)
+            }
+
+            fn identity(&self, path: &Path) -> io::Result<Option<FileIdentity>> {
+                Ok(self
+                    .object(&path.to_string_lossy())
+                    .map(|inode| FileIdentity { device: 1, inode }))
+            }
+        }
+
+        fn kinds() -> Vec<Model> {
+            [(false, false), (true, false)]
+                .into_iter()
+                .map(|(no_exclusive, case_insensitive)| Model {
+                    no_exclusive,
+                    case_insensitive,
+                    ..Model::default()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_name_taken_meanwhile_is_never_replaced() {
+            for model in kinds() {
+                model.put("s/a.txt", false);
+                *model.racer.borrow_mut() = Some("s/b.txt".to_owned());
+                let error = rename(&model, Path::new("s/a.txt"), Path::new("s/b.txt"))
+                    .expect_err("refused");
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+                assert_eq!(
+                    model.object("s/b.txt"),
+                    Some(999),
+                    "the racer's file is kept"
+                );
+                assert!(model.object("s/a.txt").is_some(), "ours stays where it was");
+            }
+        }
+
+        #[test]
+        fn a_taken_name_is_refused() {
+            for model in kinds() {
+                model.put("s/a.txt", false);
+                model.put("s/b.txt", false);
+                let error = rename(&model, Path::new("s/a.txt"), Path::new("s/b.txt"))
+                    .expect_err("refused");
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+                assert_eq!(model.names(), ["s/a.txt", "s/b.txt"]);
+            }
+        }
+
+        #[test]
+        fn a_free_name_is_taken() {
+            for model in kinds() {
+                model.put("s/a.txt", false);
+                model.put("s/F", true);
+                rename(&model, Path::new("s/a.txt"), Path::new("s/b.txt")).expect("file");
+                rename(&model, Path::new("s/F"), Path::new("s/G")).expect("folder");
+                assert_eq!(model.names(), ["s/G", "s/b.txt"]);
+            }
+        }
+
+        #[test]
+        fn a_folder_whose_name_is_taken_meanwhile_is_refused() {
+            let model = Model {
+                no_exclusive: true,
+                ..Model::default()
+            };
+            model.put("s/F", true);
+            *model.racer.borrow_mut() = Some("s/G".to_owned());
+            let error = rename(&model, Path::new("s/F"), Path::new("s/G")).expect_err("refused");
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(model.object("s/G"), Some(999));
+        }
+
+        #[test]
+        fn without_a_refusing_step_nothing_is_renamed() {
+            let model = Model {
+                no_exclusive: true,
+                no_links: true,
+                ..Model::default()
+            };
+            model.put("s/a.txt", false);
+            let error =
+                rename(&model, Path::new("s/a.txt"), Path::new("s/b.txt")).expect_err("refused");
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(model.names(), ["s/a.txt"]);
+        }
+
+        #[test]
+        fn a_change_of_case_on_a_case_insensitive_share_renames_the_file() {
+            for no_exclusive in [false, true] {
+                let model = Model {
+                    case_insensitive: true,
+                    no_exclusive,
+                    ..Model::default()
+                };
+                model.put("s/Report.docx", false);
+                let object = model.object("s/Report.docx");
+                rename(
+                    &model,
+                    Path::new("s/Report.docx"),
+                    Path::new("s/report.docx"),
+                )
+                .expect("renamed");
+                assert_eq!(model.names(), ["s/report.docx"]);
+                assert_eq!(model.object("s/report.docx"), object, "the same file");
+            }
+        }
+
+        #[test]
+        fn a_change_of_case_whose_name_is_taken_meanwhile_goes_back() {
+            let model = Model {
+                case_insensitive: true,
+                ..Model::default()
+            };
+            model.put("s/Report.docx", false);
+            *model.racer.borrow_mut() = Some("s/report.docx".to_owned());
+            let error = rename(
+                &model,
+                Path::new("s/Report.docx"),
+                Path::new("s/report.docx"),
+            )
+            .expect_err("refused");
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            // The racer's file holds the name; ours keeps the visible name in between.
+            assert_eq!(model.object("s/report.docx"), Some(999));
+            assert_eq!(model.names().len(), 2, "{:?}", model.names());
+        }
+    }
 }
 
 #[cfg(windows)]
