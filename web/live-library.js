@@ -1,4 +1,4 @@
-﻿// A library page that refreshes itself (D142). It holds the library's event stream open while the
+// A library page that refreshes itself (D142). It holds the library's event stream open while the
 // tab is visible, closes it when hidden, and asks `onChanged` to refresh the page when the server
 // says something changed. The stream never says what changed: the page asks the normal routes.
 //
@@ -35,7 +35,9 @@ export function createLiveLibrary({
       return;
     }
     pending = false;
-    onChanged();
+    try {
+      Promise.resolve(onChanged()).catch(() => {});
+    } catch {}
   }
 
   function want() {
@@ -95,6 +97,39 @@ export function createLiveLibrary({
       close();
       if (timer !== null) clearTimer(timer);
       timer = null;
+    },
+  };
+}
+
+// The glyph beside "Update now" (D151). `start()` begins an update and `end()` ends it, whichever
+// signal says so (the click, an `updating` event, the source status). The glyph shows only once the
+// update has run for `delay` ms, so a short one never flickers, and "Updating" is announced once
+// when it shows. Overlapping starts are one update: the first end ends it.
+export function createUpdatingIndicator({ show, hide, announce, setTimer = setTimeout, clearTimer = clearTimeout, delay = 500 }) {
+  let active = false;
+  let shown = false;
+  let timer = null;
+  return {
+    start() {
+      if (active) return;
+      active = true;
+      timer = setTimer(() => {
+        timer = null;
+        if (!active) return;
+        shown = true;
+        show();
+        announce('Updating');
+      }, delay);
+    },
+    end() {
+      if (!active) return;
+      active = false;
+      if (timer !== null) clearTimer(timer);
+      timer = null;
+      if (shown) {
+        shown = false;
+        hide();
+      }
     },
   };
 }

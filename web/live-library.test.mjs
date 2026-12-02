@@ -1,6 +1,6 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createLiveLibrary } from './live-library.js';
+import { createLiveLibrary, createUpdatingIndicator } from './live-library.js';
 
 class FakeEventSource {
   static all = [];
@@ -162,4 +162,84 @@ test('stop_closes_everything', () => {
   doc.show('visible');
   assert.equal(sources.length, 1);
   assert.equal(calls.changed, 0);
+});
+
+test('a_rejecting_onChanged_does_not_stop_later_refreshes', async () => {
+  FakeEventSource.all = [];
+  let calls = 0;
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  createLiveLibrary({
+    libraryId: 'lib',
+    onChanged: () => {
+      calls++;
+      return Promise.reject(new Error('offline'));
+    },
+    EventSourceImpl: FakeEventSource,
+    doc: fakeDoc(),
+  });
+  const [stream] = FakeEventSource.all;
+  stream.emit('changed');
+  stream.emit('changed');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  process.off('unhandledRejection', onUnhandled);
+  assert.equal(calls, 2);
+  assert.deepEqual(unhandled, []);
+});
+
+function indicatorSetup() {
+  const timers = fakeTimers();
+  const log = [];
+  const indicator = createUpdatingIndicator({
+    show: () => log.push('show'),
+    hide: () => log.push('hide'),
+    announce: (text) => log.push(`announce:${text}`),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+  return { indicator, timers, log };
+}
+
+test('an_update_shorter_than_half_a_second_shows_nothing', () => {
+  const { indicator, timers, log } = indicatorSetup();
+  indicator.start();
+  assert.equal(timers.live()[0].ms, 500);
+  indicator.end();
+  timers.fire();
+  assert.deepEqual(log, []);
+});
+
+test('a_longer_update_shows_then_hides', () => {
+  const { indicator, timers, log } = indicatorSetup();
+  indicator.start();
+  timers.fire();
+  assert.deepEqual(log, ['show', 'announce:Updating']);
+  indicator.end();
+  assert.deepEqual(log, ['show', 'announce:Updating', 'hide']);
+});
+
+test('announces_updating_once_per_update', () => {
+  const { indicator, timers, log } = indicatorSetup();
+  indicator.start();
+  indicator.start();
+  timers.fire();
+  timers.fire();
+  assert.equal(log.filter((entry) => entry === 'announce:Updating').length, 1);
+  indicator.end();
+  indicator.start();
+  timers.fire();
+  assert.equal(log.filter((entry) => entry === 'announce:Updating').length, 2);
+});
+
+test('overlapping_starts_need_one_end', () => {
+  const { indicator, timers, log } = indicatorSetup();
+  indicator.start();
+  indicator.start();
+  assert.equal(timers.live().length, 1);
+  timers.fire();
+  indicator.end();
+  assert.equal(log.at(-1), 'hide');
+  indicator.end();
+  assert.equal(log.filter((entry) => entry === 'hide').length, 1);
 });

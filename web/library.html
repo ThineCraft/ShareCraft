@@ -25,7 +25,10 @@
    <span id="source-name" class="meta" hidden></span>
    <a id="source-fix" href="#" hidden>Check the access key under Source</a>
   </div>
-  <button type="button" id="source-sync" class="plain" hidden>Update now</button>
+  <span class="source-sync-wrap">
+   <svg id="source-glyph" class="update-glyph" viewBox="0 0 24 24" width="1.25em" height="1.25em" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g class="update-glyph-turn"><path d="M20 12a8 8 0 0 0-13.7-5.6L4 8.7"/><path d="M4 4v4.7h4.7"/><path d="M4 12a8 8 0 0 0 13.7 5.6L20 15.3"/><path d="M20 20v-4.7h-4.7"/></g></svg>
+   <button type="button" id="source-sync" class="plain" hidden>Update now</button>
+  </span>
  </section>
  <p id="kind" class="kind"></p>
  <p id="library-description" class="description" hidden></p>
@@ -91,6 +94,7 @@
   <button type="button" id="cut-paste">Paste here</button>
   <button type="button" id="cut-cancel" class="plain">Cancel</button>
  </div>
+ <p id="updating-status" class="visually-hidden" role="status" aria-live="polite"></p>
  <p id="cut-status" class="visually-hidden" role="status" aria-live="polite"></p>
  <p id="drag-status" class="drag-hint" role="status" aria-live="polite"></p>
  <p id="bulk-results-box" hidden>

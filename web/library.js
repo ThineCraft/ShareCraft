@@ -38,7 +38,7 @@ import {
 } from './common.js';
 import { filesFromDrop, filesFromPicker } from './upload.js';
 import { createUploads, isActive, mountUploadTray } from './upload-tray.js';
-import { createLiveLibrary } from './live-library.js';
+import { createLiveLibrary, createUpdatingIndicator } from './live-library.js';
 import { setupMenu } from './menu.js';
 import { sidebar } from './workspace.js';
 import { runLatestAction, showToast } from './toast.js';
@@ -207,6 +207,18 @@ const mayRemove = (item) => structureOk() && itemActions(item).remove;
 
 // The details pane beside the table (a sheet on narrow screens): preview, facts and access of
 // the selected row, with the row actions. Only for the list; the grid of an image library has none.
+// The glyph behind "Update now" (D151): shown once an update has run half a second.
+const updating = createUpdatingIndicator({
+  show: () => $('source-glyph').classList.add('on'),
+  hide: () => {
+    $('source-glyph').classList.remove('on');
+    $('updating-status').textContent = '';
+  },
+  announce: (text) => {
+    $('updating-status').textContent = text;
+  },
+});
+
 const details = createDetails({
   pane: $('details-pane'),
   sheet: $('details-sheet'),
@@ -276,6 +288,7 @@ if (libraryStep) {
       await reload({ preserve: true });
       await refreshSource();
     },
+    onUpdating: (on) => (on ? updating.start() : updating.end()),
     isBusy: () =>
       Boolean(renaming || inline) ||
       Boolean(document.querySelector('dialog[open], [aria-haspopup][aria-expanded="true"]')) ||
@@ -379,6 +392,8 @@ async function refreshSource() {
   const couldAdd = canAdd;
   showPlace();
   renderSource();
+  if (['connecting', 'syncing'].includes(source?.state)) updating.start();
+  else updating.end();
   // A switch of mode or a block changes what may be added: the New menu follows it.
   if (couldAdd !== canAdd) setupNewMenu();
   if (sourceAccessState === 'connected' && (shouldReload(previous, source) || writesSettled(previous, source))) {
@@ -399,9 +414,11 @@ async function updateSourceNow() {
   if (!libraryStep || sourceAccessState !== 'connected') return;
   $('source-sync').disabled = true;
   showMessage(error, '');
+  updating.start();
   const result = await api('POST', `/libraries/${seg(libraryStep.id)}/source/sync`);
   if (!result.ok) {
     $('source-sync').disabled = false;
+    updating.end();
     showMessage(error, messageFor(result.error));
     return;
   }
