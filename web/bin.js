@@ -26,7 +26,7 @@ import {
   siteChrome,
 } from './common.js';
 import { fileIcon, relativeTime } from './files.js';
-import { sourceWriteErrorText } from './source-panel.js';
+import { restoreVerdict, sourceAccess, sourceWriteErrorText } from './source-panel.js';
 import {
   BIN_DAYS,
   binKind,
@@ -71,6 +71,8 @@ let busy = false; // a restore or delete is under way
 const filters = { text: '', by: 'anyone', kind: '' };
 const places = new Map(); // path key -> Promise of { href } or null: where a path's folder is now
 const childLists = new Map(); // node id -> Promise of its children (libraries and folders)
+const libraryVerdicts = new Map(); // library name -> Promise of { ok, reason }: whether it takes restored items back
+const restoreBlocks = new Map(); // entry id -> why it cannot be restored (it was in a library that cannot be changed)
 let me = null;
 let siteId = null;
 let shownTimer = 0; // says "Showing 3 of 14" once typing pauses
@@ -166,6 +168,9 @@ async function reload() {
   const request = ++loading;
   const listed = await fetchEntries(null, request);
   if (!listed) return;
+  libraryVerdicts.clear();
+  await judgeRestores(listed.items);
+  if (request !== loading) return;
   entries = listed.items;
   next = listed.next;
   const ids = new Set(entries.map((entry) => entry.id));
@@ -177,6 +182,8 @@ async function loadMore() {
   const request = ++loading;
   const listed = await fetchEntries(next, request);
   if (!listed) return;
+  await judgeRestores(listed.items);
+  if (request !== loading) return;
   entries = entries.concat(listed.items);
   next = listed.next;
   render();
@@ -325,13 +332,14 @@ function row(entry) {
         who ? `Deleted by ${who} · ` : 'Deleted ',
         h('time', { datetime: entry.deleted_at ?? '', title: formatDate(entry.deleted_at) }, when),
       ),
+      restoreBlocks.has(entry.id) ? h('small', { class: 'bin-who' }, `Cannot be restored. ${restoreBlocks.get(entry.id)}`) : null,
     ),
     h('small', { class: 'bin-size' }, formatSize(entry.size)),
     h('span', { class: `bin-left ${level}` }, meter, h('small', { 'aria-hidden': 'true' }, left)),
     h(
       'span',
       { class: 'actions' },
-      action('Restore', entry, tab, () => restoreEntries([entry])),
+      action('Restore', entry, tab, () => restoreEntries([entry]), restoreBlocks.get(entry.id)),
       action(stage === 'second' ? 'Delete forever' : 'Delete', entry, tab, () => removeEntries([entry])),
     ),
   );
@@ -339,10 +347,43 @@ function row(entry) {
   return li;
 }
 
-function action(label, entry, tab, handler) {
-  const button = h('button', { type: 'button', class: 'plain', tabindex: tab, 'aria-label': `${label} ${entry.name}` }, label);
+function action(label, entry, tab, handler, whyNot = null) {
+  const button = h('button', { type: 'button', class: 'plain', tabindex: tab, 'aria-label': `${label} ${entry.name}`, title: whyNot ?? null, disabled: whyNot ? '' : null }, label);
   button.addEventListener('click', handler);
   return button;
+}
+
+/**
+ * Finds which entries sat in a library that cannot take them back (read-only or blocked S3,
+ * read-only SharePoint, GitHub, file share). The listing names the places an entry was in, not
+ * their ids, so the library is found by its name among the site's libraries and its source asked
+ * once; an entry whose library is not found is left to the server. Fills `restoreBlocks`.
+ */
+async function judgeRestores(list) {
+  const names = [...new Set(list.filter((entry) => entry.kind !== 'library' && entry.path?.length >= 2).map((entry) => entry.path[1]))];
+  const verdicts = new Map();
+  await Promise.all(
+    names.map(async (name) => {
+      if (!libraryVerdicts.has(name)) {
+        libraryVerdicts.set(
+          name,
+          (async () => {
+            const library = (await childrenOf(siteId)).find((child) => child.kind === 'library' && child.name === name);
+            if (!library) return { ok: true, reason: '' };
+            const answer = await api('GET', `/libraries/${seg(library.id)}/source`);
+            const access = sourceAccess(answer);
+            return restoreVerdict(access, access === 'connected' ? answer.data : null);
+          })().catch(() => ({ ok: true, reason: '' })),
+        );
+      }
+      verdicts.set(name, await libraryVerdicts.get(name));
+    }),
+  );
+  for (const entry of list) {
+    const verdict = verdicts.get(entry.path?.[1]);
+    if (verdict && !verdict.ok && entry.kind !== 'library') restoreBlocks.set(entry.id, verdict.reason);
+    else restoreBlocks.delete(entry.id);
+  }
 }
 
 /** Moves the tab stop to the row `id` without drawing the list again. */
@@ -487,12 +528,24 @@ async function refresh(focusId) {
   }
 }
 
-async function restoreEntries(list) {
-  if (busy || list.length === 0) return;
+async function restoreEntries(everything) {
+  if (busy || everything.length === 0) return;
+  // What sat in a library that cannot be changed is not offered (the server would refuse it).
+  const refused = everything.filter((entry) => restoreBlocks.has(entry.id));
+  const list = everything.filter((entry) => !restoreBlocks.has(entry.id));
+  if (refused.length) {
+    note(
+      refused.length === 1
+        ? `${refused[0].name} cannot be restored. ${restoreBlocks.get(refused[0].id)}`
+        : `${refused.length} items cannot be restored. ${restoreBlocks.get(refused[0].id)}`,
+      true,
+    );
+    if (list.length === 0) return;
+  }
   busy = true;
   // They fly back up to the site they came from (the breadcrumb) while the server restores them.
   flyTo(list.map((entry) => rowFor(entry.id)), [...$('crumbs').querySelectorAll('a')].at(-1) ?? $('crumbs'));
-  note('', false);
+  if (!refused.length) note('', false);
   showSelection();
   const restored = [];
   const failed = [];

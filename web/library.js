@@ -73,8 +73,9 @@ import {
   sourceWriteErrorText,
   overwriteNote,
   leftBehindText,
-  moveStaysInLibrary,
   moveAcrossLibrariesText,
+  placeVerdict,
+  sourceCopyable,
   savingMark,
   mayResolve,
   discardQuestion,
@@ -134,6 +135,29 @@ const sourceControls = () => sourceControlsEnabled(sourceAccessState);
 const sourceMay = () => sourceActions(sourceAccessState, source);
 // Rename, move, copy and delete: open with no source, and in a writable bucket or SharePoint library (the server decides the rest).
 const structureOk = () => sourceControls() || sourceMay().rename;
+// Copy alone is also open in a library that cannot be changed, when its items may be copied out.
+const copyOk = () => structureOk() || sourceCopyable(sourceAccessState, source);
+// What each library seen so far says about its source (library id -> Promise of { access, source }),
+// so the move and copy dialog and drops on the site's links know which libraries take items.
+const librarySources = new Map();
+const knownSources = new Map(); // library id -> the resolved { access, source }
+function sourceOfLibrary(id) {
+  if (id === libraryStep?.id) return Promise.resolve(knownSource(id));
+  if (!librarySources.has(id)) {
+    librarySources.set(
+      id,
+      api('GET', `/libraries/${seg(id)}/source`).then((answer) => {
+        const access = sourceAccess(answer);
+        const known = { access, source: access === 'connected' ? answer.data : null };
+        knownSources.set(id, known);
+        return known;
+      }),
+    );
+  }
+  return librarySources.get(id);
+}
+/** What is known now of library `id`'s source: this page's own, kept fresh, or what was looked up; null before. */
+const knownSource = (id) => (id === libraryStep?.id ? { access: sourceAccessState, source } : knownSources.get(id) ?? null);
 const errorText = (result) => sourceWriteErrorText(result.error, result.data) || messageFor(result.error);
 if (library?.description) {
   $('library-description').textContent = library.description;
@@ -192,6 +216,7 @@ let sort = loadSort(); // the list's order, remembered per viewer
 let tree = null; // the folder tree beside the table (see setupTree)
 let dragging = null; // the items being dragged onto a folder: { items, from }
 let dropAt = null; // the element marked as where a drag would land
+let dropOk = null; // whether that mark said yes (true), no (false) or nothing (null)
 let ghost = null; // the small "3 items" picture under the pointer while dragging
 let expandTimer = 0; // opens a tree folder held under a drag
 let cut = loadCut(); // items cut with Ctrl+X, waiting to be pasted in another folder (kept for the tab)
@@ -391,6 +416,7 @@ async function refreshSource() {
   $('source-sync').disabled = true;
   const result = await api('GET', `/libraries/${seg(libraryStep.id)}/source`);
   const controlsWereEnabled = structureOk();
+  const copyWasOpen = copyOk();
   const previous = source;
   sourceAccessState = sourceAccess(result);
   source = sourceAccessState === 'connected' ? result.data : null;
@@ -405,7 +431,7 @@ async function refreshSource() {
   if (couldAdd !== canAdd) setupNewMenu();
   if (sourceAccessState === 'connected' && (shouldReload(previous, source) || writesSettled(previous, source))) {
     await reload({ preserve: true });
-  } else if (controlsWereEnabled !== structureOk() || couldAdd !== canAdd) render();
+  } else if (controlsWereEnabled !== structureOk() || copyWasOpen !== copyOk() || couldAdd !== canAdd) render();
   if (sourceAccessState === 'none') {
     await setupTemplates();
     setupNewMenu();
@@ -896,7 +922,8 @@ function showSelection() {
   $('select-note').hidden = !next;
   $('select-note').textContent = `Select all covers the ${choosable.length} items loaded so far. Use Show more to load the rest.`;
   const allowed = selectedItems().map(itemActions);
-  for (const id of ['bulk-move', 'bulk-cut', 'bulk-copy', 'bulk-delete']) $(id).hidden = !structureOk();
+  for (const id of ['bulk-move', 'bulk-cut', 'bulk-delete']) $(id).hidden = !structureOk();
+  $('bulk-copy').hidden = !copyOk();
   $('bulk-move').disabled = state.count === 0 || !allowed.every((a) => a.move);
   $('bulk-cut').disabled = $('bulk-move').disabled;
   $('bulk-copy').disabled = state.count === 0;
@@ -1059,7 +1086,7 @@ function sharingMarks(item) {
 function actionsMenu(item) {
   const entries = [
     'details',
-    ...rowMenu(item).filter((entry) => structureOk() || !['rename', 'move', 'copy', 'delete'].includes(entry)),
+    ...rowMenu(item).filter((entry) => (entry === 'copy' ? copyOk() : structureOk() || !['rename', 'move', 'delete'].includes(entry))),
   ];
   const button = h(
     'button',
@@ -1565,10 +1592,14 @@ async function browse() {
   if (request !== moveRequest) return;
   showMessage($('move-error'), failure ? messageFor(failure) : '');
   const places = moveChoices(listed, movingIds());
+  // Which libraries take what is being moved or copied depends on their source: asked once each.
+  await Promise.all(places.filter((choice) => choice.kind === 'library').map((choice) => sourceOfLibrary(choice.id)));
+  if (request !== moveRequest) return;
   $('move-empty').hidden = places.length > 0 || failure !== null;
   $('move-list').replaceChildren(
     ...places.map((choice) => {
-      const open = h('button', { type: 'button', class: 'plain' }, choice.name);
+      const verdict = choice.kind === 'library' ? destinationVerdict(choice.id) : { ok: true, reason: '' };
+      const open = h('button', { type: 'button', class: 'plain', disabled: verdict.ok ? null : '', 'aria-describedby': verdict.ok ? null : `move-no-${choice.id}` }, choice.name);
       open.addEventListener('click', () => {
         trail = trail.concat([
           { id: choice.id, kind: choice.kind, name: choice.name, access: choice.access },
@@ -1579,13 +1610,26 @@ async function browse() {
       return h(
         'li',
         {},
-        h('span', { class: 'grow' }, open),
+        h('span', { class: 'grow' }, open, verdict.ok ? null : h('small', { class: 'meta', id: `move-no-${choice.id}` }, ` ${verdict.reason}`)),
         h('small', {}, label),
         choice.access || choice.kind === 'site' ? null : h('small', { class: 'mark' }, 'Limited access'),
+        verdict.ok ? null : h('small', { class: 'mark' }, 'Not available'),
       );
     }),
   );
   showTrail();
+}
+
+/** Whether the library `libraryId` takes what the dialog carries, by its source (see placeVerdict). */
+function destinationVerdict(libraryId) {
+  const destination = knownSource(libraryId);
+  if (!destination) return { ok: true, reason: '' }; // not looked up: the server decides
+  return placeVerdict({
+    mode: moveMode,
+    origin: { access: sourceAccessState, source },
+    destination,
+    sameLibrary: libraryId === libraryStep?.id,
+  });
 }
 
 function showTrail() {
@@ -1605,10 +1649,16 @@ function showTrail() {
   $('move-crumbs').replaceChildren(
     h('ol', {}, ...[top, ...steps].map((button) => h('li', {}, button))),
   );
-  const stays = moveMode === 'copy' || moveStaysInLibrary(source, libraryStep?.id, trail);
-  $('move-here').disabled = !stays || !canPlaceHere(trail, movingIds(), nodeId, { copy: moveMode === 'copy' });
+  const verdict = placeFor(trail);
+  $('move-here').disabled = !verdict.ok || !canPlaceHere(trail, movingIds(), nodeId, { copy: moveMode === 'copy' });
   // Said in words, not only by the disabled button.
-  if (!stays && trail.length > 0) showMessage($('move-error'), moveAcrossLibrariesText(source));
+  if (!verdict.ok) showMessage($('move-error'), verdict.reason);
+}
+
+/** The verdict for the library in `steps` (the trail), where there is one. */
+function placeFor(steps) {
+  const step = steps.find((entry) => entry.kind === 'library');
+  return step ? destinationVerdict(step.id) : { ok: true, reason: '' };
 }
 
 $('move-here').addEventListener('click', async () => {
@@ -1616,7 +1666,7 @@ $('move-here').addEventListener('click', async () => {
   const mode = moveMode;
   const place = trail[trail.length - 1];
   if (!canPlaceHere(trail, movingIds(), nodeId, { copy: mode === 'copy' })) return;
-  if (mode === 'move' && !moveStaysInLibrary(source, libraryStep?.id, trail)) return;
+  if (!placeFor(trail).ok) return;
   moveDialog.close();
   await runBulk(mode, list, place);
 });
@@ -1694,7 +1744,63 @@ function dropTargetOf(element) {
     if (!step) return null;
     return { mark: crumb.firstElementChild, target: step, ancestry: here.path.slice(0, at + 1).map((s) => s.id) };
   }
+  // A library (or folder) linked in the site's own navigation: items dropped there go to its top level.
+  const link = element?.closest?.('[data-bar="local"] a[href]');
+  const id = link ? navTargetId(link) : '';
+  if (id) {
+    const info = navDrops.get(id);
+    if (info) return { mark: link, target: info.target, ancestry: info.ancestry, nav: info };
+    return { mark: link, target: { id, name: link.textContent.trim(), kind: 'library', access: null }, ancestry: [], nav: { pending: true } };
+  }
   return null;
+}
+
+// The places the site's links lead to, looked up when a drag starts: id -> { target, ancestry, libraryId }.
+const navDrops = new Map();
+
+/** The id of the library page a navigation link opens, or ''. */
+function navTargetId(link) {
+  try {
+    const url = new URL(link.getAttribute('href'), location.href);
+    return url.origin === location.origin && url.pathname === '/library.html' ? queryId(url.search) : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Looks up (once each) the places the navigation links lead to and the sources of their libraries. */
+function prepareNavDrops() {
+  for (const link of document.querySelectorAll('[data-bar="local"] a[href]')) {
+    const id = navTargetId(link);
+    if (!id || navDrops.has(id)) continue;
+    navDrops.set(id, null);
+    api('GET', `/nodes/${seg(id)}`).then(async (result) => {
+      if (!result.ok) return navDrops.delete(id);
+      const { path, access } = result.data;
+      const target = path[path.length - 1];
+      const library = path.find((step) => step.kind === 'library');
+      if (!library || !['library', 'folder'].includes(target.kind)) return navDrops.delete(id);
+      await sourceOfLibrary(library.id);
+      navDrops.set(id, { target: { id: target.id, name: target.name, kind: target.kind, access }, ancestry: path.map((step) => step.id), libraryId: library.id });
+    });
+  }
+}
+
+/** What dropping on `found` would do: as canDrop says, and for a site link also what the library's source allows. */
+function dropVerdict(drag, found) {
+  if (!found) return null;
+  if (found.nav?.pending) return { ok: false, reason: 'Checking where this link leads…' };
+  const base = canDrop(drag.items, found.target, found.ancestry, { from: drag.from });
+  if (!base.ok || !found.nav) return base;
+  const destination = knownSource(found.nav.libraryId);
+  if (!destination) return { ok: false, reason: 'Checking what this library takes…' };
+  const placed = placeVerdict({
+    mode: 'move',
+    origin: { access: sourceAccessState, source },
+    destination,
+    sameLibrary: found.nav.libraryId === libraryStep?.id,
+  });
+  return placed.ok ? base : placed;
 }
 
 function draggedWhat(list) {
@@ -1712,6 +1818,7 @@ $('file-rows').addEventListener('dragstart', (event) => {
     movable: mayMove(entry),
   }));
   dragging = { items: list, from: nodeId };
+  prepareNavDrops();
   event.dataTransfer.effectAllowed = 'move';
   event.dataTransfer.setData(ITEM_TYPE, JSON.stringify(list.map((entry) => entry.id)));
   event.dataTransfer.setData('text/plain', list.map((entry) => entry.name).join('\n'));
@@ -1727,7 +1834,7 @@ $('file-rows').addEventListener('dragstart', (event) => {
 document.addEventListener('dragover', (event) => {
   if (!dragging || !isItemDrag(event.dataTransfer?.types)) return;
   const found = dropTargetOf(event.target);
-  const verdict = found ? canDrop(dragging.items, found.target, found.ancestry, { from: dragging.from }) : null;
+  const verdict = dropVerdict(dragging, found);
   markDrop(found, verdict);
   if (verdict?.ok) {
     event.preventDefault();
@@ -1742,7 +1849,7 @@ document.addEventListener('drop', async (event) => {
   const found = dropTargetOf(event.target);
   endDrag();
   if (!found) return;
-  const verdict = canDrop(drag.items, found.target, found.ancestry, { from: drag.from });
+  const verdict = dropVerdict(drag, found);
   if (!verdict.ok) {
     showToast(verdict.reason, { kind: 'error' });
     return;
@@ -1755,10 +1862,13 @@ $('file-rows').addEventListener('dragend', () => endDrag());
 /** Marks where the drag would land (or why it cannot), and opens a closed tree folder held under it. */
 function markDrop(found, verdict) {
   const mark = found?.mark ?? null;
-  if (mark === dropAt) return;
+  // The same mark is drawn again only when its verdict changed (a link's answer arriving late).
+  if (mark === dropAt && (verdict?.ok ?? null) === dropOk) return;
+  const moved = mark !== dropAt;
   dropAt?.classList.remove('drop-ok', 'drop-no');
   dropAt = mark;
-  clearTimeout(expandTimer);
+  dropOk = verdict?.ok ?? null;
+  if (moved) clearTimeout(expandTimer);
   if (!mark) {
     dragHint(`Drop on a folder to move ${draggedWhat(dragging.items)}.`, true);
     return;
@@ -1766,7 +1876,7 @@ function markDrop(found, verdict) {
   mark.classList.add(verdict.ok ? 'drop-ok' : 'drop-no');
   dragHint(verdict.ok ? verdict.message : verdict.reason, verdict.ok);
   const treeItem = mark.closest('#folder-tree li[role=treeitem]');
-  if (treeItem?.getAttribute('aria-expanded') === 'false') {
+  if (moved && treeItem?.getAttribute('aria-expanded') === 'false') {
     expandTimer = setTimeout(() => {
       if (dragging && dropAt === mark) tree?.expand(treeItem.dataset.id);
     }, 800);
@@ -1783,6 +1893,7 @@ function endDrag() {
   clearTimeout(expandTimer);
   dropAt?.classList.remove('drop-ok', 'drop-no');
   dropAt = null;
+  dropOk = null;
   ghost?.remove();
   ghost = null;
   dragHint('', true);

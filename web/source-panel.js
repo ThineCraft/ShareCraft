@@ -51,6 +51,78 @@ export function sourceActions(access, source) {
   return { ...NO_ACTIONS };
 }
 
+/** Whether the source is a GitHub repository (its answer carries a repository, no kind). */
+function isGithub(source) {
+  return typeof source?.repository === 'string' && !['s3', 'share', 'sharepoint'].includes(source.kind);
+}
+
+/**
+ * Whether Copy is offered on the items of a library that cannot be changed: its items may be
+ * copied OUT (never changed) from a read-only or blocked S3 library, a GitHub library and a
+ * read-only SharePoint library, but not from a file share (the server refuses that).
+ */
+export function sourceCopyable(access, source) {
+  if (access === 'none' || (access === 'connected' && sourceWritable(source))) return true;
+  if (access !== 'connected') return false;
+  return source?.kind === 's3' || source?.kind === 'sharepoint' || isGithub(source);
+}
+
+/** Why a library of this source takes nothing (it is read-only, blocked, GitHub or a share). */
+export function cannotTakeText(source) {
+  return `This is ${unchangeableName(source)}, so it cannot take items.`;
+}
+
+function unchangeableName(source) {
+  if (source?.kind === 's3') return source.mode === 'read_write' ? 'an S3 library whose writes are blocked' : 'a read-only S3 library';
+  if (source?.kind === 'sharepoint') return 'a read-only SharePoint library';
+  if (source?.kind === 'share') return 'a file-share library';
+  return isGithub(source) ? 'a GitHub library' : 'a library that cannot be changed here';
+}
+
+/**
+ * Whether a place in a library may take what the move or copy dialog (or a drop) carries, as the
+ * server would judge it: `{ ok, reason }`. `origin` and `destination` are `{ access, source }` as
+ * the library page keeps them (`access` is 'none', 'connected' or 'unknown'); `sameLibrary` is
+ * whether both are the one library. A library whose source could not be read ('unknown') is left
+ * to the server.
+ *
+ * - Anything goes only into an ordinary library or a writable S3 or read-and-write SharePoint one.
+ * - A move between libraries is for two ordinary libraries; an S3 or SharePoint library on either
+ *   side is refused (see moveAcrossLibrariesText).
+ * - A copy OUT of a library that cannot be changed: from S3 and GitHub into any library that takes
+ *   items; from a read-only SharePoint library only into a read-and-write SharePoint library;
+ *   never from a file share.
+ */
+export function placeVerdict({ mode, origin, destination, sameLibrary = false }) {
+  const takes = destination.access !== 'connected' || sourceWritable(destination.source);
+  if (!takes) return { ok: false, reason: cannotTakeText(destination.source) };
+  if (mode !== 'copy') {
+    if (sameLibrary) return { ok: true, reason: '' };
+    const store = [origin.source, destination.source].find((s) => s?.kind === 's3' || s?.kind === 'sharepoint');
+    if (store && (origin.access === 'connected' || destination.access === 'connected')) {
+      return { ok: false, reason: moveAcrossLibrariesText(store) };
+    }
+    return { ok: true, reason: '' };
+  }
+  if (origin.access !== 'connected' || sourceWritable(origin.source)) return { ok: true, reason: '' };
+  const from = origin.source;
+  if (from?.kind === 'share') return { ok: false, reason: 'Items in a file-share library cannot be copied out yet.' };
+  if (from?.kind === 'sharepoint' && !(destination.source?.kind === 'sharepoint' && sourceWritable(destination.source))) {
+    return { ok: false, reason: 'Items in a read-only SharePoint library can only be copied into a read-and-write SharePoint library.' };
+  }
+  return { ok: true, reason: '' };
+}
+
+/**
+ * Whether a deleted item may be restored from the recycle bin, judged by the library it was in
+ * (`access` as sourceAccess answers, `source` its source): only a library with no source or a
+ * writable one takes it back (the server refuses the rest). `{ ok, reason }`.
+ */
+export function restoreVerdict(access, source) {
+  if (access !== 'connected' || sourceWritable(source)) return { ok: true, reason: '' };
+  return { ok: false, reason: `It was in ${unchangeableName(source)}, so it cannot be restored here.` };
+}
+
 /** Whether a refreshed source status means the visible folder may have changed. */
 export function shouldReload(previous, next) {
   if (previous === null || typeof previous !== 'object' || next === null || typeof next !== 'object') return false;
