@@ -132,18 +132,41 @@ fn in_open_room(state: &AppState, node: NodeId) -> bool {
         && !left_room(node)
 }
 
+/// When each file's save last landed on the branch (the turn's time), so an open room's next
+/// commit waits the cadence from it. A save staged while the one before was being sent keeps
+/// that one's first stage; without this it would go at once. Forgotten after a day, and on a
+/// restart (the first stage then counts alone).
+static LANDED: LazyLock<Mutex<HashMap<Uuid, OffsetDateTime>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn note_landed(node: NodeId, at: OffsetDateTime) {
+    let mut landed = LANDED.lock().unwrap_or_else(PoisonError::into_inner);
+    landed.retain(|_, then| at - *then < time::Duration::DAY);
+    landed.insert(node.0, at);
+}
+
+fn landed_at(node: NodeId) -> Option<OffsetDateTime> {
+    LANDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&node.0)
+        .copied()
+}
+
 /// Whether the room cadence (D178) holds the save `write` of `node` back at `now`: a file with an
-/// open live room is committed at most every `github_room_commit_every`, counted from the first
-/// checkpoint the waiting save holds (its `first_staged_at`), so two commits of one open room are
-/// always at least that far apart.
+/// open live room is committed at most every `github_room_commit_every`, counted from the later
+/// of the first checkpoint the waiting save holds (its `first_staged_at`) and the file's last
+/// landed commit, so two commits of one open room are always at least that far apart.
 fn room_holds(
     state: &AppState,
     node: NodeId,
     write: &records::PendingWrite,
     now: OffsetDateTime,
 ) -> bool {
-    in_open_room(state, node)
-        && write.first_staged_at + span(state.config().github_room_commit_every) > now
+    let since = landed_at(node).map_or(write.first_staged_at, |landed| {
+        landed.max(write.first_staged_at)
+    });
+    in_open_room(state, node) && since + span(state.config().github_room_commit_every) > now
 }
 
 /// Whether `entry` makes its library's window due now (D178): the save of a room whose last
@@ -779,10 +802,11 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
         match send(state, library, &taken, now, &mut turn).await {
             Ok(sent) => {
                 acted += sent;
-                // A room's last save is sent: its room counts the cadence again.
+                // A room's last save is sent: its room counts the cadence again, from now.
                 for entry in &taken {
                     if matches!(entry.what, Queued::Content(_)) {
                         room_active(entry.node);
+                        note_landed(entry.node, now);
                     }
                 }
                 if probing {

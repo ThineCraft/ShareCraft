@@ -466,7 +466,8 @@ async fn an_outside_push_between_commits_goes_under_the_room() {
     let covered = env.events("github.covered", 1).await;
     assert_eq!(covered[0]["path"], "book.xlsx");
 
-    assert_eq!(env.send_at(Duration::from_secs(2)).await, 1);
+    // A cadence after the first commit (made 2 s on), the room's change goes.
+    assert_eq!(env.send_at(Duration::from_secs(4)).await, 1);
     assert_eq!(book(&env).as_deref(), Some(&b"room state at two"[..]));
     let head = &env.fake.commits_on("main")[0];
     assert!(
@@ -488,6 +489,34 @@ async fn an_outside_push_between_commits_goes_under_the_room() {
         kept[0].sha256,
         Some(BlobRef::of(b"edited on github").sha256)
     );
+}
+
+/// A checkpoint that arrives while the room's last change is being committed waits the cadence
+/// from that commit: it does not inherit the older change's first stage and go seconds later.
+#[tokio::test]
+async fn a_checkpoint_during_a_send_waits_the_cadence_from_that_commit() {
+    let (env, doc) = live_env(Duration::from_secs(1)).await;
+    let (mut socket, _) = join(&env, doc, &env.admin, true).await;
+    checkpoint(&env, doc, &mut socket, 1, b"book one").await;
+    let (reached, release) = server::github::pause_before_next_move_for_tests(env.library);
+    let state = env.state.clone();
+    let landed_at = OffsetDateTime::now_utc() + time::Duration::seconds(2);
+    let turn = tokio::spawn(async move { server::write_queue::send_due(&state, landed_at).await });
+    reached.notified().await;
+    checkpoint(&env, doc, &mut socket, 2, b"book two").await;
+    release.notify_one();
+    assert_eq!(turn.await.unwrap(), 1);
+    assert_eq!(book(&env).as_deref(), Some(&b"book one"[..]));
+    assert_eq!(pending(&env, doc).await, Some(BlobRef::of(b"book two")));
+    // Half the cadence after that commit: book two still waits.
+    let before = env.commits();
+    let half = landed_at + time::Duration::milliseconds(500);
+    assert_eq!(server::write_queue::send_due(&env.state, half).await, 0);
+    assert_eq!(env.commits(), before);
+    // A cadence after it, it goes.
+    let after = landed_at + time::Duration::milliseconds(1100);
+    assert_eq!(server::write_queue::send_due(&env.state, after).await, 1);
+    assert_eq!(book(&env).as_deref(), Some(&b"book two"[..]));
 }
 
 async fn unstaged_notes(env: &Env, doc: DocId) -> i64 {
