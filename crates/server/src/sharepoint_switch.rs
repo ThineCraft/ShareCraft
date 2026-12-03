@@ -10,18 +10,18 @@
 //! No token, address or word of Graph's answer reaches an error or an event: every message
 //! here is a sentence of ours.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::Arc;
 
 use collab_core::ids::NodeId;
-use records::{NewEvent, SourceMode, User};
-use serde_json::{Value, json};
-use tokio::sync::Notify;
+use records::User;
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::{ApiError, recheck_below};
+use crate::api::ApiError;
 use crate::graph::{Graph, GraphError, StrictSetting, Target, UploadBody};
+pub use crate::source_switch::hold_next_read_only_for_tests;
+pub(crate) use crate::source_switch::{not_enough_disk_sentence, to_read_only};
 
 /// The start of the name of the file the write check makes.
 const CHECK_PREFIX: &str = ".sharecraft-write-check-";
@@ -38,7 +38,6 @@ const LIBRARY_GONE: &str = "SharePoint cannot find this library any more.";
 const SIGN_IN: &str = "Microsoft 365 did not accept the app's sign-in. \
      An administrator can check the application (client) id and the client secret.";
 const NO_CHECK_FILE: &str = "ShareCraft could not make the file for the write check.";
-const NO_DISK: &str = "ShareCraft could not tell how much room the disk has.";
 
 /// How the write check ended well.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,31 +101,6 @@ pub(crate) fn strict_sentence(setting: StrictSetting) -> &'static str {
             "This library has required columns, so ShareCraft can only read it. A SharePoint owner can make the columns optional in the library settings."
         }
     }
-}
-
-/// The sentence of `507 not_enough_disk`: how much disk is needed and how much there is.
-#[must_use]
-pub(crate) fn not_enough_disk_sentence(needed: u64, free: u64) -> String {
-    format!(
-        "This server needs {} of free disk to hold this library and has {}. Free some room, then try again.",
-        bytes_text(needed),
-        bytes_text(free)
-    )
-}
-
-/// `bytes` in the largest binary unit that keeps the number above one.
-fn bytes_text(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
-    if bytes < 1024 {
-        return format!("{bytes} bytes");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS.get(unit).copied().unwrap_or("PiB"))
 }
 
 /// The first setting the library's list says is on; a setting Graph cannot say is not asked of
@@ -305,14 +279,7 @@ pub(crate) async fn check_read_write(
         },
     };
     // The library's files and a tenth more.
-    let needed = size.saturating_add(size / 10);
-    let free = state.free_bytes_of_data().await.map_err(|e| {
-        eprintln!("sharecraft-server: the disk could not be asked for its free space: {e}");
-        ApiError::SharePointWriteCheckFailed(NO_DISK.to_owned())
-    })?;
-    if needed > free {
-        return Err(ApiError::NotEnoughDisk { needed, free });
-    }
+    crate::source_switch::disk_check(state, size).await?;
 
     let folder = match folder {
         Some(id) => id.to_owned(),
@@ -388,137 +355,14 @@ pub(crate) async fn made_read_write(
     library: NodeId,
     done: CheckDone,
 ) -> Result<(), ApiError> {
-    let changed = state
-        .db()
-        .set_source_mode(library, SourceMode::ReadWrite)
-        .await
-        .map_err(ApiError::from)?;
-    if changed {
-        event(
-            state,
-            "source.mode_changed",
-            actor,
-            library,
-            json!({ "mode": SourceMode::ReadWrite.as_str() }),
-        );
-        recheck_below(state, library).await;
-    }
-    event(
+    crate::source_switch::made_read_write(
         state,
-        "sharepoint.write_check",
-        actor,
+        Some(actor),
         library,
+        "sharepoint.write_check",
         json!({ "recycle_bin": done == CheckDone::LeftInRecycleBin }),
-    );
-    state.holder().wake(library);
-    Ok(())
-}
-
-/// Switches `library` back to read-only. The records refuse while changes wait
-/// (`SourceWritesPending`); so does this while a live room on a file of the library is open,
-/// since its checkpoints would be refused from then on and its changes would stay in the live
-/// log only (`SharePointRoomOpen`), and while a file of it has live edits after its last saved
-/// checkpoint, which reach the queue only when the file opens again, as a live room
-/// (`SharePointUnsavedEdits`).
-///
-/// The library's gate is held exclusively from the look at its rooms until the mode has
-/// changed; a live room being opened holds it shared until it is registered (see
-/// [`AppState::library_gate`]), so none opens unseen in between. A room being opened now is
-/// answered as an open one.
-///
-/// # Errors
-/// `SourceWritesPending` while entries wait; `SharePointRoomOpen` while a live room is open or
-/// being opened; `SharePointUnsavedEdits` while live edits are unsaved.
-pub(crate) async fn to_read_only(
-    state: &AppState,
-    actor: &User,
-    library: NodeId,
-) -> Result<(), ApiError> {
-    let Ok(_switching) = state.library_gate(library).try_write_owned() else {
-        return Err(ApiError::SharePointRoomOpen);
-    };
-    for doc in state.rooms().open_documents() {
-        if state.rooms().live_link(doc).is_none() {
-            continue;
-        }
-        let of = state
-            .db()
-            .source_library_of(NodeId(doc.0))
-            .await
-            .map_err(|e| ApiError::unavailable(&e))?;
-        if of == Some(library) {
-            return Err(ApiError::SharePointRoomOpen);
-        }
-    }
-    if state
-        .db()
-        .live_behind_below(library)
-        .await
-        .map_err(|e| ApiError::unavailable(&e))?
-    {
-        return Err(ApiError::SharePointUnsavedEdits);
-    }
-    read_only_gate(library).await;
-    let changed = state
-        .db()
-        .set_source_mode(library, SourceMode::ReadOnly)
-        .await
-        .map_err(ApiError::from)?;
-    if changed {
-        event(
-            state,
-            "source.mode_changed",
-            actor,
-            library,
-            json!({ "mode": SourceMode::ReadOnly.as_str() }),
-        );
-        recheck_below(state, library).await;
-    }
-    Ok(())
-}
-
-/// A pause of a switch to read-only: the notice given when it is reached and the one that lets
-/// it go.
-type Gate = (Arc<Notify>, Arc<Notify>);
-
-/// Per library, a switch to read-only paused once it has judged the library's rooms, before the
-/// mode changes (tests only).
-static READ_ONLY_GATES: LazyLock<Mutex<HashMap<Uuid, Gate>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Pauses the next switch of `library` to read-only once it has looked for open rooms and
-/// unsaved edits, before the mode changes (tests only). Answers the notice given when it is
-/// reached and the one that lets it go.
-pub fn hold_next_read_only_for_tests(library: NodeId) -> (Arc<Notify>, Arc<Notify>) {
-    let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    READ_ONLY_GATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(library.0, gate.clone());
-    gate
-}
-
-/// Waits at `library`'s read-only gate, if a test set one.
-async fn read_only_gate(library: NodeId) {
-    let gate = READ_ONLY_GATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&library.0);
-    if let Some((reached, release)) = gate {
-        reached.notify_one();
-        release.notified().await;
-    }
-}
-
-fn event(state: &AppState, kind: &'static str, actor: &User, library: NodeId, detail: Value) {
-    state.events().emit(NewEvent {
-        kind,
-        actor: Some(actor.id),
-        subject: None,
-        document: None,
-        node: Some(library),
-        detail,
-    });
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -546,18 +390,6 @@ mod tests {
         assert!(strict_sentence(StrictSetting::Approval).contains("content approval"));
         assert!(strict_sentence(StrictSetting::MinorVersions).contains("draft (minor) versions"));
         assert!(strict_sentence(StrictSetting::RequiredColumns).contains("required columns"));
-    }
-
-    #[test]
-    fn sizes_are_said_in_plain_units() {
-        assert_eq!(bytes_text(0), "0 bytes");
-        assert_eq!(bytes_text(1000), "1000 bytes");
-        assert_eq!(bytes_text(1024), "1.0 KiB");
-        assert_eq!(bytes_text(5 * 1024 * 1024 * 1024), "5.0 GiB");
-        assert_eq!(
-            not_enough_disk_sentence(1100, 1000),
-            "This server needs 1.1 KiB of free disk to hold this library and has 1000 bytes. Free some room, then try again."
-        );
     }
 
     #[test]

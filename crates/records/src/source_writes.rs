@@ -225,8 +225,9 @@ pub(crate) fn column(bytes: u64) -> i64 {
 
 impl Db {
     /// Changes the mode of the connection of `library`. Whether it changed: a real change
-    /// advances the generation (a sync under way records nothing of its result). A GitHub source
-    /// is never read and write (`InvalidSetting`), and a library with pending writes is never
+    /// advances the generation (a sync under way records nothing of its result). Any kind may be
+    /// made read and write here (the server decides who may, and when; a GitHub library is
+    /// read-only until its write-back is built), and a library with pending writes is never
     /// made read-only (`WritesPending`): the row of the connection is locked `FOR UPDATE` and
     /// the pending rows counted in the same transaction, so a write staged meanwhile (which
     /// holds the row `FOR KEY SHARE` through its reference) is either counted or waits. A
@@ -237,18 +238,14 @@ impl Db {
         mode: SourceMode,
     ) -> Result<bool, AccessError> {
         let mut tx = self.pool().begin().await?;
-        let row: Option<(String, String)> = sqlx::query_as(
-            "select kind, mode from library_sources where library_id = $1 for update",
-        )
-        .bind(library.0)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((kind, current)) = row else {
+        let row: Option<String> =
+            sqlx::query_scalar("select mode from library_sources where library_id = $1 for update")
+                .bind(library.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(current) = row else {
             return Ok(false);
         };
-        if mode == SourceMode::ReadWrite && SourceKind::parse(&kind) == Some(SourceKind::Github) {
-            return Err(AccessError::InvalidSetting);
-        }
         if current == mode.as_str() {
             return Ok(false);
         }
@@ -256,7 +253,7 @@ impl Db {
             let pending: i64 = sqlx::query_scalar(
                 "select (select count(*) from source_writes where library_id = $1) \
                       + (select count(*) from source_multipart where library_id = $1) \
-                      + (select count(*) from sharepoint_ops where library_id = $1)",
+                      + (select count(*) from source_ops where library_id = $1)",
             )
             .bind(library.0)
             .fetch_one(&mut *tx)
@@ -273,7 +270,8 @@ impl Db {
                                     then 'ok' else write_state end, \
                  away_since = case when $2 = 'read_only' then null else away_since end, \
                  away_reason = case when $2 = 'read_only' then null else away_reason end, \
-                 away_checked_at = case when $2 = 'read_only' then null else away_checked_at end \
+                 away_checked_at = case when $2 = 'read_only' then null else away_checked_at end, \
+                 away_until = case when $2 = 'read_only' then null else away_until end \
              where library_id = $1",
         )
         .bind(library.0)
@@ -366,9 +364,13 @@ impl Db {
         if mode != SourceMode::ReadWrite.as_str() {
             return Err(AccessError::LibraryReadOnly);
         }
-        // A SharePoint library's changes are ordered by one sequence with its structure
-        // changes; each stage of a file takes a new place, after everything made before it.
-        let queued = SourceKind::parse(&kind) == Some(SourceKind::SharePoint);
+        // A queued library's changes (SharePoint, file share, GitHub) are ordered by one
+        // sequence with its structure changes; each stage of a file takes a new place, after
+        // everything made before it.
+        let queued = matches!(
+            SourceKind::parse(&kind),
+            Some(SourceKind::SharePoint | SourceKind::Share | SourceKind::Github)
+        );
         sqlx::query("select sha256 from blobs where sha256 = $1 for share")
             .bind(w.blob.hex())
             .fetch_one(&mut *tx)
@@ -428,14 +430,14 @@ impl Db {
                  (node_id, library_id, path, sha256, size, revision, base_tag, by_user, state, \
                   error, attempts, next_try_at, flush, first_staged_at, staged_at, seq, waiting) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, 'scanning', null, 0, null, $9, $10, $10, \
-                     case when $12 then nextval('sharepoint_queue_seq') end, null) \
+                     case when $12 then nextval('source_queue_seq') end, null) \
              on conflict (node_id) do update set \
                  sha256 = excluded.sha256, size = excluded.size, revision = excluded.revision, \
                  by_user = excluded.by_user, staged_at = excluded.staged_at, \
                  flush = source_writes.flush or excluded.flush, \
                  path = case when $11 then excluded.path else source_writes.path end, \
                  state = 'scanning', error = null, attempts = 0, next_try_at = null, \
-                 seq = case when $12 then nextval('sharepoint_queue_seq') \
+                 seq = case when $12 then nextval('source_queue_seq') \
                             else source_writes.seq end, \
                  waiting = null",
         )
@@ -629,9 +631,10 @@ impl Db {
             // fetches it, also if the newer stage is withdrawn. SharePoint now holds exactly the
             // bytes sent (kept as a `sent` version), so a SharePoint item takes them as read now:
             // a discard of the newer stage while the library is away still shows them.
+            // A file share's library holds its files as SharePoint's does.
             let sharepoint: bool = sqlx::query_scalar(
                 "select exists (select 1 from library_sources \
-                                where library_id = $1 and kind = 'sharepoint')",
+                                where library_id = $1 and kind in ('sharepoint', 'share', 'github'))",
             )
             .bind(library)
             .fetch_one(&mut *tx)

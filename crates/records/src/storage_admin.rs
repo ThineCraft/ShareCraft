@@ -94,7 +94,7 @@ impl Db {
                select o.node_id, n.name, o.kind as what, \
                       case when o.state = 'failed' then 'failed' else 'saving' end as state, \
                       o.error, o.attempts, o.next_try_at, o.made_at as since, u.name as by \
-               from sharepoint_ops o join nodes n on n.id = o.node_id left join users u on u.id = o.by_user \
+               from source_ops o join nodes n on n.id = o.node_id left join users u on u.id = o.by_user \
                where o.library_id = $1 \
              ) c order by (c.state = 'failed') desc, c.since \
              limit 200",
@@ -131,10 +131,10 @@ impl Db {
                     s.files, s.bytes, s.hidden, s.hidden_detail, s.poll_seconds, s.write_state, s.write_error, \
                     u.name as connected_by, \
                     (select count(*) from source_writes w where w.library_id = s.library_id) \
-                      + (select count(*) from sharepoint_ops o where o.library_id = s.library_id) \
+                      + (select count(*) from source_ops o where o.library_id = s.library_id) \
                       as writes_pending, \
                     (select count(*) from source_writes w where w.library_id = s.library_id and w.state = 'failed') \
-                      + (select count(*) from sharepoint_ops o where o.library_id = s.library_id and o.state = 'failed') \
+                      + (select count(*) from source_ops o where o.library_id = s.library_id and o.state = 'failed') \
                       as writes_failed \
              from library_sources s \
              join nodes l on l.id = s.library_id \

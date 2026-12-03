@@ -37,6 +37,7 @@ use crate::source_write::{
     lock_source, numbered_name, stage, writable_place,
 };
 use crate::tree::{self, TreeOp};
+use crate::write_queue::QueueKind;
 
 /// How many names a restore tries: the plain one, then `(2)` to `(20)`.
 const LAST_NUMBER: u32 = 20;
@@ -69,12 +70,44 @@ pub(crate) fn nth_name(name: &str, folder: bool, n: u32) -> String {
 /// read-and-write SharePoint library `409 source_action_unavailable`.
 async fn library_of(state: &AppState, actor: &User, node: NodeId) -> Result<NodeId, ApiError> {
     match writable_place(state.db(), actor.id, node).await? {
-        Place::External(Store::SharePoint(target)) if target.library == node => {
+        Place::External(Store::Queued(target)) if target.library == node => {
             Err(ApiError::SourceReadOnly)
         }
-        Place::External(Store::SharePoint(target)) => Ok(target.library),
+        Place::External(Store::Queued(target)) => Ok(target.library),
         _ => Err(ApiError::SharePointActionUnavailable),
     }
+}
+
+/// The queue kind of the queued library `library`.
+async fn queue_kind_of(db: &Db, library: NodeId) -> Result<QueueKind, ApiError> {
+    let (config, _) = db
+        .source_of(library)
+        .await
+        .map_err(unavailable)?
+        .ok_or(ApiError::SharePointActionUnavailable)?;
+    QueueKind::of(config.kind).ok_or(ApiError::SharePointActionUnavailable)
+}
+
+/// A queued kind's own rules on where a change puts an item (`name` in `parent`), after
+/// ShareCraft's: a file share and GitHub judge the library-relative path the item will have
+/// (`write_queue::check_change`); SharePoint judges its names when the change is sent.
+async fn check_change(
+    state: &AppState,
+    library: NodeId,
+    parent: NodeId,
+    name: &str,
+    folder: bool,
+) -> Result<(), ApiError> {
+    let db = state.db();
+    let kind = queue_kind_of(db, library).await?;
+    if kind == QueueKind::SharePoint {
+        return Ok(());
+    }
+    let path = match folder_paths(db, library, parent).await? {
+        Some((repo, _)) => join(&repo, name),
+        None => name.to_owned(),
+    };
+    crate::write_queue::check_change(state, kind, library, &path, name, folder).await
 }
 
 /// The library-relative repository path and shown path of the folder `folder` of `library`
@@ -190,6 +223,7 @@ pub(crate) async fn create_folder(
     {
         return Err(AccessError::NameTaken.into());
     }
+    check_change(state, library, parent, &name, true).await?;
     let node = tree::apply(
         state,
         actor,
@@ -274,7 +308,7 @@ pub(crate) async fn rename_or_move(
     let destination = parent.unwrap_or(current);
     if destination != current {
         match writable_place(db, actor.id, destination).await {
-            Ok(Place::External(Store::SharePoint(target))) if target.library == library => {}
+            Ok(Place::External(Store::Queued(target))) if target.library == library => {}
             Err(ApiError::NotFound) => return Err(ApiError::NotFound),
             _ => return Err(ApiError::SharePointActionUnavailable),
         }
@@ -308,6 +342,14 @@ pub(crate) async fn rename_or_move(
     {
         return Err(AccessError::NameTaken.into());
     }
+    check_change(
+        state,
+        library,
+        destination,
+        &new_name,
+        item.kind == NodeKind::Folder,
+    )
+    .await?;
     let lock = lock_source(db, library).await?;
     renamed_in_tree(state, actor, &item, &new_name, destination).await?;
     let folder = item.kind == NodeKind::Folder;
@@ -866,6 +908,13 @@ pub(crate) async fn restore(
     actor: &User,
     entry: NodeId,
 ) -> Result<Restored, ApiError> {
+    // A file share restores through its own track (D162); GitHub restores as SharePoint does.
+    if let Place::External(Store::Queued(target)) =
+        writable_place(state.db(), actor.id, entry).await?
+        && target.kind == QueueKind::FileShare
+    {
+        return crate::share_queue::restore(state, actor, entry).await;
+    }
     restore_with(state, actor, entry, false).await
 }
 
@@ -886,8 +935,10 @@ async fn restore_with(
     lock_held: bool,
 ) -> Result<Restored, ApiError> {
     let db = state.db();
-    let library = match writable_place(db, actor.id, entry).await? {
-        Place::External(Store::SharePoint(target)) => target.library,
+    let (library, share) = match writable_place(db, actor.id, entry).await? {
+        Place::External(Store::Queued(target)) => {
+            (target.library, target.kind == QueueKind::FileShare)
+        }
         _ => return Err(ApiError::SharePointActionUnavailable),
     };
     let bin = db
@@ -996,6 +1047,27 @@ async fn restore_with(
             remote && (deletes.contains_key(&member.id) || inside_alive),
         );
     }
+    // A file share keeps what was deleted there in its holding folder (D162): the items whose
+    // copy waits there, and a file in one of them comes back from there with it even when
+    // ShareCraft holds no bytes of it (O6).
+    let mut on_share: HashSet<NodeId> = HashSet::new();
+    if share {
+        for (_, member) in &ordered {
+            if db.held(member.id).await.map_err(unavailable)?.is_some() {
+                on_share.insert(member.id);
+            }
+        }
+    }
+    let kept_on_share = |member: &Node| {
+        let mut at = Some(member.id);
+        while let Some(id) = at.filter(|id| ids.contains(id)) {
+            if on_share.contains(&id) {
+                return true;
+            }
+            at = members.iter().find(|n| n.id == id).and_then(|n| n.parent);
+        }
+        false
+    };
     let mut bytes: HashMap<NodeId, BlobRef> = HashMap::new();
     for (_, member) in &ordered {
         if member.kind != NodeKind::Document {
@@ -1005,7 +1077,7 @@ async fn restore_with(
             Some(blob) => {
                 bytes.insert(member.id, blob);
             }
-            None if !alive.get(&member.id).copied().unwrap_or(false) => {
+            None if !alive.get(&member.id).copied().unwrap_or(false) && !kept_on_share(member) => {
                 return Err(ApiError::SourceItemNotHeld);
             }
             None => {}
@@ -1083,6 +1155,14 @@ async fn restore_with(
             db.queue_op(&op(OpKind::Rename)).await.map(|_| ())
         } else if !is_alive && current.kind == NodeKind::Folder {
             db.queue_op(&op(OpKind::Folder)).await.map(|_| ())
+        } else if !is_alive
+            && current.kind == NodeKind::Document
+            && !bytes.contains_key(&current.id)
+            && on_share.contains(&current.id)
+        {
+            // A file share's file with no bytes here goes back from the holding folder; one
+            // inside a folder that does goes back with that folder.
+            db.queue_op(&op(OpKind::Restore)).await.map(|_| ())
         } else {
             Ok(())
         };
@@ -1146,8 +1226,8 @@ struct CopyItem {
 /// The bytes of the file `node` for a copy into a SharePoint library, held: a SharePoint file's
 /// kept bytes (or, with the library not away, read from SharePoint), a bucket file's through
 /// the external-content cache, an ordinary file's stored content (which the scanner must not
-/// hold). `409 source_item_not_held` for a SharePoint file not held while its library is away;
-/// `409 source_copy_unavailable` out of a file share.
+/// hold); a file share's as SharePoint's. `409 source_item_not_held` for a SharePoint file not
+/// held while its library is away.
 pub(crate) async fn copy_bytes(state: &AppState, node: NodeId) -> Result<Held, ApiError> {
     let db = state.db();
     let kind = match db.source_library_of(node).await.map_err(unavailable)? {
@@ -1158,8 +1238,7 @@ pub(crate) async fn copy_bytes(state: &AppState, node: NodeId) -> Result<Held, A
         None => None,
     };
     match kind {
-        Some((_, SourceKind::Share)) => Err(ApiError::SourceCopyUnavailable),
-        Some((library, source @ (SourceKind::SharePoint | SourceKind::S3))) => {
+        Some((library, source @ (SourceKind::SharePoint | SourceKind::S3 | SourceKind::Share))) => {
             if source == SourceKind::SharePoint
                 && held_bytes(db, node).await?.is_none()
                 && db.away(library).await.map_err(unavailable)?.is_some()
@@ -1209,7 +1288,7 @@ pub(crate) async fn copy_bytes(state: &AppState, node: NodeId) -> Result<Held, A
 /// with what was queued for it ([`undo_copy`]) before the error is answered.
 ///
 /// # Errors
-/// As judged; `409 source_item_not_held`, `409 source_copy_unavailable`, `423 held`, `413
+/// As judged; `409 source_item_not_held`, `423 held`, `413
 /// source_file_too_large {limit}` over the organisation's largest file.
 pub(crate) async fn copy_into(
     state: &AppState,
@@ -1225,7 +1304,7 @@ pub(crate) async fn copy_into(
         return Err(AccessError::WrongPlace.into());
     }
     let library = match writable_place(db, actor.id, parent).await? {
-        Place::External(Store::SharePoint(target)) => target.library,
+        Place::External(Store::Queued(target)) => target.library,
         _ => return Err(ApiError::SharePointActionUnavailable),
     };
     let (place, place_access) = tree::visible(db, actor, parent).await?;
@@ -1251,6 +1330,14 @@ pub(crate) async fn copy_into(
     {
         return Err(AccessError::NameTaken.into());
     }
+    check_change(
+        state,
+        library,
+        parent,
+        &new_name,
+        item.kind == NodeKind::Folder,
+    )
+    .await?;
     let limit = state.config().max_file_bytes;
     // The plan: what is copied, and every byte of it, before anything is made.
     let mut sources = vec![(item.clone(), None::<usize>, new_name)];

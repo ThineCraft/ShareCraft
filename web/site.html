@@ -112,8 +112,14 @@
    <div class="field">
     <label for="share-path">Folder</label>
     <input type="text" id="share-path" autocomplete="off" spellcheck="false" placeholder="\\server\share\folder" aria-describedby="share-path-note">
-    <small id="share-path-note" class="meta">A network path such as \\server\share\folder that an administrator has approved. Files stay on the share: ShareCraft reads one when someone opens it. In this release the library is read-only.</small>
+    <small id="share-path-note" class="meta">A network path such as \\server\share\folder that an administrator has approved. Files stay on the share: ShareCraft reads one when someone opens it.</small>
    </div>
+   <fieldset class="choice-set" id="share-mode-set" aria-describedby="share-mode-note" hidden>
+    <legend>What people can do</legend>
+    <label class="check"><input type="radio" name="share-mode" value="read_write" checked> Read and write</label>
+    <label class="check"><input type="radio" name="share-mode" value="read_only"> Read only</label>
+   </fieldset>
+   <small id="share-mode-note" class="meta"></small>
   </div>
   <div id="github-library-fields" hidden>
    <div class="field">

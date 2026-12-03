@@ -109,7 +109,18 @@ pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) ->
         .and_then(|manifest| manifest.live_format())
         .is_some();
     match room_kind(&state.config().live_editors, editor, installed_live) {
-        RoomKind::Live if !matches!(saves, SavesTo::Git | SavesTo::SharePoint) => RoomKind::File,
+        RoomKind::Live
+            if !matches!(
+                saves,
+                SavesTo::Git
+                    | SavesTo::Queued(
+                        crate::write_queue::QueueKind::SharePoint
+                            | crate::write_queue::QueueKind::FileShare
+                    )
+            ) =>
+        {
+            RoomKind::File
+        }
         kind => kind,
     }
 }
@@ -177,7 +188,7 @@ async fn visitor(
     let mut saves = crate::source_write::saves_to(state, doc).await?;
     let mut opening = None;
     if room_kind_for(state, document.editor, saves) == RoomKind::Live
-        && saves == SavesTo::SharePoint
+        && saves == SavesTo::Queued(crate::write_queue::QueueKind::SharePoint)
         && let Some(library) = db
             .source_library_of(NodeId(doc.0))
             .await
@@ -190,7 +201,8 @@ async fn visitor(
         saves = crate::source_write::saves_to(state, doc).await?;
     }
     let kind = room_kind_for(state, document.editor, saves);
-    if kind == RoomKind::Live && saves == SavesTo::SharePoint {
+    if kind == RoomKind::Live && saves == SavesTo::Queued(crate::write_queue::QueueKind::SharePoint)
+    {
         // The room opens on the held bytes, brought into its Git history first; bytes not held
         // while SharePoint is away give the usual offline answer.
         crate::sharepoint_live::align_base(state, doc).await?;

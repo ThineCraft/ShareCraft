@@ -803,6 +803,7 @@ async fn week_away_then_drain_in_order_under_throttle() {
                     OpKind::Folder => Kind::Folder,
                     OpKind::Rename => Kind::Rename,
                     OpKind::Delete => Kind::Delete,
+                    OpKind::Restore | OpKind::Purge => unreachable!("SharePoint never queues them"),
                 },
             };
             (entry.seq, entry.node, kind)

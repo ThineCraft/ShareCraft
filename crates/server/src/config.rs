@@ -118,6 +118,31 @@ pub struct Config {
     /// buttons use: a fixed application id (in lower case), `off` (no sign-in, no setup command)
     /// or nothing (the saved setting, then [`DEFAULT_SETUP_CLIENT_ID`], decide). Not a secret.
     pub graph_setup_client: SetupClientSetting,
+    /// File-share write-back (D159): the first wait before a file open in another program on
+    /// the share is tried again (30 seconds); it doubles up to `share_lock_retry_max`.
+    pub share_lock_retry_first: Duration,
+    /// The longest wait between two tries of a file open on the share (5 minutes, D159).
+    pub share_lock_retry_max: Duration,
+    /// How old a temporary file ShareCraft left on a share must be before a listing removes it
+    /// (30 minutes, D165).
+    pub share_temp_stale: Duration,
+    /// GitHub write-back (D174): a library's waiting entries are committed once nothing new has
+    /// joined them for this long (20 seconds) ...
+    pub github_commit_quiet: Duration,
+    /// ... or once the oldest has waited this long (2 minutes) ...
+    pub github_commit_oldest: Duration,
+    /// ... or once this many wait (100).
+    pub github_commit_max_entries: usize,
+    /// The least time between two content-creating requests with one token (1 second, D183).
+    pub github_pace_gap: Duration,
+    /// The most content-creating requests with one token in an hour (400, D183).
+    pub github_pace_hourly: u32,
+    /// How often a GitHub file's open live room is committed at most (10 minutes, D178).
+    pub github_room_commit_every: Duration,
+    /// How many times in a row a commit is rebuilt on a moved branch head (5, D180) ...
+    pub github_move_retries: u32,
+    /// ... before its entries wait this long (60 seconds, D180).
+    pub github_move_wait: Duration,
 }
 
 /// What the environment says about the setup client (D103).
@@ -456,6 +481,17 @@ impl Config {
             secret_provider: None,
             graph_test_bases: None,
             graph_setup_client: SetupClientSetting::Unset,
+            share_lock_retry_first: Duration::from_secs(30),
+            share_lock_retry_max: Duration::from_secs(5 * 60),
+            share_temp_stale: Duration::from_secs(30 * 60),
+            github_commit_quiet: Duration::from_secs(20),
+            github_commit_oldest: Duration::from_secs(2 * 60),
+            github_commit_max_entries: 100,
+            github_pace_gap: Duration::from_secs(1),
+            github_pace_hourly: 400,
+            github_room_commit_every: Duration::from_secs(10 * 60),
+            github_move_retries: 5,
+            github_move_wait: Duration::from_secs(60),
         })
     }
 }

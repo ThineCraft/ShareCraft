@@ -43,8 +43,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::{NodeId, UserId};
 use records::{
-    AwayReason, COALESCE, EntryState, GraphItem, GraphKind, NewEvent, NewVersion, OpKind,
-    PendingState, PendingWrite, QueueEntry, Queued, ScanState, User, VersionReason, graph_tag,
+    AwayReason, EntryState, GraphItem, GraphKind, NewEvent, NewVersion, OpKind, PendingWrite,
+    QueueEntry, Queued, ScanState, User, VersionReason, graph_tag,
 };
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt as _;
@@ -59,7 +59,15 @@ use crate::graph::{
 use crate::quickxor::QuickXor;
 use crate::sharepoint_switch::strict_sentence;
 use crate::sharepoint_write::renamed_by_sharepoint;
-use crate::source_write::{REPROBE_EVERY, WRITES_AT_ONCE, finish_lock, numbered_name};
+#[cfg(doc)]
+use crate::source_write::{REPROBE_EVERY, WRITES_AT_ONCE};
+use crate::source_write::{finish_lock, numbered_name};
+use crate::write_queue::{
+    self, EntrySender, QueueEvent, QueueKind, Step, ancestors_of, below_of, claim_delete,
+    is_folder_op, stuck,
+};
+pub(crate) use crate::write_queue::{deciding, delete_in_flight, dependents};
+pub use crate::write_queue::{runnable, send_due};
 
 /// The last number a taken name is given in SharePoint: `name (2)` to `name (20)`.
 pub const LAST_NUMBER: u32 = 20;
@@ -67,84 +75,11 @@ const ALL_NAMES_TAKEN: &str = "Every name from (2) to (20) is taken in SharePoin
 const NO_FOLDER: &str =
     "Its folder is not in SharePoint and is not being made there, so it cannot be sent.";
 
-/// Held while a delete is claimed for sending and while a restore decides what SharePoint
-/// still has: the two never interleave (see [`claim_delete`]).
-static DECIDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
-/// The deletes being sent now, by library and place in its queue.
-static IN_FLIGHT: LazyLock<Mutex<HashSet<(Uuid, i64)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
 /// Per library, a delete paused before it is sent (tests only): told when one is reached, and
 /// waiting to be released.
 type Gate = (Arc<Notify>, Arc<Notify>);
 static DELETE_GATES: LazyLock<Mutex<HashMap<Uuid, Gate>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// A delete claimed for sending; the claim ends when it is dropped.
-struct Claim(Uuid, i64);
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        IN_FLIGHT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(self.0, self.1));
-    }
-}
-
-/// Claims the delete at `seq` of `library` for sending, if it is still queued.
-async fn claim_delete(state: &AppState, library: NodeId, seq: i64) -> Option<Claim> {
-    let _deciding = DECIDING.lock().await;
-    let queued = match state.db().sharepoint_queue(library).await {
-        Ok(queue) => queue.iter().any(|entry| entry.seq == seq),
-        Err(e) => {
-            eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
-            false
-        }
-    };
-    if !queued {
-        return None;
-    }
-    IN_FLIGHT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert((library.0, seq));
-    Some(Claim(library.0, seq))
-}
-
-/// Claims the entry at `seq` of `library` (not a delete: see [`claim_delete`]) for sending, if
-/// it is still queued: a discard deciding meanwhile either withdrew it first, or sees it in
-/// flight and does not touch it.
-async fn claim_entry(state: &AppState, library: NodeId, seq: i64) -> Option<Claim> {
-    let _deciding = DECIDING.lock().await;
-    match state.db().entry_queued(seq).await {
-        Ok(true) => {}
-        Ok(false) => return None,
-        Err(e) => {
-            eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
-            return None;
-        }
-    }
-    IN_FLIGHT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert((library.0, seq));
-    Some(Claim(library.0, seq))
-}
-
-/// Held by a restore while it reads which deletes are queued and withdraws them, so no delete
-/// is claimed for sending in between.
-pub(crate) async fn deciding() -> tokio::sync::MutexGuard<'static, ()> {
-    DECIDING.lock().await
-}
-
-/// Whether the entry at `seq` of `library` is being sent now: a restore takes a delete so as
-/// sent, and a discard leaves the library busy.
-pub(crate) fn delete_in_flight(library: NodeId, seq: i64) -> bool {
-    IN_FLIGHT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&(library.0, seq))
-}
 
 /// Pauses the next delete of `library` once it is claimed, before it is sent (tests only).
 /// Answers the notice given when it is reached and the one that lets it go.
@@ -265,9 +200,9 @@ pub(crate) fn disposition(error: &GraphError) -> Disposition {
 }
 
 /// The event of a queued delete dropped because SharePoint changed the file meanwhile.
-pub(crate) const DELETE_DROPPED: &str = "sharepoint.delete_dropped";
+pub(crate) const DELETE_DROPPED: &str = QueueKind::SharePoint.event(QueueEvent::DeleteDropped);
 /// The event of a queued rename or move dropped because SharePoint deleted the item meanwhile.
-pub(crate) const RENAME_DROPPED: &str = "sharepoint.rename_dropped";
+pub(crate) const RENAME_DROPPED: &str = QueueKind::SharePoint.event(QueueEvent::RenameDropped);
 const NOT_RESTORED: &str = "SharePoint changed this file after it was deleted here, and \
                             ShareCraft could not bring it back. Restore it from the bin.";
 const IN_BIN: &str = "This file is in the bin, so its change was not sent. Restore the file, or \
@@ -326,6 +261,8 @@ pub(crate) fn decide(entry: &Queued, seen: Option<&GraphItem>, show_restricted: 
         Queued::Op { kind, base_tag, .. } => match (kind, seen) {
             (OpKind::Folder, None) => Before::Recreate,
             (OpKind::Folder, Some(_)) => send,
+            // SharePoint never queues these; `send_op` fails one for a person.
+            (OpKind::Restore | OpKind::Purge, _) => send,
             (_, Some(_)) if hidden => Before::Hold(RESTRICTED.to_owned()),
             (OpKind::Rename, None) => Before::Drop(RENAME_DROPPED),
             (OpKind::Rename, Some(_)) | (OpKind::Delete, None) => send,
@@ -354,7 +291,10 @@ fn strict_of(reason: AwayReason) -> Option<StrictSetting> {
         AwayReason::Unreachable
         | AwayReason::Throttled
         | AwayReason::SignIn
-        | AwayReason::Forbidden => None,
+        | AwayReason::Forbidden
+        | AwayReason::Full
+        | AwayReason::Gone
+        | AwayReason::Protected => None,
     }
 }
 
@@ -366,78 +306,15 @@ pub(crate) fn away_sentence(reason: AwayReason) -> Option<String> {
     strict_of(reason).map(|setting| format!("{} {STRICT_WAY_OUT}", strict_sentence(setting)))
 }
 
-/// Takes `library` away for `reason` at `now` (a library away already keeps its start and takes
-/// the new reason), logs and records `sharepoint.away` when it went away just now. Its turn ends.
+/// Takes `library` away for `reason` at `now` (see [`write_queue::go_away`]); SharePoint gives
+/// no retry time of its own here (a short wait is paced by the client). Its turn ends.
 async fn go_away(
     state: &AppState,
     library: NodeId,
     reason: AwayReason,
     now: OffsetDateTime,
 ) -> Step {
-    match state.db().set_away(library, reason, now).await {
-        Ok(true) => {
-            eprintln!(
-                "sharecraft-server: SharePoint library {} is away ({}); its changes wait",
-                library.0,
-                reason.as_str()
-            );
-            state.events().emit(NewEvent {
-                kind: "sharepoint.away",
-                actor: None,
-                subject: None,
-                document: None,
-                node: Some(library),
-                detail: serde_json::json!({ "reason": reason.as_str() }),
-            });
-        }
-        Ok(false) => {}
-        Err(e) => eprintln!("sharecraft-server: cannot record that a library is away: {e}"),
-    }
-    Step::Stop
-}
-
-/// Brings `library` back from away: logs and records `sharepoint.back`, and wakes the write
-/// worker and the holder so its changes flow and its files are fetched at once. Nothing when it
-/// was not away.
-pub(crate) async fn back(state: &AppState, library: NodeId) {
-    match state.db().clear_away(library).await {
-        Ok(true) => {
-            eprintln!(
-                "sharecraft-server: SharePoint library {} is back; its changes are sent",
-                library.0
-            );
-            state.events().emit(NewEvent {
-                kind: "sharepoint.back",
-                actor: None,
-                subject: None,
-                document: None,
-                node: Some(library),
-                detail: serde_json::json!({}),
-            });
-            state.writes().wake();
-            state.holder().wake(library);
-        }
-        Ok(false) => {}
-        Err(e) => eprintln!("sharecraft-server: cannot record that a library is back: {e}"),
-    }
-}
-
-/// A sync of `library` read SharePoint through: a library away because SharePoint could not be
-/// reached, asked for a wait or refused the sign-in is back at once. One away for its write role
-/// or a strict setting is not: a read says nothing of those, so it waits for its next try.
-pub(crate) async fn back_after_sync(state: &AppState, library: NodeId) {
-    match state.db().away(library).await {
-        Ok(Some(away))
-            if matches!(
-                away.reason,
-                AwayReason::Unreachable | AwayReason::Throttled | AwayReason::SignIn
-            ) =>
-        {
-            back(state, library).await;
-        }
-        Ok(_) => {}
-        Err(e) => eprintln!("sharecraft-server: cannot read whether a library is away: {e}"),
-    }
+    write_queue::go_away(state, library, QueueKind::SharePoint, reason, None, now).await
 }
 
 /// "Checked out in SharePoint by {name}." for the item `remote`, when SharePoint names who has
@@ -446,202 +323,6 @@ async fn checked_out_sentence(conn: &Connection, remote: Option<&str>) -> Option
     let (item, _) = conn.graph.item(&conn.drive, remote?).await.ok()?;
     let who = item.checked_out_by?.trim().to_owned();
     (!who.is_empty()).then(|| format!("Checked out in SharePoint by {who}."))
-}
-
-/// Whether a queue entry is a structure change that makes a folder.
-fn is_folder_op(entry: &QueueEntry) -> bool {
-    matches!(
-        entry.what,
-        Queued::Op {
-            kind: records::OpKind::Folder,
-            ..
-        }
-    )
-}
-
-/// Whether the entry may go at `now`, leaving its dependencies aside: a content change once its
-/// 30 seconds are up (or it is flushed), a structure change when it is ready; either once its
-/// retry time has come. A failed entry never goes by itself: a person retries it.
-fn due(entry: &QueueEntry, now: OffsetDateTime) -> bool {
-    let come = |at: Option<OffsetDateTime>| at.is_none_or(|at| at <= now);
-    match &entry.what {
-        Queued::Content(write) => {
-            write.state != PendingState::Failed
-                && (write.flush || write.first_staged_at + COALESCE <= now)
-                && come(write.next_try_at)
-        }
-        // A waiting structure change goes again once its time has come, as a waiting content
-        // change does.
-        Queued::Op {
-            state, next_try_at, ..
-        } => *state != EntryState::Failed && come(*next_try_at),
-    }
-}
-
-/// Whether an entry is failed or waiting: it holds back only its own item and what is below it.
-fn stuck(entry: &QueueEntry) -> bool {
-    match &entry.what {
-        Queued::Content(write) => {
-            matches!(write.state, PendingState::Failed | PendingState::Waiting)
-        }
-        Queued::Op { state, .. } => *state != EntryState::Ready,
-    }
-}
-
-/// The places (`seq`) of the entries of `queue` that may be sent at `now`, in order.
-///
-/// `ancestors` gives, for each entry's node, the folders above it up to its library, as the
-/// tree has them now. An entry is held back by an earlier entry (by `seq`) of the same item, of
-/// any kind; by an earlier folder create above it; and, for a structure change, by an earlier
-/// structure change that is ready (structure keeps its order, so a swap of two names works). A
-/// content change is also held back by any folder create above it that is still queued,
-/// whatever its place: a file staged first and moved later into a new folder waits for that
-/// folder. A failed or waiting entry holds back only the entries of its own item and below it;
-/// those are held too, and a held structure change keeps no other structure change waiting.
-/// That "whatever its place" rule is for content only, on purpose: for structure changes it
-/// would deadlock ("rename X" 3, "folder F" 5, "move X into F" 6 would each wait on the other).
-///
-/// Places are taken in the order they were given, not the order they were committed, and
-/// they may have gaps: only their order counts here.
-#[must_use]
-pub fn runnable(
-    queue: &[QueueEntry],
-    ancestors: &HashMap<NodeId, Vec<NodeId>>,
-    now: OffsetDateTime,
-) -> Vec<i64> {
-    let mut sorted: Vec<&QueueEntry> = queue.iter().collect();
-    sorted.sort_by_key(|entry| entry.seq);
-    let queued_folders: HashSet<NodeId> = sorted
-        .iter()
-        .filter(|entry| is_folder_op(entry))
-        .map(|entry| entry.node)
-        .collect();
-    let none = Vec::new();
-    // What a failed or waiting entry holds back, and what that holds back in turn: such an
-    // entry is held, and a held structure change does not keep later ones waiting.
-    let held = held_back(&sorted, stuck, |node, folder| {
-        ancestors
-            .get(&node)
-            .is_some_and(|above| above.contains(&folder))
-    });
-    // What the entries before the one looked at hold back.
-    let mut earlier_nodes: HashSet<NodeId> = HashSet::new();
-    let mut earlier_folders: HashSet<NodeId> = HashSet::new();
-    let mut ready_op_before = false;
-    let mut out = Vec::new();
-    for entry in sorted {
-        let above = ancestors.get(&entry.node).unwrap_or(&none);
-        let is_op = matches!(entry.what, Queued::Op { .. });
-        let blocked = earlier_nodes.contains(&entry.node)
-            || above.iter().any(|folder| earlier_folders.contains(folder))
-            || (is_op && ready_op_before)
-            || (!is_op && above.iter().any(|folder| queued_folders.contains(folder)));
-        if !blocked && due(entry, now) {
-            out.push(entry.seq);
-        }
-        let held = held.contains(&entry.seq);
-        earlier_nodes.insert(entry.node);
-        if is_folder_op(entry) {
-            earlier_folders.insert(entry.node);
-        }
-        if !held
-            && let Queued::Op {
-                state: EntryState::Ready,
-                ..
-            } = entry.what
-        {
-            ready_op_before = true;
-        }
-    }
-    out
-}
-
-/// The one notion of "depends on", for [`runnable`] and [`dependents`]: the places of the
-/// entries of `sorted` (in queue order) held back by an earlier entry that `starts` a hold, or
-/// by an earlier entry held in turn. An entry holds back the later entries of its own item and,
-/// when it makes a folder, the later entries of every item below that folder (`below(node,
-/// folder)`), transitively. A content change below such a folder is held whatever its place, as
-/// [`runnable`] holds it behind any queued folder create above it (a file saved first and moved
-/// later into the new folder), and then holds the later entries of its own item too.
-fn held_back(
-    sorted: &[&QueueEntry],
-    starts: impl Fn(&QueueEntry) -> bool,
-    below: impl Fn(NodeId, NodeId) -> bool,
-) -> HashSet<i64> {
-    // Content changes held whatever their place; grows until nothing more is found.
-    let mut early: HashSet<i64> = HashSet::new();
-    loop {
-        let mut held_nodes: HashSet<NodeId> = HashSet::new();
-        let mut held_folders: HashSet<NodeId> = HashSet::new();
-        let mut out = HashSet::new();
-        for entry in sorted {
-            let held = early.contains(&entry.seq)
-                || held_nodes.contains(&entry.node)
-                || held_folders.iter().any(|folder| below(entry.node, *folder));
-            if held {
-                out.insert(entry.seq);
-            }
-            if held || starts(entry) {
-                held_nodes.insert(entry.node);
-                if is_folder_op(entry) {
-                    held_folders.insert(entry.node);
-                }
-            }
-        }
-        let more: Vec<i64> = sorted
-            .iter()
-            .filter(|entry| {
-                matches!(entry.what, Queued::Content(_))
-                    && !out.contains(&entry.seq)
-                    && !starts(entry)
-                    && held_folders.iter().any(|folder| below(entry.node, *folder))
-            })
-            .map(|entry| entry.seq)
-            .collect();
-        if more.is_empty() {
-            return out;
-        }
-        early.extend(more);
-    }
-}
-
-/// The places (`seq`, in order) of the entries of `queue` that depend on the entry at `failed`:
-/// the later entries of the same item and, when it makes a folder, every later entry of an item
-/// below that folder (`below` gives, for each folder, the items below it), transitively. The
-/// same rule by which [`runnable`] holds them back while it is failed or waiting.
-#[must_use]
-pub(crate) fn dependents(
-    queue: &[QueueEntry],
-    failed: i64,
-    below: &HashMap<NodeId, HashSet<NodeId>>,
-) -> Vec<i64> {
-    let mut sorted: Vec<&QueueEntry> = queue.iter().collect();
-    sorted.sort_by_key(|entry| entry.seq);
-    let held = held_back(
-        &sorted,
-        |entry| entry.seq == failed,
-        |node, folder| {
-            below
-                .get(&folder)
-                .is_some_and(|inside| inside.contains(&node))
-        },
-    );
-    sorted
-        .iter()
-        .map(|entry| entry.seq)
-        .filter(|seq| held.contains(seq))
-        .collect()
-}
-
-/// For each folder of `ancestors` (the folders above each node), the nodes below it.
-fn below_of(ancestors: &HashMap<NodeId, Vec<NodeId>>) -> HashMap<NodeId, HashSet<NodeId>> {
-    let mut below: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
-    for (node, above) in ancestors {
-        for folder in above {
-            below.entry(*folder).or_default().insert(*node);
-        }
-    }
-    below
 }
 
 /// What to make of a file found at the name a new file was sent to, when SharePoint answered
@@ -683,8 +364,9 @@ pub fn adopt(
     Adopt::No
 }
 
-/// The connection of one library, as one turn of the worker uses it.
-struct Connection {
+/// The connection of one library, as one turn of the worker uses it: SharePoint's
+/// [`EntrySender`] for [`write_queue::drive_entries`].
+pub(crate) struct Connection {
     library: NodeId,
     graph: Arc<Graph>,
     drive: String,
@@ -696,155 +378,21 @@ struct Connection {
     client_id: String,
 }
 
-/// What sending one entry came to.
-enum Step {
-    /// Sent, failed or set waiting.
-    Acted,
-    /// Nothing done; looked at again later.
-    Untouched,
-    /// The library cannot take changes now: the rest of its turn is left.
-    Stop,
-}
+/// SharePoint's sender of queued entries.
+pub(crate) type SharePointSender = Connection;
 
-/// Sends the entries of every read-and-write SharePoint library that may go at `now` (see
-/// [`runnable`]), one after another, up to [`WRITES_AT_ONCE`] per library. A library that is
-/// away sends nothing until [`REPROBE_EVERY`] has passed since it went away or was last tried;
-/// then the first entry that may go is tried, and when SharePoint takes it the library is back
-/// and the rest flow. Answers how many entries were acted on: sent, failed or set waiting.
-pub async fn send_due(state: &AppState, now: OffsetDateTime) -> usize {
-    let libraries = match state.db().read_write_sharepoint_libraries().await {
-        Ok(libraries) => libraries,
-        Err(e) => {
-            eprintln!("sharecraft-server: cannot list the SharePoint libraries to send: {e}");
-            return 0;
-        }
-    };
-    let mut acted = 0;
-    for library in libraries {
-        acted += send_library(state, library, now).await;
+impl EntrySender for Connection {
+    async fn connect(state: &AppState, library: NodeId) -> Option<Self> {
+        connect(state, library).await
     }
-    acted
-}
 
-async fn send_library(state: &AppState, library: NodeId, now: OffsetDateTime) -> usize {
-    let db = state.db();
-    // Away: tried again once its five minutes are up, with one entry.
-    let mut probing = match db.away(library).await {
-        Ok(None) => false,
-        Ok(Some(away)) => {
-            let every =
-                time::Duration::seconds(i64::try_from(REPROBE_EVERY.as_secs()).unwrap_or(300));
-            if away.checked_at.unwrap_or(away.since) + every > now {
-                return 0;
-            }
-            if let Err(e) = db.note_away_checked(library, now).await {
-                eprintln!("sharecraft-server: cannot record a try of an away library: {e}");
-                return 0;
-            }
-            true
-        }
-        Err(e) => {
-            eprintln!("sharecraft-server: cannot read whether a library is away: {e}");
-            return 0;
-        }
-    };
-    let mut connection: Option<Connection> = None;
-    let mut acted = 0;
-    let mut taken = 0;
-    // A structure change sent may let the entries after it go: the queue is read again then,
-    // within the turn's [`WRITES_AT_ONCE`].
-    'turn: loop {
-        let queue = match db.sharepoint_queue(library).await {
-            Ok(queue) => queue,
-            Err(e) => {
-                eprintln!("sharecraft-server: cannot read a SharePoint library's queue: {e}");
-                break;
-            }
-        };
-        if queue.is_empty() {
-            break;
-        }
-        let ancestors = match ancestors_of(state, library, &queue).await {
-            Ok(ancestors) => ancestors,
-            Err(e) => {
-                eprintln!("sharecraft-server: cannot read where queued items are: {e}");
-                break;
-            }
-        };
-        let by_seq: HashMap<i64, &QueueEntry> =
-            queue.iter().map(|entry| (entry.seq, entry)).collect();
-        let mut again = false;
-        for seq in runnable(&queue, &ancestors, now) {
-            if taken >= WRITES_AT_ONCE {
-                break 'turn;
-            }
-            let Some(entry) = by_seq.get(&seq) else {
-                continue;
-            };
-            taken += 1;
-            if connection.is_none() {
-                match connect(state, library).await {
-                    Some(found) => connection = Some(found),
-                    None => break 'turn,
-                }
-            }
-            let Some(conn) = connection.as_mut() else {
-                break 'turn;
-            };
-            let op = matches!(entry.what, Queued::Op { .. });
-            // Claimed while it is sent, so a discard never undoes it meanwhile; one withdrawn
-            // since the queue was read is not sent. A delete is claimed by `send_delete`.
-            let is_delete = matches!(
-                entry.what,
-                Queued::Op {
-                    kind: OpKind::Delete,
-                    ..
-                }
-            );
-            let claim = if is_delete {
-                None
-            } else {
-                match claim_entry(state, library, seq).await {
-                    Some(claim) => Some(claim),
-                    None => continue,
-                }
-            };
-            let step = if op {
-                send_op(state, conn, entry, now).await
-            } else {
-                send_content(state, conn, entry, now).await
-            };
-            drop(claim);
-            // The try of an away library: SharePoint took it (or refused only that entry), so
-            // the library is back and the rest flow; still away, the turn ends. An entry left
-            // untouched (still being scanned, say) is no answer: the next one is tried.
-            if probing {
-                match step {
-                    Step::Stop => break 'turn,
-                    Step::Acted => {
-                        probing = false;
-                        back(state, library).await;
-                    }
-                    Step::Untouched => {}
-                }
-            }
-            match step {
-                Step::Acted => {
-                    acted += 1;
-                    if op {
-                        again = true;
-                        break;
-                    }
-                }
-                Step::Untouched => {}
-                Step::Stop => break 'turn,
-            }
-        }
-        if !again {
-            break;
+    async fn send(&mut self, state: &AppState, entry: &QueueEntry, now: OffsetDateTime) -> Step {
+        if matches!(entry.what, Queued::Op { .. }) {
+            send_op(state, self, entry, now).await
+        } else {
+            send_content(state, self, entry, now).await
         }
     }
-    acted
 }
 
 /// The connection of `library`, or `None` (logged) when it cannot be had now: its entries stay.
@@ -878,42 +426,6 @@ async fn connect(state: &AppState, library: NodeId) -> Option<Connection> {
         root: None,
         client_id,
     })
-}
-
-/// The folders above each queued node, up to its library, as the tree has them now.
-async fn ancestors_of(
-    state: &AppState,
-    library: NodeId,
-    queue: &[QueueEntry],
-) -> Result<HashMap<NodeId, Vec<NodeId>>, records::DbError> {
-    let db = state.db();
-    let mut parents: HashMap<NodeId, Option<NodeId>> = HashMap::new();
-    let mut out: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-    for entry in queue {
-        if out.contains_key(&entry.node) {
-            continue;
-        }
-        let mut chain = Vec::new();
-        let mut seen = HashSet::new();
-        let mut at = entry.node;
-        while at != library && seen.insert(at) {
-            let parent = match parents.get(&at) {
-                Some(parent) => *parent,
-                None => {
-                    let parent = db.node(at).await?.and_then(|node| node.parent);
-                    parents.insert(at, parent);
-                    parent
-                }
-            };
-            let Some(parent) = parent else {
-                break;
-            };
-            chain.push(parent);
-            at = parent;
-        }
-        out.insert(entry.node, chain);
-    }
-    Ok(out)
 }
 
 /// The QuickXorHash of the file at `path`, read in pieces.
@@ -1039,7 +551,7 @@ async fn send_row(
 fn recreated(state: &AppState, library: NodeId, node: NodeId, file: bool) {
     eprintln!("sharecraft-server: an item SharePoint no longer had was made again");
     state.events().emit(NewEvent {
-        kind: "sharepoint.recreated",
+        kind: QueueKind::SharePoint.event(QueueEvent::Recreated),
         actor: None,
         subject: None,
         document: file.then_some(collab_core::ids::DocId(node.0)),
@@ -1670,6 +1182,12 @@ async fn send_op(
             send_rename(state, conn, entry, name, parent, now).await
         }
         OpKind::Delete => send_delete(state, conn, entry, now).await,
+        // SharePoint never queues these (a restore queues new items, a purge nothing); one
+        // found here waits for a person rather than being guessed at.
+        OpKind::Restore | OpKind::Purge => {
+            fail(state, entry.seq, "SharePoint cannot take this change.").await;
+            Step::Acted
+        }
     }
 }
 
@@ -2538,7 +2056,7 @@ pub(crate) async fn discard(
     }
     gate(&DISCARD_GATES, library).await;
     // Withdrawn while no entry can be claimed for sending; one being sent now is left alone.
-    let deciding = DECIDING.lock().await;
+    let deciding = deciding().await;
     if chosen.iter().any(|e| delete_in_flight(library, e.seq)) {
         return Err(ApiError::SourceBusy);
     }
@@ -2765,6 +2283,8 @@ async fn gate(gates: &Mutex<HashMap<Uuid, Gate>>, library: NodeId) {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use records::PendingState;
 
     use super::*;
 

@@ -487,7 +487,9 @@ async fn template_and_asset_kinds_are_refused() {
     let (status, answer) = env
         .connect(json!({"name": "write", "path": ROOT, "mode": "read_write"}))
         .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    // Read and write is asked for and settled after the first listing (D154).
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(answer["source"]["mode_settling"], true, "{answer}");
 }
 
 #[tokio::test]

@@ -23,6 +23,9 @@ pub mod external;
 pub mod fast_check;
 mod file_room;
 pub mod github;
+mod github_commit;
+mod github_queue;
+mod github_switch;
 pub mod graph;
 pub mod graph_auth;
 pub mod graph_directory;
@@ -56,6 +59,9 @@ pub mod secret_store;
 pub mod secrets;
 pub mod share;
 pub mod share_login;
+mod share_queue;
+mod share_switch;
+mod share_write;
 pub mod sharepoint_hold;
 mod sharepoint_live;
 pub mod sharepoint_queue;
@@ -63,11 +69,13 @@ pub mod sharepoint_switch;
 mod sharepoint_write;
 pub mod sites;
 pub mod source;
+pub mod source_switch;
 pub mod source_sync;
 pub mod source_write;
 pub mod templates;
 pub mod tree;
 mod webhooks;
+pub mod write_queue;
 mod ws;
 
 use std::net::SocketAddr;
@@ -537,8 +545,9 @@ impl AppState {
                 db: self.shared.db.clone(),
                 store: Arc::clone(&self.shared.checkpointer),
                 blobs: Arc::clone(&self.shared.blobs),
-                stage: (saves == source_write::SavesTo::SharePoint)
-                    .then(|| sharepoint_live::LiveStager::new(self.clone())),
+                stage: (saves
+                    == source_write::SavesTo::Queued(crate::write_queue::QueueKind::SharePoint))
+                .then(|| sharepoint_live::LiveStager::new(self.clone())),
             },
             self.shared.events.clone(),
             LiveTiming {

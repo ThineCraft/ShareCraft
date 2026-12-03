@@ -86,6 +86,7 @@ import {
   unavailableMarkFor,
 } from './source-panel.js';
 import { sharePointHiddenLines } from './sharepoint.js';
+import { queuedKind, queueTexts } from './write-queue.js';
 
 const BULK_MAX = 500;
 const GRID_PAGE = 200; // the grid's page, the most the server answers at once
@@ -380,20 +381,29 @@ function renderSource() {
   const summary = sourceSummary(source);
   banner.dataset.tone = summary.tone;
   const blocked = source.kind === 's3' && source.mode === 'read_write' && source.write_state === 'blocked';
-  // A read-and-write SharePoint library SharePoint does not take changes from now says so first.
-  const away = source.kind === 'sharepoint' && source.mode === 'read_write' && source.write_state === 'away';
+  // A read-and-write queued library (SharePoint, a file share, GitHub) whose store does not take
+  // changes from now says so first.
+  const kind = queuedKind(source);
+  const away = kind !== null && source.mode === 'read_write' && source.write_state === 'away';
   $('source-state').textContent = blocked
     ? 'Read only'
     : away || (source.kind === 'sharepoint' && source.state === 'rate_limited')
-      ? 'Waiting for SharePoint'
+      ? `Waiting for ${kind === null ? 'SharePoint' : queueTexts(kind).storeName}`
       : sourceStateText(source.state);
   $('source-headline').textContent = summary.headline;
   // "Saving 3 files…" and "2 files could not be saved." follow the banner's own sentence.
-  // An away SharePoint library's headline already counts what waits.
-  const counts = (source.kind === 's3' || (source.kind === 'sharepoint' && !away)) && source.mode === 'read_write' ? writeCountsText(source.writes) : '';
+  // An away queued library's headline already counts what waits.
+  const counts = (source.kind === 's3' || (kind !== null && !away)) && source.mode === 'read_write' ? writeCountsText(source.writes) : '';
   // A storage that cannot refuse a conflicting save says so, for a library that takes changes.
   const overwrite = source.kind === 's3' && source.mode === 'read_write' && source.conditional !== 'yes' ? overwriteNote(source.conditional) : '';
   $('source-detail').textContent = [summary.detail, counts, overwrite].filter(Boolean).join(' ');
+  // A summary that names a commit links to it (an https address the track built, or none).
+  if (typeof summary.link === 'string' && summary.link !== '') {
+    $('source-detail').append(
+      ' ',
+      h('a', { href: summary.link, target: '_blank', rel: 'noopener noreferrer' }, 'See the commit on GitHub'),
+    );
+  }
   // An S3 answer carries the bucket for owners only; its name is shown only when it is there.
   const s3Bucket = source.kind === 's3' && typeof source.bucket === 'string' && source.bucket !== '';
   $('source-name').textContent = s3Bucket ? sourceName(source) : '';
@@ -406,7 +416,9 @@ function renderSource() {
   $('source-sync').disabled = ['connecting', 'syncing'].includes(source.state);
   showAccepts();
   // The banner is read again while the source updates and while changes are being saved.
-  const busy = ['connecting', 'syncing'].includes(source.state) || Number(source.writes?.saving) > 0;
+  // So is a file-share library waiting to become read and write: its actions follow the new mode.
+  const busy =
+    ['connecting', 'syncing'].includes(source.state) || Number(source.writes?.saving) > 0 || source.mode_settling === true;
   sourceTimer = busy ? setTimeout(refreshSource, 10_000) : null;
 }
 

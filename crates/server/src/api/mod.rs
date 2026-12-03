@@ -116,9 +116,6 @@ const S3_NOT_WRITABLE: &str = "This access key may read the bucket but not write
 const READ_WRITE_ADMIN_ONLY: &str =
     "Only an administrator may let people change the files in a bucket.";
 
-const SOURCE_COPY_UNAVAILABLE: &str = "Files in this library are read from outside storage when \
-opened and cannot be copied here yet. Download the file instead.";
-
 /// The `/api` routes, to be nested under `/api`. Unknown paths answer `404 {"error":"not_found"}`
 /// and pass the same guard as the others. File content is the only thing allowed a body larger
 /// than [`MAX_BODY`]: it is streamed into the content store, up to the largest file allowed
@@ -607,6 +604,10 @@ pub(crate) enum ApiError {
     /// read-only while a file in it has live edits after its last saved checkpoint (the room
     /// emptied before saving them): they reach the queue only when the file opens again.
     SharePointUnsavedEdits,
+    // File-share track: its variants go below.
+    /// 422 `share_not_writable`: the write check found that ShareCraft may not change the
+    /// connected folder (D155); the sentence names the account to administrators.
+    ShareNotWritable(String),
     /// 409 `move_item_busy`: a move between libraries (a copy, then a delete of the original)
     /// waits while a file in what is moved is open in a room, has live edits not yet saved, or
     /// has a save still waiting to be written: the delete would lose them.
@@ -618,6 +619,20 @@ pub(crate) enum ApiError {
     /// `reason` code given), and its copy could not all be taken back (part of it was changed
     /// where it went, or the clean-up failed): both are kept.
     MoveCopyKept(&'static str),
+    // GitHub track: its variants go below.
+    /// 422 `github_write_check_failed`: a check before a GitHub library becomes read and write
+    /// failed (no token, archived, no branch, a token that may not write): the sentence.
+    GithubWriteCheckFailed(String),
+    /// 409 `github_branch_protected`: a rule of the branch refuses direct commits: the sentence
+    /// naming it.
+    GithubBranchProtected(String),
+    /// 409 `github_lfs_path`: a path the repository stores in Git LFS is read-only.
+    GithubLfsPath,
+    /// `409 source_writes_pending` with how many changes wait to go to GitHub.
+    GithubWritesWaiting(u64),
+    /// 409 `github_read_write`: a read-and-write GitHub library keeps its branch and folder; it
+    /// is made read-only first, and the switch back checks the new branch (D171).
+    GithubReadWrite,
     /// 409: an object is larger than one copy in the bucket moves (5 GiB).
     SourceTooLargeToMove,
     /// 409: the bucket no longer holds what ShareCraft recorded; a listing is woken.
@@ -652,8 +667,6 @@ pub(crate) enum ApiError {
     /// stable public classification and never operating-system text, a path, a bucket or a key;
     /// the kind of source picks the message's wording.
     SourceUnavailable(&'static str, SourceKind),
-    /// 409: Phase 1 cannot copy a file or folder out of a file-share or S3 library.
-    SourceCopyUnavailable,
     /// 422: GitHub has no such repository, or the token given (or none) cannot see it; the
     /// answer's `message` says so in words.
     RepositoryNotFound,
@@ -908,6 +921,10 @@ impl ApiError {
             ApiError::SharePointRoomOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SharePointFileOpen => (StatusCode::CONFLICT, "sharepoint_room_open"),
             ApiError::SharePointUnsavedEdits => (StatusCode::CONFLICT, "sharepoint_unsaved_edits"),
+            // File-share track: its variants go below.
+            ApiError::ShareNotWritable(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "share_not_writable")
+            }
             ApiError::MoveItemBusy => (StatusCode::CONFLICT, "move_item_busy"),
             ApiError::MoveItemChanged => (StatusCode::CONFLICT, "move_item_changed"),
             ApiError::MoveCopyKept(_) => (StatusCode::CONFLICT, "move_copy_kept"),
@@ -915,6 +932,15 @@ impl ApiError {
             ApiError::SourceChanged => (StatusCode::CONFLICT, "source_changed"),
             ApiError::SourceCopyIncomplete { status, code, .. } => (*status, code),
             ApiError::SourceWriteBlocked => (StatusCode::CONFLICT, "source_write_blocked"),
+            // GitHub track: its variants go below.
+            ApiError::GithubWriteCheckFailed(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "github_write_check_failed",
+            ),
+            ApiError::GithubBranchProtected(_) => (StatusCode::CONFLICT, "github_branch_protected"),
+            ApiError::GithubLfsPath => (StatusCode::CONFLICT, "github_lfs_path"),
+            ApiError::GithubWritesWaiting(_) => (StatusCode::CONFLICT, "source_writes_pending"),
+            ApiError::GithubReadWrite => (StatusCode::CONFLICT, "github_read_write"),
             ApiError::S3NotWritable => (StatusCode::UNPROCESSABLE_ENTITY, "s3_not_writable"),
             ApiError::ReadWriteAdminOnly => (StatusCode::FORBIDDEN, "read_write_admin_only"),
             ApiError::SharePointWriteCheckFailed(_) => (
@@ -930,7 +956,6 @@ impl ApiError {
                 (StatusCode::SERVICE_UNAVAILABLE, "source_unavailable")
             }
             ApiError::SourceUnavailable(..) => (StatusCode::CONFLICT, "source_unavailable"),
-            ApiError::SourceCopyUnavailable => (StatusCode::CONFLICT, "source_copy_unavailable"),
             ApiError::RepositoryNotFound => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "repository_not_found")
             }
@@ -1327,6 +1352,8 @@ impl IntoResponse for ApiError {
             ApiError::SharePointUnsavedEdits => {
                 json!({ "error": code, "message": SHAREPOINT_UNSAVED_EDITS })
             }
+            // File-share track: its variants go below.
+            ApiError::ShareNotWritable(sentence) => json!({ "error": code, "message": sentence }),
             ApiError::MoveItemBusy => json!({ "error": code, "message": MOVE_ITEM_BUSY }),
             ApiError::MoveItemChanged => json!({ "error": code, "message": MOVE_ITEM_CHANGED }),
             ApiError::MoveCopyKept(reason) => {
@@ -1336,6 +1363,22 @@ impl IntoResponse for ApiError {
                 json!({ "error": code, "message": SOURCE_TOO_LARGE_TO_MOVE })
             }
             ApiError::SourceChanged => json!({ "error": code, "message": SOURCE_CHANGED }),
+            // GitHub track: its variants go below.
+            ApiError::GithubWriteCheckFailed(sentence)
+            | ApiError::GithubBranchProtected(sentence) => {
+                json!({ "error": code, "message": sentence })
+            }
+            ApiError::GithubLfsPath => {
+                json!({ "error": code, "message": crate::github_queue::LFS_SENTENCE })
+            }
+            ApiError::GithubWritesWaiting(count) => json!({
+                "error": code,
+                "message": crate::github_switch::WAITING,
+                "count": count,
+            }),
+            ApiError::GithubReadWrite => {
+                json!({ "error": code, "message": crate::github_switch::READ_WRITE_KEEPS_BRANCH })
+            }
             ApiError::SourceCopyIncomplete { made, .. } => json!({
                 "error": code,
                 "made": made,
@@ -1362,9 +1405,6 @@ impl IntoResponse for ApiError {
                 "reason": reason,
                 "message": source_unavailable_message(reason, kind),
             }),
-            ApiError::SourceCopyUnavailable => {
-                json!({ "error": code, "message": SOURCE_COPY_UNAVAILABLE })
-            }
             ApiError::RepositoryNotFound => json!({
                 "error": code,
                 "message": "The repository was not found, or the token cannot see it.",
@@ -1749,6 +1789,17 @@ mod tests {
             secret_provider: None,
             graph_test_bases: None,
             graph_setup_client: crate::config::SetupClientSetting::Unset,
+            share_lock_retry_first: Duration::from_millis(200),
+            share_lock_retry_max: Duration::from_secs(1),
+            share_temp_stale: Duration::from_secs(1),
+            github_commit_quiet: Duration::from_millis(300),
+            github_commit_oldest: Duration::from_secs(1),
+            github_commit_max_entries: 100,
+            github_pace_gap: Duration::from_millis(10),
+            github_pace_hourly: 400,
+            github_room_commit_every: Duration::from_secs(1),
+            github_move_retries: 5,
+            github_move_wait: Duration::from_millis(300),
         };
         let store = RevisionStore::open(&crate::library_path(dir)).unwrap();
         let blobs = revisions::BlobStore::open(&crate::blobs_path(dir)).unwrap();

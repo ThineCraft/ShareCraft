@@ -213,7 +213,27 @@ pub async fn materialise(state: &AppState, node: NodeId) -> Result<Option<Ready>
             let flight = Arc::new(state.shares().flight(node).await);
             materialise_s3(state, node, flight).await.map(Some)
         }
-        SourceKind::Github => Ok(None),
+        // A read-and-write GitHub library holds every file's current content (GitHub track):
+        // served from the content store, never fetched.
+        SourceKind::Github => {
+            let Some(sha256) = item.sha256 else {
+                return Ok(None);
+            };
+            let blob = revisions::BlobRef {
+                sha256,
+                size: item.size,
+            };
+            let held = state
+                .blobs()
+                .hold_stored(blob)
+                .await
+                .ok_or(ExternalError::Failed)?;
+            Ok(Some(Ready {
+                blob,
+                held,
+                revision: item.revision,
+            }))
+        }
     }
 }
 
@@ -1652,14 +1672,30 @@ async fn approved_item(
     let root = approved_root(&location, &settings.roots)
         .cloned()
         .ok_or(ExternalError::NotApproved)?;
+    // In a read-and-write library a file is read where the share has it (`remote_id`, its path
+    // there), which a queued rename has not moved yet.
+    let on_share = item.remote_id.as_deref().unwrap_or(&item.repository_path);
     let file = location
-        .join(&item.repository_path)
+        .join(on_share)
         .map_err(|_| ExternalError::NotApproved)?;
+    // A library connected read and write holds every file, so the cache's size does not limit
+    // a file there: the organisation's largest file does.
+    let read_write = state
+        .db()
+        .source_of(item.library)
+        .await
+        .map_err(database_failed)?
+        .is_some_and(|(config, _)| config.mode == SourceMode::ReadWrite);
+    let cache_max = if read_write {
+        u64::MAX
+    } else {
+        state.shares().cache_max_bytes(settings.cache_max_bytes)
+    };
     Ok(Some(ApprovedItem {
         item,
         root_path: root.to_path_buf(),
         file_path: file.to_path_buf(),
-        cache_max: state.shares().cache_max_bytes(settings.cache_max_bytes),
+        cache_max,
     }))
 }
 

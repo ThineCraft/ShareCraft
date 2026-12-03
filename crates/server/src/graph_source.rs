@@ -124,7 +124,12 @@ impl StorageSource for GraphSource {
         // SharePoint answered the whole pull: a library away because it could not be reached
         // (or refused the sign-in) is back at once, and its changes flow.
         if config.mode == records::SourceMode::ReadWrite {
-            crate::sharepoint_queue::back_after_sync(state, library).await;
+            crate::write_queue::back_after_read(
+                state,
+                library,
+                crate::write_queue::QueueKind::SharePoint,
+            )
+            .await;
         }
 
         // Nothing new in SharePoint, and the library holds what the table says: the last sync

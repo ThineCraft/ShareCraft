@@ -38,6 +38,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
 pub mod fake_connector;
+#[path = "../../../../xtask/src/fake_github.rs"]
 pub mod fake_github;
 pub mod fake_s3;
 pub mod fake_share;
@@ -562,6 +563,18 @@ pub fn config_at(data_dir: &Path, db: &TestDb) -> Config {
         secret_provider: None,
         graph_test_bases: None,
         graph_setup_client: server::config::SetupClientSetting::Unset,
+        // Write-back timings, short for tests (production values in config.rs).
+        share_lock_retry_first: Duration::from_millis(200),
+        share_lock_retry_max: Duration::from_secs(1),
+        share_temp_stale: Duration::from_secs(1),
+        github_commit_quiet: Duration::from_millis(300),
+        github_commit_oldest: Duration::from_secs(1),
+        github_commit_max_entries: 100,
+        github_pace_gap: Duration::from_millis(10),
+        github_pace_hourly: 400,
+        github_room_commit_every: Duration::from_secs(1),
+        github_move_retries: 5,
+        github_move_wait: Duration::from_millis(300),
     }
 }
 

@@ -533,6 +533,7 @@ pub(crate) async fn restore_version(
     .map_err(|e| match e {
         StageError::Blocked => ApiError::SourceWriteBlocked,
         StageError::TooLarge => ApiError::TooLarge,
+        StageError::LfsPath => ApiError::GithubLfsPath,
         StageError::Failed => ApiError::Unavailable,
     })
 }

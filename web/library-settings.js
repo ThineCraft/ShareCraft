@@ -44,6 +44,8 @@ import {
   writeCountsText,
 } from './source-panel.js';
 import { RESTRICTED_NOTE, SOURCE_DISCONNECT, SOURCE_INTRO, sharePointHiddenLines } from './sharepoint.js';
+import { queuedKind, queueTexts } from './write-queue.js';
+import { shareIntro } from './share-writes.js';
 
 const $ = (id) => document.getElementById(id);
 const error = $('error');
@@ -293,7 +295,7 @@ $('settings').addEventListener('submit', async (event) => {
 });
 
 /** Fills the connected repository form without ever putting a token into it. */
-function showSource() {
+function showSource({ keepModePanel = false } = {}) {
   $('source-section').hidden = source === null;
   if (source === null) return;
   const s3 = source.kind === 's3';
@@ -307,7 +309,7 @@ function showSource() {
       ? 'This library shows the files in a SharePoint library. Files open from SharePoint when someone asks for them.'
       : SOURCE_INTRO
     : share
-    ? 'This library shows the files in a file share. Files stay on the share and open from it when someone asks for them. In this release the library is read-only.'
+    ? shareIntro(source)
     : s3
     ? writable
       ? 'This library shows the files in an S3 bucket. You can add files and folders here, and they are saved to the bucket. Renaming, moving, copying and deleting are not available yet.'
@@ -325,6 +327,7 @@ function showSource() {
   $('source-settings').hidden = s3 || share || sharePoint;
   $('webhook-box').hidden = s3 || share || sharePoint;
   $('s3-source').hidden = !s3;
+  if (!keepModePanel) showQueueModePanel();
   if (sharePoint) return showSharePointSource();
   if (share) return showShareSource();
   if (s3) return showS3Source();
@@ -338,6 +341,42 @@ function showSource() {
   $('webhook-state').textContent = source.webhook?.configured
     ? 'A webhook secret is configured. Creating another replaces it.'
     : 'No webhook secret is configured.';
+}
+
+/**
+ * The read-and-write panel a file share or GitHub library's own module offers (modePanel, a node
+ * or null); hidden when it offers none. SharePoint keeps its own section.
+ */
+function showQueueModePanel(note = null) {
+  const box = $('queue-mode-panel');
+  const kind = queuedKind(source);
+  // A file share's switch made in the panel redraws the rest of the section from the new answer,
+  // so what it says of the library follows the new mode.
+  const changed = (answer) => {
+    source = answer;
+    showSource({ keepModePanel: true });
+  };
+  // A GitHub switch PATCHes the mode; once it is done the page shows the new answer, with what it
+  // did.
+  const act = async (body) => {
+    const result = await api('PATCH', `/libraries/${seg(libraryId)}/source`, body);
+    if (result.ok) {
+      source = result.data;
+      showSource();
+      showQueueModePanel(queueTexts(kind).modeDone?.(body.mode, result.data) ?? null);
+      $('queue-mode-panel').querySelector('button, [role="status"]')?.focus?.();
+    }
+    return result;
+  };
+  const isAdmin = me?.is_admin === true;
+  const panel =
+    kind === 'share'
+      ? queueTexts(kind).modePanel(source, isAdmin, changed)
+      : kind === 'github'
+      ? queueTexts(kind).modePanel(source, isAdmin, { act, note })
+      : null;
+  box.replaceChildren(...(panel ? [panel] : []));
+  box.hidden = !panel;
 }
 
 $('source-settings').addEventListener('submit', async (event) => {

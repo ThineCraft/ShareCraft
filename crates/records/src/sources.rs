@@ -1045,6 +1045,11 @@ impl Db {
         if !poll_ok(s.poll_seconds) {
             return Err(AccessError::InvalidSetting);
         }
+        // A GitHub library is connected read-only; only a switch makes it read and write (the
+        // table allows it since migration 0037, for GitHub write-back).
+        if s.kind == SourceKind::Github && s.mode == SourceMode::ReadWrite {
+            return Err(AccessError::InvalidSetting);
+        }
         let share_location = match s.kind {
             SourceKind::Github | SourceKind::S3 | SourceKind::SharePoint => None,
             SourceKind::Share => Some(
@@ -1956,7 +1961,8 @@ impl Db {
     }
 
     /// The external metadata for a live document of a file share, a bucket or a SharePoint
-    /// library.
+    /// library, or of a read-and-write GitHub library once its content is held (GitHub's
+    /// write-back: the item's revision and content are ShareCraft's while it is read and write).
     pub async fn external_item(&self, node: NodeId) -> Result<Option<ExternalItem>, DbError> {
         let row = sqlx::query(
             "select i.library_id, i.node_id, s.kind, coalesce(s.location, '') as location, \
@@ -1964,7 +1970,9 @@ impl Db {
                     i.unavailable, i.version_id, i.remote_id, i.modified_at \
              from source_items i \
              join library_sources s on s.library_id = i.library_id \
-                  and s.kind in ('share', 's3', 'sharepoint') \
+                  and (s.kind in ('share', 's3', 'sharepoint') \
+                       or (s.kind = 'github' and s.mode = 'read_write' \
+                           and i.revision is not null and i.content_sha256 is not null)) \
              join nodes n on n.id = i.node_id \
              where i.node_id = $1 and n.kind = 'document' and n.deleted_at is null",
         )
@@ -1979,7 +1987,10 @@ impl Db {
             let kind = SourceKind::parse(&kind).ok_or_else(|| decode("source kind", &kind))?;
             let sha: Option<String> = row.try_get("content_sha256")?;
             let unavailable: Option<String> = row.try_get("unavailable")?;
-            let mtime_ns = if kind == SourceKind::SharePoint {
+            let mtime_ns = if kind == SourceKind::Github {
+                // A GitHub item's tag is its Git blob id; Git keeps no times.
+                0
+            } else if kind == SourceKind::SharePoint {
                 // A SharePoint tag names the content, not the time: the time is the item's
                 // own, as recorded with it.
                 let modified: Option<OffsetDateTime> = row.try_get("modified_at")?;
@@ -2701,7 +2712,7 @@ async fn disconnect_in(
     let pending: i64 = sqlx::query_scalar(
         "select (select count(*) from source_writes where library_id = $1) \
                   + (select count(*) from source_multipart where library_id = $1) \
-                  + (select count(*) from sharepoint_ops where library_id = $1)",
+                  + (select count(*) from source_ops where library_id = $1)",
     )
     .bind(library.0)
     .fetch_one(&mut *conn)

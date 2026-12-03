@@ -2011,6 +2011,12 @@ pub(crate) struct GithubSeen {
     commit: String,
     tree: String,
     whole: Option<Whole>,
+    /// GitHub track: the library, whether it is read and write, its connection's folder, and
+    /// the head commit's author.
+    library: NodeId,
+    read_write: bool,
+    folder: String,
+    author: Option<String>,
 }
 
 /// GitHub as a connected-library storage source.
@@ -2057,12 +2063,26 @@ impl StorageSource for GithubSource {
                 author,
             } => (commit, tree, etag, author),
         };
+        // GitHub track: ShareCraft's own commit is never an outside change.
+        let read_write = config.mode == SourceMode::ReadWrite;
+        if read_write
+            && status.last_commit.as_deref() != Some(commit.as_str())
+            && state
+                .db()
+                .is_our_commit(config.library, &commit)
+                .await
+                .map_err(db_failed)?
+        {
+            return Ok(Look::Unchanged {
+                etag: status.etag.clone(),
+            });
+        }
         Ok(Look::Listing(Box::new(Listing {
             entries: Vec::new(),
             protected: HashSet::new(),
             bookmark: commit.clone(),
             etag,
-            credit: author,
+            credit: author.clone(),
             hidden: Hidden::default(),
             took: started.elapsed(),
             modified: HashMap::new(),
@@ -2073,6 +2093,10 @@ impl StorageSource for GithubSource {
                 commit,
                 tree: tree_sha,
                 whole: None,
+                library: config.library,
+                read_write,
+                folder: config.folder.trim_matches('/').to_owned(),
+                author,
             },
         })))
     }
@@ -2093,6 +2117,36 @@ impl StorageSource for GithubSource {
             .map_err(github_error)?;
         listing.seen.whole = Some(Whole::of(&entries).ok_or_else(too_big_to_add)?);
         listing.entries = entries;
+        // GitHub track: paths sent to Git LFS are marked read-only (D177).
+        crate::github_queue::mark_lfs(
+            state,
+            listing.seen.library,
+            &listing.seen.repo,
+            listing.seen.token.as_ref(),
+            &listing.entries,
+            &listing.seen.folder,
+        )
+        .await;
+        // GitHub track: in a read-and-write library an item is named by its path on the branch
+        // (the listing contract of a queued library), and an outside change to a file with a
+        // change waiting is kept as a covered version.
+        if listing.seen.read_write {
+            let folder = listing.seen.folder.clone();
+            for entry in &mut listing.entries {
+                entry.remote_id = below(&entry.path, &folder).map(str::to_owned);
+            }
+            crate::github_queue::cover_outside_changes(
+                state,
+                listing.seen.library,
+                &listing.seen.repo,
+                listing.seen.token.as_ref(),
+                &listing.seen.commit,
+                listing.seen.author.as_deref(),
+                &listing.entries,
+            )
+            .await
+            .map_err(failed)?;
+        }
         Ok(())
     }
 
@@ -2163,11 +2217,9 @@ async fn protect_queued<T>(
     library: NodeId,
     recorded: &[SourceItem],
     listing: &mut Listing<T>,
+    paths: bool,
 ) -> Result<(), SyncError> {
-    let queued = db
-        .sharepoint_queued_nodes(library)
-        .await
-        .map_err(db_failed)?;
+    let queued = db.queued_nodes(library).await.map_err(db_failed)?;
     if queued.nodes.is_empty() && queued.deleted_remote_ids.is_empty() {
         return Ok(());
     }
@@ -2222,12 +2274,38 @@ async fn protect_queued<T>(
             }
         }
     }
+    // GitHub track: where an item is named by its path, what is below a folder whose delete is
+    // queued is ShareCraft's too: it keeps its recorded entry and nothing new is added below it
+    // (the sender judges what GitHub changed there, D180).
+    let below_deleted: Vec<String> = if paths {
+        queued
+            .deleted_remote_ids
+            .iter()
+            .map(|id| format!("{}/", id.trim_end_matches('/')))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let is_below_deleted = |id: &str| {
+        below_deleted
+            .iter()
+            .any(|folder| id.starts_with(folder.as_str()))
+    };
+    for item in recorded {
+        if let Some(id) = &item.remote_id
+            && is_below_deleted(id)
+        {
+            listing.protected.insert(item.node);
+        }
+    }
     // A protected item keeps its recorded entry: the listing's own entry of it (by its
     // SharePoint id, at the place it had before a queued move) is dropped, as is an item whose
     // delete is queued.
     listing.entries.retain(|entry| {
         entry.remote_id.as_ref().is_none_or(|id| {
-            !queued.deleted_remote_ids.contains(id) && !protected_ids.contains(id.as_str())
+            !queued.deleted_remote_ids.contains(id)
+                && !protected_ids.contains(id.as_str())
+                && !is_below_deleted(id)
         })
     });
     Ok(())
@@ -2297,11 +2375,22 @@ async fn run<S: StorageSource>(
             below(&entry.path, folder).is_none_or(|path| !new_paths.contains(path))
         });
     }
-    // A read-and-write SharePoint library's queue is left alone in the same way: every item
-    // with an entry, and everything below a folder whose create is queued, keeps its recorded
-    // entry; an item whose delete is queued is not taken from the listing again.
-    if config.kind == SourceKind::SharePoint {
-        protect_queued(db, library, &recorded, &mut listing).await?;
+    // A read-and-write queued library's queue (SharePoint, file share, GitHub) is left alone in
+    // the same way: every item with an entry, and everything below a folder whose create is
+    // queued, keeps its recorded entry; an item whose delete is queued is not taken from the
+    // listing again.
+    let queued_kind = crate::write_queue::QueueKind::of(config.kind);
+    if queued_kind.is_some_and(|kind| kind == crate::write_queue::QueueKind::SharePoint)
+        || (queued_kind.is_some() && config.mode == SourceMode::ReadWrite)
+    {
+        protect_queued(
+            db,
+            library,
+            &recorded,
+            &mut listing,
+            config.kind == SourceKind::Github,
+        )
+        .await?;
     }
     let protected_paths: HashSet<String> = recorded
         .iter()
@@ -2319,9 +2408,11 @@ async fn run<S: StorageSource>(
         failed("The library's file policies could not be read, so nothing was changed.")
     })?;
     let mut largest = state.config().max_file_bytes;
-    // A SharePoint library connected read and write holds every file: the organisation's
-    // largest file limits one there, not half the cache.
-    let holds_all = config.kind == SourceKind::SharePoint && config.mode == SourceMode::ReadWrite;
+    // A library connected read and write whose store holds its files (SharePoint, file share)
+    // holds every file: the store's largest file limits one there, not half the cache.
+    let holds_all = config.mode == SourceMode::ReadWrite
+        && crate::write_queue::QueueKind::of(config.kind)
+            .is_some_and(crate::write_queue::QueueKind::holds_files);
     if matches!(source.content(), ContentMode::External) && !holds_all {
         let settings = db.share_settings().await.map_err(db_failed)?;
         largest = largest.min(settings.cache_max_bytes / 2);
@@ -2537,6 +2628,14 @@ async fn run<S: StorageSource>(
         applying: true,
     })?;
     drop(fetched);
+    // GitHub track: a file the sync added to a read-and-write GitHub library has its content
+    // held as the item's at once, as the switch holds every file's (D172).
+    if config.kind == SourceKind::Github
+        && config.mode == SourceMode::ReadWrite
+        && let Err(e) = crate::github_switch::hold_contents(state, library).await
+    {
+        eprintln!("sharecraft-server: a GitHub file's content could not be held: {e:?}");
+    }
     Ok(Outcome::Synced {
         report: SyncReport {
             commit: listing.bookmark,
@@ -2621,6 +2720,15 @@ fn github_error(e: GithubError) -> SyncError {
         }
         GithubError::Network(_) => failed("GitHub could not be reached, so nothing was changed."),
         GithubError::Other(_) => {
+            failed("GitHub's answer could not be used, so nothing was changed.")
+        }
+        // Answers to writes only; a read never gets them.
+        GithubError::SecondaryLimit { retry_at } => SyncError::RateLimited(retry_at),
+        GithubError::Forbidden
+        | GithubError::NotFastForward
+        | GithubError::Archived
+        | GithubError::Protected
+        | GithubError::Rejected(_) => {
             failed("GitHub's answer could not be used, so nothing was changed.")
         }
     }
@@ -3839,10 +3947,39 @@ impl Applying<'_> {
         self.record(node, &entry).await
     }
 
+    /// Whether this is a GitHub library connected read and write (GitHub track).
+    async fn github_read_write(&self) -> Result<bool, SyncError> {
+        Ok(self
+            .state
+            .db()
+            .source_of(self.library)
+            .await
+            .map_err(db_failed)?
+            .is_some_and(|(config, _)| config.mode == SourceMode::ReadWrite))
+    }
+
     /// Stores the content of `entry` as a new version of the file `node`, through its file
     /// session as an uploaded version is, and records it.
     async fn new_version(&self, node: NodeId, entry: &Entry) -> Result<(), SyncError> {
         if matches!(self.mode, ContentMode::External) {
+            return self.record(node, entry).await;
+        }
+        // GitHub track: a read-and-write GitHub library holds each file's content as the item's
+        // (see `github_switch::hold_contents`); an outside change becomes the held content at
+        // once, never a change of ShareCraft's to send back.
+        if self.kind == SourceKind::Github && self.github_read_write().await? {
+            let held = self.held(&entry.sha, &entry.path).await?;
+            self.state
+                .db()
+                .hold_github_content(
+                    node,
+                    &records::new_external_revision(),
+                    &held.blob(),
+                    OffsetDateTime::now_utc(),
+                )
+                .await
+                .map_err(db_failed)?;
+            drop(held);
             return self.record(node, entry).await;
         }
         let db = self.state.db();

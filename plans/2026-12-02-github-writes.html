@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitHub write-back plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:22px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+.scroll{overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+table.banded tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:6px;overflow-x:auto;font-size:.86em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+</style>
+</head>
+<body>
+<main>
+<h1>GitHub write-back: implementation plan (Plan 2)</h1>
+<p class="sub">2 December 2026. Branch <code>github-writes</code>, cut from the head of <code>writeback-shared</code> once Plan 0 (<code>plans/2026-12-02-writeback-shared.html</code>) is green on the GitHub check, in its own worktree. Built in parallel with Plan 1 (file shares); the two are merged one after the other. For agentic workers: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans, task by task.</p>
+
+<div class="note">
+<p><b>Goal.</b> An administrator can switch a GitHub library to read and write; from then on every change is applied in ShareCraft at once, waits in the library&rsquo;s queue, and after a short pause becomes one commit per person on the mirrored branch through GitHub&rsquo;s Git Data API, never forced; outside commits are taken in first and ShareCraft&rsquo;s version goes on top; GitHub away never stops editing.</p>
+<p><b>Architecture.</b> Plan 0 already routes every request for a read-and-write GitHub library through the queued request side, gated by <code>github_queue::BUILT</code>. This plan adds the Git Data calls to <code>github.rs</code>, a fake GitHub in <code>xtask</code> that also serves the tests, a switch with its checks (<code>github_switch.rs</code>), a pure commit builder and a paced sender (<code>github_commit.rs</code>), the sender with its commit window (<code>github_queue.rs</code>), the sync&rsquo;s part (<code>GithubSource</code> in <code>source_sync.rs</code>) and the page module <code>web/github-writes.js</code>. Unlike SharePoint and file shares, GitHub sends <em>runs</em> of entries, not entries one by one, so its sender uses Plan 0&rsquo;s <code>runnable</code>, claims and away helpers but not <code>drive_entries</code>.</p>
+<p><b>Tech.</b> Rust (reqwest on the OS TLS, axum for the fake), PostgreSQL, browser JavaScript with <code>node --test</code>.</p>
+<p><b>Spec.</b> <code>plans/2026-12-02-github-writes-design.html</code>, D170 to D190.</p>
+</div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Never use the Bash or Monitor tools. PowerShell for commands; Read, Edit, Grep, Glob, Write for files. Never print or edit <code>.env</code>, database URLs, tokens or passwords.</li>
+<li>Commit on <code>github-writes</code> only; no merge, push or deploy without the owner. Messages end with a blank line and <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>, written with <code>[IO.File]::WriteAllText(path, text, (New-Object Text.UTF8Encoding $false))</code>, committed with <code>git commit -F</code>.</li>
+<li><code>$env:CARGO_TARGET_DIR='J:\cargo-target\sharecraft-writeback-github'</code>. <code>cargo xtask test -p server --test &lt;file&gt;</code>; <code>node --test (Get-ChildItem web\*.test.mjs).FullName</code>; local runs targeted, the full run on the GitHub check.</li>
+<li><b>Files this track may edit</b> are those in the File map and Plan 0&rsquo;s ownership table, column &ldquo;GitHub track&rdquo;. Not <code>lib.rs</code>, <code>config.rs</code>, records <code>lib.rs</code> (except removing its own <code>allow</code> line), <code>share*.rs</code>, <code>external.rs</code>, <code>web/share-writes.js</code>. Migration number <b>0039</b> only. <code>tests/common/mod.rs</code>: the one <code>fake_github</code> line only.</li>
+<li>From the design, verbatim: no secret built into the program, the write token kept through the secret seam (D75); one server process per database; GitHub&rsquo;s rate limits (5,000 requests an hour; secondary limits about 80 content-creating requests a minute and 500 an hour); the branch may be protected by classic protection or rulesets, and the rules can change after the switch; HTTPS stays on the operating system&rsquo;s TLS (D64), no Git network transport; the API address comes from <code>SHARECRAFT_GITHUB_API</code> only; nothing needs per-machine administrator work; versions below a connected library stay outside the site&rsquo;s usage and quota, and the library&rsquo;s caps (50,000 files, 2 GiB by default) still apply.</li>
+<li>Anti-goals: no force push and no rewrite of anyone&rsquo;s history (branch moves always <code>force: false</code>); no person&rsquo;s private email in a commit (author address <code>&lt;first 8 hex digits of their user id&gt;@users.sharecraft.invalid</code>); no token, webhook secret or word of GitHub&rsquo;s answer in a log, event, error or commit.</li>
+<li>Numbers, from the design: send when nothing new for <b>20 seconds</b>, or the oldest waited <b>2 minutes</b>, or <b>100</b> entries wait (<code>github_commit_quiet</code>, <code>github_commit_oldest</code>, <code>github_commit_max_entries</code>); at most one content-creating request a <b>second</b> and <b>400 an hour</b> per token (<code>github_pace_gap</code>, <code>github_pace_hourly</code>); a rebuild after a moved head up to <b>five</b> times in a row, then wait <b>a minute</b> (<code>github_move_retries</code>, <code>github_move_wait</code>); a live room commits when the last person leaves and at most every <b>10 minutes</b> (<code>github_room_commit_every</code>); one file at most <b>50 MiB</b>; first line of a message at most <b>72 characters</b>; away re-probe every <b>5 minutes</b>, or at GitHub&rsquo;s retry time if later.</li>
+<li>Copy, verbatim: messages like &ldquo;Update budget.xlsx&rdquo;, &ldquo;Rename notes.md to archive/notes.md&rdquo;, &ldquo;Upload 14 files to photos/2026&rdquo;; trailers <code>Edited-in: ShareCraft</code> and <code>ShareCraft-Person: &lt;display name&gt;</code>; covered note &ldquo;Replaces the version from a1b2c3d by &lt;their name&gt;&rdquo;; page lines &ldquo;Not in GitHub until it holds a file&rdquo;, &ldquo;GitHub can&rsquo;t be reached since Tue 14:02. 12 changes waiting. Editing carries on.&rdquo;, &ldquo;GitHub is not taking changes since Tue 14:02: the branch now requires pull requests. 12 changes waiting. Editing carries on.&rdquo;, &ldquo;3 changes waiting to go to GitHub&rdquo;, &ldquo;Last change sent 2 minutes ago, a1b2c3d&rdquo;, &ldquo;Waiting to go to GitHub&rdquo;.</li>
+<li>Audit events: <code>github.write_check</code>, <code>source.mode_changed</code>, <code>github.committed</code>, <code>github.covered</code>, <code>github.recreated</code>, <code>github.delete_dropped</code>, <code>github.rename_dropped</code>, <code>github.away</code>, <code>github.back</code>, <code>github.write_failed</code>, <code>source.write_discarded</code>; none carries a token, request address or GitHub answer text.</li>
+<li>Details marked <em>to confirm</em> in the design (which Git Data requests count as content-creating; inline content size; folder removal by <code>sha: null</code>; whether a token without administration may read rules; a 50 MiB blob accepted; unsigned API commits) are checked against GitHub&rsquo;s REST documentation in the task that relies on them, and on the real repository in Task 10; findings go in the task&rsquo;s commit message and in BUILDING.html.</li>
+<li>Ruling for this plan (see Self-review): a move between libraries follows <code>library-actions-everywhere</code> (copy, then a queued delete), not the design&rsquo;s refusal.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ol class="band">
+<li>Someone pushes between ShareCraft building its commit and moving the branch: GitHub refuses the move; ShareCraft rebuilds on the new head and never forces (Task 6 test <code>a_push_between_commit_and_move_is_rebuilt_not_forced</code>).</li>
+<li>A restart after the branch moved but before the entries were recorded as sent: the next turn sees its own commit (in <code>github_commits</code> or by the head&rsquo;s trailer and tree) and does not commit the same change again (Task 5 test <code>a_commit_landed_before_a_restart_is_not_made_twice</code>).</li>
+<li>Two people working at once: two commits, each with its own author, chained, one branch move (Task 5 test <code>two_people_make_two_chained_commits_and_one_move</code>).</li>
+<li>A ruleset requiring pull requests turned on after the switch: the library goes away as <code>protected</code>, the queue is kept, editing carries on (Task 7 test <code>a_rule_added_after_the_switch_takes_it_away_protected</code>).</li>
+<li>A file under Git LFS, or a new file at a path <code>.gitattributes</code> sends to LFS: refused with a sentence, never written as real bytes (Task 8 test <code>an_lfs_path_is_read_only</code>).</li>
+</ol>
+
+<h2>File map</h2>
+<div class="scroll"><table class="banded">
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>xtask/src/fake_github.rs</code> (moved from <code>crates/server/tests/common/fake_github.rs</code>), <code>xtask/src/main.rs</code>, <code>xtask/Cargo.toml</code> if a crate already in <code>Cargo.lock</code> is needed</td><td>The fake: read side as today, Git Data write side, rules, faults, hooks; <code>cargo xtask fake-github --port &lt;n&gt;</code>.</td></tr>
+<tr><td><code>crates/server/tests/common/mod.rs</code></td><td>One line: <code>#[path = "../../../../xtask/src/fake_github.rs"] pub mod fake_github;</code></td></tr>
+<tr><td><code>crates/server/src/github.rs</code></td><td>Git Data calls and the write errors.</td></tr>
+<tr><td><code>crates/server/src/github_commit.rs</code> (stub from Plan 0)</td><td>The pure commit builder, the message, the pacer, <code>github_disposition</code>.</td></tr>
+<tr><td><code>crates/server/src/github_queue.rs</code> (stub from Plan 0)</td><td><code>BUILT</code>, the commit window, the sender, hooks (<code>check_change</code>, <code>write_limit</code>, <code>history_rows</code>).</td></tr>
+<tr><td><code>crates/server/src/github_switch.rs</code> (stub from Plan 0)</td><td>The checks, the switch both ways, discard on the way back.</td></tr>
+<tr><td><code>crates/server/src/source_sync.rs</code></td><td><code>impl StorageSource for GithubSource</code> only: paths as <code>remote_id</code>, LFS marks, covered versions, own commits recognised.</td></tr>
+<tr><td><code>crates/server/src/api/sources.rs</code>, <code>api/mod.rs</code></td><td>The GitHub functions, <code>ChangeBody.discard_waiting</code>, the disconnect&rsquo;s GitHub branch; error variants below the GitHub markers.</td></tr>
+<tr><td><code>crates/records/migrations/0039_github_writes.sql</code>, <code>crates/records/src/github_writes.rs</code></td><td><code>github_commits</code>, the LFS mark.</td></tr>
+<tr><td><code>crates/server/tests/github_write_client.rs</code>, <code>github_writes.rs</code> (from Plan 0), <code>github_commit_build.rs</code>, <code>github_conflicts.rs</code>, <code>github_switch.rs</code> (new)</td><td>Tests.</td></tr>
+<tr><td><code>crates/server/tests/source_readonly.rs</code></td><td><code>GITHUB_RW</code>, the <code>Github</code> fixture arms, its <code>#[ignore]</code>.</td></tr>
+<tr><td><code>web/github-writes.js</code>, <code>web/github-writes.test.mjs</code></td><td>Banner, away words, last commit, switch dialog, LFS and empty-folder marks.</td></tr>
+<tr><td><code>BUILDING.html</code>, <code>scope.html</code>, <code>sequencing.html</code></td><td>The &ldquo;GitHub write-back&rdquo; section and row only.</td></tr>
+</tbody>
+</table></div>
+
+<h2>Tasks</h2>
+
+<h3>Task 1: the fake GitHub, with its write side, in xtask</h3>
+<p><b>Files:</b> move <code>crates/server/tests/common/fake_github.rs</code> to <code>xtask/src/fake_github.rs</code> (<code>git mv</code>); modify <code>tests/common/mod.rs</code> (the one line), <code>xtask/src/main.rs</code> (<code>mod fake_github;</code>, the <code>fake-github</code> arm, the usage line); create <code>crates/server/tests/github_write_client.rs</code> (the fake&rsquo;s own tests run through reqwest).</p>
+<p><b>Produces</b> (on <code>FakeGithub</code>, beside today&rsquo;s methods):</p>
+<pre>// routes: POST /repos/{o}/{r}/git/blobs, POST /git/trees (base_tree, sha: null removals, inline content,
+//         a folder path set to a tree id), POST /git/commits, PATCH /git/refs/heads/{branch} (force:false;
+//         422 "Update is not a fast forward" otherwise), GET /git/commits/{sha}, GET /repos/{o}/{r}/branches/{b}
+//         (protected), GET /repos/{o}/{r}/branches/{b}/protection, GET /repos/{o}/{r}/rules/branches/{b}
+pub fn commits_on(&amp;self, branch: &amp;str) -&gt; Vec&lt;FakeCommit&gt;;       // newest first: id, parent, author, message, tree paths
+pub fn file_at(&amp;self, branch: &amp;str, path: &amp;str) -&gt; Option&lt;Vec&lt;u8&gt;&gt;;
+pub fn protect(&amp;self, branch: &amp;str, rule: FakeRule);              // PullRequests | StatusChecks | Signed | PushLimited
+pub fn ruleset(&amp;self, branch: &amp;str, rule: FakeRule);              // the same, as a ruleset
+pub fn archive(&amp;self);
+pub fn secondary_limit_next(&amp;self, retry_after: u64);           // 403 naming the secondary limit, retry-after
+pub fn push_before_next_move(&amp;self, files: &amp;[(&amp;str, Vec&lt;u8&gt;)]);   // an outside commit between commit and move
+pub fn refuse_write_next(&amp;self, status: u16);                   // 401, 403 (Contents: write lost), 422
+pub fn content_requests(&amp;self) -&gt; Vec&lt;(String, std::time::Instant)&gt;;  // blob, tree, commit, ref, in order
+pub async fn run(args: &amp;[String]) -&gt; ExitCode;   // xtask: --port, --owner, --repo, --branch, --files</pre>
+<ol class="band">
+<li>Tests in <code>github_write_client.rs</code> against the fake with plain reqwest: <code>a_tree_on_a_base_changes_only_what_it_lists</code>; <code>a_null_sha_removes_a_path</code>; <code>a_folder_set_to_a_tree_id_moves_whole</code>; <code>a_move_that_is_not_a_fast_forward_is_refused</code>; <code>protection_and_rulesets_are_reported</code>; <code>a_push_before_the_move_makes_the_move_refused</code>; <code>secondary_limit_answers_403_with_retry_after</code>. Every existing test that uses <code>common::fake_github</code> compiles unchanged.</li>
+<li>Run <code>cargo xtask test -p server --test github_write_client</code>: fail. Implement. Run, and <code>--test github_client</code>, <code>--test source_sync</code>, <code>--test source_worker</code>: pass. Run <code>cargo xtask fake-github --port 8211</code> and stop it: starts and prints its address.</li>
+<li>Commit &ldquo;Fake GitHub: the Git Data write side, rules and faults, as cargo xtask fake-github&rdquo;.</li>
+</ol>
+
+<h3>Task 2: the client&rsquo;s write calls, the disposition and the pacer</h3>
+<p><b>Files:</b> <code>github.rs</code>, <code>github_commit.rs</code>; tests in <code>tests/github_write_client.rs</code> and unit tests in <code>github_commit.rs</code>.</p>
+<p><b>Produces:</b></p>
+<pre>// github.rs
+pub enum GitMode { File, Executable, Folder }                         // "100644", "100755", "040000"
+pub enum TreeTo { Blob(String), Tree(String), Inline(String), Remove }
+pub struct TreeChange { pub path: String, pub mode: GitMode, pub to: TreeTo }
+pub struct NewCommit&lt;'a&gt; { pub message: &amp;'a str, pub tree: &amp;'a str, pub parent: &amp;'a str,
+                           pub author_name: &amp;'a str, pub author_email: &amp;'a str }
+pub struct BranchRules { pub pull_requests: bool, pub status_checks: bool, pub signed_commits: bool, pub push_limited: bool }
+impl GithubClient {
+    pub async fn create_blob(&amp;self, r: &amp;RepoRef, token: &amp;Secret, bytes: &amp;[u8]) -&gt; Result&lt;String, GithubError&gt;;
+    pub async fn create_tree(&amp;self, r: &amp;RepoRef, token: &amp;Secret, base_tree: &amp;str, changes: &amp;[TreeChange]) -&gt; Result&lt;String, GithubError&gt;;
+    pub async fn create_commit(&amp;self, r: &amp;RepoRef, token: &amp;Secret, c: &amp;NewCommit&lt;'_&gt;) -&gt; Result&lt;String, GithubError&gt;;
+    pub async fn move_branch(&amp;self, r: &amp;RepoRef, token: &amp;Secret, branch: &amp;str, to: &amp;str) -&gt; Result&lt;(), GithubError&gt;;
+    pub async fn branch_rules(&amp;self, r: &amp;RepoRef, token: &amp;Secret, branch: &amp;str) -&gt; Result&lt;BranchRules, GithubError&gt;;
+}
+pub enum GithubError { ..today.., Forbidden, NotFastForward, SecondaryLimit { retry_at: OffsetDateTime }, Archived, Rejected(&amp;'static str) }
+    // write answers only: 401 Unauthorized; 403 without a limit Forbidden; 422 "not a fast forward" NotFastForward;
+    // 422 otherwise Rejected("GitHub refused this change: the name or the content cannot be stored in Git.")
+
+// github_commit.rs
+pub(crate) enum GithubDisposition { Away(AwayReason, Option&lt;OffsetDateTime&gt;), Rebuild, Fail(String) }
+pub(crate) fn github_disposition(e: &amp;GithubError) -&gt; GithubDisposition;
+    // Network | Other(5xx): Away(Unreachable, None); RateLimited | SecondaryLimit: Away(Throttled, Some(retry_at));
+    // Unauthorized: Away(SignIn); Forbidden: Away(Forbidden); Protected rule refusal: Away(Protected);
+    // NotFound (repo or branch) | Archived: Away(Gone); NotFastForward: Rebuild; Rejected | TooLarge: Fail(sentence)
+pub(crate) async fn pace(token_key: Uuid, gap: Duration, hourly: u32) -&gt; Result&lt;(), OffsetDateTime&gt;;
+    // a static per token, as sharepoint_queue's gates are (lib.rs is not edited): waits for the gap;
+    // Err(until) when the hour's count is spent</pre>
+<ol class="band">
+<li>Tests: <code>create_blob_tree_commit_and_move</code> (fake: the branch&rsquo;s head is the new commit, its author as given); <code>move_branch_never_forces</code> (the request body has <code>"force": false</code>); <code>write_errors_map</code> (fake <code>refuse_write_next(401)</code>, <code>403</code>, <code>422</code>, <code>secondary_limit_next(30)</code> each give the variant); <code>no_token_in_any_error</code> (the <code>Display</code> of every variant contains neither the token nor the fake&rsquo;s address); <code>branch_rules_reads_protection_and_rulesets</code>. Unit: <code>disposition_table</code> (one assert per row above); <code>pace_spaces_requests_by_the_gap</code> (three takes with gap 50 ms: at least 100 ms elapsed); <code>pace_refuses_past_the_hourly_count</code> (hourly 2: the third answers <code>Err(until)</code> with <code>until</code> within the hour).</li>
+<li>Read GitHub&rsquo;s REST documentation for the secondary-limit answers and the inline content size; note the findings in the commit message.</li>
+<li>Run <code>cargo xtask test -p server --test github_write_client</code> and <code>cargo test -p server --lib github_commit</code>: fail. Implement. Run: pass.</li>
+<li>Commit &ldquo;GitHub: the Git Data write calls, what each answer means, and one pacer per token&rdquo;.</li>
+</ol>
+
+<h3>Task 3: the switch and its checks</h3>
+<p><b>Files:</b> create <code>crates/records/migrations/0039_github_writes.sql</code>, <code>tests/github_switch.rs</code>; fill <code>github_switch.rs</code>, <code>crates/records/src/github_writes.rs</code>; modify the GitHub functions of <code>api/sources.rs</code>, <code>api/mod.rs</code> below the GitHub markers.</p>
+<p><b>Consumes:</b> Task 2; Plan 0&rsquo;s <code>made_read_write</code>, <code>queue_status</code>. <b>Produces:</b></p>
+<pre>-- 0039
+create table github_commits (
+  library_id uuid not null references library_sources(library_id) on delete cascade,
+  commit_id text not null check (commit_id ~ '^[0-9a-f]{40}$'),
+  parent_id text not null check (parent_id ~ '^[0-9a-f]{40}$'),
+  by_user uuid references users(id),
+  entries integer not null check (entries &gt; 0),
+  rebuilt boolean not null default false,
+  made_at timestamptz not null,
+  primary key (library_id, commit_id));
+alter table source_items add column lfs boolean not null default false;
+impl Db { pub async fn record_github_commit(&amp;self, c: &amp;NewGithubCommit) -&gt; Result&lt;(), DbError&gt;;
+          pub async fn is_our_commit(&amp;self, library: NodeId, commit: &amp;str) -&gt; Result&lt;bool, DbError&gt;;
+          pub async fn last_github_commit(&amp;self, library: NodeId) -&gt; Result&lt;Option&lt;GithubCommit&gt;, DbError&gt;;
+          pub async fn set_lfs_paths(&amp;self, library: NodeId, paths: &amp;[String]) -&gt; Result&lt;(), DbError&gt;; }
+// github_switch.rs
+pub(crate) async fn checks(state: &amp;AppState, library: NodeId) -&gt; Result&lt;WriteCheck, ApiError&gt;;
+    // (1) a token is stored; (2) not archived, branch exists; (3) create_blob of a small blob;
+    // (4) branch_rules allow a direct commit; (5) LFS paths marked (never a refusal)
+pub(crate) async fn to_read_write(state: &amp;AppState, actor: &amp;User, library: NodeId) -&gt; Result&lt;WriteCheck, ApiError&gt;;
+    // then remote_id = repository_path for every source_items row of the library
+pub(crate) struct WriteCheck { pub lfs_paths: u64, pub classic_token: bool }
+ApiError::GithubWriteCheckFailed(String)   // 422 github_write_check_failed: (1), (2), (3)
+ApiError::GithubBranchProtected(String)    // 409 github_branch_protected: (4), naming the rule</pre>
+<p>Sentences (Claude&rsquo;s wording within D171): &ldquo;This library has no token. Add a token that may write to the repository, then try again.&rdquo;; &ldquo;The repository is archived on GitHub, so ShareCraft can only read it.&rdquo;; &ldquo;The branch is gone from GitHub.&rdquo;; &ldquo;The token may read this repository but not write to it. Give it Contents: read and write.&rdquo;; and for rules &ldquo;The branch requires pull requests, so ShareCraft can only read it.&rdquo; (and &ldquo;status checks&rdquo;, &ldquo;signed commits&rdquo;, &ldquo;limits who may push&rdquo;). The token&rsquo;s kind is read from its prefix (<code>ghp_</code> classic, <code>github_pat_</code> fine-grained) and only the word <code>classic</code> or <code>fine_grained</code> reaches the status answer. Switching back is Task 8.</p>
+<ol class="band">
+<li>Tests: <code>an_owner_cannot_switch_to_read_write</code> (<code>403 read_write_admin_only</code>); <code>no_token_is_refused</code>; <code>an_archived_repository_is_refused</code>; <code>a_read_only_token_is_refused</code> (fake <code>refuse_write_next(403)</code>); <code>each_rule_is_refused_with_its_name</code> (classic and ruleset, four rules each: <code>409 github_branch_protected</code>, sentence names the rule); <code>linear_history_and_no_force_push_are_no_obstacle</code>; <code>a_passing_check_switches_and_records</code> (mode <code>read_write</code>; events <code>github.write_check</code> passed and <code>source.mode_changed</code>; every row&rsquo;s <code>remote_id == repository_path</code>; no commit on the branch); <code>the_check_changes_nothing_on_the_branch</code> (head unchanged after a refused and a passed check); <code>a_classic_token_is_named_classic</code>; <code>lfs_paths_are_marked_not_refused</code>; <code>no_token_text_in_any_answer</code>.</li>
+<li>Run <code>cargo xtask test -p server --test github_switch</code>: fail. Implement. Run, and <code>--test source_api</code>: pass.</li>
+<li>Commit &ldquo;GitHub: an administrator switches a library to read and write after its checks&rdquo;.</li>
+</ol>
+
+<h3>Task 4: building a commit</h3>
+<p><b>Files:</b> <code>github_commit.rs</code>; create <code>tests/github_commit_build.rs</code> (database: real queue rows, no network).</p>
+<p><b>Produces:</b></p>
+<pre>pub(crate) fn runs_by_person(entries: &amp;[QueueEntry]) -&gt; Vec&lt;Vec&lt;&amp;QueueEntry&gt;&gt;;   // queue order, cut where `by` changes
+pub(crate) struct Planned { pub seqs: Vec&lt;i64&gt;, pub changes: Vec&lt;TreeChange&gt;, pub uploads: Vec&lt;Upload&gt;,
+                            pub subject: String, pub body: String, pub skipped_folders: Vec&lt;NodeId&gt; }
+pub(crate) struct Upload { pub node: NodeId, pub sha256: String, pub git_sha: String, pub inline: bool }
+pub(crate) async fn plan_run(state: &amp;AppState, library: NodeId, run: &amp;[&amp;QueueEntry],
+                             folder_trees: &amp;HashMap&lt;String, String&gt;) -&gt; Result&lt;Planned, DbError&gt;;
+pub(crate) fn message(person: &amp;str, lines: &amp;[String], covered: &amp;[(String, String)]) -&gt; String;
+    // first line &lt;= 72 chars; body lists every change when there are several; covered notes;
+    // then a blank line, "Edited-in: ShareCraft", "ShareCraft-Person: {person}"
+pub(crate) fn author_email(user: UserId) -&gt; String;      // "{first 8 hex}@users.sharecraft.invalid"
+pub(crate) fn folder_move(old: &amp;str, new: &amp;str, tree: &amp;str, files: &amp;[(String, String, GitMode)], whole: bool) -&gt; Vec&lt;TreeChange&gt;;</pre>
+<p>D175 row by row: new or replaced file &rarr; <code>Upload</code> (its <code>git_blob_id</code>; no upload when a <code>source_items.blob_sha</code> already equals it) and <code>TreeTo::Blob</code>, mode kept for an existing file, <code>File</code> for a new one; small UTF-8 text inline (threshold from Task 2&rsquo;s reading); rename or move of a file &rarr; <code>Remove</code> old, <code>Blob(same)</code> new; of a folder &rarr; <code>folder_move(.., whole = true)</code> (the <code>whole = false</code> branch, one pair per file, is kept and tested for when Task 10 shows the subtree is not removed); copy within &rarr; the same blob ids; delete &rarr; <code>Remove</code>; restore &rarr; <code>Blob(the id it had)</code>; a <code>Folder</code> op makes no tree entry (D176) and is finished only when a file below it is committed (<code>skipped_folders</code>). The path of a node is its <code>source_items.remote_id</code> at planning time; a node with none yet takes its path from its folder&rsquo;s.</p>
+<ol class="band">
+<li>Tests: one per D175 row (<code>a_save_is_one_blob_and_one_path</code>, <code>an_executable_stays_executable</code>, <code>a_file_rename_sends_no_bytes</code>, <code>a_folder_move_is_two_entries</code>, <code>a_folder_move_without_whole_removal_lists_each_file</code>, <code>a_copy_within_reuses_blob_ids</code>, <code>a_delete_removes_the_path</code>, <code>a_restore_sets_the_blob_it_had</code>, <code>an_empty_folder_makes_no_entry</code>, <code>a_save_queued_after_a_rename_lands_at_the_new_path</code>); <code>runs_are_cut_by_person</code> (A, A, B, A: three runs); messages: <code>message_of_one_change</code> (&ldquo;Update budget.xlsx&rdquo;), <code>message_of_a_rename</code> (&ldquo;Rename notes.md to archive/notes.md&rdquo;), <code>message_of_an_upload_of_many</code> (&ldquo;Upload 14 files to photos/2026&rdquo;, body lists 14 lines), <code>subject_never_exceeds_72</code>, <code>trailers_end_the_message</code>, <code>author_email_is_not_mail</code> (ends <code>@users.sharecraft.invalid</code>, 8 hex digits).</li>
+<li>Run <code>cargo xtask test -p server --test github_commit_build</code>: fail. Implement. Run: pass.</li>
+<li>Commit &ldquo;GitHub: each person&rsquo;s run of changes becomes one tree and one message&rdquo;.</li>
+</ol>
+
+<h3>Task 5: the sender and the commit window</h3>
+<p><b>Files:</b> <code>github_queue.rs</code>; tests in <code>tests/github_writes.rs</code> (Plan 0&rsquo;s test there becomes <code>a_read_write_github_library_commits</code>).</p>
+<p><b>Consumes:</b> Tasks 2&ndash;4; Plan 0&rsquo;s <code>away_gate</code>, <code>runnable</code>, <code>claim_entry</code>, <code>go_away</code>, <code>back</code>. <b>Produces:</b></p>
+<pre>pub(crate) const BUILT: bool = true;
+pub(crate) fn window_due(queue: &amp;[QueueEntry], now: OffsetDateTime, cfg: &amp;Config, flush: bool) -&gt; bool;
+    // newest made_at + github_commit_quiet &lt;= now, or oldest + github_commit_oldest &lt;= now,
+    // or len &gt;= github_commit_max_entries, or flush ("Update now")
+pub(crate) async fn send_library(state: &amp;AppState, library: NodeId, now: OffsetDateTime) -&gt; usize;
+    // gate; window; take runnable entries in order (stop at the first still scanning, its dependents wait);
+    // read the head (conditional); if moved, run the sync first (Task 6); runs_by_person; for each run:
+    // pace + uploads, create_tree on the previous tree, create_commit on the previous commit;
+    // then one move_branch to the last; then, under the source lock: finish the entries, set last_commit,
+    // blob ids and remote_id of each path, record github_commits, emit github.committed per commit
+pub(crate) async fn check_change(state, library, path, name, folder) -&gt; Result&lt;(), ApiError&gt;;   // Task 8 adds LFS
+pub(crate) async fn write_limit(state: &amp;AppState) -&gt; Result&lt;u64, DbError&gt;;   // min(50 MiB, server's largest)</pre>
+<ol class="band">
+<li>Tests (fake GitHub, short config): <code>a_read_write_github_library_commits</code> (upload, then wait past the quiet time: one commit with the file, author the person, the trailers; <code>github.committed</code>); <code>changes_wait_for_the_quiet_time</code>; <code>the_oldest_waits_at_most_two_minutes</code> (a change every 200 ms keeps the quiet time from ending: still sent at <code>github_commit_oldest</code>); <code>a_hundred_entries_send_at_once</code>; <code>update_now_sends_at_once</code>; <code>two_people_make_two_chained_commits_and_one_move</code> (the first commit is the second&rsquo;s parent; the fake saw one <code>PATCH</code> of the ref); <code>an_upload_waits_for_the_scan</code> (no blob before the scan passes; a later entry not depending on it goes); <code>a_new_empty_folder_waits_for_its_first_file</code> (no commit; then a file: one commit, both done); <code>a_commit_landed_before_a_restart_is_not_made_twice</code> (stop after the move, before the record: the next turn finds its commit by <code>github_commits</code> or the head&rsquo;s trailer and tree and finishes the entries without a new commit); <code>the_sync_after_our_commit_changes_nothing</code> (no new revision, no event); <code>a_file_over_50_mib_is_refused</code> (the same status and code an upload over <code>write_limit</code> answers in a SharePoint library today, with 52,428,800 as the limit); <code>a_200_file_drop_is_paced</code> (gap 10 ms: content requests at least the gap apart; one tree, one commit, one move at the end).</li>
+<li>Run <code>cargo xtask test -p server --test github_writes</code>: fail. Implement; set <code>BUILT = true</code>.</li>
+<li>Run, and the SharePoint guard (<code>--test sharepoint_queue</code>): pass. Commit &ldquo;GitHub: queued changes become one commit per person after a pause&rdquo;.</li>
+</ol>
+
+<h3>Task 6: when the branch moved</h3>
+<p><b>Files:</b> <code>github_queue.rs</code>; <code>source_sync.rs</code> (<code>GithubSource</code> only); create <code>tests/github_conflicts.rs</code>.</p>
+<p><b>Produces:</b> in read-and-write mode <code>GithubSource</code> sets each listed entry&rsquo;s <code>remote_id</code> to its path (Plan 0&rsquo;s listing contract), so a path with a waiting entry keeps ShareCraft&rsquo;s state; when such a path&rsquo;s blob changed outside, the outside bytes are fetched into the content store and recorded in <code>source_versions</code> (<code>reason = covered</code>, <code>covered = true</code>, <code>graph_version</code> = the outside commit) with <code>github.covered</code>; a head equal to one of <code>github_commits</code> is never taken for an outside change. The sender, on a refused move (<code>Rebuild</code>), reads the head, syncs, rebuilds trees and commits (blobs reused) up to <code>github_move_retries</code> times, then defers the entries by <code>github_move_wait</code>; the commit body names each covered file (&ldquo;Replaces the version from a1b2c3d by &lt;their name&gt;&rdquo;, the outside commit&rsquo;s short id and author from the sync&rsquo;s <code>Head::Moved</code>).</p>
+<ol class="band">
+<li>Tests: <code>an_outside_commit_to_another_file_is_kept_under_ours</code> (both changes on the branch; ours is the head; theirs its parent); <code>the_same_file_changed_outside_goes_under_ours_and_is_kept</code> (our bytes at the head; theirs in History as covered; the body&rsquo;s covered note; <code>github.covered</code>); <code>a_file_deleted_on_github_that_we_edited_is_written_back</code> (<code>github.recreated</code>); <code>our_delete_of_a_file_changed_on_github_is_dropped</code> (file back in ShareCraft; <code>github.delete_dropped</code>); <code>a_rename_of_something_github_deleted_is_dropped</code>; <code>a_push_between_commit_and_move_is_rebuilt_not_forced</code> (<code>push_before_next_move</code>: no request with <code>force: true</code>; final head has both; <code>github_commits.rebuilt</code> true; blobs not sent twice); <code>five_refusals_in_a_row_then_a_minute</code>.</li>
+<li>Run <code>cargo xtask test -p server --test github_conflicts</code>: fail. Implement. Run, and <code>--test source_sync</code>, <code>--test source_worker</code>: pass.</li>
+<li>Commit &ldquo;GitHub: outside commits go first and ShareCraft&rsquo;s version goes on top&rdquo;.</li>
+</ol>
+
+<h3>Task 7: away, limits and rules after the switch</h3>
+<p><b>Files:</b> <code>github_queue.rs</code>, <code>github_commit.rs</code>; tests in <code>tests/github_writes.rs</code>.</p>
+<p><b>Produces:</b> every failure goes through <code>github_disposition</code>: <code>Away(reason, until)</code> calls Plan 0&rsquo;s <code>go_away(.., QueueKind::GitHub, reason, until, now)</code> (so re-probe waits for GitHub&rsquo;s retry time when later than 5 minutes); a branch move refused for a rule is <code>Away(Protected)</code> with the rule&rsquo;s sentence in <code>write_error</code>; <code>Fail</code> fails only the entry and its dependents and emits <code>github.write_failed</code>; a sync brings the library back only from <code>unreachable</code> and <code>throttled</code> (Plan 0&rsquo;s table); the others clear when a commit goes through; &ldquo;Update now&rdquo; never tries before <code>away_until</code>.</p>
+<ol class="band">
+<li>Tests: <code>github_down_takes_it_away_and_editing_carries_on</code> (routes 2xx, entries kept; back after the re-probe; <code>github.away</code> then <code>github.back</code>); <code>a_secondary_limit_waits_for_its_retry_time</code> (retry-after 600 s: no request before it, even with &ldquo;Update now&rdquo;); <code>a_revoked_token_is_away_sign_in_until_a_commit_goes_through</code> (a sync does not bring it back); <code>a_lost_write_permission_is_away_forbidden</code>; <code>a_rule_added_after_the_switch_takes_it_away_protected</code> (ruleset requiring pull requests: away <code>protected</code>, the queue kept, status <code>write_error</code> names the rule); <code>an_archived_or_deleted_branch_is_away_gone</code>; <code>an_entry_git_cannot_hold_fails_alone</code> (fake 422: that entry failed with the sentence; others commit; Retry and Discard work through the Plan 0 routes); <code>nothing_in_the_queue_expires</code> (a day later, entries still there).</li>
+<li>Run: fail. Implement. Run: pass.</li>
+<li>Commit &ldquo;GitHub: away, rate limits and rules turned on after the switch&rdquo;.</li>
+</ol>
+
+<h3>Task 8: LFS, live rooms, History and the way back</h3>
+<p><b>Files:</b> <code>source_sync.rs</code> (<code>GithubSource</code>: read <code>.gitattributes</code> at the root and nested, mark <code>filter=lfs</code> paths with <code>set_lfs_paths</code>), <code>github_queue.rs</code> (<code>check_change</code>, <code>history_rows</code>, the room cadence), <code>github_switch.rs</code> (<code>to_read_only</code>), the GitHub functions and <code>ChangeBody.discard_waiting</code> in <code>api/sources.rs</code>, the disconnect&rsquo;s GitHub branch; <code>api/mod.rs</code> below the GitHub markers (<code>ApiError::GithubLfsPath</code>, <code>409 github_lfs_path</code>); tests in <code>tests/github_writes.rs</code> and <code>tests/github_switch.rs</code>.</p>
+<p><b>Produces:</b> <code>check_change</code> refuses a path marked LFS or matching an LFS pattern: &ldquo;This file is stored with Git LFS, so ShareCraft can only read it.&rdquo;; the sender holds a content entry of a file with an open live room until <code>github_room_commit_every</code> has passed since its last commit, and flushes it when the room closes; <code>history_rows</code> answers covered versions and the waiting change (the synced revisions stay where they are today); <code>to_read_only(state, actor, library, discard_waiting: bool)</code>: refused while a live room is open or unsaved live edits exist (as SharePoint); with changes waiting and <code>discard_waiting</code> false, <code>409 source_writes_pending</code> with the count; with it true, each waiting change is discarded (bytes kept in History as covered versions, <code>source.write_discarded</code>) and the files return to the branch&rsquo;s version; disconnect asks the same.</p>
+<ol class="band">
+<li>Tests: <code>an_lfs_path_is_read_only</code> (save, rename onto, upload to an LFS pattern: <code>409 github_lfs_path</code>; nothing committed); <code>a_live_room_commits_at_most_every_ten_minutes</code> (short config: checkpoints every 100 ms for 3 s, cadence 1 s: three or four commits, not thirty); <code>the_room_commits_when_the_last_person_leaves</code>; <code>history_shows_covered_versions_and_the_waiting_change</code>; <code>back_to_read_only_asks_while_changes_wait</code> (<code>409 source_writes_pending</code>, count 3); <code>back_to_read_only_discards_into_history_when_told</code> (mode <code>read_only</code>; files equal the branch; their discarded bytes listed in History as covered); <code>back_to_read_only_is_refused_while_a_room_is_open</code>; <code>disconnect_asks_the_same</code>.</li>
+<li>Run: fail. Implement. Run, and <code>--test source_lifecycle</code>: pass.</li>
+<li>Commit &ldquo;GitHub: LFS paths, live rooms, History and switching back&rdquo;.</li>
+</ol>
+
+<h3>Task 9: the pages and the route table</h3>
+<p><b>Files:</b> <code>web/github-writes.js</code>, <code>web/github-writes.test.mjs</code>; the GitHub status answer in <code>api/sources.rs</code> gains Plan 0&rsquo;s <code>queue_status</code> keys plus <code>mode</code>, <code>token_kind</code>, <code>last_sent</code> (<code>{commit, at, url}</code>, an https address only); in <code>tests/source_readonly.rs</code> only <code>GITHUB_RW</code>, the <code>Github</code> arms of <code>fixture_for</code> and <code>connect</code>, and the <code>#[ignore]</code> on <code>every_write_route_in_a_read_write_github_library</code>.</p>
+<p><b>Produces:</b> <code>STORE_NAME = 'GitHub'</code>; <code>AWAY_WORDS = { unreachable: "GitHub can't be reached", throttled: 'GitHub asked ShareCraft to slow down', sign_in: 'GitHub refused the token', forbidden: 'The token may no longer write to this repository', gone: 'The repository or branch is gone from GitHub' }</code> (<code>protected</code> uses the server&rsquo;s rule sentence: &ldquo;GitHub is not taking changes since Tue 14:02: the branch now requires pull requests. 12 changes waiting. Editing carries on.&rdquo;); <code>summary</code> (away first, else &ldquo;N changes waiting to go to GitHub&rdquo; with the waiting list, else &ldquo;Last change sent 2 minutes ago, a1b2c3d&rdquo; linking to the commit); <code>modePanel</code> (the switch dialog listing D171&rsquo;s five checks and what failed; the classic-token note; owners&rsquo; &ldquo;Make read-only&rdquo; with the discard question); file marks &ldquo;Not in GitHub until it holds a file&rdquo; and the LFS sentence; a link to the file&rsquo;s history on GitHub; <code>COPY_OUT = true</code>.</p>
+<ol class="band">
+<li>Web tests, one per sentence above, verbatim, plus <code>a protected library uses the server's sentence</code>, <code>the commit link is https only</code>, <code>the classic token note shows only for classic</code>, <code>nothing told by colour alone</code>. Fill <code>GITHUB_RW</code> (every row <code>Succeeds</code> that SharePoint&rsquo;s does; the library itself <code>source_read_only</code>).</li>
+<li>Run the web tests and <code>cargo xtask test -p server --test source_readonly</code>: implement the fixture arms (a read-and-write GitHub library on the fake) until both pass.</li>
+<li>Check by eye on the test server with <code>cargo xtask fake-github</code> (light, dark, 375 px, keyboard, banded tables). Commit &ldquo;Pages: read-and-write GitHub libraries&rdquo;.</li>
+</ol>
+
+<h3>Task 10: records and the real repository check</h3>
+<p><b>Files:</b> <code>BUILDING.html</code> (the &ldquo;GitHub write-back&rdquo; section Plan 0 left), <code>scope.html</code> and <code>sequencing.html</code> (their GitHub rows).</p>
+<ol class="band">
+<li>Record D170&ndash;D190 as built, the findings on every <em>to confirm</em>, the ruling, the tests, the config values; D63&rsquo;s promise (plan 5B) kept.</li>
+<li>Run <code>cargo clippy -p server -p records -p xtask --all-targets</code>, <code>cargo fmt --all -- --check</code>: clean apart from the known patch warnings. Ask the owner to push the branch for the GitHub check; green before the next step.</li>
+<li><b>Needs the owner:</b> a private test repository and a fine-grained token with Contents: read and write on it. With a throwaway server and database (target <code>J:\cargo-target\sharecraft-writeback-github-t1</code>): the switch and its refusals; uploads of 0 B, 1 MiB and 49 MiB with matching blob ids; rename and move of a folder of 50 files as one commit (confirms whole-subtree removal; else switch <code>folder_move</code> to <code>whole = false</code>); delete and restore; an outside push to another file and to the same file while changes wait; a ruleset turned on after the switch; a revoked token; 200 files dropped at once (watch for secondary limits); the author and trailers as GitHub shows them; whether the commits show as unsigned.</li>
+<li>Commit &ldquo;Records: GitHub write-back&rdquo;.</li>
+</ol>
+
+<h2>Self-review</h2>
+<ul class="band">
+<li>Coverage: D170 (Tasks 2, 5), D171 and D172 (Task 3), D173 (Plan 0, Task 5), D174 (Task 5), D175 (Task 4), D176 (Tasks 4, 5), D177 (Tasks 5, 8), D178 (Task 8), D179 (Task 4), D180 (Task 6), D181 (Tasks 3, 7), D182 (Task 7), D183 (Tasks 2, 5), D184 (Tasks 5, 6), D185 and D186 (Task 8), D187 (Task 9), D188 (events in Tasks 3&ndash;8), D189 (Plan 0 and 0039), D190 (Task 1&rsquo;s fake, every task&rsquo;s tests, Task 10).</li>
+<li>Ruling: the design keeps moves into or out of a GitHub library refused (D173, D71); <code>library-actions-everywhere</code>, which Plan 0 builds on, moves between writable libraries by copying then deleting, so a read-and-write GitHub library does the same. Flagged for the owner.</li>
+<li>Ruling: the design&rsquo;s <code>github_commits</code> table is the GitHub migration&rsquo;s; the neutral queue table and the away reasons <code>protected</code> and <code>gone</code> are Plan 0&rsquo;s (0037), so 0039 holds only GitHub&rsquo;s own.</li>
+<li>Ruling: the pacer and the commit window live in statics and config values Plan 0 added, so this track never edits <code>lib.rs</code> or <code>config.rs</code>.</li>
+<li>Types: <code>TreeChange</code>, <code>TreeTo</code>, <code>GitMode</code>, <code>NewCommit</code>, <code>BranchRules</code>, <code>GithubDisposition</code>, <code>Planned</code>, <code>Upload</code>, <code>WriteCheck</code> are defined in Tasks 2&ndash;4 and used with the same names after.</li>
+</ul>
+</main>
+</body>
+</html>

@@ -1364,10 +1364,15 @@ async fn migrating_a_database_with_github_and_share_rows_keeps_them() {
             .await
             .unwrap()
     );
+    // Since migration 0037 a GitHub library may be read and write in the records (GitHub
+    // write-back); the server keeps it read-only until that is built.
     let github_write =
         sqlx::query("update library_sources set mode = 'read_write' where library_id = $1")
             .bind(github.0)
             .execute(pool)
             .await;
-    assert!(github_write.is_err(), "a GitHub library is still read-only");
+    assert!(
+        github_write.is_ok(),
+        "a GitHub library may be read and write"
+    );
 }

@@ -601,6 +601,17 @@ async fn show_never_returns_a_secret() {
                     "poll_seconds",
                     "token_set",
                     "webhook",
+                    // The write-back status (GitHub track, Plan 2).
+                    "mode",
+                    "holding",
+                    "write_state",
+                    "away_since",
+                    "away_reason",
+                    "away_until",
+                    "write_error",
+                    "writes",
+                    "token_kind",
+                    "last_sent",
                 ]
                 .contains(&key),
                 "unexpected field {key}"

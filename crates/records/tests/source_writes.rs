@@ -759,7 +759,7 @@ async fn dropping_a_tracked_write_withdraws_its_revision() {
 }
 
 #[tokio::test]
-async fn mode_round_trips_and_github_cannot_be_read_write() {
+async fn mode_round_trips_and_github_may_be_read_write() {
     let f = fixture().await;
     let db = &f.test.db;
     let (config, _) = db.source_of(f.library).await.unwrap().unwrap();
@@ -821,14 +821,16 @@ async fn mode_round_trips_and_github_cannot_be_read_write() {
     })
     .await
     .unwrap();
+    // Since migration 0037 the records let a GitHub library be read and write; the server
+    // keeps it read-only until GitHub write-back is built.
     assert_eq!(
         db.set_source_mode(github, SourceMode::ReadWrite).await,
-        Err(AccessError::InvalidSetting)
+        Ok(true)
     );
     let (config, _) = db.source_of(github).await.unwrap().unwrap();
-    assert_eq!(config.mode, SourceMode::ReadOnly);
+    assert_eq!(config.mode, SourceMode::ReadWrite);
     assert!(
-        !db.set_source_mode(github, SourceMode::ReadOnly)
+        db.set_source_mode(github, SourceMode::ReadOnly)
             .await
             .unwrap()
     );

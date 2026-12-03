@@ -224,7 +224,7 @@ async fn one(
             if let Some(store) = store {
                 let done = match store {
                     InStore::S3 => rename_or_move(state, actor, id, None, Some(parent)).await?,
-                    InStore::SharePoint => {
+                    InStore::Queued => {
                         crate::sharepoint_write::rename_or_move(
                             state,
                             actor,

@@ -34,6 +34,9 @@ const BATCH: usize = 8;
 #[derive(Default)]
 pub struct HolderWake {
     wake: Notify,
+    /// The libraries whose last pass stopped because the server's disk had no room for the
+    /// next file.
+    out_of_room: std::sync::Mutex<HashSet<NodeId>>,
 }
 
 impl HolderWake {
@@ -42,6 +45,26 @@ impl HolderWake {
     pub fn wake(&self, library: NodeId) {
         let _ = library;
         self.wake.notify_one();
+    }
+
+    /// Whether the holder's last pass over `library` stopped for want of disk.
+    pub fn out_of_room(&self, library: NodeId) -> bool {
+        self.out_of_room
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&library)
+    }
+
+    fn note_room(&self, library: NodeId, short: bool) {
+        let mut out = self
+            .out_of_room
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if short {
+            out.insert(library);
+        } else {
+            out.remove(&library);
+        }
     }
 }
 
@@ -70,10 +93,11 @@ pub(crate) fn start_holder(state: AppState) -> Holder {
     Holder { task }
 }
 
-/// One pass over every read-and-write SharePoint library that is not away: fetches the files
-/// whose bytes are not held. Answers how many files were fetched.
+/// One pass over every read-and-write library whose store holds its files (SharePoint, file
+/// share) that is not away: fetches the files whose bytes are not held. Answers how many files
+/// were fetched.
 pub async fn hold_due(state: &AppState) -> usize {
-    let libraries = match state.db().read_write_sharepoint_libraries().await {
+    let libraries = match state.db().read_write_held_libraries().await {
         Ok(libraries) => libraries,
         Err(e) => {
             eprintln!("sharecraft-server: cannot list the libraries to hold: {e}");
@@ -101,6 +125,8 @@ enum Outcome {
 async fn hold_library(state: &AppState, library: NodeId) -> usize {
     let mut fetched = 0;
     let mut tried: HashSet<NodeId> = HashSet::new();
+    // Whether a file of this pass did not fit on the server's disk.
+    let mut short = false;
     loop {
         match state.db().away(library).await {
             Ok(None) => {}
@@ -127,13 +153,30 @@ async fn hold_library(state: &AppState, library: NodeId) -> usize {
             }
         };
         if batch.is_empty() {
+            state.holder().note_room(library, short);
             return fetched;
         }
+        // Each file must fit on the server's disk: one that would not is passed over for this
+        // pass and the smaller ones are still held (O5); the library's status says the disk is
+        // short (D164). Unknown free space does not stop it.
+        let mut room = state.free_bytes_of_data().await.unwrap_or(u64::MAX);
         let mut set = JoinSet::new();
         for node in batch {
             tried.insert(node);
+            let size = match state.db().external_item(node).await {
+                Ok(item) => item.map_or(0, |item| item.size),
+                Err(_) => 0,
+            };
+            if size > room {
+                short = true;
+                continue;
+            }
+            room -= size;
             let state = state.clone();
             set.spawn(async move { hold_one(&state, node).await });
+        }
+        if short {
+            state.holder().note_room(library, true);
         }
         let mut offline = false;
         while let Some(done) = set.join_next().await {

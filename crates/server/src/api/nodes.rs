@@ -76,7 +76,8 @@ pub(crate) async fn require_live_allowed(db: &Db, doc: DocId) -> Result<(), ApiE
     };
     match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _))
-            if config.kind == SourceKind::SharePoint && config.mode == SourceMode::ReadWrite =>
+            if matches!(config.kind, SourceKind::SharePoint | SourceKind::Share)
+                && config.mode == SourceMode::ReadWrite =>
         {
             Ok(())
         }
@@ -96,7 +97,7 @@ pub(crate) async fn require_not_connected_for(
 ) -> Result<(), ApiError> {
     match writable_place(db, user, node).await {
         Ok(Place::Ordinary) => Ok(()),
-        Ok(Place::External(Store::SharePoint(_))) => Err(ApiError::SharePointActionUnavailable),
+        Ok(Place::External(Store::Queued(_))) => Err(ApiError::SharePointActionUnavailable),
         Ok(Place::External(Store::S3(_))) | Err(ApiError::SourceWriteBlocked) => {
             Err(ApiError::SourceActionUnavailable)
         }
@@ -110,16 +111,16 @@ pub(crate) async fn require_not_connected_for(
 pub(crate) enum InStore {
     /// The bucket of a read-and-write S3 library, during the request ([`rename_or_move`]).
     S3,
-    /// The queue of a read-and-write SharePoint library
-    /// ([`crate::sharepoint_write::rename_or_move`]).
-    SharePoint,
+    /// The queue of a read-and-write queued library (SharePoint; a file share or GitHub once
+    /// built) ([`crate::sharepoint_write::rename_or_move`]).
+    Queued,
 }
 
 /// Where a rename of `id`, or a move of it into `parent` (or, with no `parent`, a delete of
 /// it), by `user` is made: `Ok(None)` in the
 /// ordinary tree (a `parent` in a connected library is refused as [`require_not_connected_for`]
 /// refuses it), `Ok(Some(InStore::S3))` in the bucket of the read-and-write S3 library `id` is
-/// in (see [`rename_or_move`]), `Ok(Some(InStore::SharePoint))` through the queue of the
+/// in (see [`rename_or_move`]), `Ok(Some(InStore::Queued))` through the queue of the
 /// read-and-write SharePoint library it is in. Refused inside a connected library: what
 /// [`writable_place`] tells someone who cannot see `id` (`404`) and a library that is not read
 /// and write (`409 source_read_only`); `409 source_write_blocked` while its writes are blocked;
@@ -142,19 +143,18 @@ pub(crate) async fn restructure_place(
         Ok(Place::External(Store::S3(target))) => target.library,
         // A SharePoint library's renames, moves and deletes go through its queue; the library
         // itself is refused as S3's is, and so is a move out of it.
-        Ok(Place::External(Store::SharePoint(target))) => {
+        Ok(Place::External(Store::Queued(target))) => {
             if target.library == id {
                 return Err(ApiError::SourceReadOnly);
             }
             if let Some(parent) = parent {
                 match writable_place(db, user, parent).await {
-                    Ok(Place::External(Store::SharePoint(into)))
-                        if into.library == target.library => {}
+                    Ok(Place::External(Store::Queued(into))) if into.library == target.library => {}
                     Err(ApiError::NotFound) => return Err(ApiError::NotFound),
                     _ => return Err(ApiError::SharePointActionUnavailable),
                 }
             }
-            return Ok(Some(InStore::SharePoint));
+            return Ok(Some(InStore::Queued));
         }
         Err(ApiError::SourceWriteBlocked) => {
             let library = db
@@ -358,8 +358,12 @@ async fn writable_library(db: &Db, doc: DocId) -> Result<bool, records::DbError>
     }
     match config.kind {
         SourceKind::S3 => {}
-        SourceKind::SharePoint => return Ok(true),
-        _ => return Ok(false),
+        // A queued kind (SharePoint, a file share, GitHub) of a built track: its saves wait in
+        // the queue, away or not.
+        kind => {
+            return Ok(crate::write_queue::QueueKind::of(kind)
+                .is_some_and(crate::write_queue::QueueKind::built));
+        }
     }
     Ok(!matches!(
         db.write_state(library).await?,
@@ -406,7 +410,7 @@ async fn delete_fenced(
             delete_to_holding(state, actor, id, fence).await?;
             Ok(())
         }
-        Some(InStore::SharePoint) => {
+        Some(InStore::Queued) => {
             crate::sharepoint_write::delete(state, actor, id, fence).await?;
             Ok(())
         }
@@ -443,18 +447,23 @@ pub(crate) async fn restore_checked(
     id: NodeId,
 ) -> Result<tree::Applied, ApiError> {
     let db = state.db();
-    let held = db
-        .held(id)
-        .await
-        .map_err(|e| ApiError::unavailable(&e))?
-        .is_some();
-    let sharepoint = !held
+    let share = share_binned(db, id).await?;
+    let held = !share
+        && db
+            .held(id)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .is_some();
+    let sharepoint = !share
+        && !held
         && db
             .sharepoint_binned(id)
             .await
             .map_err(|e| ApiError::unavailable(&e))?;
-    if held || sharepoint {
-        let restored = if held {
+    if share || held || sharepoint {
+        let restored = if share {
+            crate::share_queue::restore(state, actor, id).await?
+        } else if held {
             restore_from_holding(state, actor, id).await?
         } else {
             crate::sharepoint_write::restore(state, actor, id).await?
@@ -472,6 +481,30 @@ pub(crate) async fn restore_checked(
     }
     require_not_connected_for(db, actor.id, id).await?;
     Ok(tree::apply(state, actor, TreeOp::Restore { id }).await?)
+}
+
+/// Whether `id` is in the bin and belongs to a read-and-write file-share library: it comes back
+/// through the share's queue (D162, see [`crate::share_queue::restore`]).
+async fn share_binned(db: &Db, id: NodeId) -> Result<bool, ApiError> {
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    if !db
+        .node(id)
+        .await
+        .map_err(unavailable)?
+        .is_some_and(|node| node.deleted)
+    {
+        return Ok(false);
+    }
+    let Some(library) = db.source_library_of(id).await.map_err(unavailable)? else {
+        return Ok(false);
+    };
+    Ok(db
+        .source_of(library)
+        .await
+        .map_err(unavailable)?
+        .is_some_and(|(config, _)| {
+            config.kind == SourceKind::Share && config.mode == SourceMode::ReadWrite
+        }))
 }
 
 /// A node as answered by the routes that create or change one.
@@ -1003,7 +1036,7 @@ pub(crate) async fn create(
             return Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response());
         }
         // In SharePoint a folder is made here at once and its create queued.
-        Place::External(Store::SharePoint(target)) if kind == NodeKind::Folder => {
+        Place::External(Store::Queued(target)) if kind == NodeKind::Folder => {
             let node = to_completion(async move {
                 crate::sharepoint_write::create_folder(
                     &state,
@@ -1017,7 +1050,7 @@ pub(crate) async fn create(
             .await?;
             return Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response());
         }
-        Place::External(Store::SharePoint(_)) => {
+        Place::External(Store::Queued(_)) => {
             return Err(ApiError::SharePointActionUnavailable);
         }
         Place::External(_) => return Err(ApiError::SourceActionUnavailable),
@@ -1094,7 +1127,7 @@ pub(crate) async fn change(
             let name = change.name.as_deref();
             let done = match store {
                 InStore::S3 => rename_or_move(&state, &actor, id, name, parent).await?,
-                InStore::SharePoint => {
+                InStore::Queued => {
                     crate::sharepoint_write::rename_or_move(&state, &actor, id, name, parent)
                         .await?
                 }
@@ -1212,11 +1245,10 @@ pub(crate) enum CopyRoute {
 }
 
 /// How a copy of `id` into `parent` by `user` is made: inside one read-and-write S3 library in
-/// its bucket; into a read-and-write S3 library from anywhere else, or out of an S3 or
-/// SharePoint library (either mode) into an ordinary place, through ShareCraft (their files'
+/// its bucket; into a read-and-write S3 library from anywhere else, or out of an S3, SharePoint
+/// or file-share library (either mode) into an ordinary place, through ShareCraft (their files'
 /// bytes are not in the ordinary content store); anything else as an ordinary
-/// copy (a copy out of a GitHub library is one; out of a file share it is refused there, see
-/// [`require_share_copyable_for`]). Refused as [`writable_place`] judges `parent`: `404`,
+/// copy (a copy out of a GitHub library is one). Refused as [`writable_place`] judges `parent`: `404`,
 /// `409 source_read_only` into any other connected library, `409 source_write_blocked` into
 /// one whose writes are blocked.
 pub(crate) async fn copy_place(
@@ -1228,7 +1260,7 @@ pub(crate) async fn copy_place(
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     match writable_place(db, user, parent).await? {
         // A copy into a SharePoint library is queued there as new items.
-        Place::External(Store::SharePoint(_)) => Ok(CopyRoute::SharePoint),
+        Place::External(Store::Queued(_)) => Ok(CopyRoute::SharePoint),
         Place::External(Store::S3(target)) => match writable_place(db, user, id).await {
             Ok(Place::External(Store::S3(source))) if source.library == target.library => {
                 Ok(CopyRoute::Within)
@@ -1242,7 +1274,10 @@ pub(crate) async fn copy_place(
             };
             match db.source_of(library).await.map_err(unavailable)? {
                 Some((config, _))
-                    if matches!(config.kind, SourceKind::S3 | SourceKind::SharePoint) =>
+                    if matches!(
+                        config.kind,
+                        SourceKind::S3 | SourceKind::SharePoint | SourceKind::Share
+                    ) =>
                 {
                     Ok(CopyRoute::Across)
                 }
@@ -1326,7 +1361,6 @@ pub(crate) async fn copy_one(
     parent: NodeId,
     name: Option<String>,
 ) -> Result<Copied, ApiError> {
-    require_share_copyable_for(state.db(), actor.id, id).await?;
     let applied = tree::apply(state, actor, TreeOp::Copy { id, parent, name })
         .await
         .map_err(|e| match e {
@@ -1335,38 +1369,6 @@ pub(crate) async fn copy_one(
             e => e.into(),
         })?;
     Ok(Copied::from(applied))
-}
-
-/// Refuses copies out of file-share libraries, while preserving GitHub's existing copy behavior
-/// (copies out of S3 libraries go through [`copy_across`]). Access is checked before the source
-/// kind is disclosed.
-async fn require_share_copyable_for(db: &Db, user: UserId, node: NodeId) -> Result<(), ApiError> {
-    let Some(library) = db
-        .source_library_of(node)
-        .await
-        .map_err(|e| ApiError::unavailable(&e))?
-    else {
-        return Ok(());
-    };
-    let Some((source, _)) = db
-        .source_of(library)
-        .await
-        .map_err(|e| ApiError::unavailable(&e))?
-    else {
-        return Ok(());
-    };
-    if source.kind != SourceKind::Share {
-        return Ok(());
-    }
-    if db
-        .effective_access(user, node)
-        .await
-        .map_err(|e| ApiError::unavailable(&e))?
-        .is_none()
-    {
-        return Err(ApiError::NotFound);
-    }
-    Err(ApiError::SourceCopyUnavailable)
 }
 
 impl From<tree::Applied> for Copied {

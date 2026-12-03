@@ -1061,6 +1061,42 @@ const ROWS: &[Row] = &[
     ),
 ];
 
+/// What a read-and-write file-share library does with each row (owned by the file-share track;
+/// it starts as the SharePoint decisions, `sprw`, and the track sets its own).
+const SHARE_RW: &[(Act, S3rw)] = &[
+    (Act::CreateFolder, Succeeds),
+    (Act::CreateDoc, Succeeds),
+    (Act::Upload, Succeeds),
+    (Act::UploadReplacing, Succeeds),
+    (Act::StartNewFile, Succeeds),
+    (Act::StartNewVersion, Succeeds),
+    (Act::Chunk, Succeeds),
+    (Act::Finish, Succeeds),
+    (Act::Rename, Succeeds),
+    (Act::MoveWithin, Succeeds),
+    (Act::MoveIn, Succeeds),
+    (Act::MoveOut, Succeeds),
+    (Act::CopyIn, Succeeds),
+    (Act::CopyWithin, Succeeds),
+    (Act::Delete, Succeeds),
+    (Act::Restore, NOT_HELD),
+    (Act::BulkMove, Succeeds),
+    (Act::BulkMoveIn, Succeeds),
+    (Act::BulkMoveOut, Succeeds),
+    (Act::BulkCopyIn, Succeeds),
+    (Act::BulkDelete, Succeeds),
+    (Act::BulkRestore, NOT_HELD),
+    (Act::FromTemplate, UNAVAILABLE),
+    (Act::HistoryRestore, Succeeds),
+    (Act::Save, Succeeds),
+    (Act::LiveCheckpoint, Succeeds),
+    (Act::LiveHash, Succeeds),
+    (Act::RenameFolder, Succeeds),
+    (Act::RenameLibrary, READ_ONLY),
+    (Act::DeleteFolder, Succeeds),
+    (Act::DeleteLibrary, READ_ONLY),
+];
+
 /// The files of the fixture's `docs` folder, each for its own row.
 const DOCS_FILES: &[&str] = &[
     "rename-me.txt",
@@ -1437,6 +1473,24 @@ impl Env {
                 SourceKind::Github => {
                     self.fake.commit("main", &kept);
                     self.sync(&library).await;
+                    // Through the switch and straight back in the records, so each file's
+                    // content is held as the switch holds it: a test that makes the library
+                    // read and write (as the records do) then edits it as one switched would.
+                    let path = format!("/api/libraries/{library}/source");
+                    for body in [
+                        json!({ "token": "github_pat_fixture_token" }),
+                        json!({ "mode": "read_write" }),
+                    ] {
+                        let (status, answer) = self
+                            .call(&self.admin, Method::PATCH, &path, Some(body))
+                            .await;
+                        assert_eq!(status, StatusCode::OK, "{answer}");
+                    }
+                    self.server
+                        .records_db()
+                        .set_source_mode(NodeId(library.parse().unwrap()), SourceMode::ReadOnly)
+                        .await
+                        .unwrap();
                 }
                 SourceKind::SharePoint => {
                     let drive = self.graph_drive();
@@ -1473,6 +1527,29 @@ impl Env {
                     .await
                     .unwrap()
                     .expect("the missing share files were recycled");
+                    // sheet.xlsx opened once, so ShareCraft holds the share's version of it, as
+                    // the holder of a read-and-write share library would: History offers it
+                    // after a save.
+                    if source == SourceKind::Share {
+                        let response = self
+                            .server
+                            .http(Some(&self.admin))
+                            .get(
+                                self.server
+                                    .url(&format!("/api/docs/{}/content", items["sheet.xlsx"])),
+                            )
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+                        // Every item named by its path on the share, as the switch to read
+                        // and write names them (the read-and-write test sets the mode directly).
+                        self.server
+                            .records_db()
+                            .adopt_share_paths(library_id)
+                            .await
+                            .unwrap();
+                    }
                 }
             }
             let live = self.children(&docs).await;
@@ -1952,6 +2029,45 @@ impl Env {
     }
 }
 
+/// What a read-and-write GitHub library does with each row (owned by the GitHub track; it starts
+/// as the SharePoint decisions, `sprw`, and the track sets its own).
+const GITHUB_RW: &[(Act, S3rw)] = &[
+    (Act::CreateFolder, Succeeds),
+    (Act::CreateDoc, Succeeds),
+    (Act::Upload, Succeeds),
+    (Act::UploadReplacing, Succeeds),
+    (Act::StartNewFile, Succeeds),
+    (Act::StartNewVersion, Succeeds),
+    (Act::Chunk, Succeeds),
+    (Act::Finish, Succeeds),
+    (Act::Rename, Succeeds),
+    (Act::MoveWithin, Succeeds),
+    (Act::MoveIn, Succeeds),
+    (Act::MoveOut, Succeeds),
+    (Act::CopyIn, Succeeds),
+    (Act::CopyWithin, Succeeds),
+    (Act::Delete, Succeeds),
+    // The binned files left the branch before the switch, so their content was never held.
+    (Act::Restore, NOT_HELD),
+    (Act::BulkMove, Succeeds),
+    (Act::BulkMoveIn, Succeeds),
+    (Act::BulkMoveOut, Succeeds),
+    (Act::BulkCopyIn, Succeeds),
+    (Act::BulkDelete, Succeeds),
+    (Act::BulkRestore, NOT_HELD),
+    (Act::FromTemplate, UNAVAILABLE),
+    (Act::HistoryRestore, Succeeds),
+    (Act::Save, Succeeds),
+    // A GitHub file opens in the file session, never a live room (live rooms and their commit
+    // cadence, D178, are not built): the live routes refuse it.
+    (Act::LiveCheckpoint, READ_ONLY),
+    (Act::LiveHash, READ_ONLY),
+    (Act::RenameFolder, Succeeds),
+    (Act::RenameLibrary, READ_ONLY),
+    (Act::DeleteFolder, Succeeds),
+    (Act::DeleteLibrary, READ_ONLY),
+];
+
 fn bulk(op: &str, item: &str, parent: Option<&String>) -> (Method, String, Value) {
     let mut body = json!({ "op": op, "items": [item] });
     if let Some(parent) = parent {
@@ -2333,24 +2449,116 @@ async fn every_guarded_route_follows_its_s3_read_write_decision() {
 /// changed there.
 #[tokio::test]
 async fn every_write_route_in_a_read_write_sharepoint_library() {
+    let sprw: Vec<(Act, S3rw)> = ROWS
+        .iter()
+        .map(|row| (row.act, row.sprw.unwrap()))
+        .collect();
+    let (env, fx) = every_write_route_in(SourceKind::SharePoint, &sprw).await;
+
+    let later = OffsetDateTime::now_utc() + time::Duration::seconds(60);
+    for _ in 0..40 {
+        if send_due(&env.state, later).await == 0 {
+            break;
+        }
+    }
+    let library = NodeId(fx.library.parse().unwrap());
+    let queue = env
+        .server
+        .records_db()
+        .sharepoint_queue(library)
+        .await
+        .unwrap();
+    assert!(queue.is_empty(), "everything was sent: {queue:?}");
+    let drive = env.graph_drive();
+    let content = |path: &str| env.graph.content(&drive, &env.graph_id(path)).unwrap();
+    // `docs` was renamed `papers`.
+    for user in [&env.olive, &env.admin] {
+        assert_eq!(
+            content(&format!("papers/uploaded-{}.txt", user.id.0)),
+            b"new bytes"
+        );
+        assert_eq!(content(&format!("finish-{}.txt", user.id.0)), b"ab");
+        env.graph_id(&format!("papers/New folder {}", user.id.0));
+    }
+    assert_eq!(content("papers/replace-me.txt"), b"new bytes");
+    // History's restore came after each save: SharePoint has the version the saves replaced.
+    assert_eq!(content("papers/sheet.xlsx"), bytes_of("sheet.xlsx"));
+    assert_eq!(content("papers/renamed.txt"), bytes_of("rename-me.txt"));
+    assert_eq!(content("other/move-me.txt"), bytes_of("move-me.txt"));
+    assert_eq!(content("other/bulk-move.txt"), bytes_of("bulk-move.txt"));
+    assert_eq!(content("papers/copy-me.txt"), bytes_of("copy-me.txt"));
+    // The deleted items were restored before their deletes went: they are where they were.
+    env.graph_id("papers/delete-me.txt");
+    env.graph_id("papers/bulk-delete.txt");
+    env.graph_id("doomed/inside.txt");
+    env.graph_id("other/kept.txt");
+    assert!(env.graph.recycle_bin(&drive).is_empty());
+    // The items moved out or in stay where they were.
+    env.graph_id("papers/move-out.txt");
+}
+
+/// The table against a read-and-write file-share library: as the SharePoint test, with the
+/// file-share track's decisions.
+#[tokio::test]
+async fn every_write_route_in_a_read_write_share_library() {
+    every_write_route_in(SourceKind::Share, SHARE_RW).await;
+}
+
+/// The table against a read-and-write GitHub library: as the SharePoint test, with the GitHub
+/// track's decisions.
+#[tokio::test]
+async fn every_write_route_in_a_read_write_github_library() {
+    every_write_route_in(SourceKind::Github, GITHUB_RW).await;
+}
+
+/// Every table lists every [`Act`] exactly once.
+#[test]
+fn every_act_has_one_decision_per_kind() {
+    let sprw: Vec<(Act, S3rw)> = ROWS
+        .iter()
+        .map(|row| (row.act, row.sprw.unwrap()))
+        .collect();
+    for (name, table) in [
+        ("sharepoint", &sprw[..]),
+        ("share", SHARE_RW),
+        ("github", GITHUB_RW),
+    ] {
+        for row in ROWS {
+            let found = table.iter().filter(|(act, _)| *act == row.act).count();
+            assert_eq!(found, 1, "{:?} in the {name} table", row.act);
+        }
+        assert_eq!(
+            table.len(),
+            ROWS.len(),
+            "the {name} table has no other rows"
+        );
+    }
+}
+
+/// The table's rows against a read-and-write library connected to `kind`, for its owner and for
+/// an administrator: a `Refused` row answers its code, and a `Succeeds` row answers as in an
+/// ordinary library (the status a SharePoint library answers, `sp_ok`), its change queued for
+/// the store. The deletes are restored and the bulk copy's original renamed between the two
+/// people. Nothing reaches the store during the requests (the worker is paused). Answers the
+/// harness and the fixture, the queue still waiting.
+async fn every_write_route_in(kind: SourceKind, table: &[(Act, S3rw)]) -> (Env, Fixture) {
     let env = Env::new().await;
     env.state
         .graphs()
         .set_retries_for_tests(1, std::time::Duration::from_millis(1));
-    // The queue is sent below, by the test, not by the server's worker meanwhile.
+    // The queue is sent by the test, not by the server's worker meanwhile.
     env.state.writes().set_paused_for_tests(true);
-    let fx = env
-        .fixture_for(Some(SourceKind::SharePoint), &[&env.olive, &env.admin])
-        .await;
+    let fx = env.fixture_for(Some(kind), &[&env.olive, &env.admin]).await;
     env.server
         .records_db()
         .set_source_mode(NodeId(fx.library.parse().unwrap()), SourceMode::ReadWrite)
         .await
         .unwrap();
     let writes_before = env.graph.writes();
+    let store = kind.as_str();
     for (user, who) in [
-        (&env.olive, "sharepoint read-write owner"),
-        (&env.admin, "sharepoint read-write administrator"),
+        (&env.olive, format!("{store} read-write owner")),
+        (&env.admin, format!("{store} read-write administrator")),
     ] {
         for row in ROWS {
             // A move across the library's edge is a copy and a delete: the item is gone for the
@@ -2358,8 +2566,13 @@ async fn every_write_route_in_a_read_write_sharepoint_library() {
             if moves_across(row.act) {
                 continue;
             }
+            let decision = table
+                .iter()
+                .find(|(act, _)| *act == row.act)
+                .map(|(_, decision)| *decision)
+                .unwrap_or_else(|| panic!("{:?} has no {store} decision", row.act));
             let (status, body) = env.perform(&fx, user, row.act).await;
-            let code = match row.sprw.unwrap() {
+            let code = match decision {
                 Succeeds => {
                     assert_eq!(status.as_u16(), row.sp_ok, "{:?} as {who}: {body}", row.act);
                     continue;
@@ -2417,47 +2630,7 @@ async fn every_write_route_in_a_read_write_sharepoint_library() {
     }
     // Nothing reached SharePoint during the requests: changes wait in the queue.
     assert_eq!(env.graph.writes(), writes_before);
-
-    let later = OffsetDateTime::now_utc() + time::Duration::seconds(60);
-    for _ in 0..40 {
-        if send_due(&env.state, later).await == 0 {
-            break;
-        }
-    }
-    let library = NodeId(fx.library.parse().unwrap());
-    let queue = env
-        .server
-        .records_db()
-        .sharepoint_queue(library)
-        .await
-        .unwrap();
-    assert!(queue.is_empty(), "everything was sent: {queue:?}");
-    let drive = env.graph_drive();
-    let content = |path: &str| env.graph.content(&drive, &env.graph_id(path)).unwrap();
-    // `docs` was renamed `papers`.
-    for user in [&env.olive, &env.admin] {
-        assert_eq!(
-            content(&format!("papers/uploaded-{}.txt", user.id.0)),
-            b"new bytes"
-        );
-        assert_eq!(content(&format!("finish-{}.txt", user.id.0)), b"ab");
-        env.graph_id(&format!("papers/New folder {}", user.id.0));
-    }
-    assert_eq!(content("papers/replace-me.txt"), b"new bytes");
-    // History's restore came after each save: SharePoint has the version the saves replaced.
-    assert_eq!(content("papers/sheet.xlsx"), bytes_of("sheet.xlsx"));
-    assert_eq!(content("papers/renamed.txt"), bytes_of("rename-me.txt"));
-    assert_eq!(content("other/move-me.txt"), bytes_of("move-me.txt"));
-    assert_eq!(content("other/bulk-move.txt"), bytes_of("bulk-move.txt"));
-    assert_eq!(content("papers/copy-me.txt"), bytes_of("copy-me.txt"));
-    // The deleted items were restored before their deletes went: they are where they were.
-    env.graph_id("papers/delete-me.txt");
-    env.graph_id("papers/bulk-delete.txt");
-    env.graph_id("doomed/inside.txt");
-    env.graph_id("other/kept.txt");
-    assert!(env.graph.recycle_bin(&drive).is_empty());
-    // The items moved out or in stay where they were.
-    env.graph_id("papers/move-out.txt");
+    (env, fx)
 }
 
 /// The same rows in ordinary libraries, as an owner and as an administrator (each with a

@@ -2,6 +2,7 @@
 // share or a SharePoint library.
 
 import { SHAREPOINT_UNAVAILABLE_TEXT, sharePointSummary } from './sharepoint.js';
+import { awayText as queuedAwayText, queuedKind, queuedWritable, queueTexts } from './write-queue.js';
 
 const READ_ONLY = 'This library cannot be changed here.';
 const LAST_UPDATE = `Files shown are from the last update. ${READ_ONLY}`;
@@ -33,10 +34,11 @@ export function s3Writable(source) {
 
 /**
  * Whether a connected source accepts changes from this page: a writable, unblocked S3 library, or
- * a SharePoint library in read-and-write mode (changes queue while SharePoint is away).
+ * a SharePoint, file-share or GitHub library in read-and-write mode (changes queue while the store
+ * is away).
  */
 export function sourceWritable(source) {
-  return s3Writable(source) || (source?.kind === 'sharepoint' && source.mode === 'read_write');
+  return s3Writable(source) || queuedWritable(source);
 }
 
 /**
@@ -64,7 +66,9 @@ function isGithub(source) {
 export function sourceCopyable(access, source) {
   if (access === 'none' || (access === 'connected' && sourceWritable(source))) return true;
   if (access !== 'connected') return false;
-  return source?.kind === 's3' || source?.kind === 'sharepoint' || isGithub(source);
+  if (source?.kind === 's3') return true;
+  const texts = queueTexts(queuedKind(source));
+  return texts !== null && texts.copyOut;
 }
 
 /** Why a library of this source takes nothing (it is read-only, blocked, GitHub or a share). */
@@ -101,7 +105,8 @@ export function placeVerdict({ mode, origin, destination, sameLibrary = false })
   if (mode !== 'copy') {
     return sameLibrary ? { ok: true, reason: '' } : { ok: false, reason: moveAcrossLibrariesText(origin.source) };
   }
-  if (origin.source?.kind === 'share') return { ok: false, reason: 'Items in a file-share library cannot be copied out yet.' };
+  const texts = queueTexts(queuedKind(origin.source));
+  if (texts !== null && !texts.copyOut) return { ok: false, reason: 'Items in a file-share library cannot be copied out yet.' };
   return { ok: true, reason: '' };
 }
 
@@ -283,6 +288,15 @@ function shareSummary(source, now) {
 export function sourceSummary(source, now = Date.now()) {
   const state = source?.state;
   if (source?.kind === 's3') return s3Summary(source, now);
+  const kind = queuedKind(source);
+  if (kind === 'share' || kind === 'github') {
+    // A track's own summary of a queued library; null keeps today's.
+    const own = queueTexts(kind).summary(source, relativeTime(source.last_checked_at ?? source.last_synced_at, now), now);
+    if (own) return own;
+    const texts = queueTexts(kind);
+    const away = queuedAwayText(source, texts.awayWords, texts.storeName, now);
+    if (away) return { headline: away, detail: 'Files shown are from the last update.', tone: 'attention' };
+  }
   if (source?.kind === 'share') return shareSummary(source, now);
   if (source?.kind === 'sharepoint') return sharePointSummary(source, relativeTime(source.last_checked_at, now), now);
   if (state === 'ok') {
@@ -692,7 +706,10 @@ export function sourceWriteErrorText(code, data) {
  * write (a blocked one is tried again the same way); owners switch a writable library back.
  */
 export function modeSwitchText(source, isAdmin) {
-  if (source?.kind !== 's3' && source?.kind !== 'sharepoint') return null;
+  const kind = queuedKind(source);
+  if (source?.kind !== 's3' && kind === null) return null;
+  // A file share and GitHub offer the switch to read and write through their own panel.
+  if (kind !== null && kind !== 'sharepoint' && source.mode !== 'read_write') return null;
   if (source.mode === 'read_write') {
     if (source.write_state === 'blocked' && isAdmin) return { to: 'read_write', label: 'Try again' };
     return { to: 'read_only', label: 'Switch to read-only' };

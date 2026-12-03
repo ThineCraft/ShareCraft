@@ -349,6 +349,17 @@ fn config(data_dir: &Path, db: &TestDb) -> Config {
         secret_provider: None,
         graph_test_bases: None,
         graph_setup_client: server::config::SetupClientSetting::Unset,
+        share_lock_retry_first: Duration::from_millis(200),
+        share_lock_retry_max: Duration::from_secs(1),
+        share_temp_stale: Duration::from_secs(1),
+        github_commit_quiet: Duration::from_millis(300),
+        github_commit_oldest: Duration::from_secs(1),
+        github_commit_max_entries: 100,
+        github_pace_gap: Duration::from_millis(10),
+        github_pace_hourly: 400,
+        github_room_commit_every: Duration::from_secs(1),
+        github_move_retries: 5,
+        github_move_wait: Duration::from_millis(300),
     }
 }
 

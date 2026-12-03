@@ -52,29 +52,32 @@ use crate::s3_write::{
     write_object_noted,
 };
 use crate::tree::{self, TreeOp};
+use crate::write_queue::QueueKind;
 
 /// The store an external library's changes are written to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Store {
     S3(S3WriteTarget),
-    /// A read-and-write SharePoint library: changes wait in its queue and the queue worker
-    /// (`sharepoint_queue`) sends them in the order they were made.
-    SharePoint(SharePointTarget),
+    /// A read-and-write queued library (SharePoint, a file share, GitHub): changes wait in its
+    /// queue and the queue worker (`write_queue`) sends them in the order they were made.
+    Queued(QueuedTarget),
 }
 
-/// A read-and-write SharePoint library, as a write to it needs it.
+/// A read-and-write queued library, as a write to it needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SharePointTarget {
+pub(crate) struct QueuedTarget {
     pub library: NodeId,
+    pub kind: QueueKind,
 }
 
-/// Where a file's saves go: its Git history, an S3 bucket, or a SharePoint library's queue.
+/// Where a file's saves go: its Git history, an S3 bucket, or a queued library's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SavesTo {
     Git,
     Bucket,
-    /// A read-and-write SharePoint library: a live room may open its GridCraft files.
-    SharePoint,
+    /// A read-and-write queued library of this kind (a SharePoint one's GridCraft files may open
+    /// in a live room).
+    Queued(QueueKind),
     /// A read-only SharePoint library: its files keep the file session, saves through the queue
     /// once the library is switched to read and write.
     SharePointReadOnly,
@@ -109,13 +112,13 @@ pub(crate) enum Place {
 /// Outside a connected library: [`Place::Ordinary`], whoever asks (the handler judges access).
 /// In one, someone who cannot see `node` is told nothing: `404`, as the other routes answer (a
 /// recycle-bin entry, which nobody has access to as such, is judged by its library). Someone
-/// who can: `409 source_read_only` for a GitHub, file-share, read-only S3 or read-only
-/// SharePoint library; `409 source_write_blocked` for a read-and-write S3 library whose writes
-/// are blocked; otherwise [`Place::External`] with what the probe learnt about conditional
-/// writes. Whether the endpoint is still approved is not read here: a write to one no longer
-/// approved fails in the worker and stays queued. A read-and-write SharePoint library is
-/// [`Store::SharePoint`] whatever its state: a library that is away still takes changes, which
-/// wait in its queue.
+/// who can: `409 source_read_only` for a read-only library, and for a read-and-write file-share
+/// or GitHub library whose write-back is not built ([`QueueKind::built`]); `409
+/// source_write_blocked` for a read-and-write S3 library whose writes are blocked; otherwise
+/// [`Place::External`] with what the probe learnt about conditional writes. Whether the endpoint
+/// is still approved is not read here: a write to one no longer approved fails in the worker and
+/// stays queued. A read-and-write queued library of a built kind is [`Store::Queued`] whatever
+/// its state: a library that is away still takes changes, which wait in its queue.
 ///
 /// The guard belongs in the HTTP handlers, never in `tree::apply` or the upload functions,
 /// which the sync engine calls directly.
@@ -156,12 +159,16 @@ pub(crate) async fn writable_place(db: &Db, user: UserId, node: NodeId) -> Resul
     }
     match config.kind {
         SourceKind::S3 => {}
-        SourceKind::SharePoint => {
-            return Ok(Place::External(Store::SharePoint(SharePointTarget {
-                library,
-            })));
-        }
-        _ => return Err(ApiError::SourceReadOnly),
+        // A queued kind takes changes once its write-back is built; until then it is read-only.
+        kind => match QueueKind::of(kind) {
+            Some(kind) if kind.built() => {
+                return Ok(Place::External(Store::Queued(QueuedTarget {
+                    library,
+                    kind,
+                })));
+            }
+            _ => return Err(ApiError::SourceReadOnly),
+        },
     }
     if let Some((WriteState::Blocked, _)) = db.write_state(library).await.map_err(unavailable)? {
         return Err(ApiError::SourceWriteBlocked);
@@ -370,6 +377,8 @@ pub(crate) enum StageError {
     Blocked,
     /// The content is larger than a change to the library may be (see [`write_limit`]).
     TooLarge,
+    /// The file is one a GitHub library stores with Git LFS: read-only (D177).
+    LfsPath,
     /// The library no longer takes changes, or the records failed.
     Failed,
 }
@@ -380,7 +389,11 @@ pub(crate) enum StageError {
 pub(crate) async fn write_limit(state: &AppState, store: &Store) -> Result<u64, records::DbError> {
     match store {
         Store::S3(_) => bucket_write_limit(state).await,
-        Store::SharePoint(_) => Ok(state.config().max_file_bytes),
+        Store::Queued(target) => match target.kind {
+            QueueKind::SharePoint => Ok(state.config().max_file_bytes),
+            QueueKind::FileShare => crate::share_queue::write_limit(state).await,
+            QueueKind::GitHub => crate::github_queue::write_limit(state).await,
+        },
     }
 }
 
@@ -395,15 +408,81 @@ pub(crate) async fn bucket_write_limit(state: &AppState) -> Result<u64, records:
 
 /// [`write_limit`] of the connected library `library`, as its connection says now.
 async fn library_write_limit(state: &AppState, library: NodeId) -> Result<u64, records::DbError> {
-    let sharepoint = matches!(
-        state.db().source_of(library).await?,
-        Some((config, _)) if config.kind == SourceKind::SharePoint
-    );
-    if sharepoint {
-        Ok(state.config().max_file_bytes)
-    } else {
-        bucket_write_limit(state).await
+    let kind = state
+        .db()
+        .source_of(library)
+        .await?
+        .and_then(|(config, _)| QueueKind::of(config.kind));
+    match kind {
+        Some(kind) => write_limit(state, &Store::Queued(QueuedTarget { library, kind })).await,
+        None => bucket_write_limit(state).await,
     }
+}
+
+/// The limit an upload to `library` meets (through [`write_limit`] of its store) and the limit a
+/// staged checkpoint meets (through [`stage`]), as a pair. For tests.
+///
+/// # Errors
+/// The records' failure, as text.
+#[doc(hidden)]
+pub async fn write_limits_for_tests(
+    state: &AppState,
+    library: NodeId,
+) -> Result<(u64, u64), String> {
+    let kind = state
+        .db()
+        .source_of(library)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|(config, _)| QueueKind::of(config.kind))
+        .ok_or("not a queued library")?;
+    let upload = write_limit(state, &Store::Queued(QueuedTarget { library, kind }))
+        .await
+        .map_err(|e| e.to_string())?;
+    let checkpoint = library_write_limit(state, library)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((upload, checkpoint))
+}
+
+/// Saves `blob` as `doc`'s next revision through the [`ExternalCheckpointer`], from the
+/// revision the records hold now, as `by`. For tests.
+///
+/// # Errors
+/// The checkpointer's refusal, as text.
+#[doc(hidden)]
+pub async fn checkpoint_for_tests(
+    state: &AppState,
+    doc: DocId,
+    blob: BlobRef,
+    by: UserId,
+) -> Result<(), String> {
+    let checkpointer =
+        ExternalCheckpointer::new(state.clone(), Arc::clone(&state.shared.checkpointer));
+    let now = Now::read(state.db(), NodeId(doc.0))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let base = now.revision().map_err(|e| format!("{e:?}"))?;
+    tokio::task::spawn_blocking(move || {
+        let author = revisions::Author {
+            id: by.0.to_string(),
+            name: "Test".to_owned(),
+        };
+        let fields = Map::new();
+        checkpointer
+            .write(&Checkpoint {
+                doc,
+                file_name: "test.txt",
+                blob,
+                base: base.as_ref(),
+                authors: std::slice::from_ref(&author),
+                fields: &fields,
+            })
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Stages `s`: the content is pinned in the external-content cache and a pending row names it,
@@ -426,6 +505,14 @@ pub(crate) async fn stage(state: &AppState, s: &StageRequest<'_>) -> Result<Stri
             .map_err(|e| failed(&e))?
     {
         return Err(StageError::TooLarge);
+    }
+    // GitHub track: every save of a file stored with Git LFS is refused, whatever made it (an
+    // editor's checkpoint, History's restore, an upload), not only a change to a new path.
+    if crate::github_queue::refuses_save(state, s.library, s.node, s.path)
+        .await
+        .map_err(|e| failed(&e))?
+    {
+        return Err(StageError::LfsPath);
     }
     let now = OffsetDateTime::now_utc();
     db.pin_cached(&s.blob, now).await.map_err(|e| failed(&e))?;
@@ -533,6 +620,7 @@ pub(crate) async fn create_staged(
         return Err(match e {
             StageError::Blocked => ApiError::SourceWriteBlocked,
             StageError::TooLarge => ApiError::TooLarge,
+            StageError::LfsPath => ApiError::GithubLfsPath,
             StageError::Failed => ApiError::Unavailable,
         });
     }
@@ -592,7 +680,7 @@ pub(crate) async fn staged_path(
 /// save while the library is read-only.
 ///
 /// A read-only SharePoint library answers [`SavesTo::SharePointReadOnly`], which saves through the
-/// [`ExternalCheckpointer`] as [`SavesTo::SharePoint`] does, as a read-only S3 one answers
+/// [`ExternalCheckpointer`] as [`SavesTo::Queued`] does, as a read-only S3 one answers
 /// [`SavesTo::Bucket`]: a file session opened while the library is read-only stays open when it
 /// is switched to read and write, and its seat may then edit; had it been opened on Git, its
 /// saves would go to Git and never reach the queue. Only a read-and-write library's files may
@@ -616,9 +704,16 @@ pub(crate) async fn saves_to(state: &AppState, doc: DocId) -> Result<SavesTo, Ap
     };
     Ok(match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _)) if config.kind == SourceKind::S3 => SavesTo::Bucket,
+        // A read-and-write file-share or GitHub library of a built kind saves to its queue.
+        Some((config, _))
+            if config.mode == SourceMode::ReadWrite
+                && QueueKind::of(config.kind).is_some_and(|kind| kind.built()) =>
+        {
+            QueueKind::of(config.kind).map_or(SavesTo::Git, SavesTo::Queued)
+        }
         Some((config, _)) if config.kind == SourceKind::SharePoint => {
             if config.mode == SourceMode::ReadWrite {
-                SavesTo::SharePoint
+                SavesTo::Queued(crate::write_queue::QueueKind::SharePoint)
             } else {
                 SavesTo::SharePointReadOnly
             }
@@ -743,8 +838,9 @@ impl Checkpointer for ExternalCheckpointer {
             let by = by.ok_or(CheckpointError::InvalidAuthor)?;
             let writable = matches!(
                 db.source_of(library).await.map_err(failure)?,
-                Some((config, _)) if matches!(config.kind, SourceKind::S3 | SourceKind::SharePoint)
-                    && config.mode == SourceMode::ReadWrite
+                Some((config, _)) if config.mode == SourceMode::ReadWrite
+                    && (config.kind == SourceKind::S3
+                        || QueueKind::of(config.kind).is_some_and(QueueKind::built))
             );
             if !writable {
                 return Err(failure("the library does not take changes"));
@@ -766,6 +862,7 @@ impl Checkpointer for ExternalCheckpointer {
             let revision = stage(&state, &request).await.map_err(|e| match e {
                 StageError::Blocked => failure("the library's writes are blocked"),
                 StageError::TooLarge => failure("the file is too large for the storage"),
+                StageError::LfsPath => failure("the file is stored with Git LFS"),
                 StageError::Failed => failure("the change could not be staged"),
             })?;
             RevisionId::from_str(&revision)
@@ -968,7 +1065,7 @@ impl Drop for Writer {
 }
 
 /// Starts the write worker: [`write_due`] (S3) then
-/// [`crate::sharepoint_queue::send_due`] (SharePoint) at once, then whenever it is woken and
+/// [`crate::write_queue::send_due`] (every queued store) at once, then whenever it is woken and
 /// every five seconds. Pending writes and queue entries left by an earlier process are picked up
 /// so. One worker sends both, one entry at a time.
 pub(crate) fn start_writer(state: AppState) -> Writer {
@@ -976,7 +1073,7 @@ pub(crate) fn start_writer(state: AppState) -> Writer {
         loop {
             if !state.writes().paused() {
                 write_due(&state, OffsetDateTime::now_utc()).await;
-                crate::sharepoint_queue::send_due(&state, OffsetDateTime::now_utc()).await;
+                crate::write_queue::send_due(&state, OffsetDateTime::now_utc()).await;
             }
             tokio::select! {
                 () = state.writes().wake.notified() => {}
@@ -2224,10 +2321,10 @@ async fn bucket_item(
         Place::External(Store::S3(target)) => target.library,
         // A SharePoint library's structure changes go through its queue (Task 8), never
         // through the bucket's steps. The library itself is refused as S3's is.
-        Place::External(Store::SharePoint(target)) if target.library == node => {
+        Place::External(Store::Queued(target)) if target.library == node => {
             return Err(ApiError::SourceReadOnly);
         }
-        Place::External(Store::SharePoint(_)) | Place::Ordinary => {
+        Place::External(Store::Queued(_)) | Place::Ordinary => {
             return Err(ApiError::SourceActionUnavailable);
         }
     };
@@ -2887,9 +2984,8 @@ struct AcrossPlan {
     bytes: u64,
 }
 
-/// Where `node` of a connected library is read from for a copy out of it: `409
-/// source_copy_unavailable` for a file share, whose files are not copied yet (they have no
-/// stored revision to copy from).
+/// Where `node` of a connected library is read from for a copy out of it. A file share's files
+/// are read as SharePoint's are (held bytes, else read through the external-content cache).
 async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let Some(library) = db.source_library_of(node).await.map_err(unavailable)? else {
@@ -2897,9 +2993,8 @@ async fn across_from(db: &Db, node: NodeId) -> Result<AcrossFrom, ApiError> {
     };
     match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _)) if config.kind == SourceKind::S3 => Ok(AcrossFrom::Bucket(library)),
-        Some((config, _)) if config.kind == SourceKind::SharePoint => Ok(AcrossFrom::SharePoint),
-        Some((config, _)) if config.kind == SourceKind::Share => {
-            Err(ApiError::SourceCopyUnavailable)
+        Some((config, _)) if matches!(config.kind, SourceKind::SharePoint | SourceKind::Share) => {
+            Ok(AcrossFrom::SharePoint)
         }
         _ => Ok(AcrossFrom::Tree),
     }
@@ -3040,7 +3135,7 @@ async fn ordinary_copy_name(
 /// that is judged before a byte is read or anything is made:
 ///
 /// - where it comes from: `404` for someone who cannot see it, `view` on it, a file or folder,
-///   `409 source_copy_unavailable` out of a file share; out of a bucket `409
+///   out of a bucket `409
 ///   source_item_saving` while it or anything inside has a change not yet written and `409
 ///   source_unavailable {reason: archived}` for anything in archive storage;
 /// - where it goes: what [`writable_place`] says of `parent` (`409 source_read_only`, `409
@@ -3074,7 +3169,7 @@ async fn across_allowed(
         Place::External(Store::S3(target)) => Some(target.library),
         Place::Ordinary => None,
         // A copy into a SharePoint library is queued there (Task 8), never made here.
-        Place::External(Store::SharePoint(_)) => return Err(ApiError::SourceActionUnavailable),
+        Place::External(Store::Queued(_)) => return Err(ApiError::SourceActionUnavailable),
     };
     if let (AcrossFrom::Bucket(a), Some(b)) = (from, bucket)
         && a == b
@@ -3536,9 +3631,9 @@ pub(crate) async fn copy_across(
 /// [`tree::take_back_made`], as the server (no permission of `actor` is needed; the copy needed
 /// only `add`), which purges its waiting saves and tracking rows with it. Besides:
 ///
-/// - in a read-and-write SharePoint library (under its source lock), the queued creates of the
-///   folders that go are withdrawn first. A create the queue worker already sent changed the
-///   item's SharePoint id, so that item stays;
+/// - in a read-and-write queued library (SharePoint, file share, GitHub; under its source
+///   lock), the queued creates of the folders that go are withdrawn first. A create the queue
+///   worker already sent changed the item's store id, so that item stays;
 /// - in a read-and-write S3 library (under its source lock), the marker of each folder that went
 ///   is deleted from the bucket. A marker that was already in the bucket before the copy
 ///   (accepted, not written) is deleted too: it held no bytes, and a listing shows the folder
@@ -3564,7 +3659,7 @@ pub(crate) async fn undo_copy(state: &AppState, actor: &User, made: &Made) -> us
         }
     };
     let lock = match store {
-        Some((library, SourceKind::S3 | SourceKind::SharePoint)) => {
+        Some((library, kind)) if kind == SourceKind::S3 || QueueKind::of(kind).is_some() => {
             match lock_source(db, library).await {
                 Ok(lock) => Some(lock),
                 Err(e) => {
@@ -3612,30 +3707,32 @@ pub(crate) async fn undo_copy(state: &AppState, actor: &User, made: &Made) -> us
     // A bucket folder's marker, read before its tracking row is purged.
     let mut markers = Vec::new();
     match store {
-        Some((library, SourceKind::SharePoint)) => match db.sharepoint_queue(library).await {
-            Ok(queue) => {
-                let creates: Vec<i64> = queue
-                    .iter()
-                    .filter(|entry| {
-                        going.contains(&entry.node)
-                            && matches!(
-                                entry.what,
-                                records::Queued::Op {
-                                    kind: records::OpKind::Folder,
-                                    ..
-                                }
-                            )
-                    })
-                    .map(|entry| entry.seq)
-                    .collect();
-                if let Err(e) = db.drop_entries(&creates).await {
-                    eprintln!(
-                        "sharecraft-server: the creates of a copy taken back stay queued: {e}"
-                    );
+        Some((library, kind)) if QueueKind::of(kind).is_some() => {
+            match db.write_queue(library).await {
+                Ok(queue) => {
+                    let creates: Vec<i64> = queue
+                        .iter()
+                        .filter(|entry| {
+                            going.contains(&entry.node)
+                                && matches!(
+                                    entry.what,
+                                    records::Queued::Op {
+                                        kind: records::OpKind::Folder,
+                                        ..
+                                    }
+                                )
+                        })
+                        .map(|entry| entry.seq)
+                        .collect();
+                    if let Err(e) = db.drop_entries(&creates).await {
+                        eprintln!(
+                            "sharecraft-server: the creates of a copy taken back stay queued: {e}"
+                        );
+                    }
                 }
+                Err(e) => eprintln!("sharecraft-server: a copy's queue was not read: {e}"),
             }
-            Err(e) => eprintln!("sharecraft-server: a copy's queue was not read: {e}"),
-        },
+        }
         Some((_, SourceKind::S3)) => {
             for (mark, _) in &now {
                 if !going.contains(&mark.node) || mark.kind != NodeKind::Folder {
@@ -3961,7 +4058,7 @@ async fn restore_allowed(
     let target = match writable_place(db, actor.id, entry).await? {
         Place::External(Store::S3(target)) => target,
         // Nothing of a SharePoint library is held in a bucket's holding folder.
-        Place::External(Store::SharePoint(_)) | Place::Ordinary => {
+        Place::External(Store::Queued(_)) | Place::Ordinary => {
             return Err(ApiError::SourceActionUnavailable);
         }
     };
@@ -4211,13 +4308,18 @@ pub(crate) async fn release_held(
     let Some(held) = db.held(entry).await.map_err(unavailable)? else {
         return Ok(true);
     };
-    let writable = db
-        .source_of(held.library)
-        .await
-        .map_err(unavailable)?
-        .is_some_and(|(config, _)| {
-            config.kind == SourceKind::S3 && config.mode == SourceMode::ReadWrite
-        });
+    let source = db.source_of(held.library).await.map_err(unavailable)?;
+    // A file share's holding folder is emptied through its queue (D162).
+    if source
+        .as_ref()
+        .is_some_and(|(config, _)| config.kind == SourceKind::Share)
+    {
+        crate::share_queue::purged(state, held.library, entry).await;
+        return Ok(true);
+    }
+    let writable = source.is_some_and(|(config, _)| {
+        config.kind == SourceKind::S3 && config.mode == SourceMode::ReadWrite
+    });
     // A library whose writes are blocked is not written either: the purge goes ahead as in a
     // read-only one.
     let blocked = matches!(
@@ -4403,15 +4505,16 @@ async fn own_write(
     Ok(row)
 }
 
-/// Whether `library` is connected to a SharePoint library: its changes are queue entries, retried
-/// and discarded by [`crate::sharepoint_queue`].
-async fn is_sharepoint(state: &AppState, library: NodeId) -> Result<bool, ApiError> {
+/// Whether `library` is connected to a store whose changes wait in the shared queue
+/// (SharePoint, file share, GitHub): its changes are queue entries, retried and discarded by
+/// [`crate::sharepoint_queue`].
+async fn is_queued(state: &AppState, library: NodeId) -> Result<bool, ApiError> {
     Ok(state
         .db()
         .source_of(library)
         .await
         .map_err(|e| ApiError::unavailable(&e))?
-        .is_some_and(|(config, _)| config.kind == SourceKind::SharePoint))
+        .is_some_and(|(config, _)| QueueKind::of(config.kind).is_some()))
 }
 
 /// Retry: makes the pending write of `node` due now and wakes the writer, for its author or an
@@ -4423,7 +4526,7 @@ pub(crate) async fn retry(
     library: NodeId,
     node: NodeId,
 ) -> Result<(), ApiError> {
-    if is_sharepoint(state, library).await? {
+    if is_queued(state, library).await? {
         return crate::sharepoint_queue::retry(state, actor, library, node).await;
     }
     own_write(state, actor, library, node).await?;
@@ -4463,7 +4566,7 @@ pub(crate) async fn discard_write(
     node: NodeId,
     confirmed: Option<u64>,
 ) -> Result<(), ApiError> {
-    if is_sharepoint(state, library).await? {
+    if is_queued(state, library).await? {
         return crate::sharepoint_queue::discard(state, actor, library, node, confirmed)
             .await
             .map(|_| ());
