@@ -843,9 +843,22 @@ $('source-disconnect').addEventListener('click', async () => {
     sharePoint ? 'Disconnect SharePoint library' : share ? 'Disconnect file share' : s3 ? 'Disconnect storage' : 'Disconnect repository',
   );
   if (!sure) return $('source-disconnect').focus();
-  const result = await api('DELETE', `/libraries/${seg(libraryId)}/source`);
+  const disconnect = () => api('DELETE', `/libraries/${seg(libraryId)}/source`);
+  let result = await disconnect();
+  // A read-and-write GitHub library answers in GitHub's own words. With changes still waiting,
+  // it offers to discard them (made read-only first, kept in History) and disconnect.
+  const refusal = result.ok ? null : queueTexts(queuedKind(source))?.disconnectRefusal?.(result.error, result.data);
+  if (refusal?.discard && (await confirmDialog(refusal.discard, 'Discard and disconnect'))) {
+    const readOnly = await api('PATCH', `/libraries/${seg(libraryId)}/source`, {
+      mode: 'read_only',
+      discard_waiting: true,
+    });
+    result = readOnly.ok ? await disconnect() : readOnly;
+  }
   if (!result.ok) {
-    showMessage($('disconnect-error'), messageFor(result.error));
+    const words =
+      queueTexts(queuedKind(source))?.disconnectRefusal?.(result.error, result.data)?.text ?? messageFor(result.error);
+    showMessage($('disconnect-error'), words);
     $('disconnect-error').focus();
     return;
   }

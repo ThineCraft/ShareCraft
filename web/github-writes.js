@@ -182,6 +182,23 @@ export function refusalText(error, data) {
   return REFUSALS[error] ?? 'The library could not be switched. Try again.';
 }
 
+/**
+ * What a refused disconnect of a GitHub library shows: `{ text, discard }`. `text` is the
+ * server's own sentence where it gives one (else GitHub's words for the code); `discard` is, when
+ * changes still wait to go to GitHub, the question offering to discard them (made read-only
+ * first, kept in each file's History) and disconnect, and null otherwise.
+ */
+export function disconnectRefusal(error, data) {
+  const text = refusalText(error, data);
+  if (error !== 'source_writes_pending') return { text, discard: null };
+  const waiting = Number(data?.count);
+  const n = Number.isFinite(waiting) && waiting > 0 ? waiting : 1;
+  return {
+    text,
+    discard: `${count(n, 'change is', 'changes are')} still waiting to go to GitHub. Discard ${n === 1 ? 'it' : 'them'} and disconnect? ${n === 1 ? 'It is' : 'They are'} kept in each file's History.`,
+  };
+}
+
 /** The sentence shown once a switch is done. */
 export function doneText(to, data) {
   if (to === 'read_only') return 'This library is now read-only. Its files show what the branch has.';

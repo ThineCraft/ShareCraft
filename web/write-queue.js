@@ -97,6 +97,8 @@ export function queueTexts(kind) {
     fileNote: (external) => (typeof module.fileNote === 'function' ? module.fileNote(external) : null),
     modePanel: (source, isAdmin, extra) => module.modePanel(source, isAdmin, extra),
     modeDone: (to, data) => (typeof module.doneText === 'function' ? module.doneText(to, data) : null),
+    disconnectRefusal: (error, data) =>
+      typeof module.disconnectRefusal === 'function' ? module.disconnectRefusal(error, data) : null,
     copyOut: module.COPY_OUT,
   };
 }

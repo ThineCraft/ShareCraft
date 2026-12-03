@@ -8,6 +8,7 @@ import {
   LFS_NOTE,
   STORE_NAME,
   commitLink,
+  disconnectRefusal,
   fileHistoryLink,
   doneText,
   fileNote,
@@ -253,4 +254,15 @@ test('nothing is told by colour alone: every summary has words and a tone name',
     const s = summary(source, '', Date.now());
     assert.ok(s.headline.length > 0 && typeof s.tone === 'string');
   }
+});
+
+test('a refused disconnect says it in GitHub words and offers to discard waiting changes', () => {
+  const waiting = disconnectRefusal('source_writes_pending', { message: 'Changes are still waiting to go to GitHub.', count: 3 });
+  assert.equal(waiting.text, 'Changes are still waiting to go to GitHub.');
+  assert.match(waiting.discard, /^3 changes are still waiting to go to GitHub\. Discard them and disconnect\?/);
+  assert.match(disconnectRefusal('source_writes_pending', {}).discard, /^1 change is .* Discard it and disconnect\? It is kept/);
+  const open = disconnectRefusal('sharepoint_room_open', {});
+  assert.match(open.text, /editing a file of this library live/);
+  assert.equal(open.discard, null);
+  assert.equal(disconnectRefusal('source_busy', { message: 'An update is running.' }).text, 'An update is running.');
 });
