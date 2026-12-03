@@ -72,7 +72,7 @@ export function sharePointAwayWords() {
 
 /**
  * The texts of a queue kind: `{ storeName, awayWords, summary(source, age, now), fileNote(external),
- * modePanel(source, isAdmin), copyOut }`. `summary` and `modePanel` answer null where the page keeps
+ * modePanel(source, isAdmin, { act, ask, note }), copyOut }`. `summary` and `modePanel` answer null where the page keeps
  * what it shows today. Null for a kind that does not queue.
  */
 export function queueTexts(kind) {
@@ -92,8 +92,9 @@ export function queueTexts(kind) {
     storeName: module.STORE_NAME,
     awayWords: module.AWAY_WORDS,
     summary: (source, age, now) => module.summary(source, age, now),
-    fileNote: () => null,
-    modePanel: (source, isAdmin) => module.modePanel(source, isAdmin),
+    fileNote: (external) => (typeof module.fileNote === 'function' ? module.fileNote(external) : null),
+    modePanel: (source, isAdmin, options) => module.modePanel(source, isAdmin, options),
+    modeDone: (to, data) => (typeof module.doneText === 'function' ? module.doneText(to, data) : null),
     copyOut: module.COPY_OUT,
   };
 }

@@ -9,8 +9,11 @@ import {
   STORE_NAME,
   commitLink,
   fileHistoryLink,
+  doneText,
   fileNote,
   modePanel,
+  modeWords,
+  refusalText,
   summary,
 } from './github-writes.js';
 
@@ -68,28 +71,166 @@ test('the last change sent links to its commit, https only', () => {
 });
 
 test('the classic token note shows only for classic', () => {
-  assert.equal(modePanel({ ...base, token_kind: 'classic' }, true).classicNote, CLASSIC_NOTE);
-  assert.equal(modePanel({ ...base, token_kind: 'fine_grained' }, true).classicNote, null);
+  assert.equal(modeWords({ ...base, token_kind: 'classic' }, true).classicNote, CLASSIC_NOTE);
+  assert.equal(modeWords({ ...base, token_kind: 'fine_grained' }, true).classicNote, null);
 });
 
 test('the switch lists the five checks and what failed', () => {
-  const panel = modePanel(
+  const words = modeWords(
     { ...base, mode: 'read_only', check_failed: { check: 'write', message: 'The token may read this repository but not write to it. Give it Contents: read and write.' } },
     true,
   );
-  assert.equal(panel.checks.length, 5);
-  assert.deepEqual(panel.checks.map((c) => c.failed), [false, false, true, false, false]);
-  assert.match(panel.failure, /Contents: read and write/);
-  assert.equal(panel.action, 'Make read and write');
-  assert.equal(modePanel({ ...base, mode: 'read_only' }, false).action, null);
+  assert.equal(words.checks.length, 5);
+  assert.deepEqual(words.checks.map((c) => c.failed), [false, false, true, false, false]);
+  assert.match(words.failure, /Contents: read and write/);
+  assert.equal(words.action, 'Make read and write');
+  assert.equal(words.to, 'read_write');
+  assert.equal(modeWords({ ...base, mode: 'read_only' }, false).action, null);
 });
 
 test('owners are asked before waiting changes are discarded', () => {
-  const panel = modePanel({ ...base, writes: { saving: 3 } }, false);
-  assert.equal(panel.action, 'Make read-only');
-  assert.match(panel.discardQuestion, /^3 changes are still waiting to go to GitHub/);
+  const words = modeWords({ ...base, writes: { saving: 3 } }, false);
+  assert.equal(words.action, 'Make read-only');
+  assert.equal(words.to, 'read_only');
+  assert.match(words.discardQuestion, /^3 changes are still waiting to go to GitHub/);
 });
 
+test('a read-and-write library with nothing sent yet says so, not that it is read-only', () => {
+  const s = summary({ ...base, state: 'ok' }, '', Date.now());
+  assert.match(s.headline, /Nothing sent to GitHub yet/);
+  assert.doesNotMatch(`${s.headline} ${s.detail}`, /read-only|read only/i);
+  assert.equal(summary({ ...base, state: 'syncing' }, '', Date.now()), null, 'the page says it is updating');
+  assert.match(modeWords(base, true).detail, /Nothing has been sent to GitHub yet/);
+});
+
+test('refusals use the server sentence, else their own', () => {
+  assert.equal(refusalText('github_branch_protected', { message: 'The branch requires pull requests, so ShareCraft can only read it.' }), 'The branch requires pull requests, so ShareCraft can only read it.');
+  assert.match(refusalText('sharepoint_unsaved_edits', {}), /live edits/);
+  assert.match(refusalText('busy', null), /Try again/);
+  assert.match(refusalText('something_new', null), /could not be switched/);
+  assert.match(doneText('read_write', { write_check: { lfs_paths: 2 } }), /2 files are stored with Git LFS/);
+  assert.match(doneText('read_only', {}), /now read-only/);
+});
+
+/** A small document for the panel: elements with children, text, attributes and click listeners. */
+function fakeDocument() {
+  const make = (tag) => ({
+    tag,
+    attributes: {},
+    children: [],
+    listeners: {},
+    hidden: false,
+    disabled: false,
+    className: '',
+    textContent: '',
+    setAttribute(name, value) {
+      this.attributes[name] = String(value);
+    },
+    removeAttribute(name) {
+      delete this.attributes[name];
+    },
+    append(...nodes) {
+      this.children.push(...nodes);
+    },
+    addEventListener(type, listener) {
+      this.listeners[type] = listener;
+    },
+    focus() {},
+  });
+  globalThis.document = {
+    createElement: make,
+    createTextNode: (text) => ({ tag: '#text', textContent: text, children: [] }),
+  };
+}
+
+function all(node, test) {
+  const found = test(node) ? [node] : [];
+  for (const child of node.children ?? []) found.push(...all(child, test));
+  return found;
+}
+
+function text(node) {
+  return node.children?.length ? node.children.map(text).join('') : node.textContent ?? '';
+}
+
+async function withDocument(run) {
+  fakeDocument();
+  try {
+    await run();
+  } finally {
+    delete globalThis.document;
+  }
+}
+
+test('the panel is a node, never [object Object]', () =>
+  withDocument(() => {
+    const panel = modePanel({ ...base, mode: 'read_only', token_kind: 'classic' }, true, { act: async () => ({ ok: true }) });
+    assert.equal(panel.tag, 'section');
+    assert.doesNotMatch(text(panel), /\[object Object\]/);
+    assert.match(text(panel), /Read-only/);
+    assert.equal(all(panel, (n) => n.tag === 'li').length, 5);
+    assert.match(text(panel), /classic token/);
+    const [button] = all(panel, (n) => n.tag === 'button');
+    assert.equal(button.textContent, 'Make read and write');
+    assert.equal(modePanel({ kind: 'share' }, true, {}), null);
+  }));
+
+test('the panel switches to read and write, and shows a refusal in its own words', () =>
+  withDocument(async () => {
+    const asked = [];
+    const act = async (body) => {
+      asked.push(body);
+      return { ok: false, error: 'github_branch_protected', data: { message: 'The branch requires pull requests, so ShareCraft can only read it.' } };
+    };
+    const panel = modePanel({ ...base, mode: 'read_only' }, true, { act });
+    const [button] = all(panel, (n) => n.tag === 'button');
+    await button.listeners.click();
+    assert.deepEqual(asked, [{ mode: 'read_write' }]);
+    const [alert] = all(panel, (n) => n.attributes?.role === 'alert');
+    assert.equal(alert.hidden, false);
+    assert.equal(alert.textContent, 'The branch requires pull requests, so ShareCraft can only read it.');
+    assert.equal(button.disabled, false);
+  }));
+
+test('the panel switches back to read-only, asking before waiting changes are discarded', () =>
+  withDocument(async () => {
+    const asked = [];
+    const questions = [];
+    const act = async (body) => {
+      asked.push(body);
+      return { ok: true, data: {} };
+    };
+    // Declined: nothing is sent.
+    let panel = modePanel({ ...base, writes: { saving: 2 } }, false, { act, ask: (q) => (questions.push(q), false) });
+    await all(panel, (n) => n.tag === 'button')[0].listeners.click();
+    assert.deepEqual(asked, []);
+    assert.match(questions[0], /^2 changes are still waiting/);
+    // Accepted: sent with the discard.
+    panel = modePanel({ ...base, writes: { saving: 2 } }, false, { act, ask: () => true });
+    await all(panel, (n) => n.tag === 'button')[0].listeners.click();
+    assert.deepEqual(asked, [{ mode: 'read_only', discard_waiting: true }]);
+  }));
+
+test('changes that arrived meanwhile are asked about again with their count', () =>
+  withDocument(async () => {
+    const asked = [];
+    const questions = [];
+    const act = async (body) => {
+      asked.push(body);
+      return body.discard_waiting ? { ok: true, data: {} } : { ok: false, error: 'source_writes_pending', data: { count: 4 } };
+    };
+    const panel = modePanel(base, false, { act, ask: (q) => (questions.push(q), true) });
+    await all(panel, (n) => n.tag === 'button')[0].listeners.click();
+    assert.deepEqual(asked, [{ mode: 'read_only' }, { mode: 'read_only', discard_waiting: true }]);
+    assert.match(questions[0], /^4 changes are still waiting/);
+  }));
+
+test('a note of the last switch shows in the panel', () =>
+  withDocument(() => {
+    const panel = modePanel(base, true, { act: async () => ({ ok: true }), note: 'This library is now read and write.' });
+    const [status] = all(panel, (n) => n.attributes?.role === 'status');
+    assert.equal(status.textContent, 'This library is now read and write.');
+  }));
 test('file marks', () => {
   assert.equal(fileNote({ kind: 'file', lfs: true }), LFS_NOTE);
   assert.equal(fileNote({ kind: 'folder', on_branch: false }), EMPTY_FOLDER_NOTE);

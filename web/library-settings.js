@@ -346,10 +346,22 @@ function showSource() {
  * The read-and-write panel a file share or GitHub library's own module offers (modePanel, a node
  * or null); hidden when it offers none. SharePoint keeps its own section.
  */
-function showQueueModePanel() {
+function showQueueModePanel(note = null) {
   const box = $('queue-mode-panel');
   const kind = queuedKind(source);
-  const panel = kind === 'share' || kind === 'github' ? queueTexts(kind).modePanel(source, me?.is_admin === true) : null;
+  // A switch PATCHes the mode; once it is done the page shows the new answer, with what it did.
+  const act = async (body) => {
+    const result = await api('PATCH', `/libraries/${seg(libraryId)}/source`, body);
+    if (result.ok) {
+      source = result.data;
+      showSource();
+      showQueueModePanel(queueTexts(kind).modeDone?.(body.mode, result.data) ?? null);
+      $('queue-mode-panel').querySelector('button, [role="status"]')?.focus?.();
+    }
+    return result;
+  };
+  const panel =
+    kind === 'share' || kind === 'github' ? queueTexts(kind).modePanel(source, me?.is_admin === true, { act, note }) : null;
   box.replaceChildren(...(panel ? [panel] : []));
   box.hidden = !panel;
 }
