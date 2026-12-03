@@ -327,6 +327,11 @@ async fn answer_of(
         return sharepoint_out(state, &config, &status, reveal_path).await;
     }
     let mut answer = source_out(origin, &config, &status, reveal_path);
+    if config.kind == SourceKind::Github
+        && let Some(object) = answer.as_object_mut()
+    {
+        github_status(state, &config, object, reveal_path).await?;
+    }
     if config.kind == SourceKind::Share
         && status.state == records::SourceState::Syncing
         && let Some(files) = state.shares().listing_progress(library)
@@ -383,6 +388,63 @@ async fn change_share_mode(
         }
     })
     .await
+}
+
+/// A GitHub library's write-back part of its status answer (D187): `mode`, the queue's keys
+/// (see [`crate::source_switch::queue_status`]; `write_error` names the rule while away as
+/// protected), `token_kind` (`classic` or `fine_grained`, from the token's prefix, never the
+/// token; only for those who manage the library, `manager`, and read from the secret store once
+/// per stored token) and `last_sent {commit, at, url}`, the last commit ShareCraft made (`url`
+/// only for github.com, an https address).
+async fn github_status(
+    state: &AppState,
+    config: &SourceConfig,
+    out: &mut serde_json::Map<String, Value>,
+    manager: bool,
+) -> Result<(), ApiError> {
+    let db = state.db();
+    let library = config.library;
+    out.insert("mode".into(), json!(config.mode.as_str()));
+    let mut queue = crate::source_switch::queue_status(db, library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let away = db
+        .away(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    if away.is_some_and(|a| a.reason == records::AwayReason::Protected) {
+        let rule = db
+            .github_rule(library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        queue.insert("write_error".into(), json!(rule));
+    }
+    out.extend(queue);
+    let kind = match config.token {
+        Some(id) if manager => crate::github_switch::stored_token_kind(state, config, id.0).await,
+        _ => None,
+    };
+    out.insert("token_kind".into(), json!(kind));
+    let last = db
+        .last_github_commit(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let on_github = state.config().github_api == crate::config::DEFAULT_GITHUB_API;
+    out.insert(
+        "last_sent".into(),
+        match last {
+            Some(last) => json!({
+                "commit": last.commit.get(..7).unwrap_or(&last.commit),
+                "at": rfc3339(Some(last.made_at)),
+                "url": on_github.then(|| format!(
+                    "https://github.com/{}/{}/commit/{}",
+                    config.owner, config.repo, last.commit
+                )),
+            }),
+            None => Value::Null,
+        },
+    );
+    Ok(())
 }
 
 /// Records `kind` about `library`, done by `actor`.
@@ -1658,6 +1720,74 @@ pub(crate) struct ChangeBody {
     /// SharePoint, administrators only: show the items that have SharePoint permissions of
     /// their own.
     show_restricted: Option<bool>,
+    /// GitHub, switching back to read-only: discard the changes still waiting (kept in History).
+    discard_waiting: Option<bool>,
+}
+
+/// `PATCH /api/libraries/{id}/source {mode}` for a GitHub library (D171, D186): `read_write` is
+/// for administrators only (`403 read_write_admin_only`, before GitHub is asked), after the
+/// checks of [`crate::github_switch::checks`], each a plain refusal that changes nothing (`422
+/// github_write_check_failed`, `409 github_branch_protected`); the answer then says
+/// `write_check {lfs_paths, classic_token}`. `read_only` is for owners. `mode` goes alone: with
+/// any other field it is `422 invalid_request`.
+async fn change_github_mode(
+    state: AppState,
+    actor: User,
+    library: NodeId,
+    origin: &str,
+    body: ChangeBody,
+    config: &SourceConfig,
+) -> Result<Json<Value>, ApiError> {
+    if body.branch.is_some()
+        || body.folder.is_some()
+        || body.token.is_some()
+        || body.clear_token.is_some()
+        || body.poll_seconds.is_some()
+        || body.access_key_id.is_some()
+        || body.secret_access_key.is_some()
+        || body.budget.is_some()
+    {
+        return Err(ApiError::InvalidRequest);
+    }
+    let mode = match body.mode.as_deref() {
+        Some("read_only") => SourceMode::ReadOnly,
+        Some("read_write") => SourceMode::ReadWrite,
+        _ => return Err(ApiError::InvalidRequest),
+    };
+    // Before GitHub is asked anything.
+    if mode == SourceMode::ReadWrite && !actor.is_admin {
+        return Err(ApiError::ReadWriteAdminOnly);
+    }
+    let admin = actor.is_admin;
+    let mut checked = None;
+    if mode != config.mode {
+        let (state, actor) = (state.clone(), actor.clone());
+        match mode {
+            SourceMode::ReadWrite => {
+                checked = Some(
+                    to_completion(async move {
+                        crate::github_switch::to_read_write(&state, &actor, library).await
+                    })
+                    .await?,
+                );
+            }
+            SourceMode::ReadOnly => {
+                let discard = body.discard_waiting.unwrap_or(false);
+                to_completion(async move {
+                    crate::github_switch::to_read_only(&state, &actor, library, discard).await
+                })
+                .await?;
+            }
+        }
+    }
+    let mut answer = answer_of(&state, origin, library, true, admin).await?;
+    if let (Some(done), Value::Object(map)) = (checked, &mut answer) {
+        map.insert(
+            "write_check".to_owned(),
+            json!({ "lfs_paths": done.lfs_paths, "classic_token": done.classic_token }),
+        );
+    }
+    Ok(Json(answer))
 }
 
 /// `PATCH /api/libraries/{id}/source {branch?, folder?, poll_seconds?, token?,
@@ -1694,6 +1824,10 @@ pub(crate) async fn change(
     if config.kind == SourceKind::SharePoint {
         let origin = origin(&state, &headers)?;
         return change_sharepoint(state, actor, library, &origin, body, &config).await;
+    }
+    if config.kind == SourceKind::Github && body.mode.is_some() {
+        let origin = origin(&state, &headers)?;
+        return change_github_mode(state, actor, library, &origin, body, &config).await;
     }
     let mut body = body;
     // A share library's mode switches only once every other field is known good (O8).
@@ -1737,6 +1871,15 @@ pub(crate) async fn change(
 
     let branch = body.branch.filter(|b| *b != config.branch);
     let folder = body.folder.filter(|f| *f != config.folder);
+    // GitHub track: a read-and-write library commits to its branch; a new branch or folder is
+    // taken only while it is read-only, so switching back runs D171's checks on it (a protected
+    // branch never receives a commit).
+    if config.kind == SourceKind::Github
+        && config.mode == records::SourceMode::ReadWrite
+        && (branch.is_some() || folder.is_some())
+    {
+        return Err(ApiError::GithubReadWrite);
+    }
     let poll_seconds = body.poll_seconds.filter(|s| *s != config.poll_seconds);
     // Clearing a token that is not there changes nothing.
     let clear = clear && config.token.is_some();
@@ -1952,6 +2095,21 @@ pub(crate) async fn sync_now(
             .map_err(|e| ApiError::unavailable(&e))?;
         state.writes().wake();
     }
+    // GitHub track: "Update now" sends a read-and-write library's waiting changes at once,
+    // without waiting for the quiet time; an away library is tried at once, though never
+    // before GitHub's own retry time.
+    if config.kind == SourceKind::Github && config.mode == records::SourceMode::ReadWrite {
+        crate::github_queue::update_now(library);
+        let every = time::Duration::seconds(
+            i64::try_from(source_write::REPROBE_EVERY.as_secs()).unwrap_or(300),
+        );
+        state
+            .db()
+            .note_away_checked(library, time::OffsetDateTime::now_utc() - every)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        state.writes().wake();
+    }
     if matches!(
         status.state,
         records::SourceState::NotConnected | records::SourceState::Failed
@@ -2078,6 +2236,20 @@ pub(crate) async fn disconnect(
     let actor = signed.session.user;
     require_manager(state.db(), actor.id, library).await?;
     let (config, _) = source_of(&state, library).await?;
+    // GitHub track: a read-and-write GitHub library asks as its switch back does, with the count.
+    if config.kind == SourceKind::Github && config.mode == records::SourceMode::ReadWrite {
+        let waiting = state
+            .db()
+            .write_queue(library)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .len();
+        if waiting > 0 {
+            return Err(ApiError::GithubWritesWaiting(
+                u64::try_from(waiting).unwrap_or(u64::MAX),
+            ));
+        }
+    }
     // Changes accepted for the store and not yet written are not dropped by a disconnect.
     writes_settled(&state, library).await?;
     // A file share and a bucket are listed in long passes that a disconnect stops: their

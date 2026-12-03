@@ -1,6 +1,8 @@
 //! Reading a GitHub repository through GitHub's REST API: the repository's details, a branch's
 //! head (by a conditional request, which an unchanged branch answers with `304` at no cost to
-//! the rate limit), its tree, single blobs and whole tarballs.
+//! the rate limit), its tree, single blobs and whole tarballs; and writing to it through the Git
+//! Data API (D170): blobs, a tree on a base tree, commits, a branch moved never by force, and the
+//! branch's rules (D181). A write's refusal is read apart from a read's ([`write_refusal`]).
 //!
 //! The API address comes from configuration only (`SHARECRAFT_GITHUB_API`). A token, when one
 //! is given, goes only in the `Authorization` header: never in an address, and never in an
@@ -24,6 +26,11 @@ use tokio::io::AsyncWriteExt;
 use crate::secrets::Secret;
 
 pub use crate::source::{EntryKind, TreeEntry};
+// GitHub track: the write-back's test hooks (its modules are private to the crate).
+pub use crate::github_commit::renew_pacers_for_tests;
+pub use crate::github_queue::{
+    pause_before_next_move_for_tests, set_keep_fails_for_tests, stop_after_next_move_for_tests,
+};
 
 /// The `User-Agent` GitHub requires: fixed, naming the product and nobody in particular.
 const USER_AGENT_VALUE: &str = "ThineCraft-ShareCraft";
@@ -135,6 +142,25 @@ pub enum GithubError {
     Network(String),
     #[error("{0}")]
     Other(String),
+    /// A write refused with a bare `403`: the token may read but not write the repository.
+    #[error("GitHub refused the write: the token may not write to this repository")]
+    Forbidden,
+    /// A branch move refused because the branch moved meanwhile.
+    #[error("the branch moved on GitHub meanwhile")]
+    NotFastForward,
+    /// A write refused by GitHub's secondary rate limit, which allows writes again at
+    /// `retry_at`.
+    #[error("GitHub asked to slow down; it allows writes again at {retry_at}")]
+    SecondaryLimit { retry_at: OffsetDateTime },
+    /// A write to an archived repository.
+    #[error("the repository is archived on GitHub")]
+    Archived,
+    /// A branch move refused by a rule of the branch (protection or a ruleset).
+    #[error("a rule of the branch refused the change")]
+    Protected,
+    /// A change GitHub refuses for itself (a name or content Git cannot hold): the sentence.
+    #[error("{0}")]
+    Rejected(&'static str),
 }
 
 /// A redirect the client refused.
@@ -385,6 +411,53 @@ impl GithubClient {
             .collect()
     }
 
+    /// Every file and folder under the tree `tree_sha`, recursively, with its mode and id, for
+    /// building a commit on it; links and submodules are left out (a commit never touches them).
+    ///
+    /// # Errors
+    /// `Truncated` when GitHub cut the listing short, and as any request.
+    pub async fn tree_index(
+        &self,
+        r: &RepoRef,
+        tree_sha: &str,
+        token: Option<&Secret>,
+    ) -> Result<Vec<(String, GitMode, String)>, GithubError> {
+        #[derive(Deserialize)]
+        struct Row {
+            path: String,
+            mode: String,
+            sha: String,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            tree: Vec<Row>,
+            #[serde(default)]
+            truncated: bool,
+        }
+        let mut url = self.url(r, &["git", "trees", object_id(tree_sha)?])?;
+        url.query_pairs_mut().append_pair("recursive", "1");
+        let response = self
+            .get(url, token, HeaderMap::new(), Some(REQUEST_TIMEOUT))
+            .await?;
+        let answer: Answer = read_json(response).await?;
+        if answer.truncated {
+            return Err(GithubError::Truncated);
+        }
+        Ok(answer
+            .tree
+            .into_iter()
+            .filter_map(|row| {
+                let mode = match row.mode.as_str() {
+                    "100644" => GitMode::File,
+                    "100755" => GitMode::Executable,
+                    "040000" | "40000" => GitMode::Folder,
+                    _ => return None,
+                };
+                Some((row.path, mode, row.sha))
+            })
+            .collect())
+    }
+
     /// The bytes of the blob `sha`, at most `limit` of them:
     /// `GET /repos/{owner}/{repo}/git/blobs/{sha}`, raw.
     ///
@@ -473,6 +546,458 @@ impl GithubClient {
         let response = request.send().await.map_err(request_error)?;
         refusal(response).await
     }
+}
+
+// ---- The write side (D170, D175, D181, D183) ----
+
+/// The sentence for a change GitHub refuses for itself: a name or content Git cannot hold.
+pub const REJECTED: &str =
+    "GitHub refused this change: the name or the content cannot be stored in Git.";
+/// How long a blob upload may take in all: a 50 MiB file is about 67 MiB of base64.
+const BLOB_UPLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// A Git file mode, as a tree entry gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitMode {
+    /// `100644`
+    File,
+    /// `100755`
+    Executable,
+    /// `040000`
+    Folder,
+}
+
+impl GitMode {
+    /// The mode as Git writes it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GitMode::File => "100644",
+            GitMode::Executable => "100755",
+            GitMode::Folder => "040000",
+        }
+    }
+
+    const fn kind(self) -> &'static str {
+        match self {
+            GitMode::File | GitMode::Executable => "blob",
+            GitMode::Folder => "tree",
+        }
+    }
+}
+
+/// What a tree change sets its path to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeTo {
+    /// A blob already in the repository.
+    Blob(String),
+    /// A tree already in the repository (a folder moved whole).
+    Tree(String),
+    /// Small UTF-8 text, sent in the tree request itself.
+    Inline(String),
+    /// Nothing: the path (a folder with all it holds) is removed.
+    Remove,
+}
+
+/// One entry of a new tree built on a base tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeChange {
+    pub path: String,
+    pub mode: GitMode,
+    pub to: TreeTo,
+}
+
+/// A commit to make: one parent, the author as given; the committer is left to GitHub.
+#[derive(Clone, Copy, Debug)]
+pub struct NewCommit<'a> {
+    pub message: &'a str,
+    pub tree: &'a str,
+    pub parent: &'a str,
+    pub author_name: &'a str,
+    pub author_email: &'a str,
+}
+
+/// The rules on a branch that refuse a direct commit, by classic protection or a ruleset.
+/// Linear history and "no force pushes" are no obstacle and are not listed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BranchRules {
+    pub pull_requests: bool,
+    pub status_checks: bool,
+    pub signed_commits: bool,
+    pub push_limited: bool,
+}
+
+impl BranchRules {
+    /// What the first rule that refuses a direct commit asks, as a sentence ends ("requires
+    /// pull requests"); `None` when the branch takes direct commits.
+    #[must_use]
+    pub fn obstacle(&self) -> Option<&'static str> {
+        if self.pull_requests {
+            Some("requires pull requests")
+        } else if self.status_checks {
+            Some("requires status checks")
+        } else if self.signed_commits {
+            Some("requires signed commits")
+        } else if self.push_limited {
+            Some("limits who may push")
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Created {
+    sha: String,
+}
+
+impl GithubClient {
+    /// Stores `bytes` as a blob: `POST /repos/{o}/{r}/git/blobs`, base64. Answers its id,
+    /// checked against the bytes. A blob on no branch is never shown, and GitHub clears it away.
+    ///
+    /// # Errors
+    /// As any write; see [`GithubClient::write`].
+    pub async fn create_blob(
+        &self,
+        r: &RepoRef,
+        token: &Secret,
+        bytes: &[u8],
+    ) -> Result<String, GithubError> {
+        use base64::Engine;
+        let body = serde_json::json!({
+            "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "encoding": "base64",
+        });
+        let url = self.url(r, &["git", "blobs"])?;
+        let created: Created = read_json(
+            self.write(
+                reqwest::Method::POST,
+                url,
+                token,
+                &body,
+                BLOB_UPLOAD_TIMEOUT,
+            )
+            .await?,
+        )
+        .await?;
+        if created.sha != git_blob_id(bytes) {
+            return Err(GithubError::Other(
+                "GitHub stored a blob that does not match the bytes sent".to_owned(),
+            ));
+        }
+        Ok(created.sha)
+    }
+
+    /// A new tree: `base_tree` with `changes` applied (`POST /repos/{o}/{r}/git/trees`).
+    /// Answers its id.
+    ///
+    /// # Errors
+    /// As any write.
+    pub async fn create_tree(
+        &self,
+        r: &RepoRef,
+        token: &Secret,
+        base_tree: &str,
+        changes: &[TreeChange],
+    ) -> Result<String, GithubError> {
+        let entries: Vec<serde_json::Value> = changes
+            .iter()
+            .map(|change| match &change.to {
+                TreeTo::Blob(sha) => serde_json::json!({
+                    "path": change.path,
+                    "mode": change.mode.as_str(),
+                    "type": "blob",
+                    "sha": sha,
+                }),
+                TreeTo::Tree(sha) => serde_json::json!({
+                    "path": change.path,
+                    "mode": GitMode::Folder.as_str(),
+                    "type": "tree",
+                    "sha": sha,
+                }),
+                TreeTo::Inline(text) => serde_json::json!({
+                    "path": change.path,
+                    "mode": change.mode.as_str(),
+                    "type": "blob",
+                    "content": text,
+                }),
+                TreeTo::Remove => serde_json::json!({
+                    "path": change.path,
+                    "mode": change.mode.as_str(),
+                    "type": change.mode.kind(),
+                    "sha": serde_json::Value::Null,
+                }),
+            })
+            .collect();
+        let body = serde_json::json!({ "base_tree": object_id(base_tree)?, "tree": entries });
+        let url = self.url(r, &["git", "trees"])?;
+        let created: Created = read_json(
+            self.write(reqwest::Method::POST, url, token, &body, REQUEST_TIMEOUT)
+                .await?,
+        )
+        .await?;
+        Ok(object_id(&created.sha)?.to_owned())
+    }
+
+    /// A new commit of `c.tree` on `c.parent` by `c`'s author: `POST
+    /// /repos/{o}/{r}/git/commits`. Answers its id. The branch does not move.
+    ///
+    /// # Errors
+    /// As any write.
+    pub async fn create_commit(
+        &self,
+        r: &RepoRef,
+        token: &Secret,
+        c: &NewCommit<'_>,
+    ) -> Result<String, GithubError> {
+        let body = serde_json::json!({
+            "message": c.message,
+            "tree": object_id(c.tree)?,
+            "parents": [object_id(c.parent)?],
+            "author": { "name": c.author_name, "email": c.author_email },
+        });
+        let url = self.url(r, &["git", "commits"])?;
+        let created: Created = read_json(
+            self.write(reqwest::Method::POST, url, token, &body, REQUEST_TIMEOUT)
+                .await?,
+        )
+        .await?;
+        Ok(object_id(&created.sha)?.to_owned())
+    }
+
+    /// Moves `branch` to the commit `to`, never by force: `PATCH
+    /// /repos/{o}/{r}/git/refs/heads/{branch}` with `force: false`.
+    ///
+    /// # Errors
+    /// `NotFastForward` when the branch moved meanwhile; `Protected` when a rule refuses it;
+    /// and as any write.
+    pub async fn move_branch(
+        &self,
+        r: &RepoRef,
+        token: &Secret,
+        branch: &str,
+        to: &str,
+    ) -> Result<(), GithubError> {
+        if branch.is_empty() {
+            return Err(GithubError::NotFound);
+        }
+        let mut tail = vec!["git", "refs", "heads"];
+        tail.extend(branch.split('/'));
+        let url = self.url(r, &tail)?;
+        let body = serde_json::json!({ "sha": object_id(to)?, "force": false });
+        self.write(reqwest::Method::PATCH, url, token, &body, REQUEST_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    /// The rules on `branch` that refuse a direct commit: its classic protection, when the
+    /// token may read it (reading it needs administration permission; a token without it is
+    /// told `403` or `404`, and the classic rules are then met when a move is refused), and the
+    /// rulesets that apply to it, which any reader may see.
+    ///
+    /// # Errors
+    /// `NotFound` for a branch that does not exist, and as any request.
+    pub async fn branch_rules(
+        &self,
+        r: &RepoRef,
+        token: &Secret,
+        branch: &str,
+    ) -> Result<BranchRules, GithubError> {
+        #[derive(Deserialize)]
+        struct Branch {
+            #[serde(default)]
+            protected: bool,
+        }
+        #[derive(Deserialize)]
+        struct Enabled {
+            #[serde(default)]
+            enabled: bool,
+        }
+        #[derive(Deserialize)]
+        struct Protection {
+            #[serde(default)]
+            required_pull_request_reviews: Option<serde_json::Value>,
+            #[serde(default)]
+            required_status_checks: Option<serde_json::Value>,
+            #[serde(default)]
+            required_signatures: Option<Enabled>,
+            #[serde(default)]
+            restrictions: Option<serde_json::Value>,
+            #[serde(default)]
+            lock_branch: Option<Enabled>,
+        }
+        #[derive(Deserialize)]
+        struct Rule {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        if branch.is_empty() {
+            return Err(GithubError::NotFound);
+        }
+        let mut rules = BranchRules::default();
+        let response = self
+            .get(
+                self.url(r, &["branches", branch])?,
+                Some(token),
+                HeaderMap::new(),
+                Some(REQUEST_TIMEOUT),
+            )
+            .await?;
+        let found: Branch = read_json(response).await?;
+        if found.protected {
+            match self
+                .get(
+                    self.url(r, &["branches", branch, "protection"])?,
+                    Some(token),
+                    HeaderMap::new(),
+                    Some(REQUEST_TIMEOUT),
+                )
+                .await
+            {
+                Ok(response) => {
+                    let p: Protection = read_json(response).await?;
+                    let set =
+                        |v: &Option<serde_json::Value>| v.as_ref().is_some_and(|v| !v.is_null());
+                    rules.pull_requests = set(&p.required_pull_request_reviews);
+                    rules.status_checks = set(&p.required_status_checks);
+                    rules.signed_commits = p.required_signatures.is_some_and(|s| s.enabled);
+                    rules.push_limited =
+                        set(&p.restrictions) || p.lock_branch.is_some_and(|l| l.enabled);
+                }
+                // Not protected classically (only by rulesets), or not readable by this token.
+                Err(GithubError::NotFound | GithubError::Unauthorized) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match self
+            .get(
+                self.url(r, &["rules", "branches", branch])?,
+                Some(token),
+                HeaderMap::new(),
+                Some(REQUEST_TIMEOUT),
+            )
+            .await
+        {
+            Ok(response) => {
+                let listed: Vec<Rule> = read_json(response).await?;
+                for rule in listed {
+                    match rule.kind.as_str() {
+                        "pull_request" => rules.pull_requests = true,
+                        "required_status_checks" => rules.status_checks = true,
+                        "required_signatures" => rules.signed_commits = true,
+                        "update" => rules.push_limited = true,
+                        _ => {}
+                    }
+                }
+            }
+            // A server without rulesets.
+            Err(GithubError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(rules)
+    }
+
+    /// Sends a write (`method` with the JSON `body`) to `url` with `token`, and turns GitHub's
+    /// refusals into errors as a write reads them (see [`write_refusal`]).
+    async fn write(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+        token: &Secret,
+        body: &serde_json::Value,
+        whole_request: Duration,
+    ) -> Result<reqwest::Response, GithubError> {
+        let mut value =
+            HeaderValue::from_str(&format!("Bearer {}", token.expose())).map_err(|_| {
+                GithubError::Other("the token holds characters that cannot be sent".to_owned())
+            })?;
+        value.set_sensitive(true);
+        let bytes = serde_json::to_vec(body)
+            .map_err(|_| GithubError::Other("the request could not be written".to_owned()))?;
+        let response = self
+            .http
+            .request(method, url)
+            .header(AUTHORIZATION, value)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes)
+            .timeout(whole_request)
+            .send()
+            .await
+            .map_err(request_error)?;
+        write_refusal(response).await
+    }
+}
+
+/// `response` if GitHub took the write, or what its refusal means: `401` `Unauthorized`; `403`
+/// or `429` with a rate limit's headers `RateLimited` (the primary limit spent) or
+/// `SecondaryLimit` (with `retry-after`, or naming it); a `403` of an archived repository
+/// `Archived`; any other `403` `Forbidden` (the token may not write); `404` and `410`
+/// `NotFound`; `422` saying "not a fast forward" `NotFastForward`, naming a protected branch or
+/// a rule `Protected`, naming a missing reference `NotFound`, else `Rejected`; anything else
+/// `Other`. The answer's text is read only to tell these apart, never kept.
+async fn write_refusal(response: reqwest::Response) -> Result<reqwest::Response, GithubError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let now = OffsetDateTime::now_utc();
+    let headers = response.headers().clone();
+    Err(match status {
+        StatusCode::UNAUTHORIZED => GithubError::Unauthorized,
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
+            let retry_after = headers.contains_key(RETRY_AFTER);
+            let text = refusal_text(response).await;
+            match rate_limit_reset(&headers, now) {
+                Some(retry_at) if retry_after => GithubError::SecondaryLimit { retry_at },
+                Some(retry_at) => GithubError::RateLimited { retry_at },
+                None if status == StatusCode::TOO_MANY_REQUESTS
+                    || text.contains("secondary rate limit")
+                    || text.contains("abuse") =>
+                {
+                    GithubError::SecondaryLimit {
+                        retry_at: after(now, DEFAULT_RETRY_SECONDS),
+                    }
+                }
+                None if text.contains("archived") => GithubError::Archived,
+                None => GithubError::Forbidden,
+            }
+        }
+        StatusCode::NOT_FOUND | StatusCode::GONE => GithubError::NotFound,
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT => {
+            let text = refusal_text(response).await;
+            if text.contains("not a fast forward") {
+                GithubError::NotFastForward
+            } else if text.contains("protected branch")
+                || text.contains("rule violation")
+                || text.contains("repository rule")
+            {
+                GithubError::Protected
+            } else if text.contains("reference does not exist") {
+                GithubError::NotFound
+            } else if status == StatusCode::CONFLICT {
+                GithubError::Other(format!("GitHub answered {status}"))
+            } else {
+                GithubError::Rejected(REJECTED)
+            }
+        }
+        other => GithubError::Other(format!("GitHub answered {other}")),
+    })
+}
+
+/// The first [`MAX_REFUSAL_BODY`] bytes of a refusal's body, lower case, to tell refusals apart.
+/// Never kept or shown.
+async fn refusal_text(mut response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_REFUSAL_BODY {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_REFUSAL_BODY.saturating_sub(body.len());
+                body.extend(chunk.iter().take(room));
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&body).to_lowercase()
 }
 
 /// `response` if GitHub answered it, or the error for its refusal or failure.

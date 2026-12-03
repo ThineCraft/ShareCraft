@@ -213,7 +213,27 @@ pub async fn materialise(state: &AppState, node: NodeId) -> Result<Option<Ready>
             let flight = Arc::new(state.shares().flight(node).await);
             materialise_s3(state, node, flight).await.map(Some)
         }
-        SourceKind::Github => Ok(None),
+        // A read-and-write GitHub library holds every file's current content (GitHub track):
+        // served from the content store, never fetched.
+        SourceKind::Github => {
+            let Some(sha256) = item.sha256 else {
+                return Ok(None);
+            };
+            let blob = revisions::BlobRef {
+                sha256,
+                size: item.size,
+            };
+            let held = state
+                .blobs()
+                .hold_stored(blob)
+                .await
+                .ok_or(ExternalError::Failed)?;
+            Ok(Some(Ready {
+                blob,
+                held,
+                revision: item.revision,
+            }))
+        }
     }
 }
 

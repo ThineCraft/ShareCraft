@@ -1482,9 +1482,9 @@ impl Db {
         Ok(done.rows_affected())
     }
 
-    /// Whether `entry` is in ShareCraft's bin and belongs to a SharePoint library that is
-    /// connected read and write: it is restored by queueing it as new items in SharePoint,
-    /// not by SharePoint's recycle bin.
+    /// Whether `entry` is in ShareCraft's bin and belongs to a library of a queued kind
+    /// (SharePoint, file share, GitHub) that is connected read and write: it is restored by
+    /// queueing it as new items in the store, not by the store's own recycle bin.
     pub async fn sharepoint_binned(&self, entry: NodeId) -> Result<bool, DbError> {
         let binned: bool = sqlx::query_scalar(
             "with recursive up as ( \
@@ -1493,9 +1493,10 @@ impl Db {
                  select n.id, n.parent_id from nodes n join up on n.id = up.parent_id) \
              select exists (select 1 from nodes where id = $1 and deleted_at is not null) \
                 and exists (select 1 from up join library_sources s on s.library_id = up.id \
-                            where s.kind = 'sharepoint' and s.mode = 'read_write')",
+                            where s.kind = any($2) and s.mode = 'read_write')",
         )
         .bind(entry.0)
+        .bind(&QUEUED_KINDS[..])
         .fetch_one(self.pool())
         .await?;
         Ok(binned)

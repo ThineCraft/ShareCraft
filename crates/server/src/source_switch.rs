@@ -158,6 +158,25 @@ pub(crate) async fn to_read_only(
     actor: &User,
     library: NodeId,
 ) -> Result<(), ApiError> {
+    to_read_only_then(state, actor, library, || async { Ok(()) }).await
+}
+
+/// [`to_read_only`], with `before` run once every refusal is judged and before the mode
+/// changes, under the library's gate: what it answers is held until the mode has changed (a
+/// kind's own step that must not be undone by a refusal, as dropping the changes that wait).
+///
+/// # Errors
+/// As [`to_read_only`]; what `before` answers.
+pub(crate) async fn to_read_only_then<F, Fut, T>(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    before: F,
+) -> Result<(), ApiError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ApiError>>,
+{
     let Ok(_switching) = state.library_gate(library).try_write_owned() else {
         return Err(ApiError::SharePointRoomOpen);
     };
@@ -182,6 +201,7 @@ pub(crate) async fn to_read_only(
     {
         return Err(ApiError::SharePointUnsavedEdits);
     }
+    let _held = before().await?;
     read_only_gate(library).await;
     let changed = state
         .db()

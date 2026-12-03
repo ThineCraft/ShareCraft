@@ -397,6 +397,13 @@ function renderSource() {
   // A storage that cannot refuse a conflicting save says so, for a library that takes changes.
   const overwrite = source.kind === 's3' && source.mode === 'read_write' && source.conditional !== 'yes' ? overwriteNote(source.conditional) : '';
   $('source-detail').textContent = [summary.detail, counts, overwrite].filter(Boolean).join(' ');
+  // A summary that names a commit links to it (an https address the track built, or none).
+  if (typeof summary.link === 'string' && summary.link !== '') {
+    $('source-detail').append(
+      ' ',
+      h('a', { href: summary.link, target: '_blank', rel: 'noopener noreferrer' }, 'See the commit on GitHub'),
+    );
+  }
   // An S3 answer carries the bucket for owners only; its name is shown only when it is there.
   const s3Bucket = source.kind === 's3' && typeof source.bucket === 'string' && source.bucket !== '';
   $('source-name').textContent = s3Bucket ? sourceName(source) : '';

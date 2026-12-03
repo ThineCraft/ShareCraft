@@ -1473,6 +1473,24 @@ impl Env {
                 SourceKind::Github => {
                     self.fake.commit("main", &kept);
                     self.sync(&library).await;
+                    // Through the switch and straight back in the records, so each file's
+                    // content is held as the switch holds it: a test that makes the library
+                    // read and write (as the records do) then edits it as one switched would.
+                    let path = format!("/api/libraries/{library}/source");
+                    for body in [
+                        json!({ "token": "github_pat_fixture_token" }),
+                        json!({ "mode": "read_write" }),
+                    ] {
+                        let (status, answer) = self
+                            .call(&self.admin, Method::PATCH, &path, Some(body))
+                            .await;
+                        assert_eq!(status, StatusCode::OK, "{answer}");
+                    }
+                    self.server
+                        .records_db()
+                        .set_source_mode(NodeId(library.parse().unwrap()), SourceMode::ReadOnly)
+                        .await
+                        .unwrap();
                 }
                 SourceKind::SharePoint => {
                     let drive = self.graph_drive();
@@ -2029,6 +2047,7 @@ const GITHUB_RW: &[(Act, S3rw)] = &[
     (Act::CopyIn, Succeeds),
     (Act::CopyWithin, Succeeds),
     (Act::Delete, Succeeds),
+    // The binned files left the branch before the switch, so their content was never held.
     (Act::Restore, NOT_HELD),
     (Act::BulkMove, Succeeds),
     (Act::BulkMoveIn, Succeeds),
@@ -2039,8 +2058,10 @@ const GITHUB_RW: &[(Act, S3rw)] = &[
     (Act::FromTemplate, UNAVAILABLE),
     (Act::HistoryRestore, Succeeds),
     (Act::Save, Succeeds),
-    (Act::LiveCheckpoint, Succeeds),
-    (Act::LiveHash, Succeeds),
+    // A GitHub file opens in the file session, never a live room (live rooms and their commit
+    // cadence, D178, are not built): the live routes refuse it.
+    (Act::LiveCheckpoint, READ_ONLY),
+    (Act::LiveHash, READ_ONLY),
     (Act::RenameFolder, Succeeds),
     (Act::RenameLibrary, READ_ONLY),
     (Act::DeleteFolder, Succeeds),
@@ -2486,7 +2507,6 @@ async fn every_write_route_in_a_read_write_share_library() {
 /// The table against a read-and-write GitHub library: as the SharePoint test, with the GitHub
 /// track's decisions.
 #[tokio::test]
-#[ignore = "built by the GitHub track"]
 async fn every_write_route_in_a_read_write_github_library() {
     every_write_route_in(SourceKind::Github, GITHUB_RW).await;
 }

@@ -845,6 +845,9 @@ function showSharePointNote() {
   const box = $('sharepoint-note');
   const { checkedOut, url, linkText } = sharePointFileNote(removed ? null : doc?.external);
   const parts = [];
+  // A GitHub file stored with Git LFS says it stays read-only (the answer marks only those).
+  const githubNote = removed ? null : queueTexts('github').fileNote(doc?.external);
+  if (githubNote) parts.push(h('span', {}, githubNote));
   if (checkedOut) parts.push(h('span', {}, checkedOut));
   if (url) parts.push(h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, linkText));
   box.replaceChildren(...parts.flatMap((part, at) => (at ? [' ', part] : [part])));

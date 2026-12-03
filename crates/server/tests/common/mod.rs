@@ -38,6 +38,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
 pub mod fake_connector;
+#[path = "../../../../xtask/src/fake_github.rs"]
 pub mod fake_github;
 pub mod fake_s3;
 pub mod fake_share;

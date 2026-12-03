@@ -233,6 +233,9 @@ struct ExternalDetail {
     /// `true` for a SharePoint file: it has a History (`GET /api/docs/{id}/history`).
     #[serde(skip_serializing_if = "Option::is_none")]
     history: Option<bool>,
+    /// `true` for a GitHub file stored with Git LFS: read-only in ShareCraft (D177).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lfs: Option<bool>,
 }
 
 /// Where the changes of a SharePoint file queued for SharePoint stand.
@@ -494,6 +497,21 @@ pub(crate) async fn open(
             mark.failed = None;
         }
     }
+    // A GitHub file stored with Git LFS says so: the page notes that it stays read-only.
+    let lfs = match &external {
+        Some(item) if item.kind == records::SourceKind::Github => {
+            crate::github_queue::refuses_save(
+                &state,
+                item.library,
+                NodeId(doc.0),
+                &item.repository_path,
+            )
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .then_some(true)
+        }
+        _ => None,
+    };
     let external = match (external, staged_bytes) {
         (None, Some(bytes)) => Some(ExternalDetail {
             bytes,
@@ -505,10 +523,12 @@ pub(crate) async fn open(
             sharepoint_url: None,
             queued,
             history: None,
+            lfs: None,
         }),
         (external, _) => external.map(|item| ExternalDetail {
             history: (item.kind == records::SourceKind::SharePoint || queued_history)
                 .then_some(true),
+            lfs,
             queued,
             checked_out_by,
             sharepoint_url,

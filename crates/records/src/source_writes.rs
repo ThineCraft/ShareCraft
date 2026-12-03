@@ -634,7 +634,7 @@ impl Db {
             // A file share's library holds its files as SharePoint's does.
             let sharepoint: bool = sqlx::query_scalar(
                 "select exists (select 1 from library_sources \
-                                where library_id = $1 and kind in ('sharepoint', 'share'))",
+                                where library_id = $1 and kind in ('sharepoint', 'share', 'github'))",
             )
             .bind(library)
             .fetch_one(&mut *tx)

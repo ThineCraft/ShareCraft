@@ -358,8 +358,8 @@ async fn writable_library(db: &Db, doc: DocId) -> Result<bool, records::DbError>
     }
     match config.kind {
         SourceKind::S3 => {}
-        // A queued kind (SharePoint; a file share; GitHub once built): its saves wait in the
-        // queue, away or not.
+        // A queued kind (SharePoint, a file share, GitHub) of a built track: its saves wait in
+        // the queue, away or not.
         kind => {
             return Ok(crate::write_queue::QueueKind::of(kind)
                 .is_some_and(crate::write_queue::QueueKind::built));
