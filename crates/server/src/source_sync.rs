@@ -2618,6 +2618,7 @@ async fn run<S: StorageSource>(
         &listing.gone,
         source.content(),
         config.kind,
+        (&listing.bookmark, listing.credit.as_deref()),
         now,
         config.poll_seconds,
         generation,
@@ -3106,6 +3107,9 @@ struct Applying<'a> {
     fetched: &'a HashMap<String, Held>,
     /// The modified time of each file whose tag carries none, by its identity in the store.
     modified: &'a HashMap<String, i64>,
+    /// The commit (GitHub) the listing is of, and its author.
+    commit: &'a str,
+    author: Option<&'a str>,
 }
 
 /// Applies `plan` in `library` for `user`, with the bytes `fetched` (blob id to stored
@@ -3133,6 +3137,7 @@ async fn apply(
     gone: &HashSet<String>,
     mode: ContentMode,
     kind: SourceKind,
+    (commit, author): (&str, Option<&str>),
     now: OffsetDateTime,
     poll_seconds: u32,
     generation: i64,
@@ -3212,6 +3217,8 @@ async fn apply(
         tracked: known.iter().map(|item| item.node).collect(),
         fetched,
         modified,
+        commit,
+        author,
     };
     let mut counts = Counts::default();
     let mut applied_operations = 0_usize;
@@ -3968,7 +3975,46 @@ impl Applying<'_> {
         // (see `github_switch::hold_contents`); an outside change becomes the held content at
         // once, never a change of ShareCraft's to send back.
         if self.kind == SourceKind::Github && self.github_read_write().await? {
+            crate::github_queue::before_new_version_gate(self.library).await;
             let held = self.held(&entry.sha, &entry.path).await?;
+            // Under the lock a live room's checkpoint is committed and staged under, so none
+            // lands between the look at the queue and the outside version taken in.
+            let _aligned = self.state.live_aligns().lock().await;
+            let waiting = self
+                .state
+                .db()
+                .pending_write(node)
+                .await
+                .map_err(db_failed)?;
+            if waiting.is_some() {
+                // A change was queued since the listing (a room's checkpoint, D184): the outside
+                // version is kept as covered, as for any file with a change waiting, and
+                // ShareCraft's change goes on top of it when it is sent.
+                let outside = crate::github_queue::Outside {
+                    library: self.library,
+                    node,
+                    path: entry.remote_id.as_deref().unwrap_or(&entry.path),
+                    sha: &entry.sha,
+                    commit: self.commit,
+                    author: self.author,
+                };
+                let versions = self.state.db().versions_of(node).await.map_err(db_failed)?;
+                let known = crate::github_queue::covered_since_sent(&versions)
+                    .any(|v| v.label.as_deref() == Some(entry.sha.as_str()));
+                if !known {
+                    crate::github_queue::keep_outside(
+                        self.state,
+                        &outside,
+                        held.blob(),
+                        entry.size,
+                    )
+                    .await
+                    .map_err(db_failed)?;
+                }
+                return Ok(());
+            }
+            // Recorded first: recording a new blob lets go of the item's held content.
+            self.record(node, entry).await?;
             self.state
                 .db()
                 .hold_github_content(
@@ -3980,7 +4026,14 @@ impl Applying<'_> {
                 .await
                 .map_err(db_failed)?;
             drop(held);
-            return self.record(node, entry).await;
+            // An open live room on the file takes the outside version into its history: its
+            // next checkpoint meets it and puts the room's state back on top, keeping it as
+            // covered (D178, D180).
+            let doc = DocId(node.0);
+            if crate::sharepoint_live::live_room_open(self.state, doc) {
+                crate::sharepoint_live::adopt_outside_change_locked(self.state, doc).await;
+            }
+            return Ok(());
         }
         let db = self.state.db();
         let doc = DocId(node.0);

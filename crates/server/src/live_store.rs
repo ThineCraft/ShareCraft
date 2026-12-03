@@ -832,8 +832,9 @@ impl LiveStore for LiveDb {
             .await
             .map_err(LiveWriteError::Failed)?;
         let written = self.commit_major(doc, write).await;
-        // The room's state went back on top of SharePoint's version (see `commit_major`): that
+        // The room's state went back on top of the store's version (see `commit_major`): that
         // version is kept as covered before the queue writes over it.
+        let mut cover = false;
         if write.kind == MajorKind::Outside
             && written.is_ok()
             && let (Some(outside), Some(room)) = (write.restore, write.blob)
@@ -841,9 +842,11 @@ impl LiveStore for LiveDb {
             && let Some(covered) = info.blob
             && covered.sha256 != room.sha256
         {
-            stage.keep_covered(doc, covered).await;
+            cover = stage.keep_covered(doc, covered).await;
         }
-        stage.stage_git_current(doc, Some(write.person)).await;
+        stage
+            .stage_git_current_covering(doc, Some(write.person), cover)
+            .await;
         written
     }
 

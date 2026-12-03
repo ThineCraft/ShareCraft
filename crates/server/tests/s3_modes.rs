@@ -273,6 +273,7 @@ impl Env {
             seen_revision: None,
             by: self.admin.id,
             flush: false,
+            room: false,
             now,
         })
         .await

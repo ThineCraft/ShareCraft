@@ -203,6 +203,17 @@ pub(crate) fn message(person: &str, lines: &[String], covered: &[(String, String
     text
 }
 
+/// `text` (a [`message`]) with one `Co-authored-by` trailer per other editor of a live room
+/// (D178), each `(name, no-mail address)`, in the trailer block after `ShareCraft-Person`, so
+/// GitHub shows them as the commit's co-authors.
+pub(crate) fn with_co_authors(mut text: String, editors: &[(String, String)]) -> String {
+    for (name, email) in editors {
+        let name = name.replace(['\n', '\r', '<', '>'], " ");
+        text.push_str(&format!("\nCo-authored-by: {} <{email}>", name.trim()));
+    }
+    text
+}
+
 /// The changes that move the folder `old` to `new`: removed at `old` and set whole to its tree
 /// `tree` at `new`; or, without `whole`, one pair per file of `files` (`(path below old, blob,
 /// mode)`), for when GitHub keeps the subtree of a folder set to a tree id (Task 10's check).
@@ -1328,6 +1339,23 @@ mod tests {
             "Edited-in: ShareCraft\nShareCraft-Person: Ada Admin"
         );
         assert!(text.contains("a.md replaces the version from a1b2c3d by Bob."));
+    }
+
+    #[test]
+    fn co_authors_join_the_trailers() {
+        let text = with_co_authors(
+            message("Ada Admin", &["Update book.xlsx".to_owned()], &[]),
+            &[(
+                "Bob <Builder>".to_owned(),
+                "0a1b2c3d@users.sharecraft.invalid".to_owned(),
+            )],
+        );
+        assert_eq!(
+            trailers(&text),
+            "Edited-in: ShareCraft\nShareCraft-Person: Ada Admin\n\
+             Co-authored-by: Bob  Builder <0a1b2c3d@users.sharecraft.invalid>"
+        );
+        assert_eq!(with_co_authors("x".to_owned(), &[]), "x");
     }
 
     #[test]

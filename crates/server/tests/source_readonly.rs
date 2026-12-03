@@ -2058,10 +2058,10 @@ const GITHUB_RW: &[(Act, S3rw)] = &[
     (Act::FromTemplate, UNAVAILABLE),
     (Act::HistoryRestore, Succeeds),
     (Act::Save, Succeeds),
-    // A GitHub file opens in the file session, never a live room (live rooms and their commit
-    // cadence, D178, are not built): the live routes refuse it.
-    (Act::LiveCheckpoint, READ_ONLY),
-    (Act::LiveHash, READ_ONLY),
+    // A GitHub GridCraft file co-authors in a live room (D178): the live routes reach the room's
+    // ticket check, as in a SharePoint library.
+    (Act::LiveCheckpoint, Succeeds),
+    (Act::LiveHash, Succeeds),
     (Act::RenameFolder, Succeeds),
     (Act::RenameLibrary, READ_ONLY),
     (Act::DeleteFolder, Succeeds),
@@ -2294,6 +2294,7 @@ async fn every_guarded_route_follows_its_s3_read_write_decision() {
             seen_revision: None,
             by: env.olive.id,
             flush: false,
+            room: false,
             now,
         })
         .await

@@ -368,6 +368,8 @@ pub(crate) struct StageRequest<'a> {
     pub by: UserId,
     /// Write it at once rather than after the coalescing wait.
     pub flush: bool,
+    /// A live room's checkpoint (see [`NewPendingWrite::room`]).
+    pub room: bool,
 }
 
 /// Why a change was not staged.
@@ -526,6 +528,7 @@ pub(crate) async fn stage(state: &AppState, s: &StageRequest<'_>) -> Result<Stri
             seen_revision: s.seen_revision,
             by: s.by,
             flush: s.flush,
+            room: s.room,
             now,
         })
         .await
@@ -607,6 +610,7 @@ pub(crate) async fn create_staged(
         seen_revision: None,
         by: user.id,
         flush: true,
+        room: false,
     };
     if let Err(e) = stage(state, &request).await {
         // Nothing names the content: the new file goes again, so no file is left without it.
@@ -858,6 +862,7 @@ impl Checkpointer for ExternalCheckpointer {
                 seen_revision: now.revision_text(),
                 by,
                 flush: false,
+                room: false,
             };
             let revision = stage(&state, &request).await.map_err(|e| match e {
                 StageError::Blocked => failure("the library's writes are blocked"),
@@ -1635,6 +1640,7 @@ async fn beside(
             seen_revision: None,
             by: row.by,
             flush: true,
+            room: false,
         };
         if let Err(e) = stage(state, &request).await {
             eprintln!("sharecraft-server: the content of a copy could not be staged: {e:?}");

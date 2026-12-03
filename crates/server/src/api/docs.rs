@@ -398,7 +398,7 @@ pub(crate) async fn open(
     // A bucket or read-only SharePoint file's session is never live; if that cannot be told,
     // nothing is answered.
     let saves = crate::source_write::saves_to(&state, doc).await?;
-    let session = match crate::ws::room_kind_for(&state, document.editor, saves) {
+    let session = match crate::ws::room_kind_of(&state, doc, document.editor, saves).await? {
         crate::ws::RoomKind::Live => "live",
         crate::ws::RoomKind::File => "file",
         crate::ws::RoomKind::Text => "text",

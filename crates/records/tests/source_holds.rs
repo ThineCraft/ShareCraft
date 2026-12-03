@@ -194,6 +194,7 @@ async fn stage_path(f: &Fixture, path: &str) {
             seen_revision: None,
             by: f.user,
             flush: false,
+            room: false,
             now: t0(),
         })
         .await
@@ -222,6 +223,7 @@ async fn stage_on(
             seen_revision: seen,
             by: f.user,
             flush: false,
+            room: false,
             now: t0(),
         })
         .await

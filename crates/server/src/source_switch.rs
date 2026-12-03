@@ -180,18 +180,8 @@ where
     let Ok(_switching) = state.library_gate(library).try_write_owned() else {
         return Err(ApiError::SharePointRoomOpen);
     };
-    for doc in state.rooms().open_documents() {
-        if state.rooms().live_link(doc).is_none() {
-            continue;
-        }
-        let of = state
-            .db()
-            .source_library_of(NodeId(doc.0))
-            .await
-            .map_err(|e| ApiError::unavailable(&e))?;
-        if of == Some(library) {
-            return Err(ApiError::SharePointRoomOpen);
-        }
+    if live_room_in(state, library).await? {
+        return Err(ApiError::SharePointRoomOpen);
     }
     if state
         .db()
@@ -219,6 +209,28 @@ where
         recheck_below(state, library).await;
     }
     Ok(())
+}
+
+/// Whether a live room on a file of `library` is open (also one nobody is in any more that waits
+/// out its grace).
+///
+/// # Errors
+/// `503 unavailable` when the records cannot say.
+pub(crate) async fn live_room_in(state: &AppState, library: NodeId) -> Result<bool, ApiError> {
+    for doc in state.rooms().open_documents() {
+        if state.rooms().live_link(doc).is_none() {
+            continue;
+        }
+        let of = state
+            .db()
+            .source_library_of(NodeId(doc.0))
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?;
+        if of == Some(library) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A pause of a switch to read-only: the notice given when it is reached and the one that lets

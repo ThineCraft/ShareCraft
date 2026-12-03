@@ -119,6 +119,7 @@ pub use projection::{
     BlobReport, Report, UsageReport, rebuild, reconcile, reconcile_blobs, reconcile_usage,
 };
 pub use scan::scan_once;
+pub use sharepoint_live::fail_live_stages_for_tests;
 pub use source_sync::sync_once;
 pub use source_sync::tick_once as source_tick_once;
 
@@ -397,6 +398,16 @@ impl AppState {
         )
     }
 
+    /// Holds `library`'s gate as a live room being opened does, until the answer is dropped
+    /// (tests only).
+    #[doc(hidden)]
+    pub async fn open_room_gate_for_tests(
+        &self,
+        library: NodeId,
+    ) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.library_gate(library).read_owned().await
+    }
+
     fn uploads(&self) -> &Arc<Uploads> {
         &self.shared.uploads
     }
@@ -536,7 +547,7 @@ impl AppState {
     }
 
     /// The command channel of `doc`'s live room, opening it if needed. A room of a file that
-    /// saves to SharePoint also stages each checkpoint for its library's queue (see
+    /// saves to SharePoint or GitHub also stages each checkpoint for its library's queue (see
     /// [`sharepoint_live::LiveStager`]).
     fn open_live_room(&self, doc: DocId, saves: source_write::SavesTo) -> LiveLink {
         self.shared.rooms.open_live(
@@ -545,9 +556,8 @@ impl AppState {
                 db: self.shared.db.clone(),
                 store: Arc::clone(&self.shared.checkpointer),
                 blobs: Arc::clone(&self.shared.blobs),
-                stage: (saves
-                    == source_write::SavesTo::Queued(crate::write_queue::QueueKind::SharePoint))
-                .then(|| sharepoint_live::LiveStager::new(self.clone())),
+                stage: ws::staged_kind(saves)
+                    .map(|kind| sharepoint_live::LiveStager::new(self.clone(), kind)),
             },
             self.shared.events.clone(),
             LiveTiming {

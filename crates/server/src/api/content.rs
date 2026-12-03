@@ -431,8 +431,8 @@ pub(crate) async fn download(
 
 /// `GET /api/docs/{id}/live-base?at={seq}`: opaque identity data for the room's current base.
 /// The base is plain-file data only when no verified checkpoint exists. For a file of a
-/// read-and-write SharePoint library, the held current bytes are first brought into the room's
-/// history when they differ (see [`crate::sharepoint_live::align_base`]).
+/// read-and-write SharePoint or GitHub library, the held current bytes are first brought into the
+/// room's history when they differ (see [`crate::sharepoint_live::align_base`]).
 pub(crate) async fn live_base(
     State(state): State<AppState>,
     signed: Signed,
@@ -446,10 +446,8 @@ pub(crate) async fn live_base(
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
     let query = query_of(query)?;
-    if crate::source_write::saves_to(&state, doc).await?
-        == crate::source_write::SavesTo::Queued(crate::write_queue::QueueKind::SharePoint)
-    {
-        crate::sharepoint_live::align_base(&state, doc).await?;
+    if let Some(kind) = crate::ws::staged_kind(crate::source_write::saves_to(&state, doc).await?) {
+        crate::sharepoint_live::align_base(&state, doc, kind).await?;
     }
     let at = Seq(query.at);
     let loaded = db

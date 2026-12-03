@@ -735,8 +735,11 @@ pub(crate) async fn drive_entries<S: EntrySender>(
 /// Sends the entries of every read-and-write queued library that may go at `now`, each through
 /// its kind's sender: SharePoint through [`drive_entries`], a file share and GitHub through
 /// their own modules. A kind not built yet sends nothing. Answers how many entries were acted
-/// on: sent, failed or set waiting.
+/// on: sent, failed or set waiting. A closed live room's checkpoints that its last stage could
+/// not queue are queued first (`sharepoint_live::retry_unstaged`).
 pub async fn send_due(state: &AppState, now: OffsetDateTime) -> usize {
+    // A closed live room's checkpoints its last stage could not queue are queued first.
+    crate::sharepoint_live::retry_unstaged(state).await;
     let libraries = match state.db().read_write_queued_libraries().await {
         Ok(libraries) => libraries,
         Err(e) => {

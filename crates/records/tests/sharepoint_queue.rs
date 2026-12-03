@@ -267,6 +267,7 @@ async fn stage(
             seen_revision: None,
             by: f.user,
             flush,
+            room: false,
             now,
         })
         .await

@@ -2237,7 +2237,18 @@ pub(crate) async fn disconnect(
     require_manager(state.db(), actor.id, library).await?;
     let (config, _) = source_of(&state, library).await?;
     // GitHub track: a read-and-write GitHub library asks as its switch back does, with the count.
+    let mut gate = None;
     if config.kind == SourceKind::Github && config.mode == records::SourceMode::ReadWrite {
+        // An open live room first, as the switch back (D186): its saves keep coming. Looked at
+        // under the library's gate, held until the library is read-only, so no room opens
+        // unseen in between; a room being opened now is answered as an open one.
+        let Ok(held) = state.library_gate(library).try_write_owned() else {
+            return Err(ApiError::SharePointRoomOpen);
+        };
+        gate = Some(held);
+        if crate::source_switch::live_room_in(&state, library).await? {
+            return Err(ApiError::SharePointRoomOpen);
+        }
         let waiting = state
             .db()
             .write_queue(library)
@@ -2293,6 +2304,8 @@ pub(crate) async fn disconnect(
                 .db()
                 .set_source_mode(library, SourceMode::ReadOnly)
                 .await?;
+            // Read-only now: a room opening after this finds the library takes no changes.
+            drop(gate);
             if closed {
                 recheck_below(&state, library).await;
             }

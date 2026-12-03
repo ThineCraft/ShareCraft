@@ -412,6 +412,7 @@ async fn queued_entries_survive_the_rename_in_order() {
             seen_revision: None,
             by: env.admin.id,
             flush: false,
+            room: false,
             now: at,
         })
         .await
@@ -696,6 +697,7 @@ async fn staged_document(env: &Env, library: NodeId, first: &BlobRef) -> DocId {
             seen_revision: None,
             by: env.admin.id,
             flush: false,
+            room: false,
             now: now(),
         })
         .await

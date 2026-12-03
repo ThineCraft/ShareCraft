@@ -719,6 +719,7 @@ fn content(seq: i64, node: u128, flush: bool, state: PendingState) -> QueueEntry
             staged_at: at(0),
             seq: Some(seq),
             waiting: None,
+            room: false,
         }),
     }
 }
