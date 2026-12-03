@@ -3987,12 +3987,7 @@ impl Applying<'_> {
             // covered (D178, D180). A file with a change queued never comes here (D184).
             let doc = DocId(node.0);
             if crate::sharepoint_live::live_room_open(self.state, doc) {
-                crate::sharepoint_live::adopt_outside(
-                    self.state,
-                    doc,
-                    crate::write_queue::QueueKind::GitHub,
-                )
-                .await;
+                crate::sharepoint_live::adopt_outside_change(self.state, doc).await;
             }
             return Ok(());
         }

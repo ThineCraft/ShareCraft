@@ -119,6 +119,7 @@ pub use projection::{
     BlobReport, Report, UsageReport, rebuild, reconcile, reconcile_blobs, reconcile_usage,
 };
 pub use scan::scan_once;
+pub use sharepoint_live::fail_live_stages_for_tests;
 pub use source_sync::sync_once;
 pub use source_sync::tick_once as source_tick_once;
 

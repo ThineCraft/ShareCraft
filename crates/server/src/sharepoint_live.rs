@@ -35,7 +35,8 @@
 //! no version the share has (`share_queue::COVER_BASE`), so the sender keeps whatever the share
 //! has, in the holding folder and in History.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::{DocId, NodeId, UserId};
 use records::{NewEvent, NewVersion, SourceKind, SourceMode, VersionReason, WriteState};
@@ -269,16 +270,22 @@ async fn unchanged_item(
         .iter()
         .rev()
         .find(|info| !crate::live_store::written_by_room(info));
-    Ok(taken.is_some_and(|info| {
-        info.fields
-            .get(TAG_FIELD)
-            .and_then(serde_json::Value::as_str)
-            == Some(mark.tag.as_str())
-            && info
-                .fields
-                .get(MTIME_FIELD)
-                .and_then(serde_json::Value::as_i64)
-                == Some(mark.mtime_ns)
+    Ok(taken.is_some_and(|info| match info.fields.get(TAG_FIELD) {
+        Some(tag) => {
+            tag.as_str() == Some(mark.tag.as_str())
+                && info
+                    .fields
+                    .get(MTIME_FIELD)
+                    .and_then(serde_json::Value::as_i64)
+                    == Some(mark.mtime_ns)
+        }
+        // A GitHub file's revision mirrored while the library was read-only names no tag. Its
+        // tag would be the Git blob id, which follows the bytes: the same bytes are the same
+        // item. (An outside change on GitHub is taken in by the sync itself, see
+        // [`adopt_outside_change`].)
+        None => {
+            mark.kind == SourceKind::Github && info.blob.is_some_and(|blob| blob.sha256 == sha256)
+        }
     }))
 }
 
@@ -406,11 +413,12 @@ async fn bring_in_step(
             }
             Ok(())
         }
+        // A stage that fails is answered: the caller keeps it to try again (see
+        // [`LiveStager::flush`]).
         Step::Restage => {
             LiveStager::new(state.clone(), kind)
-                .stage_git_current(doc, None)
-                .await;
-            Ok(())
+                .stage_git(doc, None, false)
+                .await
         }
     }
 }
@@ -478,6 +486,40 @@ pub(crate) async fn adopt_outside(state: &AppState, doc: DocId, kind: QueueKind)
     }
 }
 
+/// The GitHub sync has just taken an outside commit's version of `doc` (a file whose live room is
+/// open and has nothing queued, D180): the item's held bytes are committed on top of Git when
+/// they are not Git's current ones. The sync knows the change is GitHub's, so it is never taken
+/// for bytes of the room's own history, also when GitHub went back to bytes the room had before.
+/// A failure is logged: the room's next checkpoint looks again.
+pub(crate) async fn adopt_outside_change(state: &AppState, doc: DocId) {
+    let _aligned = state.live_aligns().lock().await;
+    adopt_outside_change_locked(state, doc).await;
+}
+
+/// [`adopt_outside_change`]; the caller holds [`AppState::live_aligns`].
+pub(crate) async fn adopt_outside_change_locked(state: &AppState, doc: DocId) {
+    let adopted = async {
+        let Some(held) = held_current(state, NodeId(doc.0)).await? else {
+            return Ok(());
+        };
+        if held.item.is_none() {
+            return Ok(());
+        }
+        match git_current(state, doc).await? {
+            Some((_, Some(blob))) if blob.sha256 == held.blob.sha256 => Ok(()),
+            None => Ok(()),
+            Some(_) => commit_on_top(state, doc, &held).await,
+        }
+    };
+    if let Err(error) = adopted.await {
+        eprintln!(
+            "sharecraft-server: a newer GitHub version of document {} was not taken into its live \
+             history yet: {error}",
+            doc.0
+        );
+    }
+}
+
 /// Before a room's last save is flushed, under the lock: a queued write older than the room's
 /// history (a stage was missed) has Git's current bytes queued again; otherwise as
 /// [`adopt_locked`].
@@ -503,6 +545,87 @@ async fn adopt_locked(state: &AppState, doc: DocId, kind: QueueKind) -> Result<(
 /// Whether a live room on `doc` is open, also one nobody is in any more that waits out its grace.
 pub(crate) fn live_room_open(state: &AppState, doc: DocId) -> bool {
     state.rooms().live_link(doc).is_some()
+}
+
+/// Test hook: the files whose live stages fail, as the records failing would.
+static STAGES_FAIL: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// While `fails`, every live stage of `node` fails as if the records refused it (tests only).
+#[doc(hidden)]
+pub fn fail_live_stages_for_tests(node: NodeId, fails: bool) {
+    let mut set = STAGES_FAIL.lock().unwrap_or_else(PoisonError::into_inner);
+    if fails {
+        set.insert(node.0);
+    } else {
+        set.remove(&node.0);
+    }
+}
+
+/// The write worker's turn over the files whose live room closed with checkpoints in Git that the
+/// queue did not take (`live_unstaged`, noted by [`LiveStager::flush`]): once no room is open on
+/// one, Git's current bytes are queued for its library, flushed as a room's last save is, and the
+/// note is forgotten. One that still cannot be queued (the store's writes blocked, the records
+/// failing) keeps its note for the next turn. A library no longer read and write has nothing to
+/// queue to.
+pub(crate) async fn retry_unstaged(state: &AppState) {
+    let db = state.db();
+    let nodes = match db.live_unstaged().await {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot list the live checkpoints to queue: {e}");
+            return;
+        }
+    };
+    for node in nodes {
+        let doc = DocId(node.0);
+        // An open room queues its own, when it empties.
+        if live_room_open(state, doc) {
+            continue;
+        }
+        let kind = match db.source_library_of(node).await {
+            Ok(Some(library)) => match db.source_of(library).await {
+                Ok(Some((config, _))) if config.mode == SourceMode::ReadWrite => {
+                    QueueKind::of(config.kind)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    eprintln!("sharecraft-server: cannot read a live file's library: {e}");
+                    continue;
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read a live file's library: {e}");
+                continue;
+            }
+        };
+        let queued = match kind {
+            Some(kind) => {
+                let _in_step = state.live_aligns().lock().await;
+                in_step_locked(state, doc, kind).await
+            }
+            None => Ok(()),
+        };
+        match queued {
+            Ok(()) => {
+                if let Err(e) = db.clear_live_unstaged(node).await {
+                    eprintln!("sharecraft-server: cannot forget a queued live checkpoint: {e}");
+                }
+                match db.flush_write(node, OffsetDateTime::now_utc()).await {
+                    Ok(true) => state.writes().wake(),
+                    Ok(false) => {}
+                    Err(e) => eprintln!(
+                        "sharecraft-server: a closed live room's last save waits the usual time: {e}"
+                    ),
+                }
+            }
+            Err(error) => eprintln!(
+                "sharecraft-server: a closed live room's last checkpoint of document {} is not \
+                 queued yet; it is tried again at the next turn: {error}",
+                doc.0
+            ),
+        }
+    }
 }
 
 /// Discard of `doc`'s queued save (design section 6), once the save is withdrawn: the file shows
@@ -788,6 +911,13 @@ impl LiveStager {
         let state = &self.state;
         let db = state.db();
         let node = NodeId(doc.0);
+        if STAGES_FAIL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&node.0)
+        {
+            return Err("the stage failed (test)".to_owned());
+        }
         let pending = db.pending_write(node).await.map_err(|e| e.to_string())?;
         let item = db.external_item(node).await.map_err(|e| e.to_string())?;
         let (library, path, current) = match (&pending, &item) {
@@ -940,6 +1070,9 @@ impl LiveStager {
     /// The room emptied: Git's current bytes are queued if a stage was missed, and the last save
     /// is not held back by the coalescing wait. A GitHub room's last save is committed at the
     /// sender's next turn, whatever the room cadence and the quiet time (D178).
+    ///
+    /// When Git's bytes cannot be queued now, the file is noted (`live_unstaged`) before the room
+    /// goes: the write worker queues them once no room is open on it ([`retry_unstaged`]).
     pub(crate) async fn flush(&self, doc: DocId) {
         {
             // Item bytes of the room's own history (a stage was missed) have Git's current
@@ -947,6 +1080,19 @@ impl LiveStager {
             let _in_step = self.state.live_aligns().lock().await;
             if let Err(error) = in_step_locked(&self.state, doc, self.kind).await {
                 self.stage_failed(doc, &error);
+                if let Err(e) = self
+                    .state
+                    .db()
+                    .note_live_unstaged(NodeId(doc.0), OffsetDateTime::now_utc())
+                    .await
+                {
+                    eprintln!(
+                        "sharecraft-server: a closed live room's last checkpoint of document {} \
+                         is in Git only and could not be noted to queue later; it is queued when \
+                         the file next opens: {e}",
+                        doc.0
+                    );
+                }
             }
         }
         if self.kind == QueueKind::GitHub {

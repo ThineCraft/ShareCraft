@@ -739,6 +739,44 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Notes that `node`'s live room closed with checkpoints in Git that its library's queue did
+    /// not take (the room's last stage failed): the write worker queues them once no room is open
+    /// on the file. A note already there keeps its time.
+    pub async fn note_live_unstaged(
+        &self,
+        node: NodeId,
+        now: OffsetDateTime,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "insert into live_unstaged (node_id, since) values ($1, $2) \
+             on conflict (node_id) do nothing",
+        )
+        .bind(node.0)
+        .bind(now)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// The files noted by [`Db::note_live_unstaged`], oldest first.
+    pub async fn live_unstaged(&self) -> Result<Vec<NodeId>, DbError> {
+        let nodes: Vec<Uuid> =
+            sqlx::query_scalar("select node_id from live_unstaged order by since, node_id")
+                .fetch_all(self.pool())
+                .await?;
+        Ok(nodes.into_iter().map(NodeId).collect())
+    }
+
+    /// Forgets the note of [`Db::note_live_unstaged`] on `node`: its bytes are queued, or there
+    /// is nothing left to queue.
+    pub async fn clear_live_unstaged(&self, node: NodeId) -> Result<(), DbError> {
+        sqlx::query("delete from live_unstaged where node_id = $1")
+            .bind(node.0)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     /// Withdraws the pending write of `node` if it still holds the content `sha256`. A tracked
     /// node's item gets a fresh revision (the staged one is withdrawn; its content is the
     /// store's again). Whether it was withdrawn.

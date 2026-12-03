@@ -490,6 +490,42 @@ async fn an_outside_push_between_commits_goes_under_the_room() {
     );
 }
 
+async fn unstaged_notes(env: &Env, doc: DocId) -> i64 {
+    sqlx::query_scalar("select count(*) from live_unstaged where node_id = $1")
+        .bind(doc.0)
+        .fetch_one(env.server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+/// A room whose last stage fails as it closes keeps its checkpoint noted, and the write worker
+/// queues it once the room has gone and the queue takes it: the room's last edits never stay in
+/// Git only.
+#[tokio::test]
+async fn a_failed_last_stage_is_queued_after_the_room_closes() {
+    let (env, doc) = live_env(Duration::from_secs(60)).await;
+    let (mut socket, _) = join(&env, doc, &env.admin, true).await;
+    server::fail_live_stages_for_tests(NodeId(doc.0), true);
+    checkpoint(&env, doc, &mut socket, 1, b"unqueued book").await;
+    assert_eq!(pending(&env, doc).await, None, "the stage failed");
+    leave(socket).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unstaged_notes(&env, doc).await == 0 {
+        assert!(Instant::now() < deadline, "the closing room noted nothing");
+        tokio::time::sleep(ms(50)).await;
+    }
+    common::wait_out_grace().await;
+    // Still failing: the note stays for the next turn.
+    env.send_at(Duration::ZERO).await;
+    assert_eq!(pending(&env, doc).await, None);
+    assert_eq!(unstaged_notes(&env, doc).await, 1);
+
+    server::fail_live_stages_for_tests(NodeId(doc.0), false);
+    assert_eq!(send_until_sent(&env).await, 1);
+    assert_eq!(book(&env).as_deref(), Some(&b"unqueued book"[..]));
+    assert_eq!(unstaged_notes(&env, doc).await, 0);
+}
+
 async fn switch_back(env: &Env, discard: bool) -> (StatusCode, Value) {
     env.call(
         &env.admin,
