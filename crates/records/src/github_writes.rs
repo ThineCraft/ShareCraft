@@ -78,6 +78,62 @@ impl Db {
         Ok(found.is_some())
     }
 
+    /// Records what the commits ending in `commit` do (the sender's own record, as JSON), before
+    /// the branch moves to it.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn record_github_landing(
+        &self,
+        library: NodeId,
+        commit: &str,
+        landing: &serde_json::Value,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "update github_commits set landing = $3 where library_id = $1 and commit_id = $2",
+        )
+        .bind(library.0)
+        .bind(commit)
+        .bind(landing)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// What the commits ending in `commit` do, while their entries are not finished.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn github_landing(
+        &self,
+        library: NodeId,
+        commit: &str,
+    ) -> Result<Option<serde_json::Value>, DbError> {
+        let landing: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+            "select landing from github_commits where library_id = $1 and commit_id = $2",
+        )
+        .bind(library.0)
+        .bind(commit)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(landing.flatten())
+    }
+
+    /// `library`'s commits' entries are finished: no landing waits.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn clear_github_landing(&self, library: NodeId) -> Result<(), DbError> {
+        sqlx::query(
+            "update github_commits set landing = null \
+             where library_id = $1 and landing is not null",
+        )
+        .bind(library.0)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     /// The last commit ShareCraft made on `library`'s branch.
     ///
     /// # Errors
@@ -169,6 +225,45 @@ impl Db {
                 .fetch_one(self.pool())
                 .await?;
         Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// The files of `library` that left the branch as executables (mode 100755).
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn github_executables(
+        &self,
+        library: NodeId,
+    ) -> Result<std::collections::HashSet<NodeId>, DbError> {
+        let nodes: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "select node_id from source_items where library_id = $1 and github_executable",
+        )
+        .bind(library.0)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(nodes.into_iter().map(NodeId).collect())
+    }
+
+    /// The files `left` left the branch; those of them in `executable` were executables.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn set_github_executable(
+        &self,
+        left: &[NodeId],
+        executable: &[NodeId],
+    ) -> Result<(), DbError> {
+        let left: Vec<uuid::Uuid> = left.iter().map(|n| n.0).collect();
+        let executable: Vec<uuid::Uuid> = executable.iter().map(|n| n.0).collect();
+        sqlx::query(
+            "update source_items set github_executable = (node_id = any($2)) \
+             where node_id = any($1)",
+        )
+        .bind(&left)
+        .bind(&executable)
+        .execute(self.pool())
+        .await?;
+        Ok(())
     }
 
     /// Keeps `library`'s LFS patterns, each `<folder>//<pattern>` (`//<pattern>` at the root).
@@ -273,6 +368,25 @@ impl Db {
         Ok(())
     }
 
+    /// Records that the file `node` is the Git blob `blob_sha` of `size` bytes on the branch.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn set_github_blob(
+        &self,
+        node: NodeId,
+        blob_sha: &str,
+        size: u64,
+    ) -> Result<(), DbError> {
+        sqlx::query("update source_items set blob_sha = $2, size = $3 where node_id = $1")
+            .bind(node.0)
+            .bind(blob_sha)
+            .bind(i64::try_from(size).unwrap_or(i64::MAX))
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     /// Holds `blob` as the current content of the GitHub file `node` at `revision` (pinned in the
     /// external-content cache): while its library is read and write, the item's revision and
     /// content are ShareCraft's, as a SharePoint item's are.
@@ -340,16 +454,27 @@ impl Db {
     }
 
     /// The branch of `library` is at `commit`, made by ShareCraft: the sync takes it as mirrored
-    /// (it asks GitHub afresh next time, with no entity tag).
+    /// (it asks GitHub afresh next time, with no entity tag). With `reread`, the commit carries
+    /// what GitHub changed that the library's items do not have yet (changed while their own
+    /// changes waited): the next sync reads the branch in full and applies it, as after a sync
+    /// applied in part.
     ///
     /// # Errors
     /// A database failure.
-    pub async fn github_sent(&self, library: NodeId, commit: &str) -> Result<(), DbError> {
+    pub async fn github_sent(
+        &self,
+        library: NodeId,
+        commit: &str,
+        reread: bool,
+    ) -> Result<(), DbError> {
         sqlx::query(
-            "update library_sources set last_commit = $2, etag = null where library_id = $1",
+            "update library_sources set last_commit = $2, \
+               etag = case when $3 then 'sharecraft:applied-in-part' else null end \
+             where library_id = $1",
         )
         .bind(library.0)
         .bind(commit)
+        .bind(reread)
         .execute(self.pool())
         .await?;
         Ok(())

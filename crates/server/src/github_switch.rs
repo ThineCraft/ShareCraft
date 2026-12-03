@@ -12,10 +12,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::{DocId, NodeId};
-use uuid::Uuid;
 use records::{NewEvent, SourceConfig, SourceKind, User};
 use revisions::Content;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::ApiError;

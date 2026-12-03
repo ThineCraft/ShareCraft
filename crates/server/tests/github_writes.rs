@@ -245,6 +245,52 @@ async fn a_commit_landed_before_a_restart_is_not_made_twice() {
 }
 
 #[tokio::test]
+async fn renames_landed_before_a_restart_are_finished_where_they_landed() {
+    let env = Env::new().await;
+    let readme = env.child(env.library, "readme.md").await;
+    let notes = env.child(env.library, "notes").await;
+    for (node, name) in [(readme, "intro.md"), (notes, "papers")] {
+        let (status, body) = env
+            .call(
+                &env.admin,
+                Method::PATCH,
+                &format!("/api/nodes/{}", node.0),
+                Some(json!({ "name": name })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // The commit lands and the branch moves; the server stops before it finishes the entries.
+    server::github::stop_after_next_move_for_tests(env.library);
+    env.send_at(ms(600)).await;
+    assert!(env.fake.file_at("main", "intro.md").is_some());
+    assert!(env.fake.file_at("main", "papers/a.md").is_some());
+    assert_eq!(env.queued().await, 2, "not finished");
+    // Later saves, then the next turns.
+    env.upload(env.library, "intro.md", b"later").await;
+    env.upload(notes, "a.md", b"later a").await;
+    env.drain().await;
+    assert_eq!(env.queued().await, 0);
+    assert_eq!(env.event_count("github.rename_dropped").await, 0);
+    assert_eq!(
+        env.fake.file_at("main", "intro.md").as_deref(),
+        Some(&b"later"[..])
+    );
+    assert_eq!(
+        env.fake.file_at("main", "papers/a.md").as_deref(),
+        Some(&b"later a"[..])
+    );
+    assert!(
+        env.fake.file_at("main", "readme.md").is_none(),
+        "not made again"
+    );
+    assert!(
+        env.fake.file_at("main", "notes/a.md").is_none(),
+        "not made again"
+    );
+}
+
+#[tokio::test]
 async fn the_sync_after_our_commit_changes_nothing() {
     let env = Env::new().await;
     env.upload(env.library, "mine.txt", b"mine").await;
@@ -330,6 +376,39 @@ async fn a_200_file_drop_is_paced() {
         assert!(span >= ms(50), "ten requests in {span:?}");
     }
     assert_eq!(env.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_batch_of_more_blobs_than_an_hour_takes_goes_over_several_hours() {
+    // Six content requests an hour: the write check took one.
+    let env = Env::with(|c| c.github_pace_hourly = 6).await;
+    let before = env.commits();
+    for i in 0..8 {
+        env.upload(
+            env.library,
+            &format!("{i}.bin"),
+            format!("\0{i}").as_bytes(),
+        )
+        .await;
+    }
+    env.send_at(ms(600)).await;
+    assert_eq!(away_reason(&env).await.as_deref(), Some("throttled"));
+    assert_eq!(env.commits(), before, "not yet");
+    // The next hour carries on from where the last stopped.
+    server::github::renew_pacers_for_tests();
+    env.send_at(Duration::from_secs(2 * 3600)).await;
+    assert_eq!(env.commits(), before + 1, "one commit");
+    assert_eq!(env.queued().await, 0);
+    for i in 0..8 {
+        assert!(env.fake.file_at("main", &format!("{i}.bin")).is_some());
+    }
+    let blobs = env
+        .fake
+        .content_requests()
+        .iter()
+        .filter(|(kind, _)| kind == "blob")
+        .count();
+    assert_eq!(blobs, 1 + 8, "the write check's, and each file's once");
 }
 
 // ---- Away, limits and rules after the switch (Task 7) ----
@@ -704,7 +783,10 @@ async fn a_read_write_library_keeps_its_branch_and_folder() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((config.branch.as_str(), config.folder.as_str()), ("main", ""));
+    assert_eq!(
+        (config.branch.as_str(), config.folder.as_str()),
+        ("main", "")
+    );
     // The poll time is not the branch: it still changes.
     let (status, answer) = change_source(&env, json!({ "poll_seconds": 600 })).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -728,7 +810,11 @@ async fn a_protected_branch_chosen_while_read_only_is_checked_on_the_way_back() 
         .await
         .unwrap();
     env.drain().await;
-    assert_eq!(env.fake.commits_on("dev").len(), before, "nothing committed");
+    assert_eq!(
+        env.fake.commits_on("dev").len(),
+        before,
+        "nothing committed"
+    );
     assert_eq!(
         env.server
             .records_db()

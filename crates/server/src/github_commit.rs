@@ -58,6 +58,18 @@ struct Pacer {
 /// are, so `lib.rs` is not edited.
 static PACERS: LazyLock<Mutex<HashMap<Uuid, Pacer>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Starts a new hour for every token's pacer, as if an hour had passed (tests only).
+pub fn renew_pacers_for_tests() {
+    for pacer in PACERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values_mut()
+    {
+        pacer.count = 0;
+        pacer.hour_from = OffsetDateTime::now_utc();
+    }
+}
+
 /// Waits until a content-creating request (blob, tree, commit, branch move) with the token
 /// `token_key` may go: at least `gap` after the one before, and at most `hourly` in an hour.
 ///
@@ -342,6 +354,11 @@ pub(crate) struct ItemAt {
     pub path: String,
     pub blob_sha: Option<String>,
     pub folder: bool,
+    /// In the bin (deleted on its own, not with the folder being restored): a restore of a
+    /// folder above it does not bring it back.
+    pub binned: bool,
+    /// An executable file (mode 100755): it comes back as one.
+    pub executable: bool,
 }
 
 /// The branch and the library's items as the commits planned so far leave them.
@@ -501,7 +518,10 @@ pub(crate) fn plan_steps(view: &mut View, steps: &[Step]) -> Planned {
                     path: path.clone(),
                     blob_sha: None,
                     folder: false,
+                    binned: false,
+                    executable: false,
                 });
+                item.executable = mode == GitMode::Executable;
                 item.branch = Some(target);
                 item.blob_sha = Some(git_sha.clone());
             }
@@ -517,6 +537,8 @@ pub(crate) fn plan_steps(view: &mut View, steps: &[Step]) -> Planned {
                     path: path.clone(),
                     blob_sha: None,
                     folder: true,
+                    binned: false,
+                    executable: false,
                 });
                 item.path = path;
                 item.folder = true;
@@ -571,13 +593,19 @@ pub(crate) fn plan_steps(view: &mut View, steps: &[Step]) -> Planned {
                     continue;
                 };
                 planned.lines.push(format!("Delete {old}"));
+                let before_delete = view.tree.clone();
                 view.tree.remove(&old);
                 for other in view.items.values_mut() {
-                    if other
+                    if let Some(at) = other
                         .branch
                         .as_deref()
-                        .is_some_and(|at| at == old || is_below(at, &old))
+                        .filter(|at| *at == old || is_below(at, &old))
                     {
+                        // Its mode, for a restore.
+                        other.executable = before_delete
+                            .entries
+                            .get(at)
+                            .is_some_and(|(mode, _)| *mode == GitMode::Executable);
                         other.branch = None;
                     }
                 }
@@ -586,26 +614,36 @@ pub(crate) fn plan_steps(view: &mut View, steps: &[Step]) -> Planned {
                 let Some(item) = view.items.get(node).cloned() else {
                     continue;
                 };
-                let mut put: Vec<(NodeId, String, String)> = Vec::new();
+                let mode = |other: &ItemAt| {
+                    if other.executable {
+                        GitMode::Executable
+                    } else {
+                        GitMode::File
+                    }
+                };
+                let mut put: Vec<(NodeId, String, String, GitMode)> = Vec::new();
                 if item.folder {
+                    // What was deleted with the folder comes back with it; what was deleted on
+                    // its own before stays in the bin.
                     for (id, other) in &view.items {
                         if other.branch.is_none()
+                            && !other.binned
                             && is_below(&other.path, &item.path)
                             && let Some(sha) = &other.blob_sha
                         {
-                            put.push((*id, other.path.clone(), sha.clone()));
+                            put.push((*id, other.path.clone(), sha.clone(), mode(other)));
                         }
                     }
                 } else if item.branch.is_none()
                     && let Some(sha) = &item.blob_sha
                 {
-                    put.push((*node, item.path.clone(), sha.clone()));
+                    put.push((*node, item.path.clone(), sha.clone(), mode(&item)));
                 }
                 if !put.is_empty() {
                     planned.lines.push(format!("Restore {}", item.path));
                 }
-                for (id, path, sha) in put {
-                    view.tree.set_file(&path, GitMode::File, &sha);
+                for (id, path, sha, mode) in put {
+                    view.tree.set_file(&path, mode, &sha);
                     if let Some(other) = view.items.get_mut(&id) {
                         other.branch = Some(path);
                     }
@@ -836,6 +874,8 @@ mod tests {
                     path: (*path).to_owned(),
                     blob_sha: Some((*blob).to_owned()),
                     folder: false,
+                    binned: false,
+                    executable: *mode == GitMode::Executable,
                 },
             );
             let mut at = parent_of(path);
@@ -857,6 +897,8 @@ mod tests {
                 path: path.to_owned(),
                 blob_sha: None,
                 folder: true,
+                binned: false,
+                executable: false,
             },
         );
     }
@@ -1059,6 +1101,64 @@ mod tests {
         );
         assert_eq!(p.changes, vec![blob("a.md", GitMode::File, &sha('a'))]);
         assert!(p.uploads.is_empty());
+    }
+
+    #[test]
+    fn a_restored_executable_stays_executable() {
+        let mut v = view(&[("run.sh", &sha('a'), GitMode::Executable)]);
+        plan_steps(
+            &mut v,
+            &[Step::Delete {
+                seq: 1,
+                node: node(100),
+            }],
+        );
+        // As a later turn reads it back: off the branch, recorded as an executable.
+        v.items.get_mut(&node(100)).unwrap().branch = None;
+        let p = plan_steps(
+            &mut v,
+            &[Step::Restore {
+                seq: 2,
+                node: node(100),
+            }],
+        );
+        assert_eq!(
+            p.changes,
+            vec![blob("run.sh", GitMode::Executable, &sha('a'))]
+        );
+    }
+
+    #[test]
+    fn a_folder_restore_leaves_what_was_binned_on_its_own() {
+        let mut v = view(&[
+            ("old/b.md", &sha('b'), GitMode::File),
+            ("old/c.md", &sha('c'), GitMode::File),
+        ]);
+        folder_item(&mut v, node(9), "old");
+        // c.md was deleted on its own first, then the folder.
+        plan_steps(
+            &mut v,
+            &[
+                Step::Delete {
+                    seq: 1,
+                    node: node(101),
+                },
+                Step::Delete {
+                    seq: 2,
+                    node: node(9),
+                },
+            ],
+        );
+        v.items.get_mut(&node(101)).unwrap().binned = true;
+        let p = plan_steps(
+            &mut v,
+            &[Step::Restore {
+                seq: 3,
+                node: node(9),
+            }],
+        );
+        assert_eq!(p.changes, vec![blob("old/b.md", GitMode::File, &sha('b'))]);
+        assert_eq!(v.items[&node(101)].branch, None, "c.md stays in the bin");
     }
 
     #[test]

@@ -352,13 +352,10 @@ async fn the_token_kind_is_for_those_who_manage_the_library() {
         .await
         .unwrap();
     let status_as = |user: &TestUser| {
-        let request = env
-            .server
-            .http(Some(user))
-            .get(
-                env.server
-                    .url(&format!("/api/libraries/{}/source", env.library.0)),
-            );
+        let request = env.server.http(Some(user)).get(
+            env.server
+                .url(&format!("/api/libraries/{}/source", env.library.0)),
+        );
         async move {
             let response = request.send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);

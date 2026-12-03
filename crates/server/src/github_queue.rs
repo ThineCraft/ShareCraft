@@ -112,6 +112,20 @@ pub fn set_keep_fails_for_tests(library: NodeId, fails: bool) {
     }
 }
 
+/// Test hook: the libraries whose next turn stops right after the branch moved, as a restart
+/// between the move and the finish would.
+static CRASH_AFTER_MOVE: LazyLock<Mutex<HashSet<Uuid>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Makes `library`'s next turn stop right after its branch moved, before its entries are
+/// finished, as a restart there would (tests only).
+pub fn stop_after_next_move_for_tests(library: NodeId) {
+    CRASH_AFTER_MOVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(library.0);
+}
+
 /// Why an outside version could not be kept: the sync stops, so nothing goes on top of it.
 const NOT_KEPT: &str = "A version changed on GitHub could not be kept in History, so nothing was \
      changed. ShareCraft tries again at the next update.";
@@ -573,7 +587,10 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
         return acted;
     }
     let cfg = state.config();
-    let mut turn = Turn::default();
+    let mut turn = Turn {
+        uploaded: uploaded_of(library),
+        ..Turn::default()
+    };
     for attempt in 0..=cfg.github_move_retries {
         match send(state, library, &taken, now, &mut turn).await {
             Ok(sent) => {
@@ -605,6 +622,39 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
         acted += drop_delete(state, library, &entry).await;
     }
     acted
+}
+
+/// The blobs sent for each library's commits not made yet, with when: a turn that stops part way
+/// (the token's hourly count spent, say) carries on at the next one from where it stopped, so a
+/// batch of more blobs than one hour's count still goes, over several hours. Forgotten once the
+/// commits land, and after a day (GitHub may let go of a blob no commit names).
+static UPLOADED: LazyLock<Mutex<HashMap<Uuid, HashMap<String, OffsetDateTime>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn uploaded_of(library: NodeId) -> HashSet<String> {
+    let now = OffsetDateTime::now_utc();
+    let mut all = UPLOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(sent) = all.get_mut(&library.0) else {
+        return HashSet::new();
+    };
+    sent.retain(|_, at| now - *at < time::Duration::DAY);
+    sent.keys().cloned().collect()
+}
+
+fn note_uploaded(library: NodeId, git_sha: &str) {
+    UPLOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(library.0)
+        .or_default()
+        .insert(git_sha.to_owned(), OffsetDateTime::now_utc());
+}
+
+fn forget_uploaded(library: NodeId) {
+    UPLOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&library.0);
 }
 
 /// What a turn carries from one try to the next.
@@ -670,15 +720,19 @@ async fn drop_delete(state: &AppState, library: NodeId, entry: &QueueEntry) -> u
             _ => break,
         }
     }
+    // Put back as the bin holds them, queueing nothing: their items keep their places on the
+    // branch, so the sync brings GitHub's version of each, and what GitHub added below them.
     for node in chain.into_iter().rev() {
         for actor in actors.iter().filter(|user| !user.disabled) {
-            match crate::sharepoint_write::restore(state, actor, node).await {
+            let restore = crate::tree::TreeOp::Restore { id: node };
+            match crate::tree::apply(state, actor, restore).await {
                 Ok(_) => break,
                 Err(e) => eprintln!(
                     "sharecraft-server: a file whose delete was dropped could not be restored: {e:?}"
                 ),
             }
         }
+        unhold_rows(db, library, node).await;
     }
     state.events().emit(NewEvent {
         kind: "github.delete_dropped",
@@ -689,6 +743,129 @@ async fn drop_delete(state: &AppState, library: NodeId, entry: &QueueEntry) -> u
         detail: serde_json::json!({}),
     });
     1
+}
+
+/// Puts the tracking rows of `node` (and of everything inside it), kept at the holding path
+/// (`.sharecraft-bin/<day>/<node>/<path>`) while it was in the bin, back at its place on the
+/// branch: the sync matches them there, so a file keeps its node and takes GitHub's version as a
+/// change. Logged, not answered.
+async fn unhold_rows(db: &records::Db, library: NodeId, node: NodeId) {
+    let rows = match db.source_items(library).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            eprintln!("sharecraft-server: the tracking of a restored item could not be read: {e}");
+            return;
+        }
+    };
+    let Some(row) = rows.iter().find(|row| row.node == node) else {
+        return;
+    };
+    let held = row.repository_path.trim_end_matches('/');
+    let Some(place) = held_place(held, node) else {
+        return;
+    };
+    let mut moves = vec![(held.to_owned(), place.to_owned())];
+    if row.blob_sha.is_none() {
+        moves.push((format!("{held}/"), format!("{place}/")));
+    }
+    for (from, to) in moves {
+        if let Err(e) = db.move_source_items(library, &from, &to).await {
+            eprintln!("sharecraft-server: the tracking of a restored item could not be moved: {e}");
+        }
+    }
+}
+
+/// The place on the branch of the holding path `held` of the bin entry `node`.
+fn held_place(held: &str, node: NodeId) -> Option<&str> {
+    if !crate::s3_write::is_held_path(held) {
+        return None;
+    }
+    let marker = format!("/{}/", node.0.hyphenated());
+    let at = held.find(&marker)?;
+    Some(&held[at + marker.len()..])
+}
+
+/// Whether a file below `folder` (`""`: anywhere) on the branch is not what ShareCraft recorded:
+/// changed on GitHub (another blob than the item's), or added there (no item has it).
+fn changed_below(view: &View, folder: &str) -> bool {
+    let recorded: HashMap<&str, Option<&str>> = view
+        .items
+        .values()
+        .filter(|item| !item.folder)
+        .filter_map(|item| {
+            item.branch
+                .as_deref()
+                .map(|at| (at, item.blob_sha.as_deref()))
+        })
+        .collect();
+    let prefix = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}/")
+    };
+    view.tree
+        .entries
+        .iter()
+        .filter(|(path, (mode, _))| {
+            *mode != crate::github::GitMode::Folder && path.starts_with(&prefix)
+        })
+        .any(|(path, (_, sha))| recorded.get(path.as_str()) != Some(&Some(sha.as_str())))
+}
+
+/// The recorded files whose blob on the branch (as `view` leaves it) is not the item's: changed
+/// on GitHub while a change above them waited, and carried by ShareCraft's commit.
+fn carried(view: &View) -> Vec<(NodeId, String)> {
+    view.items
+        .iter()
+        .filter(|(_, item)| !item.folder)
+        .filter_map(|(node, item)| {
+            let at = item.branch.as_deref()?;
+            let (_, sha) = view.tree.entries.get(at)?;
+            (item.blob_sha.as_deref() != Some(sha.as_str())).then(|| (*node, sha.clone()))
+        })
+        .collect()
+}
+
+/// Takes GitHub's content of each file of `carried` (see [`carried`]) as the file's current
+/// content, as a sync would: it shows in ShareCraft, and a later save goes on top of it. One that
+/// cannot be read now is left to the next sync, which reads the branch in full.
+async fn take_carried(state: &AppState, conn: &Conn, carried: &[(NodeId, String)]) {
+    let db = state.db();
+    for (node, sha) in carried {
+        let bytes = match state
+            .github()
+            .blob(&conn.repo, sha, Some(&conn.token), MAX_FILE_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("sharecraft-server: a file GitHub changed could not be read: {e}");
+                continue;
+            }
+        };
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let held = match state.blobs().write_bytes(bytes).await {
+            Ok(held) => held,
+            Err(e) => {
+                eprintln!("sharecraft-server: a file GitHub changed could not be kept: {e}");
+                continue;
+            }
+        };
+        let taken = async {
+            db.hold_github_content(
+                *node,
+                &records::new_external_revision(),
+                &held.blob(),
+                OffsetDateTime::now_utc(),
+            )
+            .await?;
+            db.set_github_blob(*node, sha, size).await
+        };
+        if let Err(e) = taken.await {
+            eprintln!("sharecraft-server: a file GitHub changed could not be recorded: {e}");
+        }
+        drop(held);
+    }
 }
 
 /// Makes the commits of `taken` and moves the branch; finishes the entries.
@@ -724,6 +901,43 @@ async fn send(
         // Moved outside: the sync takes it first, then the commits go on top of it.
         return Err(Halt::Rebuild);
     }
+    if conn.last_commit.as_deref() != Some(head.as_str()) {
+        // ShareCraft's own commits landed and their entries were not finished (a restart
+        // between the move and the finish): what they did is finished as recorded before the
+        // move, before anything is judged against the branch (a rename that landed is not taken
+        // for one GitHub undid); then the turn starts again with what still waits.
+        match db.github_landing(library, &head).await {
+            Ok(Some(recorded)) => match serde_json::from_value::<Landing>(recorded) {
+                Ok(landing) => {
+                    finish(state, library, &landing, &head, now).await?;
+                    return Err(Halt::Rebuild);
+                }
+                Err(e) => {
+                    eprintln!("sharecraft-server: a landed commit's record is unreadable: {e}")
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read ShareCraft's commits: {e}");
+                return Err(Halt::Stop);
+            }
+        }
+    }
+    // Only what still waits: entries finished meanwhile (by a landed commit above) are not sent
+    // again.
+    let waiting: HashSet<i64> = match db.write_queue(library).await {
+        Ok(queue) => queue.iter().map(|entry| entry.seq).collect(),
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a library's write queue: {e}");
+            return Err(Halt::Stop);
+        }
+    };
+    let still: Vec<QueueEntry> = taken
+        .iter()
+        .filter(|entry| waiting.contains(&entry.seq))
+        .cloned()
+        .collect();
+    let taken = still.as_slice();
     let listing = match github
         .tree_index(&conn.repo, &head_tree, Some(&conn.token))
         .await
@@ -744,10 +958,26 @@ async fn send(
         items: HashMap::new(),
         blobs: HashSet::new(),
     };
+    let executables = match db.github_executables(library).await {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read a library's items: {e}");
+            return Err(Halt::Stop);
+        }
+    };
     for item in &recorded {
         if let Some(sha) = &item.blob_sha {
             view.blobs.insert(sha.clone());
         }
+        // Off the branch: whether it is in the bin on its own (a folder's restore leaves it).
+        let binned = item.remote_id.is_none()
+            && match db.node(item.node).await {
+                Ok(found) => found.is_none_or(|node| node.deleted),
+                Err(e) => {
+                    eprintln!("sharecraft-server: cannot read a library's items: {e}");
+                    return Err(Halt::Stop);
+                }
+            };
         view.items.insert(
             item.node,
             ItemAt {
@@ -755,9 +985,12 @@ async fn send(
                 path: item.repository_path.clone(),
                 blob_sha: item.blob_sha.clone(),
                 folder: item.blob_sha.is_none(),
+                binned,
+                executable: executables.contains(&item.node),
             },
         );
     }
+    let before = view.tree.clone();
     view.blobs.extend(turn.uploaded.iter().cloned());
     let start: HashMap<NodeId, Option<String>> = view
         .items
@@ -771,6 +1004,10 @@ async fn send(
     let mut recreated: Vec<NodeId> = Vec::new();
     let mut dropped = 0;
     for entry in taken {
+        if turn.dropped_deletes.iter().any(|d| d.seq == entry.seq) {
+            // Dropped on an earlier try of this turn: restored once, when the claims end.
+            continue;
+        }
         let item = view.items.get(&entry.node);
         let at = item.and_then(|item| item.branch.clone());
         let on_branch = at
@@ -802,6 +1039,18 @@ async fn send(
                 && on_branch.as_ref().is_some_and(|(_, sha)| {
                     item.and_then(|item| item.blob_sha.as_deref()) != Some(sha.as_str())
                 }) =>
+            {
+                turn.dropped_deletes.push(entry.clone());
+            }
+            // A delete of a folder in which GitHub changed or added a file meanwhile is dropped
+            // the same way: the folder comes back, and the sync brings GitHub's files into it.
+            Queued::Op {
+                kind: OpKind::Delete,
+                ..
+            } if item.is_some_and(|item| item.folder)
+                && at
+                    .as_deref()
+                    .is_some_and(|folder| changed_below(&view, folder)) =>
             {
                 turn.dropped_deletes.push(entry.clone());
             }
@@ -865,6 +1114,7 @@ async fn send(
                 return Err(answer(state, library, &[save.seq], &e, now).await);
             }
             turn.uploaded.insert(upload.git_sha.clone());
+            note_uploaded(library, &upload.git_sha);
         }
         paced(state, library, &conn, now).await?;
         let tree = match github
@@ -922,8 +1172,10 @@ async fn send(
         parent = commit;
         parent_tree = tree;
     }
-    if !made.is_empty() {
-        // Recorded before the move: a restart after it finds the commit ShareCraft's own.
+    let landing = landing_of(&plans, &view, &before, &start, &landed_in);
+    if let Some(last) = made.last() {
+        // Recorded before the move: a restart after it finds the commits ShareCraft's own, and
+        // finishes their entries as they landed.
         for m in &made {
             let record = NewGithubCommit {
                 library,
@@ -938,6 +1190,20 @@ async fn send(
                 eprintln!("sharecraft-server: cannot record a GitHub commit: {e}");
                 return Err(Halt::Stop);
             }
+        }
+        let recorded = match serde_json::to_value(&landing) {
+            Ok(value) => {
+                db.record_github_landing(library, &last.commit, &value)
+                    .await
+            }
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot record what a commit does: {e}");
+                return Err(Halt::Stop);
+            }
+        };
+        if let Err(e) = recorded {
+            eprintln!("sharecraft-server: cannot record what a commit does: {e}");
+            return Err(Halt::Stop);
         }
         paced(state, library, &conn, now).await?;
         if let Err(e) = github
@@ -964,11 +1230,17 @@ async fn send(
             }
             return Err(halt);
         }
+        if CRASH_AFTER_MOVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&library.0)
+        {
+            return Err(Halt::Stop);
+        }
     }
-    finish(
-        state, library, &plans, &view, &start, &parent, &landed_in, now,
-    )
-    .await?;
+    finish(state, library, &landing, &parent, now).await?;
+    take_carried(state, &conn, &carried(&view)).await;
+    forget_uploaded(library);
     for node in recreated {
         state.events().emit(NewEvent {
             kind: "github.recreated",
@@ -996,18 +1268,104 @@ async fn send(
     Ok(taken.len().saturating_sub(skipped) + dropped)
 }
 
-/// Finishes the entries of `plans` once the branch is at `head`, under the source lock: each
-/// save's item takes its blob and path (and a `sent` version), each structure change is done,
-/// a new folder still empty stays queued, and every item's path on the branch is recorded.
-#[allow(clippy::too_many_arguments)]
+/// What a turn's commits did, as the entries are finished once the branch has them. Recorded
+/// with the last commit before the branch moves (`github_commits.landing`), so a restart between
+/// the move and the finish finishes them as they landed (paths included).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Landing {
+    /// Each save: its item takes its blob and path, and a `sent` version.
+    saves: Vec<LandedSave>,
+    /// Each structure change that is done (a new folder still empty stays queued).
+    ops: Vec<i64>,
+    /// Every item whose place on the branch changed: its path, or none (off the branch).
+    places: Vec<(Uuid, Option<String>)>,
+    /// The files that left the branch as executables.
+    executable: Vec<Uuid>,
+    /// The commits carry what GitHub changed that the items do not have yet.
+    reread: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct LandedSave {
+    node: Uuid,
+    sha256: [u8; 32],
+    size: u64,
+    git_sha: String,
+    by: Uuid,
+    commit: Option<String>,
+    at: Option<String>,
+}
+
+/// The [`Landing`] of `plans` on `view` (the branch as the commits leave it; `before` and
+/// `start` as it was).
+fn landing_of(
+    plans: &[(UserId, Planned, Vec<Save>)],
+    view: &View,
+    before: &BranchTree,
+    start: &HashMap<NodeId, Option<String>>,
+    landed_in: &HashMap<i64, String>,
+) -> Landing {
+    let mut landing = Landing {
+        // What GitHub changed while the items' own changes waited (kept back by the sync then,
+        // and carried by these commits, a folder moved whole say) is not in the items yet: the
+        // next sync reads the branch in full, so it shows, and a later save is judged against
+        // it (D180).
+        reread: changed_below(view, ""),
+        ..Landing::default()
+    };
+    for (by, planned, saves) in plans {
+        for save in saves {
+            landing.saves.push(LandedSave {
+                node: save.node.0,
+                sha256: save.sha256,
+                size: save.size,
+                git_sha: save.git_sha.clone(),
+                by: by.0,
+                commit: landed_in.get(&save.seq).cloned(),
+                at: view
+                    .items
+                    .get(&save.node)
+                    .and_then(|item| item.branch.clone()),
+            });
+        }
+        let saved: HashSet<i64> = saves.iter().map(|save| save.seq).collect();
+        let waiting: HashSet<i64> = planned
+            .skipped_folders
+            .iter()
+            .filter_map(|node| planned.folder_seqs.get(node).copied())
+            .collect();
+        landing.ops.extend(
+            planned
+                .seqs
+                .iter()
+                .filter(|seq| !saved.contains(seq) && !waiting.contains(seq)),
+        );
+    }
+    for (node, item) in &view.items {
+        let was = start.get(node).cloned().flatten();
+        if was == item.branch {
+            continue;
+        }
+        landing.places.push((node.0, item.branch.clone()));
+        if item.branch.is_none()
+            && was
+                .and_then(|path| before.entries.get(&path).map(|(mode, _)| *mode))
+                .is_some_and(|mode| mode == crate::github::GitMode::Executable)
+        {
+            landing.executable.push(node.0);
+        }
+    }
+    landing
+}
+
+/// Finishes what `landing` did once the branch is at `head`, under the source lock: each save's
+/// item takes its blob and path (and a `sent` version), each structure change is done, and every
+/// item's path on the branch is recorded. The landing's record is let go.
 async fn finish(
     state: &AppState,
     library: NodeId,
-    plans: &[(UserId, Planned, Vec<Save>)],
-    view: &View,
-    start: &HashMap<NodeId, Option<String>>,
+    landing: &Landing,
     head: &str,
-    landed_in: &HashMap<i64, String>,
     now: OffsetDateTime,
 ) -> Result<(), Halt> {
     let db = state.db();
@@ -1018,73 +1376,70 @@ async fn finish(
         eprintln!("sharecraft-server: cannot record what was committed to GitHub: {e}");
         Halt::Stop
     };
-    db.github_sent(library, head).await.map_err(failed)?;
-    for (by, planned, saves) in plans {
-        for save in saves {
-            let at = view
-                .items
-                .get(&save.node)
-                .and_then(|item| item.branch.clone());
-            db.finish_write_as(
-                save.node,
-                &save.sha256,
-                &save.git_sha,
-                save.size,
-                now,
-                at.as_deref(),
-            )
-            .await
-            .map_err(failed)?;
-            let commit = landed_in.get(&save.seq).map(String::as_str);
-            let version = NewVersion {
-                library,
-                node: save.node,
-                graph_version: commit,
-                label: None,
+    db.github_sent(library, head, landing.reread)
+        .await
+        .map_err(failed)?;
+    for save in &landing.saves {
+        let node = NodeId(save.node);
+        db.finish_write_as(
+            node,
+            &save.sha256,
+            &save.git_sha,
+            save.size,
+            now,
+            save.at.as_deref(),
+        )
+        .await
+        .map_err(failed)?;
+        let version = NewVersion {
+            library,
+            node,
+            graph_version: save.commit.as_deref(),
+            label: None,
+            size: save.size,
+            modified_ns: None,
+            modified_by: None,
+            by_user: Some(UserId(save.by)),
+            blob: Some(revisions::BlobRef {
+                sha256: save.sha256,
                 size: save.size,
-                modified_ns: None,
-                modified_by: None,
-                by_user: Some(*by),
-                blob: Some(save.blob),
-                reason: VersionReason::Sent,
-                covered: false,
-                // The clock's time, not the turn's: the covered versions kept after it are the
-                // ones the next commit names (see `covered_of`).
-                now: OffsetDateTime::now_utc(),
-            };
-            if let Err(e) = db.record_version(&version).await {
-                eprintln!("sharecraft-server: cannot record a sent version: {e}");
-            }
-        }
-        let saved: HashSet<i64> = saves.iter().map(|save| save.seq).collect();
-        let waiting: HashSet<i64> = planned
-            .skipped_folders
-            .iter()
-            .filter_map(|node| planned.folder_seqs.get(node).copied())
-            .collect();
-        for seq in planned
-            .seqs
-            .iter()
-            .filter(|seq| !saved.contains(seq) && !waiting.contains(seq))
-        {
-            db.finish_op(*seq).await.map_err(failed)?;
+            }),
+            reason: VersionReason::Sent,
+            covered: false,
+            // The clock's time, not the turn's: the covered versions kept after it are the
+            // ones the next commit names (see `covered_of`).
+            now: OffsetDateTime::now_utc(),
+        };
+        if let Err(e) = db.record_version(&version).await {
+            eprintln!("sharecraft-server: cannot record a sent version: {e}");
         }
     }
-    // Every item whose place on the branch changed.
+    for seq in &landing.ops {
+        db.finish_op(*seq).await.map_err(failed)?;
+    }
     let mut gone = Vec::new();
-    for (node, item) in &view.items {
-        if start.get(node).cloned().flatten() == item.branch {
-            continue;
-        }
-        match &item.branch {
-            Some(path) => db.set_remote_id(*node, path).await.map_err(failed)?,
-            None => gone.push(*node),
+    for (node, place) in &landing.places {
+        match place {
+            Some(path) => db
+                .set_remote_id(NodeId(*node), path)
+                .await
+                .map_err(failed)?,
+            None => gone.push(NodeId(*node)),
         }
     }
     if !gone.is_empty() {
         db.clear_remote_ids(&gone).await.map_err(failed)?;
+        // Each file that left the branch keeps its mode, so a restore brings it back as it was.
+        let executable: Vec<NodeId> = landing.executable.iter().copied().map(NodeId).collect();
+        db.set_github_executable(&gone, &executable)
+            .await
+            .map_err(failed)?;
     }
+    db.clear_github_landing(library).await.map_err(failed)?;
     drop(lock);
+    if landing.reread {
+        state.sources().wake(library);
+    }
     Ok(())
 }
 

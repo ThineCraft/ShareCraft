@@ -2217,6 +2217,7 @@ async fn protect_queued<T>(
     library: NodeId,
     recorded: &[SourceItem],
     listing: &mut Listing<T>,
+    paths: bool,
 ) -> Result<(), SyncError> {
     let queued = db.queued_nodes(library).await.map_err(db_failed)?;
     if queued.nodes.is_empty() && queued.deleted_remote_ids.is_empty() {
@@ -2273,12 +2274,38 @@ async fn protect_queued<T>(
             }
         }
     }
+    // GitHub track: where an item is named by its path, what is below a folder whose delete is
+    // queued is ShareCraft's too: it keeps its recorded entry and nothing new is added below it
+    // (the sender judges what GitHub changed there, D180).
+    let below_deleted: Vec<String> = if paths {
+        queued
+            .deleted_remote_ids
+            .iter()
+            .map(|id| format!("{}/", id.trim_end_matches('/')))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let is_below_deleted = |id: &str| {
+        below_deleted
+            .iter()
+            .any(|folder| id.starts_with(folder.as_str()))
+    };
+    for item in recorded {
+        if let Some(id) = &item.remote_id
+            && is_below_deleted(id)
+        {
+            listing.protected.insert(item.node);
+        }
+    }
     // A protected item keeps its recorded entry: the listing's own entry of it (by its
     // SharePoint id, at the place it had before a queued move) is dropped, as is an item whose
     // delete is queued.
     listing.entries.retain(|entry| {
         entry.remote_id.as_ref().is_none_or(|id| {
-            !queued.deleted_remote_ids.contains(id) && !protected_ids.contains(id.as_str())
+            !queued.deleted_remote_ids.contains(id)
+                && !protected_ids.contains(id.as_str())
+                && !is_below_deleted(id)
         })
     });
     Ok(())
@@ -2356,7 +2383,14 @@ async fn run<S: StorageSource>(
     if queued_kind.is_some_and(|kind| kind == crate::write_queue::QueueKind::SharePoint)
         || (queued_kind.is_some() && config.mode == SourceMode::ReadWrite)
     {
-        protect_queued(db, library, &recorded, &mut listing).await?;
+        protect_queued(
+            db,
+            library,
+            &recorded,
+            &mut listing,
+            config.kind == SourceKind::Github,
+        )
+        .await?;
     }
     let protected_paths: HashSet<String> = recorded
         .iter()

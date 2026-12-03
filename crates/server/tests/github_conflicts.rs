@@ -177,14 +177,16 @@ async fn a_covered_version_is_named_after_a_restart() {
     })
     .await
     .unwrap();
-    db.github_sent(library, &theirs.sha).await.unwrap();
+    db.github_sent(library, &theirs.sha, false).await.unwrap();
     env.drain().await;
     assert_eq!(covered_count(&env, readme).await, 1, "kept once");
     let head = &env.fake.commits_on("main")[0];
     assert_eq!(head.parent.as_deref(), Some(theirs.sha.as_str()));
     assert!(
-        head.message
-            .contains(&format!("readme.md replaces the version from {} by Theo", &theirs.sha[..7])),
+        head.message.contains(&format!(
+            "readme.md replaces the version from {} by Theo",
+            &theirs.sha[..7]
+        )),
         "{}",
         head.message
     );
@@ -247,6 +249,143 @@ async fn our_delete_of_a_file_changed_on_github_is_dropped() {
     // Back in ShareCraft.
     env.child(notes, "a.md").await;
     assert_eq!(env.queued().await, 0);
+}
+
+/// Deletes the folder `notes` in ShareCraft, lets `outside` change what GitHub has below it, and
+/// sends with another change whose move is refused once (a rebuild): the delete is dropped once,
+/// GitHub keeps the folder, and the sync brings GitHub's files back into it.
+async fn folder_delete_dropped(outside: impl FnOnce(&Env), path: &str, bytes: &[u8]) {
+    let env = Env::new().await;
+    let notes = env.child(env.library, "notes").await;
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::DELETE,
+            &format!("/api/nodes/{}", notes.0),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    env.upload(env.library, "other.txt", b"other").await;
+    outside(&env);
+    env.fake
+        .push_before_next_move(&[("unrelated.md", b"unrelated".to_vec())]);
+    env.drain().await;
+    env.events("github.delete_dropped", 1).await;
+    assert_eq!(
+        env.event_count("github.delete_dropped").await,
+        1,
+        "dropped and restored once"
+    );
+    assert_eq!(env.fake.file_at("main", path).as_deref(), Some(bytes));
+    assert!(env.fake.file_at("main", "other.txt").is_some());
+    // The tracking of what came back is at its place on the branch again, not in the bin's.
+    let held: i64 = sqlx::query_scalar(
+        "select count(*) from source_items where library_id = $1 \
+         and repository_path like '.sharecraft-bin/%'",
+    )
+    .bind(env.library.0)
+    .fetch_one(env.server.records_db().test_pool())
+    .await
+    .unwrap();
+    assert_eq!(held, 0);
+    sync_once(&env.state, env.library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let notes = env.child(env.library, "notes").await;
+    let name = path.rsplit('/').next().unwrap();
+    let file = env.child(notes, name).await;
+    let response = env
+        .server
+        .http(Some(&env.admin))
+        .get(env.server.url(&format!("/api/docs/{}/content", file.0)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        &response.bytes().await.unwrap()[..],
+        bytes,
+        "GitHub's version"
+    );
+}
+
+#[tokio::test]
+async fn our_delete_of_a_folder_with_a_file_changed_on_github_is_dropped() {
+    folder_delete_dropped(
+        |env| {
+            env.fake
+                .push("main", &[("notes/a.md", b"changed there".to_vec())]);
+        },
+        "notes/a.md",
+        b"changed there",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn our_delete_of_a_folder_with_a_file_added_on_github_is_dropped() {
+    folder_delete_dropped(
+        |env| {
+            env.fake
+                .push("main", &[("notes/new.md", b"added there".to_vec())]);
+        },
+        "notes/new.md",
+        b"added there",
+    )
+    .await;
+}
+
+async fn content_of(env: &Env, node: collab_core::ids::NodeId) -> Vec<u8> {
+    let response = env
+        .server
+        .http(Some(&env.admin))
+        .get(env.server.url(&format!("/api/docs/{}/content", node.0)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.bytes().await.unwrap().to_vec()
+}
+
+#[tokio::test]
+async fn an_outside_edit_carried_by_our_folder_rename_shows_here() {
+    let env = Env::new().await;
+    let notes = env.child(env.library, "notes").await;
+    let a = env.child(notes, "a.md").await;
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::PATCH,
+            &format!("/api/nodes/{}", notes.0),
+            Some(json!({ "name": "papers" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    env.fake
+        .push("main", &[("notes/a.md", b"edited there".to_vec())]);
+    env.drain().await;
+    assert_eq!(
+        env.fake.file_at("main", "papers/a.md").as_deref(),
+        Some(&b"edited there"[..]),
+        "the folder moved whole, with GitHub's edit"
+    );
+    sync_once(&env.state, env.library, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(content_of(&env, a).await, b"edited there", "it shows here");
+    // A later save goes on top of GitHub's edit, not of the version before it.
+    env.upload(notes, "a.md", b"mine").await;
+    env.drain().await;
+    assert_eq!(
+        env.fake.file_at("main", "papers/a.md").as_deref(),
+        Some(&b"mine"[..])
+    );
+    let head = &env.fake.commits_on("main")[0];
+    assert!(
+        head.message.starts_with("Update papers/a.md"),
+        "{}",
+        head.message
+    );
 }
 
 #[tokio::test]
