@@ -934,6 +934,7 @@ async fn queue_status_matches_the_sharepoint_answer() {
                 "bytes_held": 0,
                 "version_bytes": 0,
                 "ready": true,
+                "out_of_room": false,
             },
             "write_state": "away",
             "away_since": "2026-12-01T10:00:00Z",
