@@ -368,55 +368,13 @@ pub(crate) async fn to_read_only(
             }
         }
     }
-    if !queue.is_empty() {
-        if !discard_waiting {
-            return Err(ApiError::GithubWritesWaiting(
-                u64::try_from(queue.len()).unwrap_or(u64::MAX),
-            ));
-        }
-        let _deciding = crate::write_queue::deciding().await;
-        if queue
-            .iter()
-            .any(|entry| crate::write_queue::delete_in_flight(library, entry.seq))
-        {
-            return Err(ApiError::Busy);
-        }
-        let now = time::OffsetDateTime::now_utc();
-        for entry in &queue {
-            if let records::Queued::Content(write) = &entry.what {
-                let version = records::NewVersion {
-                    library,
-                    node: entry.node,
-                    graph_version: None,
-                    label: None,
-                    size: write.blob.size,
-                    modified_ns: None,
-                    modified_by: None,
-                    by_user: Some(entry.by),
-                    blob: Some(write.blob),
-                    reason: records::VersionReason::Covered,
-                    covered: true,
-                    now,
-                };
-                db.record_version(&version)
-                    .await
-                    .map_err(|e| ApiError::unavailable(&e))?;
-            }
-            state.events().emit(NewEvent {
-                kind: "source.write_discarded",
-                actor: Some(actor.id),
-                subject: None,
-                document: None,
-                node: Some(entry.node),
-                detail: json!({ "library": library.0.to_string() }),
-            });
-        }
-        let seqs: Vec<i64> = queue.iter().map(|entry| entry.seq).collect();
-        db.drop_entries(&seqs)
-            .await
-            .map_err(|e| ApiError::unavailable(&e))?;
-    }
-    crate::source_switch::to_read_only(state, actor, library).await?;
+    // Every refusal is judged before anything is dropped: the changes that wait are discarded
+    // only once the switch goes ahead, under the library's gate, while the sender is fenced off
+    // (a turn under way finishes first, so nothing discarded lands on the branch after it).
+    crate::source_switch::to_read_only_then(state, actor, library, || {
+        discard_waiting_changes(state, actor, library, discard_waiting)
+    })
+    .await?;
     db.release_github_content(library)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
@@ -425,6 +383,80 @@ pub(crate) async fn to_read_only(
         .map_err(|e| ApiError::unavailable(&e))?;
     state.sources().wake(library);
     Ok(())
+}
+
+/// How long a switch back to read-only waits for a turn of the sender under way.
+const SENDER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The switch's own step (see [`to_read_only`]): fences the sender off (`Busy` when a turn
+/// under way does not end within [`SENDER_WAIT`]), then reads the queue afresh and, told to,
+/// keeps each waiting change in History and drops it. The fence is answered, to be held until
+/// the mode has changed.
+async fn discard_waiting_changes(
+    state: &AppState,
+    actor: &User,
+    library: NodeId,
+    discard_waiting: bool,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ApiError> {
+    let fence = crate::github_queue::sending_fence(library);
+    let fenced = tokio::time::timeout(SENDER_WAIT, fence.lock_owned())
+        .await
+        .map_err(|_| ApiError::Busy)?;
+    let db = state.db();
+    let queue = db
+        .write_queue(library)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    if queue.is_empty() {
+        return Ok(fenced);
+    }
+    if !discard_waiting {
+        return Err(ApiError::GithubWritesWaiting(
+            u64::try_from(queue.len()).unwrap_or(u64::MAX),
+        ));
+    }
+    let _deciding = crate::write_queue::deciding().await;
+    if queue
+        .iter()
+        .any(|entry| crate::write_queue::delete_in_flight(library, entry.seq))
+    {
+        return Err(ApiError::Busy);
+    }
+    let now = time::OffsetDateTime::now_utc();
+    for entry in &queue {
+        if let records::Queued::Content(write) = &entry.what {
+            let version = records::NewVersion {
+                library,
+                node: entry.node,
+                graph_version: None,
+                label: None,
+                size: write.blob.size,
+                modified_ns: None,
+                modified_by: None,
+                by_user: Some(entry.by),
+                blob: Some(write.blob),
+                reason: records::VersionReason::Covered,
+                covered: true,
+                now,
+            };
+            db.record_version(&version)
+                .await
+                .map_err(|e| ApiError::unavailable(&e))?;
+        }
+        state.events().emit(NewEvent {
+            kind: "source.write_discarded",
+            actor: Some(actor.id),
+            subject: None,
+            document: None,
+            node: Some(entry.node),
+            detail: json!({ "library": library.0.to_string() }),
+        });
+    }
+    let seqs: Vec<i64> = queue.iter().map(|entry| entry.seq).collect();
+    db.drop_entries(&seqs)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    Ok(fenced)
 }
 #[cfg(test)]
 mod tests {

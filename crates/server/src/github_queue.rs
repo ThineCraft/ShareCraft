@@ -10,14 +10,15 @@
 //! commit recorded, so the sync never takes ShareCraft's own commit for an outside change.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use collab_core::ids::{NodeId, UserId};
 use records::{
     NewEvent, NewGithubCommit, NewVersion, OpKind, QueueEntry, Queued, ScanState, SourceConfig,
-    VersionReason,
+    SourceMode, VersionReason,
 };
 use time::OffsetDateTime;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -124,6 +125,53 @@ pub fn stop_after_next_move_for_tests(library: NodeId) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(library.0);
+}
+
+/// Per library, the fence of its sender: held for a whole turn, and by a switch back to
+/// read-only from before it drops the waiting changes until the mode has changed. A turn never
+/// overlaps a switch, so a change the switch discards never lands on the branch after it.
+static SENDING: LazyLock<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The sender fence of `library` (see [`SENDING`]).
+pub(crate) fn sending_fence(library: NodeId) -> Arc<tokio::sync::Mutex<()>> {
+    Arc::clone(
+        SENDING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(library.0)
+            .or_default(),
+    )
+}
+
+/// The notice given when a paused turn is reached and the one that lets it go.
+type Pause = (Arc<Notify>, Arc<Notify>);
+
+/// Per library, a turn paused once its commits are made, before the branch moves (tests only).
+static BEFORE_MOVE: LazyLock<Mutex<HashMap<Uuid, Pause>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Pauses `library`'s next turn once its commits are made, before the branch moves (tests
+/// only). Answers the notice given when it is reached and the one that lets it go.
+pub fn pause_before_next_move_for_tests(library: NodeId) -> Pause {
+    let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    BEFORE_MOVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(library.0, gate.clone());
+    gate
+}
+
+/// Waits at `library`'s before-the-move gate, if a test set one.
+async fn before_move_gate(library: NodeId) {
+    let gate = BEFORE_MOVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&library.0);
+    if let Some((reached, release)) = gate {
+        reached.notify_one();
+        release.notified().await;
+    }
 }
 
 /// Why an outside version could not be kept: the sync stops, so nothing goes on top of it.
@@ -543,6 +591,9 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
         Gate::Probe => true,
         Gate::Normal => false,
     };
+    // Held for the whole turn: the switch back to read-only waits for it, so nothing it
+    // discards can land on the branch after it (see `sending_fence`).
+    let _sending = sending_fence(library).lock_owned().await;
     let db = state.db();
     let queue = match db.write_queue(library).await {
         Ok(queue) => queue,
@@ -1206,6 +1257,22 @@ async fn send(
             return Err(Halt::Stop);
         }
         paced(state, library, &conn, now).await?;
+        before_move_gate(library).await;
+        // Only a library still read and write has its branch moved: a switch back to read-only
+        // made meanwhile leaves the commits unreferenced.
+        match db.source_of(library).await {
+            Ok(Some((config, _))) if config.mode == SourceMode::ReadWrite => {}
+            Ok(_) => {
+                if let Err(e) = db.clear_github_landing(library).await {
+                    eprintln!("sharecraft-server: cannot let go of what a commit does: {e}");
+                }
+                return Err(Halt::Stop);
+            }
+            Err(e) => {
+                eprintln!("sharecraft-server: cannot read a library's mode: {e}");
+                return Err(Halt::Stop);
+            }
+        }
         if let Err(e) = github
             .move_branch(&conn.repo, &conn.token, &conn.config.branch, &parent)
             .await

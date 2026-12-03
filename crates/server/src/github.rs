@@ -28,7 +28,9 @@ use crate::secrets::Secret;
 pub use crate::source::{EntryKind, TreeEntry};
 // GitHub track: the write-back's test hooks (its modules are private to the crate).
 pub use crate::github_commit::renew_pacers_for_tests;
-pub use crate::github_queue::{set_keep_fails_for_tests, stop_after_next_move_for_tests};
+pub use crate::github_queue::{
+    pause_before_next_move_for_tests, set_keep_fails_for_tests, stop_after_next_move_for_tests,
+};
 
 /// The `User-Agent` GitHub requires: fixed, naming the product and nobody in particular.
 const USER_AGENT_VALUE: &str = "ThineCraft-ShareCraft";

@@ -666,6 +666,26 @@ async fn an_lfs_path_is_read_only() {
     assert_eq!(body["error"], "github_lfs_path");
     // An editor's save and History's restore are refused as an upload is.
     let art = env.child(env.library, "art.psd").await;
+    // The file's answer says so, for the page's note.
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::GET,
+            &format!("/api/docs/{}", art.0),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["external"]["lfs"], true, "{body}");
+    let (_, body) = env
+        .call(
+            &env.admin,
+            Method::GET,
+            &format!("/api/docs/{}", readme.0),
+            None,
+        )
+        .await;
+    assert!(body["external"].get("lfs").is_none(), "{body}");
     let saved = server::source_write::checkpoint_for_tests(
         &env.state,
         collab_core::ids::DocId(art.0),
@@ -755,6 +775,66 @@ async fn back_to_read_only_discards_into_history_when_told() {
         .filter(|v| v.covered)
         .count();
     assert_eq!(covered, 1, "the discarded bytes in History");
+}
+
+/// A switch back made while a turn's commits are made but the branch has not moved yet waits
+/// for the turn: the change lands, nothing is discarded, and the library ends read-only. Never
+/// both (a change kept in History as discarded that is on the branch too).
+#[tokio::test]
+async fn a_switch_back_waits_for_the_turn_under_way() {
+    let env = Env::new().await;
+    env.upload(env.library, "readme.md", b"sent").await;
+    let (reached, release) = server::github::pause_before_next_move_for_tests(env.library);
+    let switching = async {
+        reached.notified().await;
+        let mut switch = Box::pin(switch_back(&env, true));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut switch)
+                .await
+                .is_err(),
+            "the switch waits while the turn is under way"
+        );
+        release.notify_one();
+        switch.await
+    };
+    let ((status, body), _) = tokio::join!(switching, env.drain());
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mode"], "read_only");
+    assert_eq!(
+        env.fake.file_at("main", "readme.md").as_deref(),
+        Some(&b"sent"[..]),
+        "the turn under way landed"
+    );
+    assert_eq!(env.event_count("source.write_discarded").await, 0);
+    assert_eq!(env.queued().await, 0);
+}
+
+/// A switch back that is refused (a file has live edits not saved yet) drops nothing: the
+/// changes that wait stay queued.
+#[tokio::test]
+async fn a_refused_switch_back_keeps_what_waits() {
+    let env = Env::new().await;
+    let readme = env.upload(env.library, "readme.md", b"waiting").await;
+    sqlx::query("insert into live_logs (document_id, head, format) values ($1, 3, 'xlsx')")
+        .bind(readme.0)
+        .execute(env.server.records_db().test_pool())
+        .await
+        .unwrap();
+    let (status, body) = switch_back(&env, true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "sharepoint_unsaved_edits", "{body}");
+    assert_eq!(env.queued().await, 1, "nothing dropped");
+    assert_eq!(env.event_count("source.write_discarded").await, 0);
+    let covered = env
+        .server
+        .records_db()
+        .versions_of(readme)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.covered)
+        .count();
+    assert_eq!(covered, 0, "nothing kept as discarded");
 }
 
 async fn change_source(env: &Env, body: Value) -> (StatusCode, Value) {
