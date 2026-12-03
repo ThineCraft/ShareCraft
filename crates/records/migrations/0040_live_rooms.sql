@@ -7,3 +7,8 @@ create table live_unstaged (
   node_id uuid primary key references nodes(id) on delete cascade,
   since timestamptz not null
 );
+
+-- A queued change that is a live room's checkpoint: only such a change is held by its room's
+-- cadence and names the room's editors as co-authors (D178). A later save of the file that is
+-- not a room's (an upload, a restore) clears it.
+alter table source_writes add column room boolean not null default false;

@@ -959,6 +959,7 @@ async fn stage(env: &Env, node: NodeId, library: NodeId, path: &str, blob: BlobR
             seen_revision: None,
             by: env.admin.id,
             flush: true,
+            room: false,
             now: OffsetDateTime::now_utc(),
         })
         .await

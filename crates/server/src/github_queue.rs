@@ -153,8 +153,9 @@ fn landed_at(node: NodeId) -> Option<OffsetDateTime> {
         .copied()
 }
 
-/// Whether the room cadence (D178) holds the save `write` of `node` back at `now`: a file with an
-/// open live room is committed at most every `github_room_commit_every`, counted from the later
+/// Whether the room cadence (D178) holds the save `write` of `node` back at `now`: a room's
+/// checkpoint (`write.room`) of a file with an open live room is committed at most every
+/// `github_room_commit_every`, counted from the later
 /// of the first checkpoint the waiting save holds (its `first_staged_at`) and the file's last
 /// landed commit, so two commits of one open room are always at least that far apart.
 fn room_holds(
@@ -166,7 +167,9 @@ fn room_holds(
     let since = landed_at(node).map_or(write.first_staged_at, |landed| {
         landed.max(write.first_staged_at)
     });
-    in_open_room(state, node) && since + span(state.config().github_room_commit_every) > now
+    write.room
+        && in_open_room(state, node)
+        && since + span(state.config().github_room_commit_every) > now
 }
 
 /// Whether `entry` makes its library's window due now (D178): the save of a room whose last
@@ -176,8 +179,9 @@ fn room_due(state: &AppState, entry: &QueueEntry, now: OffsetDateTime) -> bool {
     let Queued::Content(write) = &entry.what else {
         return false;
     };
-    left_room(entry.node)
-        || (in_open_room(state, entry.node) && !room_holds(state, entry.node, write, now))
+    write.room
+        && (left_room(entry.node)
+            || (in_open_room(state, entry.node) && !room_holds(state, entry.node, write, now)))
 }
 
 /// Test hook: the libraries whose outside versions fail to be kept, as the content store failing
@@ -419,11 +423,12 @@ async fn covered_of(
 /// (D178), as `(name, no-mail address)`, without `by`, in the order they first edited: the
 /// authors of the room's own Git revisions from the saved bytes back to the last version sent (or
 /// to a version the room did not write, such as one taken from GitHub). A save that is not a
-/// room's (an upload, a file session's save) names nobody. Read from Git, so a restart forgets
-/// no one; a failure to read is logged and names nobody.
+/// room's (an upload, a restore, a file session's save: `room` is not set on its queued change)
+/// names nobody, also when its bytes are bytes a room once had. Read from Git, so a restart
+/// forgets no one; a failure to read is logged and names nobody.
 async fn room_editors(state: &AppState, saves: &[Save], by: UserId) -> Vec<(String, String)> {
     let mut out: Vec<(UserId, String)> = Vec::new();
-    for save in saves {
+    for save in saves.iter().filter(|save| save.room) {
         let doc = collab_core::ids::DocId(save.node.0);
         let store = Arc::clone(state.checkpointer());
         let history = match tokio::task::spawn_blocking(move || store.history(doc)).await {
@@ -592,12 +597,14 @@ async fn paced(
 /// The entries of `queue` that may go now, in queue order: a failed or waiting entry, one still
 /// being scanned, one held back until later, and everything that depends on any of them stay.
 /// An infected change is withdrawn, and one the scanner cannot check fails. Also how many
-/// entries were acted on.
+/// entries were acted on. A room's change its cadence holds back stays too, unless someone
+/// asked to update now (`asked`).
 async fn ready(
     state: &AppState,
     library: NodeId,
     queue: &[QueueEntry],
     now: OffsetDateTime,
+    asked: bool,
 ) -> Option<(Vec<QueueEntry>, usize)> {
     let db = state.db();
     let ancestors = match write_queue::ancestors_of(state, library, queue).await {
@@ -620,7 +627,7 @@ async fn ready(
             Queued::Content(write) => {
                 if write_queue::stuck(entry)
                     || write.next_try_at.is_some_and(|at| at > now)
-                    || room_holds(state, entry.node, write, now)
+                    || (!asked && room_holds(state, entry.node, write, now))
                 {
                     true
                 } else {
@@ -670,6 +677,8 @@ struct Save {
     size: u64,
     git_sha: String,
     blob: revisions::BlobRef,
+    /// The change is a live room's checkpoint (`PendingWrite::room`).
+    room: bool,
 }
 
 /// The planning steps of `run`, and its saves.
@@ -705,6 +714,7 @@ async fn steps_of(
                     size: write.blob.size,
                     git_sha,
                     blob: write.blob,
+                    room: write.room,
                 });
             }
             Queued::Op {
@@ -760,10 +770,14 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
     if queue.is_empty() {
         return 0;
     }
-    let Some((ready, mut acted)) = ready(state, library, &queue, now).await else {
+    // "Update now" also lets a room's change go before its cadence has passed.
+    let asked = asked_now(library);
+    let Some((ready, mut acted)) = ready(state, library, &queue, now, asked).await else {
+        if asked {
+            update_now(library);
+        }
         return 0;
     };
-    let asked = asked_now(library);
     let flush = asked || ready.iter().any(|entry| room_due(state, entry, now));
     if ready.is_empty() || !(probing || window_due(&ready, now, state.config(), flush)) {
         return acted;

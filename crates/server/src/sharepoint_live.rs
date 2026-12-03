@@ -740,6 +740,7 @@ pub(crate) async fn restore_version(
             seen_revision: None,
             by,
             flush: true,
+            room: false,
         },
     )
     .await
@@ -963,6 +964,7 @@ impl LiveStager {
                 seen_revision: None,
                 by,
                 flush: false,
+                room: true,
             },
         )
         .await

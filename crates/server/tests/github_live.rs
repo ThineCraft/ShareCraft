@@ -519,6 +519,57 @@ async fn a_checkpoint_during_a_send_waits_the_cadence_from_that_commit() {
     assert_eq!(book(&env).as_deref(), Some(&b"book two"[..]));
 }
 
+/// Only a room's own change names the room's editors: an upload made outside any room of bytes
+/// a room once had names nobody else.
+#[tokio::test]
+async fn an_upload_of_old_room_bytes_names_no_room_editor() {
+    let (env, doc) = live_env(Duration::from_secs(60)).await;
+    let bob = env.server.admin("Bob Builder").await;
+    let (mut bobs, _) = join(&env, doc, &bob, true).await;
+    for (local, bytes) in [(1_u64, &b"bob one"[..]), (2, b"bob two")] {
+        send_change(&mut bobs, local, local - 1).await;
+        let asked = write_ticket(&mut bobs).await;
+        let (status, body) = upload(&env, &bob, doc, &asked, bytes).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    leave(bobs).await;
+    assert_eq!(send_until_sent(&env).await, 1);
+    assert_eq!(book(&env).as_deref(), Some(&b"bob two"[..]));
+    common::wait_out_grace().await;
+
+    // Ada uploads Bob's first version, outside any room.
+    env.upload(env.library, "book.xlsx", b"bob one").await;
+    assert_eq!(env.drain().await, 1);
+    assert_eq!(book(&env).as_deref(), Some(&b"bob one"[..]));
+    let head = &env.fake.commits_on("main")[0];
+    assert_eq!(head.author_name, "Ada Admin");
+    assert!(!head.message.contains("Co-authored-by"), "{}", head.message);
+}
+
+/// "Update now" sends a room's change before its cadence has passed.
+#[tokio::test]
+async fn update_now_sends_a_room_change_held_by_its_cadence() {
+    let (env, doc) = live_env(Duration::from_secs(60)).await;
+    let (mut socket, _) = join(&env, doc, &env.admin, true).await;
+    checkpoint(&env, doc, &mut socket, 1, b"book now").await;
+    assert_eq!(
+        env.send_at(Duration::from_secs(2)).await,
+        0,
+        "the cadence holds it"
+    );
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::POST,
+            &format!("/api/libraries/{}/source/sync", env.library.0),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(env.send_at(Duration::ZERO).await, 1);
+    assert_eq!(book(&env).as_deref(), Some(&b"book now"[..]));
+}
+
 async fn unstaged_notes(env: &Env, doc: DocId) -> i64 {
     sqlx::query_scalar("select count(*) from live_unstaged where node_id = $1")
         .bind(doc.0)

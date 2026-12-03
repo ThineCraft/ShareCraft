@@ -2294,6 +2294,7 @@ async fn every_guarded_route_follows_its_s3_read_write_decision() {
             seen_revision: None,
             by: env.olive.id,
             flush: false,
+            room: false,
             now,
         })
         .await

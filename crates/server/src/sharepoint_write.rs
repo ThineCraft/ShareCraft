@@ -1201,6 +1201,7 @@ async fn restore_with(
             seen_revision: None,
             by: actor.id,
             flush: true,
+            room: false,
         };
         if stage(state, &request).await.is_err() {
             eprintln!("sharecraft-server: a restored SharePoint file could not be queued");

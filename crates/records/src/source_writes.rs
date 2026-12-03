@@ -117,6 +117,9 @@ pub struct NewPendingWrite<'a> {
     pub by: UserId,
     /// Write without waiting for the throttle.
     pub flush: bool,
+    /// The change is a live room's checkpoint (D178): its room's cadence holds it, and the
+    /// room's editors are named with it. A later stage that is not a room's clears it.
+    pub room: bool,
     pub now: OffsetDateTime,
 }
 
@@ -142,6 +145,8 @@ pub struct PendingWrite {
     pub seq: Option<i64>,
     /// Why a [`PendingState::Waiting`] write waits.
     pub waiting: Option<String>,
+    /// The content is a live room's checkpoint (see [`NewPendingWrite::room`]).
+    pub room: bool,
 }
 
 /// What a library holds in its holding folder for a deleted bin entry.
@@ -180,7 +185,7 @@ fn held_from_row(row: &PgRow) -> Result<Held, sqlx::Error> {
 
 pub(crate) const COLUMNS: &str = "node_id, library_id, path, sha256, size, revision, base_tag, \
                        by_user, state, error, attempts, next_try_at, flush, first_staged_at, \
-                       staged_at, seq, waiting";
+                       staged_at, seq, waiting, room";
 
 pub(crate) fn decode(what: &str, value: &str) -> sqlx::Error {
     sqlx::Error::Decode(format!("unknown {what} {value:?}").into())
@@ -211,6 +216,7 @@ pub(crate) fn write_from_row(row: &PgRow) -> Result<PendingWrite, sqlx::Error> {
         staged_at: row.try_get("staged_at")?,
         seq: row.try_get("seq")?,
         waiting: row.try_get("waiting")?,
+        room: row.try_get("room")?,
     })
 }
 
@@ -428,12 +434,14 @@ impl Db {
         sqlx::query(
             "insert into source_writes \
                  (node_id, library_id, path, sha256, size, revision, base_tag, by_user, state, \
-                  error, attempts, next_try_at, flush, first_staged_at, staged_at, seq, waiting) \
+                  error, attempts, next_try_at, flush, first_staged_at, staged_at, seq, waiting, \
+                  room) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, 'scanning', null, 0, null, $9, $10, $10, \
-                     case when $12 then nextval('source_queue_seq') end, null) \
+                     case when $12 then nextval('source_queue_seq') end, null, $13) \
              on conflict (node_id) do update set \
                  sha256 = excluded.sha256, size = excluded.size, revision = excluded.revision, \
                  by_user = excluded.by_user, staged_at = excluded.staged_at, \
+                 room = excluded.room, \
                  flush = source_writes.flush or excluded.flush, \
                  path = case when $11 then excluded.path else source_writes.path end, \
                  state = 'scanning', error = null, attempts = 0, next_try_at = null, \
@@ -453,6 +461,7 @@ impl Db {
         .bind(w.now)
         .bind(tracked)
         .bind(queued)
+        .bind(w.room)
         .execute(&mut *tx)
         .await?;
         sqlx::query("update source_items set revision = $2 where node_id = $1")

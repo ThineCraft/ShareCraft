@@ -201,6 +201,7 @@ async fn stage_by(
             seen_revision: None,
             by,
             flush,
+            room: false,
             now,
         })
         .await
@@ -1151,6 +1152,7 @@ async fn migrating_a_phase_1_database_keeps_its_rows() {
             seen_revision: None,
             by: ann.id,
             flush: false,
+            room: false,
             now: t0(),
         })
         .await
@@ -1174,6 +1176,7 @@ async fn staging_is_refused_for_a_read_only_library_and_after_a_switch_to_read_o
         seen_revision: None,
         by: f.user,
         flush: false,
+        room: false,
         now: t0(),
     };
 

@@ -2385,6 +2385,7 @@ mod tests {
                 staged_at: OffsetDateTime::UNIX_EPOCH,
                 seq: Some(seq),
                 waiting: None,
+                room: false,
             }),
         )
     }

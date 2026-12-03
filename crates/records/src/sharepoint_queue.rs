@@ -871,9 +871,9 @@ impl Db {
                     "insert into source_writes \
                          (node_id, library_id, path, sha256, size, revision, base_tag, by_user, \
                           state, error, attempts, next_try_at, flush, first_staged_at, staged_at, \
-                          seq, waiting) \
+                          seq, waiting, room) \
                      values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                             $16, $17) \
+                             $16, $17, $18) \
                      on conflict do nothing",
                 )
                 .bind(w.node.0)
@@ -893,6 +893,7 @@ impl Db {
                 .bind(w.staged_at)
                 .bind(entry.seq)
                 .bind(w.waiting.as_deref())
+                .bind(w.room)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected()
