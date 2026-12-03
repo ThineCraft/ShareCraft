@@ -484,12 +484,9 @@ async fn a_room_refused_while_the_share_is_away_names_the_share() {
         &format!("/ws/docs/{}", env.doc.0),
         Some(&env.admin.cookie),
     );
-    let refused = tokio::time::timeout(
-        common::TIMEOUT,
-        tokio_tungstenite::connect_async(request),
-    )
-    .await
-    .expect("handshake timed out");
+    let refused = tokio::time::timeout(common::TIMEOUT, tokio_tungstenite::connect_async(request))
+        .await
+        .expect("handshake timed out");
     let response = match refused {
         Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response,
         other => panic!("the room opened: {:?}", other.map(|(_, r)| r.status())),

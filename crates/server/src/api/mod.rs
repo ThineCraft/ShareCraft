@@ -1632,7 +1632,9 @@ fn source_unavailable_message(reason: &str, kind: SourceKind) -> &'static str {
             "offline" => {
                 "GitHub cannot be reached. Files opened before still open; others will open when it is back."
             }
-            "changing" => "This file changed on GitHub while it was being read. Try again in a moment.",
+            "changing" => {
+                "This file changed on GitHub while it was being read. Try again in a moment."
+            }
             "too_large" => "This file is too large to open from GitHub.",
             _ => "This file cannot be read from GitHub right now.",
         };
@@ -1710,12 +1712,22 @@ mod tests {
     fn an_unavailable_file_names_its_own_store() {
         use super::source_unavailable_message as words;
         use records::SourceKind;
-        for reason in ["gone", "denied", "offline", "changing", "too_large", "other"] {
+        for reason in [
+            "gone",
+            "denied",
+            "offline",
+            "changing",
+            "too_large",
+            "other",
+        ] {
             let github = words(reason, SourceKind::Github);
             assert!(github.contains("GitHub"), "{reason}: {github}");
             assert!(!github.contains("file share"), "{reason}: {github}");
             let share = words(reason, SourceKind::Share);
-            assert!(!share.contains("SharePoint") && !share.contains("GitHub"), "{share}");
+            assert!(
+                !share.contains("SharePoint") && !share.contains("GitHub"),
+                "{share}"
+            );
         }
     }
 
