@@ -655,6 +655,51 @@ async fn back_to_read_only_is_refused_while_a_room_is_open() {
     assert_eq!(body["mode"], "read_only");
 }
 
+/// A room's checkpoint staged while a sync takes in an outside push of the same file: GitHub's
+/// version is kept as covered, and the room's save goes on top of it, naming it (D180, D184).
+#[tokio::test]
+async fn a_checkpoint_during_a_sync_keeps_the_outside_push() {
+    let (env, doc) = live_env(Duration::from_secs(1)).await;
+    let (mut socket, _) = join(&env, doc, &env.admin, true).await;
+    env.fake
+        .push("main", &[("book.xlsx", b"pushed book".to_vec())]);
+    let (reached, release) = server::github::pause_before_next_new_version_for_tests(env.library);
+    let state = env.state.clone();
+    let library = env.library;
+    let syncing = tokio::spawn(async move {
+        sync_once(&state, library, OffsetDateTime::now_utc())
+            .await
+            .is_ok()
+    });
+    reached.notified().await;
+    checkpoint(&env, doc, &mut socket, 1, b"room book").await;
+    release.notify_one();
+    assert!(syncing.await.unwrap(), "the sync went through");
+    assert_eq!(pending(&env, doc).await, Some(BlobRef::of(b"room book")));
+    let covered: Vec<_> = env
+        .server
+        .records_db()
+        .versions_of(NodeId(doc.0))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.covered)
+        .collect();
+    assert_eq!(covered.len(), 1, "{covered:?}");
+    assert_eq!(covered[0].sha256, Some(BlobRef::of(b"pushed book").sha256));
+    assert_eq!(env.event_count("github.covered").await, 1);
+
+    assert_eq!(env.send_at(Duration::from_secs(2)).await, 1);
+    assert_eq!(book(&env).as_deref(), Some(&b"room book"[..]));
+    let head = &env.fake.commits_on("main")[0];
+    assert!(
+        head.message.contains("book.xlsx replaces the version from"),
+        "{}",
+        head.message
+    );
+    leave(socket).await;
+}
+
 /// A disconnect looks at the library's rooms under its gate, as the switch back does: a room
 /// being opened right then is answered as an open one, and nothing is changed.
 #[tokio::test]

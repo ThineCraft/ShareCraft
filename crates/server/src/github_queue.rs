@@ -267,6 +267,33 @@ async fn before_move_gate(library: NodeId) {
     }
 }
 
+/// Per library, a sync paused before it takes an outside version of a file in (tests only).
+static BEFORE_NEW_VERSION: LazyLock<Mutex<HashMap<Uuid, Pause>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Pauses `library`'s next sync before it takes an outside version of a file in, after its
+/// listing (tests only). Answers the notice given when it is reached and the one that lets it go.
+pub fn pause_before_next_new_version_for_tests(library: NodeId) -> Pause {
+    let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    BEFORE_NEW_VERSION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(library.0, gate.clone());
+    gate
+}
+
+/// Waits at `library`'s before-a-new-version gate, if a test set one.
+pub(crate) async fn before_new_version_gate(library: NodeId) {
+    let gate = BEFORE_NEW_VERSION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&library.0);
+    if let Some((reached, release)) = gate {
+        reached.notify_one();
+        release.notified().await;
+    }
+}
+
 /// Why an outside version could not be kept: the sync stops, so nothing goes on top of it.
 const NOT_KEPT: &str = "A version changed on GitHub could not be kept in History, so nothing was \
      changed. ShareCraft tries again at the next update.";
@@ -349,33 +376,67 @@ pub(crate) async fn cover_outside_changes(
             .write_bytes(bytes)
             .await
             .map_err(|e| not_kept(&e))?;
-        let version = NewVersion {
+        let outside = Outside {
             library,
             node: item.node,
-            graph_version: Some(commit),
-            label: Some(&entry.sha),
-            size,
-            modified_ns: None,
-            modified_by: author,
-            by_user: None,
-            blob: Some(held.blob()),
-            reason: VersionReason::Covered,
-            covered: true,
-            now: OffsetDateTime::now_utc(),
+            path,
+            sha: &entry.sha,
+            commit,
+            author,
         };
-        db.record_version(&version)
+        keep_outside(state, &outside, held.blob(), size)
             .await
             .map_err(|e| not_kept(&e))?;
         drop(held);
-        state.events().emit(NewEvent {
-            kind: "github.covered",
-            actor: None,
-            subject: None,
-            document: Some(collab_core::ids::DocId(item.node.0)),
-            node: Some(library),
-            detail: serde_json::json!({ "path": path, "commit": commit }),
-        });
     }
+    Ok(())
+}
+
+/// An outside version of a file of a read-and-write GitHub library, as the sync lists it.
+pub(crate) struct Outside<'a> {
+    pub(crate) library: NodeId,
+    pub(crate) node: NodeId,
+    /// Where it is below the library's folder.
+    pub(crate) path: &'a str,
+    /// Its Git blob id.
+    pub(crate) sha: &'a str,
+    /// The commit the sync lists, and that commit's author.
+    pub(crate) commit: &'a str,
+    pub(crate) author: Option<&'a str>,
+}
+
+/// Keeps `outside` (its bytes `blob`, already stored and held by the caller) in the file's
+/// History as a covered version, labelled with its Git blob id and named by `commit`, and records
+/// `github.covered`: ShareCraft's waiting change goes on top of it.
+pub(crate) async fn keep_outside(
+    state: &AppState,
+    outside: &Outside<'_>,
+    blob: revisions::BlobRef,
+    size: u64,
+) -> Result<(), records::DbError> {
+    let version = NewVersion {
+        library: outside.library,
+        node: outside.node,
+        graph_version: Some(outside.commit),
+        label: Some(outside.sha),
+        size,
+        modified_ns: None,
+        modified_by: outside.author,
+        by_user: None,
+        blob: Some(blob),
+        reason: VersionReason::Covered,
+        covered: true,
+        now: OffsetDateTime::now_utc(),
+    };
+    state.db().record_version(&version).await?;
+    state.events().emit(NewEvent {
+        kind: "github.covered",
+        actor: None,
+        subject: None,
+        document: Some(collab_core::ids::DocId(outside.node.0)),
+        node: Some(outside.library),
+        detail: serde_json::json!({ "path": outside.path, "commit": outside.commit }),
+    });
     Ok(())
 }
 

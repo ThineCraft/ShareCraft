@@ -282,7 +282,7 @@ async fn unchanged_item(
         // A GitHub file's revision mirrored while the library was read-only names no tag. Its
         // tag would be the Git blob id, which follows the bytes: the same bytes are the same
         // item. (An outside change on GitHub is taken in by the sync itself, see
-        // [`adopt_outside_change`].)
+        // [`adopt_outside_change_locked`].)
         None => {
             mark.kind == SourceKind::Github && info.blob.is_some_and(|blob| blob.sha256 == sha256)
         }
@@ -490,13 +490,8 @@ pub(crate) async fn adopt_outside(state: &AppState, doc: DocId, kind: QueueKind)
 /// open and has nothing queued, D180): the item's held bytes are committed on top of Git when
 /// they are not Git's current ones. The sync knows the change is GitHub's, so it is never taken
 /// for bytes of the room's own history, also when GitHub went back to bytes the room had before.
-/// A failure is logged: the room's next checkpoint looks again.
-pub(crate) async fn adopt_outside_change(state: &AppState, doc: DocId) {
-    let _aligned = state.live_aligns().lock().await;
-    adopt_outside_change_locked(state, doc).await;
-}
-
-/// [`adopt_outside_change`]; the caller holds [`AppState::live_aligns`].
+/// A failure is logged: the room's next checkpoint looks again. The caller holds
+/// [`AppState::live_aligns`], across its look at the queue too.
 pub(crate) async fn adopt_outside_change_locked(state: &AppState, doc: DocId) {
     let adopted = async {
         let Some(held) = held_current(state, NodeId(doc.0)).await? else {
