@@ -28,7 +28,7 @@ use crate::config::Config;
 use crate::github::{GithubError, Head, RepoRef, git_blob_id};
 use crate::github_commit::{
     BranchTree, GithubDisposition, ItemAt, Planned, Step, View, author_email, github_disposition,
-    in_folder, inline_text, message, pace, plan_steps, runs_by_person,
+    in_folder, inline_text, message, pace, plan_steps, runs_by_person, with_co_authors,
 };
 use crate::secrets::Secret;
 use crate::write_queue::{self, Gate, QueueKind};
@@ -96,6 +96,65 @@ fn asked_now(library: NodeId) -> bool {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&library.0)
+}
+
+/// The files whose live room the last person left (D178): the room's last save is sent at the
+/// next turn, without the room cadence or the quiet time. Forgotten once it is sent, or when the
+/// room is edited in again. Lost on a restart: the save then waits the usual window.
+static ROOM_LEFT: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The last person left `node`'s live room: its waiting save goes at the next turn.
+pub(crate) fn room_left(node: NodeId) {
+    ROOM_LEFT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(node.0);
+}
+
+/// `node`'s live room is edited in again (or its last save was sent): the cadence applies again.
+pub(crate) fn room_active(node: NodeId) {
+    ROOM_LEFT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&node.0);
+}
+
+fn left_room(node: NodeId) -> bool {
+    ROOM_LEFT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&node.0)
+}
+
+/// Whether a live room on `node` is open, and not one its last person left.
+fn in_open_room(state: &AppState, node: NodeId) -> bool {
+    crate::sharepoint_live::live_room_open(state, collab_core::ids::DocId(node.0))
+        && !left_room(node)
+}
+
+/// Whether the room cadence (D178) holds the save `write` of `node` back at `now`: a file with an
+/// open live room is committed at most every `github_room_commit_every`, counted from the first
+/// checkpoint the waiting save holds (its `first_staged_at`), so two commits of one open room are
+/// always at least that far apart.
+fn room_holds(
+    state: &AppState,
+    node: NodeId,
+    write: &records::PendingWrite,
+    now: OffsetDateTime,
+) -> bool {
+    in_open_room(state, node)
+        && write.first_staged_at + span(state.config().github_room_commit_every) > now
+}
+
+/// Whether `entry` makes its library's window due now (D178): the save of a room whose last
+/// person left, or of an open room whose cadence has passed. Neither waits for the quiet time a
+/// room's steady checkpoints would never leave.
+fn room_due(state: &AppState, entry: &QueueEntry, now: OffsetDateTime) -> bool {
+    let Queued::Content(write) = &entry.what else {
+        return false;
+    };
+    left_room(entry.node)
+        || (in_open_room(state, entry.node) && !room_holds(state, entry.node, write, now))
 }
 
 /// Test hook: the libraries whose outside versions fail to be kept, as the content store failing
@@ -333,6 +392,76 @@ async fn covered_of(
     Ok(out)
 }
 
+/// The other people who edited the files of `saves` in a live room since each file's last commit
+/// (D178), as `(name, no-mail address)`, without `by`, in the order they first edited: the
+/// authors of the room's own Git revisions from the saved bytes back to the last version sent (or
+/// to a version the room did not write, such as one taken from GitHub). A save that is not a
+/// room's (an upload, a file session's save) names nobody. Read from Git, so a restart forgets
+/// no one; a failure to read is logged and names nobody.
+async fn room_editors(state: &AppState, saves: &[Save], by: UserId) -> Vec<(String, String)> {
+    let mut out: Vec<(UserId, String)> = Vec::new();
+    for save in saves {
+        let doc = collab_core::ids::DocId(save.node.0);
+        let store = Arc::clone(state.checkpointer());
+        let history = match tokio::task::spawn_blocking(move || store.history(doc)).await {
+            Ok(Ok(history)) => history,
+            Ok(Err(e)) => {
+                eprintln!("sharecraft-server: a file's live history could not be read: {e}");
+                continue;
+            }
+            Err(e) => {
+                eprintln!("sharecraft-server: a file's live history could not be read: {e}");
+                continue;
+            }
+        };
+        let sent = match state.db().versions_of(save.node).await {
+            Ok(versions) => versions
+                .into_iter()
+                .filter(|v| v.reason == VersionReason::Sent)
+                .max_by_key(|v| v.recorded_at)
+                .and_then(|v| v.sha256),
+            Err(e) => {
+                eprintln!("sharecraft-server: a file's sent versions could not be read: {e}");
+                continue;
+            }
+        };
+        let saved = history
+            .iter()
+            .rposition(|info| info.blob.is_some_and(|blob| blob.sha256 == save.sha256));
+        let Some(saved) = saved else {
+            continue;
+        };
+        let mut editors: Vec<(UserId, String)> = Vec::new();
+        for info in history.get(..=saved).unwrap_or_default().iter().rev() {
+            if info.blob.map(|blob| blob.sha256) == sent
+                || !crate::live_store::written_by_room(info)
+            {
+                break;
+            }
+            for author in info.authors.iter().rev() {
+                if let Ok(id) = Uuid::parse_str(&author.id) {
+                    editors.push((UserId(id), author.name.clone()));
+                }
+            }
+        }
+        // Oldest first, each person once.
+        for (id, name) in editors.into_iter().rev() {
+            if id != by && !out.iter().any(|(seen, _)| *seen == id) {
+                out.push((id, name));
+            }
+        }
+    }
+    let mut named = Vec::with_capacity(out.len());
+    for (id, credited) in out {
+        let name = match state.db().user(id).await {
+            Ok(Some(user)) => user.name,
+            _ => credited,
+        };
+        named.push((name, author_email(id)));
+    }
+    named
+}
+
 /// One library's connection for a turn.
 struct Conn {
     config: SourceConfig,
@@ -466,7 +595,10 @@ async fn ready(
         }
         let hold = match &entry.what {
             Queued::Content(write) => {
-                if write_queue::stuck(entry) || write.next_try_at.is_some_and(|at| at > now) {
+                if write_queue::stuck(entry)
+                    || write.next_try_at.is_some_and(|at| at > now)
+                    || room_holds(state, entry.node, write, now)
+                {
                     true
                 } else {
                     match db.availability(&write.blob.sha256).await {
@@ -608,7 +740,8 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
     let Some((ready, mut acted)) = ready(state, library, &queue, now).await else {
         return 0;
     };
-    let flush = asked_now(library);
+    let asked = asked_now(library);
+    let flush = asked || ready.iter().any(|entry| room_due(state, entry, now));
     if ready.is_empty() || !(probing || window_due(&ready, now, state.config(), flush)) {
         return acted;
     }
@@ -646,6 +779,12 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
         match send(state, library, &taken, now, &mut turn).await {
             Ok(sent) => {
                 acted += sent;
+                // A room's last save is sent: its room counts the cadence again.
+                for entry in &taken {
+                    if matches!(entry.what, Queued::Content(_)) {
+                        room_active(entry.node);
+                    }
+                }
                 if probing {
                     // A commit went through: away for any reason, the library is back.
                     if let Err(e) = state.db().set_github_rule(library, None).await {
@@ -1191,7 +1330,8 @@ async fn send(
                 return Err(Halt::Stop);
             }
         };
-        let text = message(&name, &planned.lines, &covered);
+        let editors = room_editors(state, saves, *by).await;
+        let text = with_co_authors(message(&name, &planned.lines, &covered), &editors);
         let email = author_email(*by);
         paced(state, library, &conn, now).await?;
         let commit = match github
@@ -1567,7 +1707,36 @@ pub(crate) async fn refuses_save(
     node: NodeId,
     path: &str,
 ) -> Result<bool, records::DbError> {
-    let db = state.db();
+    lfs_save(state.db(), library, node, path).await
+}
+
+/// Whether the file `doc` lies in a GitHub library and is stored with Git LFS (see
+/// [`refuses_save`]): such a file never opens as editable, nor in a live room (D177, D178).
+///
+/// # Errors
+/// A database failure.
+pub(crate) async fn lfs_file(db: &records::Db, doc: NodeId) -> Result<bool, records::DbError> {
+    let Some(library) = db.source_library_of(doc).await? else {
+        return Ok(false);
+    };
+    let path = match db.external_item(doc).await? {
+        Some(item) => item.repository_path,
+        None => db
+            .source_item_of(doc)
+            .await?
+            .map(|item| item.repository_path)
+            .unwrap_or_default(),
+    };
+    lfs_save(db, library, doc, &path).await
+}
+
+/// [`refuses_save`] on the records alone.
+async fn lfs_save(
+    db: &records::Db,
+    library: NodeId,
+    node: NodeId,
+    path: &str,
+) -> Result<bool, records::DbError> {
     let github = db
         .source_of(library)
         .await?
