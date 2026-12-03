@@ -3968,6 +3968,8 @@ impl Applying<'_> {
         // (see `github_switch::hold_contents`); an outside change becomes the held content at
         // once, never a change of ShareCraft's to send back.
         if self.kind == SourceKind::Github && self.github_read_write().await? {
+            // Recorded first: recording a new blob lets go of the item's held content.
+            self.record(node, entry).await?;
             let held = self.held(&entry.sha, &entry.path).await?;
             self.state
                 .db()
@@ -3980,7 +3982,19 @@ impl Applying<'_> {
                 .await
                 .map_err(db_failed)?;
             drop(held);
-            return self.record(node, entry).await;
+            // An open live room on the file takes the outside version into its history: its
+            // next checkpoint meets it and puts the room's state back on top, keeping it as
+            // covered (D178, D180). A file with a change queued never comes here (D184).
+            let doc = DocId(node.0);
+            if crate::sharepoint_live::live_room_open(self.state, doc) {
+                crate::sharepoint_live::adopt_outside(
+                    self.state,
+                    doc,
+                    crate::write_queue::QueueKind::GitHub,
+                )
+                .await;
+            }
+            return Ok(());
         }
         let db = self.state.db();
         let doc = DocId(node.0);
