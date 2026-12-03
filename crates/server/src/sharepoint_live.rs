@@ -785,10 +785,6 @@ impl LiveStager {
         if let Some(blob) = blob {
             self.check(doc, blob).await?;
         }
-        // GitHub: the room is edited in again, so its cadence counts again (D178).
-        if self.kind == QueueKind::GitHub {
-            crate::github_queue::room_active(NodeId(doc.0));
-        }
         let _ = fetch_unheld(&self.state, NodeId(doc.0)).await;
         let guard = self.state.live_aligns().lock().await;
         if let Err(error) = adopt_locked(&self.state, doc, self.kind).await {
@@ -1019,10 +1015,11 @@ impl LiveStager {
         if github {
             match state.db().versions_of(node).await {
                 Ok(versions) => {
-                    if versions.iter().any(|v| {
-                        v.covered
-                            && (v.label.as_deref() == Some(item.tag.as_str())
-                                || v.sha256 == Some(covered.sha256))
+                    // Kept once since the file's last version sent: bytes covered before that
+                    // (GitHub went back to them) are a new outside change, kept again.
+                    if crate::github_queue::covered_since_sent(&versions).any(|v| {
+                        v.label.as_deref() == Some(item.tag.as_str())
+                            || v.sha256 == Some(covered.sha256)
                     }) {
                         return;
                     }

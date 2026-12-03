@@ -398,6 +398,16 @@ impl AppState {
         )
     }
 
+    /// Holds `library`'s gate as a live room being opened does, until the answer is dropped
+    /// (tests only).
+    #[doc(hidden)]
+    pub async fn open_room_gate_for_tests(
+        &self,
+        library: NodeId,
+    ) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.library_gate(library).read_owned().await
+    }
+
     fn uploads(&self) -> &Arc<Uploads> {
         &self.shared.uploads
     }

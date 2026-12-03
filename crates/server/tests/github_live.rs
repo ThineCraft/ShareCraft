@@ -655,6 +655,97 @@ async fn back_to_read_only_is_refused_while_a_room_is_open() {
     assert_eq!(body["mode"], "read_only");
 }
 
+/// A disconnect looks at the library's rooms under its gate, as the switch back does: a room
+/// being opened right then is answered as an open one, and nothing is changed.
+#[tokio::test]
+async fn a_disconnect_while_a_room_is_being_opened_is_refused() {
+    let (env, _) = live_env(Duration::from_secs(60)).await;
+    let opening = env.state.open_room_gate_for_tests(env.library).await;
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::DELETE,
+            &format!("/api/libraries/{}/source", env.library.0),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "sharepoint_room_open", "{body}");
+    drop(opening);
+    let (status, body) = env
+        .call(
+            &env.admin,
+            Method::DELETE,
+            &format!("/api/libraries/{}/source", env.library.0),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// A save staged while an emptied room's last save is being sent still goes at the next turn,
+/// without the cadence: the send does not take the room for an open one again.
+#[tokio::test]
+async fn a_late_save_of_an_emptied_room_goes_at_the_next_turn() {
+    let (env, doc) = live_env(Duration::from_secs(60)).await;
+    let (mut socket, _) = join(&env, doc, &env.admin, true).await;
+    checkpoint(&env, doc, &mut socket, 1, b"book one").await;
+    let (reached, release) = server::github::pause_before_next_move_for_tests(env.library);
+    let state = env.state.clone();
+    let turn = tokio::spawn(async move {
+        server::write_queue::send_due(
+            &state,
+            OffsetDateTime::now_utc() + time::Duration::seconds(61),
+        )
+        .await
+    });
+    reached.notified().await;
+    checkpoint(&env, doc, &mut socket, 2, b"book two").await;
+    leave(socket).await;
+    // The room empties (its last save is flushed) while the send is still under way.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !server::github::room_left_for_tests(NodeId(doc.0)) {
+        assert!(Instant::now() < deadline, "the room never emptied");
+        tokio::time::sleep(ms(50)).await;
+    }
+    release.notify_one();
+    assert_eq!(turn.await.unwrap(), 1);
+    assert_eq!(pending(&env, doc).await, Some(BlobRef::of(b"book two")));
+    assert_eq!(
+        env.send_at(Duration::ZERO).await,
+        1,
+        "no cadence, no quiet time"
+    );
+    assert_eq!(book(&env).as_deref(), Some(&b"book two"[..]));
+}
+
+/// GitHub going back to bytes it had before, kept once as covered and since written over by
+/// ShareCraft, is a new outside change: kept again and named by the commit that covers it.
+#[tokio::test]
+async fn an_outside_revert_to_bytes_covered_before_is_kept_again() {
+    let (env, doc) = live_env(Duration::from_secs(1)).await;
+    let (mut socket, _) = join(&env, doc, &env.admin, true).await;
+    for (round, ours) in [(1_u64, &b"ours one"[..]), (2, b"ours two")] {
+        checkpoint(&env, doc, &mut socket, round, ours).await;
+        env.fake
+            .push("main", &[("book.xlsx", b"eve's book".to_vec())]);
+        sync(&env).await;
+        assert_eq!(env.send_at(Duration::from_secs(4 * round)).await, 1);
+        assert_eq!(book(&env).as_deref(), Some(ours));
+    }
+    let covered = env
+        .server
+        .records_db()
+        .versions_of(NodeId(doc.0))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.covered && v.sha256 == Some(BlobRef::of(b"eve's book").sha256))
+        .count();
+    assert_eq!(covered, 2, "Eve's book is kept each time it covers ours");
+    leave(socket).await;
+}
+
 /// A GridCraft file stored with Git LFS never opens in a live room or as editable: it keeps the
 /// file session, with a read-only seat (D177).
 #[tokio::test]

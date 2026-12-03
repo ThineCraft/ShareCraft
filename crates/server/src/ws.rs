@@ -243,6 +243,11 @@ async fn visitor(
         // The room opens on the held bytes, brought into its Git history first; bytes not held
         // while SharePoint is away give the usual offline answer.
         crate::sharepoint_live::align_base(state, doc, queued).await?;
+        // GitHub: someone is in the room again, so its cadence counts again (D178). A late
+        // checkpoint of an emptied room does not: its save still goes at the next turn.
+        if queued == crate::write_queue::QueueKind::GitHub {
+            crate::github_queue::room_active(NodeId(doc.0));
+        }
     }
     Ok(Visitor {
         user: session.user.id,

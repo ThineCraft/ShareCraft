@@ -119,6 +119,13 @@ pub(crate) fn room_active(node: NodeId) {
         .remove(&node.0);
 }
 
+/// Whether `node`'s live room was emptied and its last save waits for the next turn (tests
+/// only).
+#[doc(hidden)]
+pub fn room_left_for_tests(node: NodeId) -> bool {
+    left_room(node)
+}
+
 fn left_room(node: NodeId) -> bool {
     ROOM_LEFT
         .lock()
@@ -309,12 +316,9 @@ pub(crate) async fn cover_outside_changes(
         if item.blob_sha.as_deref() == Some(entry.sha.as_str()) {
             continue;
         }
-        let known = db
-            .versions_of(item.node)
-            .await
-            .map_err(|e| not_kept(&e))?
-            .iter()
-            .any(|v| v.covered && v.label.as_deref() == Some(entry.sha.as_str()));
+        let versions = db.versions_of(item.node).await.map_err(|e| not_kept(&e))?;
+        let known =
+            covered_since_sent(&versions).any(|v| v.label.as_deref() == Some(entry.sha.as_str()));
         if known {
             continue;
         }
@@ -373,6 +377,22 @@ pub(crate) async fn cover_outside_changes(
         });
     }
     Ok(())
+}
+
+/// The covered versions among `versions` (a file's History) kept since its last version sent: an
+/// outside version is kept once until ShareCraft's next commit of the file, and again when GitHub
+/// goes back to it after that.
+pub(crate) fn covered_since_sent(
+    versions: &[records::SourceVersion],
+) -> impl Iterator<Item = &records::SourceVersion> {
+    let sent = versions
+        .iter()
+        .filter(|v| v.reason == VersionReason::Sent)
+        .map(|v| v.recorded_at)
+        .max();
+    versions
+        .iter()
+        .filter(move |v| v.covered && sent.is_none_or(|sent| v.recorded_at > sent))
 }
 
 /// The covered versions the commit of `saves` names, as `(path, "a1b2c3d by Name")`: each outside
@@ -816,11 +836,20 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
         match send(state, library, &taken, now, &mut turn).await {
             Ok(sent) => {
                 acted += sent;
-                // A room's last save is sent: its room counts the cadence again, from now.
+                // A room's last save is sent: its room counts the cadence again, from now. A save
+                // staged while this one was sent (a late checkpoint of an emptied room) still
+                // waits, and an emptied room's goes at the next turn as before.
                 for entry in &taken {
                     if matches!(entry.what, Queued::Content(_)) {
-                        room_active(entry.node);
                         note_landed(entry.node, now);
+                        match state.db().pending_write(entry.node).await {
+                            Ok(None) => room_active(entry.node),
+                            Ok(Some(_)) => {}
+                            Err(e) => eprintln!(
+                                "sharecraft-server: whether a room's save still waits could not \
+                                 be read: {e}"
+                            ),
+                        }
                     }
                 }
                 if probing {
