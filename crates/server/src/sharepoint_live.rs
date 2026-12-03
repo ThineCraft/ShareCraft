@@ -20,6 +20,14 @@
 //! One lock ([`AppState::live_aligns`]) is held across each check and commit, and across a
 //! checkpoint's commit and its stage, so a check never sees a checkpoint in Git whose write is not
 //! queued yet. Reads from SharePoint happen before it is taken.
+//!
+//! GitHub (D178) shares all of it: a GridCraft file of a read-and-write GitHub library opens in a
+//! live room whose checkpoints stage to the GitHub queue the same way. An item's tag is then its
+//! Git blob id (Git keeps no times), ShareCraft's own commit coming back is known by the bytes of
+//! its last sent version, an outside version is committed under "GitHub" and kept as covered with
+//! its blob id and commit, so the next commit names it. The cadence (at most one commit every
+//! `github_room_commit_every` while the room is open, at once when it empties) is the sender's
+//! (`github_queue`); [`LiveStager::flush`] tells it the room emptied.
 
 use std::sync::Arc;
 
@@ -36,10 +44,14 @@ use crate::api::content::external_error;
 use crate::blobs::write_claimed;
 use crate::checkpoint::WriteError;
 use crate::external::materialise;
-use crate::source_write::{StageError, StageRequest, stage};
+use crate::source_write::{QueuedTarget, StageError, StageRequest, Store, stage};
+use crate::write_queue::{QueueEvent, QueueKind};
 
 /// The author an outside SharePoint version is committed to Git under.
 const SHAREPOINT_AUTHOR: &str = "sharepoint";
+
+/// The author an outside GitHub version is committed to Git under.
+const GITHUB_AUTHOR: &str = "github";
 
 /// Bytes to bring into Git, and the ShareCraft person who saved them (none: SharePoint's).
 struct Held {
@@ -50,11 +62,14 @@ struct Held {
 }
 
 /// The item as SharePoint last described it: its tag, and the size and modification time the
-/// echo check compares with ShareCraft's sent versions.
+/// echo check compares with ShareCraft's sent versions. For a GitHub item the tag is its Git blob
+/// id and the time 0.
 struct ItemMark {
     tag: String,
     size: u64,
     mtime_ns: i64,
+    /// The item is a GitHub library's.
+    github: bool,
 }
 
 /// The Git field naming the item tag a version taken from SharePoint had.
@@ -91,6 +106,7 @@ async fn held_current(state: &AppState, node: NodeId) -> Result<Option<Held>, St
             tag: item.tag.clone(),
             size: item.size,
             mtime_ns: item.mtime_ns,
+            github: item.kind == SourceKind::Github,
         }),
     }))
 }
@@ -184,7 +200,9 @@ async fn step_for(
             None if known_to_git(state, doc, held.blob.sha256).await? => Ok(Step::Restage),
             None => Ok(Step::Commit),
             // An item SharePoint has not changed since: nothing new to take in.
-            Some(mark) if unchanged_item(state, doc, mark).await? => Ok(Step::Restage),
+            Some(mark) if unchanged_item(state, doc, mark, held.blob.sha256).await? => {
+                Ok(Step::Restage)
+            }
             Some(_) => Ok(Step::Commit),
         },
     }
@@ -195,7 +213,15 @@ async fn step_for(
 /// modification time, as the echo check compares), or the last version taken from SharePoint
 /// (the tag recorded on the newest Git revision the room did not write). A new tag with nothing
 /// queued is a change made in SharePoint, even back to bytes the room had before.
-async fn unchanged_item(state: &AppState, doc: DocId, mark: &ItemMark) -> Result<bool, String> {
+///
+/// A GitHub item keeps no times: its own last sent version is known by its bytes (`sha256`, the
+/// item's held bytes), which the landed commit made the item's.
+async fn unchanged_item(
+    state: &AppState,
+    doc: DocId,
+    mark: &ItemMark,
+    sha256: [u8; 32],
+) -> Result<bool, String> {
     let versions = state
         .db()
         .versions_of(NodeId(doc.0))
@@ -205,9 +231,13 @@ async fn unchanged_item(state: &AppState, doc: DocId, mark: &ItemMark) -> Result
         .iter()
         .filter(|version| version.reason == VersionReason::Sent)
         .max_by_key(|version| version.recorded_at);
-    if last_sent
-        .is_some_and(|sent| sent.size == mark.size && sent.modified_ns == Some(mark.mtime_ns))
-    {
+    if last_sent.is_some_and(|sent| {
+        if mark.github {
+            sent.sha256 == Some(sha256)
+        } else {
+            sent.size == mark.size && sent.modified_ns == Some(mark.mtime_ns)
+        }
+    }) {
         return Ok(true);
     }
     let store = Arc::clone(state.checkpointer());
@@ -258,6 +288,10 @@ async fn commit_on_top(state: &AppState, doc: DocId, held: &Held) -> Result<(), 
                 name: crate::room::credited_name(&name),
             }
         }
+        None if held.item.as_ref().is_some_and(|mark| mark.github) => Author {
+            id: GITHUB_AUTHOR.to_owned(),
+            name: "GitHub".to_owned(),
+        },
         None => Author {
             id: SHAREPOINT_AUTHOR.to_owned(),
             name: "SharePoint".to_owned(),
@@ -316,12 +350,13 @@ async fn commit_on_top(state: &AppState, doc: DocId, held: &Held) -> Result<(), 
     Ok(())
 }
 
-/// Brings Git and the queue in step for `held`, under the lock.
+/// Brings Git and the queue (of `kind`) in step for `held`, under the lock.
 async fn bring_in_step(
     state: &AppState,
     doc: DocId,
     held: &Held,
     only_after_git: bool,
+    kind: QueueKind,
 ) -> Result<(), String> {
     match step_for(state, doc, held, only_after_git).await? {
         Step::Done => Ok(()),
@@ -329,15 +364,16 @@ async fn bring_in_step(
             commit_on_top(state, doc, held).await?;
             if held.item.is_some() {
                 eprintln!(
-                    "sharecraft-server: a newer SharePoint version of document {} was taken into \
-                     its live history",
+                    "sharecraft-server: a newer {} version of document {} was taken into its \
+                     live history",
+                    kind.store_name(),
                     doc.0
                 );
             }
             Ok(())
         }
         Step::Restage => {
-            LiveStager::new(state.clone())
+            LiveStager::new(state.clone(), kind)
                 .stage_git_current(doc, None)
                 .await;
             Ok(())
@@ -351,14 +387,35 @@ async fn bring_in_step(
 /// read first (`external::materialise`). Item bytes of the room's own history are not committed:
 /// Git's current bytes are queued again instead.
 ///
+/// A file of a read-and-write GitHub library (`kind`) added on GitHub since the switch has its
+/// content held first, from its mirrored revision, as the switch holds every file's.
+///
 /// # Errors
 /// What a read of the file answers when its bytes are not held and cannot be read (SharePoint
 /// away: the usual offline answer), and `503 unavailable` when Git or the records fail.
-pub(crate) async fn align_base(state: &AppState, doc: DocId) -> Result<(), ApiError> {
+pub(crate) async fn align_base(
+    state: &AppState,
+    doc: DocId,
+    kind: QueueKind,
+) -> Result<(), ApiError> {
     let node = NodeId(doc.0);
+    if kind == QueueKind::GitHub
+        && let Some(library) = state
+            .db()
+            .source_library_of(node)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+    {
+        crate::github_switch::hold_contents(state, library).await?;
+    }
+    let source = if kind == QueueKind::GitHub {
+        SourceKind::Github
+    } else {
+        SourceKind::SharePoint
+    };
     fetch_unheld(state, node)
         .await
-        .map_err(|error| external_error(error, SourceKind::SharePoint))?;
+        .map_err(|error| external_error(error, source))?;
     let _aligned = state.live_aligns().lock().await;
     let Some(held) = held_current(state, node)
         .await
@@ -366,7 +423,7 @@ pub(crate) async fn align_base(state: &AppState, doc: DocId) -> Result<(), ApiEr
     else {
         return Ok(());
     };
-    bring_in_step(state, doc, &held, false)
+    bring_in_step(state, doc, &held, false, kind)
         .await
         .map_err(|e| ApiError::unavailable(&e))
 }
@@ -377,12 +434,16 @@ pub(crate) async fn align_base(state: &AppState, doc: DocId) -> Result<(), ApiEr
 /// write queued nothing is adopted: the queue covers SharePoint's version when it sends (design
 /// section 7). ShareCraft's own write coming back is never adopted (see `unchanged_item`). A
 /// failure is logged: the next room open or checkpoint looks again.
-pub(crate) async fn adopt_outside(state: &AppState, doc: DocId) {
+///
+/// The GitHub sync calls it too (`kind` GitHub) when it takes an outside commit's version of a
+/// file whose live room is open and has nothing queued (D180).
+pub(crate) async fn adopt_outside(state: &AppState, doc: DocId, kind: QueueKind) {
     let _aligned = state.live_aligns().lock().await;
-    if let Err(error) = adopt_locked(state, doc).await {
+    if let Err(error) = adopt_locked(state, doc, kind).await {
         eprintln!(
-            "sharecraft-server: a newer SharePoint version of document {} was not taken into \
-             its live history yet: {error}",
+            "sharecraft-server: a newer {} version of document {} was not taken into its live \
+             history yet: {error}",
+            kind.store_name(),
             doc.0
         );
     }
@@ -391,15 +452,15 @@ pub(crate) async fn adopt_outside(state: &AppState, doc: DocId) {
 /// Before a room's last save is flushed, under the lock: a queued write older than the room's
 /// history (a stage was missed) has Git's current bytes queued again; otherwise as
 /// [`adopt_locked`].
-async fn in_step_locked(state: &AppState, doc: DocId) -> Result<(), String> {
+async fn in_step_locked(state: &AppState, doc: DocId, kind: QueueKind) -> Result<(), String> {
     match held_current(state, NodeId(doc.0)).await? {
-        Some(held) => bring_in_step(state, doc, &held, true).await,
+        Some(held) => bring_in_step(state, doc, &held, true, kind).await,
         None => Ok(()),
     }
 }
 
 /// [`adopt_outside`] under the lock, for the item's held bytes.
-async fn adopt_locked(state: &AppState, doc: DocId) -> Result<(), String> {
+async fn adopt_locked(state: &AppState, doc: DocId, kind: QueueKind) -> Result<(), String> {
     let Some(held) = held_current(state, NodeId(doc.0)).await? else {
         return Ok(());
     };
@@ -407,7 +468,7 @@ async fn adopt_locked(state: &AppState, doc: DocId) -> Result<(), String> {
     if held.item.is_none() {
         return Ok(());
     }
-    bring_in_step(state, doc, &held, true).await
+    bring_in_step(state, doc, &held, true, kind).await
 }
 
 /// Whether a live room on `doc` is open, also one nobody is in any more that waits out its grace.
@@ -538,17 +599,19 @@ pub(crate) async fn restore_version(
     })
 }
 
-/// How a live room of a read-and-write SharePoint file queues its saves: each checkpoint (and
-/// major write) stages its bytes as a coalesced write, and the last is flushed when the room
-/// empties. Held by the room's `LiveDb`.
+/// How a live room of a read-and-write SharePoint or GitHub file queues its saves: each
+/// checkpoint (and major write) stages its bytes as a coalesced write, and the last is flushed
+/// when the room empties. Held by the room's `LiveDb`.
 #[derive(Clone)]
 pub(crate) struct LiveStager {
     state: AppState,
+    /// The queue the room's file saves to.
+    kind: QueueKind,
 }
 
 impl LiveStager {
-    pub(crate) fn new(state: AppState) -> Self {
-        Self { state }
+    pub(crate) fn new(state: AppState, kind: QueueKind) -> Self {
+        Self { state, kind }
     }
 
     /// Takes the lock a checkpoint's commit and stage are made under, after taking a newer held
@@ -569,32 +632,36 @@ impl LiveStager {
         if let Some(blob) = blob {
             self.check(doc, blob).await?;
         }
+        // GitHub: the room is edited in again, so its cadence counts again (D178).
+        if self.kind == QueueKind::GitHub {
+            crate::github_queue::room_active(NodeId(doc.0));
+        }
         let _ = fetch_unheld(&self.state, NodeId(doc.0)).await;
         let guard = self.state.live_aligns().lock().await;
-        if let Err(error) = adopt_locked(&self.state, doc).await {
+        if let Err(error) = adopt_locked(&self.state, doc, self.kind).await {
             eprintln!(
                 "sharecraft-server: a live checkpoint of document {} could not check for a newer \
-                 SharePoint version: {error}",
-                doc.0
+                 {} version: {error}",
+                doc.0,
+                self.kind.store_name()
             );
         }
         Ok(guard)
     }
 
-    /// What `source_write::stage` would refuse `blob` for, asked before anything is committed.
+    /// What `source_write::stage` would refuse `blob` for, asked before anything is committed:
+    /// a library no longer read and write of the room's kind, blocked writes, a file over the
+    /// kind's limit (for GitHub 50 MiB, D177) and a GitHub file stored with Git LFS.
     async fn check(&self, doc: DocId, blob: BlobRef) -> Result<(), String> {
         let db = self.state.db();
+        let node = NodeId(doc.0);
         let unavailable = |e: records::DbError| e.to_string();
-        let Some(library) = db
-            .source_library_of(NodeId(doc.0))
-            .await
-            .map_err(unavailable)?
-        else {
+        let Some(library) = db.source_library_of(node).await.map_err(unavailable)? else {
             return Err("the file is not in a connected library".to_owned());
         };
         match db.source_of(library).await.map_err(unavailable)? {
             Some((config, _))
-                if config.kind == SourceKind::SharePoint
+                if QueueKind::of(config.kind) == Some(self.kind)
                     && config.mode == SourceMode::ReadWrite => {}
             _ => return Err("the library does not take changes".to_owned()),
         }
@@ -603,8 +670,27 @@ impl LiveStager {
         {
             return Err("the library's writes are blocked".to_owned());
         }
-        if blob.size > self.state.config().max_file_bytes {
-            return Err("the file is too large for SharePoint".to_owned());
+        let limit = crate::source_write::write_limit(
+            &self.state,
+            &Store::Queued(QueuedTarget {
+                library,
+                kind: self.kind,
+            }),
+        )
+        .await
+        .map_err(unavailable)?;
+        if blob.size > limit {
+            return Err(format!(
+                "the file is too large for {}",
+                self.kind.store_name()
+            ));
+        }
+        if self.kind == QueueKind::GitHub
+            && crate::github_queue::lfs_file(db, node)
+                .await
+                .map_err(unavailable)?
+        {
+            return Err(crate::github_queue::LFS_SENTENCE.to_owned());
         }
         Ok(())
     }
@@ -632,12 +718,17 @@ impl LiveStager {
 
     fn stage_failed(&self, doc: DocId, error: &str) {
         eprintln!(
-            "sharecraft-server: a live checkpoint of document {} was not queued for SharePoint; \
-             it is queued again at the next checkpoint or when the room empties: {error}",
-            doc.0
+            "sharecraft-server: a live checkpoint of document {} was not queued for {}; it is \
+             queued again at the next checkpoint or when the room empties: {error}",
+            doc.0,
+            self.kind.store_name()
         );
         self.state.events().emit(NewEvent {
-            kind: "sharepoint.write_failed",
+            kind: if self.kind == QueueKind::GitHub {
+                "github.write_failed"
+            } else {
+                "sharepoint.write_failed"
+            },
             actor: None,
             subject: None,
             document: Some(doc),
@@ -700,24 +791,58 @@ impl LiveStager {
     /// replacement recovery): SharePoint's version is kept as a covered version of the file, held
     /// like any other, and `sharepoint.covered` recorded, before the room's state is written over
     /// it (design sections 7 and 8).
+    ///
+    /// A GitHub version (D180) is labelled with the item's Git blob id and the commit the library
+    /// last synced, so the commit that goes on top names it ("replaces the version from
+    /// a1b2c3d"), and is kept once: the sync may have kept it already.
     pub(crate) async fn keep_covered(&self, doc: DocId, covered: BlobRef) {
         let state = &self.state;
         let node = NodeId(doc.0);
+        let store = self.kind.store_name();
         let item = match state.db().external_item(node).await {
             Ok(Some(item)) => item,
             Ok(None) => return,
             Err(e) => {
-                eprintln!("sharecraft-server: a covered SharePoint version could not be kept: {e}");
+                eprintln!("sharecraft-server: a covered {store} version could not be kept: {e}");
                 return;
             }
         };
+        let github = self.kind == QueueKind::GitHub;
+        let commit = if github {
+            match state.db().source_of(item.library).await {
+                Ok(found) => found.and_then(|(_, status)| status.last_commit),
+                Err(e) => {
+                    eprintln!("sharecraft-server: a covered GitHub version could not be kept: {e}");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if github {
+            match state.db().versions_of(node).await {
+                Ok(versions) => {
+                    if versions.iter().any(|v| {
+                        v.covered
+                            && (v.label.as_deref() == Some(item.tag.as_str())
+                                || v.sha256 == Some(covered.sha256))
+                    }) {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("sharecraft-server: a covered GitHub version could not be kept: {e}");
+                    return;
+                }
+            }
+        }
         let version = NewVersion {
             library: item.library,
             node,
-            graph_version: None,
-            label: None,
+            graph_version: commit.as_deref(),
+            label: github.then_some(item.tag.as_str()),
             size: covered.size,
-            modified_ns: Some(item.mtime_ns),
+            modified_ns: (!github).then_some(item.mtime_ns),
             modified_by: None,
             by_user: None,
             blob: Some(covered),
@@ -726,32 +851,41 @@ impl LiveStager {
             now: OffsetDateTime::now_utc(),
         };
         if let Err(e) = state.db().record_version(&version).await {
-            eprintln!("sharecraft-server: a covered SharePoint version could not be kept: {e}");
+            eprintln!("sharecraft-server: a covered {store} version could not be kept: {e}");
             return;
         }
+        let detail = if github {
+            serde_json::json!({ "path": item.repository_path, "commit": commit })
+        } else {
+            serde_json::json!({
+                "library": item.library.0.to_string(),
+                "size": covered.size,
+            })
+        };
         state.events().emit(NewEvent {
-            kind: "sharepoint.covered",
+            kind: self.kind.event(QueueEvent::Covered),
             actor: None,
             subject: None,
             document: Some(doc),
-            node: Some(node),
-            detail: serde_json::json!({
-                "library": item.library.0.to_string(),
-                "size": covered.size,
-            }),
+            node: Some(if github { item.library } else { node }),
+            detail,
         });
     }
 
     /// The room emptied: Git's current bytes are queued if a stage was missed, and the last save
-    /// is not held back by the coalescing wait.
+    /// is not held back by the coalescing wait. A GitHub room's last save is committed at the
+    /// sender's next turn, whatever the room cadence and the quiet time (D178).
     pub(crate) async fn flush(&self, doc: DocId) {
         {
             // Item bytes of the room's own history (a stage was missed) have Git's current
             // bytes queued again; a newer SharePoint version is taken into Git as on any check.
             let _in_step = self.state.live_aligns().lock().await;
-            if let Err(error) = in_step_locked(&self.state, doc).await {
+            if let Err(error) = in_step_locked(&self.state, doc, self.kind).await {
                 self.stage_failed(doc, &error);
             }
+        }
+        if self.kind == QueueKind::GitHub {
+            crate::github_queue::room_left(NodeId(doc.0));
         }
         match self
             .state

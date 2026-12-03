@@ -57,9 +57,10 @@ pub(crate) fn node_id(text: &str) -> Result<NodeId, ApiError> {
 }
 
 /// `409 source_read_only` if `doc` lies in a library connected to a source other than a
-/// read-and-write SharePoint library: used by the live room's checkpoint routes, since only a
-/// file of an ordinary library or of a read-and-write SharePoint library opens in a live room
-/// (see [`crate::ws::room_kind_for`]). Never cached: a library connected, disconnected or switched
+/// read-and-write SharePoint, file-share or GitHub library: used by the live room's checkpoint
+/// routes, since only a file of an ordinary library or of a read-and-write queued library opens in
+/// a live room (see [`crate::ws::room_kind_for`]; a GitHub file under Git LFS never does, and its
+/// checkpoint is refused when staged). Never cached: a library connected, disconnected or switched
 /// a moment ago is judged as it now is.
 ///
 /// The guard belongs in the HTTP handlers (and the editor's seat, see [`read_only_seat`]),
@@ -76,8 +77,10 @@ pub(crate) async fn require_live_allowed(db: &Db, doc: DocId) -> Result<(), ApiE
     };
     match db.source_of(library).await.map_err(unavailable)? {
         Some((config, _))
-            if matches!(config.kind, SourceKind::SharePoint | SourceKind::Share)
-                && config.mode == SourceMode::ReadWrite =>
+            if matches!(
+                config.kind,
+                SourceKind::SharePoint | SourceKind::Share | SourceKind::Github
+            ) && config.mode == SourceMode::ReadWrite =>
         {
             Ok(())
         }
@@ -332,10 +335,11 @@ pub(crate) fn read_only_seat(access: Access) -> Access {
 
 /// Whether the editor of `doc` may get the editing seat: `doc` lies outside every connected
 /// library, in a read-and-write S3 library whose writes are not blocked, or in a read-and-write
-/// SharePoint library (away or not: its saves wait in the queue). Any other connected library
-/// (GitHub, file share, read-only S3 or SharePoint, blocked) gives a read-only seat
-/// ([`read_only_seat`]). If it cannot be told, the seat is read-only: the safe side. Read
-/// afresh, so a mode switch or a block narrows or widens open seats at the next re-check.
+/// queued library of a built kind (SharePoint, a file share, GitHub; away or not: its saves wait
+/// in the queue), except a GitHub file stored with Git LFS (D177). Any other connected library
+/// (read-only, S3 blocked) gives a read-only seat ([`read_only_seat`]). If it cannot be told, the
+/// seat is read-only: the safe side. Read afresh, so a mode switch or a block narrows or widens
+/// open seats at the next re-check.
 pub(crate) async fn seat_may_edit(db: &Db, doc: DocId) -> bool {
     match writable_library(db, doc).await {
         Ok(may) => may,
@@ -361,8 +365,13 @@ async fn writable_library(db: &Db, doc: DocId) -> Result<bool, records::DbError>
         // A queued kind (SharePoint, a file share, GitHub) of a built track: its saves wait in
         // the queue, away or not.
         kind => {
-            return Ok(crate::write_queue::QueueKind::of(kind)
-                .is_some_and(crate::write_queue::QueueKind::built));
+            let built = crate::write_queue::QueueKind::of(kind)
+                .is_some_and(crate::write_queue::QueueKind::built);
+            // GitHub track: a file stored with Git LFS stays read-only (D177).
+            if built && kind == SourceKind::Github {
+                return Ok(!crate::github_queue::lfs_file(db, doc.into()).await?);
+            }
+            return Ok(built);
         }
     }
     Ok(!matches!(

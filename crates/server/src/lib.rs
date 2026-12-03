@@ -536,7 +536,7 @@ impl AppState {
     }
 
     /// The command channel of `doc`'s live room, opening it if needed. A room of a file that
-    /// saves to SharePoint also stages each checkpoint for its library's queue (see
+    /// saves to SharePoint or GitHub also stages each checkpoint for its library's queue (see
     /// [`sharepoint_live::LiveStager`]).
     fn open_live_room(&self, doc: DocId, saves: source_write::SavesTo) -> LiveLink {
         self.shared.rooms.open_live(
@@ -545,9 +545,8 @@ impl AppState {
                 db: self.shared.db.clone(),
                 store: Arc::clone(&self.shared.checkpointer),
                 blobs: Arc::clone(&self.shared.blobs),
-                stage: (saves
-                    == source_write::SavesTo::Queued(crate::write_queue::QueueKind::SharePoint))
-                .then(|| sharepoint_live::LiveStager::new(self.clone())),
+                stage: ws::staged_kind(saves)
+                    .map(|kind| sharepoint_live::LiveStager::new(self.clone(), kind)),
             },
             self.shared.events.clone(),
             LiveTiming {

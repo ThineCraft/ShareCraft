@@ -344,6 +344,11 @@ pub(crate) async fn to_read_only(
     discard_waiting: bool,
 ) -> Result<(), ApiError> {
     let db = state.db();
+    // An open live room comes first (D186): its saves keep coming, so its waiting change is not
+    // asked about or discarded while it is open. Judged again under the library's gate.
+    if crate::source_switch::live_room_in(state, library).await? {
+        return Err(ApiError::SharePointRoomOpen);
+    }
     let queue = db
         .write_queue(library)
         .await

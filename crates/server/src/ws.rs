@@ -96,12 +96,13 @@ pub(crate) fn room_kind(live_editors: &[Editor], editor: Editor, installed_live:
 }
 
 /// [`room_kind`] for `editor` with this server's settings and installed editors. A file of a
-/// read-and-write SharePoint library opens as in an ordinary library: a co-authoring editor's
-/// file in a live room, which also queues its saves for SharePoint (see
-/// [`crate::sharepoint_live`]). A file that saves to a bucket or to a read-only SharePoint library
-/// (see [`crate::source_write::saves_to`]) never opens in a live room, but in the file session,
-/// which saves through the [`crate::source_write::ExternalCheckpointer`]. The document answer and
-/// the WebSocket both use it, so they never disagree about the session kind.
+/// read-and-write SharePoint, file-share or GitHub library opens as in an ordinary library: a
+/// co-authoring editor's file in a live room, which also queues its saves for SharePoint or GitHub
+/// (see [`crate::sharepoint_live`]). A file that saves to a bucket or to a read-only SharePoint
+/// library (see [`crate::source_write::saves_to`]) never opens in a live room, but in the file
+/// session, which saves through the [`crate::source_write::ExternalCheckpointer`]. The document
+/// answer and the WebSocket both use [`room_kind_of`], so they never disagree about the session
+/// kind.
 pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) -> RoomKind {
     let installed_live = state
         .editors()
@@ -116,12 +117,49 @@ pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) ->
                     | SavesTo::Queued(
                         crate::write_queue::QueueKind::SharePoint
                             | crate::write_queue::QueueKind::FileShare
+                            | crate::write_queue::QueueKind::GitHub
                     )
             ) =>
         {
             RoomKind::File
         }
         kind => kind,
+    }
+}
+
+/// [`room_kind_for`] for the document `doc`: a GitHub file stored with Git LFS (D177) never
+/// opens in a live room, whose checkpoints could not be saved, but in the file session with a
+/// read-only seat (see [`crate::api::nodes::seat_may_edit`]).
+///
+/// # Errors
+/// `503 unavailable` when the records cannot say.
+pub(crate) async fn room_kind_of(
+    state: &AppState,
+    doc: DocId,
+    editor: Editor,
+    saves: SavesTo,
+) -> Result<RoomKind, ApiError> {
+    let kind = room_kind_for(state, editor, saves);
+    if kind == RoomKind::Live
+        && saves == SavesTo::Queued(crate::write_queue::QueueKind::GitHub)
+        && crate::github_queue::lfs_file(state.db(), NodeId(doc.0))
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+    {
+        return Ok(RoomKind::File);
+    }
+    Ok(kind)
+}
+
+/// The queue kind of `saves` when a live room of it stages its checkpoints for the queue
+/// (SharePoint, GitHub; see [`crate::sharepoint_live::LiveStager`]).
+pub(crate) fn staged_kind(saves: SavesTo) -> Option<crate::write_queue::QueueKind> {
+    match saves {
+        SavesTo::Queued(
+            kind @ (crate::write_queue::QueueKind::SharePoint
+            | crate::write_queue::QueueKind::GitHub),
+        ) => Some(kind),
+        _ => None,
     }
 }
 
@@ -188,24 +226,25 @@ async fn visitor(
     let mut saves = crate::source_write::saves_to(state, doc).await?;
     let mut opening = None;
     if room_kind_for(state, document.editor, saves) == RoomKind::Live
-        && saves == SavesTo::Queued(crate::write_queue::QueueKind::SharePoint)
+        && staged_kind(saves).is_some()
         && let Some(library) = db
             .source_library_of(NodeId(doc.0))
             .await
             .map_err(|e| ApiError::unavailable(&e))?
     {
         // Held until the room is registered, so the library is not switched to read-only in
-        // between (see `sharepoint_switch::to_read_only`); where the file saves is read again
+        // between (see `source_switch::to_read_only`); where the file saves is read again
         // under it.
         opening = Some(state.library_gate(library).read_owned().await);
         saves = crate::source_write::saves_to(state, doc).await?;
     }
-    let kind = room_kind_for(state, document.editor, saves);
-    if kind == RoomKind::Live && saves == SavesTo::Queued(crate::write_queue::QueueKind::SharePoint)
+    let kind = room_kind_of(state, doc, document.editor, saves).await?;
+    if kind == RoomKind::Live
+        && let Some(queued) = staged_kind(saves)
     {
         // The room opens on the held bytes, brought into its Git history first; bytes not held
         // while SharePoint is away give the usual offline answer.
-        crate::sharepoint_live::align_base(state, doc).await?;
+        crate::sharepoint_live::align_base(state, doc, queued).await?;
     }
     Ok(Visitor {
         user: session.user.id,

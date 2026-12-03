@@ -2238,6 +2238,10 @@ pub(crate) async fn disconnect(
     let (config, _) = source_of(&state, library).await?;
     // GitHub track: a read-and-write GitHub library asks as its switch back does, with the count.
     if config.kind == SourceKind::Github && config.mode == records::SourceMode::ReadWrite {
+        // An open live room first, as the switch back (D186): its saves keep coming.
+        if crate::source_switch::live_room_in(&state, library).await? {
+            return Err(ApiError::SharePointRoomOpen);
+        }
         let waiting = state
             .db()
             .write_queue(library)

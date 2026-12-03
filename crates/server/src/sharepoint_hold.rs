@@ -255,7 +255,12 @@ async fn hold_one(state: &AppState, node: NodeId) -> Outcome {
     match materialise(state, node).await {
         Ok(Some(ready)) => {
             // Held until the adoption is done.
-            crate::sharepoint_live::adopt_outside(state, DocId(node.0)).await;
+            crate::sharepoint_live::adopt_outside(
+                state,
+                DocId(node.0),
+                crate::write_queue::QueueKind::SharePoint,
+            )
+            .await;
             drop(ready);
             Outcome::Held
         }
