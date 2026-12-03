@@ -3107,6 +3107,7 @@ name = "sharecraft-" + the secret's uuid as 32 lower-case hex digits (matches ^s
 <li><strong>LFS (D177).</strong> Patterns of every <code>.gitattributes</code> are stored as <code>&lt;folder&gt;//&lt;glob&gt;</code> lines; matching items are marked <code>lfs</code> and a change to one is refused with <code>409 github_lfs_path</code>.</li>
 <li><strong>History (D185).</strong> Sent versions are recorded; while a change waits, the version GitHub has is shown (and recorded the first time) so it can be opened and restored.</li>
 <li><strong>Back to read-only (D186).</strong> With changes waiting it answers <code>409 source_writes_pending {count}</code>; with <code>discard_waiting: true</code> each waiting change is kept in History as covered (<code>source.write_discarded</code>) and dropped. Open file sessions nobody is in are ended, held contents are let go, and the branch is mirrored afresh. Disconnecting asks the same.</li>
+<li><strong>Live rooms (D178).</strong> Built 3 December 2026 on <code>github-live-rooms</code> from <code>main</code> <code>330a1fe</code>, not merged. A GridCraft file in a read-and-write GitHub library opens editable in a live room, as in SharePoint (the room code in <code>sharepoint_live.rs</code> now takes the queue kind). Each checkpoint stages the room&rsquo;s bytes as one coalesced change; the change goes as a commit at most every <code>github_room_commit_every</code>, counted from when the waiting change was first staged, and at once when the last person leaves. The commit&rsquo;s author is the person whose checkpoint queued it; every other person who edited in the room since the last sent version is a <code>Co-authored-by:</code> trailer with their ShareCraft no-mail address. An outside push while the room is open is taken into the room&rsquo;s history; the room&rsquo;s next checkpoint puts its state back on top, the GitHub version is kept in History as covered (<code>github.covered</code>) and the commit names it. A file under an LFS pattern opens in the read-only file session. The 50 MiB limit, protected branches, away and the queue apply as for any save. Switching back to read-only and disconnecting answer <code>409 sharepoint_room_open</code> while any room on the library is open, before counting waiting changes.</li>
 <li><strong>The page (D187).</strong> <code>web/github-writes.js</code>: the summary (away words, changes waiting, the last commit with an https link only), the switch panel with its five checks, the classic-token note, the LFS and empty-folder notes. Not yet wired into <code>source-panel.js</code> (a Plan 0 file).</li>
 </ul>
 
@@ -3119,7 +3120,7 @@ name = "sharecraft-" + the secret's uuid as 32 lower-case hex digits (matches ^s
 <tr><td><code>github_commit_max_entries</code></td><td>100</td><td>Changes in one turn.</td></tr>
 <tr><td><code>github_pace_gap</code>, <code>github_pace_hourly</code></td><td>1 second, 400</td><td>The pacer, per token.</td></tr>
 <tr><td><code>github_move_retries</code>, <code>github_move_wait</code></td><td>5, 60 seconds</td><td>Rebuilds after outside pushes, then the wait.</td></tr>
-<tr><td><code>github_room_commit_every</code></td><td>10 minutes</td><td>Not used yet (live rooms, below).</td></tr>
+<tr><td><code>github_room_commit_every</code></td><td>10 minutes</td><td>The most often a live room&rsquo;s change is committed while the room is open (D178). Tests use 1 second.</td></tr>
 </tbody></table></div>
 
 <h3>Tests</h3>
@@ -3130,7 +3131,8 @@ name = "sharecraft-" + the secret's uuid as 32 lower-case hex digits (matches ^s
 <tr><td><code>tests/github_switch.rs</code></td><td>The five checks, their refusals, holding, who may switch.</td></tr>
 <tr><td><code>tests/github_writes.rs</code></td><td>The window, one commit per person, chained commits, Update now, limits, away and rules, LFS, switching back and disconnecting.</td></tr>
 <tr><td><code>tests/github_conflicts.rs</code></td><td>Outside commits, each conflict rule, a push between commit and move, five refusals then a minute, a file added on GitHub edited here.</td></tr>
-<tr><td><code>github_commit.rs</code> (unit)</td><td>Runs by person, messages, the tree diff, folder moves and removals, inline text.</td></tr>
+<tr><td><code>tests/github_live.rs</code></td><td>Live rooms: opening editable, the cadence while open, the commit on last leave, two editors in one commit with a co-author, outside pushes while a change waits and between commits, the refused switch back while a room is open, an LFS file opening read-only.</td></tr>
+<tr><td><code>github_commit.rs</code> (unit)</td><td>Runs by person, messages, co-author trailers, the tree diff, folder moves and removals, inline text.</td></tr>
 <tr><td><code>tests/source_readonly.rs</code></td><td><code>GITHUB_RW</code>: every write route in a read-and-write GitHub library.</td></tr>
 <tr><td><code>web/github-writes.test.mjs</code></td><td>The page&rsquo;s words.</td></tr>
 </tbody></table></div>
@@ -3140,12 +3142,17 @@ name = "sharecraft-" + the secret's uuid as 32 lower-case hex digits (matches ^s
 <li>Moves into or out of a read-and-write GitHub library copy then delete, as between other writable libraries (D173 kept them refused; library-actions-everywhere came after).</li>
 <li>Plan 0 code changed for GitHub, flagged for the file-share track: an editor seat may edit in any built queued kind (<code>api/nodes.rs</code>), and a bin entry of any read-and-write queued kind restores through the queue (<code>Db::sharepoint_binned</code>).</li>
 <li>Covered-version notes for the next commit message live in memory: a restart loses the note, not the version.</li>
-<li>A GitHub file opens in the file session; the live routes refuse it (<code>GITHUB_RW</code> says so).</li>
+<li>A GridCraft file of a read-and-write GitHub library opens in a live room; the live routes take it (<code>GITHUB_RW</code> says so). An LFS file still opens in the file session.</li>
+<li>The room&rsquo;s cadence is counted from the first stage of the waiting change, so commits are at least <code>github_room_commit_every</code> apart. Whether the last person has left is kept in memory: after a restart the change goes by the normal 20-second window.</li>
+<li>Several editors: one author (the person whose checkpoint queued the change) and a <code>Co-authored-by:</code> trailer per other room editor, read from the room&rsquo;s Git history, so a restart keeps them.</li>
+<li>Room-open refusals use the SharePoint error codes and words (<code>sharepoint_room_open</code>), as the shared room code does.</li>
+<li>Fixed: a sync of an outside change to a held GitHub file now records the item before holding its content; recording a new blob lets go of held content, so the order lost it.</li>
 </ul>
 
 <h3>Known limits</h3>
 <ul class="band">
-<li><strong>Not built:</strong> live rooms for GitHub files and their commit cadence (D178, <code>github_room_commit_every</code>, the flush on room close); the page wiring in <code>source-panel.js</code>.</li>
+<li><strong>Not built:</strong> the page wiring in <code>source-panel.js</code>. File-share live rooms do not stage their checkpoints in the queue (no stager), unlike SharePoint and GitHub.</li>
+<li><strong>Live rooms not checked:</strong> two people in one GridCraft file of a real private repository; the cadence, the commit on last leave and the <code>Co-authored-by:</code> trailers as GitHub shows them; an outside push while the room is open; the refused switch back; an LFS file opening read-only.</li>
 <li><strong>Not checked:</strong> the owner&rsquo;s check on a private test repository with a fine-grained token (Contents: read and write): the switch and its refusals; uploads of 0 B, 1 MiB and 49 MiB with matching blob ids; a folder of 50 files renamed and moved as one commit (confirms whole-subtree removal; else set <code>folder_move</code> to file by file); delete and restore; outside pushes to another file and to the same file while changes wait; a ruleset turned on after the switch; a revoked token; 200 files dropped at once (secondary limits); author and trailers as GitHub shows them; whether commits show as unsigned. Also the GitHub check on the branch and the pages in a browser.</li>
 </ul>
 </section>
