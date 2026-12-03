@@ -254,13 +254,15 @@ pub(crate) async fn keep_covered(
 async fn hold_one(state: &AppState, node: NodeId) -> Outcome {
     match materialise(state, node).await {
         Ok(Some(ready)) => {
-            // Held until the adoption is done.
-            crate::sharepoint_live::adopt_outside(
-                state,
-                DocId(node.0),
-                crate::write_queue::QueueKind::SharePoint,
-            )
-            .await;
+            // Held until the adoption is done, into the history of the library's own kind (a
+            // SharePoint library or a file share).
+            let kind = match state.db().external_item(node).await {
+                Ok(Some(item)) => crate::write_queue::QueueKind::of(item.kind),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                crate::sharepoint_live::adopt_outside(state, DocId(node.0), kind).await;
+            }
             drop(ready);
             Outcome::Held
         }

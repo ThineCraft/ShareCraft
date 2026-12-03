@@ -28,6 +28,12 @@
 //! its blob id and commit, so the next commit names it. The cadence (at most one commit every
 //! `github_room_commit_every` while the room is open, at once when it empties) is the sender's
 //! (`github_queue`); [`LiveStager::flush`] tells it the room emptied.
+//!
+//! A read-and-write file share does too: its GridCraft files open in live rooms whose checkpoints
+//! stage to the file-share queue, so the room's edits reach the share. An outside version on the
+//! share is committed under "File share", and a room's state put back on top of it is staged on
+//! no version the share has (`share_queue::COVER_BASE`), so the sender keeps whatever the share
+//! has, in the holding folder and in History.
 
 use std::sync::Arc;
 
@@ -53,6 +59,18 @@ const SHAREPOINT_AUTHOR: &str = "sharepoint";
 /// The author an outside GitHub version is committed to Git under.
 const GITHUB_AUTHOR: &str = "github";
 
+/// The author an outside file-share version is committed to Git under.
+const SHARE_AUTHOR: &str = "share";
+
+/// The store a queue of `kind` writes to, as a source kind.
+fn source_kind(kind: QueueKind) -> SourceKind {
+    match kind {
+        QueueKind::SharePoint => SourceKind::SharePoint,
+        QueueKind::FileShare => SourceKind::Share,
+        QueueKind::GitHub => SourceKind::Github,
+    }
+}
+
 /// Bytes to bring into Git, and the ShareCraft person who saved them (none: SharePoint's).
 struct Held {
     blob: BlobRef,
@@ -68,8 +86,8 @@ struct ItemMark {
     tag: String,
     size: u64,
     mtime_ns: i64,
-    /// The item is a GitHub library's.
-    github: bool,
+    /// The store the item is in.
+    kind: SourceKind,
 }
 
 /// The Git field naming the item tag a version taken from SharePoint had.
@@ -106,7 +124,7 @@ async fn held_current(state: &AppState, node: NodeId) -> Result<Option<Held>, St
             tag: item.tag.clone(),
             size: item.size,
             mtime_ns: item.mtime_ns,
-            github: item.kind == SourceKind::Github,
+            kind: item.kind,
         }),
     }))
 }
@@ -232,7 +250,7 @@ async fn unchanged_item(
         .filter(|version| version.reason == VersionReason::Sent)
         .max_by_key(|version| version.recorded_at);
     if last_sent.is_some_and(|sent| {
-        if mark.github {
+        if mark.kind == SourceKind::Github {
             sent.sha256 == Some(sha256)
         } else {
             sent.size == mark.size && sent.modified_ns == Some(mark.mtime_ns)
@@ -288,10 +306,26 @@ async fn commit_on_top(state: &AppState, doc: DocId, held: &Held) -> Result<(), 
                 name: crate::room::credited_name(&name),
             }
         }
-        None if held.item.as_ref().is_some_and(|mark| mark.github) => Author {
-            id: GITHUB_AUTHOR.to_owned(),
-            name: "GitHub".to_owned(),
-        },
+        None if held
+            .item
+            .as_ref()
+            .is_some_and(|mark| mark.kind == SourceKind::Github) =>
+        {
+            Author {
+                id: GITHUB_AUTHOR.to_owned(),
+                name: "GitHub".to_owned(),
+            }
+        }
+        None if held
+            .item
+            .as_ref()
+            .is_some_and(|mark| mark.kind == SourceKind::Share) =>
+        {
+            Author {
+                id: SHARE_AUTHOR.to_owned(),
+                name: "File share".to_owned(),
+            }
+        }
         None => Author {
             id: SHAREPOINT_AUTHOR.to_owned(),
             name: "SharePoint".to_owned(),
@@ -408,14 +442,9 @@ pub(crate) async fn align_base(
     {
         crate::github_switch::hold_contents(state, library).await?;
     }
-    let source = if kind == QueueKind::GitHub {
-        SourceKind::Github
-    } else {
-        SourceKind::SharePoint
-    };
     fetch_unheld(state, node)
         .await
-        .map_err(|error| external_error(error, source))?;
+        .map_err(|error| external_error(error, source_kind(kind)))?;
     let _aligned = state.live_aligns().lock().await;
     let Some(held) = held_current(state, node)
         .await
@@ -695,27 +724,39 @@ impl LiveStager {
         Ok(())
     }
 
-    /// After a checkpoint or major write, whatever its outcome: Git's current bytes of `doc` are
-    /// staged (see [`Self::staged`]). A write that stored nothing leaves bytes already queued or
-    /// held, and a stale one SharePoint's own: neither is staged again.
+    /// After a checkpoint or major write, whatever its outcome: Git's current bytes of `doc`,
+    /// saved by `by`, are staged for the store as a normal coalesced write; nothing when the file
+    /// already holds those bytes. A write that stored nothing leaves bytes already queued or
+    /// held, and a stale one the store's own: neither is staged again.
     pub(crate) async fn stage_git_current(&self, doc: DocId, by: Option<UserId>) {
-        match git_current(&self.state, doc).await {
-            Ok(Some((_, Some(blob)))) => self.staged(doc, blob, by).await,
-            Ok(_) => {}
-            Err(error) => self.stage_failed(doc, &error),
-        }
+        self.stage_git_current_covering(doc, by, false).await;
     }
 
-    /// `blob`, now Git's current bytes of `doc`, saved by `by`, is staged for SharePoint as a
-    /// normal coalesced write; nothing when the file already holds those bytes. A failure is
-    /// recorded as `sharepoint.write_failed` on the file: the bytes stay in Git, and the next
-    /// checkpoint, open or emptying of the room stages them again.
-    pub(crate) async fn staged(&self, doc: DocId, blob: BlobRef, by: Option<UserId>) {
-        if let Err(error) = self.stage_now(doc, blob, by).await {
+    /// [`Self::stage_git_current`]; with `cover`, the stage keeps the store's current version
+    /// when it is sent (see [`Self::keep_covered`]).
+    pub(crate) async fn stage_git_current_covering(
+        &self,
+        doc: DocId,
+        by: Option<UserId>,
+        cover: bool,
+    ) {
+        if let Err(error) = self.stage_git(doc, by, cover).await {
             self.stage_failed(doc, &error);
         }
     }
 
+    /// Stages Git's current bytes of `doc` (see [`Self::stage_git_current_covering`]), answering
+    /// why it could not.
+    async fn stage_git(&self, doc: DocId, by: Option<UserId>, cover: bool) -> Result<(), String> {
+        match git_current(&self.state, doc).await? {
+            Some((_, Some(blob))) => self.stage_now(doc, blob, by, cover).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// A stage that failed is recorded as `sharepoint.write_failed` (`share.`, `github.`) on the
+    /// file: the bytes stay in Git, and the next checkpoint, open or emptying of the room stages
+    /// them again.
     fn stage_failed(&self, doc: DocId, error: &str) {
         eprintln!(
             "sharecraft-server: a live checkpoint of document {} was not queued for {}; it is \
@@ -724,10 +765,10 @@ impl LiveStager {
             self.kind.store_name()
         );
         self.state.events().emit(NewEvent {
-            kind: if self.kind == QueueKind::GitHub {
-                "github.write_failed"
-            } else {
-                "sharepoint.write_failed"
+            kind: match self.kind {
+                QueueKind::SharePoint => "sharepoint.write_failed",
+                QueueKind::FileShare => "share.write_failed",
+                QueueKind::GitHub => "github.write_failed",
             },
             actor: None,
             subject: None,
@@ -737,7 +778,13 @@ impl LiveStager {
         });
     }
 
-    async fn stage_now(&self, doc: DocId, blob: BlobRef, by: Option<UserId>) -> Result<(), String> {
+    async fn stage_now(
+        &self,
+        doc: DocId,
+        blob: BlobRef,
+        by: Option<UserId>,
+        cover: bool,
+    ) -> Result<(), String> {
         let state = &self.state;
         let db = state.db();
         let node = NodeId(doc.0);
@@ -765,10 +812,16 @@ impl LiveStager {
         // The tag the bytes were made on. An item SharePoint changed and ShareCraft has not
         // fetched yet (nothing queued, no bytes held) names none, so the queue keeps whatever
         // SharePoint has before writing over it (design section 7).
-        let base_tag = item
+        let mut base_tag = item
             .as_ref()
             .filter(|item| pending.is_some() || item.sha256.is_some())
             .map(|item| item.tag.clone());
+        // A file share's version the room went back on top of is kept by the sender, in the
+        // holding folder and in History, as any version a write covers: the new save is based on
+        // no version the share has.
+        if cover && self.kind == QueueKind::FileShare && pending.is_none() && base_tag.is_some() {
+            base_tag = Some(crate::share_queue::COVER_BASE.to_owned());
+        }
         stage(
             state,
             &StageRequest {
@@ -795,7 +848,19 @@ impl LiveStager {
     /// A GitHub version (D180) is labelled with the item's Git blob id and the commit the library
     /// last synced, so the commit that goes on top names it ("replaces the version from
     /// a1b2c3d"), and is kept once: the sync may have kept it already.
-    pub(crate) async fn keep_covered(&self, doc: DocId, covered: BlobRef) {
+    ///
+    /// A file share's version is left to the queue's sender, which keeps what a write covers in
+    /// the share's holding folder and in History (`share.covered`): answers `true`, and the stage
+    /// that follows must then be made with `cover` (see [`Self::stage_git_current_covering`]).
+    pub(crate) async fn keep_covered(&self, doc: DocId, covered: BlobRef) -> bool {
+        if self.kind == QueueKind::FileShare {
+            return true;
+        }
+        self.keep_covered_here(doc, covered).await;
+        false
+    }
+
+    async fn keep_covered_here(&self, doc: DocId, covered: BlobRef) {
         let state = &self.state;
         let node = NodeId(doc.0);
         let store = self.kind.store_name();

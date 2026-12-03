@@ -152,13 +152,11 @@ pub(crate) async fn room_kind_of(
 }
 
 /// The queue kind of `saves` when a live room of it stages its checkpoints for the queue
-/// (SharePoint, GitHub; see [`crate::sharepoint_live::LiveStager`]).
+/// (SharePoint, file share, GitHub; see [`crate::sharepoint_live::LiveStager`]). Every kind a live
+/// room opens for stages: a room whose checkpoints stayed in Git would never reach the store.
 pub(crate) fn staged_kind(saves: SavesTo) -> Option<crate::write_queue::QueueKind> {
     match saves {
-        SavesTo::Queued(
-            kind @ (crate::write_queue::QueueKind::SharePoint
-            | crate::write_queue::QueueKind::GitHub),
-        ) => Some(kind),
+        SavesTo::Queued(kind) => Some(kind),
         _ => None,
     }
 }

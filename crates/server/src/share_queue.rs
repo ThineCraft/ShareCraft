@@ -48,6 +48,11 @@ use crate::write_queue::{self, EntrySender, QueueEvent, QueueKind, Step, claim_d
 /// whatever its records say, and the queue sends nothing for it.
 pub(crate) const BUILT: bool = true;
 
+/// The base tag of a save made on no version the share has: a live room's state put back on top
+/// of a version changed on the share (`sharepoint_live`). Whatever the share has when it is sent
+/// is kept, in the holding folder and in History. Never a real tag (`x{size}-{modified ns}`).
+pub(crate) const COVER_BASE: &str = "x-covers";
+
 /// The last number a taken name is given on the share: `name (2)` to `name (20)`.
 const LAST_NUMBER: u32 = 20;
 /// How long an entry is held back when its content is still being scanned, its folder is not
@@ -380,8 +385,10 @@ async fn send_row(
         Ok(found) => found.and_then(|item| item.sha256),
         Err(_) => None,
     };
-    // An item there whose tag says nothing is taken as changed there: what it has is kept.
+    // An item there whose tag says nothing is taken as changed there: what it has is kept. So
+    // is whatever it has under a save based on no version of it (`COVER_BASE`).
     let base = match (&remote, &item) {
+        (Some(_), Some(_)) if row.base_tag.as_deref() == Some(COVER_BASE) => Some(UNKNOWN_BASE),
         (Some(_), Some(item)) => Some(item.blob_sha.as_deref().and_then(base_of).map_or(
             UNKNOWN_BASE,
             |base| ShareBase {
