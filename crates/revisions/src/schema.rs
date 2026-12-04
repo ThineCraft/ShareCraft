@@ -1000,6 +1000,20 @@ mod tests {
     }
 
     #[test]
+    fn currency_with_more_than_four_decimals_is_invalid() {
+        let mut currency = column(Uuid::new_v4(), "Currency");
+        currency.kind = ColumnKind::Currency {
+            code: "USD".into(),
+            decimals: 5,
+        };
+
+        assert_eq!(
+            currency.validate(),
+            Err("invalid currency settings \"USD\", 5 decimals".into())
+        );
+    }
+
+    #[test]
     fn group_depth_boundary_is_five() {
         let (_dir, store) = store();
         let author = ann();

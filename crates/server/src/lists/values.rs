@@ -649,7 +649,8 @@ fn check_value(
                 invalid_error(column, "Enter a real date and time with its time zone.")
             })?;
             let instant = instant
-                .to_offset(UtcOffset::UTC)
+                .checked_to_offset(UtcOffset::UTC)
+                .ok_or_else(|| invalid_error(column, "Enter a year from 0001 through 9999."))?
                 .replace_nanosecond(0)
                 .map_err(|error| invalid_error(column, error.to_string()))?;
             if !(1..=9999).contains(&instant.year()) {
@@ -1486,6 +1487,20 @@ mod tests {
     }
 
     #[test]
+    fn date_times_that_overflow_utc_are_refused() {
+        let column = id(14);
+        let resolved = resolved(vec![field(14, ColumnKind::Date { time: true })], Vec::new());
+
+        for value in ["9999-12-31T23:59:59-14:00", "0001-01-01T00:00:00+14:00"] {
+            invalid(
+                &resolved,
+                input(json!({ (column.to_string()): value }), json!({})),
+                column,
+            );
+        }
+    }
+
+    #[test]
     fn date_time_is_normalized_to_utc_and_equal_instants_match() {
         let column = id(14);
         let resolved = resolved(vec![field(14, ColumnKind::Date { time: true })], Vec::new());
@@ -1971,6 +1986,41 @@ mod tests {
         .expect("read-only value");
 
         assert_eq!(checked.item.values[&column.to_string()], "Original");
+        assert!(!checked.changed);
+    }
+
+    #[test]
+    fn read_only_lookup_with_default_keeps_previous() {
+        let column = id(23);
+        let target_list = id(230);
+        let previous_target = id(231);
+        let mut read_only = field(
+            23,
+            ColumnKind::Lookup {
+                list: target_list,
+                shown: id(232),
+            },
+        );
+        read_only.uses.read_only = true;
+        read_only.uses.default = Some(json!({
+            "id": id(233), "list": target_list, "shown": "Default"
+        }));
+        let resolved = resolved(vec![read_only], Vec::new());
+        let old = json!({
+            "id": previous_target, "list": target_list, "shown": "Previous"
+        });
+        let previous = previous(json!({ (column.to_string()): old }), json!({}));
+
+        let checked = check_item(
+            &resolved,
+            &input(json!({}), json!({})),
+            Some(&previous),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("read-only lookup value");
+
+        assert_eq!(checked.item.values[&column.to_string()], old);
         assert!(!checked.changed);
     }
 

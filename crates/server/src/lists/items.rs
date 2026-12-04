@@ -179,11 +179,11 @@ pub async fn save_item(
                 reason: "That value is already used.".into(),
             })
         }
-        Err(WriteRefused::Invalid(column)) => {
+        Err(WriteRefused::Invalid { column, constraint }) => {
             take_back(state, list, &author, &revision, previous, id).await;
             crate::blobs::release(state.db(), reservation).await;
             Err(ListError::InvalidValue {
-                column: column.unwrap_or_else(Uuid::nil),
+                column: refused_column(&map, column, constraint.as_deref()),
                 reason: "The database refused that value.".into(),
             })
         }
@@ -390,10 +390,34 @@ fn item_bytes(item: &ItemRecord) -> Result<usize, ListError> {
 }
 
 fn unique_column(map: &records::ListMap, constraint: Option<&str>) -> Uuid {
+    constraint_column(map, constraint)
+}
+
+fn refused_column(map: &records::ListMap, column: Option<Uuid>, constraint: Option<&str>) -> Uuid {
+    column.unwrap_or_else(|| constraint_column(map, constraint))
+}
+
+fn constraint_column(map: &records::ListMap, constraint: Option<&str>) -> Uuid {
     map.columns
         .values()
         .find(|column| {
-            constraint == Some(format!("lt_{}_c_{}_ux", map.table_no, column.column_no).as_str())
+            let table = column.group.map_or_else(
+                || records::item_table(map.table_no),
+                |group| {
+                    map.groups
+                        .get(&group)
+                        .and_then(|group| group.group_no)
+                        .map_or_else(String::new, |group| {
+                            records::group_table(map.table_no, group)
+                        })
+                },
+            );
+            let prefix = format!("{table}_c_{}", column.column_no);
+            constraint.is_some_and(|constraint| {
+                constraint
+                    .strip_prefix(&prefix)
+                    .is_some_and(|suffix| suffix.starts_with('_'))
+            })
         })
         .map_or_else(Uuid::nil, |column| column.column)
 }
@@ -540,12 +564,80 @@ fn repair_after_allowed_failure(_state: &AppState, _list: Uuid) {}
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use std::collections::HashMap;
+
+    use records::{ColumnMap, GroupMap, ListMap};
     use revisions::{Author, ColumnKind, ColumnRecord, FieldUse, Level, Stamp};
     use serde_json::{Map, json};
     use uuid::Uuid;
 
-    use super::collect_lookups;
+    use super::{collect_lookups, refused_column};
     use crate::lists::{ResolvedField, ResolvedGroup};
+
+    #[test]
+    fn database_constraint_names_the_mapped_column() {
+        let list = Uuid::new_v4();
+        let item_column = Uuid::new_v4();
+        let group = Uuid::new_v4();
+        let group_column = Uuid::new_v4();
+        let map = ListMap {
+            list,
+            table_no: 7,
+            next_column: 4,
+            next_group: 3,
+            structure_pending: false,
+            item_exists: true,
+            columns: HashMap::from([
+                (
+                    item_column,
+                    ColumnMap {
+                        column: item_column,
+                        group: None,
+                        column_no: 2,
+                        pg_type: "numeric".into(),
+                        indexed: false,
+                        unique: false,
+                    },
+                ),
+                (
+                    group_column,
+                    ColumnMap {
+                        column: group_column,
+                        group: Some(group),
+                        column_no: 3,
+                        pg_type: "numeric".into(),
+                        indexed: false,
+                        unique: false,
+                    },
+                ),
+            ]),
+            groups: HashMap::from([(
+                group,
+                GroupMap {
+                    group,
+                    parent_group: None,
+                    repeating: true,
+                    group_no: Some(2),
+                    item_indexed: true,
+                    parent_indexed: false,
+                },
+            )]),
+        };
+
+        assert_eq!(
+            refused_column(&map, None, Some("lt_7_c_2_check")),
+            item_column
+        );
+        assert_eq!(
+            refused_column(&map, None, Some("lt_7_g_2_c_3_check")),
+            group_column
+        );
+        assert_eq!(
+            refused_column(&map, Some(item_column), Some("lt_7_g_2_c_3_check")),
+            item_column
+        );
+        assert_eq!(refused_column(&map, None, Some("lt_7_pkey")), Uuid::nil());
+    }
 
     #[test]
     fn collect_lookups_treats_missing_values_or_groups_as_empty() {

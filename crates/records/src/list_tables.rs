@@ -332,9 +332,15 @@ pub enum WriteRefused {
     /// A unique generated index refused a value; carries its constraint name when PostgreSQL did.
     #[error("a unique list value is already used")]
     Unique(Option<String>),
-    /// A database value refusal that is safe to take back, optionally naming its field or group.
+    /// A database value refusal that is safe to take back, optionally naming its field or group
+    /// or carrying the PostgreSQL constraint that refused it.
     #[error("a list value was refused")]
-    Invalid(Option<Uuid>),
+    Invalid {
+        /// The logical field or group, when it was known at the refusal site.
+        column: Option<Uuid>,
+        /// PostgreSQL's constraint name, when the database supplied one.
+        constraint: Option<String>,
+    },
     /// The generated structure changed while the item was being saved.
     #[error("the list structure is not ready for this write")]
     StructurePending,
@@ -878,7 +884,10 @@ impl Db {
                 Err(WriteRefused::Unique(Some(constraint)))
                     if constraint == format!("{physical}_pkey") =>
                 {
-                    return Err(WriteRefused::Invalid(Some(group.group)));
+                    return Err(WriteRefused::Invalid {
+                        column: Some(group.group),
+                        constraint: None,
+                    });
                 }
                 result => result?,
             }
@@ -942,31 +951,7 @@ impl Db {
         if scales.len() != numeric.len() {
             return Err(DbError::new("numeric list column definition is missing"));
         }
-        let mut numeric_json = String::from("jsonb_build_object(");
-        for (index, mapping) in numeric.iter().enumerate() {
-            let physical = column_name(mapping.column_no);
-            if !safe_column(&physical) {
-                return Err(DbError::new("unsafe generated list column identifier"));
-            }
-            if index > 0 {
-                numeric_json.push_str(", ");
-            }
-            numeric_json.push('\'');
-            numeric_json.push_str(&physical);
-            numeric_json.push_str("', ");
-            let scale = scales
-                .get(&mapping.column)
-                .ok_or_else(|| DbError::new("numeric list column definition is missing"))?;
-            if let Some(scale) = scale {
-                numeric_json.push_str(&format!("round(item_row.{physical}, {scale})::text"));
-            } else {
-                numeric_json.push_str(&format!("item_row.{physical}::text"));
-            }
-        }
-        numeric_json.push(')');
-        if numeric.is_empty() {
-            numeric_json = "'{}'::jsonb".into();
-        }
+        let numeric_json = numeric_json_overlay(&numeric, &scales)?;
         let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "select to_jsonb(item_row) || {numeric_json} from {table} item_row where deleted_at is null \
              order by modified_at desc, id desc offset $1 limit $2",
@@ -1472,7 +1457,10 @@ fn classify_error(error: sqlx::Error) -> WriteRefused {
 fn classified_refusal(code: Option<&str>, constraint: Option<&str>) -> Option<WriteRefused> {
     match code {
         Some(UNIQUE_VIOLATION) => Some(WriteRefused::Unique(constraint.map(str::to_owned))),
-        Some(code) if code.starts_with("22") => Some(WriteRefused::Invalid(None)),
+        Some(code) if code.starts_with("22") => Some(WriteRefused::Invalid {
+            column: None,
+            constraint: constraint.map(str::to_owned),
+        }),
         Some(UNDEFINED_COLUMN | UNDEFINED_TABLE) => Some(WriteRefused::StructurePending),
         _ => None,
     }
@@ -1498,6 +1486,42 @@ fn safe_table(value: &str) -> bool {
         && group.is_none_or(|number| {
             !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
         })
+}
+
+fn numeric_json_overlay(
+    numeric: &[&ColumnMap],
+    scales: &HashMap<Uuid, Option<u8>>,
+) -> Result<String, DbError> {
+    if numeric.is_empty() {
+        return Ok("'{}'::jsonb".into());
+    }
+    let mut objects = Vec::new();
+    for chunk in numeric.chunks(50) {
+        let mut object = String::from("jsonb_build_object(");
+        for (index, mapping) in chunk.iter().enumerate() {
+            let physical = column_name(mapping.column_no);
+            if !safe_column(&physical) {
+                return Err(DbError::new("unsafe generated list column identifier"));
+            }
+            if index > 0 {
+                object.push_str(", ");
+            }
+            object.push('\'');
+            object.push_str(&physical);
+            object.push_str("', ");
+            let scale = scales
+                .get(&mapping.column)
+                .ok_or_else(|| DbError::new("numeric list column definition is missing"))?;
+            if let Some(scale) = scale {
+                object.push_str(&format!("round(item_row.{physical}, {scale})::text"));
+            } else {
+                object.push_str(&format!("item_row.{physical}::text"));
+            }
+        }
+        object.push(')');
+        objects.push(object);
+    }
+    Ok(objects.join(" || "))
 }
 
 fn set_value(
@@ -1608,7 +1632,7 @@ mod tests {
         Applied, ColumnMap, GroupMap, ListMap, StructureStep, group_table, item_table, pg_type,
     };
 
-    use super::{classified_refusal, page_item, safe_column, safe_table};
+    use super::{classified_refusal, numeric_json_overlay, page_item, safe_column, safe_table};
 
     async fn list(test: &TestDb) -> (Uuid, i32) {
         let site = Uuid::new_v4();
@@ -1720,8 +1744,11 @@ mod tests {
     #[test]
     fn data_and_missing_structure_sqlstates_are_refusals() {
         assert!(matches!(
-            classified_refusal(Some("22008"), None),
-            Some(super::WriteRefused::Invalid(None))
+            classified_refusal(Some("22008"), Some("lt_7_c_2_check")),
+            Some(super::WriteRefused::Invalid {
+                column: None,
+                constraint: Some(ref constraint),
+            }) if constraint == "lt_7_c_2_check"
         ));
         assert!(matches!(
             classified_refusal(Some("42703"), None),
@@ -1741,6 +1768,25 @@ mod tests {
         assert!(safe_table("lt_3"));
         assert!(safe_table("lt_3_g_4"));
         assert!(!safe_table("lt_3_g_4 where true"));
+    }
+
+    #[test]
+    fn sixty_numeric_columns_use_two_argument_safe_json_objects() {
+        let mappings = (0..60)
+            .map(|number| column(Uuid::new_v4(), number, "numeric"))
+            .collect::<Vec<_>>();
+        let scales = mappings
+            .iter()
+            .map(|mapping| (mapping.column, Some(2)))
+            .collect::<HashMap<_, _>>();
+        let mappings = mappings.iter().collect::<Vec<_>>();
+
+        let overlay = numeric_json_overlay(&mappings, &scales).expect("numeric overlay");
+        let chunks = overlay.split(" || ").collect::<Vec<_>>();
+
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].matches("', ").count(), 50);
+        assert_eq!(chunks[1].matches("', ").count(), 10);
     }
 
     #[test]

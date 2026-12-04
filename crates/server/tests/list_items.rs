@@ -778,6 +778,80 @@ async fn page_keeps_19_digit_currency() {
 }
 
 #[tokio::test]
+async fn page_with_sixty_number_fields() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let mut fields = vec![field(w.title)];
+    let mut expected = Vec::new();
+    for number in 0..60 {
+        let column = Uuid::new_v4();
+        let value = format!("{number}.{:02}", number + 1);
+        let (status, body) = call(
+            &w.server,
+            &w.root,
+            Method::POST,
+            "/api/columns",
+            Some(json!({
+                "id": column, "name": format!("Number {number}"),
+                "description": "", "group": "General",
+                "kind": { "kind": "number", "decimals": 2, "min": null, "max": null }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        fields.push(field(column));
+        expected.push((column, value));
+    }
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1, "fields": fields,
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [field(w.serial)], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut input = w.item("Wide");
+    let values = input["values"].as_object_mut().unwrap();
+    for (column, value) in &expected {
+        values.insert(column.to_string(), json!(value));
+    }
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, page) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items", w.list),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{page}");
+    for (column, value) in expected {
+        assert_eq!(page["items"][0]["values"][column.to_string()], value);
+    }
+}
+
+#[tokio::test]
 async fn one_line_matches_both_conditions() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
@@ -834,4 +908,14 @@ async fn one_line_matches_both_conditions() {
     .await
     .unwrap();
     assert!(!exists);
+    let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select exists (select 1 from {table} where item_id = $1 and {product} = $2 and {column} > $3)"
+    )))
+    .bind(item)
+    .bind("Table")
+    .bind(8_i32)
+    .fetch_one(w.server.records_db().test_pool())
+    .await
+    .unwrap();
+    assert!(exists);
 }
