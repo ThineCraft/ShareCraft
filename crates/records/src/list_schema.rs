@@ -166,6 +166,27 @@ async fn upsert_type_on(conn: &mut PgConnection, record: &TypeRecord) -> Result<
     Ok(())
 }
 
+/// Inserts or refreshes one list row on an existing connection.
+pub(crate) async fn upsert_list_on(
+    conn: &mut PgConnection,
+    record: &ListRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "insert into lists (id, site, content_type, database, structure_pending) \
+         values ($1, $2, $3, $4, true) \
+         on conflict (id) do update set site = excluded.site, \
+             content_type = excluded.content_type, database = excluded.database, \
+             structure_pending = true",
+    )
+    .bind(record.id)
+    .bind(record.site)
+    .bind(record.content_type)
+    .bind(&record.database)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 impl Db {
     /// Adds or replaces a column definition in the PostgreSQL mirror.
     pub async fn upsert_column(&self, record: &ColumnRecord) -> Result<(), DbError> {
@@ -352,6 +373,15 @@ impl Db {
         .fetch_one(self.pool())
         .await?;
         list_from_row(&row).map_err(DbError::from)
+    }
+
+    /// Leaves a list queued for another physical-structure attempt.
+    pub async fn mark_list_structure_pending(&self, id: Uuid) -> Result<(), DbError> {
+        sqlx::query("update lists set structure_pending = true where id = $1")
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
     }
 
     /// Returns the schema-ref tip last mirrored into PostgreSQL.

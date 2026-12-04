@@ -26,8 +26,9 @@ use records::{Origin, check_name, check_size};
 use revisions::brand::{FontPackage, Look, OrgBrand, TemplateLook};
 use revisions::{
     Author, BlobRef, Checkpoint, CheckpointError, Content, GitError, LibraryFields, LibraryRecord,
-    OrgNavigation, SITE_SCHEMA, SiteRecord, SitesChange, Stamp, TemplateBody, TemplateFolder,
-    TemplateLibrary, TemplateNavItem, TemplateRecord, TreeChange, TreeMove, TreeRecord,
+    ListChange, ListRecord, OrgNavigation, SITE_SCHEMA, SiteRecord, SitesChange, Stamp,
+    TemplateBody, TemplateFolder, TemplateLibrary, TemplateNavItem, TemplateRecord, TreeChange,
+    TreeMove, TreeRecord,
 };
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -71,8 +72,8 @@ pub enum TreeOp {
     Rename { id: NodeId, name: String },
     /// Moves a folder or file into the library or folder `parent`.
     Move { id: NodeId, parent: NodeId },
-    /// Deletes a file, or a folder or library with every live item below it, to the first
-    /// stage of the site's recycle bin: one entry, `id`, for all of them.
+    /// Deletes a file or list, or a folder or library with every live item below it, to the
+    /// first stage of the site's recycle bin: one entry, `id`, for all of them.
     Delete { id: NodeId },
     /// Restores the recycle bin entry `id`, with everything deleted with it, where it was (see
     /// [`apply`]).
@@ -312,6 +313,8 @@ struct Plan {
     new_libraries: Vec<LibrarySettings>,
     /// Libraries whose record the take-back removes: new libraries'.
     undo_removed_libraries: Vec<Uuid>,
+    /// List records written to their independent refs and mirrored with new list nodes.
+    new_lists: Vec<ListRecord>,
     /// Records Git already holds that are mirrored with the change: a purge's records purged
     /// before it.
     also_rows: Vec<TreeRecord>,
@@ -391,6 +394,7 @@ impl Default for Plan {
             libraries: Vec::new(),
             new_libraries: Vec::new(),
             undo_removed_libraries: Vec::new(),
+            new_lists: Vec::new(),
             also_rows: Vec::new(),
             site_rows: Vec::new(),
             purge_site: None,
@@ -423,10 +427,10 @@ impl Default for Plan {
 /// # Errors
 /// `NotFound` when the node, or a parent or destination, is missing, deleted or not visible
 /// to `actor`; `Forbidden` when they lack a permission (a site needs an administrator, a
-/// library or a rename of one `manage_site` on the site, a folder `add` on the place it goes
+/// library, list, or a rename of either `manage_site` on the site, a folder `add` on the place it goes
 /// into, a rename `edit`, a move `edit` on what moves and `add` on where it goes, a deletion
 /// `delete`, a folder's deletion also on every place below it with permissions of its own,
-/// `ForbiddenBelow` otherwise, a library's `manage_site` on the site and `delete` on every
+/// `ForbiddenBelow` otherwise, a list's `manage_site` on the site, a library's `manage_site` on the site and `delete` on every
 /// place below it with permissions of its own); `Archived` in place of `Forbidden` (and of
 /// `ForbiddenBelow`) when the node's site is archived; `InvalidName`, `WrongExtension` or `NameTaken` for a name;
 /// `WrongPlace` for a kind that cannot go there or cannot be moved or deleted (and for files,
@@ -1774,6 +1778,13 @@ async fn commit(
     let purges_live_logs = rows
         .iter()
         .any(|row| row.kind == NodeKind::Document && row.purged_at.is_some());
+    let undo = Undo {
+        records: plan.undo.clone(),
+        sites: plan.undo_sites.clone(),
+        removed_sites: plan.undo_removed_sites.clone(),
+        removed_libraries: plan.undo_removed_libraries.clone(),
+        ..Undo::default()
+    };
     // A purge resumed after Git recorded it has nothing left to write there.
     let writes = !(plan.records.is_empty()
         && plan.sites.is_empty()
@@ -1794,13 +1805,20 @@ async fn commit(
         }
         .map_err(git_failure)?;
     }
-    let undo = Undo {
-        records: plan.undo,
-        sites: plan.undo_sites,
-        removed_sites: plan.undo_removed_sites,
-        removed_libraries: plan.undo_removed_libraries,
-        ..Undo::default()
-    };
+    for list in &plan.new_lists {
+        if let Err(error) =
+            write_list_record(store, author.clone(), plan.message.clone(), list.clone()).await
+        {
+            let taken_back =
+                take_back_all(state, author.clone(), &plan.message, undo.clone()).await;
+            let ids: Vec<Uuid> = plan.records.iter().map(|record| record.id).collect();
+            let repaired = repair_ids(state, &ids).await;
+            if !(taken_back && repaired) {
+                state.tree_out_of_step().store(true, Ordering::SeqCst);
+            }
+            return Err(git_failure(error));
+        }
+    }
     let site_ids: Vec<NodeId> = plan.sites.iter().map(|r| NodeId(r.id)).collect();
     let library_ids: Vec<NodeId> = plan.libraries.iter().map(|r| NodeId(r.id)).collect();
     let actor_id = actor.map(|a| a.id);
@@ -1828,6 +1846,7 @@ async fn commit(
             purge_site: plan.purge_site,
             libraries: &[],
             new_libraries: &plan.new_libraries,
+            new_lists: &plan.new_lists,
         })
         .await;
     match applied {
@@ -2310,6 +2329,115 @@ pub async fn create_library(
     })
 }
 
+/// Creates list node `id` named `name` directly in `site`, using the organisation content type
+/// or same-site content type `content_type`. The actor needs `manage_site` on the site. Its tree
+/// record is written on `main`, its settings on its own list ref, and its node and list rows in
+/// one re-judged PostgreSQL transaction before its physical structure is applied.
+///
+/// # Errors
+/// Returns `InvalidStructure` for an absent or other-site content type, or the access, Git,
+/// structure, or database error from creating the list.
+pub async fn create_list(
+    state: &AppState,
+    actor: &User,
+    site: NodeId,
+    id: NodeId,
+    name: &str,
+    content_type: Uuid,
+    description: &str,
+) -> Result<Applied, crate::lists::ListError> {
+    use revisions::Level;
+
+    let _turn = state.tree_lock().lock().await;
+    ensure_in_step(state).await?;
+    validate_description(description)?;
+    let mut plan = plan_create_list(state, actor, site, name, id).await?;
+    let resolved = crate::lists::schema::resolved(state, content_type).await?;
+    let content_type_record = crate::lists::schema::type_record(state, content_type).await?;
+    let type_visible = match content_type_record.level {
+        Level::Org => true,
+        Level::Site(type_site) => type_site == site.0,
+    };
+    if !type_visible {
+        return Err(crate::lists::StructureError::UnknownType(content_type).into());
+    }
+    let author = author_of(actor);
+    plan.new_lists.push(ListRecord {
+        schema: 1,
+        id: id.0,
+        site: site.0,
+        content_type: resolved.id,
+        database: "main".to_owned(),
+        description: description.to_owned(),
+        created: Stamp {
+            at: now_text(),
+            by: author,
+        },
+    });
+    let done = commit(state, Some(actor), plan).await?;
+    erase_released(state, done).await;
+    match crate::lists::tables::apply_structure(state, id.0).await {
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!(
+                "sharecraft-server: new list {} structure could not be applied: {error}",
+                id.0
+            );
+            if let Err(mark_error) = state.db().mark_list_structure_pending(id.0).await {
+                eprintln!(
+                    "sharecraft-server: new list {} could not be marked pending: {mark_error}",
+                    id.0
+                );
+            }
+        }
+    }
+    let node = state.db().node(id).await?.ok_or(AccessError::NotFound)?;
+    Ok(Applied {
+        node,
+        deleted: Vec::new(),
+        renamed: None,
+    })
+}
+
+async fn plan_create_list(
+    state: &AppState,
+    actor: &User,
+    site: NodeId,
+    name: &str,
+    id: NodeId,
+) -> Result<Plan, AccessError> {
+    let db = state.db();
+    let name = validate_node_name(name)?.to_owned();
+    let (parent, access) = visible(db, actor, site).await?;
+    if parent.kind != NodeKind::Site {
+        return Err(AccessError::WrongPlace);
+    }
+    require(&access, Perms::MANAGE_SITE)?;
+    if !db.name_free(site, &name, None).await? {
+        return Err(AccessError::NameTaken);
+    }
+    unused(state, id).await?;
+    let parent_record = git_record(state, site).await?;
+    let author = author_of(actor);
+    let record = new_record(
+        id,
+        NodeKind::List,
+        Some(site),
+        parent_record.site,
+        &name,
+        author.clone(),
+    );
+    Ok(Plan {
+        id,
+        message: format!("Create list {name}"),
+        undo: vec![deleted(&record, author)],
+        events: vec![created_event(actor.id, &record)],
+        records: vec![record],
+        needs: vec![(site, Perms::MANAGE_SITE)],
+        ..Plan::default()
+    })
+}
+
 /// Creates the site `id` named `name` for `actor`, an administrator, with the libraries (each
 /// of its kind, with its settings), folders, settings and navigation of `shape`: the site, its
 /// libraries and folders, its site record and its libraries' records in one Git commit, then mirrored into PostgreSQL in one transaction with its
@@ -2608,7 +2736,7 @@ async fn plan_move(
 /// itself; a folder `delete` on itself and on every live place below it with permissions of
 /// its own (`ForbiddenBelow` otherwise); a library `manage_site` on its site and `delete` on
 /// itself, when it has permissions of its own, and on every live place below it with
-/// permissions of its own (`ForbiddenBelow` otherwise).
+/// permissions of its own (`ForbiddenBelow` otherwise). A list needs `manage_site` on its site.
 async fn plan_delete(state: &AppState, actor: &User, id: NodeId) -> Result<Plan, AccessError> {
     let db = state.db();
     let (node, access) = visible(db, actor, id).await?;
@@ -2633,7 +2761,14 @@ async fn plan_delete(state: &AppState, actor: &User, id: NodeId) -> Result<Plan,
                 below_from.push(id);
             }
         }
-        NodeKind::List => return Err(AccessError::WrongPlace),
+        NodeKind::List => {
+            let site_access = db
+                .effective_access(actor.id, node.site)
+                .await?
+                .ok_or(AccessError::NotFound)?;
+            require(&site_access, Perms::MANAGE_SITE)?;
+            needs.push((node.site, Perms::MANAGE_SITE));
+        }
         NodeKind::Folder | NodeKind::Document => {
             require(&access, Perms::DELETE)?;
             needs.push((id, Perms::DELETE));
@@ -3706,6 +3841,31 @@ async fn write_tree(
     })
     .await
     .map_err(|e| CheckpointError::Git(GitError::new(e)))?
+}
+
+/// Writes the first settings record for `record` to its independent list ref.
+async fn write_list_record(
+    store: &Arc<dyn Checkpointer>,
+    author: Author,
+    message: String,
+    record: ListRecord,
+) -> Result<(), CheckpointError> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        store
+            .write_list(&ListChange {
+                author: &author,
+                message: &message,
+                list: record.id,
+                expected_tip: None,
+                list_record: Some(&record),
+                items: &[],
+                remove: &[],
+            })
+            .map(|_| ())
+    })
+    .await
+    .map_err(|error| CheckpointError::Git(GitError::new(error)))?
 }
 
 /// Writes `tree` and `sites` records, and removes the records of `removed_sites`, as one commit

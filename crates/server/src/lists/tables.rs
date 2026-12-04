@@ -349,6 +349,11 @@ pub async fn apply_to_lists(state: &AppState, type_id: Uuid) -> Result<(), ListE
     for list in lists {
         if let Err(error) = apply_structure(state, list).await {
             eprintln!("sharecraft-server: list {list} structure could not be applied: {error}");
+            if let Err(mark_error) = state.db().mark_list_structure_pending(list).await {
+                eprintln!(
+                    "sharecraft-server: list {list} could not be marked pending: {mark_error}"
+                );
+            }
             if first_error.is_none() {
                 first_error = Some(error);
             }
@@ -368,6 +373,18 @@ pub async fn retry_pending(state: &AppState) -> usize {
     };
     let mut finished = 0;
     for list in lists {
+        match state.db().retry_list_purge(list).await {
+            Ok(Some(true)) => {
+                finished += 1;
+                continue;
+            }
+            Ok(Some(false)) => continue,
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("sharecraft-server: list {list} purge retry failed: {error}");
+                continue;
+            }
+        }
         match apply_structure(state, list).await {
             Ok(true) => finished += 1,
             Ok(false) => {}

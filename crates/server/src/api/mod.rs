@@ -17,6 +17,7 @@ mod libraries;
 mod library_events;
 mod links;
 mod list_schema;
+mod lists;
 mod looks;
 mod navigation;
 pub(crate) mod nodes;
@@ -149,6 +150,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/sites/{id}/archive", post(sites::archive))
         .route("/sites/{id}/reactivate", post(sites::reactivate))
         .route("/sites/{id}/groups", get(sites::groups))
+        .route("/sites/{id}/lists", get(lists::in_site).post(lists::create))
+        .route("/lists/{id}", get(lists::show))
         .route("/sites/{id}/libraries", post(libraries::create))
         .route("/sites/{id}/libraries/github", post(sources::connect))
         .route("/sites/{id}/libraries/share", post(sources::connect_share))

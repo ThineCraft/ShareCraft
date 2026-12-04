@@ -404,7 +404,13 @@ pub async fn change_type(
         }
         return Err(error.into());
     }
-    // Task 7 calls the list-structure update after a type change.
+    if let Err(error) = super::tables::apply_to_lists(state, record.id).await {
+        eprintln!(
+            "sharecraft-server: content-type change {} committed, but one or more lists remain \
+             pending: {error}",
+            record.id
+        );
+    }
     Ok(record)
 }
 

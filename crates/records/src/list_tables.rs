@@ -14,6 +14,93 @@ const UNIQUE_VIOLATION: &str = "23505";
 const LIST_STRUCTURE_LOCK_NAMESPACE: i32 = 1_279_873_876;
 const PENDING_LIST_LIMIT: i64 = 10;
 
+/// Drops one list's generated tables and removes its metadata on an existing connection.
+/// Returns false after a lock timeout leaves the metadata pending for a later retry.
+pub(crate) async fn purge_list_on(conn: &mut PgConnection, list: Uuid) -> Result<bool, DbError> {
+    let table_no: Option<i32> =
+        sqlx::query_scalar("select table_no from lists where id = $1 for update")
+            .bind(list)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(table_no) = table_no else {
+        return Ok(true);
+    };
+    let physicals: Vec<String> = sqlx::query_scalar(
+        "select physical from list_group_map where list_id = $1 and physical is not null",
+    )
+    .bind(list)
+    .fetch_all(&mut *conn)
+    .await?;
+    let prefix = format!("{}_g_", item_table(table_no));
+    let mut group_nos = physicals
+        .iter()
+        .map(|physical| number_after(physical, &prefix))
+        .collect::<Result<Vec<i32>, DbError>>()?;
+    // Nested group tables reference their parent group's table, so drop the
+    // newest (deepest) first.
+    group_nos.sort_unstable_by(|a, b| b.cmp(a));
+    sqlx::query("savepoint purge_list_tables")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("set local lock_timeout = '2s'")
+        .execute(&mut *conn)
+        .await?;
+    for group_no in group_nos {
+        let dropped = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "drop table if exists {}",
+            group_table(table_no, group_no)
+        )))
+        .execute(&mut *conn)
+        .await;
+        if leave_purge_pending(conn, list, dropped).await? {
+            return Ok(false);
+        }
+    }
+    let dropped = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop table if exists {}",
+        item_table(table_no)
+    )))
+    .execute(&mut *conn)
+    .await;
+    if leave_purge_pending(conn, list, dropped).await? {
+        return Ok(false);
+    }
+    sqlx::query("delete from lists where id = $1")
+        .bind(list)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("release savepoint purge_list_tables")
+        .execute(conn)
+        .await?;
+    Ok(true)
+}
+
+async fn leave_purge_pending(
+    conn: &mut PgConnection,
+    list: Uuid,
+    result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+) -> Result<bool, DbError> {
+    match result {
+        Ok(_) => Ok(false),
+        Err(sqlx::Error::Database(error))
+            if matches!(
+                error.code().as_deref(),
+                Some(LOCK_NOT_AVAILABLE) | Some(QUERY_CANCELED)
+            ) =>
+        {
+            sqlx::query("rollback to savepoint purge_list_tables")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("update lists set structure_pending = true where id = $1")
+                .bind(list)
+                .execute(conn)
+                .await?;
+            Ok(true)
+        }
+        Err(error) => Err(DbError::from(error)),
+    }
+}
+
 /// The generated item-table name for a list's permanent table number.
 #[must_use]
 pub fn item_table(table_no: i32) -> String {
@@ -562,6 +649,25 @@ impl Db {
             .map_err(DbError::from)
     }
 
+    /// Retries the physical cleanup for a purged list selected by the pending sweep.
+    /// Returns `None` when the node is not purged, or whether the cleanup finished.
+    pub async fn retry_list_purge(&self, list: Uuid) -> Result<Option<bool>, DbError> {
+        let mut transaction = self.pool().begin().await?;
+        let purged: bool = sqlx::query_scalar(
+            "select exists (select 1 from nodes where id = $1 and purged_at is not null)",
+        )
+        .bind(list)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if !purged {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let finished = purge_list_on(&mut transaction, list).await?;
+        transaction.commit().await?;
+        Ok(Some(finished))
+    }
+
     /// Runs one list structure operation while holding its session advisory lock.
     ///
     /// Every call first advances the list's structure generation. Returns `None` after marking
@@ -1086,6 +1192,71 @@ mod tests {
                 .expect("finished map")
                 .structure_pending
         );
+    }
+
+    #[tokio::test]
+    async fn purge_lock_timeout_leaves_list_for_pending_retry() {
+        let test = TestDb::create().await;
+        let (list, table_no) = list(&test).await;
+        assert_eq!(
+            test.db
+                .apply_steps(list, 0, &[StructureStep::create_item_table(table_no)])
+                .await
+                .expect("create item table"),
+            Applied::Done
+        );
+        sqlx::query(
+            "update nodes set deleted_at = now(), deleted_with = id, purged_at = now() where id = $1",
+        )
+            .bind(list)
+            .execute(test.db.test_pool())
+            .await
+            .expect("mark list node purged");
+        let mut held = test
+            .db
+            .test_pool()
+            .acquire()
+            .await
+            .expect("held connection");
+        held.execute("begin").await.expect("begin held transaction");
+        held.execute(sqlx::AssertSqlSafe(format!(
+            "lock table {} in access share mode",
+            item_table(table_no)
+        )))
+        .await
+        .expect("hold table lock");
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(2_500), test.db.retry_list_purge(list),)
+                .await
+                .expect("purge lock timeout completes promptly")
+                .expect("purge lock timeout becomes pending"),
+            Some(false)
+        );
+        assert!(
+            test.db
+                .list_map(list)
+                .await
+                .expect("pending purge map")
+                .structure_pending
+        );
+
+        held.execute("rollback").await.expect("release table lock");
+        assert_eq!(
+            test.db.retry_list_purge(list).await.expect("retry purge"),
+            Some(true)
+        );
+        assert!(test.db.list(list).await.expect("read list row").is_none());
+        let table_exists: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_class class \
+             join pg_namespace namespace on namespace.oid = class.relnamespace \
+             where namespace.nspname = current_schema() and class.relname = $1)",
+        )
+        .bind(item_table(table_no))
+        .fetch_one(test.db.test_pool())
+        .await
+        .expect("inspect item table");
+        assert!(!table_exists);
     }
 
     #[tokio::test]
