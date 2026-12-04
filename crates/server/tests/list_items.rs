@@ -282,6 +282,285 @@ async fn install_lookup(w: &World) -> LookupFixture {
     }
 }
 
+async fn install_amount(w: &World) -> Uuid {
+    let amount = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": amount, "name": "Amount", "description": "", "group": "General",
+            "kind": { "kind": "currency", "code": "USD", "decimals": 2 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1, "fields": [field(w.title), field(amount)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [field(w.serial)], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    amount
+}
+
+#[tokio::test]
+async fn history_shows_each_save_with_its_person() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let amount = install_amount(&w).await;
+    let ann = w.server.user("Ann").await;
+    let bob = w.server.user("Bob").await;
+    grant(&w.server, &w.root, w.list, &ann, "editor").await;
+    grant(&w.server, &w.root, w.list, &bob, "editor").await;
+    let mut input = w.item("PO-1042");
+    input["values"][amount.to_string()] = json!("10");
+    let (status, first) = call(
+        &w.server,
+        &ann,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let item = first["item"]["id"].as_str().unwrap();
+    let mut second_input = json!({
+        "version": first["version"],
+        "values": first["item"]["values"],
+        "groups": first["item"]["groups"]
+    });
+    second_input["values"][amount.to_string()] = json!("12.5");
+    let (status, second) = call(
+        &w.server,
+        &bob,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(second_input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let third_input = json!({
+        "version": second["version"],
+        "values": second["item"]["values"],
+        "groups": { (w.lines.to_string()): [] }
+    });
+    let (status, third) = call(
+        &w.server,
+        &ann,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(third_input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+
+    let (status, history) = call(
+        &w.server,
+        &ann,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}/history", w.list),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["more"], false);
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 3, "{history}");
+    assert_eq!(versions[0]["version"], third["version"]);
+    assert_eq!(versions[1]["version"], second["version"]);
+    assert_eq!(versions[2]["version"], first["version"]);
+    assert_eq!(versions[0]["by"]["name"], "Ann");
+    assert_eq!(versions[1]["by"]["name"], "Bob");
+    assert_eq!(versions[2]["by"]["name"], "Ann");
+    assert_eq!(versions[0]["changed"], json!([w.lines]));
+    assert_eq!(versions[1]["changed"], json!([amount]));
+    assert!(
+        versions[2]["changed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(w.title))
+    );
+    assert!(
+        versions[2]["changed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(amount))
+    );
+    assert!(
+        versions[2]["changed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(w.lines))
+    );
+
+    let (status, old) = call(
+        &w.server,
+        &ann,
+        Method::GET,
+        &format!(
+            "/api/lists/{}/items/{item}/versions/{}",
+            w.list,
+            first["version"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{old}");
+    assert_eq!(old["item"]["values"][amount.to_string()], "10.00");
+    assert_eq!(old["item"]["type"]["version"], 2);
+}
+
+#[tokio::test]
+async fn restore_makes_a_new_version() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Before").await;
+    let item = first["item"]["id"].as_str().unwrap();
+    let mut update = w.item("After");
+    update["version"] = first["version"].clone();
+    let (status, second) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(update),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+
+    let (status, restored) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items/{item}/restore", w.list),
+        Some(json!({ "from": first["version"], "version": second["version"] })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["item"]["values"][w.title.to_string()], "Before");
+    assert_ne!(restored["version"], first["version"]);
+    assert_ne!(restored["version"], second["version"]);
+    let (status, history) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}/history", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["versions"].as_array().unwrap().len(), 3);
+    assert_eq!(history["versions"][0]["version"], restored["version"]);
+}
+
+#[tokio::test]
+async fn restore_from_a_stale_version_is_409() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Before").await;
+    let item = first["item"]["id"].as_str().unwrap();
+    let mut update = w.item("Current");
+    update["version"] = first["version"].clone();
+    let (status, second) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(update),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items/{item}/restore", w.list),
+        Some(json!({ "from": first["version"], "version": first["version"] })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "item_changed");
+    assert_eq!(body["item"]["values"][w.title.to_string()], "Current");
+}
+
+#[tokio::test]
+async fn history_pages_with_before() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("One").await;
+    let item = first["item"]["id"].as_str().unwrap();
+    let mut update = w.item("Two");
+    update["version"] = first["version"].clone();
+    let (status, second) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(update),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let mut update = w.item("Three");
+    update["version"] = second["version"].clone();
+    let (status, third) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(update),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+
+    let (status, page) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}/history?limit=2", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["more"], true);
+    assert_eq!(page["versions"][0]["version"], third["version"]);
+    assert_eq!(page["versions"][1]["version"], second["version"]);
+    let before = page["versions"][1]["version"].as_str().unwrap();
+    let (status, older) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!(
+            "/api/lists/{}/items/{item}/history?limit=2&before={before}",
+            w.list
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{older}");
+    assert_eq!(older["more"], false);
+    assert_eq!(older["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(older["versions"][0]["version"], first["version"]);
+}
+
 #[tokio::test]
 async fn add_purchase_order_with_lines_and_serials() {
     let _shared = DATABASE_WIDE.read().await;

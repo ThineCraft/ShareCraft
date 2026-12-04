@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use collab_core::ids::NodeId;
 use records::{AccessError, NewEvent, Perms, QuotaError, User, WriteRefused};
-use revisions::{Author, ColumnKind, ItemRecord, ListChange, RevisionId, TypeRef};
+use revisions::{Author, ColumnKind, ItemRecord, ItemVersion, ListChange, RevisionId, TypeRef};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -37,6 +37,84 @@ pub struct ItemPage {
     pub items: Vec<Value>,
     /// Total live items before paging.
     pub total: u64,
+}
+
+/// One accepted item save shown in History.
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryVersion {
+    /// The list commit containing the save.
+    pub version: String,
+    /// The commit time in strict ISO 8601 form.
+    pub at: String,
+    /// The person credited on the save.
+    pub by: Author,
+    /// Root column identifiers and group identifiers changed by this save.
+    pub changed: Vec<Uuid>,
+}
+
+/// A newest-first page of accepted item saves.
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryPage {
+    /// Accepted saves, newest first.
+    pub versions: Vec<HistoryVersion>,
+    /// Whether accepted saves older than this page exist.
+    pub more: bool,
+}
+
+/// Names root columns whose canonical values differ and groups whose stored entries differ.
+#[must_use]
+pub fn changed_fields(old: &ItemRecord, new: &ItemRecord) -> Vec<Uuid> {
+    let mut changed = HashSet::new();
+    changed_ids(&old.values, &new.values, &mut changed);
+    changed_ids(&old.groups, &new.groups, &mut changed);
+    let mut changed = changed.into_iter().collect::<Vec<_>>();
+    changed.sort_unstable();
+    changed
+}
+
+fn changed_from(old: Option<&ItemRecord>, new: &ItemRecord) -> Vec<Uuid> {
+    match old {
+        Some(old) => changed_fields(old, new),
+        None => {
+            let mut empty = new.clone();
+            empty.values.clear();
+            empty.groups.clear();
+            changed_fields(&empty, new)
+        }
+    }
+}
+
+fn accepted_versions(raw: Vec<ItemVersion>, item: Uuid, skip_next: &mut bool) -> Vec<ItemVersion> {
+    let add = format!("list: add {item}");
+    let change = format!("list: change {item}");
+    let take_back = format!("list: take back {item}");
+    let mut accepted = Vec::new();
+    for version in raw {
+        if *skip_next {
+            *skip_next = false;
+            continue;
+        }
+        if version.message == take_back {
+            *skip_next = true;
+        } else if version.message == add || version.message == change {
+            accepted.push(version);
+        }
+    }
+    accepted
+}
+
+fn changed_ids(
+    old: &serde_json::Map<String, Value>,
+    new: &serde_json::Map<String, Value>,
+    changed: &mut HashSet<Uuid>,
+) {
+    for key in old.keys().chain(new.keys()) {
+        if old.get(key) != new.get(key)
+            && let Ok(id) = Uuid::parse_str(key)
+        {
+            changed.insert(id);
+        }
+    }
 }
 
 /// Saves a new or existing item through Git and its generated PostgreSQL tables.
@@ -226,6 +304,128 @@ pub async fn item(
     Ok((item, version))
 }
 
+/// Reads accepted saves of one visible item, newest first.
+///
+/// `before` is excluded, and `limit` is expected to be in `1..=100`.
+///
+/// # Errors
+/// Returns access, Git, or database errors described by [`ListError`].
+pub async fn history(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Uuid,
+    before: Option<RevisionId>,
+    limit: usize,
+) -> Result<HistoryPage, ListError> {
+    let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
+    tree::require(&access, Perms::VIEW)?;
+    state
+        .db()
+        .item_version(list, item)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    let store = Arc::clone(state.checkpointer());
+    let wanted = limit.saturating_add(1);
+    let versions = tokio::task::spawn_blocking(move || {
+        const CHUNK: usize = 100;
+        let mut cursor = before;
+        let mut accepted = Vec::new();
+        let mut skip_next = false;
+        loop {
+            let raw = store.item_history(list, item, cursor.as_ref(), CHUNK)?;
+            if raw.is_empty() {
+                break;
+            }
+            let raw_len = raw.len();
+            cursor = raw.last().map(|version| version.revision.clone());
+            accepted.extend(accepted_versions(raw, item, &mut skip_next));
+            if accepted.len() >= wanted || raw_len < CHUNK {
+                break;
+            }
+        }
+        accepted.truncate(wanted);
+        let mut with_items = Vec::with_capacity(accepted.len());
+        for version in accepted {
+            if let Some(record) = store.read_item_at(list, item, &version.revision)? {
+                with_items.push((version, record));
+            }
+        }
+        Ok::<_, revisions::CheckpointError>(with_items)
+    })
+    .await
+    .map_err(|error| revisions::CheckpointError::Git(revisions::GitError::new(error)))??;
+    let more = versions.len() > limit;
+    let mut out = Vec::with_capacity(limit.min(versions.len()));
+    for (index, (version, record)) in versions.iter().take(limit).enumerate() {
+        out.push(HistoryVersion {
+            version: version.revision.to_string(),
+            at: version.at.clone(),
+            by: version.by.clone(),
+            changed: changed_from(versions.get(index + 1).map(|(_, record)| record), record),
+        });
+    }
+    Ok(HistoryPage {
+        versions: out,
+        more,
+    })
+}
+
+/// Reads one historical item save and marks it with the item's current type version for display.
+///
+/// # Errors
+/// Returns access, Git, or database errors described by [`ListError`].
+pub async fn version(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Uuid,
+    version: RevisionId,
+) -> Result<ItemRecord, ListError> {
+    let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
+    tree::require(&access, Perms::VIEW)?;
+    state
+        .db()
+        .item_version(list, item)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    let record = read_git_item_at(state, list, item, version)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    upgrade_for_display(state, list, record).await
+}
+
+/// Restores historical values as a new ordinary save based on `current_version`.
+///
+/// # Errors
+/// Returns access, validation, conflict, quota, Git, or mirror errors described by [`ListError`].
+pub async fn restore(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Uuid,
+    from: RevisionId,
+    current_version: String,
+) -> Result<SavedItem, ListError> {
+    let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
+    tree::require(&access, Perms::EDIT)?;
+    let old = read_git_item_at(state, list, item, from)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    save_item(
+        state,
+        actor,
+        list,
+        Some(item),
+        ItemInput {
+            values: old.values,
+            groups: old.groups,
+        },
+        Some(current_version),
+    )
+    .await
+}
+
 /// Lookup target lists used by this list that the caller may currently view.
 pub async fn readable_lists(
     state: &AppState,
@@ -284,16 +484,24 @@ async fn read_current_item(
     list: Uuid,
     item: Uuid,
 ) -> Result<Option<ItemRecord>, ListError> {
-    let Some(mut record) = read_git_item(state, list, item).await? else {
+    let Some(record) = read_git_item(state, list, item).await? else {
         return Ok(None);
     };
+    upgrade_for_display(state, list, record).await.map(Some)
+}
+
+async fn upgrade_for_display(
+    state: &AppState,
+    list: Uuid,
+    mut record: ItemRecord,
+) -> Result<ItemRecord, ListError> {
     let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
     let resolved = schema::resolved(state, row.content_type).await?;
     record.content_type = TypeRef {
         id: resolved.id,
         version: resolved.version,
     };
-    Ok(Some(record))
+    Ok(record)
 }
 
 async fn read_git_item(
@@ -303,6 +511,19 @@ async fn read_git_item(
 ) -> Result<Option<ItemRecord>, ListError> {
     let store = Arc::clone(state.checkpointer());
     tokio::task::spawn_blocking(move || store.read_item(list, item))
+        .await
+        .map_err(|error| revisions::CheckpointError::Git(revisions::GitError::new(error)))?
+        .map_err(ListError::from)
+}
+
+async fn read_git_item_at(
+    state: &AppState,
+    list: Uuid,
+    item: Uuid,
+    version: RevisionId,
+) -> Result<Option<ItemRecord>, ListError> {
+    let store = Arc::clone(state.checkpointer());
+    tokio::task::spawn_blocking(move || store.read_item_at(list, item, &version))
         .await
         .map_err(|error| revisions::CheckpointError::Git(revisions::GitError::new(error)))?
         .map_err(ListError::from)
@@ -571,7 +792,7 @@ mod tests {
     use serde_json::{Map, json};
     use uuid::Uuid;
 
-    use super::{collect_lookups, refused_column};
+    use super::{accepted_versions, changed_fields, collect_lookups, refused_column};
     use crate::lists::{ResolvedField, ResolvedGroup};
 
     #[test]
@@ -637,6 +858,107 @@ mod tests {
             item_column
         );
         assert_eq!(refused_column(&map, None, Some("lt_7_pkey")), Uuid::nil());
+    }
+
+    #[test]
+    fn changed_fields_names_groups() {
+        let list = Uuid::new_v4();
+        let item = Uuid::new_v4();
+        let title = Uuid::new_v4();
+        let unchanged = Uuid::new_v4();
+        let lines = Uuid::new_v4();
+        let stamp = Stamp {
+            at: "2026-12-04T12:00:00Z".into(),
+            by: Author {
+                id: Uuid::new_v4().to_string(),
+                name: "Ann".into(),
+            },
+        };
+        let old = revisions::ItemRecord {
+            schema: 1,
+            id: item,
+            list,
+            content_type: revisions::TypeRef {
+                id: Uuid::new_v4(),
+                version: 1,
+            },
+            values: json!({
+                (title.to_string()): "Before",
+                (unchanged.to_string()): "10.00"
+            })
+            .as_object()
+            .expect("values")
+            .clone(),
+            groups: json!({
+                (lines.to_string()): [{
+                    "id": Uuid::new_v4(),
+                    "values": { (unchanged.to_string()): "10.00" },
+                    "groups": {}
+                }]
+            })
+            .as_object()
+            .expect("groups")
+            .clone(),
+            created: stamp,
+            modified: None,
+            deleted: None,
+            bin_stage: None,
+            purged: None,
+        };
+        let mut new = old.clone();
+        new.values.insert(title.to_string(), json!("After"));
+        new.groups
+            .get_mut(&lines.to_string())
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("line entries")
+            .push(json!({
+                "id": Uuid::new_v4(),
+                "values": { (unchanged.to_string()): "10.00" },
+                "groups": {}
+            }));
+
+        let changed = changed_fields(&old, &new);
+
+        assert_eq!(changed.len(), 2);
+        assert!(changed.contains(&title));
+        assert!(changed.contains(&lines));
+        assert!(!changed.contains(&unchanged));
+    }
+
+    #[test]
+    fn history_skips_take_back_and_the_save_it_reversed() {
+        let item = Uuid::new_v4();
+        let author = Author {
+            id: Uuid::new_v4().to_string(),
+            name: "Ann".into(),
+        };
+        let version = |digit: char, message: String| revisions::ItemVersion {
+            revision: std::iter::repeat_n(digit, 40)
+                .collect::<String>()
+                .parse()
+                .expect("revision"),
+            at: "2026-12-04T12:00:00Z".into(),
+            by: author.clone(),
+            message,
+        };
+        let raw = vec![
+            version('4', format!("list: change {item}")),
+            version('3', format!("list: take back {item}")),
+            version('2', format!("list: change {item}")),
+            version('1', format!("list: add {item}")),
+        ];
+        let mut skip_next = false;
+
+        let accepted = accepted_versions(raw, item, &mut skip_next);
+
+        assert_eq!(
+            accepted
+                .iter()
+                .map(|version| version.revision.to_string())
+                .collect::<Vec<_>>(),
+            vec!["4".repeat(40), "1".repeat(40)]
+        );
+        assert!(!skip_next);
     }
 
     #[test]

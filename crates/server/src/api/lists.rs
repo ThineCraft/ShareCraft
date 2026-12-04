@@ -47,7 +47,27 @@ pub(crate) struct ItemPaging {
     limit: u32,
 }
 
+/// Paging parameters for one item's accepted saves.
+#[derive(Deserialize)]
+pub(crate) struct HistoryPaging {
+    before: Option<String>,
+    #[serde(default = "default_history_limit")]
+    limit: usize,
+}
+
+/// The historical and current versions used to restore an item.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreItem {
+    from: String,
+    version: String,
+}
+
 fn default_item_limit() -> u32 {
+    50
+}
+
+fn default_history_limit() -> usize {
     50
 }
 
@@ -131,6 +151,57 @@ pub(crate) async fn items(
     .await
     .map(Json)
     .map_err(ApiError::from)
+}
+
+/// `GET /api/lists/{id}/items/{item}/history`: reads accepted saves newest first.
+pub(crate) async fn item_history(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    Query(paging): Query<HistoryPaging>,
+) -> Result<Json<crate::lists::items::HistoryPage>, ApiError> {
+    if !(1..=100).contains(&paging.limit) {
+        return Err(ApiError::InvalidRequest);
+    }
+    let before = paging
+        .before
+        .map(|version| version.parse())
+        .transpose()
+        .map_err(|_| ApiError::InvalidRequest)?;
+    crate::lists::items::history(&state, &signed.session.user, id, item, before, paging.limit)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `GET /api/lists/{id}/items/{item}/versions/{version}`: reads an old save for display.
+pub(crate) async fn item_version(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item, version)): Path<(Uuid, Uuid, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let version = version.parse().map_err(|_| ApiError::InvalidRequest)?;
+    let item =
+        crate::lists::items::version(&state, &signed.session.user, id, item, version).await?;
+    Ok(Json(json!({ "item": item })))
+}
+
+/// `POST /api/lists/{id}/items/{item}/restore`: saves one old version as a new version.
+pub(crate) async fn restore_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<RestoreItem>,
+) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+    let from = input.from.parse().map_err(|_| ApiError::InvalidRequest)?;
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::restore(&state, &actor, id, item, from, input.version)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await
+    .map(Json)
 }
 
 /// `POST /api/sites/{id}/lists {name, type, description}`: creates a list directly in the

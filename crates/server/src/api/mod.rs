@@ -164,6 +164,15 @@ pub(crate) fn router() -> Router<AppState> {
                 .put(lists::update_item)
                 .layer(DefaultBodyLimit::max(crate::lists::items::MAX_ITEM_BODY)),
         )
+        .route("/lists/{id}/items/{item}/history", get(lists::item_history))
+        .route(
+            "/lists/{id}/items/{item}/versions/{version}",
+            get(lists::item_version),
+        )
+        .route(
+            "/lists/{id}/items/{item}/restore",
+            post(lists::restore_item),
+        )
         .route("/sites/{id}/libraries", post(libraries::create))
         .route("/sites/{id}/libraries/github", post(sources::connect))
         .route("/sites/{id}/libraries/share", post(sources::connect_share))
