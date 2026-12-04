@@ -76,7 +76,7 @@ const numberValue = (text, kind) => {
     const integerDigits = text.replace(/^[+-]/, '').split('.')[0].replace(/^0+/, '').length || 1;
     if (integerDigits > 15) return { ok: false, reason: 'Enter no more than 15 digits before the decimal point.' };
   }
-  return { ok: true, value };
+  return { ok: true, value: text };
 };
 
 const selectedValues = (kind, input) => {

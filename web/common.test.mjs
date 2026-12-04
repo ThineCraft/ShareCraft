@@ -93,6 +93,7 @@ const FILE = '44444444-4444-4444-8444-444444444444';
 
 test('pages open by kind', () => {
   assert.equal(pageFor('site', SITE), `/site.html?id=${SITE}`);
+  assert.equal(pageFor('list', LIB), `/list.html?id=${LIB}`);
   assert.equal(pageFor('library', LIB), `/library.html?id=${LIB}`);
   assert.equal(pageFor('folder', DIR), `/library.html?id=${DIR}`);
   assert.equal(pageFor('document', FILE, 'text'), `/doc.html#${FILE}`);

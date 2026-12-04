@@ -148,6 +148,32 @@ test('toInput omits the id of a new non-repeating entry', () => {
   ]);
 });
 
+test('a nested entry under a null-id single entry needs no invented parent id', () => {
+  const nested = {
+    ...resolved,
+    root: {
+      ...resolved.root,
+      groups: [{
+        id: 'delivery',
+        name: 'Delivery',
+        repeating: false,
+        fields: [],
+        groups: [{ id: 'packages', name: 'Packages', repeating: true, fields: [field('label', 'Label')], groups: [] }],
+      }],
+    },
+  };
+  const model = formModel(nested, null);
+  const changed = addEntry(model, 'packages', null);
+
+  assert.equal(changed.groups[0].entries[0].id, null);
+  assert.equal(changed.groups[0].entries[0].groups[0].entries[0].parentEntryId, null);
+  assert.deepEqual(toInput(changed).groups.delivery[0].groups.packages[0], {
+    id: changed.groups[0].entries[0].groups[0].entries[0].id,
+    values: { label: null },
+    groups: {},
+  });
+});
+
 test('addEntry under a nested entry sets its parent', () => {
   const model = formModel(resolved, item);
   const changed = addEntry(model, 'serials', 'line-1');

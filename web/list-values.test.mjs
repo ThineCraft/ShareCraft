@@ -7,7 +7,7 @@ const column = (kind) => ({ id: 'column-1', name: 'Value', kind });
 test('currency formats with its code and decimals', () => {
   const money = column({ kind: 'currency', code: 'USD', decimals: 2 });
 
-  assert.equal(formatValue(money, 1234.5, 'en-US', 'UTC'), 'USD\u00a01,234.50');
+  assert.equal(formatValue(money, '1234.5', 'en-US', 'UTC'), 'USD\u00a01,234.50');
 });
 
 test('parseInput refuses 2026-02-30', () => {
@@ -45,7 +45,8 @@ test('formatValue covers the non-date kinds', () => {
 test('parseInput validates configured scalar kinds', () => {
   assert.deepEqual(parseInput(column({ kind: 'text', multiline: false, max_length: 5 }), 'Chair'), { ok: true, value: 'Chair' });
   assert.equal(parseInput(column({ kind: 'text', multiline: false, max_length: 4 }), 'Chair').ok, false);
-  assert.deepEqual(parseInput(column({ kind: 'number', decimals: 2, min: '1', max: '10' }), '3.25'), { ok: true, value: 3.25 });
+  assert.deepEqual(parseInput(column({ kind: 'number', decimals: 2, min: '1', max: '10' }), '3.25'), { ok: true, value: '3.25' });
+  assert.deepEqual(parseInput(column({ kind: 'currency', code: 'USD', decimals: 2 }), '001.20'), { ok: true, value: '001.20' });
   assert.equal(parseInput(column({ kind: 'currency', code: 'USD', decimals: 2 }), '1.234').ok, false);
   assert.deepEqual(parseInput(column({ kind: 'yes_no', default: false }), 'yes'), { ok: true, value: true });
   assert.deepEqual(parseInput(column({ kind: 'date', time: false }), ''), { ok: true, value: null });
