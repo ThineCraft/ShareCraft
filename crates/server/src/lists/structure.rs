@@ -93,6 +93,9 @@ impl ResolvedType {
 
 /// Resolves one content type, applying ancestor and derived changes in order.
 ///
+/// An add change names the item only with `under: None`. `under: Some(id)` names a nested group;
+/// when that group is absent or `id` is any type in the inheritance chain, the change is skipped.
+///
 /// # Errors
 /// Returns [`StructureError`] when a referenced definition is absent, inheritance cycles, or the
 /// resolved tree violates its level, uniqueness, field-count, or nesting-depth constraints.
@@ -114,6 +117,7 @@ pub fn resolve(
     }
 
     let base = records.last().ok_or(StructureError::UnknownType(type_id))?;
+    let type_ids: HashSet<_> = records.iter().map(|record| record.id).collect();
     let mut root = ResolvedGroup {
         id: base.id,
         name: base.name.clone(),
@@ -130,8 +134,16 @@ pub fn resolve(
             .collect::<Result<_, _>>()?,
     };
     for record in records.iter().rev().skip(1) {
+        let (inherited_columns, inherited_groups) = structure_ids(&root);
         for change in &record.changes {
-            apply(change, &mut root, columns)?;
+            apply(
+                change,
+                &mut root,
+                columns,
+                &inherited_columns,
+                &inherited_groups,
+                &type_ids,
+            )?;
         }
         root.id = record.id;
         root.name.clone_from(&record.name);
@@ -190,15 +202,28 @@ fn apply(
     change: &TypeChange,
     root: &mut ResolvedGroup,
     columns: &HashMap<Uuid, ColumnRecord>,
+    inherited_columns: &HashSet<Uuid>,
+    inherited_groups: &HashSet<Uuid>,
+    type_ids: &HashSet<Uuid>,
 ) -> Result<(), StructureError> {
     match change {
         TypeChange::AddField { under, field } => {
-            let resolved = resolved_field(field, columns)?;
-            containing_group_mut(root, *under)?.fields.push(resolved);
+            let Some(container) = containing_group_mut(root, *under, type_ids) else {
+                return Ok(());
+            };
+            if inherited_columns.contains(&field.column) {
+                return Ok(());
+            }
+            container.fields.push(resolved_field(field, columns)?);
         }
         TypeChange::AddGroup { under, group } => {
-            let resolved = resolved_group(group, columns)?;
-            containing_group_mut(root, *under)?.groups.push(resolved);
+            let Some(container) = containing_group_mut(root, *under, type_ids) else {
+                return Ok(());
+            };
+            if group_collides_with(group, inherited_columns, inherited_groups) {
+                return Ok(());
+            }
+            container.groups.push(resolved_group(group, columns)?);
         }
         TypeChange::Remove { id } => {
             remove(root, *id);
@@ -212,14 +237,53 @@ fn apply(
     Ok(())
 }
 
-fn containing_group_mut(
-    root: &mut ResolvedGroup,
+fn containing_group_mut<'a>(
+    root: &'a mut ResolvedGroup,
     id: Option<Uuid>,
-) -> Result<&mut ResolvedGroup, StructureError> {
+    type_ids: &HashSet<Uuid>,
+) -> Option<&'a mut ResolvedGroup> {
     match id {
-        None => Ok(root),
-        Some(id) => group_in_mut(root, id).ok_or(StructureError::UnknownGroup(id)),
+        None => Some(root),
+        Some(id) if type_ids.contains(&id) => None,
+        Some(id) => root
+            .groups
+            .iter_mut()
+            .find_map(|child| group_in_mut(child, id)),
     }
+}
+
+fn structure_ids(root: &ResolvedGroup) -> (HashSet<Uuid>, HashSet<Uuid>) {
+    let mut columns = HashSet::new();
+    let mut groups = HashSet::new();
+    collect_structure_ids(root, false, &mut columns, &mut groups);
+    (columns, groups)
+}
+
+fn collect_structure_ids(
+    group: &ResolvedGroup,
+    include_group: bool,
+    columns: &mut HashSet<Uuid>,
+    groups: &mut HashSet<Uuid>,
+) {
+    if include_group {
+        groups.insert(group.id);
+    }
+    columns.extend(group.fields.iter().map(|field| field.column.id));
+    for child in &group.groups {
+        collect_structure_ids(child, true, columns, groups);
+    }
+}
+
+fn group_collides_with(group: &GroupDef, columns: &HashSet<Uuid>, groups: &HashSet<Uuid>) -> bool {
+    groups.contains(&group.id)
+        || group
+            .fields
+            .iter()
+            .any(|field| columns.contains(&field.column))
+        || group
+            .groups
+            .iter()
+            .any(|child| group_collides_with(child, columns, groups))
 }
 
 fn remove(group: &mut ResolvedGroup, id: Uuid) -> bool {
@@ -446,6 +510,22 @@ mod tests {
                 .map(|record| (record.id, record))
                 .collect(),
         )
+    }
+
+    fn fields_and_columns(
+        first: u128,
+        count: usize,
+        level: &Level,
+    ) -> (Vec<FieldUse>, Vec<ColumnRecord>) {
+        (0..count)
+            .map(|offset| {
+                let column_id = id(first + offset as u128);
+                (
+                    field(column_id),
+                    column(column_id, level.clone(), &format!("Column {column_id}")),
+                )
+            })
+            .unzip()
     }
 
     #[test]
@@ -702,6 +782,456 @@ mod tests {
 
         assert_eq!(
             resolve(type_id, &types, &columns),
+            Err(StructureError::DuplicateColumn(duplicate))
+        );
+    }
+
+    #[test]
+    fn base_type_with_201_fields_is_too_large() {
+        let type_id = id(100);
+        let (fields, columns) = fields_and_columns(1_000, 201, &Level::Org);
+        let record = base_type(type_id, Level::Org, fields, Vec::new());
+        let (types, columns) = maps([record], columns);
+
+        assert_eq!(
+            resolve(type_id, &types, &columns),
+            Err(StructureError::TooManyFields)
+        );
+    }
+
+    #[test]
+    fn inherited_201_fields_are_too_large() {
+        let parent_id = id(101);
+        let child_id = id(102);
+        let (parent_fields, mut columns) = fields_and_columns(2_000, 199, &Level::Org);
+        let (added_fields, added_columns) = fields_and_columns(2_199, 2, &Level::Org);
+        columns.extend(added_columns);
+        let parent = base_type(parent_id, Level::Org, parent_fields, Vec::new());
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            added_fields
+                .into_iter()
+                .map(|field| TypeChange::AddField { under: None, field })
+                .collect(),
+        );
+        let (types, columns) = maps([parent, child], columns);
+
+        assert_eq!(
+            resolve(child_id, &types, &columns),
+            Err(StructureError::TooManyFields)
+        );
+    }
+
+    #[test]
+    fn inherited_sixth_group_level_is_too_deep() {
+        let parent_id = id(103);
+        let child_id = id(104);
+        let level_four = id(3_004);
+        let mut nested = group(level_four, "Level four", Vec::new(), Vec::new());
+        for value in (3_001..3_004).rev() {
+            nested = group(id(value), "Level", Vec::new(), vec![nested]);
+        }
+        let parent = base_type(parent_id, Level::Org, Vec::new(), vec![nested]);
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![TypeChange::AddGroup {
+                under: Some(level_four),
+                group: group(
+                    id(3_005),
+                    "Level five",
+                    Vec::new(),
+                    vec![group(id(3_006), "Level six", Vec::new(), Vec::new())],
+                ),
+            }],
+        );
+        let (types, columns) = maps([parent, child], []);
+
+        assert_eq!(
+            resolve(child_id, &types, &columns),
+            Err(StructureError::TooDeep)
+        );
+    }
+
+    #[test]
+    fn exactly_200_fields_passes() {
+        let type_id = id(105);
+        let (fields, columns) = fields_and_columns(4_000, 200, &Level::Org);
+        let record = base_type(type_id, Level::Org, fields, Vec::new());
+        let (types, columns) = maps([record], columns);
+
+        let resolved = resolve(type_id, &types, &columns).unwrap();
+
+        assert_eq!(resolved.root.fields.len(), 200);
+    }
+
+    #[test]
+    fn exactly_five_group_levels_passes() {
+        let type_id = id(106);
+        let level_five = id(5_005);
+        let mut nested = group(level_five, "Level five", Vec::new(), Vec::new());
+        for value in (5_001..5_005).rev() {
+            nested = group(id(value), "Level", Vec::new(), vec![nested]);
+        }
+        let record = base_type(type_id, Level::Org, Vec::new(), vec![nested]);
+        let (types, columns) = maps([record], []);
+
+        let resolved = resolve(type_id, &types, &columns).unwrap();
+
+        assert!(resolved.group(level_five).is_some());
+    }
+
+    #[test]
+    fn three_level_changes_apply_in_order_with_child_precedence() {
+        let grandparent_id = id(107);
+        let parent_id = id(108);
+        let child_id = id(109);
+        let kept = id(5_100);
+        let removed = id(5_101);
+        let mut parent_use = field(kept);
+        parent_use.required = true;
+        let mut child_use = field(kept);
+        child_use.hidden = true;
+        let grandparent = base_type(
+            grandparent_id,
+            Level::Org,
+            vec![field(kept), field(removed)],
+            Vec::new(),
+        );
+        let parent = derived_type(
+            parent_id,
+            Level::Org,
+            grandparent_id,
+            vec![
+                TypeChange::ChangeUse {
+                    column: kept,
+                    field: parent_use,
+                },
+                TypeChange::Remove { id: removed },
+            ],
+        );
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![
+                TypeChange::ChangeUse {
+                    column: kept,
+                    field: child_use,
+                },
+                TypeChange::ChangeUse {
+                    column: removed,
+                    field: field(removed),
+                },
+            ],
+        );
+        let (types, columns) = maps(
+            [grandparent, parent, child],
+            [
+                column(kept, Level::Org, "Kept"),
+                column(removed, Level::Org, "Removed"),
+            ],
+        );
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+        let uses = &resolved.field(kept).unwrap().0.uses;
+
+        assert_eq!(
+            resolved.chain,
+            vec![(child_id, 2), (parent_id, 2), (grandparent_id, 1)]
+        );
+        assert!(!uses.required);
+        assert!(uses.hidden);
+        assert!(resolved.field(removed).is_none());
+    }
+
+    #[test]
+    fn site_type_can_use_org_column() {
+        let site_id = id(110);
+        let type_id = id(111);
+        let org_column = id(5_200);
+        let record = base_type(
+            type_id,
+            Level::Site(site_id),
+            vec![field(org_column)],
+            Vec::new(),
+        );
+        let (types, columns) = maps([record], [column(org_column, Level::Org, "Org")]);
+
+        assert!(resolve(type_id, &types, &columns).is_ok());
+    }
+
+    #[test]
+    fn site_type_can_use_its_sites_column() {
+        let site_id = id(112);
+        let type_id = id(113);
+        let site_column = id(5_201);
+        let record = base_type(
+            type_id,
+            Level::Site(site_id),
+            vec![field(site_column)],
+            Vec::new(),
+        );
+        let (types, columns) = maps(
+            [record],
+            [column(site_column, Level::Site(site_id), "Site")],
+        );
+
+        assert!(resolve(type_id, &types, &columns).is_ok());
+    }
+
+    #[test]
+    fn site_type_cannot_use_another_sites_column() {
+        let site_id = id(114);
+        let other_site_id = id(115);
+        let type_id = id(116);
+        let site_column = id(5_202);
+        let record = base_type(
+            type_id,
+            Level::Site(site_id),
+            vec![field(site_column)],
+            Vec::new(),
+        );
+        let (types, columns) = maps(
+            [record],
+            [column(
+                site_column,
+                Level::Site(other_site_id),
+                "Other site",
+            )],
+        );
+
+        assert_eq!(
+            resolve(type_id, &types, &columns),
+            Err(StructureError::WrongLevel(site_column))
+        );
+    }
+
+    #[test]
+    fn site_type_can_derive_from_org_type() {
+        let site_id = id(117);
+        let parent_id = id(118);
+        let child_id = id(119);
+        let org_column = id(5_203);
+        let site_column = id(5_204);
+        let parent = base_type(parent_id, Level::Org, vec![field(org_column)], Vec::new());
+        let child = derived_type(
+            child_id,
+            Level::Site(site_id),
+            parent_id,
+            vec![TypeChange::AddField {
+                under: None,
+                field: field(site_column),
+            }],
+        );
+        let (types, columns) = maps(
+            [parent, child],
+            [
+                column(org_column, Level::Org, "Org"),
+                column(site_column, Level::Site(site_id), "Site"),
+            ],
+        );
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+
+        assert!(resolved.field(org_column).is_some());
+        assert!(resolved.field(site_column).is_some());
+    }
+
+    #[test]
+    fn adds_under_vanished_group_are_skipped() {
+        let grandparent_id = id(120);
+        let parent_id = id(121);
+        let child_id = id(122);
+        let vanished_group = id(5_300);
+        let direct_column = id(5_301);
+        let (oversized_fields, mut columns) = fields_and_columns(5_400, 201, &Level::Org);
+        columns.push(column(direct_column, Level::Org, "Direct"));
+        let grandparent = base_type(
+            grandparent_id,
+            Level::Org,
+            Vec::new(),
+            vec![group(vanished_group, "Vanished", Vec::new(), Vec::new())],
+        );
+        let parent = derived_type(
+            parent_id,
+            Level::Org,
+            grandparent_id,
+            vec![TypeChange::Remove { id: vanished_group }],
+        );
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![
+                TypeChange::AddField {
+                    under: Some(vanished_group),
+                    field: field(direct_column),
+                },
+                TypeChange::AddGroup {
+                    under: Some(vanished_group),
+                    group: group(id(5_302), "Skipped", oversized_fields, Vec::new()),
+                },
+            ],
+        );
+        let (types, columns) = maps([grandparent, parent, child], columns);
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+
+        assert!(resolved.root.fields.is_empty());
+        assert!(resolved.root.groups.is_empty());
+    }
+
+    #[test]
+    fn type_ids_in_under_do_not_name_the_item() {
+        let grandparent_id = id(123);
+        let parent_id = id(124);
+        let child_id = id(125);
+        let first = id(5_700);
+        let second = id(5_701);
+        let third = id(5_702);
+        let grandparent = base_type(grandparent_id, Level::Org, Vec::new(), Vec::new());
+        let parent = derived_type(parent_id, Level::Org, grandparent_id, Vec::new());
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![
+                TypeChange::AddField {
+                    under: Some(grandparent_id),
+                    field: field(first),
+                },
+                TypeChange::AddField {
+                    under: Some(parent_id),
+                    field: field(second),
+                },
+                TypeChange::AddField {
+                    under: Some(child_id),
+                    field: field(third),
+                },
+            ],
+        );
+        let (types, columns) = maps(
+            [grandparent, parent, child],
+            [
+                column(first, Level::Org, "First"),
+                column(second, Level::Org, "Second"),
+                column(third, Level::Org, "Third"),
+            ],
+        );
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+
+        assert!(resolved.root.fields.is_empty());
+    }
+
+    #[test]
+    fn child_readding_parent_column_is_skipped() {
+        let parent_id = id(126);
+        let child_id = id(127);
+        let inherited = id(5_800);
+        let mut parent_use = field(inherited);
+        parent_use.required = true;
+        let mut child_use = field(inherited);
+        child_use.hidden = true;
+        let parent = base_type(parent_id, Level::Org, vec![parent_use], Vec::new());
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![TypeChange::AddField {
+                under: None,
+                field: child_use,
+            }],
+        );
+        let (types, columns) = maps(
+            [parent, child],
+            [column(inherited, Level::Org, "Inherited")],
+        );
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+        let uses = &resolved.field(inherited).unwrap().0.uses;
+
+        assert_eq!(resolved.root.fields.len(), 1);
+        assert!(uses.required);
+        assert!(!uses.hidden);
+    }
+
+    #[test]
+    fn child_add_group_colliding_with_parent_is_skipped() {
+        let parent_id = id(128);
+        let child_id = id(129);
+        let inherited_column = id(5_900);
+        let inherited_group = id(5_901);
+        let new_group = id(5_902);
+        let parent = base_type(
+            parent_id,
+            Level::Org,
+            vec![field(inherited_column)],
+            vec![group(inherited_group, "Inherited", Vec::new(), Vec::new())],
+        );
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![
+                TypeChange::AddGroup {
+                    under: None,
+                    group: group(inherited_group, "Duplicate group", Vec::new(), Vec::new()),
+                },
+                TypeChange::AddGroup {
+                    under: None,
+                    group: group(
+                        new_group,
+                        "Duplicate column",
+                        vec![field(inherited_column)],
+                        Vec::new(),
+                    ),
+                },
+            ],
+        );
+        let (types, columns) = maps(
+            [parent, child],
+            [column(inherited_column, Level::Org, "Inherited")],
+        );
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+
+        assert_eq!(resolved.root.groups.len(), 1);
+        assert_eq!(resolved.root.groups[0].id, inherited_group);
+    }
+
+    #[test]
+    fn duplicate_adds_in_one_child_are_refused() {
+        let parent_id = id(130);
+        let child_id = id(131);
+        let duplicate = id(6_000);
+        let parent = base_type(parent_id, Level::Org, Vec::new(), Vec::new());
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![
+                TypeChange::AddField {
+                    under: None,
+                    field: field(duplicate),
+                },
+                TypeChange::AddField {
+                    under: None,
+                    field: field(duplicate),
+                },
+            ],
+        );
+        let (types, columns) = maps(
+            [parent, child],
+            [column(duplicate, Level::Org, "Duplicate")],
+        );
+
+        assert_eq!(
+            resolve(child_id, &types, &columns),
             Err(StructureError::DuplicateColumn(duplicate))
         );
     }
