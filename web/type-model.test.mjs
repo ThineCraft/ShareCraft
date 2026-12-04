@@ -121,6 +121,19 @@ test('diffFromParent carries a newly added group as one AddGroup change', () => 
   ]);
 });
 
+test('diffFromParent ignores sibling reorder because column order belongs to the view', () => {
+  const parent = {
+    ...emptyType('org'),
+    fields: [use('title'), use('amount')],
+  };
+  const edited = {
+    ...parent,
+    fields: [use('amount'), use('title')],
+  };
+
+  assert.deepEqual(diffFromParent(parent, edited), []);
+});
+
 test('functions never mutate their input', () => {
   const original = {
     ...emptyType('org'),

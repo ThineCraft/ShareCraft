@@ -27,7 +27,7 @@ const groupsFor = (definitions, stored = {}, parentEntryId = null) => definition
     repeating: definition.repeating,
     definition: clone(definition),
     entries: entries.length === 0 && !definition.repeating
-      ? [newEntry(definition, parentEntryId)]
+      ? [newEntry(definition, parentEntryId, null)]
       : entries.map((entry) => entryFor(definition, entry, parentEntryId)),
   };
 });
@@ -51,8 +51,7 @@ export function formModel(resolved, item = null) {
   };
 }
 
-const newEntry = (definition, parentEntryId) => {
-  const id = globalThis.crypto.randomUUID();
+const newEntry = (definition, parentEntryId, id) => {
   return {
     id,
     parentEntryId,
@@ -61,18 +60,32 @@ const newEntry = (definition, parentEntryId) => {
   };
 };
 
+const groupBelow = (groups, groupId, parentEntryId) => {
+  for (const group of groups) {
+    if (group.id === groupId && parentEntryId === null) return group;
+    for (const entry of group.entries) {
+      for (const nested of entry.groups) {
+        if (nested.id === groupId && entry.id === parentEntryId) return nested;
+      }
+      const found = groupBelow(entry.groups, groupId, parentEntryId);
+      if (found) return found;
+    }
+  }
+  return null;
+};
+
 const addToGroup = (groups, groupId, parentEntryId) => {
   for (const group of groups) {
     if (group.id === groupId && parentEntryId === null) {
       if (group.entries.length >= 1000) throw new RangeError('A repeating group may have at most 1,000 entries.');
-      group.entries.push(newEntry(group.definition, null));
+      group.entries.push(newEntry(group.definition, null, globalThis.crypto.randomUUID()));
       return true;
     }
     for (const entry of group.entries) {
       for (const nested of entry.groups) {
         if (nested.id === groupId && entry.id === parentEntryId) {
           if (nested.entries.length >= 1000) throw new RangeError('A repeating group may have at most 1,000 entries.');
-          nested.entries.push(newEntry(nested.definition, entry.id));
+          nested.entries.push(newEntry(nested.definition, entry.id, globalThis.crypto.randomUUID()));
           return true;
         }
       }
@@ -84,10 +97,24 @@ const addToGroup = (groups, groupId, parentEntryId) => {
 
 /** Adds a lasting entry to a root group or beneath `parentEntryId`. */
 export function addEntry(model, groupId, parentEntryId) {
+  const group = groupBelow(model.groups, groupId, parentEntryId);
+  if (!group) throw new Error(`Group ${groupId} is not available below that entry.`);
+  if (!group.repeating) return model;
   const result = clone(model);
-  if (!addToGroup(result.groups, groupId, parentEntryId)) throw new Error(`Group ${groupId} is not available below that entry.`);
+  addToGroup(result.groups, groupId, parentEntryId);
   return result;
 }
+
+const groupContainingEntry = (groups, entryId) => {
+  for (const group of groups) {
+    if (group.entries.some((entry) => entry.id === entryId)) return group;
+    for (const entry of group.entries) {
+      const found = groupContainingEntry(entry.groups, entryId);
+      if (found) return found;
+    }
+  }
+  return null;
+};
 
 const editEntryArray = (groups, entryId, edit) => {
   for (const group of groups) {
@@ -105,6 +132,7 @@ const editEntryArray = (groups, entryId, edit) => {
 
 /** Moves an entry by `delta` inside its group while preserving every entry id. */
 export function moveEntry(model, entryId, delta) {
+  if (groupContainingEntry(model.groups, entryId)?.repeating === false) return model;
   const result = clone(model);
   editEntryArray(result.groups, entryId, (entries, index) => {
     const destination = index + delta;
@@ -117,6 +145,7 @@ export function moveEntry(model, entryId, delta) {
 
 /** Removes an entry and its nested entries. */
 export function removeEntry(model, entryId) {
+  if (groupContainingEntry(model.groups, entryId)?.repeating === false) return model;
   const result = clone(model);
   editEntryArray(result.groups, entryId, (entries, index) => entries.splice(index, 1));
   return result;
@@ -127,7 +156,7 @@ const valuesFor = (fields) => Object.fromEntries(fields.map((field) => [field.co
 const inputGroups = (groups) => Object.fromEntries(groups.map((group) => [
   group.id,
   group.entries.map((entry) => ({
-    id: entry.id,
+    ...(entry.id === null ? {} : { id: entry.id }),
     values: valuesFor(entry.fields),
     groups: inputGroups(entry.groups),
   })),

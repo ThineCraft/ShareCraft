@@ -173,7 +173,10 @@ const addedAndChanged = (parent, edited, under, changes) => {
   }
 };
 
-/** Returns the snake_case TypeChange records needed to turn `resolvedParent` into `edited`. */
+/**
+ * Returns the snake_case TypeChange records needed to turn `resolvedParent` into `edited`.
+ * Sibling order is intentionally ignored because column order is a view change under D192.
+ */
 export function diffFromParent(resolvedParent, edited) {
   const changes = [];
   removedChanges(resolvedParent, edited, changes);

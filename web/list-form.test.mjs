@@ -56,6 +56,14 @@ const resolved = {
   },
 };
 
+const resolvedWithDelivery = {
+  ...resolved,
+  root: {
+    ...resolved.root,
+    groups: [{ id: 'delivery', name: 'Delivery', repeating: false, fields: [field('address', 'Address')], groups: [] }],
+  },
+};
+
 const item = {
   schema: 1,
   id: 'po-1',
@@ -101,20 +109,43 @@ test('formModel makes fields and nested entries ready to draw', () => {
 });
 
 test('formModel creates the one entry a missing non-repeating group needs', () => {
-  const withDelivery = {
-    ...resolved,
-    root: {
-      ...resolved.root,
-      groups: [{ id: 'delivery', name: 'Delivery', repeating: false, fields: [field('address', 'Address')], groups: [] }],
-    },
-  };
-
-  const model = formModel(withDelivery, null);
+  const model = formModel(resolvedWithDelivery, null);
 
   assert.equal(model.groups[0].entries.length, 1);
   assert.equal(model.groups[0].entries[0].parentEntryId, null);
   assert.equal(model.groups[0].entries[0].fields[0].value, null);
-  assert.match(model.groups[0].entries[0].id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  assert.equal(model.groups[0].entries[0].id, null);
+});
+
+test('formModel is stable when a stored item omits a non-repeating group', () => {
+  const first = formModel(resolvedWithDelivery, item);
+  const second = formModel(resolvedWithDelivery, item);
+
+  assert.deepEqual(second, first);
+  assert.equal(first.groups[0].entries[0].id, null);
+});
+
+test('non-repeating groups refuse entry edits', () => {
+  const stored = {
+    ...item,
+    groups: {
+      delivery: [{ id: 'delivery-1', values: { address: 'Main Street' }, groups: {} }],
+    },
+  };
+  const model = formModel(resolvedWithDelivery, stored);
+
+  assert.strictEqual(addEntry(model, 'delivery', null), model);
+  assert.strictEqual(moveEntry(model, 'delivery-1', 1), model);
+  assert.strictEqual(removeEntry(model, 'delivery-1'), model);
+  assert.equal(model.groups[0].entries.length, 1);
+});
+
+test('toInput omits the id of a new non-repeating entry', () => {
+  const model = formModel(resolvedWithDelivery, item);
+
+  assert.deepEqual(toInput(model).groups.delivery, [
+    { values: { address: null }, groups: {} },
+  ]);
 });
 
 test('addEntry under a nested entry sets its parent', () => {
