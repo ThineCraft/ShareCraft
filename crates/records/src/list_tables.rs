@@ -6,6 +6,7 @@ use collab_core::ids::{NodeId, UserId};
 use revisions::ColumnKind;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row, Transaction};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::events::record;
@@ -318,6 +319,45 @@ pub struct RowSet {
     pub item: Vec<(String, SqlValue)>,
     /// Complete repeating-group rows.
     pub groups: Vec<GroupRow>,
+}
+
+/// One deleted item as its generated table records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListBinRow {
+    /// Item identifier.
+    pub item: Uuid,
+    /// Current list-ref commit mirrored by the row.
+    pub version: String,
+    /// When it first entered the bin.
+    pub deleted_at: OffsetDateTime,
+    /// Its current recycle-bin stage, 1 or 2.
+    pub stage: i16,
+}
+
+/// One list-bin item whose current stage has lasted [`crate::BIN_DAYS`] days.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueListItem {
+    /// List containing the item.
+    pub list: Uuid,
+    /// Item identifier.
+    pub item: Uuid,
+    /// Current list-ref commit mirrored by the row.
+    pub version: String,
+    /// Current recycle-bin stage, 1 or 2.
+    pub stage: i16,
+}
+
+/// The PostgreSQL half of one authoritative list-bin commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListBinAction {
+    /// Put a live row in stage 1.
+    Delete,
+    /// Make a deleted row live again.
+    Restore,
+    /// Move a stage-1 row into stage 2.
+    SecondStage,
+    /// Remove a stage-2 row and its cascading group rows.
+    Purge,
 }
 
 /// A transactional list-item write was refused or failed.
@@ -710,6 +750,263 @@ impl Db {
         .fetch_optional(self.pool())
         .await
         .map_err(DbError::from)
+    }
+
+    /// Returns one item row's mirrored version, including a row in the list's bin.
+    pub async fn any_item_version(
+        &self,
+        list: Uuid,
+        item: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        let list = self
+            .list(list)
+            .await?
+            .ok_or_else(|| DbError::new("unknown list"))?;
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select version from {} where id = $1",
+            item_table(list.table_no)
+        )))
+        .bind(item)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(DbError::from)
+    }
+
+    /// Lists one stage of a list's bin, newest deletion first.
+    pub async fn list_bin(&self, list: Uuid, stage: i16) -> Result<Vec<ListBinRow>, DbError> {
+        if !matches!(stage, 1 | 2) {
+            return Err(DbError::new("unknown list bin stage"));
+        }
+        let list = self
+            .list(list)
+            .await?
+            .ok_or_else(|| DbError::new("unknown list"))?;
+        let table = item_table(list.table_no);
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated item table identifier"));
+        }
+        let rows: Vec<(Uuid, String, OffsetDateTime, i16)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select id, version, deleted_at, coalesce(bin_stage, 1::smallint) from {table} \
+                 where deleted_at is not null and coalesce(bin_stage, 1) = $1 \
+                 order by deleted_at desc, id desc"
+            )))
+            .bind(stage)
+            .fetch_all(self.pool())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(item, version, deleted_at, stage)| ListBinRow {
+                item,
+                version,
+                deleted_at,
+                stage,
+            })
+            .collect())
+    }
+
+    /// Finds list-bin rows whose current stage has lasted [`crate::BIN_DAYS`] days.
+    pub async fn due_list_items(&self, now: OffsetDateTime) -> Result<Vec<DueListItem>, DbError> {
+        let lists: Vec<(Uuid, i32)> = sqlx::query_as(
+            "select id, table_no from lists \
+             where not unavailable and not structure_pending order by id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        let cutoff = now - Duration::days(crate::BIN_DAYS);
+        let mut due = Vec::new();
+        for (list, table_no) in lists {
+            let table = item_table(table_no);
+            if !safe_table(&table) {
+                return Err(DbError::new("unsafe generated item table identifier"));
+            }
+            let rows: Vec<(Uuid, String, i16)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select id, version, coalesce(bin_stage, 1::smallint) from {table} \
+                     where deleted_at is not null and (\
+                         (coalesce(bin_stage, 1) = 1 and deleted_at <= $1) or \
+                         (bin_stage = 2 and modified_at <= $1)) \
+                     order by deleted_at, id"
+            )))
+            .bind(cutoff)
+            .fetch_all(self.pool())
+            .await?;
+            due.extend(rows.into_iter().map(|(item, version, stage)| DueListItem {
+                list,
+                item,
+                version,
+                stage,
+            }));
+        }
+        Ok(due)
+    }
+
+    /// Re-judges and mirrors one authoritative list-bin commit in one transaction.
+    ///
+    /// `actor` is absent only for the timed server sweep. Manual operations recheck `needs`
+    /// against the list. The row's version and stage are checked after locking the list.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_list_bin(
+        &self,
+        list: Uuid,
+        item: Uuid,
+        actor: Option<UserId>,
+        needs: Perms,
+        expected_version: &str,
+        version: &str,
+        at: OffsetDateTime,
+        action: ListBinAction,
+        event: Option<NewEvent>,
+    ) -> Result<(), WriteRefused> {
+        let mut tx = match actor {
+            Some(actor) => {
+                let (tx, links, _) = self
+                    .lock_chain(actor, NodeId(list), false, None, None, false)
+                    .await
+                    .map_err(|error| match error {
+                        AccessError::Db(error) => AccessError::Unjudged(error),
+                        other => other,
+                    })?;
+                let link = links.last().ok_or(AccessError::NotFound)?;
+                if link.node.kind != NodeKind::List || link.node.deleted {
+                    return Err(AccessError::NotFound.into());
+                }
+                link.role
+                    .as_ref()
+                    .ok_or(AccessError::NotFound)?
+                    .require(needs)?;
+                tx
+            }
+            None => self.pool().begin().await.map_err(failed)?,
+        };
+        let metadata: Option<(i32, bool)> =
+            sqlx::query_as("select table_no, unavailable from lists where id = $1 for update")
+                .bind(list)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(failed)?;
+        let (table_no, unavailable) = metadata.ok_or(AccessError::NotFound)?;
+        if unavailable {
+            return Err(WriteRefused::Failed(DbError::new("list unavailable")));
+        }
+        let table = item_table(table_no);
+        if !safe_table(&table) {
+            return Err(failed(DbError::new(
+                "unsafe generated identifier in list bin row",
+            )));
+        }
+        let current: Option<(String, Option<OffsetDateTime>, Option<i16>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select version, deleted_at, bin_stage from {table} where id = $1 for update"
+            )))
+            .bind(item)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(classify_error)?;
+        let (current_version, deleted_at, stage) = current.ok_or(AccessError::NotFound)?;
+        if current_version != expected_version {
+            return Err(WriteRefused::Changed);
+        }
+        match action {
+            ListBinAction::Delete => {
+                if deleted_at.is_some() {
+                    return Err(AccessError::NotFound.into());
+                }
+                let actor = actor.ok_or_else(|| failed(DbError::new("delete has no actor")))?;
+                classify(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "update {table} set version = $2, modified_at = $3, modified_by = $4, \
+                         deleted_at = $3, bin_stage = 1, deleted_with = id where id = $1"
+                    )))
+                    .bind(item)
+                    .bind(version)
+                    .bind(at)
+                    .bind(actor.0)
+                    .execute(&mut *tx)
+                    .await,
+                )?;
+            }
+            ListBinAction::Restore => {
+                if deleted_at.is_none() {
+                    return Err(AccessError::NotFound.into());
+                }
+                let actor = actor.ok_or_else(|| failed(DbError::new("restore has no actor")))?;
+                classify(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "update {table} set version = $2, modified_at = $3, modified_by = $4, \
+                         deleted_at = null, bin_stage = null, deleted_with = null where id = $1"
+                    )))
+                    .bind(item)
+                    .bind(version)
+                    .bind(at)
+                    .bind(actor.0)
+                    .execute(&mut *tx)
+                    .await,
+                )?;
+            }
+            ListBinAction::SecondStage => {
+                if deleted_at.is_none() {
+                    return Err(AccessError::NotFound.into());
+                }
+                if stage.unwrap_or(1) != 1 {
+                    return Err(AccessError::WrongPlace.into());
+                }
+                match actor {
+                    Some(actor) => classify(
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "update {table} set version = $2, modified_at = $3, \
+                             modified_by = $4, bin_stage = 2 where id = $1"
+                        )))
+                        .bind(item)
+                        .bind(version)
+                        .bind(at)
+                        .bind(actor.0)
+                        .execute(&mut *tx)
+                        .await,
+                    )?,
+                    None => classify(
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "update {table} set version = $2, modified_at = $3, \
+                             bin_stage = 2 where id = $1"
+                        )))
+                        .bind(item)
+                        .bind(version)
+                        .bind(at)
+                        .execute(&mut *tx)
+                        .await,
+                    )?,
+                }
+            }
+            ListBinAction::Purge => {
+                if deleted_at.is_none() {
+                    return Err(AccessError::NotFound.into());
+                }
+                if stage.unwrap_or(1) != 2 {
+                    return Err(AccessError::WrongPlace.into());
+                }
+                classify(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "delete from {table} where id = $1"
+                    )))
+                    .bind(item)
+                    .execute(&mut *tx)
+                    .await,
+                )?;
+            }
+        }
+        if let Some(event) = event {
+            record(&mut tx, event).await.map_err(failed)?;
+        }
+        classify(
+            sqlx::query("update lists set synced_tip = $2 where id = $1")
+                .bind(list)
+                .bind(version)
+                .execute(&mut *tx)
+                .await,
+        )?;
+        tx.commit()
+            .await
+            .map_err(|error| WriteRefused::CommitOutcomeUnknown(error.into()))?;
+        Ok(())
     }
 
     /// Marks a list unavailable until Task 11's repair succeeds.

@@ -162,6 +162,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/lists/{id}/items/{item}",
             get(lists::get_item)
                 .put(lists::update_item)
+                .delete(lists::delete_item)
                 .layer(DefaultBodyLimit::max(crate::lists::items::MAX_ITEM_BODY)),
         )
         .route("/lists/{id}/items/{item}/history", get(lists::item_history))
@@ -173,6 +174,16 @@ pub(crate) fn router() -> Router<AppState> {
             "/lists/{id}/items/{item}/restore",
             post(lists::restore_item),
         )
+        .route("/lists/{id}/bin", get(lists::bin))
+        .route(
+            "/lists/{id}/bin/{item}/restore",
+            post(lists::restore_from_bin),
+        )
+        .route(
+            "/lists/{id}/bin/{item}/second-stage",
+            post(lists::second_stage),
+        )
+        .route("/lists/{id}/bin/{item}/purge", post(lists::purge))
         .route("/sites/{id}/libraries", post(libraries::create))
         .route("/sites/{id}/libraries/github", post(sources::connect))
         .route("/sites/{id}/libraries/share", post(sources::connect_share))

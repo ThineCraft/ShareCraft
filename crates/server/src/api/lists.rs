@@ -47,6 +47,18 @@ pub(crate) struct ItemPaging {
     limit: u32,
 }
 
+/// Optimistic base version supplied by an item delete.
+#[derive(Deserialize)]
+pub(crate) struct DeleteItemQuery {
+    version: String,
+}
+
+/// The requested stage of a list's recycle bin.
+#[derive(Deserialize)]
+pub(crate) struct BinQuery {
+    stage: u8,
+}
+
 /// Paging parameters for one item's accepted saves.
 #[derive(Deserialize)]
 pub(crate) struct HistoryPaging {
@@ -113,6 +125,84 @@ pub(crate) async fn update_item(
     })
     .await
     .map(Json)
+}
+
+/// `DELETE /api/lists/{id}/items/{item}?version=...`: moves one live item to stage 1.
+pub(crate) async fn delete_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    Query(query): Query<DeleteItemQuery>,
+) -> Result<StatusCode, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::delete_item(&state, &actor, id, item, query.version)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/lists/{id}/bin?stage=1|2`: lists one stage of the list's recycle bin.
+pub(crate) async fn bin(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    Query(query): Query<BinQuery>,
+) -> Result<Json<crate::lists::items::BinPage>, ApiError> {
+    crate::lists::items::bin(&state, &signed.session.user, id, query.stage)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `POST /api/lists/{id}/bin/{item}/restore`: restores one deleted item.
+pub(crate) async fn restore_from_bin(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::restore_from_bin(&state, &actor, id, item)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await
+    .map(Json)
+}
+
+/// `POST /api/lists/{id}/bin/{item}/second-stage`: moves one item to stage 2.
+pub(crate) async fn second_stage(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::to_second_stage(&state, &actor, id, item)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/lists/{id}/bin/{item}/purge`: purges one stage-2 item.
+pub(crate) async fn purge(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::purge(&state, &actor, id, item)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /api/lists/{id}/items/{item}`: reads one authoritative item and version.

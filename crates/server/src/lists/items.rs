@@ -4,10 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use collab_core::ids::NodeId;
-use records::{AccessError, NewEvent, Perms, QuotaError, User, WriteRefused};
-use revisions::{Author, ColumnKind, ItemRecord, ItemVersion, ListChange, RevisionId, TypeRef};
+use records::{AccessError, ListBinAction, NewEvent, Perms, QuotaError, User, WriteRefused};
+use revisions::{
+    Author, ColumnKind, ItemRecord, ItemVersion, ListChange, RevisionId, Stamp, TypeRef,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::values::{ItemInput, check_item};
@@ -38,6 +42,28 @@ pub struct ItemPage {
     pub items: Vec<Value>,
     /// Total live items before paging.
     pub total: u64,
+}
+
+/// One stage of a list's recycle bin.
+#[derive(Clone, Debug, Serialize)]
+pub struct BinPage {
+    /// Deleted items, newest first.
+    pub entries: Vec<BinEntry>,
+}
+
+/// One deleted item shown in a list's recycle bin.
+#[derive(Clone, Debug, Serialize)]
+pub struct BinEntry {
+    /// Item identifier.
+    pub item: Uuid,
+    /// First root text value of the item's type, or an empty string.
+    pub title: String,
+    /// When it first entered the bin, in RFC 3339 form.
+    pub deleted_at: String,
+    /// Who deleted it.
+    pub deleted_by: Author,
+    /// Recycle-bin stage, 1 or 2.
+    pub stage: u8,
 }
 
 /// One accepted item save shown in History.
@@ -328,9 +354,7 @@ pub async fn history(
 ) -> Result<HistoryPage, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
-    state
-        .db()
-        .item_version(list, item)
+    read_git_item(state, list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
     let store = Arc::clone(state.checkpointer());
@@ -392,9 +416,7 @@ pub async fn version(
 ) -> Result<ItemRecord, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
-    state
-        .db()
-        .item_version(list, item)
+    read_git_item(state, list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
     let record = read_accepted_git_item_at(state, list, item, version)
@@ -425,6 +447,482 @@ pub async fn restore(
         .ok_or(AccessError::NotFound)?;
     let input = restore_input(&old, &current);
     save_item(state, actor, list, Some(item), input, Some(current_version)).await
+}
+
+/// Deletes one live item from `base_version` into stage 1 of its list's bin.
+///
+/// # Errors
+/// Returns access, conflict, quota, Git, or mirror errors described by [`ListError`].
+pub async fn delete_item(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Uuid,
+    base_version: String,
+) -> Result<(), ListError> {
+    let _guard = locks::one(list).await;
+    require_bin_access(state, actor, list, Perms::DELETE).await?;
+    let current_version = state.db().item_version(list, item).await?;
+    if current_version.as_deref() != Some(&base_version) {
+        return changed(state, list, item).await;
+    }
+    let previous = read_git_item(state, list, item)
+        .await?
+        .filter(live_item)
+        .ok_or(AccessError::NotFound)?;
+    let at = OffsetDateTime::now_utc();
+    let mut deleted = previous.clone();
+    deleted.deleted = Some(Stamp {
+        at: format_time(at)?,
+        by: tree::author_of(actor),
+    });
+    deleted.bin_stage = Some(1);
+    deleted.purged = None;
+    commit_bin(
+        state,
+        Some(actor),
+        list,
+        item,
+        &base_version,
+        previous,
+        deleted,
+        ListBinAction::Delete,
+        at,
+    )
+    .await
+    .map(drop)
+}
+
+/// Lists one stage of a visible list's recycle bin.
+///
+/// Stage 2 additionally requires `manage_site` on the list.
+///
+/// # Errors
+/// Returns access, Git, or database errors described by [`ListError`].
+pub async fn bin(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    stage: u8,
+) -> Result<BinPage, ListError> {
+    let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
+    tree::require(&access, Perms::VIEW)?;
+    if stage == 2 {
+        tree::require(&access, Perms::MANAGE_SITE)?;
+    } else if stage != 1 {
+        return Err(AccessError::WrongPlace.into());
+    }
+    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    if list_row.unavailable {
+        return Err(ListError::Unavailable);
+    }
+    let resolved = schema::resolved(state, list_row.content_type).await?;
+    let title = resolved
+        .root
+        .fields
+        .iter()
+        .find(|field| matches!(field.column.kind, ColumnKind::Text { .. }))
+        .map(|field| field.column.id.to_string());
+    let rows = state.db().list_bin(list, i16::from(stage)).await?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let record = read_git_item(state, list, row.item)
+            .await?
+            .filter(|record| record.deleted.is_some() && record.purged.is_none())
+            .ok_or(ListError::Unavailable)?;
+        let deleted = record.deleted.as_ref().ok_or(ListError::Unavailable)?;
+        let deleted_at = row.deleted_at.format(&Rfc3339).map_err(git_error)?;
+        let title = title
+            .as_ref()
+            .and_then(|column| record.values.get(column))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        entries.push(BinEntry {
+            item: row.item,
+            title,
+            deleted_at,
+            deleted_by: deleted.by.clone(),
+            stage: u8::try_from(row.stage).map_err(git_error)?,
+        });
+    }
+    Ok(BinPage { entries })
+}
+
+/// Restores one deleted item from either bin stage.
+///
+/// # Errors
+/// Returns access, quota, Git, or mirror errors described by [`ListError`].
+pub async fn restore_from_bin(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Uuid,
+) -> Result<SavedItem, ListError> {
+    let _guard = locks::one(list).await;
+    require_bin_access(state, actor, list, Perms::DELETE).await?;
+    let version = state
+        .db()
+        .any_item_version(list, item)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    let previous = read_git_item(state, list, item)
+        .await?
+        .filter(deleted_item)
+        .ok_or(AccessError::NotFound)?;
+    let mut restored = previous.clone();
+    restored.deleted = None;
+    restored.bin_stage = None;
+    commit_bin(
+        state,
+        Some(actor),
+        list,
+        item,
+        &version,
+        previous,
+        restored,
+        ListBinAction::Restore,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+}
+
+/// Moves one stage-1 item into stage 2 of its list's bin.
+///
+/// # Errors
+/// Returns access, quota, Git, or mirror errors described by [`ListError`].
+pub async fn to_second_stage(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Uuid,
+) -> Result<(), ListError> {
+    let _guard = locks::one(list).await;
+    require_bin_access(state, actor, list, Perms::DELETE).await?;
+    let version = state
+        .db()
+        .any_item_version(list, item)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    let previous = read_git_item(state, list, item)
+        .await?
+        .filter(deleted_item)
+        .ok_or(AccessError::NotFound)?;
+    if previous.bin_stage.unwrap_or(1) != 1 {
+        return Err(AccessError::WrongPlace.into());
+    }
+    let mut staged = previous.clone();
+    staged.bin_stage = Some(2);
+    commit_bin(
+        state,
+        Some(actor),
+        list,
+        item,
+        &version,
+        previous,
+        staged,
+        ListBinAction::SecondStage,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .map(drop)
+}
+
+/// Purges one stage-2 item, leaving its tombstone and history in Git.
+///
+/// # Errors
+/// Returns access, quota, Git, or mirror errors described by [`ListError`].
+pub async fn purge(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Uuid,
+) -> Result<(), ListError> {
+    let _guard = locks::one(list).await;
+    require_bin_access(state, actor, list, Perms::MANAGE_SITE).await?;
+    purge_locked(state, Some(actor), list, item, OffsetDateTime::now_utc()).await
+}
+
+/// Advances every list-bin item whose current stage has lasted [`records::BIN_DAYS`] days.
+///
+/// Stage-1 items move to stage 2; stage-2 items are purged. Each item takes its list lock and
+/// makes one list-ref commit before its PostgreSQL transaction. The answer counts purges only.
+pub async fn purge_due(state: &AppState, now: OffsetDateTime) -> usize {
+    let due = match state.db().due_list_items(now).await {
+        Ok(due) => due,
+        Err(error) => {
+            eprintln!("sharecraft-server: database failure: {error}");
+            return 0;
+        }
+    };
+    let mut purged = 0;
+    for due in due {
+        let _guard = locks::one(due.list).await;
+        let result = if due.stage == 1 {
+            second_stage_due(state, due.list, due.item, &due.version, now).await
+        } else if due.stage == 2 {
+            purge_locked(state, None, due.list, due.item, now).await
+        } else {
+            continue;
+        };
+        match result {
+            Ok(()) if due.stage == 2 => purged += 1,
+            Ok(()) | Err(ListError::Access(AccessError::NotFound | AccessError::WrongPlace)) => {}
+            Err(error) => eprintln!(
+                "sharecraft-server: could not advance list item {} in bin: {error}",
+                due.item
+            ),
+        }
+    }
+    if purged > 0 {
+        println!("sharecraft-server: purged {purged} list recycle bin item(s)");
+    }
+    purged
+}
+
+async fn require_bin_access(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    needs: Perms,
+) -> Result<(), ListError> {
+    let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
+    tree::require(&access, needs)?;
+    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    if row.unavailable || !tables::storable(state, list).await? {
+        return Err(ListError::Unavailable);
+    }
+    Ok(())
+}
+
+async fn second_stage_due(
+    state: &AppState,
+    list: Uuid,
+    item: Uuid,
+    expected_version: &str,
+    now: OffsetDateTime,
+) -> Result<(), ListError> {
+    let current = state
+        .db()
+        .any_item_version(list, item)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    if current != expected_version {
+        return Err(AccessError::NotFound.into());
+    }
+    let previous = read_git_item(state, list, item)
+        .await?
+        .filter(deleted_item)
+        .ok_or(AccessError::NotFound)?;
+    if previous.bin_stage.unwrap_or(1) != 1 {
+        return Err(AccessError::WrongPlace.into());
+    }
+    let mut staged = previous.clone();
+    staged.bin_stage = Some(2);
+    commit_bin(
+        state,
+        None,
+        list,
+        item,
+        &current,
+        previous,
+        staged,
+        ListBinAction::SecondStage,
+        now,
+    )
+    .await
+    .map(drop)
+}
+
+async fn purge_locked(
+    state: &AppState,
+    actor: Option<&User>,
+    list: Uuid,
+    item: Uuid,
+    at: OffsetDateTime,
+) -> Result<(), ListError> {
+    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    if list_row.unavailable || !tables::storable(state, list).await? {
+        return Err(ListError::Unavailable);
+    }
+    let version = state
+        .db()
+        .any_item_version(list, item)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    let previous = read_git_item(state, list, item)
+        .await?
+        .filter(deleted_item)
+        .ok_or(AccessError::NotFound)?;
+    if previous.bin_stage.unwrap_or(1) != 2 {
+        return Err(AccessError::WrongPlace.into());
+    }
+    let author = actor.map_or_else(tree::server_author, tree::author_of);
+    let mut purged = previous.clone();
+    purged.purged = Some(Stamp {
+        at: format_time(at)?,
+        by: author,
+    });
+    purged.bin_stage = None;
+    commit_bin(
+        state,
+        actor,
+        list,
+        item,
+        &version,
+        previous,
+        purged,
+        ListBinAction::Purge,
+        at,
+    )
+    .await
+    .map(drop)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_bin(
+    state: &AppState,
+    actor: Option<&User>,
+    list: Uuid,
+    item: Uuid,
+    expected_version: &str,
+    previous: ItemRecord,
+    record: ItemRecord,
+    action: ListBinAction,
+    at: OffsetDateTime,
+) -> Result<SavedItem, ListError> {
+    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let bytes = item_bytes(&record)?;
+    let reservation = state
+        .db()
+        .reserve_bytes(NodeId(list_row.site), bytes as u64)
+        .await
+        .map_err(|error| match error {
+            QuotaError::Exceeded => ListError::Access(AccessError::QuotaExceeded),
+            QuotaError::Db(error) => ListError::Db(error),
+        })?;
+    let author = actor.map_or_else(tree::server_author, tree::author_of);
+    let (message, event_kind, needs) = match action {
+        ListBinAction::Delete => (
+            format!("list: delete {item}"),
+            Some("list.item.deleted"),
+            Perms::DELETE,
+        ),
+        ListBinAction::Restore => (
+            format!("list: restore {item}"),
+            Some("list.item.restored"),
+            Perms::DELETE,
+        ),
+        ListBinAction::SecondStage => (format!("list: second stage {item}"), None, Perms::DELETE),
+        ListBinAction::Purge => (
+            format!("list: purge {item}"),
+            Some("node.purged"),
+            Perms::MANAGE_SITE,
+        ),
+    };
+    let expected_tip = list_tip(state, list).await?;
+    let revision = match write_git(
+        state,
+        author.clone(),
+        message,
+        list,
+        expected_tip,
+        vec![record.clone()],
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(revision) => revision,
+        Err(error) => {
+            crate::blobs::release(state.db(), reservation).await;
+            return Err(error);
+        }
+    };
+    let event = event_kind.map(|kind| NewEvent {
+        kind,
+        actor: actor.map(|actor| actor.id),
+        subject: None,
+        document: None,
+        node: Some(NodeId(list)),
+        detail: json!({ "list": list, "item": item, "items": 1 }),
+    });
+    match state
+        .db()
+        .write_list_bin(
+            list,
+            item,
+            actor.map(|actor| actor.id),
+            needs,
+            expected_version,
+            &revision.to_string(),
+            at,
+            action,
+            event,
+        )
+        .await
+    {
+        Ok(()) => {
+            crate::blobs::commit(state.db(), reservation).await;
+            Ok(SavedItem {
+                item: record,
+                version: revision.to_string(),
+            })
+        }
+        Err(WriteRefused::Access(error)) => {
+            take_back(state, list, &author, &revision, Some(previous), item).await;
+            crate::blobs::release(state.db(), reservation).await;
+            Err(error.into())
+        }
+        Err(WriteRefused::Changed) => {
+            take_back(state, list, &author, &revision, Some(previous), item).await;
+            crate::blobs::release(state.db(), reservation).await;
+            if action == ListBinAction::Delete {
+                changed(state, list, item).await
+            } else {
+                Err(AccessError::NotFound.into())
+            }
+        }
+        Err(WriteRefused::Unique(_) | WriteRefused::Invalid { .. }) => {
+            take_back(state, list, &author, &revision, Some(previous), item).await;
+            crate::blobs::release(state.db(), reservation).await;
+            Err(ListError::InvalidValue {
+                column: Uuid::nil(),
+                reason: "The database refused that value.".into(),
+            })
+        }
+        Err(WriteRefused::StructurePending) => {
+            take_back(state, list, &author, &revision, Some(previous), item).await;
+            crate::blobs::release(state.db(), reservation).await;
+            Err(ListError::StructurePending)
+        }
+        Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
+            crate::blobs::commit(state.db(), reservation).await;
+            if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
+                eprintln!(
+                    "sharecraft-server: list {list} could not be marked unavailable: {mark_error}"
+                );
+            }
+            repair_after_allowed_failure(state, list);
+            eprintln!("sharecraft-server: list {list} bin mirror failed after Git commit: {error}");
+            Err(ListError::Unavailable)
+        }
+    }
+}
+
+fn live_item(item: &ItemRecord) -> bool {
+    item.deleted.is_none() && item.purged.is_none()
+}
+
+fn deleted_item(item: &ItemRecord) -> bool {
+    item.deleted.is_some() && item.purged.is_none()
+}
+
+fn format_time(at: OffsetDateTime) -> Result<String, ListError> {
+    at.format(&Rfc3339).map_err(git_error)
+}
+
+fn git_error(error: impl std::fmt::Display) -> ListError {
+    revisions::CheckpointError::Git(revisions::GitError::new(error)).into()
 }
 
 fn restore_input(old: &ItemRecord, current: &ItemRecord) -> ItemInput {
@@ -556,6 +1054,9 @@ async fn read_current_item(
     let Some(record) = read_git_item(state, list, item).await? else {
         return Ok(None);
     };
+    if !live_item(&record) {
+        return Ok(None);
+    }
     upgrade_for_display(state, list, record).await.map(Some)
 }
 

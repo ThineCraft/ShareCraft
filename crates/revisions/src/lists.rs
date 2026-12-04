@@ -459,7 +459,7 @@ impl RevisionStore {
                     break;
                 }
             }
-            if parent_blob.is_none() {
+            if commit_blob.is_some() && parent_blob.is_none() {
                 break;
             }
             current = parent_id;
