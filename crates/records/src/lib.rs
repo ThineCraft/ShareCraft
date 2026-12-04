@@ -88,7 +88,8 @@ pub use libraries::{
 pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
 pub use list_schema::{ColumnRow, ListRow, TypeRow};
 pub use list_tables::{
-    Applied, ColumnMap, GroupMap, ListMap, StructureStep, group_table, item_table, pg_type,
+    Applied, ColumnMap, GroupMap, GroupRow, ListMap, RowSet, SqlValue, StructureStep, WriteRefused,
+    group_table, item_table, pg_type,
 };
 pub use live::{
     GoneReason, LIVE_CANCEL_BYTES, LIVE_KEEP_DAYS, LiveBehind, LiveCheckpointRow,

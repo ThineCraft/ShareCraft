@@ -2,11 +2,14 @@
 
 use std::{collections::HashMap, future::Future};
 
+use collab_core::ids::{NodeId, UserId};
 use revisions::ColumnKind;
+use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use crate::{Db, DbError};
+use crate::events::record;
+use crate::{AccessError, Db, DbError, NewEvent, NodeKind, Perms};
 
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 const QUERY_CANCELED: &str = "57014";
@@ -254,6 +257,85 @@ pub struct ListMap {
     pub columns: HashMap<Uuid, ColumnMap>,
     /// Group mappings by group identifier.
     pub groups: HashMap<Uuid, GroupMap>,
+}
+
+/// One value bound into a generated list column.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SqlValue {
+    /// SQL null.
+    Null,
+    /// Plain text.
+    Text(String),
+    /// A decimal encoded as text and cast by PostgreSQL.
+    Decimal(String),
+    /// An ISO calendar date.
+    Date(String),
+    /// An RFC 3339 instant.
+    DateTime(String),
+    /// A boolean.
+    Bool(bool),
+    /// A UUID.
+    Uuid(Uuid),
+    /// A text array.
+    TextArray(Vec<String>),
+    /// A UUID array.
+    UuidArray(Vec<Uuid>),
+}
+
+/// One repeating-group row ready for a generated table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupRow {
+    /// Logical group identifier used to find its generated table.
+    pub group: Uuid,
+    /// Lasting entry identifier.
+    pub id: Uuid,
+    /// Parent repeating entry, when nested.
+    pub parent_entry_id: Option<Uuid>,
+    /// Zero-based order within its group and parent.
+    pub pos: i32,
+    /// Generated column names and checked values.
+    pub values: Vec<(String, SqlValue)>,
+}
+
+/// The generated item row and repeating-group rows for one complete item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowSet {
+    /// Item identifier.
+    pub id: Uuid,
+    /// Content-type version.
+    pub type_version: u32,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Creator identifier.
+    pub created_by: Uuid,
+    /// Latest timestamp.
+    pub modified_at: String,
+    /// Latest actor identifier.
+    pub modified_by: Uuid,
+    /// Generated item-column names and values.
+    pub item: Vec<(String, SqlValue)>,
+    /// Complete repeating-group rows.
+    pub groups: Vec<GroupRow>,
+}
+
+/// A transactional list-item write was refused or failed.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteRefused {
+    /// The actor no longer has the needed permission.
+    #[error(transparent)]
+    Access(#[from] AccessError),
+    /// The item version no longer matches the caller's base.
+    #[error("the item changed")]
+    Changed,
+    /// A unique generated index refused a value; carries its constraint name when PostgreSQL did.
+    #[error("a unique list value is already used")]
+    Unique(Option<String>),
+    /// PostgreSQL failed after the write was allowed.
+    #[error("the allowed list write failed: {0}")]
+    Failed(DbError),
+    /// COMMIT failed, so the outcome is not known.
+    #[error("the list write commit outcome is unknown: {0}")]
+    CommitOutcomeUnknown(DbError),
 }
 
 /// One independently applied physical-structure operation.
@@ -569,6 +651,232 @@ async fn index_state(pool: &PgPool, table: &str, column: &str) -> Result<(bool, 
 }
 
 impl Db {
+    /// Returns the mirrored version of one live item, when present.
+    pub async fn item_version(&self, list: Uuid, item: Uuid) -> Result<Option<String>, DbError> {
+        let list = self
+            .list(list)
+            .await?
+            .ok_or_else(|| DbError::new("unknown list"))?;
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select version from {} where id = $1 and deleted_at is null",
+            item_table(list.table_no)
+        )))
+        .bind(item)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(DbError::from)
+    }
+
+    /// Marks a list unavailable until Task 11's repair succeeds.
+    pub async fn mark_list_unavailable(&self, list: Uuid) -> Result<(), DbError> {
+        sqlx::query("update lists set unavailable = true where id = $1")
+            .bind(list)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// Records a list-ref tip whose item rows are already mirrored.
+    pub async fn mark_list_synced(&self, list: Uuid, tip: &str) -> Result<(), DbError> {
+        sqlx::query("update lists set synced_tip = $2 where id = $1")
+            .bind(list)
+            .bind(tip)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// Reads one lookup target's shown item-column value as text.
+    pub async fn lookup_shown(
+        &self,
+        list: Uuid,
+        map: &ListMap,
+        shown: Uuid,
+        item: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        if map.list != list {
+            return Err(DbError::new("lookup map belongs to another list"));
+        }
+        let column = map
+            .columns
+            .get(&shown)
+            .filter(|column| column.group.is_none())
+            .ok_or_else(|| DbError::new("lookup shown column is not on the item"))?;
+        let physical = if column.shown() {
+            shown_name(column.column_no)
+        } else {
+            column_name(column.column_no)
+        };
+        let value: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select {physical}::text from {} where id = $1 and deleted_at is null",
+            item_table(map.table_no)
+        )))
+        .bind(item)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(value.flatten())
+    }
+
+    /// Re-judges and mirrors one authoritative item commit in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_item(
+        &self,
+        list: Uuid,
+        actor: UserId,
+        needs: Perms,
+        base: Option<&str>,
+        version: &str,
+        rows: &RowSet,
+        event: NewEvent,
+    ) -> Result<(), WriteRefused> {
+        let (mut tx, links, _) = self
+            .lock_chain(actor, NodeId(list), false, None, None, false)
+            .await
+            .map_err(|error| match error {
+                AccessError::Db(error) => AccessError::Unjudged(error),
+                other => other,
+            })?;
+        let link = links.last().ok_or(AccessError::NotFound)?;
+        if link.node.kind != NodeKind::List || link.node.deleted {
+            return Err(AccessError::NotFound.into());
+        }
+        link.role
+            .as_ref()
+            .ok_or(AccessError::NotFound)?
+            .require(needs)?;
+        let metadata: Option<(i32, bool)> =
+            sqlx::query_as("select table_no, unavailable from lists where id = $1 for update")
+                .bind(list)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(failed)?;
+        let (table_no, unavailable) = metadata.ok_or(AccessError::NotFound)?;
+        if unavailable {
+            return Err(WriteRefused::Failed(DbError::new("list unavailable")));
+        }
+        let table = item_table(table_no);
+        let current: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select version from {table} where id = $1"
+        )))
+        .bind(rows.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if current.as_deref() != base {
+            return Err(WriteRefused::Changed);
+        }
+        let type_version = i32::try_from(rows.type_version)
+            .map_err(|error| WriteRefused::Failed(DbError::new(error)))?;
+        classify(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "insert into {table} (id, version, type_version, created_at, created_by, \
+                 modified_at, modified_by) values ($1, $2, $3, $4::timestamptz, $5, \
+                 $6::timestamptz, $7) on conflict (id) do update set \
+                 version = excluded.version, type_version = excluded.type_version, \
+                 modified_at = excluded.modified_at, modified_by = excluded.modified_by"
+            )))
+            .bind(rows.id)
+            .bind(version)
+            .bind(type_version)
+            .bind(&rows.created_at)
+            .bind(rows.created_by)
+            .bind(&rows.modified_at)
+            .bind(rows.modified_by)
+            .execute(&mut *tx)
+            .await,
+        )?;
+        for (column, value) in &rows.item {
+            set_value(&mut tx, &table, rows.id, column, value).await?;
+        }
+        let mappings: Vec<(Uuid, String)> = sqlx::query_as(
+            "select group_id, physical from list_group_map \
+             where list_id = $1 and physical is not null",
+        )
+        .bind(list)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(failed)?;
+        for (_, physical) in &mappings {
+            classify(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "delete from {physical} where item_id = $1"
+                )))
+                .bind(rows.id)
+                .execute(&mut *tx)
+                .await,
+            )?;
+        }
+        let physicals: HashMap<Uuid, String> = mappings.into_iter().collect();
+        for group in &rows.groups {
+            let physical = physicals
+                .get(&group.group)
+                .ok_or_else(|| failed(DbError::new("missing group mapping")))?;
+            classify(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "insert into {physical} (id, item_id, parent_entry_id, pos) \
+                     values ($1, $2, $3, $4)"
+                )))
+                .bind(group.id)
+                .bind(rows.id)
+                .bind(group.parent_entry_id)
+                .bind(group.pos)
+                .execute(&mut *tx)
+                .await,
+            )?;
+            for (column, value) in &group.values {
+                set_value(&mut tx, physical, group.id, column, value).await?;
+            }
+        }
+        record(&mut tx, event).await.map_err(failed)?;
+        classify(
+            sqlx::query("update lists set synced_tip = $2 where id = $1")
+                .bind(list)
+                .bind(version)
+                .execute(&mut *tx)
+                .await,
+        )?;
+        tx.commit()
+            .await
+            .map_err(|error| WriteRefused::CommitOutcomeUnknown(error.into()))?;
+        Ok(())
+    }
+
+    /// Returns one page of live item JSON reconstructed from generated item columns.
+    pub async fn item_page(
+        &self,
+        list: Uuid,
+        map: &ListMap,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<Value>, DbError> {
+        if map.list != list {
+            return Err(DbError::new("item page map belongs to another list"));
+        }
+        let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select to_jsonb(item_row) from {} item_row where deleted_at is null \
+             order by modified_at desc, id desc offset $1 limit $2",
+            item_table(map.table_no)
+        )))
+        .bind(offset)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter()
+            .map(|row| page_item(list, map, row))
+            .collect()
+    }
+
+    /// Counts live items in a list's generated item table.
+    pub async fn item_count(&self, map: &ListMap) -> Result<u64, DbError> {
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {} where deleted_at is null",
+            item_table(map.table_no)
+        )))
+        .fetch_one(self.pool())
+        .await?;
+        u64::try_from(count).map_err(DbError::new)
+    }
+
     /// Reads one list's generated-table mappings and current physical index state.
     pub async fn list_map(&self, list: Uuid) -> Result<ListMap, DbError> {
         let row = sqlx::query(
@@ -1025,9 +1333,171 @@ async fn insert_group(
     Ok(())
 }
 
+fn failed(error: impl Into<DbError>) -> WriteRefused {
+    WriteRefused::Failed(error.into())
+}
+
+fn classify(
+    result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+) -> Result<(), WriteRefused> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(UNIQUE_VIOLATION) => {
+            Err(WriteRefused::Unique(error.constraint().map(str::to_owned)))
+        }
+        Err(error) => Err(failed(error)),
+    }
+}
+
+async fn set_value(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &str,
+    row: Uuid,
+    column: &str,
+    value: &SqlValue,
+) -> Result<(), WriteRefused> {
+    let sql = |expression: &str, row_parameter: usize| {
+        sqlx::AssertSqlSafe(format!(
+            "update {table} set {column} = {expression} where id = ${row_parameter}"
+        ))
+    };
+    let result = match value {
+        SqlValue::Null => {
+            sqlx::query(sql("null", 1))
+                .bind(row)
+                .execute(&mut **tx)
+                .await
+        }
+        SqlValue::Text(value) => {
+            sqlx::query(sql("$1", 2))
+                .bind(value)
+                .bind(row)
+                .execute(&mut **tx)
+                .await
+        }
+        SqlValue::Decimal(value) => {
+            sqlx::query(sql("$1::numeric", 2))
+                .bind(value)
+                .bind(row)
+                .execute(&mut **tx)
+                .await
+        }
+        SqlValue::Date(value) => {
+            sqlx::query(sql("$1::date", 2))
+                .bind(value)
+                .bind(row)
+                .execute(&mut **tx)
+                .await
+        }
+        SqlValue::DateTime(value) => {
+            sqlx::query(sql("$1::timestamptz", 2))
+                .bind(value)
+                .bind(row)
+                .execute(&mut **tx)
+                .await
+        }
+        SqlValue::Bool(value) => {
+            sqlx::query(sql("$1", 2))
+                .bind(value)
+                .bind(row)
+                .execute(&mut **tx)
+                .await
+        }
+        SqlValue::Uuid(value) => {
+            sqlx::query(sql("$1", 2))
+                .bind(value)
+                .bind(row)
+                .execute(&mut **tx)
+                .await
+        }
+        SqlValue::TextArray(value) => {
+            sqlx::query(sql("$1", 2))
+                .bind(value)
+                .bind(row)
+                .execute(&mut **tx)
+                .await
+        }
+        SqlValue::UuidArray(value) => {
+            sqlx::query(sql("$1", 2))
+                .bind(value)
+                .bind(row)
+                .execute(&mut **tx)
+                .await
+        }
+    };
+    classify(result)
+}
+
+fn page_item(list: Uuid, map: &ListMap, row: Value) -> Result<Value, DbError> {
+    let object = row
+        .as_object()
+        .ok_or_else(|| DbError::new("generated item row was not an object"))?;
+    let mut values = Map::new();
+    for mapping in map
+        .columns
+        .values()
+        .filter(|mapping| mapping.group.is_none())
+    {
+        let physical = column_name(mapping.column_no);
+        let mut value = object.get(&physical).cloned().unwrap_or(Value::Null);
+        if mapping.pg_type.starts_with("numeric") && !value.is_null() {
+            value = Value::String(value.to_string());
+        } else if mapping.shown() && !value.is_null() {
+            let shown = object
+                .get(&shown_name(mapping.column_no))
+                .cloned()
+                .unwrap_or(Value::Null);
+            value = shown_value(&mapping.pg_type, value, shown)?;
+        }
+        values.insert(mapping.column.to_string(), value);
+    }
+    Ok(json!({
+        "schema": 1,
+        "id": object.get("id").cloned().unwrap_or(Value::Null),
+        "list": list,
+        "type": { "version": object.get("type_version").cloned().unwrap_or(Value::Null) },
+        "values": values,
+        "groups": {},
+        "created": {
+            "at": object.get("created_at").cloned().unwrap_or(Value::Null),
+            "by": { "id": object.get("created_by").cloned().unwrap_or(Value::Null), "name": "" }
+        },
+        "modified": {
+            "at": object.get("modified_at").cloned().unwrap_or(Value::Null),
+            "by": { "id": object.get("modified_by").cloned().unwrap_or(Value::Null), "name": "" }
+        },
+        "deleted": null
+    }))
+}
+
+fn shown_value(pg_type: &str, ids: Value, shown: Value) -> Result<Value, DbError> {
+    if pg_type == "uuid" {
+        return Ok(json!({ "id": ids, "name": shown, "shown": shown }));
+    }
+    let ids = ids
+        .as_array()
+        .ok_or_else(|| DbError::new("generated UUID array was not an array"))?;
+    let names = shown
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+        .ok_or_else(|| DbError::new("generated shown-name array was not valid JSON"))?;
+    if ids.len() != names.len() {
+        return Err(DbError::new(
+            "generated UUID and shown-name arrays had different lengths",
+        ));
+    }
+    Ok(Value::Array(
+        ids.iter()
+            .zip(names)
+            .map(|(id, name)| json!({ "id": id, "name": name, "shown": name }))
+            .collect(),
+    ))
+}
+
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::panic)]
+#[allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
+    use std::collections::HashMap;
     use std::time::Duration;
 
     use revisions::{Author, ColumnKind, ColumnRecord, Level, Stamp};
@@ -1036,7 +1506,11 @@ mod tests {
     use uuid::Uuid;
 
     use crate::test_support::TestDb;
-    use crate::{Applied, ColumnMap, GroupMap, StructureStep, group_table, item_table, pg_type};
+    use crate::{
+        Applied, ColumnMap, GroupMap, ListMap, StructureStep, group_table, item_table, pg_type,
+    };
+
+    use super::page_item;
 
     async fn list(test: &TestDb) -> (Uuid, i32) {
         let site = Uuid::new_v4();
@@ -1143,6 +1617,52 @@ mod tests {
             "create unique index concurrently lt_17_c_4_ux on lt_17 (c_4) \
              where deleted_at is null"
         );
+    }
+
+    #[test]
+    fn page_values_keep_decimal_strings_and_shown_objects() {
+        let number = Uuid::new_v4();
+        let person = Uuid::new_v4();
+        let people = Uuid::new_v4();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let map = ListMap {
+            list: Uuid::new_v4(),
+            table_no: 3,
+            next_column: 4,
+            next_group: 1,
+            structure_pending: false,
+            item_exists: true,
+            columns: [
+                (number, column(number, 1, "numeric")),
+                (person, column(person, 2, "uuid")),
+                (people, column(people, 3, "uuid[]")),
+            ]
+            .into_iter()
+            .collect(),
+            groups: HashMap::new(),
+        };
+        let item = page_item(
+            map.list,
+            &map,
+            serde_json::json!({
+                "id": Uuid::new_v4(), "type_version": 1,
+                "created_at": "2026-12-04T12:00:00Z", "created_by": first,
+                "modified_at": "2026-12-04T12:00:00Z", "modified_by": first,
+                "c_1": 12.50, "c_2": first, "c_2_shown": "Ann",
+                "c_3": [first, second], "c_3_shown": "[\"Ann\",\"Bo\"]"
+            }),
+        )
+        .expect("page item");
+
+        assert_eq!(item["values"][number.to_string()], "12.5");
+        assert_eq!(item["values"][person.to_string()]["name"], "Ann");
+        assert_eq!(item["values"][person.to_string()]["shown"], "Ann");
+        assert_eq!(
+            item["values"][people.to_string()][1]["id"],
+            second.to_string()
+        );
+        assert_eq!(item["values"][people.to_string()][1]["name"], "Bo");
     }
 
     #[tokio::test]

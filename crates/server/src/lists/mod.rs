@@ -1,12 +1,36 @@
 //! Lists and their content types.
 
+pub mod items;
 pub mod schema;
 pub mod structure;
 pub mod tables;
+pub mod values;
 
 use records::{AccessError, DbError};
 use revisions::{CheckpointError, ItemRecord};
 use uuid::Uuid;
+
+pub(crate) mod locks {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+    use tokio::sync::OwnedMutexGuard;
+    use uuid::Uuid;
+
+    /// Takes the in-process serialization lock for one list.
+    pub async fn one(list: Uuid) -> OwnedMutexGuard<()> {
+        static LOCKS: OnceLock<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+        let lock = Arc::clone(
+            LOCKS
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(list)
+                .or_default(),
+        );
+        lock.lock_owned().await
+    }
+}
 
 #[allow(unused_imports)]
 pub use structure::{ResolvedField, ResolvedGroup, ResolvedType, StructureError, resolve};

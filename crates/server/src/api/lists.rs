@@ -1,7 +1,7 @@
 //! HTTP routes for list nodes and their resolved content types.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use collab_core::ids::NodeId;
@@ -15,6 +15,7 @@ use super::{ApiError, JsonBody, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::lists::schema::SchemaSnapshot;
+use crate::lists::values::ItemInput;
 use crate::lists::{ResolvedGroup, ResolvedType};
 use crate::tree;
 
@@ -26,6 +27,110 @@ pub(crate) struct NewList {
     #[serde(rename = "type")]
     content_type: Uuid,
     description: String,
+}
+
+/// The body of an item update, including its optimistic base version.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateItem {
+    values: serde_json::Map<String, Value>,
+    groups: serde_json::Map<String, Value>,
+    version: String,
+}
+
+/// Paging parameters for a list's live items.
+#[derive(Deserialize)]
+pub(crate) struct ItemPaging {
+    #[serde(default)]
+    offset: u32,
+    #[serde(default = "default_item_limit")]
+    limit: u32,
+}
+
+fn default_item_limit() -> u32 {
+    50
+}
+
+/// `POST /api/lists/{id}/items`: creates one checked item.
+pub(crate) async fn create_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    JsonBody(input): JsonBody<ItemInput>,
+) -> Result<Response, ApiError> {
+    let actor = signed.session.user;
+    let saved = to_completion(async move {
+        crate::lists::items::save_item(&state, &actor, id, None, input, None)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(saved)).into_response())
+}
+
+/// `PUT /api/lists/{id}/items/{item}`: replaces one item from its supplied version.
+pub(crate) async fn update_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<UpdateItem>,
+) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::save_item(
+            &state,
+            &actor,
+            id,
+            Some(item),
+            ItemInput {
+                values: input.values,
+                groups: input.groups,
+            },
+            Some(input.version),
+        )
+        .await
+        .map_err(ApiError::from)
+    })
+    .await
+    .map(Json)
+}
+
+/// `GET /api/lists/{id}/items/{item}`: reads one authoritative item and version.
+pub(crate) async fn get_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>, ApiError> {
+    let (item, version) = crate::lists::items::item(&state, &signed.session.user, id, item).await?;
+    let readable_lists =
+        crate::lists::items::readable_lists(&state, &signed.session.user, id).await?;
+    Ok(Json(json!({
+        "item": item,
+        "version": version,
+        "readable_lists": readable_lists
+    })))
+}
+
+/// `GET /api/lists/{id}/items`: reads a newest-first PostgreSQL page.
+pub(crate) async fn items(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    Query(paging): Query<ItemPaging>,
+) -> Result<Json<crate::lists::items::ItemPage>, ApiError> {
+    if !(1..=200).contains(&paging.limit) {
+        return Err(ApiError::InvalidRequest);
+    }
+    crate::lists::items::page(
+        &state,
+        &signed.session.user,
+        id,
+        paging.offset,
+        paging.limit,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
 }
 
 /// `POST /api/sites/{id}/lists {name, type, description}`: creates a list directly in the
