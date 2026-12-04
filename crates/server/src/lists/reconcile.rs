@@ -93,6 +93,13 @@ pub async fn reconcile(state: &AppState) -> Result<ListsReport, ListError> {
             continue;
         }
         let list = list_state.id;
+        let refill_failure_stays_available = !definitions.changed
+            && list_state.refill_generation.is_some()
+            && list_state.tables_present
+            && list_state
+                .row
+                .as_ref()
+                .is_some_and(|row| !row.unavailable && !row.structure_pending);
         match repair_list_inner(
             state,
             list_state,
@@ -108,7 +115,9 @@ pub async fn reconcile(state: &AppState) -> Result<ListsReport, ListError> {
                 report.rewritten = report.rewritten.saturating_add(result.rewritten);
             }
             Err(error) => {
-                if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
+                if !refill_failure_stays_available
+                    && let Err(mark_error) = state.db().mark_list_unavailable(list).await
+                {
                     eprintln!(
                         "sharecraft-server: list {list} could not be marked unavailable: \
                          {mark_error}"
@@ -162,6 +171,7 @@ fn needs_repair(state: &ListRepairState, tip: Option<&RevisionId>, schema_change
     schema_changed
         || row.unavailable
         || row.structure_pending
+        || state.refill_generation.is_some()
         || !state.tables_present
         || !tip_matches
 }
@@ -300,6 +310,7 @@ async fn repair_list_inner(
     broken_columns: &HashSet<Uuid>,
 ) -> Result<RepairResult, ListError> {
     let list = list_state.id;
+    let mut refill_generation = list_state.refill_generation;
     let _guard = locks::one(list).await;
     let tip = tip.ok_or(AccessError::NotFound)?;
     let tip_text = tip.to_string();
@@ -332,10 +343,13 @@ async fn repair_list_inner(
         || !list_state.tables_present
         || metadata_changed;
     let (repaired_map, tables_created) = if structure_needed {
-        let (finished, map, tables_created) =
+        let (finished, map, tables_created, applied_refill) =
             tables::apply_structure_for_repair(state, list).await?;
         if !finished {
             return Err(ListError::Unavailable);
+        }
+        if applied_refill > refill_generation {
+            refill_generation = applied_refill;
         }
         (map, tables_created)
     } else {
@@ -344,6 +358,7 @@ async fn repair_list_inner(
     if !schema_changed
         && !structure_needed
         && !row.unavailable
+        && refill_generation.is_none()
         && list_state.tables_present
         && row.synced_tip.as_deref() == Some(tip_text.as_str())
     {
@@ -365,6 +380,7 @@ async fn repair_list_inner(
         list_state.tables_present,
         row.structure_pending,
         metadata_changed,
+        refill_generation.is_some(),
     );
     let store = Arc::clone(state.checkpointer());
     let snapshot = tokio::task::spawn_blocking(move || {
@@ -390,6 +406,7 @@ async fn repair_list_inner(
                 versions.get(&item.item.id).map(String::as_str),
                 &item.version.revision.to_string(),
                 tables_created,
+                refill_generation.is_some(),
             )
         })
         .collect::<Vec<_>>();
@@ -415,7 +432,14 @@ async fn repair_list_inner(
     let keep = (snapshot.scope == ListRepairScope::Full).then_some(item_ids.as_slice());
     let removed = state
         .db()
-        .repair_list_items(list, &repairs, &snapshot.removed, keep, &tip_text)
+        .repair_list_items(
+            list,
+            &repairs,
+            &snapshot.removed,
+            keep,
+            &tip_text,
+            refill_generation,
+        )
         .await?;
     let rewritten = repairs
         .len()
@@ -433,16 +457,23 @@ fn force_full_item_read(
     tables_present: bool,
     structure_pending: bool,
     metadata_changed: bool,
+    refill_columns: bool,
 ) -> bool {
     schema_changed
         || original_row_missing
         || !tables_present
         || structure_pending
         || metadata_changed
+        || refill_columns
 }
 
-fn item_needs_rewrite(existing: Option<&str>, revision: &str, tables_created: bool) -> bool {
-    tables_created || existing != Some(revision)
+fn item_needs_rewrite(
+    existing: Option<&str>,
+    revision: &str,
+    tables_created: bool,
+    refill_columns: bool,
+) -> bool {
+    tables_created || refill_columns || existing != Some(revision)
 }
 
 fn list_record_matches(row: &records::ListRow, record: &ListRecord) -> bool {
@@ -528,12 +559,20 @@ mod tests {
 
     #[test]
     fn unavailable_list_with_present_tables_keeps_incremental_read() {
-        assert!(!force_full_item_read(false, false, true, false, false));
+        assert!(!force_full_item_read(
+            false, false, true, false, false, false
+        ));
     }
 
     #[test]
     fn a_created_table_rewrites_an_item_even_when_its_version_matches() {
-        assert!(item_needs_rewrite(Some("same"), "same", true));
-        assert!(!item_needs_rewrite(Some("same"), "same", false));
+        assert!(item_needs_rewrite(Some("same"), "same", true, false));
+        assert!(!item_needs_rewrite(Some("same"), "same", false, false));
+    }
+
+    #[test]
+    fn a_column_refill_reads_and_rewrites_matching_items() {
+        assert!(force_full_item_read(false, false, true, false, false, true));
+        assert!(item_needs_rewrite(Some("same"), "same", false, true));
     }
 }

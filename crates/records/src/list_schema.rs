@@ -58,6 +58,8 @@ pub struct ListRepairState {
     pub row: Option<ListRow>,
     /// Whether the item table and every recorded repeating-group table exist.
     pub tables_present: bool,
+    /// The structure generation whose added columns still need a full item refill.
+    pub refill_generation: Option<i64>,
 }
 
 fn level_site(level: &Level) -> Option<Uuid> {
@@ -420,6 +422,7 @@ impl Db {
             "select nodes.id, lists.id as list_id, lists.site, lists.content_type, \
                     lists.database, lists.table_no, lists.next_column, lists.next_group, \
                     lists.synced_tip, lists.structure_pending, lists.unavailable, \
+                    lists.refill_generation, \
                     (lists.id is not null \
                      and to_regclass('lt_' || lists.table_no::text) is not null \
                      and not exists ( \
@@ -441,6 +444,7 @@ impl Db {
             "select nodes.id, lists.id as list_id, lists.site, lists.content_type, \
                     lists.database, lists.table_no, lists.next_column, lists.next_group, \
                     lists.synced_tip, lists.structure_pending, lists.unavailable, \
+                    lists.refill_generation, \
                     (lists.id is not null \
                      and to_regclass('lt_' || lists.table_no::text) is not null \
                      and not exists ( \
@@ -566,6 +570,7 @@ fn list_repair_state_from_row(row: &PgRow) -> Result<ListRepairState, DbError> {
         id,
         row: mirrored,
         tables_present: row.try_get("tables_present")?,
+        refill_generation: row.try_get("refill_generation")?,
     })
 }
 

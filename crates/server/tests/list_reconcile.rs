@@ -1092,6 +1092,58 @@ async fn field_added_back_is_refilled_from_git() {
 }
 
 #[tokio::test]
+async fn save_right_after_field_is_added_stays_available() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let extra = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": extra, "name": "Extra", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title, false), field(extra, false)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [], "groups": []
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(json!({
+            "values": {
+                (w.title.to_string()): "Saved now",
+                (extra.to_string()): "Present"
+            },
+            "groups": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["item"]["values"][extra.to_string()], "Present");
+}
+
+#[tokio::test]
 async fn interrupted_type_application_is_completed_after_restart() {
     let _shared = DATABASE_WIDE.read().await;
     let mut w = World::new().await;
@@ -1208,6 +1260,17 @@ async fn relaxing_unique_drops_the_generated_index() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::with_unique_title(true).await;
     w.add("Duplicate").await;
+    let map = w.server.records_db().list_map(w.list).await.unwrap();
+    let column = &map.columns[&w.title];
+    let plain = format!("lt_{}_c_{}_ix", map.table_no, column.column_no);
+    let unique = format!("lt_{}_c_{}_ux", map.table_no, column.column_no);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create index {plain} on lt_{} (c_{})",
+        map.table_no, column.column_no
+    )))
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
     let (status, body) = call(
         &w.server,
         &w.root,
@@ -1224,6 +1287,14 @@ async fn relaxing_unique_drops_the_generated_index() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    for index in [&plain, &unique] {
+        let present: Option<String> = sqlx::query_scalar("select to_regclass($1)::text")
+            .bind(index)
+            .fetch_one(w.db.db.test_pool())
+            .await
+            .unwrap();
+        assert_eq!(present, None, "{index} survived the structure run");
+    }
 
     let duplicate = w.add("Duplicate").await;
     assert_eq!(

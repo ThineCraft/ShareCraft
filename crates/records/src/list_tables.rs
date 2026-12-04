@@ -830,7 +830,7 @@ fn item_table_index_sql(table_no: i32) -> [String; 2] {
     ]
 }
 
-fn needs_full_repair(steps: &[StructureStep]) -> bool {
+fn needs_column_refill(steps: &[StructureStep]) -> bool {
     !steps
         .iter()
         .any(|step| matches!(step, StructureStep::CreateItemTable { .. }))
@@ -1259,6 +1259,7 @@ impl Db {
         removed: &[Uuid],
         keep: Option<&[Uuid]>,
         tip: &str,
+        refill_generation: Option<i64>,
     ) -> Result<u64, DbError> {
         if items.iter().any(|repair| {
             repair
@@ -1335,11 +1336,17 @@ impl Db {
         for repair in items {
             insert_repaired_item(&mut tx, &table, &physicals, repair).await?;
         }
-        sqlx::query("update lists set synced_tip = $2, unavailable = false where id = $1")
-            .bind(list)
-            .bind(tip)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "update lists set synced_tip = $2, unavailable = false, \
+                 refill_generation = case when refill_generation = $3 \
+                     then null else refill_generation end \
+             where id = $1",
+        )
+        .bind(list)
+        .bind(tip)
+        .bind(refill_generation)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(deleted)
     }
@@ -1909,20 +1916,22 @@ impl Db {
         .map_err(DbError::from)
     }
 
-    /// Claims up to ten lists needing structure work or an unavailable-list repair.
+    /// Claims up to ten lists needing structure work, unavailable repair, or column refill.
     ///
     /// The shared `structure_tried_at` pacing prevents persistent failures of either kind from
     /// holding back later lists. The boolean says whether authoritative item repair is needed.
     pub async fn pending_list_work(&self) -> Result<Vec<(Uuid, bool)>, DbError> {
         sqlx::query_as(
             "with chosen as ( \
-                 select id from lists where structure_pending or unavailable \
+                 select id from lists \
+                 where structure_pending or unavailable or refill_generation is not null \
                  order by structure_tried_at nulls first, id \
                  limit $1 for update skip locked \
              ) \
              update lists set structure_tried_at = clock_timestamp() \
              from chosen where lists.id = chosen.id \
-             returning lists.id, lists.unavailable",
+             returning lists.id, \
+                 (lists.unavailable or lists.refill_generation is not null) as repair",
         )
         .bind(PENDING_LIST_LIMIT)
         .fetch_all(self.pool())
@@ -2026,11 +2035,17 @@ impl Db {
         generation: i64,
         steps: &[StructureStep],
     ) -> Result<Applied, DbError> {
-        if needs_full_repair(steps) {
-            sqlx::query("update lists set synced_tip = null, unavailable = true where id = $1")
-                .bind(list)
-                .execute(self.pool())
-                .await?;
+        if needs_column_refill(steps) {
+            sqlx::query(
+                "update lists set refill_generation = case \
+                     when refill_generation is null or refill_generation < $2 then $2 \
+                     else refill_generation end \
+                 where id = $1",
+            )
+            .bind(list)
+            .bind(generation)
+            .execute(self.pool())
+            .await?;
         }
         sqlx::query("update lists set structure_pending = true where id = $1")
             .bind(list)
@@ -2453,7 +2468,7 @@ mod tests {
     };
 
     use super::{
-        classified_refusal, item_table_index_sql, needs_full_repair, numeric_json_overlay,
+        classified_refusal, item_table_index_sql, needs_column_refill, numeric_json_overlay,
         page_item, safe_column, safe_table,
     };
 
@@ -2578,14 +2593,14 @@ mod tests {
     }
 
     #[test]
-    fn existing_table_additions_force_a_full_repair() {
+    fn existing_table_additions_request_a_column_refill() {
         let added = StructureStep::add_column(17, None, column(Uuid::new_v4(), 2, "text"), false);
-        assert!(needs_full_repair(std::slice::from_ref(&added)));
-        assert!(!needs_full_repair(&[
+        assert!(needs_column_refill(std::slice::from_ref(&added)));
+        assert!(!needs_column_refill(&[
             StructureStep::create_item_table(17),
             added,
         ]));
-        assert!(!needs_full_repair(&[StructureStep::CreateIndex {
+        assert!(!needs_column_refill(&[StructureStep::CreateIndex {
             table_no: 17,
             group_no: None,
             column: Uuid::new_v4(),

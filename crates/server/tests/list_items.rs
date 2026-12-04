@@ -11,6 +11,7 @@ mod common;
 
 use common::{Site, TestServer, TestUser, spawn_server};
 use reqwest::{Method, StatusCode};
+use revisions::{Author, ListChange};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -190,6 +191,44 @@ impl World {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         body
     }
+}
+
+#[tokio::test]
+async fn get_item_uses_the_postgresql_version_when_git_is_ahead() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Accepted").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    let store = w.server.store();
+    let tip = store.list_tip(w.list).unwrap().unwrap();
+    let mut ahead = store.read_item(w.list, item).unwrap().unwrap();
+    ahead.values.insert(w.title.to_string(), json!("Git ahead"));
+    store
+        .write_list(&ListChange {
+            author: &Author {
+                id: w.root.id.0.to_string(),
+                name: "Root".into(),
+            },
+            message: &format!("list: change {item}"),
+            list: w.list,
+            expected_tip: Some(&tip),
+            list_record: None,
+            items: &[ahead],
+            remove: &[],
+        })
+        .unwrap();
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["version"], saved["version"]);
+    assert_eq!(body["item"]["values"][w.title.to_string()], "Accepted");
 }
 
 struct LookupFixture {

@@ -261,16 +261,18 @@ fn index_steps(
     let wanted = field.uses.unique || field.uses.indexed;
     let wanted_unique = field.uses.unique;
     let changed = map.indexed && (!wanted || map.unique != wanted_unique);
-    let mut steps = Vec::with_capacity(2);
+    let mut steps = Vec::with_capacity(3);
     if changed {
-        steps.push(StructureStep::DropIndex {
-            table_no,
-            group_no,
-            column: map.column,
-            column_no: map.column_no,
-            unique: map.unique,
-            concurrently,
-        });
+        for unique in [false, true] {
+            steps.push(StructureStep::DropIndex {
+                table_no,
+                group_no,
+                column: map.column,
+                column_no: map.column_no,
+                unique,
+                concurrently,
+            });
+        }
     }
     if wanted && (!map.indexed || map.unique != wanted_unique) {
         steps.push(StructureStep::CreateIndex {
@@ -416,7 +418,7 @@ pub fn plan_structure(
 pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListError> {
     apply_structure_for_repair(state, list)
         .await
-        .map(|(finished, _, _)| finished)
+        .map(|(finished, _, _, _)| finished)
 }
 
 /// Applies one list's structure and returns its resulting mapping for an immediate repair.
@@ -424,26 +426,31 @@ pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListE
 /// The returned mapping is derived from the applied plan, avoiding a second `list_map` read.
 /// It is absent when the list was purged or the structure remains pending. The final boolean says
 /// whether this run created an item or repeating-group table, so repair can refill every row.
+/// The optional generation identifies newly added columns that also require a full refill.
 pub async fn apply_structure_for_repair(
     state: &AppState,
     list: Uuid,
-) -> Result<(bool, Option<ListMap>, bool), ListError> {
+) -> Result<(bool, Option<ListMap>, bool, Option<i64>), ListError> {
     let db = state.db();
     if let Some(finished) = db.retry_list_purge(list).await? {
-        return Ok((finished, None, false));
+        return Ok((finished, None, false, None));
     }
     db.list(list).await?.ok_or(ListError::Unavailable)?;
     let result = db
         .with_list_structure_lock(list, |generation| async move {
             let mut passes = StructurePasses::new(generation);
             let mut tables_created = false;
+            let mut refill_generation = None;
             while let Some(generation) = passes.next_generation() {
                 if purged(state, list).await? {
-                    return Ok((false, None, tables_created));
+                    return Ok((false, None, tables_created, refill_generation));
                 }
                 let (map, steps) = current_plan(state, list).await?;
                 let should_record = map.structure_pending || !steps.is_empty();
                 let applied = db.apply_steps(list, generation, &steps).await?;
+                if applied != Applied::Pending && needs_column_refill(&steps) {
+                    refill_generation = Some(generation);
+                }
                 if applied != Applied::Pending && steps.iter().any(|step| step.counts().2 > 0) {
                     tables_created = true;
                 }
@@ -477,13 +484,22 @@ pub async fn apply_structure_for_repair(
                 }
                 if let Some(finished) = passes.applied(applied) {
                     let map = finished.then(|| map_after_steps(map, &steps));
-                    return Ok((finished, map, tables_created));
+                    return Ok((finished, map, tables_created, refill_generation));
                 }
             }
-            Ok((false, None, tables_created))
+            Ok((false, None, tables_created, refill_generation))
         })
         .await?;
-    result.unwrap_or(Ok((false, None, false)))
+    result.unwrap_or(Ok((false, None, false, None)))
+}
+
+fn needs_column_refill(steps: &[StructureStep]) -> bool {
+    !steps
+        .iter()
+        .any(|step| matches!(step, StructureStep::CreateItemTable { .. }))
+        && steps
+            .iter()
+            .any(|step| matches!(step, StructureStep::AddColumn { .. }))
 }
 
 fn map_after_steps(mut map: ListMap, steps: &[StructureStep]) -> ListMap {
@@ -630,12 +646,15 @@ pub async fn apply_to_lists(state: &AppState, type_id: Uuid) -> Result<(), ListE
     for list in lists {
         match apply_structure(state, list).await {
             Ok(_) => {
-                if state
+                let repair = state
                     .db()
-                    .list(list)
+                    .list_repair_state(list)
                     .await?
-                    .is_some_and(|row| row.unavailable)
-                {
+                    .is_some_and(|state| {
+                        state.row.is_some_and(|row| row.unavailable)
+                            || state.refill_generation.is_some()
+                    });
+                if repair {
                     let state = state.clone();
                     tokio::spawn(async move {
                         if let Err(error) = super::reconcile::repair_list(&state, list).await {
@@ -662,7 +681,7 @@ pub async fn apply_to_lists(state: &AppState, type_id: Uuid) -> Result<(), ListE
     first_error.map_or(Ok(()), Err)
 }
 
-/// Retries up to ten lists whose structure is pending or whose mirror is unavailable.
+/// Retries up to ten lists whose structure, unavailable mirror, or column refill is pending.
 pub async fn retry_pending(state: &AppState) -> usize {
     let lists = match state.db().pending_list_work().await {
         Ok(lists) => lists,
@@ -672,8 +691,8 @@ pub async fn retry_pending(state: &AppState) -> usize {
         }
     };
     let mut finished = 0;
-    for (list, unavailable) in lists {
-        if unavailable {
+    for (list, repair_needed) in lists {
+        if repair_needed {
             if !repair_retry_ready(list, Instant::now()) {
                 continue;
             }
@@ -681,7 +700,7 @@ pub async fn retry_pending(state: &AppState) -> usize {
                 Ok(_) => finished += 1,
                 Err(error) => {
                     record_repair_failure(list, Instant::now());
-                    eprintln!("sharecraft-server: unavailable list {list} repair failed: {error}");
+                    eprintln!("sharecraft-server: list {list} repair failed: {error}");
                 }
             }
             continue;
@@ -1043,26 +1062,20 @@ mod tests {
         let steps = plan_structure(&resolved(vec![text(10), text(11)], Vec::new()), &map)
             .expect("valid plan");
 
-        assert!(steps.iter().any(|step| matches!(
-            step,
-            StructureStep::DropIndex {
-                table_no: 17,
-                column_no: 1,
-                unique: true,
-                concurrently: true,
-                ..
+        for column_no in [1, 2] {
+            for unique in [false, true] {
+                assert!(steps.iter().any(|step| matches!(
+                    step,
+                    StructureStep::DropIndex {
+                        table_no: 17,
+                        column_no: actual_column,
+                        unique: actual_unique,
+                        concurrently: true,
+                        ..
+                    } if *actual_column == column_no && *actual_unique == unique
+                )));
             }
-        )));
-        assert!(steps.iter().any(|step| matches!(
-            step,
-            StructureStep::DropIndex {
-                table_no: 17,
-                column_no: 2,
-                unique: false,
-                concurrently: true,
-                ..
-            }
-        )));
+        }
         assert!(
             steps
                 .iter()

@@ -2401,28 +2401,32 @@ pub async fn create_list(
             );
         }
     }
-    let node = match state.db().node(id).await {
+    let node = created_list_answer(state.db().node(id).await, committed_node, id);
+    Ok(Applied {
+        node,
+        deleted: Vec::new(),
+        renamed: None,
+    })
+}
+
+fn created_list_answer(read: Result<Option<Node>, DbError>, committed: Node, id: NodeId) -> Node {
+    match read {
         Ok(Some(node)) => node,
         Ok(None) => {
             eprintln!(
                 "sharecraft-server: committed list {} was absent from its answer read",
                 id.0
             );
-            committed_node
+            committed
         }
         Err(error) => {
             eprintln!(
                 "sharecraft-server: committed list {} answer read failed: {error}",
                 id.0
             );
-            committed_node
+            committed
         }
-    };
-    Ok(Applied {
-        node,
-        deleted: Vec::new(),
-        renamed: None,
-    })
+    }
 }
 
 fn node_from_created_record(record: &TreeRecord) -> Result<Node, DbError> {
@@ -4321,6 +4325,42 @@ mod tests {
         assert_eq!(node.name, "Orders");
         assert_eq!(node.created_by, Some(actor));
         assert!(!node.deleted);
+        Ok(())
+    }
+
+    #[test]
+    fn committed_list_answer_falls_back_when_the_database_read_fails()
+    -> Result<(), records::DbError> {
+        let id = NodeId(Uuid::new_v4());
+        let site = NodeId(Uuid::new_v4());
+        let record = TreeRecord {
+            schema: TREE_SCHEMA,
+            id: id.0,
+            kind: "list".into(),
+            parent: Some(site.0),
+            site: site.0,
+            name: "Orders".into(),
+            created: Stamp {
+                at: "2026-12-04T12:00:00Z".into(),
+                by: Author {
+                    id: Uuid::new_v4().to_string(),
+                    name: "Ann".into(),
+                },
+            },
+            deleted: None,
+            deleted_with: None,
+            bin_stage: None,
+            purged: None,
+        };
+        let fallback = node_from_created_record(&record)?;
+
+        let answer = created_list_answer(
+            Err(records::DbError::new("answer read failed")),
+            fallback.clone(),
+            id,
+        );
+
+        assert_eq!(answer, fallback);
         Ok(())
     }
 }
