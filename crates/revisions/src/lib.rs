@@ -29,11 +29,15 @@ pub use libraries::{
     HERO_POINT_MAX, HERO_ZOOM_MAX, HERO_ZOOM_MIN, HeroFrame, LIBRARY_KINDS, LIBRARY_SCHEMA,
     LibraryFields, LibraryRecord,
 };
-pub use lists::{ItemRecord, ItemVersion, ListChange, ListRecord, TypeRef, list_ref};
+pub use lists::{
+    ItemRecord, ItemVersion, ListChange, ListRecord, ListRepairScope, ListRepairSnapshot, TypeRef,
+    VersionedItem, accepted_item_change, list_ref,
+};
 pub use meta::{Author, Meta};
 pub use schema::{
     Choice, ColumnKind, ColumnRecord, Decimal, FieldUse, GroupDef, Level, ParseDecimalError,
-    SCHEMA_REF, SchemaChange, TypeChange, TypeRecord,
+    SCHEMA_REF, SchemaChange, SchemaDefinitionKind, SchemaReadFailure, SchemaSnapshot, TypeChange,
+    TypeRecord,
 };
 pub use sites::{
     HubRecord, MAX_DESCRIPTION_CHARS, MAX_TEMPLATE_NAME_CHARS, NavItem, NavTarget, OrgNavigation,

@@ -86,10 +86,10 @@ pub use libraries::{
     is_extension, validate_library_fields, validate_library_settings,
 };
 pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
-pub use list_schema::{ColumnRow, ListRow, TypeRow};
+pub use list_schema::{ColumnRow, ListRepairState, ListRow, TypeRow};
 pub use list_tables::{
-    Applied, ColumnMap, DueListItem, GroupMap, GroupRow, ListBinAction, ListBinRow, ListMap,
-    RowSet, SqlValue, StructureStep, WriteRefused, group_table, item_table, pg_type,
+    Applied, ColumnMap, DueListItem, GroupMap, GroupRow, ListBinAction, ListBinRow, ListItemRepair,
+    ListMap, RowSet, SqlValue, StructureStep, WriteRefused, group_table, item_table, pg_type,
 };
 pub use live::{
     GoneReason, LIVE_CANCEL_BYTES, LIVE_KEEP_DAYS, LiveBehind, LiveCheckpointRow,

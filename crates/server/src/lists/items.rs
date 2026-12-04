@@ -119,16 +119,11 @@ fn changed_from(old: Option<&ItemRecord>, new: &ItemRecord) -> Vec<Uuid> {
 fn accepted_versions(raw: Vec<ItemVersion>, item: Uuid, skip_next: &mut bool) -> Vec<ItemVersion> {
     let add = format!("list: add {item}");
     let change = format!("list: change {item}");
-    let take_back = format!("list: take back {item}");
     let mut accepted = Vec::new();
     for version in raw {
-        if *skip_next {
-            *skip_next = false;
-            continue;
-        }
-        if version.message == take_back {
-            *skip_next = true;
-        } else if version.message == add || version.message == change {
+        if revisions::accepted_item_change(&version, item, skip_next)
+            && (version.message == add || version.message == change)
+        {
             accepted.push(version);
         }
     }
@@ -470,12 +465,14 @@ pub async fn delete_item(
         .await?
         .filter(live_item)
         .ok_or(AccessError::NotFound)?;
-    let at = OffsetDateTime::now_utc();
-    let mut deleted = previous.clone();
-    deleted.deleted = Some(Stamp {
+    let at = action_time();
+    let stamp = Stamp {
         at: format_time(at)?,
         by: tree::author_of(actor),
-    });
+    };
+    let mut deleted = previous.clone();
+    deleted.deleted = Some(stamp.clone());
+    deleted.modified = Some(stamp);
     deleted.bin_stage = Some(1);
     deleted.purged = None;
     commit_bin(
@@ -573,9 +570,14 @@ pub async fn restore_from_bin(
     if previous.bin_stage.unwrap_or(1) == 2 {
         require_bin_access(state, actor, list, Perms::MANAGE_SITE).await?;
     }
+    let at = action_time();
     let mut restored = previous.clone();
     restored.deleted = None;
     restored.bin_stage = None;
+    restored.modified = Some(Stamp {
+        at: format_time(at)?,
+        by: tree::author_of(actor),
+    });
     commit_bin(
         state,
         Some(actor),
@@ -586,7 +588,7 @@ pub async fn restore_from_bin(
         restored,
         ListBinAction::Restore,
         None,
-        OffsetDateTime::now_utc(),
+        at,
     )
     .await
 }
@@ -615,8 +617,13 @@ pub async fn to_second_stage(
     if previous.bin_stage.unwrap_or(1) != 1 {
         return Err(AccessError::WrongPlace.into());
     }
+    let at = action_time();
     let mut staged = previous.clone();
     staged.bin_stage = Some(2);
+    staged.modified = Some(Stamp {
+        at: format_time(at)?,
+        by: tree::author_of(actor),
+    });
     commit_bin(
         state,
         Some(actor),
@@ -627,7 +634,7 @@ pub async fn to_second_stage(
         staged,
         ListBinAction::SecondStage,
         None,
-        OffsetDateTime::now_utc(),
+        at,
     )
     .await
     .map(drop)
@@ -926,6 +933,16 @@ fn purge_selection_matches(current: &records::ListBinRow, selected: &records::Du
 
 const fn purge_stage_allowed(manual: bool, stage: u8) -> bool {
     matches!(stage, 1 | 2) && (!manual || stage == 2)
+}
+
+/// The time of a bin action, cut to the microsecond PostgreSQL stores.
+///
+/// The same instant is written to the item's Git stamps (as RFC 3339 text) and bound to the
+/// mirrored row, so a repair that parses the Git text rebuilds exactly the row value.
+fn action_time() -> OffsetDateTime {
+    let now = OffsetDateTime::now_utc();
+    now.replace_nanosecond(now.nanosecond() / 1_000 * 1_000)
+        .unwrap_or(now)
 }
 
 fn format_time(at: OffsetDateTime) -> Result<String, ListError> {

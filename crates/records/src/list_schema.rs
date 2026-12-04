@@ -49,6 +49,17 @@ pub struct ListRow {
     pub unavailable: bool,
 }
 
+/// The cheap start-up facts used to decide whether one live list needs any further work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListRepairState {
+    /// The live list node identifier.
+    pub id: Uuid,
+    /// Mirrored metadata, absent when the list row has not been created yet.
+    pub row: Option<ListRow>,
+    /// Whether the item table and every recorded repeating-group table exist.
+    pub tables_present: bool,
+}
+
 fn level_site(level: &Level) -> Option<Uuid> {
     match level {
         Level::Org => None,
@@ -375,6 +386,49 @@ impl Db {
         list_from_row(&row).map_err(DbError::from)
     }
 
+    /// Reads the cheap reconciliation state of every non-purged list in one query.
+    pub async fn list_repair_states(&self) -> Result<Vec<ListRepairState>, DbError> {
+        let rows = sqlx::query(
+            "select nodes.id, lists.id as list_id, lists.site, lists.content_type, \
+                    lists.database, lists.table_no, lists.next_column, lists.next_group, \
+                    lists.synced_tip, lists.structure_pending, lists.unavailable, \
+                    (lists.id is not null \
+                     and to_regclass('lt_' || lists.table_no::text) is not null \
+                     and not exists ( \
+                         select 1 from list_group_map groups \
+                         where groups.list_id = lists.id and groups.physical is not null \
+                           and to_regclass(groups.physical) is null \
+                     )) as tables_present \
+             from nodes left join lists on lists.id = nodes.id \
+             where nodes.kind = 'list' and nodes.purged_at is null order by nodes.id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(list_repair_state_from_row).collect()
+    }
+
+    /// Reads the cheap reconciliation state of one non-purged list.
+    pub async fn list_repair_state(&self, id: Uuid) -> Result<Option<ListRepairState>, DbError> {
+        let row = sqlx::query(
+            "select nodes.id, lists.id as list_id, lists.site, lists.content_type, \
+                    lists.database, lists.table_no, lists.next_column, lists.next_group, \
+                    lists.synced_tip, lists.structure_pending, lists.unavailable, \
+                    (lists.id is not null \
+                     and to_regclass('lt_' || lists.table_no::text) is not null \
+                     and not exists ( \
+                         select 1 from list_group_map groups \
+                         where groups.list_id = lists.id and groups.physical is not null \
+                           and to_regclass(groups.physical) is null \
+                     )) as tables_present \
+             from nodes left join lists on lists.id = nodes.id \
+             where nodes.id = $1 and nodes.kind = 'list' and nodes.purged_at is null",
+        )
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await?;
+        row.as_ref().map(list_repair_state_from_row).transpose()
+    }
+
     /// Leaves a list queued for another physical-structure attempt.
     pub async fn mark_list_structure_pending(&self, id: Uuid) -> Result<(), DbError> {
         sqlx::query("update lists set structure_pending = true where id = $1")
@@ -431,6 +485,32 @@ impl Db {
         .await?;
         Ok(())
     }
+}
+
+fn list_repair_state_from_row(row: &PgRow) -> Result<ListRepairState, DbError> {
+    let id: Uuid = row.try_get("id")?;
+    let list_id: Option<Uuid> = row.try_get("list_id")?;
+    let mirrored = list_id
+        .map(|list_id| {
+            Ok::<ListRow, sqlx::Error>(ListRow {
+                id: list_id,
+                site: row.try_get("site")?,
+                content_type: row.try_get("content_type")?,
+                database: row.try_get("database")?,
+                table_no: row.try_get("table_no")?,
+                next_column: row.try_get("next_column")?,
+                next_group: row.try_get("next_group")?,
+                synced_tip: row.try_get("synced_tip")?,
+                structure_pending: row.try_get("structure_pending")?,
+                unavailable: row.try_get("unavailable")?,
+            })
+        })
+        .transpose()?;
+    Ok(ListRepairState {
+        id,
+        row: mirrored,
+        tables_present: row.try_get("tables_present")?,
+    })
 }
 
 #[cfg(test)]

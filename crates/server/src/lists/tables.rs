@@ -320,9 +320,22 @@ pub fn plan_structure(
 /// its tables are gone. A purge that lands during the run stops it, still pending, so the sweep
 /// finishes the purge.
 pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListError> {
+    apply_structure_for_repair(state, list)
+        .await
+        .map(|(finished, _)| finished)
+}
+
+/// Applies one list's structure and returns its resulting mapping for an immediate repair.
+///
+/// The returned mapping is derived from the applied plan, avoiding a second `list_map` read.
+/// It is absent when the list was purged or the structure remains pending.
+pub async fn apply_structure_for_repair(
+    state: &AppState,
+    list: Uuid,
+) -> Result<(bool, Option<ListMap>), ListError> {
     let db = state.db();
     if let Some(finished) = db.retry_list_purge(list).await? {
-        return Ok(finished);
+        return Ok((finished, None));
     }
     db.list(list).await?.ok_or(ListError::Unavailable)?;
     let result = db
@@ -330,7 +343,7 @@ pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListE
             let mut passes = StructurePasses::new(generation);
             while let Some(generation) = passes.next_generation() {
                 if purged(state, list).await? {
-                    return Ok(false);
+                    return Ok((false, None));
                 }
                 let (map, steps) = current_plan(state, list).await?;
                 let should_record = map.structure_pending || !steps.is_empty();
@@ -364,13 +377,62 @@ pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListE
                     .await?;
                 }
                 if let Some(finished) = passes.applied(applied) {
-                    return Ok(finished);
+                    let map = finished.then(|| map_after_steps(map, &steps));
+                    return Ok((finished, map));
                 }
             }
-            Ok(false)
+            Ok((false, None))
         })
         .await?;
-    result.unwrap_or(Ok(false))
+    result.unwrap_or(Ok((false, None)))
+}
+
+fn map_after_steps(mut map: ListMap, steps: &[StructureStep]) -> ListMap {
+    for step in steps {
+        match step {
+            StructureStep::CreateItemTable { .. } => map.item_exists = true,
+            StructureStep::AddGroup { map: added, .. }
+            | StructureStep::RecordGroup { map: added } => {
+                if let Some(number) = added.group_no {
+                    map.next_group = map.next_group.max(number.saturating_add(1));
+                }
+                map.groups.insert(added.group, added.clone());
+            }
+            StructureStep::AddColumn { map: added, .. } => {
+                map.next_column = map.next_column.max(added.column_no.saturating_add(1));
+                map.columns.insert(added.column, added.clone());
+            }
+            StructureStep::CreateIndex { column, unique, .. } => {
+                if let Some(mapped) = map.columns.get_mut(column) {
+                    mapped.indexed = true;
+                    mapped.unique = *unique;
+                }
+            }
+            StructureStep::CreateGroupIndex {
+                group_no, parent, ..
+            } => {
+                if let Some(mapped) = map
+                    .groups
+                    .values_mut()
+                    .find(|mapped| mapped.group_no == Some(*group_no))
+                {
+                    if *parent {
+                        mapped.parent_indexed = true;
+                    } else {
+                        mapped.item_indexed = true;
+                    }
+                }
+            }
+            StructureStep::DropColumn { map: dropped, .. } => {
+                map.columns.remove(&dropped.column);
+            }
+            StructureStep::DropGroup { map: dropped, .. } => {
+                map.groups.remove(&dropped.group);
+            }
+        }
+    }
+    map.structure_pending = false;
+    map
 }
 
 /// Whether the list's node has been purged from the bin.
@@ -398,6 +460,7 @@ async fn current_plan(
         .map(|row| (row.record.id, row.record))
         .collect::<HashMap<_, _>>();
     let resolved = super::resolve(list_row.content_type, &types, &columns)?;
+    db.forget_missing_group_tables(list).await?;
     let map = db.list_map(list).await?;
     let steps = plan_structure(&resolved, &map)?;
     Ok((map, steps))
@@ -456,9 +519,9 @@ pub async fn apply_to_lists(state: &AppState, type_id: Uuid) -> Result<(), ListE
     first_error.map_or(Ok(()), Err)
 }
 
-/// Retries up to ten lists whose physical structure is pending, returning how many finished.
+/// Retries up to ten lists whose structure is pending or whose mirror is unavailable.
 pub async fn retry_pending(state: &AppState) -> usize {
-    let lists = match state.db().pending_list_structures().await {
+    let lists = match state.db().pending_list_work().await {
         Ok(lists) => lists,
         Err(error) => {
             eprintln!("sharecraft-server: pending list structures could not be read: {error}");
@@ -466,7 +529,16 @@ pub async fn retry_pending(state: &AppState) -> usize {
         }
     };
     let mut finished = 0;
-    for list in lists {
+    for (list, unavailable) in lists {
+        if unavailable {
+            match super::reconcile::repair_list(state, list).await {
+                Ok(_) => finished += 1,
+                Err(error) => {
+                    eprintln!("sharecraft-server: unavailable list {list} repair failed: {error}");
+                }
+            }
+            continue;
+        }
         // A purged list is handed to its purge by `apply_structure`.
         match apply_structure(state, list).await {
             Ok(true) => finished += 1,
@@ -488,7 +560,7 @@ mod tests {
     use revisions::{Author, ColumnKind, ColumnRecord, FieldUse, Level, Stamp};
     use uuid::Uuid;
 
-    use super::{StructurePasses, plan_structure};
+    use super::{StructurePasses, map_after_steps, plan_structure};
     use crate::lists::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 
     fn id(value: u128) -> Uuid {
@@ -632,6 +704,28 @@ mod tests {
         assert!(steps.iter().filter_map(StructureStep::sql).any(|sql| {
             sql == "alter table lt_17 add column c_1 uuid, add column c_1_shown text"
         }));
+    }
+
+    #[test]
+    fn applied_plan_yields_the_write_map_without_a_second_read() {
+        let desired = resolved(
+            vec![text(11)],
+            vec![group(20, true, vec![text(12)], Vec::new())],
+        );
+        let original = empty_map();
+        let steps = plan_structure(&desired, &original).expect("valid plan");
+
+        let mapped = map_after_steps(original, &steps);
+
+        assert!(mapped.item_exists);
+        assert_eq!(mapped.columns.len(), 2);
+        assert_eq!(
+            mapped.groups.get(&id(20)).and_then(|map| map.group_no),
+            Some(1)
+        );
+        assert_eq!(mapped.next_column, 3);
+        assert_eq!(mapped.next_group, 2);
+        assert!(!mapped.structure_pending);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! List settings and item records, each list versioned on its own Git ref.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gix::object::tree::EntryKind;
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,55 @@ pub struct ItemVersion {
     pub message: String,
 }
 
+/// Whether a repair snapshot covers every current item or only changes after a synced tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListRepairScope {
+    /// The database mirror must be compared with every current non-purged item.
+    Full,
+    /// Only the returned changed and removed items need to be compared.
+    Incremental,
+}
+
+/// One current non-purged item and the accepted list commit mirrored as its version.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VersionedItem {
+    /// The current authoritative item file.
+    pub item: ItemRecord,
+    /// The newest accepted change that produced this state.
+    pub version: ItemVersion,
+}
+
+/// The authoritative item changes needed to repair one list mirror.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListRepairSnapshot {
+    /// Whether this is a full or incremental comparison.
+    pub scope: ListRepairScope,
+    /// Current items whose versions must be compared with PostgreSQL.
+    pub items: Vec<VersionedItem>,
+    /// Items removed or purged since the incremental base.
+    pub removed: Vec<Uuid>,
+    /// The list-ref tip represented by this snapshot.
+    pub tip: RevisionId,
+}
+
+/// Applies the shared take-back rule to one item change, newest first.
+///
+/// A `list: take back <item>` change and the immediately older change it reverses are both
+/// rejected. Other changes are accepted. History additionally selects ordinary add/change
+/// messages from the accepted changes, while repair also keeps list-bin actions.
+#[must_use]
+pub fn accepted_item_change(version: &ItemVersion, item: Uuid, skip_next: &mut bool) -> bool {
+    if *skip_next {
+        *skip_next = false;
+        return false;
+    }
+    if version.message == format!("list: take back {item}") {
+        *skip_next = true;
+        return false;
+    }
+    true
+}
+
 impl ListRecord {
     fn problem(&self, list: Uuid) -> Option<String> {
         if self.schema != RECORD_SCHEMA {
@@ -220,6 +269,99 @@ fn blob_id(commit: &gix::Commit<'_>, path: &str) -> Result<Option<gix::ObjectId>
         .map(|entry| entry.object_id()))
 }
 
+fn tree_entries(
+    repo: &gix::Repository,
+    tree: Option<gix::ObjectId>,
+    want_tree: bool,
+) -> Result<HashMap<String, gix::ObjectId>, GitError> {
+    let Some(tree) = tree else {
+        return Ok(HashMap::new());
+    };
+    let tree = repo.find_object(tree)?.into_tree();
+    let mut entries = HashMap::new();
+    for entry in tree.iter() {
+        let entry = entry.map_err(GitError::new)?;
+        if entry.mode().is_tree() == want_tree {
+            entries.insert(entry.filename().to_string(), entry.object_id());
+        }
+    }
+    Ok(entries)
+}
+
+fn changed_item_ids(
+    repo: &gix::Repository,
+    commit: &gix::Commit<'_>,
+    parent: Option<&gix::Commit<'_>>,
+    list: Uuid,
+) -> Result<Vec<Uuid>, GitError> {
+    let dir = items_dir(list);
+    let current_dir = blob_id(commit, &dir)?;
+    let parent_dir = parent
+        .map(|parent| blob_id(parent, &dir))
+        .transpose()?
+        .flatten();
+    if current_dir == parent_dir {
+        return Ok(Vec::new());
+    }
+    let current_shards = tree_entries(repo, current_dir, true)?;
+    let parent_shards = tree_entries(repo, parent_dir, true)?;
+    let mut shards = current_shards
+        .keys()
+        .chain(parent_shards.keys())
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    shards.sort_unstable();
+    let mut changed = Vec::new();
+    for shard in shards {
+        let current = current_shards.get(&shard).copied();
+        let parent = parent_shards.get(&shard).copied();
+        if current == parent {
+            continue;
+        }
+        let current_files = tree_entries(repo, current, false)?;
+        let parent_files = tree_entries(repo, parent, false)?;
+        let mut files = current_files
+            .keys()
+            .chain(parent_files.keys())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        for file in files {
+            if current_files.get(&file) == parent_files.get(&file) {
+                continue;
+            }
+            if let Some(id) = file
+                .strip_suffix(".json")
+                .and_then(|value| Uuid::parse_str(value).ok())
+            {
+                changed.push(id);
+            }
+        }
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    Ok(changed)
+}
+
+fn item_version(commit: &gix::Commit<'_>) -> Result<ItemVersion, CheckpointError> {
+    let time = commit.time()?;
+    let at = time
+        .format(gix::date::time::format::ISO8601_STRICT)
+        .map_err(GitError::new)?;
+    Ok(ItemVersion {
+        revision: RevisionId::from_oid(commit.id().detach()),
+        at,
+        by: commit_author(commit)?,
+        message: String::from_utf8_lossy(commit.message_raw()?)
+            .trim_end_matches('\n')
+            .to_owned(),
+    })
+}
+
 fn commit_author(commit: &gix::Commit<'_>) -> Result<Author, CheckpointError> {
     let signature = commit.author()?;
     let email = String::from_utf8_lossy(signature.email);
@@ -227,6 +369,54 @@ fn commit_author(commit: &gix::Commit<'_>) -> Result<Author, CheckpointError> {
         id: email.split('@').next().unwrap_or_default().to_owned(),
         name: String::from_utf8_lossy(signature.name).into_owned(),
     })
+}
+
+fn record_repair_commit(
+    repo: &gix::Repository,
+    list: Uuid,
+    commit: &gix::Commit<'_>,
+    wanted: Option<&HashSet<Uuid>>,
+    versions: &mut HashMap<Uuid, ItemVersion>,
+    skip_next: &mut HashMap<Uuid, bool>,
+) -> Result<(), CheckpointError> {
+    let parent = commit
+        .parent_ids()
+        .next()
+        .map(gix::Id::detach)
+        .map(|parent| repo.find_commit(parent))
+        .transpose()?;
+    let changed = changed_item_ids(repo, commit, parent.as_ref(), list)?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let version = item_version(commit)?;
+    for item in changed {
+        if wanted.is_some_and(|wanted| !wanted.contains(&item)) || versions.contains_key(&item) {
+            continue;
+        }
+        if accepted_item_change(&version, item, skip_next.entry(item).or_insert(false)) {
+            versions.insert(item, version.clone());
+        }
+    }
+    Ok(())
+}
+
+fn repair_result(
+    tip: &gix::Commit<'_>,
+    list: Uuid,
+    versions: HashMap<Uuid, ItemVersion>,
+) -> Result<(Vec<VersionedItem>, Vec<Uuid>), CheckpointError> {
+    let mut items = Vec::new();
+    let mut removed = Vec::new();
+    for (id, version) in versions {
+        match read_item_from_commit(tip, list, id)? {
+            Some(item) if item.purged.is_none() => items.push(VersionedItem { item, version }),
+            Some(_) | None => removed.push(id),
+        }
+    }
+    items.sort_by_key(|item| item.item.id);
+    removed.sort_unstable();
+    Ok((items, removed))
 }
 
 impl RevisionStore {
@@ -389,25 +579,119 @@ impl RevisionStore {
         &self,
         list: Uuid,
     ) -> Result<Vec<(ItemRecord, RevisionId)>, CheckpointError> {
-        let items = self.read_items(list)?;
-        let Some(tip) = self.list_tip(list)? else {
-            return Ok(Vec::new());
-        };
-        items
+        Ok(self
+            .read_items_for_repair(list, None, true)?
+            .items
             .into_iter()
-            .map(|item| {
-                let version = self
-                    .item_history(list, item.id, None, 1)?
-                    .into_iter()
-                    .next()
-                    .map(|entry| entry.revision)
-                    .ok_or_else(|| CheckpointError::Corrupt {
-                        revision: tip.clone(),
-                        reason: format!("item {} has no change in list history", item.id),
+            .map(|item| (item.item, item.version.revision))
+            .collect())
+    }
+
+    /// Reads the current files and accepted versions needed to repair a list mirror.
+    ///
+    /// When `synced_tip` is an ancestor of the current tip and `force_full` is false, only item
+    /// paths changed after that tip are returned. Otherwise every current non-purged item is
+    /// returned after one newest-to-oldest history walk.
+    ///
+    /// # Errors
+    /// `Corrupt` when a current item has no accepted change, otherwise a Git or item-read error.
+    pub fn read_items_for_repair(
+        &self,
+        list: Uuid,
+        synced_tip: Option<&RevisionId>,
+        force_full: bool,
+    ) -> Result<ListRepairSnapshot, CheckpointError> {
+        self.read_items_for_repair_with_visit(list, synced_tip, force_full, || {})
+    }
+
+    fn read_items_for_repair_with_visit(
+        &self,
+        list: Uuid,
+        synced_tip: Option<&RevisionId>,
+        force_full: bool,
+        mut visit: impl FnMut(),
+    ) -> Result<ListRepairSnapshot, CheckpointError> {
+        let repo = self.repo()?;
+        let Some(tip_oid) = ref_target(&repo, &list_ref(list))? else {
+            return Err(CheckpointError::Git(GitError::new("list has no tip")));
+        };
+        let tip = RevisionId::from_oid(tip_oid);
+        let tip_commit = repo.find_commit(tip_oid)?;
+        let mut current = Some(tip_oid);
+        let mut fallback_versions = None;
+        let wanted_base = synced_tip.map(RevisionId::to_oid).transpose()?;
+        if !force_full && let Some(base) = wanted_base {
+            let mut versions = HashMap::new();
+            let mut skip_next = HashMap::new();
+            while let Some(oid) = current {
+                if oid == base {
+                    break;
+                }
+                visit();
+                let commit = repo.find_commit(oid)?;
+                current = commit.parent_ids().next().map(gix::Id::detach);
+                record_repair_commit(&repo, list, &commit, None, &mut versions, &mut skip_next)?;
+            }
+            if current == Some(base) {
+                let (items, removed) = repair_result(&tip_commit, list, versions)?;
+                return Ok(ListRepairSnapshot {
+                    scope: ListRepairScope::Incremental,
+                    items,
+                    removed,
+                    tip,
+                });
+            }
+            fallback_versions = Some(versions);
+        }
+
+        let current_items = read_sharded(&repo, &tip_commit, &items_dir(list), parse_item)?
+            .into_iter()
+            .filter(|item| item.purged.is_none())
+            .map(|item| (item.id, item))
+            .collect::<HashMap<_, _>>();
+        let wanted = current_items.keys().copied().collect::<HashSet<_>>();
+        let mut versions = fallback_versions.unwrap_or_default();
+        let mut skip_next = HashMap::new();
+        current = (!wanted.is_empty() && versions.is_empty()).then_some(tip_oid);
+        while let Some(oid) = current {
+            visit();
+            let commit = repo.find_commit(oid)?;
+            current = commit.parent_ids().next().map(gix::Id::detach);
+            record_repair_commit(
+                &repo,
+                list,
+                &commit,
+                Some(&wanted),
+                &mut versions,
+                &mut skip_next,
+            )?;
+            if wanted.iter().all(|item| versions.contains_key(item)) {
+                break;
+            }
+        }
+        let mut items =
+            current_items
+                .into_values()
+                .map(|item| {
+                    let version = versions.get(&item.id).cloned().ok_or_else(|| {
+                        CheckpointError::Corrupt {
+                            revision: tip.clone(),
+                            reason: format!(
+                                "item {} has no accepted change in list history",
+                                item.id
+                            ),
+                        }
                     })?;
-                Ok((item, version))
-            })
-            .collect()
+                    Ok(VersionedItem { item, version })
+                })
+                .collect::<Result<Vec<_>, CheckpointError>>()?;
+        items.sort_by_key(|item| item.item.id);
+        Ok(ListRepairSnapshot {
+            scope: ListRepairScope::Full,
+            items,
+            removed: Vec::new(),
+            tip,
+        })
     }
 
     /// Lists commits that changed `item`, newest first and excluding `before` when supplied.
@@ -767,6 +1051,156 @@ mod tests {
 
         assert_eq!(versions.get(&first_id), Some(&first));
         assert_eq!(versions.get(&second_id), Some(&second));
+    }
+
+    #[test]
+    fn repair_snapshot_walks_list_history_once_for_every_current_item() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let mut expected = std::collections::HashMap::new();
+        for value in 0..24 {
+            let id = Uuid::new_v4();
+            let message = format!("list: add {id}");
+            let revision = save(
+                &store,
+                list,
+                &author("ann"),
+                &message,
+                (value == 0).then(|| list_record(list)).as_ref(),
+                &[item(list, id, value)],
+            );
+            expected.insert(id, revision);
+        }
+        let mut visited = 0;
+
+        let snapshot = store
+            .read_items_for_repair_with_visit(list, None, true, || visited += 1)
+            .unwrap();
+
+        assert_eq!(snapshot.scope, ListRepairScope::Full);
+        assert_eq!(visited, 24, "the list history must be walked only once");
+        assert_eq!(snapshot.items.len(), expected.len());
+        for item in snapshot.items {
+            assert_eq!(expected.get(&item.item.id), Some(&item.version.revision));
+        }
+    }
+
+    #[test]
+    fn non_ancestor_repair_falls_back_without_walking_the_list_twice() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let foreign_list = Uuid::new_v4();
+        let foreign = save(
+            &store,
+            foreign_list,
+            &author("ann"),
+            "Foreign",
+            Some(&list_record(foreign_list)),
+            &[item(foreign_list, Uuid::new_v4(), 1)],
+        );
+        for value in 0..2 {
+            let id = Uuid::new_v4();
+            save(
+                &store,
+                list,
+                &author("ann"),
+                &format!("list: add {id}"),
+                (value == 0).then(|| list_record(list)).as_ref(),
+                &[item(list, id, value)],
+            );
+        }
+        let mut visited = 0;
+
+        let snapshot = store
+            .read_items_for_repair_with_visit(list, Some(&foreign), false, || visited += 1)
+            .unwrap();
+
+        assert_eq!(snapshot.scope, ListRepairScope::Full);
+        assert_eq!(snapshot.items.len(), 2);
+        assert_eq!(visited, 2, "the failed ancestor walk is the full walk");
+    }
+
+    #[test]
+    fn repair_snapshot_uses_the_last_accepted_save_before_a_take_back() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let accepted = item(list, id, 1);
+        let accepted_revision = save(
+            &store,
+            list,
+            &author("ann"),
+            &format!("list: add {id}"),
+            Some(&list_record(list)),
+            std::slice::from_ref(&accepted),
+        );
+        let refused_revision = save(
+            &store,
+            list,
+            &author("ann"),
+            &format!("list: change {id}"),
+            None,
+            &[item(list, id, 2)],
+        );
+        save(
+            &store,
+            list,
+            &author("ann"),
+            &format!("list: take back {id}"),
+            None,
+            &[accepted],
+        );
+
+        let snapshot = store.read_items_for_repair(list, None, true).unwrap();
+
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(snapshot.items[0].version.revision, accepted_revision);
+        assert_ne!(snapshot.items[0].version.revision, refused_revision);
+    }
+
+    #[test]
+    fn incremental_repair_snapshot_contains_only_items_changed_after_synced_tip() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let changed = Uuid::new_v4();
+        let steady = Uuid::new_v4();
+        save(
+            &store,
+            list,
+            &author("ann"),
+            &format!("list: add {changed}"),
+            Some(&list_record(list)),
+            &[item(list, changed, 1)],
+        );
+        let synced = save(
+            &store,
+            list,
+            &author("ann"),
+            &format!("list: add {steady}"),
+            None,
+            &[item(list, steady, 2)],
+        );
+        let newest = save(
+            &store,
+            list,
+            &author("bob"),
+            &format!("list: change {changed}"),
+            None,
+            &[item(list, changed, 3)],
+        );
+        let mut visited = 0;
+
+        let snapshot = store
+            .read_items_for_repair_with_visit(list, Some(&synced), false, || visited += 1)
+            .unwrap();
+
+        assert_eq!(snapshot.scope, ListRepairScope::Incremental);
+        assert_eq!(snapshot.tip, newest);
+        assert_eq!(visited, 1);
+        assert_eq!(snapshot.removed, Vec::<Uuid>::new());
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(snapshot.items[0].item.id, changed);
+        assert_eq!(snapshot.items[0].version.revision, newest);
     }
 
     #[test]

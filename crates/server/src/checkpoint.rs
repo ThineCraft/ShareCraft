@@ -6,9 +6,9 @@ use std::time::Duration;
 use collab_core::ids::{DocId, Seq};
 use revisions::{
     Author, BlobRef, Checkpoint, CheckpointError, ColumnRecord, GitError, ItemRecord, ItemVersion,
-    LibraryRecord, ListChange, ListRecord, Outcome, RevisionId, RevisionInfo, RevisionStore,
-    SchemaChange, SiteRecord, SitesChange, Stored, TemplateRecord, TreeChange, TreeMove,
-    TreeRecord, TypeRecord,
+    LibraryRecord, ListChange, ListRecord, ListRepairSnapshot, Outcome, RevisionId, RevisionInfo,
+    RevisionStore, SchemaChange, SchemaSnapshot, SiteRecord, SitesChange, Stored, TemplateRecord,
+    TreeChange, TreeMove, TreeRecord, TypeRecord,
 };
 use serde_json::{Map, Value};
 use tokio::time::Instant;
@@ -118,6 +118,19 @@ pub trait Checkpointer: Send + Sync + 'static {
         Ok((Vec::new(), Vec::new()))
     }
 
+    /// Valid current definitions and individual corrupt files for start-up reconciliation.
+    ///
+    /// # Errors
+    /// Whatever the store reports for an unreadable schema tree.
+    fn read_schema_for_reconcile(&self) -> Result<SchemaSnapshot, CheckpointError> {
+        let (columns, types) = self.read_schema()?;
+        Ok(SchemaSnapshot {
+            columns,
+            types,
+            failures: Vec::new(),
+        })
+    }
+
     /// The schema ref's current revision, or `None` when this checkpointer keeps no schema.
     ///
     /// # Errors
@@ -179,27 +192,29 @@ pub trait Checkpointer: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
-    /// Every current item in `list`, paired with the newest revision that changed its file.
+    /// Every current item in `list`, paired with its accepted mirrored revision.
     ///
     /// # Errors
     /// Whatever the store reports for unreadable records or history.
     fn read_items_with_versions(
         &self,
-        list: Uuid,
+        _list: Uuid,
     ) -> Result<Vec<(ItemRecord, RevisionId)>, CheckpointError> {
-        let items = self.read_items(list)?;
-        items
-            .into_iter()
-            .map(|item| {
-                let version = self
-                    .item_history(list, item.id, None, 1)?
-                    .into_iter()
-                    .next()
-                    .map(|entry| entry.revision)
-                    .ok_or_else(|| CheckpointError::Git(GitError::new("item has no history")))?;
-                Ok((item, version))
-            })
-            .collect()
+        Err(CheckpointError::Unsupported)
+    }
+
+    /// The authoritative full or incremental item snapshot needed to repair a list mirror.
+    ///
+    /// # Errors
+    /// Whatever the store reports for unreadable records or history; `Unsupported` unless the
+    /// implementation supports list repair.
+    fn read_items_for_repair(
+        &self,
+        _list: Uuid,
+        _synced_tip: Option<&RevisionId>,
+        _force_full: bool,
+    ) -> Result<ListRepairSnapshot, CheckpointError> {
+        Err(CheckpointError::Unsupported)
     }
 
     /// Revisions that changed one item, newest first.
@@ -374,6 +389,10 @@ impl Checkpointer for RevisionStore {
         RevisionStore::read_schema(self)
     }
 
+    fn read_schema_for_reconcile(&self) -> Result<SchemaSnapshot, CheckpointError> {
+        RevisionStore::read_schema_for_reconcile(self)
+    }
+
     fn schema_tip(&self) -> Result<Option<RevisionId>, CheckpointError> {
         RevisionStore::schema_tip(self)
     }
@@ -412,6 +431,15 @@ impl Checkpointer for RevisionStore {
         list: Uuid,
     ) -> Result<Vec<(ItemRecord, RevisionId)>, CheckpointError> {
         RevisionStore::read_items_with_versions(self, list)
+    }
+
+    fn read_items_for_repair(
+        &self,
+        list: Uuid,
+        synced_tip: Option<&RevisionId>,
+        force_full: bool,
+    ) -> Result<ListRepairSnapshot, CheckpointError> {
+        RevisionStore::read_items_for_repair(self, list, synced_tip, force_full)
     }
 
     fn item_history(

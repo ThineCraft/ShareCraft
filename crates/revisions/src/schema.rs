@@ -298,6 +298,37 @@ pub struct SchemaChange<'a> {
     pub removed_types: &'a [Uuid],
 }
 
+/// Which kind of schema definition could not be read during tolerant reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaDefinitionKind {
+    /// A reusable column definition.
+    Column,
+    /// A content-type definition.
+    Type,
+}
+
+/// One schema definition rejected while the other definitions were read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaReadFailure {
+    /// Whether the rejected file was a column or content type.
+    pub kind: SchemaDefinitionKind,
+    /// Identifier parsed from the file name, when it was a UUID JSON path.
+    pub id: Option<Uuid>,
+    /// The corruption or validation error.
+    pub error: String,
+}
+
+/// Valid schema definitions and per-file failures from a tolerant reconciliation read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SchemaSnapshot {
+    /// Valid current column definitions.
+    pub columns: Vec<ColumnRecord>,
+    /// Valid current content-type definitions.
+    pub types: Vec<TypeRecord>,
+    /// Invalid definition files that were skipped.
+    pub failures: Vec<SchemaReadFailure>,
+}
+
 fn valid_name(name: &str) -> bool {
     let trimmed = name.trim();
     (1..=120).contains(&trimmed.chars().count())
@@ -426,6 +457,13 @@ fn column_path(id: Uuid) -> String {
 
 fn type_path(id: Uuid) -> String {
     format!("{TYPES_DIR}/{}/{id}.json", shard(id))
+}
+
+fn definition_id(path: &str) -> Option<Uuid> {
+    path.rsplit('/')
+        .next()
+        .and_then(|file| file.strip_suffix(".json"))
+        .and_then(|id| Uuid::parse_str(id).ok())
 }
 
 pub(crate) fn ref_tip<'a>(
@@ -655,6 +693,48 @@ impl RevisionStore {
         ))
     }
 
+    /// Reads valid current definitions while reporting corrupt definition files individually.
+    ///
+    /// Git traversal failures still fail the whole read; JSON, validation, and path failures are
+    /// returned in [`SchemaSnapshot::failures`] so start-up can isolate affected lists.
+    ///
+    /// # Errors
+    /// Returns a Git error when the schema ref or one of its trees cannot be read.
+    pub fn read_schema_for_reconcile(&self) -> Result<SchemaSnapshot, CheckpointError> {
+        let repo = self.repo()?;
+        let Some(commit) = ref_tip(&repo, SCHEMA_REF)? else {
+            return Ok(SchemaSnapshot::default());
+        };
+        let columns = read_sharded(&repo, &commit, COLUMNS_DIR, |commit, path, bytes| {
+            Ok((path.to_owned(), parse_column(commit, path, bytes)))
+        })?;
+        let types = read_sharded(&repo, &commit, TYPES_DIR, |commit, path, bytes| {
+            Ok((path.to_owned(), parse_type(commit, path, bytes)))
+        })?;
+        let mut snapshot = SchemaSnapshot::default();
+        for (path, result) in columns {
+            match result {
+                Ok(record) => snapshot.columns.push(record),
+                Err(error) => snapshot.failures.push(SchemaReadFailure {
+                    kind: SchemaDefinitionKind::Column,
+                    id: definition_id(&path),
+                    error: error.to_string(),
+                }),
+            }
+        }
+        for (path, result) in types {
+            match result {
+                Ok(record) => snapshot.types.push(record),
+                Err(error) => snapshot.failures.push(SchemaReadFailure {
+                    kind: SchemaDefinitionKind::Type,
+                    id: definition_id(&path),
+                    error: error.to_string(),
+                }),
+            }
+        }
+        Ok(snapshot)
+    }
+
     /// The commit currently named by [`SCHEMA_REF`], or `None` before the first schema change.
     ///
     /// # Errors
@@ -801,6 +881,55 @@ mod tests {
             store.read_schema().unwrap(),
             (columns.to_vec(), types.to_vec())
         );
+    }
+
+    #[test]
+    fn tolerant_schema_read_reports_one_bad_record_and_keeps_the_others() {
+        let (_dir, store) = store();
+        let bad = Uuid::new_v4();
+        let good = Uuid::new_v4();
+        let columns = [column(bad, "Bad later"), column(good, "Good")];
+        let first = store
+            .write_schema(&SchemaChange {
+                author: &ann(),
+                message: "Add columns",
+                expected_tip: None,
+                columns: &columns,
+                types: &[],
+                removed_columns: &[],
+                removed_types: &[],
+            })
+            .unwrap();
+        let repo = store.repo().unwrap();
+        let parent = repo.find_commit(first.to_oid().unwrap()).unwrap();
+        let corrupt = repo.write_blob(b"not json\n").unwrap().detach();
+        commit_on_ref(
+            &repo,
+            Some(&parent),
+            &ann(),
+            "Corrupt one column",
+            SCHEMA_REF,
+            |editor| {
+                editor.upsert(column_path(bad), EntryKind::Blob, corrupt)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let snapshot = store.read_schema_for_reconcile().unwrap();
+
+        assert_eq!(
+            snapshot
+                .columns
+                .iter()
+                .map(|column| column.id)
+                .collect::<Vec<_>>(),
+            vec![good]
+        );
+        assert!(snapshot.types.is_empty());
+        assert_eq!(snapshot.failures.len(), 1);
+        assert_eq!(snapshot.failures[0].kind, SchemaDefinitionKind::Column);
+        assert_eq!(snapshot.failures[0].id, Some(bad));
     }
 
     #[test]
