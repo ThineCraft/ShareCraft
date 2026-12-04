@@ -383,7 +383,7 @@ pub enum StructureStep {
         /// Whether to add the paired shown-text column.
         shown: bool,
     },
-    /// Add a field index without a surrounding transaction.
+    /// Add a field index.
     CreateIndex {
         /// The list item-table number.
         table_no: i32,
@@ -395,6 +395,9 @@ pub enum StructureStep {
         column_no: i32,
         /// Whether the index enforces uniqueness.
         unique: bool,
+        /// Whether to build it `CONCURRENTLY`, outside a transaction. See
+        /// [`StructureStep::concurrent`].
+        concurrently: bool,
     },
     /// Add one of a repeating group table's fixed relationship indexes.
     CreateGroupIndex {
@@ -404,6 +407,9 @@ pub enum StructureStep {
         group_no: i32,
         /// Whether this is the `parent_entry_id` index rather than `item_id`.
         parent: bool,
+        /// Whether to build it `CONCURRENTLY`, outside a transaction. See
+        /// [`StructureStep::concurrent`].
+        concurrently: bool,
     },
     /// Drop one logical field and forget its mapping.
     DropColumn {
@@ -497,6 +503,7 @@ impl StructureStep {
                 group_no,
                 column_no,
                 unique,
+                concurrently,
                 ..
             } => {
                 let table = physical_table(*table_no, *group_no);
@@ -505,13 +512,14 @@ impl StructureStep {
                     if *unique { "ux" } else { "ix" }
                 );
                 let qualifier = if *unique { "unique " } else { "" };
+                let how = if *concurrently { "concurrently " } else { "" };
                 let predicate = if *unique && group_no.is_none() {
                     " where deleted_at is null"
                 } else {
                     ""
                 };
                 Some(format!(
-                    "create {qualifier}index concurrently {} on {table} ({}){predicate}",
+                    "create {qualifier}index {how}{} on {table} ({}){predicate}",
                     index_name,
                     column_name(*column_no)
                 ))
@@ -520,10 +528,12 @@ impl StructureStep {
                 table_no,
                 group_no,
                 parent,
+                concurrently,
             } => {
                 let suffix = if *parent { "parent" } else { "item" };
+                let how = if *concurrently { "concurrently " } else { "" };
                 Some(format!(
-                    "create index concurrently lt_{table_no}_g_{group_no}_{suffix}_ix on {} ({})",
+                    "create index {how}lt_{table_no}_g_{group_no}_{suffix}_ix on {} ({})",
                     group_table(*table_no, *group_no),
                     if *parent {
                         "parent_entry_id"
@@ -553,9 +563,29 @@ impl StructureStep {
         }
     }
 
-    /// Whether the step must run outside a transaction for PostgreSQL's concurrent-index rule.
+    /// Whether the step builds an index `CONCURRENTLY`, so must run outside a transaction.
+    ///
+    /// A concurrent build waits for every older transaction in the whole database, other
+    /// schemas included, so it is kept for tables that may already hold rows. An index on a
+    /// table made by the same plan is built plainly, in its own short transaction: the new table
+    /// is empty and only its own lock is waited for.
     #[must_use]
     pub fn concurrent(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateIndex {
+                concurrently: true,
+                ..
+            } | Self::CreateGroupIndex {
+                concurrently: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether the step only adds an index, so the list can store items without it.
+    #[must_use]
+    pub fn index(&self) -> bool {
         matches!(
             self,
             Self::CreateIndex { .. } | Self::CreateGroupIndex { .. }
@@ -577,6 +607,7 @@ impl StructureStep {
                 table_no,
                 group_no,
                 parent,
+                ..
             } => Some(format!(
                 "lt_{table_no}_g_{group_no}_{}_ix",
                 if *parent { "parent" } else { "item" }
@@ -1726,6 +1757,15 @@ mod tests {
             column: hostile.id,
             column_no: 4,
             unique: true,
+            concurrently: true,
+        }
+        .sql()
+        .expect("index has DDL");
+        let fresh_index_ddl = StructureStep::CreateGroupIndex {
+            table_no: 17,
+            group_no: 3,
+            parent: true,
+            concurrently: false,
         }
         .sql()
         .expect("index has DDL");
@@ -1738,6 +1778,10 @@ mod tests {
             index_ddl,
             "create unique index concurrently lt_17_c_4_ux on lt_17 (c_4) \
              where deleted_at is null"
+        );
+        assert_eq!(
+            fresh_index_ddl,
+            "create index lt_17_g_3_parent_ix on lt_17_g_3 (parent_entry_id)"
         );
     }
 
@@ -2145,6 +2189,7 @@ mod tests {
             column: column_id,
             column_no: 1,
             unique: false,
+            concurrently: true,
         };
 
         assert_eq!(
@@ -2206,6 +2251,7 @@ mod tests {
             column: column_id,
             column_no: 1,
             unique: true,
+            concurrently: true,
         };
 
         for attempt in 1..=2 {

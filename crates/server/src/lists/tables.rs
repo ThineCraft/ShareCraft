@@ -56,6 +56,8 @@ struct PlannedGroups {
     indexes: Vec<StructureStep>,
     maps: HashMap<Uuid, GroupMap>,
     desired: HashSet<Uuid>,
+    /// Group tables this plan creates, whose indexes need not be built concurrently.
+    created: HashSet<i32>,
     next_group: i32,
 }
 
@@ -66,7 +68,17 @@ impl PlannedGroups {
             indexes: Vec::new(),
             maps: HashMap::new(),
             desired: HashSet::new(),
+            created: HashSet::new(),
             next_group,
+        }
+    }
+
+    /// Whether an index on the item table (`None`) or a group table may hold rows already, so
+    /// must be built concurrently. A table this plan creates is empty until the list is storable.
+    fn concurrently(&self, map: &ListMap, group_no: Option<i32>) -> bool {
+        match group_no {
+            None => map.item_exists,
+            Some(group_no) => !self.created.contains(&group_no),
         }
     }
 
@@ -97,7 +109,8 @@ impl PlannedGroups {
                 item_indexed: false,
                 parent_indexed: false,
             };
-            if group.repeating {
+            if let Some(group_no) = group_no {
+                self.created.insert(group_no);
                 self.steps
                     .push(StructureStep::add_group(map.table_no, new_map.clone()));
             } else {
@@ -107,11 +120,13 @@ impl PlannedGroups {
             new_map
         };
         if let Some(group_no) = group_map.group_no {
+            let concurrently = self.concurrently(map, Some(group_no));
             if !group_map.item_indexed {
                 self.indexes.push(StructureStep::CreateGroupIndex {
                     table_no: map.table_no,
                     group_no,
                     parent: false,
+                    concurrently,
                 });
             }
             if !group_map.parent_indexed {
@@ -119,6 +134,7 @@ impl PlannedGroups {
                     table_no: map.table_no,
                     group_no,
                     parent: true,
+                    concurrently,
                 });
             }
         }
@@ -165,6 +181,7 @@ fn index_step(
     group_no: Option<i32>,
     map: &ColumnMap,
     field: &ResolvedField,
+    concurrently: bool,
 ) -> Option<StructureStep> {
     let unique = field.uses.unique;
     let wanted = unique || field.uses.indexed;
@@ -174,15 +191,19 @@ fn index_step(
         column: map.column,
         column_no: map.column_no,
         unique,
+        concurrently,
     })
 }
 
 /// Plans the generated DDL and mapping changes needed to match a resolved content type.
 ///
-/// Every table, column and mapping step comes before any index step. An index is built
-/// concurrently and waits for older transactions anywhere in the database, so it may time out
-/// and leave the list pending; ordering the indexes last means such a timeout never holds back
-/// the tables and mapping rows that let the list store items.
+/// Every table, column and mapping step comes before any index step. An index on a table that
+/// may already hold rows is built concurrently, which waits for older transactions anywhere in
+/// the database, so it may time out and leave the list pending; ordering the indexes last means
+/// such a timeout never holds back the tables and mapping rows that let the list store items.
+/// An index on a table this plan creates is built plainly instead: the table is still empty, and
+/// a plain build waits only for that table's own lock, so creating a list or adding a repeating
+/// group never waits on other people's transactions.
 pub fn plan_structure(
     resolved: &ResolvedType,
     map: &ListMap,
@@ -256,12 +277,18 @@ pub fn plan_structure(
                 column.clone(),
                 shown,
             ));
-            if let Some(index) = index_step(map.table_no, group_no, &column, wanted.field) {
+            let concurrently = groups.concurrently(map, group_no);
+            if let Some(index) =
+                index_step(map.table_no, group_no, &column, wanted.field, concurrently)
+            {
                 indexes.push(index);
             }
         } else if let Some(existing) = existing {
             let group_no = group_number(wanted.group, &groups.maps);
-            if let Some(index) = index_step(map.table_no, group_no, existing, wanted.field) {
+            let concurrently = groups.concurrently(map, group_no);
+            if let Some(index) =
+                index_step(map.table_no, group_no, existing, wanted.field, concurrently)
+            {
                 indexes.push(index);
             }
         }
@@ -380,7 +407,7 @@ async fn current_plan(
 /// can store items. Only index steps may still be outstanding.
 pub async fn storable(state: &AppState, list: Uuid) -> Result<bool, ListError> {
     let (_, steps) = current_plan(state, list).await?;
-    Ok(steps.iter().all(StructureStep::concurrent))
+    Ok(steps.iter().all(StructureStep::index))
 }
 
 /// How many times a new list's structure is tried before its creation is reported unavailable.
@@ -623,16 +650,20 @@ mod tests {
 
         let first_index = steps
             .iter()
-            .position(StructureStep::concurrent)
+            .position(StructureStep::index)
             .expect("plan has index steps");
         assert_eq!(
-            steps.iter().filter(|step| step.concurrent()).count(),
+            steps.iter().filter(|step| step.index()).count(),
             4,
             "two field indexes and two relationship indexes"
         );
         assert!(
-            steps[first_index..].iter().all(StructureStep::concurrent),
+            steps[first_index..].iter().all(StructureStep::index),
             "a table, column or mapping step follows an index step: {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(StructureStep::concurrent),
+            "a new list's tables are empty, so none of its indexes waits on other transactions"
         );
         assert_eq!(
             steps[..first_index]
@@ -640,6 +671,75 @@ mod tests {
                 .filter(|step| matches!(step, StructureStep::AddColumn { .. }))
                 .count(),
             4
+        );
+    }
+
+    #[test]
+    fn indexes_on_existing_tables_are_concurrent_and_on_new_tables_plain() {
+        let mut map = empty_map();
+        map.item_exists = true;
+        map.next_group = 2;
+        map.groups.insert(
+            id(20),
+            GroupMap {
+                group: id(20),
+                parent_group: None,
+                repeating: true,
+                group_no: Some(1),
+                item_indexed: true,
+                parent_indexed: false,
+            },
+        );
+        let mut indexed = text(11);
+        indexed.uses.indexed = true;
+        let mut new_indexed = text(13);
+        new_indexed.uses.indexed = true;
+        let existing = group(20, true, vec![text(12)], Vec::new());
+        let added = group(30, true, vec![new_indexed], Vec::new());
+
+        let steps = plan_structure(&resolved(vec![indexed], vec![existing, added]), &map)
+            .expect("valid plan");
+
+        let concurrently = |wanted: &StructureStep| {
+            steps
+                .iter()
+                .find(|step| {
+                    let mut step = (*step).clone();
+                    if let StructureStep::CreateIndex { concurrently, .. }
+                    | StructureStep::CreateGroupIndex { concurrently, .. } = &mut step
+                    {
+                        *concurrently = false;
+                    }
+                    step == *wanted
+                })
+                .unwrap_or_else(|| panic!("{wanted:?} is planned: {steps:?}"))
+                .concurrent()
+        };
+        let field_index =
+            |column: u128, group_no: Option<i32>, column_no: i32| StructureStep::CreateIndex {
+                table_no: 17,
+                group_no,
+                column: id(column),
+                column_no,
+                unique: false,
+                concurrently: false,
+            };
+        let group_index = |group_no: i32, parent: bool| StructureStep::CreateGroupIndex {
+            table_no: 17,
+            group_no,
+            parent,
+            concurrently: false,
+        };
+        assert!(
+            concurrently(&field_index(11, None, 1)),
+            "existing item table"
+        );
+        assert!(concurrently(&group_index(1, true)), "existing group table");
+        assert!(!concurrently(&group_index(2, false)), "new group table");
+        assert!(!concurrently(&group_index(2, true)), "new group table");
+        assert!(
+            !concurrently(&field_index(13, Some(2), 3)),
+            "new group table"
         );
     }
 

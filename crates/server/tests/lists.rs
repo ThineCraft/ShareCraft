@@ -639,9 +639,11 @@ async fn deleted_list_goes_to_site_bin_and_purge_drops_tables() {
     assert!(!maps_exist);
 }
 
-/// A concurrent index build waits for every older snapshot in the database, past its two-second
-/// lock timeout here. The list is still answered as created only with its tables and mapping
-/// rows in place; only its indexes stay pending, and the pending sweep finishes them.
+/// A concurrent index build waits for every older snapshot in the database. A new list's tables
+/// are empty, so its indexes are built plainly and its creation does not wait on an open
+/// snapshot. An index added later to its existing table is built concurrently: it waits past its
+/// two-second lock timeout here, the list keeps its tables and mapping rows, only the index
+/// stays pending, and the pending sweep finishes it.
 #[tokio::test]
 async fn created_list_has_tables_and_maps_while_its_indexes_wait() {
     let _alone = DATABASE_WIDE.write().await;
@@ -652,6 +654,8 @@ async fn created_list_has_tables_and_maps_while_its_indexes_wait() {
     new_column(&server, &root, None, title, "Title").await;
     let step = Uuid::new_v4();
     new_column(&server, &root, None, step, "Step").await;
+    let code = Uuid::new_v4();
+    new_column(&server, &root, None, code, "Code").await;
     let content_type = Uuid::new_v4();
     let group = Uuid::new_v4();
     let mut indexed_title = field(title);
@@ -710,16 +714,47 @@ async fn created_list_has_tables_and_maps_while_its_indexes_wait() {
             .fetch_one(server.records_db().test_pool())
             .await
             .unwrap();
-    let pending: bool = sqlx::query_scalar("select structure_pending from lists where id = $1")
-        .bind(list)
-        .fetch_one(server.records_db().test_pool())
-        .await
-        .unwrap();
     assert_eq!(mapped_columns, 2);
     assert!(tables_exist);
     assert!(
-        pending,
-        "the index builds should have waited on the open snapshot"
+        !structure_pending(&server, list).await,
+        "a new list's indexes should not wait on the open snapshot"
+    );
+    assert_eq!(body["structure_pending"], false, "{body}");
+
+    let mut indexed_code = field(code);
+    indexed_code["indexed"] = json!(true);
+    let (status, changed) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{content_type}"),
+        Some(json!({
+            "version": 1,
+            "fields": [indexed_title, indexed_code],
+            "groups": [{
+                "id": group,
+                "name": "Steps",
+                "repeating": true,
+                "fields": [field(step)],
+                "groups": [],
+            }],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let code_mapped: bool = sqlx::query_scalar(
+        "select exists (select 1 from list_column_map where list_id = $1 and column_id = $2)",
+    )
+    .bind(list)
+    .bind(code)
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap();
+    assert!(code_mapped, "the new field's column waits for no index");
+    assert!(
+        structure_pending(&server, list).await,
+        "the index on the existing table should have waited on the open snapshot"
     );
 
     sqlx::query("rollback").execute(&mut *held).await.unwrap();
@@ -748,6 +783,7 @@ async fn created_list_has_tables_and_maps_while_its_indexes_wait() {
     .unwrap();
     let title_index = format!("{table}_c_1_ix");
     assert!(indexes.contains(&title_index), "{indexes:?}");
+    assert!(indexes.contains(&format!("{table}_c_3_ix")), "{indexes:?}");
     assert!(
         indexes.contains(&format!("{group_table}_item_ix")),
         "{indexes:?}"
