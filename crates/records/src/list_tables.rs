@@ -391,6 +391,11 @@ pub enum Applied {
     Done,
     /// A DDL lock could not be taken within two seconds; a later run must resume.
     Pending,
+    /// A newer structure request arrived while these steps were being applied.
+    Changed {
+        /// The generation the same lock holder must plan next.
+        generation: i64,
+    },
 }
 
 fn number_after(value: &str, prefix: &str) -> Result<i32, DbError> {
@@ -559,9 +564,10 @@ impl Db {
 
     /// Runs one list structure operation while holding its session advisory lock.
     ///
-    /// Returns `None` after marking the list pending when another structure operation already
-    /// holds the lock. The dedicated connection is closed if the future is cancelled, which also
-    /// releases PostgreSQL's session lock.
+    /// Every call first advances the list's structure generation. Returns `None` after marking
+    /// the list pending when another structure operation already holds the lock. The dedicated
+    /// connection is closed if the future is cancelled, which also releases PostgreSQL's session
+    /// lock.
     pub async fn with_list_structure_lock<T, F, Fut>(
         &self,
         list: Uuid,
@@ -569,10 +575,17 @@ impl Db {
         run: F,
     ) -> Result<Option<T>, DbError>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(i64) -> Fut,
         Fut: Future<Output = T>,
     {
         let mut connection = self.pool().acquire().await?.detach();
+        let generation: i64 = sqlx::query_scalar(
+            "update lists set structure_generation = structure_generation + 1 where id = $1 \
+             returning structure_generation",
+        )
+        .bind(list)
+        .fetch_one(&mut connection)
+        .await?;
         let acquired: bool = sqlx::query_scalar("select pg_try_advisory_lock($1, $2)")
             .bind(LIST_STRUCTURE_LOCK_NAMESPACE)
             .bind(table_no)
@@ -586,7 +599,7 @@ impl Db {
             return Ok(None);
         }
 
-        let result = run().await;
+        let result = run(generation).await;
         let unlocked: bool = sqlx::query_scalar("select pg_advisory_unlock($1, $2)")
             .bind(LIST_STRUCTURE_LOCK_NAMESPACE)
             .bind(table_no)
@@ -600,10 +613,14 @@ impl Db {
         Ok(Some(result))
     }
 
-    /// Applies structure steps in order, leaving the list pending after a two-second lock timeout.
+    /// Applies one generation's structure steps in order.
+    ///
+    /// A two-second lock timeout leaves the list pending. A newer generation also leaves it
+    /// pending and is returned so the same advisory-lock holder can plan another pass.
     pub async fn apply_steps(
         &self,
         list: Uuid,
+        generation: i64,
         steps: &[StructureStep],
     ) -> Result<Applied, DbError> {
         sqlx::query("update lists set structure_pending = true where id = $1")
@@ -642,11 +659,20 @@ impl Db {
                 Err(error) => return Err(DbError::from(error)),
             }
         }
-        sqlx::query("update lists set structure_pending = false where id = $1")
-            .bind(list)
-            .execute(self.pool())
-            .await?;
-        Ok(Applied::Done)
+        let next_generation = sqlx::query_scalar(
+            "with cleared as ( \
+                 update lists set structure_pending = false \
+                 where id = $1 and structure_generation = $2 \
+                 returning structure_generation \
+             ) \
+             select structure_generation from lists \
+             where id = $1 and not exists (select 1 from cleared)",
+        )
+        .bind(list)
+        .bind(generation)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(next_generation.map_or(Applied::Done, |generation| Applied::Changed { generation }))
     }
 
     async fn apply_concurrent_step(&self, step: &StructureStep) -> Result<(), sqlx::Error> {
@@ -660,12 +686,24 @@ impl Db {
         if let Some(index_name) = step.index_name() {
             drop_invalid_index(&mut connection, &index_name).await?;
         }
-        if let Some(sql) = step.sql() {
+        let result = if let Some(sql) = step.sql() {
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .execute(&mut connection)
-                .await?;
+                .await
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let duplicate_unique = matches!(
+            &result,
+            Err(sqlx::Error::Database(error))
+                if error.code().as_deref() == Some(UNIQUE_VIOLATION)
+                    && step.duplicate_unique_column().is_some()
+        );
+        if duplicate_unique && let Some(index_name) = step.index_name() {
+            drop_invalid_index(&mut connection, &index_name).await?;
         }
-        Ok(())
+        result
     }
 
     async fn apply_transactional_step(
@@ -917,17 +955,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_concurrent_structure_run_is_pending_and_first_completes() {
+    async fn request_during_structure_run_advances_generation_and_is_picked_up() {
         let test = TestDb::create().await;
         let (list, table_no) = list(&test).await;
         let (started_tx, started_rx) = oneshot::channel();
         let (finish_tx, finish_rx) = oneshot::channel();
         let first_db = test.db.clone();
         let first = tokio::spawn(async move {
+            let pass_db = first_db.clone();
             first_db
-                .with_list_structure_lock(list, table_no, || async move {
+                .with_list_structure_lock(list, table_no, move |generation| async move {
+                    assert_eq!(generation, 1);
                     started_tx.send(()).expect("announce first run");
                     finish_rx.await.expect("finish first run");
+                    assert_eq!(
+                        pass_db
+                            .apply_steps(list, generation, &[])
+                            .await
+                            .expect("finish stale generation"),
+                        Applied::Changed { generation: 2 }
+                    );
+                    assert_eq!(
+                        pass_db
+                            .apply_steps(list, 2, &[])
+                            .await
+                            .expect("pick up newer generation"),
+                        Applied::Done
+                    );
                     true
                 })
                 .await
@@ -937,7 +991,7 @@ mod tests {
 
         let second = test
             .db
-            .with_list_structure_lock(list, table_no, || async { false })
+            .with_list_structure_lock(list, table_no, |_| async { false })
             .await
             .expect("second structure run");
 
@@ -951,6 +1005,14 @@ mod tests {
         );
         finish_tx.send(()).expect("release first run");
         assert_eq!(first.await.expect("join first run"), Some(true));
+        assert!(
+            !test
+                .db
+                .list_map(list)
+                .await
+                .expect("finished map")
+                .structure_pending
+        );
     }
 
     #[tokio::test]
@@ -959,7 +1021,7 @@ mod tests {
         let (list, table_no) = list(&test).await;
         assert_eq!(
             test.db
-                .apply_steps(list, &[StructureStep::create_item_table(table_no)])
+                .apply_steps(list, 0, &[StructureStep::create_item_table(table_no)])
                 .await
                 .expect("create item table"),
             Applied::Done
@@ -993,7 +1055,7 @@ mod tests {
         assert_eq!(
             tokio::time::timeout(
                 Duration::from_millis(2_500),
-                test.db.apply_steps(list, std::slice::from_ref(&step)),
+                test.db.apply_steps(list, 0, std::slice::from_ref(&step)),
             )
             .await
             .expect("lock timeout completes promptly")
@@ -1011,7 +1073,7 @@ mod tests {
         held.execute("rollback").await.expect("release table lock");
         assert_eq!(
             test.db
-                .apply_steps(list, &[step])
+                .apply_steps(list, 0, &[step])
                 .await
                 .expect("retry add column"),
             Applied::Done
@@ -1047,7 +1109,7 @@ mod tests {
         ];
         assert_eq!(
             test.db
-                .apply_steps(list, &setup)
+                .apply_steps(list, 0, &setup)
                 .await
                 .expect("create indexed column"),
             Applied::Done
@@ -1076,7 +1138,7 @@ mod tests {
         assert_eq!(
             tokio::time::timeout(
                 Duration::from_millis(2_500),
-                test.db.apply_steps(list, std::slice::from_ref(&step)),
+                test.db.apply_steps(list, 0, std::slice::from_ref(&step)),
             )
             .await
             .expect("concurrent index lock timeout completes promptly")
@@ -1086,7 +1148,7 @@ mod tests {
         held.execute("rollback").await.expect("release table lock");
         assert_eq!(
             test.db
-                .apply_steps(list, &[step])
+                .apply_steps(list, 0, &[step])
                 .await
                 .expect("retry index"),
             Applied::Done
@@ -1113,7 +1175,7 @@ mod tests {
             StructureStep::add_column(table_no, None, column(column_id, 1, "text"), false),
         ];
         test.db
-            .apply_steps(list, &setup)
+            .apply_steps(list, 0, &setup)
             .await
             .expect("create unique column");
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1140,7 +1202,7 @@ mod tests {
         for attempt in 1..=2 {
             assert_eq!(
                 test.db
-                    .apply_steps(list, std::slice::from_ref(&step))
+                    .apply_steps(list, 0, std::slice::from_ref(&step))
                     .await
                     .expect("record duplicate unique index"),
                 Applied::Done,
@@ -1163,7 +1225,7 @@ mod tests {
             .fetch_one(test.db.test_pool())
             .await
             .expect("count fixed-name indexes");
-            assert_eq!(count, 1, "attempt {attempt}");
+            assert_eq!(count, 0, "attempt {attempt}");
         }
     }
 
@@ -1223,7 +1285,7 @@ mod tests {
         ];
         assert_eq!(
             test.db
-                .apply_steps(list, &steps)
+                .apply_steps(list, 0, &steps)
                 .await
                 .expect("apply structure"),
             Applied::Done

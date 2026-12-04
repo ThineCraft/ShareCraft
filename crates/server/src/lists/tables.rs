@@ -10,6 +10,41 @@ use uuid::Uuid;
 use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 use crate::AppState;
 
+const STRUCTURE_PASSES_PER_RUN: usize = 5;
+
+struct StructurePasses {
+    generation: i64,
+    remaining: usize,
+}
+
+impl StructurePasses {
+    fn new(generation: i64) -> Self {
+        Self {
+            generation,
+            remaining: STRUCTURE_PASSES_PER_RUN,
+        }
+    }
+
+    fn next_generation(&mut self) -> Option<i64> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        Some(self.generation)
+    }
+
+    fn applied(&mut self, applied: Applied) -> Option<bool> {
+        match applied {
+            Applied::Done => Some(true),
+            Applied::Pending => Some(false),
+            Applied::Changed { generation } => {
+                self.generation = generation;
+                None
+            }
+        }
+    }
+}
+
 struct DesiredField<'a> {
     field: &'a ResolvedField,
     group: Option<Uuid>,
@@ -241,62 +276,67 @@ pub fn plan_structure(
 
 /// Applies one list's resolved content type to its generated PostgreSQL tables.
 ///
-/// Returns `false` when a DDL lock could not be acquired within two seconds and the list was
-/// left pending for a later retry.
+/// Returns `false` when the list remains pending after a lock timeout, advisory-lock contention,
+/// or five generations arriving within the same run.
 pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListError> {
     let db = state.db();
     let list_row = db.list(list).await?.ok_or(ListError::Unavailable)?;
     let table_no = list_row.table_no;
     let result = db
-        .with_list_structure_lock(list, table_no, || async {
-            let types = db
-                .types(Some(list_row.site))
-                .await?
-                .into_iter()
-                .map(|row| (row.record.id, row.record))
-                .collect::<HashMap<_, _>>();
-            let columns = db
-                .columns(Some(list_row.site))
-                .await?
-                .into_iter()
-                .map(|row| (row.record.id, row.record))
-                .collect::<HashMap<_, _>>();
-            let resolved = super::resolve(list_row.content_type, &types, &columns)?;
-            let map = db.list_map(list).await?;
-            let steps = plan_structure(&resolved, &map)?;
-            let should_record = map.structure_pending || !steps.is_empty();
-            if db.apply_steps(list, &steps).await? == Applied::Pending {
-                return Ok(false);
+        .with_list_structure_lock(list, table_no, |generation| async move {
+            let mut passes = StructurePasses::new(generation);
+            while let Some(generation) = passes.next_generation() {
+                let list_row = db.list(list).await?.ok_or(ListError::Unavailable)?;
+                let types = db
+                    .types(Some(list_row.site))
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.record.id, row.record))
+                    .collect::<HashMap<_, _>>();
+                let columns = db
+                    .columns(Some(list_row.site))
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.record.id, row.record))
+                    .collect::<HashMap<_, _>>();
+                let resolved = super::resolve(list_row.content_type, &types, &columns)?;
+                let map = db.list_map(list).await?;
+                let steps = plan_structure(&resolved, &map)?;
+                let should_record = map.structure_pending || !steps.is_empty();
+                let applied = db.apply_steps(list, generation, &steps).await?;
+                if should_record && applied != Applied::Pending {
+                    let (columns_added, columns_dropped, tables_added, tables_dropped) = steps
+                        .iter()
+                        .map(StructureStep::counts)
+                        .fold((0, 0, 0, 0), |sum, counts| {
+                            (
+                                sum.0 + counts.0,
+                                sum.1 + counts.1,
+                                sum.2 + counts.2,
+                                sum.3 + counts.3,
+                            )
+                        });
+                    db.append_event(&NewEvent {
+                        kind: "list.structure.changed",
+                        actor: None,
+                        subject: None,
+                        document: None,
+                        node: Some(NodeId(list)),
+                        detail: json!({
+                            "list": list,
+                            "columns_added": columns_added,
+                            "columns_dropped": columns_dropped,
+                            "tables_added": tables_added,
+                            "tables_dropped": tables_dropped,
+                        }),
+                    })
+                    .await?;
+                }
+                if let Some(finished) = passes.applied(applied) {
+                    return Ok(finished);
+                }
             }
-            if should_record {
-                let (columns_added, columns_dropped, tables_added, tables_dropped) = steps
-                    .iter()
-                    .map(StructureStep::counts)
-                    .fold((0, 0, 0, 0), |sum, counts| {
-                        (
-                            sum.0 + counts.0,
-                            sum.1 + counts.1,
-                            sum.2 + counts.2,
-                            sum.3 + counts.3,
-                        )
-                    });
-                db.append_event(&NewEvent {
-                    kind: "list.structure.changed",
-                    actor: None,
-                    subject: None,
-                    document: None,
-                    node: Some(NodeId(list)),
-                    detail: json!({
-                        "list": list,
-                        "columns_added": columns_added,
-                        "columns_dropped": columns_dropped,
-                        "tables_added": tables_added,
-                        "tables_dropped": tables_dropped,
-                    }),
-                })
-                .await?;
-            }
-            Ok(true)
+            Ok(false)
         })
         .await?;
     result.unwrap_or(Ok(false))
@@ -344,11 +384,11 @@ pub async fn retry_pending(state: &AppState) -> usize {
 mod tests {
     use std::collections::HashMap;
 
-    use records::{ColumnMap, GroupMap, ListMap, StructureStep};
+    use records::{Applied, ColumnMap, GroupMap, ListMap, StructureStep};
     use revisions::{Author, ColumnKind, ColumnRecord, FieldUse, Level, Stamp};
     use uuid::Uuid;
 
-    use super::plan_structure;
+    use super::{StructurePasses, plan_structure};
     use crate::lists::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 
     fn id(value: u128) -> Uuid {
@@ -432,6 +472,32 @@ mod tests {
             columns: HashMap::new(),
             groups: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn request_during_run_is_picked_up_on_the_next_pass() {
+        let mut passes = StructurePasses::new(1);
+
+        assert_eq!(passes.next_generation(), Some(1));
+        assert_eq!(passes.applied(Applied::Changed { generation: 2 }), None);
+        assert_eq!(passes.next_generation(), Some(2));
+        assert_eq!(passes.applied(Applied::Done), Some(true));
+    }
+
+    #[test]
+    fn repeated_changes_stop_after_five_passes_and_stay_pending() {
+        let mut passes = StructurePasses::new(1);
+
+        for generation in 1..=5 {
+            assert_eq!(passes.next_generation(), Some(generation));
+            assert_eq!(
+                passes.applied(Applied::Changed {
+                    generation: generation + 1,
+                }),
+                None
+            );
+        }
+        assert_eq!(passes.next_generation(), None);
     }
 
     #[test]
