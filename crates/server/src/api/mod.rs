@@ -16,6 +16,7 @@ pub(crate) mod history;
 mod libraries;
 mod library_events;
 mod links;
+mod list_schema;
 mod looks;
 mod navigation;
 pub(crate) mod nodes;
@@ -127,6 +128,19 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/me", get(session::me))
         .route("/editors", get(crate::editors::list))
         .route("/sites", get(sites::list).post(sites::create))
+        .route(
+            "/columns",
+            get(list_schema::columns).post(list_schema::create_column),
+        )
+        .route("/columns/{id}", patch(list_schema::change_column))
+        .route(
+            "/types",
+            get(list_schema::types).post(list_schema::create_type),
+        )
+        .route(
+            "/types/{id}",
+            get(list_schema::show_type).put(list_schema::change_type),
+        )
         .route(
             "/sites/{id}",
             get(sites::show).patch(sites::change).delete(sites::remove),
@@ -811,6 +825,16 @@ pub(crate) enum ApiError {
     SetupCommandUsed,
     /// 409: a Microsoft 365 connection for this SharePoint host (carried) exists already.
     AlreadyConnected(String),
+    /// 422: a content type does not resolve to a valid structure.
+    InvalidStructure,
+    /// 422: a value is invalid for the named column.
+    InvalidListValue { column: Uuid, reason: String },
+    /// 409: an item changed after the caller read it; carries the current item.
+    ItemChanged(Box<serde_json::Value>),
+    /// 409: a content type changed after the caller read it.
+    TypeChanged,
+    /// 422: changing a column's kind is deferred to the conversion plan.
+    KindChange,
     /// 503: the database failed.
     Unavailable,
 }
@@ -1037,6 +1061,13 @@ impl ApiError {
             ApiError::AddressNotRegistered => (StatusCode::CONFLICT, "address_not_registered"),
             ApiError::SetupCommandUsed => (StatusCode::GONE, "setup_command_used"),
             ApiError::AlreadyConnected(_) => (StatusCode::CONFLICT, "tenant_exists"),
+            ApiError::InvalidStructure => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_structure"),
+            ApiError::InvalidListValue { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_value")
+            }
+            ApiError::ItemChanged(_) => (StatusCode::CONFLICT, "item_changed"),
+            ApiError::TypeChanged => (StatusCode::CONFLICT, "type_changed"),
+            ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }
@@ -1109,6 +1140,32 @@ impl From<AccessError> for ApiError {
             | AccessError::CommitOutcomeUnknown(_) => ApiError::unavailable(&e),
             // The tree is being repaired; a later attempt can succeed.
             AccessError::OutOfStep => ApiError::Unavailable,
+        }
+    }
+}
+
+impl From<crate::lists::ListError> for ApiError {
+    fn from(error: crate::lists::ListError) -> Self {
+        use crate::lists::ListError;
+
+        match error {
+            ListError::Access(error) => ApiError::from(error),
+            ListError::Structure(_) => ApiError::InvalidStructure,
+            ListError::InvalidValue { column, reason } => {
+                ApiError::InvalidListValue { column, reason }
+            }
+            ListError::ItemChanged(item) => ApiError::ItemChanged(Box::new(
+                serde_json::to_value(item).unwrap_or(serde_json::Value::Null),
+            )),
+            ListError::TypeChanged => ApiError::TypeChanged,
+            ListError::TooLarge => ApiError::TooLarge,
+            ListError::Unavailable => ApiError::Unavailable,
+            ListError::KindChange => ApiError::KindChange,
+            ListError::Git(error) => {
+                eprintln!("sharecraft-server: schema Git failure: {error}");
+                ApiError::Unavailable
+            }
+            ListError::Db(error) => ApiError::unavailable(&error),
         }
     }
 }
@@ -1268,6 +1325,15 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
         let body = match self {
+            ApiError::InvalidListValue { column, reason } => json!({
+                "error": code,
+                "column": column,
+                "reason": reason,
+            }),
+            ApiError::ItemChanged(item) => json!({
+                "error": code,
+                "item": item,
+            }),
             ApiError::InvalidSharePath(reason) => json!({
                 "error": code,
                 "reason": reason,
