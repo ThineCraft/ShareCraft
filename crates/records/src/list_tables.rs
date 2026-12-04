@@ -1,14 +1,18 @@
 //! Physical PostgreSQL tables generated for each list.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, future::Future};
 
 use revisions::ColumnKind;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::{Db, DbError};
 
 const LOCK_NOT_AVAILABLE: &str = "55P03";
+const QUERY_CANCELED: &str = "57014";
+const UNIQUE_VIOLATION: &str = "23505";
+const LIST_STRUCTURE_LOCK_NAMESPACE: i32 = 1_279_873_876;
+const PENDING_LIST_LIMIT: i64 = 10;
 
 /// The generated item-table name for a list's permanent table number.
 #[must_use]
@@ -150,6 +154,8 @@ pub enum StructureStep {
         table_no: i32,
         /// The containing repeating group's physical number, if any.
         group_no: Option<i32>,
+        /// The logical column identifier, used only for duplicate-value warnings.
+        column: Uuid,
         /// The generated field-column number.
         column_no: i32,
         /// Whether the index enforces uniqueness.
@@ -256,8 +262,13 @@ impl StructureStep {
                 group_no,
                 column_no,
                 unique,
+                ..
             } => {
                 let table = physical_table(*table_no, *group_no);
+                let index_name = format!(
+                    "lt_{table_no}_c_{column_no}_{}",
+                    if *unique { "ux" } else { "ix" }
+                );
                 let qualifier = if *unique { "unique " } else { "" };
                 let predicate = if *unique && group_no.is_none() {
                     " where deleted_at is null"
@@ -265,7 +276,8 @@ impl StructureStep {
                     ""
                 };
                 Some(format!(
-                    "create {qualifier}index concurrently on {table} ({}){predicate}",
+                    "create {qualifier}index concurrently {} on {table} ({}){predicate}",
+                    index_name,
                     column_name(*column_no)
                 ))
             }
@@ -273,15 +285,18 @@ impl StructureStep {
                 table_no,
                 group_no,
                 parent,
-            } => Some(format!(
-                "create index concurrently on {} ({})",
-                group_table(*table_no, *group_no),
-                if *parent {
-                    "parent_entry_id"
-                } else {
-                    "item_id"
-                }
-            )),
+            } => {
+                let suffix = if *parent { "parent" } else { "item" };
+                Some(format!(
+                    "create index concurrently lt_{table_no}_g_{group_no}_{suffix}_ix on {} ({})",
+                    group_table(*table_no, *group_no),
+                    if *parent {
+                        "parent_entry_id"
+                    } else {
+                        "item_id"
+                    }
+                ))
+            }
             Self::DropColumn {
                 table_no,
                 group_no,
@@ -310,6 +325,40 @@ impl StructureStep {
             self,
             Self::CreateIndex { .. } | Self::CreateGroupIndex { .. }
         )
+    }
+
+    fn index_name(&self) -> Option<String> {
+        match self {
+            Self::CreateIndex {
+                table_no,
+                column_no,
+                unique,
+                ..
+            } => Some(format!(
+                "lt_{table_no}_c_{column_no}_{}",
+                if *unique { "ux" } else { "ix" }
+            )),
+            Self::CreateGroupIndex {
+                table_no,
+                group_no,
+                parent,
+            } => Some(format!(
+                "lt_{table_no}_g_{group_no}_{}_ix",
+                if *parent { "parent" } else { "item" }
+            )),
+            _ => None,
+        }
+    }
+
+    fn duplicate_unique_column(&self) -> Option<Uuid> {
+        match self {
+            Self::CreateIndex {
+                column,
+                unique: true,
+                ..
+            } => Some(*column),
+            _ => None,
+        }
     }
 
     /// The logical columns and physical tables added and dropped by this step.
@@ -499,12 +548,56 @@ impl Db {
         .map_err(DbError::from)
     }
 
-    /// Returns lists whose last physical-structure run stopped before completion.
+    /// Returns up to ten lists whose last physical-structure run stopped before completion.
     pub async fn pending_list_structures(&self) -> Result<Vec<Uuid>, DbError> {
-        sqlx::query_scalar("select id from lists where structure_pending order by id")
+        sqlx::query_scalar("select id from lists where structure_pending order by id limit $1")
+            .bind(PENDING_LIST_LIMIT)
             .fetch_all(self.pool())
             .await
             .map_err(DbError::from)
+    }
+
+    /// Runs one list structure operation while holding its session advisory lock.
+    ///
+    /// Returns `None` after marking the list pending when another structure operation already
+    /// holds the lock. The dedicated connection is closed if the future is cancelled, which also
+    /// releases PostgreSQL's session lock.
+    pub async fn with_list_structure_lock<T, F, Fut>(
+        &self,
+        list: Uuid,
+        table_no: i32,
+        run: F,
+    ) -> Result<Option<T>, DbError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let mut connection = self.pool().acquire().await?.detach();
+        let acquired: bool = sqlx::query_scalar("select pg_try_advisory_lock($1, $2)")
+            .bind(LIST_STRUCTURE_LOCK_NAMESPACE)
+            .bind(table_no)
+            .fetch_one(&mut connection)
+            .await?;
+        if !acquired {
+            sqlx::query("update lists set structure_pending = true where id = $1")
+                .bind(list)
+                .execute(&mut connection)
+                .await?;
+            return Ok(None);
+        }
+
+        let result = run().await;
+        let unlocked: bool = sqlx::query_scalar("select pg_advisory_unlock($1, $2)")
+            .bind(LIST_STRUCTURE_LOCK_NAMESPACE)
+            .bind(table_no)
+            .fetch_one(&mut connection)
+            .await?;
+        if !unlocked {
+            return Err(DbError::new(format!(
+                "list structure lock was not held for table {table_no}"
+            )));
+        }
+        Ok(Some(result))
     }
 
     /// Applies structure steps in order, leaving the list pending after a two-second lock timeout.
@@ -519,13 +612,7 @@ impl Db {
             .await?;
         for step in steps {
             let result = if step.concurrent() {
-                match step.sql() {
-                    Some(sql) => sqlx::query(sqlx::AssertSqlSafe(sql))
-                        .execute(self.pool())
-                        .await
-                        .map(drop),
-                    None => Ok(()),
-                }
+                self.apply_concurrent_step(step).await
             } else {
                 self.apply_transactional_step(list, step).await
             };
@@ -536,6 +623,22 @@ impl Db {
                 {
                     return Ok(Applied::Pending);
                 }
+                Err(sqlx::Error::Database(error))
+                    if error.code().as_deref() == Some(QUERY_CANCELED) =>
+                {
+                    return Ok(Applied::Pending);
+                }
+                Err(sqlx::Error::Database(error))
+                    if error.code().as_deref() == Some(UNIQUE_VIOLATION)
+                        && step.duplicate_unique_column().is_some() =>
+                {
+                    if let Some(column) = step.duplicate_unique_column() {
+                        eprintln!(
+                            "sharecraft-records: warning: unique index for list {list} column \
+                             {column} was not created because existing values are duplicates"
+                        );
+                    }
+                }
                 Err(error) => return Err(DbError::from(error)),
             }
         }
@@ -544,6 +647,25 @@ impl Db {
             .execute(self.pool())
             .await?;
         Ok(Applied::Done)
+    }
+
+    async fn apply_concurrent_step(&self, step: &StructureStep) -> Result<(), sqlx::Error> {
+        let mut connection = self.pool().acquire().await?.detach();
+        sqlx::query("set lock_timeout = '2s'")
+            .execute(&mut connection)
+            .await?;
+        sqlx::query("set statement_timeout = '5min'")
+            .execute(&mut connection)
+            .await?;
+        if let Some(index_name) = step.index_name() {
+            drop_invalid_index(&mut connection, &index_name).await?;
+        }
+        if let Some(sql) = step.sql() {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut connection)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn apply_transactional_step(
@@ -565,6 +687,32 @@ impl Db {
         apply_map(&mut transaction, list, step).await?;
         transaction.commit().await
     }
+}
+
+async fn drop_invalid_index(
+    connection: &mut PgConnection,
+    index_name: &str,
+) -> Result<(), sqlx::Error> {
+    let invalid: bool = sqlx::query_scalar(
+        "select exists ( \
+             select 1 from pg_class index_class \
+             join pg_namespace namespace on namespace.oid = index_class.relnamespace \
+             join pg_index index_row on index_row.indexrelid = index_class.oid \
+             where namespace.nspname = current_schema() and index_class.relname = $1 \
+                 and not index_row.indisvalid \
+         )",
+    )
+    .bind(index_name)
+    .fetch_one(&mut *connection)
+    .await?;
+    if invalid {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "drop index concurrently if exists {index_name}"
+        )))
+        .execute(connection)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn apply_map(
@@ -655,6 +803,7 @@ mod tests {
 
     use revisions::{Author, ColumnKind, ColumnRecord, Level, Stamp};
     use sqlx::Executor;
+    use tokio::sync::oneshot;
     use uuid::Uuid;
 
     use crate::test_support::TestDb;
@@ -665,9 +814,9 @@ mod tests {
         let list = Uuid::new_v4();
         let type_id = Uuid::new_v4();
         sqlx::query(
-            "insert into nodes (id, kind, site_id, name, created_at) \
-             values ($1, 'site', $1, 'Site', now()), \
-                    ($2, 'list', $1, 'List', now())",
+            "insert into nodes (id, kind, site_id, parent_id, name, created_at) \
+             values ($1, 'site', $1, null, 'Site', now()), \
+                    ($2, 'list', $1, $1, 'List', now())",
         )
         .bind(site)
         .bind(list)
@@ -746,11 +895,62 @@ mod tests {
         let (data_type, shown) = pg_type(&hostile.kind);
         let step = StructureStep::add_column(17, None, column(hostile.id, 4, data_type), shown);
         let ddl = step.sql().expect("add column has DDL");
+        let index_ddl = StructureStep::CreateIndex {
+            table_no: 17,
+            group_no: None,
+            column: hostile.id,
+            column_no: 4,
+            unique: true,
+        }
+        .sql()
+        .expect("index has DDL");
 
         assert_eq!(item_table(17), "lt_17");
         assert_eq!(group_table(17, 3), "lt_17_g_3");
         assert!(!ddl.contains(&hostile.name));
         assert_eq!(ddl, "alter table lt_17 add column c_4 text");
+        assert_eq!(
+            index_ddl,
+            "create unique index concurrently lt_17_c_4_ux on lt_17 (c_4) \
+             where deleted_at is null"
+        );
+    }
+
+    #[tokio::test]
+    async fn second_concurrent_structure_run_is_pending_and_first_completes() {
+        let test = TestDb::create().await;
+        let (list, table_no) = list(&test).await;
+        let (started_tx, started_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let first_db = test.db.clone();
+        let first = tokio::spawn(async move {
+            first_db
+                .with_list_structure_lock(list, table_no, || async move {
+                    started_tx.send(()).expect("announce first run");
+                    finish_rx.await.expect("finish first run");
+                    true
+                })
+                .await
+                .expect("first structure run")
+        });
+        started_rx.await.expect("first run acquired lock");
+
+        let second = test
+            .db
+            .with_list_structure_lock(list, table_no, || async { false })
+            .await
+            .expect("second structure run");
+
+        assert_eq!(second, None);
+        assert!(
+            test.db
+                .list_map(list)
+                .await
+                .expect("pending map")
+                .structure_pending
+        );
+        finish_tx.send(()).expect("release first run");
+        assert_eq!(first.await.expect("join first run"), Some(true));
     }
 
     #[tokio::test]
@@ -824,6 +1024,168 @@ mod tests {
                 .expect("finished map")
                 .structure_pending
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_index_lock_timeout_leaves_list_pending() {
+        let test = TestDb::create().await;
+        let (list, table_no) = list(&test).await;
+        let column_id = Uuid::new_v4();
+        definition(
+            &test,
+            column_id,
+            "Title",
+            &ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        )
+        .await;
+        let setup = [
+            StructureStep::create_item_table(table_no),
+            StructureStep::add_column(table_no, None, column(column_id, 1, "text"), false),
+        ];
+        assert_eq!(
+            test.db
+                .apply_steps(list, &setup)
+                .await
+                .expect("create indexed column"),
+            Applied::Done
+        );
+        let mut held = test
+            .db
+            .test_pool()
+            .acquire()
+            .await
+            .expect("held connection");
+        held.execute("begin").await.expect("begin held transaction");
+        held.execute(sqlx::AssertSqlSafe(format!(
+            "lock table {} in access exclusive mode",
+            item_table(table_no)
+        )))
+        .await
+        .expect("hold exclusive table lock");
+        let step = StructureStep::CreateIndex {
+            table_no,
+            group_no: None,
+            column: column_id,
+            column_no: 1,
+            unique: false,
+        };
+
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_millis(2_500),
+                test.db.apply_steps(list, std::slice::from_ref(&step)),
+            )
+            .await
+            .expect("concurrent index lock timeout completes promptly")
+            .expect("concurrent index lock timeout becomes pending"),
+            Applied::Pending
+        );
+        held.execute("rollback").await.expect("release table lock");
+        assert_eq!(
+            test.db
+                .apply_steps(list, &[step])
+                .await
+                .expect("retry index"),
+            Applied::Done
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_unique_index_failure_does_not_stay_pending_or_multiply_indexes() {
+        let test = TestDb::create().await;
+        let (list, table_no) = list(&test).await;
+        let column_id = Uuid::new_v4();
+        definition(
+            &test,
+            column_id,
+            "Title",
+            &ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        )
+        .await;
+        let setup = [
+            StructureStep::create_item_table(table_no),
+            StructureStep::add_column(table_no, None, column(column_id, 1, "text"), false),
+        ];
+        test.db
+            .apply_steps(list, &setup)
+            .await
+            .expect("create unique column");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into {} \
+                 (id, version, type_version, created_at, created_by, modified_at, modified_by, c_1) \
+             values ($1, 'one', 1, now(), $3, now(), $3, 'duplicate'), \
+                    ($2, 'two', 1, now(), $3, now(), $3, 'duplicate')",
+            item_table(table_no)
+        )))
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert duplicate values");
+        let step = StructureStep::CreateIndex {
+            table_no,
+            group_no: None,
+            column: column_id,
+            column_no: 1,
+            unique: true,
+        };
+
+        for attempt in 1..=2 {
+            assert_eq!(
+                test.db
+                    .apply_steps(list, std::slice::from_ref(&step))
+                    .await
+                    .expect("record duplicate unique index"),
+                Applied::Done,
+                "attempt {attempt}"
+            );
+            assert!(
+                !test
+                    .db
+                    .list_map(list)
+                    .await
+                    .expect("usable list map")
+                    .structure_pending
+            );
+            let count: i64 = sqlx::query_scalar(
+                "select count(*) from pg_class class \
+                 join pg_namespace namespace on namespace.oid = class.relnamespace \
+                 where namespace.nspname = current_schema() and class.relname = $1",
+            )
+            .bind(format!("lt_{table_no}_c_1_ux"))
+            .fetch_one(test.db.test_pool())
+            .await
+            .expect("count fixed-name indexes");
+            assert_eq!(count, 1, "attempt {attempt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_structure_batch_is_capped_at_ten_lists() {
+        let test = TestDb::create().await;
+        for _ in 0..11 {
+            let (list, _) = list(&test).await;
+            sqlx::query("update lists set structure_pending = true where id = $1")
+                .bind(list)
+                .execute(test.db.test_pool())
+                .await
+                .expect("mark list pending");
+        }
+
+        let pending = test
+            .db
+            .pending_list_structures()
+            .await
+            .expect("read pending batch");
+
+        assert_eq!(pending.len(), 10);
     }
 
     #[tokio::test]

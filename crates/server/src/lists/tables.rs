@@ -32,10 +32,18 @@ impl PlannedGroups {
         }
     }
 
-    fn visit(&mut self, group: &ResolvedGroup, parent: Option<Uuid>, map: &ListMap) {
+    fn visit(
+        &mut self,
+        group: &ResolvedGroup,
+        parent: Option<Uuid>,
+        map: &ListMap,
+    ) -> Result<(), ListError> {
         self.desired.insert(group.id);
         let physical_parent = parent;
         let group_map = if let Some(existing) = map.groups.get(&group.id) {
+            if existing.repeating != group.repeating {
+                return Err(ListError::KindChange);
+            }
             existing.clone()
         } else {
             let group_no = group.repeating.then(|| {
@@ -83,8 +91,9 @@ impl PlannedGroups {
         };
         self.maps.insert(group.id, group_map);
         for child in &group.groups {
-            self.visit(child, child_parent, map);
+            self.visit(child, child_parent, map)?;
         }
+        Ok(())
     }
 }
 
@@ -124,14 +133,17 @@ fn index_step(
     (wanted && (!map.indexed || unique && !map.unique)).then_some(StructureStep::CreateIndex {
         table_no,
         group_no,
+        column: map.column,
         column_no: map.column_no,
         unique,
     })
 }
 
 /// Plans the generated DDL and mapping changes needed to match a resolved content type.
-#[must_use]
-pub fn plan_structure(resolved: &ResolvedType, map: &ListMap) -> Vec<StructureStep> {
+pub fn plan_structure(
+    resolved: &ResolvedType,
+    map: &ListMap,
+) -> Result<Vec<StructureStep>, ListError> {
     let mut steps = Vec::new();
     if !map.item_exists {
         steps.push(StructureStep::create_item_table(map.table_no));
@@ -139,7 +151,7 @@ pub fn plan_structure(resolved: &ResolvedType, map: &ListMap) -> Vec<StructureSt
 
     let mut groups = PlannedGroups::new(map.next_group);
     for group in &resolved.root.groups {
-        groups.visit(group, None, map);
+        groups.visit(group, None, map)?;
     }
     steps.append(&mut groups.steps);
 
@@ -224,7 +236,7 @@ pub fn plan_structure(resolved: &ResolvedType, map: &ListMap) -> Vec<StructureSt
             map: group,
         });
     }
-    steps
+    Ok(steps)
 }
 
 /// Applies one list's resolved content type to its generated PostgreSQL tables.
@@ -234,54 +246,60 @@ pub fn plan_structure(resolved: &ResolvedType, map: &ListMap) -> Vec<StructureSt
 pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListError> {
     let db = state.db();
     let list_row = db.list(list).await?.ok_or(ListError::Unavailable)?;
-    let types = db
-        .types(Some(list_row.site))
-        .await?
-        .into_iter()
-        .map(|row| (row.record.id, row.record))
-        .collect::<HashMap<_, _>>();
-    let columns = db
-        .columns(Some(list_row.site))
-        .await?
-        .into_iter()
-        .map(|row| (row.record.id, row.record))
-        .collect::<HashMap<_, _>>();
-    let resolved = super::resolve(list_row.content_type, &types, &columns)?;
-    let map = db.list_map(list).await?;
-    let steps = plan_structure(&resolved, &map);
-    let should_record = map.structure_pending || !steps.is_empty();
-    if db.apply_steps(list, &steps).await? == Applied::Pending {
-        return Ok(false);
-    }
-    if should_record {
-        let (columns_added, columns_dropped, tables_added, tables_dropped) = steps
-            .iter()
-            .map(StructureStep::counts)
-            .fold((0, 0, 0, 0), |sum, counts| {
-                (
-                    sum.0 + counts.0,
-                    sum.1 + counts.1,
-                    sum.2 + counts.2,
-                    sum.3 + counts.3,
-                )
-            });
-        db.append_event(&NewEvent {
-            kind: "list.structure.changed",
-            actor: None,
-            subject: None,
-            document: None,
-            node: Some(NodeId(list)),
-            detail: json!({
-                "list": list,
-                "columns_added": columns_added,
-                "columns_dropped": columns_dropped,
-                "tables_added": tables_added,
-                "tables_dropped": tables_dropped,
-            }),
+    let table_no = list_row.table_no;
+    let result = db
+        .with_list_structure_lock(list, table_no, || async {
+            let types = db
+                .types(Some(list_row.site))
+                .await?
+                .into_iter()
+                .map(|row| (row.record.id, row.record))
+                .collect::<HashMap<_, _>>();
+            let columns = db
+                .columns(Some(list_row.site))
+                .await?
+                .into_iter()
+                .map(|row| (row.record.id, row.record))
+                .collect::<HashMap<_, _>>();
+            let resolved = super::resolve(list_row.content_type, &types, &columns)?;
+            let map = db.list_map(list).await?;
+            let steps = plan_structure(&resolved, &map)?;
+            let should_record = map.structure_pending || !steps.is_empty();
+            if db.apply_steps(list, &steps).await? == Applied::Pending {
+                return Ok(false);
+            }
+            if should_record {
+                let (columns_added, columns_dropped, tables_added, tables_dropped) = steps
+                    .iter()
+                    .map(StructureStep::counts)
+                    .fold((0, 0, 0, 0), |sum, counts| {
+                        (
+                            sum.0 + counts.0,
+                            sum.1 + counts.1,
+                            sum.2 + counts.2,
+                            sum.3 + counts.3,
+                        )
+                    });
+                db.append_event(&NewEvent {
+                    kind: "list.structure.changed",
+                    actor: None,
+                    subject: None,
+                    document: None,
+                    node: Some(NodeId(list)),
+                    detail: json!({
+                        "list": list,
+                        "columns_added": columns_added,
+                        "columns_dropped": columns_dropped,
+                        "tables_added": tables_added,
+                        "tables_dropped": tables_dropped,
+                    }),
+                })
+                .await?;
+            }
+            Ok(true)
         })
         .await?;
-    }
-    Ok(true)
+    result.unwrap_or(Ok(false))
 }
 
 /// Applies a changed type to direct and derived lists, one list at a time.
@@ -299,7 +317,7 @@ pub async fn apply_to_lists(state: &AppState, type_id: Uuid) -> Result<(), ListE
     first_error.map_or(Ok(()), Err)
 }
 
-/// Retries every list whose physical structure is pending, returning how many finished.
+/// Retries up to ten lists whose physical structure is pending, returning how many finished.
 pub async fn retry_pending(state: &AppState) -> usize {
     let lists = match state.db().pending_list_structures().await {
         Ok(lists) => lists,
@@ -331,7 +349,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::plan_structure;
-    use crate::lists::{ResolvedField, ResolvedGroup, ResolvedType};
+    use crate::lists::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 
     fn id(value: u128) -> Uuid {
         Uuid::from_u128(value)
@@ -427,7 +445,8 @@ mod tests {
         );
         let lines = group(20, true, vec![text(12)], Vec::new());
 
-        let steps = plan_structure(&resolved(vec![person], vec![lines]), &empty_map());
+        let steps =
+            plan_structure(&resolved(vec![person], vec![lines]), &empty_map()).expect("valid plan");
 
         assert!(matches!(
             steps[0],
@@ -466,7 +485,8 @@ mod tests {
             },
         );
 
-        let steps = plan_structure(&resolved(vec![text(10), text(11)], Vec::new()), &map);
+        let steps = plan_structure(&resolved(vec![text(10), text(11)], Vec::new()), &map)
+            .expect("valid plan");
 
         assert_eq!(steps.len(), 1);
         assert!(matches!(
@@ -503,7 +523,7 @@ mod tests {
             },
         );
 
-        let steps = plan_structure(&resolved(Vec::new(), Vec::new()), &map);
+        let steps = plan_structure(&resolved(Vec::new(), Vec::new()), &map).expect("valid plan");
 
         assert_eq!(
             steps
@@ -527,7 +547,8 @@ mod tests {
         let repeating = group(30, true, vec![text(13)], vec![nested_single]);
         let single = group(20, false, vec![text(12)], vec![repeating]);
 
-        let steps = plan_structure(&resolved(vec![text(11)], vec![single]), &empty_map());
+        let steps = plan_structure(&resolved(vec![text(11)], vec![single]), &empty_map())
+            .expect("valid plan");
         let destinations: HashMap<Uuid, Option<Uuid>> = steps
             .iter()
             .filter_map(|step| match step {
@@ -540,5 +561,27 @@ mod tests {
         assert_eq!(destinations[&id(12)], None);
         assert_eq!(destinations[&id(13)], Some(id(30)));
         assert_eq!(destinations[&id(14)], Some(id(30)));
+    }
+
+    #[test]
+    fn plan_rejects_changed_group_repeating_flag_without_partial_steps() {
+        let mut map = empty_map();
+        map.item_exists = true;
+        map.groups.insert(
+            id(20),
+            GroupMap {
+                group: id(20),
+                parent_group: None,
+                repeating: false,
+                group_no: None,
+                item_indexed: false,
+                parent_indexed: false,
+            },
+        );
+        let changed = group(20, true, vec![text(12)], Vec::new());
+
+        let result = plan_structure(&resolved(Vec::new(), vec![changed]), &map);
+
+        assert!(matches!(result, Err(ListError::KindChange)));
     }
 }
