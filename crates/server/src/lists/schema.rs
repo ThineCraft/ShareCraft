@@ -138,7 +138,16 @@ pub async fn create_column(
         )
         .await;
     if let Err(error) = applied {
-        take_back_created_column(state, author, revision, record.id).await;
+        if take_back_after_apply_failure(&error) {
+            take_back_created_column(state, author, revision, record.id).await;
+        } else {
+            eprintln!(
+                "sharecraft-server: column creation {} may or may not be in the database: \
+                 {error}",
+                record.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
         return Err(error.into());
     }
     Ok(record)
@@ -206,7 +215,15 @@ pub async fn change_column(
         )
         .await;
     if let Err(error) = applied {
-        take_back_column(state, author, revision, before).await;
+        if take_back_after_apply_failure(&error) {
+            take_back_column(state, author, revision, before).await;
+        } else {
+            eprintln!(
+                "sharecraft-server: column change {} may or may not be in the database: {error}",
+                record.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
         return Err(error.into());
     }
     Ok(record)
@@ -276,7 +293,16 @@ pub async fn create_type(
         )
         .await;
     if let Err(error) = applied {
-        take_back_created_type(state, author, revision, record.id).await;
+        if take_back_after_apply_failure(&error) {
+            take_back_created_type(state, author, revision, record.id).await;
+        } else {
+            eprintln!(
+                "sharecraft-server: content-type creation {} may or may not be in the database: \
+                 {error}",
+                record.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
         return Err(error.into());
     }
     Ok(record)
@@ -366,7 +392,16 @@ pub async fn change_type(
         )
         .await;
     if let Err(error) = applied {
-        take_back_type(state, author, revision, before, record.version).await;
+        if take_back_after_apply_failure(&error) {
+            take_back_type(state, author, revision, before, record.version).await;
+        } else {
+            eprintln!(
+                "sharecraft-server: content-type change {} may or may not be in the database: \
+                 {error}",
+                record.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
         return Err(error.into());
     }
     // Task 7 calls the list-structure update after a type change.
@@ -630,6 +665,7 @@ async fn take_back_column(
     .await;
     if let Err(error) = result {
         eprintln!("sharecraft-server: could not take back a column change: {error}");
+        mark_schema_out_of_step(state).await;
     }
 }
 
@@ -650,6 +686,7 @@ async fn take_back_created_column(
     .await;
     if let Err(error) = result {
         eprintln!("sharecraft-server: could not take back a column creation: {error}");
+        mark_schema_out_of_step(state).await;
     }
 }
 
@@ -662,6 +699,7 @@ async fn take_back_type(
 ) {
     let Some(undo_version) = written_version.checked_add(1) else {
         eprintln!("sharecraft-server: could not take back a content-type version overflow");
+        mark_schema_out_of_step(state).await;
         return;
     };
     before.version = undo_version;
@@ -671,12 +709,16 @@ async fn take_back_type(
         author,
         format!("Undo: Change content type {}", before.name),
         Some(expected_tip),
-        vec![before],
+        vec![before.clone()],
         Vec::new(),
     )
     .await;
-    if let Err(error) = result {
-        eprintln!("sharecraft-server: could not take back a content-type change: {error}");
+    match result {
+        Ok(revision) => mirror_restored_type(state, &before, &revision).await,
+        Err(error) => {
+            eprintln!("sharecraft-server: could not take back a content-type change: {error}");
+            mark_schema_out_of_step(state).await;
+        }
     }
 }
 
@@ -697,5 +739,47 @@ async fn take_back_created_type(
     .await;
     if let Err(error) = result {
         eprintln!("sharecraft-server: could not take back a content-type creation: {error}");
+        mark_schema_out_of_step(state).await;
+    }
+}
+
+fn take_back_after_apply_failure(error: &AccessError) -> bool {
+    !matches!(error, AccessError::CommitOutcomeUnknown(_))
+}
+
+async fn mirror_restored_type(state: &AppState, record: &TypeRecord, revision: &RevisionId) {
+    let tip = revision.to_string();
+    let result = async {
+        state.db().upsert_type(record).await?;
+        state.db().set_schema_synced_tip(&tip).await
+    }
+    .await;
+    if let Err(error) = result {
+        eprintln!(
+            "sharecraft-server: could not mirror taken-back content type {}: {error}",
+            record.id
+        );
+        mark_schema_out_of_step(state).await;
+    }
+}
+
+async fn mark_schema_out_of_step(state: &AppState) {
+    if let Err(error) = state.db().mark_schema_out_of_step().await {
+        eprintln!("sharecraft-server: could not mark the schema out of step: {error}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod tests {
+    use records::{AccessError, DbError};
+
+    use super::take_back_after_apply_failure;
+
+    #[test]
+    fn commit_outcome_unknown_does_not_take_back_git() {
+        let error = AccessError::CommitOutcomeUnknown(DbError::new("commit outcome unknown"));
+
+        assert!(!take_back_after_apply_failure(&error));
     }
 }

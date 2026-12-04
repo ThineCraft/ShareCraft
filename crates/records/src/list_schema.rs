@@ -373,6 +373,17 @@ impl Db {
         .await?;
         Ok(())
     }
+
+    /// Marks the PostgreSQL schema mirror for a full reconciliation from Git.
+    pub async fn mark_schema_out_of_step(&self) -> Result<(), DbError> {
+        sqlx::query(
+            "insert into schema_sync (only_row, synced_tip) values (true, null) \
+             on conflict (only_row) do update set synced_tip = null",
+        )
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -510,6 +521,25 @@ mod tests {
         assert_eq!(
             test.db.schema_synced_tip().await.expect("read schema tip"),
             Some("schema-tip".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_schema_out_of_step_clears_synced_tip() {
+        let test = TestDb::create().await;
+        test.db
+            .set_schema_synced_tip("schema-tip")
+            .await
+            .expect("write schema tip");
+
+        test.db
+            .mark_schema_out_of_step()
+            .await
+            .expect("mark schema out of step");
+
+        assert_eq!(
+            test.db.schema_synced_tip().await.expect("read schema tip"),
+            None
         );
     }
 
