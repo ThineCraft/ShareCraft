@@ -635,6 +635,65 @@ mod tests {
     }
 
     #[test]
+    fn remove_deletes_one_item_and_keeps_the_others() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let removed = Uuid::new_v4();
+        let kept = Uuid::new_v4();
+        let record = list_record(list);
+        save(
+            &store,
+            list,
+            &author("ann"),
+            "Create",
+            Some(&record),
+            &[item(list, removed, 1), item(list, kept, 2)],
+        );
+        let tip = store.list_tip(list).unwrap().unwrap();
+        store
+            .write_list(&ListChange {
+                author: &author("ann"),
+                message: "Take back create",
+                list,
+                expected_tip: Some(&tip),
+                list_record: None,
+                items: &[],
+                remove: &[removed],
+            })
+            .unwrap();
+
+        assert!(store.read_item(list, removed).unwrap().is_none());
+        assert_eq!(
+            store
+                .read_item(list, kept)
+                .unwrap()
+                .unwrap()
+                .values
+                .values()
+                .next(),
+            Some(&Value::from(2))
+        );
+    }
+
+    #[test]
+    fn list_record_survives_an_item_only_write() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let record = list_record(list);
+        save(&store, list, &author("ann"), "Create", Some(&record), &[]);
+        save(
+            &store,
+            list,
+            &author("ann"),
+            "Add item",
+            None,
+            &[item(list, Uuid::new_v4(), 1)],
+        );
+
+        assert_eq!(store.read_list_record(list).unwrap(), Some(record));
+    }
+
+    #[test]
     fn history_lists_only_commits_that_changed_the_item() {
         let (_dir, store) = store();
         let list = Uuid::new_v4();
@@ -692,6 +751,44 @@ mod tests {
                 .map(|v| v.message.as_str())
                 .collect::<Vec<_>>(),
             vec!["A3", "A2", "A1"]
+        );
+    }
+
+    #[test]
+    fn item_history_pages_with_before_and_limit() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        for (by, value) in [("ann", 1), ("bob", 2), ("cam", 3), ("dan", 4)] {
+            save(
+                &store,
+                list,
+                &author(by),
+                by,
+                None,
+                &[item(list, id, value)],
+            );
+        }
+
+        let first_page = store.item_history(list, id, None, 2).unwrap();
+        assert_eq!(first_page.len(), 2);
+        assert_eq!(
+            first_page
+                .iter()
+                .map(|version| version.by.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dan", "cam"]
+        );
+        let second_page = store
+            .item_history(list, id, Some(&first_page[1].revision), 2)
+            .unwrap();
+        assert_eq!(second_page.len(), 2);
+        assert_eq!(
+            second_page
+                .iter()
+                .map(|version| version.by.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bob", "ann"]
         );
     }
 

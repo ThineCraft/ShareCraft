@@ -12,7 +12,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::sites::{file_bytes, read_sharded};
-use crate::store::{RevisionStore, corrupt, ref_target, signature, valid_author};
+use crate::store::{RevisionStore, corrupt, read_blob, ref_target, signature, valid_author};
 use crate::tree::{Stamp, shard};
 use crate::{CheckpointError, GitError, RevisionId};
 
@@ -286,6 +286,8 @@ pub struct SchemaChange<'a> {
     pub author: &'a crate::Author,
     /// Commit message.
     pub message: &'a str,
+    /// The schema ref tip from which the change was prepared.
+    pub expected_tip: Option<&'a RevisionId>,
     /// Columns to replace or add.
     pub columns: &'a [ColumnRecord],
     /// Types to replace or add.
@@ -495,8 +497,8 @@ impl RevisionStore {
     /// Stores column and content-type records as one commit on [`SCHEMA_REF`].
     ///
     /// # Errors
-    /// `InvalidSchemaChange` for an empty or invalid change, `InvalidAuthor` for a bad author,
-    /// otherwise an encoding or Git error.
+    /// `Stale` when `expected_tip` is not current, `InvalidSchemaChange` for an empty or invalid
+    /// change, `InvalidAuthor` for a bad author, otherwise an encoding or Git error.
     pub fn write_schema(&self, change: &SchemaChange<'_>) -> Result<RevisionId, CheckpointError> {
         if change.columns.is_empty() && change.types.is_empty() {
             return Err(CheckpointError::InvalidSchemaChange(
@@ -535,7 +537,38 @@ impl RevisionStore {
         }
         let _guard = self.lock();
         let repo = self.repo()?;
+        let current = ref_target(&repo, SCHEMA_REF)?;
+        let expected = change.expected_tip.map(RevisionId::to_oid).transpose()?;
+        if current != expected {
+            return Err(CheckpointError::Stale {
+                current: current.map(RevisionId::from_oid),
+            });
+        }
         let parent = ref_tip(&repo, SCHEMA_REF)?;
+        for record in change.types {
+            let path = type_path(record.id);
+            let stored = match parent.as_ref() {
+                Some(parent) => read_blob(&parent.tree()?, &path)?
+                    .map(|bytes| parse_type(parent, &path, &bytes))
+                    .transpose()?,
+                None => None,
+            };
+            let expected_version = match stored {
+                Some(stored) => stored.version.checked_add(1).ok_or_else(|| {
+                    CheckpointError::InvalidSchemaChange(format!(
+                        "type {} cannot rise above version {}",
+                        record.id, stored.version
+                    ))
+                })?,
+                None => 1,
+            };
+            if record.version != expected_version {
+                return Err(CheckpointError::InvalidSchemaChange(format!(
+                    "type {} must have version {expected_version}, got {}",
+                    record.id, record.version
+                )));
+            }
+        }
         let oid = commit_on_ref(
             &repo,
             parent.as_ref(),
@@ -651,6 +684,26 @@ mod tests {
         }
     }
 
+    fn nested_group(depth: usize) -> GroupDef {
+        let mut group = GroupDef {
+            id: Uuid::new_v4(),
+            name: "Depth 1".into(),
+            repeating: true,
+            fields: Vec::new(),
+            groups: Vec::new(),
+        };
+        for level in 2..=depth {
+            group = GroupDef {
+                id: Uuid::new_v4(),
+                name: format!("Depth {level}"),
+                repeating: true,
+                fields: Vec::new(),
+                groups: vec![group],
+            };
+        }
+        group
+    }
+
     fn store() -> (tempfile::TempDir, RevisionStore) {
         let dir = tempfile::tempdir().unwrap();
         let store = RevisionStore::open(&dir.path().join("lib.git")).unwrap();
@@ -682,6 +735,7 @@ mod tests {
             .write_schema(&SchemaChange {
                 author: &ann(),
                 message: "Add purchase orders",
+                expected_tip: None,
                 columns: &columns,
                 types: &types,
             })
@@ -704,6 +758,7 @@ mod tests {
             .write_schema(&SchemaChange {
                 author: &author,
                 message: "First",
+                expected_tip: None,
                 columns: &first_columns,
                 types: &[],
             })
@@ -713,6 +768,7 @@ mod tests {
             .write_schema(&SchemaChange {
                 author: &author,
                 message: "Second",
+                expected_tip: Some(&first),
                 columns: &second_columns,
                 types: &[],
             })
@@ -736,6 +792,7 @@ mod tests {
             .write_schema(&SchemaChange {
                 author: &ann(),
                 message: "Column",
+                expected_tip: None,
                 columns: &columns,
                 types: &[],
             })
@@ -775,50 +832,259 @@ mod tests {
                 groups: Vec::new(),
             }],
         );
-        both.parent = Some(Uuid::new_v4());
         both.changes.push(TypeChange::Remove { id: Uuid::new_v4() });
-        let mut base_with_parent = base_type(Uuid::new_v4(), Vec::new(), Vec::new());
+        let mut base_with_parent = base_type(
+            Uuid::new_v4(),
+            Vec::new(),
+            vec![GroupDef {
+                id: Uuid::new_v4(),
+                name: "Base group".into(),
+                repeating: false,
+                fields: Vec::new(),
+                groups: Vec::new(),
+            }],
+        );
         base_with_parent.parent = Some(Uuid::new_v4());
         let mut currency = column(Uuid::new_v4(), "Currency");
         currency.kind = ColumnKind::Currency {
             code: "USD".into(),
             decimals: 5,
         };
-        let mut nested = GroupDef {
-            id: Uuid::new_v4(),
-            name: "Depth".into(),
-            repeating: true,
-            fields: Vec::new(),
-            groups: Vec::new(),
-        };
-        for _ in 0..5 {
-            nested = GroupDef {
-                id: Uuid::new_v4(),
-                name: "Depth".into(),
-                repeating: true,
-                fields: Vec::new(),
-                groups: vec![nested],
-            };
-        }
-        let too_deep = base_type(Uuid::new_v4(), Vec::new(), vec![nested]);
+        let too_deep = base_type(Uuid::new_v4(), Vec::new(), vec![nested_group(6)]);
         let cases = [
-            (vec![bad_schema], Vec::new()),
-            (Vec::new(), vec![both]),
-            (Vec::new(), vec![base_with_parent]),
-            (vec![currency], Vec::new()),
-            (Vec::new(), vec![too_deep]),
+            (vec![bad_schema], Vec::new(), "unknown schema 2"),
+            (Vec::new(), vec![both], "a base type has derived changes"),
+            (
+                Vec::new(),
+                vec![base_with_parent],
+                "a derived type has base fields or groups",
+            ),
+            (
+                vec![currency],
+                Vec::new(),
+                "invalid currency settings \"USD\", 5 decimals",
+            ),
+            (Vec::new(), vec![too_deep], "groups nested more than 5 deep"),
         ];
-        for (columns, types) in cases {
+        for (columns, types, expected) in cases {
             let result = store.write_schema(&SchemaChange {
                 author: &author,
                 message: "Bad",
+                expected_tip: None,
                 columns: &columns,
                 types: &types,
             });
-            assert!(matches!(
-                result,
-                Err(CheckpointError::InvalidSchemaChange(_))
-            ));
+            match result {
+                Err(CheckpointError::InvalidSchemaChange(reason)) => {
+                    assert_eq!(reason, expected);
+                }
+                other => panic!("expected InvalidSchemaChange({expected:?}), got {other:?}"),
+            }
         }
+    }
+
+    #[test]
+    fn group_depth_boundary_is_five() {
+        let (_dir, store) = store();
+        let author = ann();
+        let five = [base_type(Uuid::new_v4(), Vec::new(), vec![nested_group(5)])];
+        let tip = store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "Five levels",
+                expected_tip: None,
+                columns: &[],
+                types: &five,
+            })
+            .unwrap();
+        let six = [base_type(Uuid::new_v4(), Vec::new(), vec![nested_group(6)])];
+        let result = store.write_schema(&SchemaChange {
+            author: &author,
+            message: "Six levels",
+            expected_tip: Some(&tip),
+            columns: &[],
+            types: &six,
+        });
+        assert!(matches!(
+            result,
+            Err(CheckpointError::InvalidSchemaChange(ref reason))
+                if reason == "groups nested more than 5 deep"
+        ));
+    }
+
+    #[test]
+    fn field_count_boundary_is_two_hundred() {
+        let (_dir, store) = store();
+        let author = ann();
+        let two_hundred = [base_type(
+            Uuid::new_v4(),
+            (0..200).map(|_| field(Uuid::new_v4())).collect(),
+            Vec::new(),
+        )];
+        let tip = store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "Two hundred fields",
+                expected_tip: None,
+                columns: &[],
+                types: &two_hundred,
+            })
+            .unwrap();
+        let two_hundred_and_one = [base_type(
+            Uuid::new_v4(),
+            (0..201).map(|_| field(Uuid::new_v4())).collect(),
+            Vec::new(),
+        )];
+        let result = store.write_schema(&SchemaChange {
+            author: &author,
+            message: "Two hundred and one fields",
+            expected_tip: Some(&tip),
+            columns: &[],
+            types: &two_hundred_and_one,
+        });
+        assert!(matches!(
+            result,
+            Err(CheckpointError::InvalidSchemaChange(ref reason))
+                if reason == "type has 201 fields, more than 200"
+        ));
+    }
+
+    #[test]
+    fn type_versions_start_at_one_and_rise_by_one() {
+        let (_new_dir, new_store) = store();
+        let author = ann();
+        let mut new_at_two = base_type(Uuid::new_v4(), Vec::new(), Vec::new());
+        new_at_two.version = 2;
+        let result = new_store.write_schema(&SchemaChange {
+            author: &author,
+            message: "Start at two",
+            expected_tip: None,
+            columns: &[],
+            types: &[new_at_two],
+        });
+        assert!(matches!(
+            result,
+            Err(CheckpointError::InvalidSchemaChange(ref reason))
+                if reason.contains("must have version 1")
+        ));
+        assert_eq!(new_store.schema_tip().unwrap(), None);
+
+        let (_existing_dir, existing_store) = store();
+        let id = Uuid::new_v4();
+        let first = [base_type(id, Vec::new(), Vec::new())];
+        let tip = existing_store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "Version one",
+                expected_tip: None,
+                columns: &[],
+                types: &first,
+            })
+            .unwrap();
+        let mut second = base_type(id, Vec::new(), Vec::new());
+        second.version = 2;
+        let second_tip = existing_store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "Version two",
+                expected_tip: Some(&tip),
+                columns: &[],
+                types: &[second],
+            })
+            .unwrap();
+        let mut skipped = base_type(id, Vec::new(), Vec::new());
+        skipped.version = 4;
+        let result = existing_store.write_schema(&SchemaChange {
+            author: &author,
+            message: "Skip version three",
+            expected_tip: Some(&second_tip),
+            columns: &[],
+            types: &[skipped],
+        });
+        assert!(matches!(
+            result,
+            Err(CheckpointError::InvalidSchemaChange(ref reason))
+                if reason.contains("must have version 3")
+        ));
+        assert_eq!(existing_store.schema_tip().unwrap(), Some(second_tip));
+    }
+
+    #[test]
+    fn refused_schema_write_leaves_the_tip_unchanged() {
+        let (_dir, store) = store();
+        let author = ann();
+        let columns = [column(Uuid::new_v4(), "Good")];
+        let tip = store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "Good",
+                expected_tip: None,
+                columns: &columns,
+                types: &[],
+            })
+            .unwrap();
+        let mut bad = column(Uuid::new_v4(), "Bad");
+        bad.schema = 2;
+        let result = store.write_schema(&SchemaChange {
+            author: &author,
+            message: "Bad",
+            expected_tip: Some(&tip),
+            columns: &[bad],
+            types: &[],
+        });
+
+        assert!(matches!(
+            result,
+            Err(CheckpointError::InvalidSchemaChange(ref reason))
+                if reason == "unknown schema 2"
+        ));
+        assert_eq!(store.schema_tip().unwrap(), Some(tip));
+    }
+
+    #[test]
+    fn stale_schema_write_is_refused() {
+        let (_dir, store) = store();
+        let author = ann();
+        let first_columns = [column(Uuid::new_v4(), "First")];
+        let first = store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "First",
+                expected_tip: None,
+                columns: &first_columns,
+                types: &[],
+            })
+            .unwrap();
+        let second_columns = [column(Uuid::new_v4(), "Second")];
+        let second = store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "Second",
+                expected_tip: Some(&first),
+                columns: &second_columns,
+                types: &[],
+            })
+            .unwrap();
+        let stale_columns = [column(Uuid::new_v4(), "Stale")];
+        let result = store.write_schema(&SchemaChange {
+            author: &author,
+            message: "Stale",
+            expected_tip: Some(&first),
+            columns: &stale_columns,
+            types: &[],
+        });
+
+        assert!(
+            matches!(result, Err(CheckpointError::Stale { current: Some(ref id) }) if id == &second)
+        );
+        assert_eq!(store.schema_tip().unwrap(), Some(second));
+        assert!(
+            store
+                .read_schema()
+                .unwrap()
+                .0
+                .iter()
+                .all(|record| record.id != stale_columns[0].id)
+        );
     }
 }

@@ -104,8 +104,8 @@ pub trait Checkpointer: Send + Sync + 'static {
     /// Stores column and content-type definitions on the schema ref.
     ///
     /// # Errors
-    /// Whatever the store reports; `Unsupported` unless the implementation keeps schema
-    /// records.
+    /// Whatever the store reports, including `Stale` when the schema ref moved; `Unsupported`
+    /// unless the implementation keeps schema records.
     fn write_schema(&self, _change: &SchemaChange<'_>) -> Result<RevisionId, CheckpointError> {
         Err(CheckpointError::Unsupported)
     }
