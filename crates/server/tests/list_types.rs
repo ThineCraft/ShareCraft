@@ -363,7 +363,7 @@ async fn member_without_manage_site_cannot_make_site_columns() {
     let root = server.admin("Root").await;
     let member = server.user("Mina").await;
     let site = create_site(&server, &root, "Team").await;
-    grant(&server, &root, &site, &member, "member").await;
+    grant(&server, &root, &site, &member, "editor").await;
     let (status, body) = call(
         &server,
         &member,
@@ -382,6 +382,210 @@ async fn member_without_manage_site_cannot_make_site_columns() {
         (status, &body["error"]),
         (StatusCode::FORBIDDEN, &json!("forbidden"))
     );
+}
+
+#[tokio::test]
+async fn site_type_cannot_derive_from_another_site() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let first_site = create_site(&server, &root, "First").await;
+    let second_site = create_site(&server, &root, "Second").await;
+    let parent = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        Some(&first_site),
+        base_type(parent, "First type", Vec::new(), Vec::new()),
+    )
+    .await;
+    let child = Uuid::new_v4();
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        &format!("/api/types?site={second_site}"),
+        Some(json!({
+            "id": child,
+            "name": "Invalid child",
+            "description": "",
+            "parent": parent,
+            "fields": [],
+            "groups": [],
+            "changes": [{
+                "change": "add_group",
+                "under": null,
+                "group": {
+                    "id": Uuid::new_v4(),
+                    "name": "Details",
+                    "repeating": false,
+                    "fields": [],
+                    "groups": [],
+                },
+            }],
+        })),
+    )
+    .await;
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure"))
+    );
+    assert!(
+        server
+            .store()
+            .read_schema()
+            .unwrap()
+            .1
+            .iter()
+            .all(|record| record.id != child)
+    );
+}
+
+#[tokio::test]
+async fn org_type_cannot_derive_from_a_site_type() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = create_site(&server, &root, "Team").await;
+    let parent = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        Some(&site),
+        base_type(parent, "Site type", Vec::new(), Vec::new()),
+    )
+    .await;
+    let child = Uuid::new_v4();
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": child,
+            "name": "Invalid organisation child",
+            "description": "",
+            "parent": parent,
+            "fields": [],
+            "groups": [],
+            "changes": [{
+                "change": "add_group",
+                "under": null,
+                "group": {
+                    "id": Uuid::new_v4(),
+                    "name": "Details",
+                    "repeating": false,
+                    "fields": [],
+                    "groups": [],
+                },
+            }],
+        })),
+    )
+    .await;
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure"))
+    );
+    assert!(
+        server
+            .store()
+            .read_schema()
+            .unwrap()
+            .1
+            .iter()
+            .all(|record| record.id != child)
+    );
+}
+
+#[tokio::test]
+async fn invalid_column_record_is_422_before_git() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let id = Uuid::new_v4();
+    new_column(&server, &root, None, id, "Summary", text_kind()).await;
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PATCH,
+        &format!("/api/columns/{id}"),
+        Some(json!({
+            "kind": { "kind": "text", "multiline": false, "max_length": 5000 }
+        })),
+    )
+    .await;
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure"))
+    );
+    let (columns, _) = server.store().read_schema().unwrap();
+    let stored = columns.iter().find(|record| record.id == id).unwrap();
+    assert_eq!(
+        stored.kind,
+        revisions::ColumnKind::Text {
+            multiline: false,
+            max_length: 255,
+        }
+    );
+}
+
+#[tokio::test]
+async fn repeating_group_change_is_refused_for_now() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let type_id = Uuid::new_v4();
+    let group_id = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        base_type(
+            type_id,
+            "Order",
+            Vec::new(),
+            vec![json!({
+                "id": group_id,
+                "name": "Details",
+                "repeating": false,
+                "fields": [],
+                "groups": [],
+            })],
+        ),
+    )
+    .await;
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{type_id}"),
+        Some(json!({
+            "version": 1,
+            "groups": [{
+                "id": group_id,
+                "name": "Details",
+                "repeating": true,
+                "fields": [],
+                "groups": [],
+            }],
+        })),
+    )
+    .await;
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("kind_change_not_yet")
+        )
+    );
+    let (_, types) = server.store().read_schema().unwrap();
+    let stored = types.iter().find(|record| record.id == type_id).unwrap();
+    assert_eq!(stored.version, 1);
+    assert!(!stored.groups[0].repeating);
 }
 
 #[tokio::test]

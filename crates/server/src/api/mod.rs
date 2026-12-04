@@ -1161,6 +1161,9 @@ impl From<crate::lists::ListError> for ApiError {
             ListError::TooLarge => ApiError::TooLarge,
             ListError::Unavailable => ApiError::Unavailable,
             ListError::KindChange => ApiError::KindChange,
+            ListError::Git(revisions::CheckpointError::InvalidSchemaChange(_)) => {
+                ApiError::InvalidStructure
+            }
             ListError::Git(error) => {
                 eprintln!("sharecraft-server: schema Git failure: {error}");
                 ApiError::Unavailable

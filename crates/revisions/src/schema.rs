@@ -292,6 +292,10 @@ pub struct SchemaChange<'a> {
     pub columns: &'a [ColumnRecord],
     /// Types to replace or add.
     pub types: &'a [TypeRecord],
+    /// Column records to remove, for taking back a creation.
+    pub removed_columns: &'a [Uuid],
+    /// Type records to remove, for taking back a creation.
+    pub removed_types: &'a [Uuid],
 }
 
 fn valid_name(name: &str) -> bool {
@@ -305,6 +309,14 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl ColumnRecord {
+    /// Checks whether this record can be stored in the schema ref.
+    ///
+    /// # Errors
+    /// Returns a short description when the schema version, name, or kind settings are invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        self.problem().map_or(Ok(()), Err)
+    }
+
     fn problem(&self) -> Option<String> {
         if self.schema != SCHEMA_VERSION {
             return Some(format!("unknown schema {}", self.schema));
@@ -355,6 +367,15 @@ fn group_problem(
 }
 
 impl TypeRecord {
+    /// Checks whether this record can be stored in the schema ref.
+    ///
+    /// # Errors
+    /// Returns a short description when the schema version, name, version, shape, or limits are
+    /// invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        self.problem().map_or(Ok(()), Err)
+    }
+
     fn problem(&self) -> Option<String> {
         if self.schema != SCHEMA_VERSION {
             return Some(format!("unknown schema {}", self.schema));
@@ -500,7 +521,11 @@ impl RevisionStore {
     /// `Stale` when `expected_tip` is not current, `InvalidSchemaChange` for an empty or invalid
     /// change, `InvalidAuthor` for a bad author, otherwise an encoding or Git error.
     pub fn write_schema(&self, change: &SchemaChange<'_>) -> Result<RevisionId, CheckpointError> {
-        if change.columns.is_empty() && change.types.is_empty() {
+        if change.columns.is_empty()
+            && change.types.is_empty()
+            && change.removed_columns.is_empty()
+            && change.removed_types.is_empty()
+        {
             return Err(CheckpointError::InvalidSchemaChange(
                 "a schema change needs at least one record".into(),
             ));
@@ -517,7 +542,7 @@ impl RevisionStore {
                     record.id
                 )));
             }
-            if let Some(problem) = record.problem() {
+            if let Err(problem) = record.validate() {
                 return Err(CheckpointError::InvalidSchemaChange(problem));
             }
             files.push((column_path(record.id), file_bytes(record)?));
@@ -530,10 +555,36 @@ impl RevisionStore {
                     record.id
                 )));
             }
-            if let Some(problem) = record.problem() {
+            if let Err(problem) = record.validate() {
                 return Err(CheckpointError::InvalidSchemaChange(problem));
             }
             files.push((type_path(record.id), file_bytes(record)?));
+        }
+        let mut removed = Vec::with_capacity(
+            change
+                .removed_columns
+                .len()
+                .saturating_add(change.removed_types.len()),
+        );
+        ids.clear();
+        ids.extend(change.columns.iter().map(|record| record.id));
+        for id in change.removed_columns {
+            if !ids.insert(*id) {
+                return Err(CheckpointError::InvalidSchemaChange(format!(
+                    "column {id} is both written and removed, or removed twice"
+                )));
+            }
+            removed.push(column_path(*id));
+        }
+        ids.clear();
+        ids.extend(change.types.iter().map(|record| record.id));
+        for id in change.removed_types {
+            if !ids.insert(*id) {
+                return Err(CheckpointError::InvalidSchemaChange(format!(
+                    "type {id} is both written and removed, or removed twice"
+                )));
+            }
+            removed.push(type_path(*id));
         }
         let _guard = self.lock();
         let repo = self.repo()?;
@@ -576,6 +627,9 @@ impl RevisionStore {
             change.message,
             SCHEMA_REF,
             |editor| {
+                for path in removed {
+                    editor.remove(path.as_str())?;
+                }
                 for (path, bytes) in files {
                     let blob = repo.write_blob(&bytes)?.detach();
                     editor.upsert(path, EntryKind::Blob, blob)?;
@@ -738,6 +792,8 @@ mod tests {
                 expected_tip: None,
                 columns: &columns,
                 types: &types,
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         assert_eq!(store.schema_tip().unwrap(), Some(revision));
@@ -761,6 +817,8 @@ mod tests {
                 expected_tip: None,
                 columns: &first_columns,
                 types: &[],
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let second_columns = [column(Uuid::new_v4(), "Second")];
@@ -771,6 +829,8 @@ mod tests {
                 expected_tip: Some(&first),
                 columns: &second_columns,
                 types: &[],
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let repo = store.repo().unwrap();
@@ -781,6 +841,58 @@ mod tests {
             commit.parent_ids().next().unwrap().detach(),
             first.to_oid().unwrap()
         );
+    }
+
+    #[test]
+    fn removed_schema_records_can_be_recreated_at_version_one() {
+        let (_dir, store) = store();
+        let author = ann();
+        let column_id = Uuid::new_v4();
+        let type_id = Uuid::new_v4();
+        let columns = [column(column_id, "Supplier")];
+        let types = [base_type(type_id, vec![field(column_id)], Vec::new())];
+        let created = store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "Create definitions",
+                expected_tip: None,
+                columns: &columns,
+                types: &types,
+                removed_columns: &[],
+                removed_types: &[],
+            })
+            .unwrap();
+
+        let removed = store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "Take back definitions",
+                expected_tip: Some(&created),
+                columns: &[],
+                types: &[],
+                removed_columns: &[column_id],
+                removed_types: &[type_id],
+            })
+            .unwrap();
+        assert_eq!(store.read_schema().unwrap(), (Vec::new(), Vec::new()));
+
+        let recreated = store
+            .write_schema(&SchemaChange {
+                author: &author,
+                message: "Create definitions again",
+                expected_tip: Some(&removed),
+                columns: &columns,
+                types: &types,
+                removed_columns: &[],
+                removed_types: &[],
+            })
+            .unwrap();
+        assert_eq!(store.schema_tip().unwrap(), Some(recreated));
+        assert_eq!(
+            store.read_schema().unwrap(),
+            (columns.to_vec(), types.to_vec())
+        );
+        assert_eq!(store.read_schema().unwrap().1[0].version, 1);
     }
 
     #[test]
@@ -795,6 +907,8 @@ mod tests {
                 expected_tip: None,
                 columns: &columns,
                 types: &[],
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let repo = store.repo().unwrap();
@@ -873,6 +987,8 @@ mod tests {
                 expected_tip: None,
                 columns: &columns,
                 types: &types,
+                removed_columns: &[],
+                removed_types: &[],
             });
             match result {
                 Err(CheckpointError::InvalidSchemaChange(reason)) => {
@@ -895,6 +1011,8 @@ mod tests {
                 expected_tip: None,
                 columns: &[],
                 types: &five,
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let six = [base_type(Uuid::new_v4(), Vec::new(), vec![nested_group(6)])];
@@ -904,6 +1022,8 @@ mod tests {
             expected_tip: Some(&tip),
             columns: &[],
             types: &six,
+            removed_columns: &[],
+            removed_types: &[],
         });
         assert!(matches!(
             result,
@@ -928,6 +1048,8 @@ mod tests {
                 expected_tip: None,
                 columns: &[],
                 types: &two_hundred,
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let two_hundred_and_one = [base_type(
@@ -941,6 +1063,8 @@ mod tests {
             expected_tip: Some(&tip),
             columns: &[],
             types: &two_hundred_and_one,
+            removed_columns: &[],
+            removed_types: &[],
         });
         assert!(matches!(
             result,
@@ -961,6 +1085,8 @@ mod tests {
             expected_tip: None,
             columns: &[],
             types: &[new_at_two],
+            removed_columns: &[],
+            removed_types: &[],
         });
         assert!(matches!(
             result,
@@ -979,6 +1105,8 @@ mod tests {
                 expected_tip: None,
                 columns: &[],
                 types: &first,
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let mut second = base_type(id, Vec::new(), Vec::new());
@@ -990,6 +1118,8 @@ mod tests {
                 expected_tip: Some(&tip),
                 columns: &[],
                 types: &[second],
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let mut skipped = base_type(id, Vec::new(), Vec::new());
@@ -1000,6 +1130,8 @@ mod tests {
             expected_tip: Some(&second_tip),
             columns: &[],
             types: &[skipped],
+            removed_columns: &[],
+            removed_types: &[],
         });
         assert!(matches!(
             result,
@@ -1021,6 +1153,8 @@ mod tests {
                 expected_tip: None,
                 columns: &columns,
                 types: &[],
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let mut bad = column(Uuid::new_v4(), "Bad");
@@ -1031,6 +1165,8 @@ mod tests {
             expected_tip: Some(&tip),
             columns: &[bad],
             types: &[],
+            removed_columns: &[],
+            removed_types: &[],
         });
 
         assert!(matches!(
@@ -1053,6 +1189,8 @@ mod tests {
                 expected_tip: None,
                 columns: &first_columns,
                 types: &[],
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let second_columns = [column(Uuid::new_v4(), "Second")];
@@ -1063,6 +1201,8 @@ mod tests {
                 expected_tip: Some(&first),
                 columns: &second_columns,
                 types: &[],
+                removed_columns: &[],
+                removed_types: &[],
             })
             .unwrap();
         let stale_columns = [column(Uuid::new_v4(), "Stale")];
@@ -1072,6 +1212,8 @@ mod tests {
             expected_tip: Some(&first),
             columns: &stale_columns,
             types: &[],
+            removed_columns: &[],
+            removed_types: &[],
         });
 
         assert!(

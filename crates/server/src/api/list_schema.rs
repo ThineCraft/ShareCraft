@@ -186,13 +186,9 @@ pub(crate) async fn show_type(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_id(&id)?;
-    let record = state
-        .db()
-        .content_type(id)
+    let record = schema::type_record(&state, id)
         .await
-        .map_err(|error| ApiError::unavailable(&error))?
-        .ok_or(ApiError::NotFound)?
-        .record;
+        .map_err(ApiError::from)?;
     authorize_level_read(&state, &signed.session.user, &record.level).await?;
     let resolved = schema::resolved(&state, id).await.map_err(ApiError::from)?;
     Ok(Json(json!({

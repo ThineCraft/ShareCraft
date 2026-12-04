@@ -1,12 +1,14 @@
 //! PostgreSQL's queryable mirror of list definitions and list metadata.
 
+use collab_core::ids::{NodeId, UserId};
 use revisions::{Author, ColumnRecord, Level, ListRecord, Stamp, TypeRecord};
 use serde_json::Value;
-use sqlx::Row;
 use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use crate::{Db, DbError};
+use crate::events::record;
+use crate::{AccessError, Db, DbError, NewEvent, NodeKind, Perms};
 
 /// A column definition reconstructed from its normalized PostgreSQL row.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,58 +114,142 @@ fn list_from_row(row: &PgRow) -> Result<ListRow, sqlx::Error> {
 const LIST_COLUMNS: &str = "id, site, content_type, database, table_no, next_column, next_group, \
                             synced_tip, structure_pending, unavailable";
 
+async fn upsert_column_on(conn: &mut PgConnection, record: &ColumnRecord) -> Result<(), DbError> {
+    sqlx::query(
+        "insert into list_columns_def \
+             (id, level_site, name, description, grp, kind, created_at, created_by, changed_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         on conflict (id) do update set level_site = excluded.level_site, \
+             name = excluded.name, description = excluded.description, grp = excluded.grp, \
+             kind = excluded.kind, created_at = excluded.created_at, \
+             created_by = excluded.created_by, changed_at = excluded.changed_at",
+    )
+    .bind(record.id)
+    .bind(level_site(&record.level))
+    .bind(&record.name)
+    .bind(&record.description)
+    .bind(&record.group)
+    .bind(json(&record.kind)?)
+    .bind(&record.created.at)
+    .bind(json(&record.created.by)?)
+    .bind(record.changed.as_ref().map(json).transpose()?)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn upsert_type_on(conn: &mut PgConnection, record: &TypeRecord) -> Result<(), DbError> {
+    let version = i32::try_from(record.version).map_err(DbError::new)?;
+    sqlx::query(
+        "insert into content_types \
+             (id, level_site, name, description, parent, version, record, created_at, \
+              created_by, changed_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         on conflict (id) do update set level_site = excluded.level_site, \
+             name = excluded.name, description = excluded.description, \
+             parent = excluded.parent, version = excluded.version, record = excluded.record, \
+             created_at = excluded.created_at, created_by = excluded.created_by, \
+             changed_at = excluded.changed_at",
+    )
+    .bind(record.id)
+    .bind(level_site(&record.level))
+    .bind(&record.name)
+    .bind(&record.description)
+    .bind(record.parent)
+    .bind(version)
+    .bind(json(record)?)
+    .bind(&record.created.at)
+    .bind(json(&record.created.by)?)
+    .bind(record.changed.as_ref().map(json).transpose()?)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 impl Db {
     /// Adds or replaces a column definition in the PostgreSQL mirror.
     pub async fn upsert_column(&self, record: &ColumnRecord) -> Result<(), DbError> {
-        sqlx::query(
-            "insert into list_columns_def \
-                 (id, level_site, name, description, grp, kind, created_at, created_by, changed_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-             on conflict (id) do update set level_site = excluded.level_site, \
-                 name = excluded.name, description = excluded.description, grp = excluded.grp, \
-                 kind = excluded.kind, created_at = excluded.created_at, \
-                 created_by = excluded.created_by, changed_at = excluded.changed_at",
-        )
-        .bind(record.id)
-        .bind(level_site(&record.level))
-        .bind(&record.name)
-        .bind(&record.description)
-        .bind(&record.group)
-        .bind(json(&record.kind)?)
-        .bind(&record.created.at)
-        .bind(json(&record.created.by)?)
-        .bind(record.changed.as_ref().map(json).transpose()?)
-        .execute(self.pool())
-        .await?;
-        Ok(())
+        upsert_column_on(&mut *self.pool().acquire().await?, record).await
     }
 
     /// Adds or replaces a content-type definition in the PostgreSQL mirror.
     pub async fn upsert_type(&self, record: &TypeRecord) -> Result<(), DbError> {
-        let version = i32::try_from(record.version).map_err(DbError::new)?;
+        upsert_type_on(&mut *self.pool().acquire().await?, record).await
+    }
+
+    /// Re-judges and mirrors one authoritative schema change with its event and synced Git tip
+    /// in one transaction.
+    ///
+    /// Organisation changes require `actor` to remain an enabled administrator. Site changes
+    /// require `actor` to retain `manage_site` on that live site. A database failure before this
+    /// judgment is [`AccessError::Unjudged`]; a statement failure after it is
+    /// [`AccessError::Db`]; an uncertain commit is [`AccessError::CommitOutcomeUnknown`].
+    ///
+    /// # Errors
+    /// Returns an access refusal when the second judgment fails, or the classified database
+    /// failure described above. No part of a transaction that rolls back is retained.
+    pub async fn apply_schema_change(
+        &self,
+        columns: &[ColumnRecord],
+        types: &[TypeRecord],
+        actor: UserId,
+        level: &Level,
+        event: NewEvent,
+        tip: &str,
+    ) -> Result<(), AccessError> {
+        let unjudged = |error: sqlx::Error| AccessError::Unjudged(error.into());
+        let mut transaction = match level {
+            Level::Org => {
+                let mut transaction = self.pool().begin().await.map_err(unjudged)?;
+                let admin: Option<bool> = sqlx::query_scalar(
+                    "select is_admin and disabled_at is null from users where id = $1 for share",
+                )
+                .bind(actor.0)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(unjudged)?;
+                if admin != Some(true) {
+                    return Err(AccessError::Forbidden);
+                }
+                transaction
+            }
+            Level::Site(site) => {
+                let (transaction, links, _) = self
+                    .lock_chain(actor, NodeId(*site), false, None, None, false)
+                    .await
+                    .map_err(|error| match error {
+                        AccessError::Db(error) => AccessError::Unjudged(error),
+                        other => other,
+                    })?;
+                let link = links.last().ok_or(AccessError::NotFound)?;
+                if link.node.kind != NodeKind::Site || link.node.deleted {
+                    return Err(AccessError::NotFound);
+                }
+                link.role
+                    .as_ref()
+                    .ok_or(AccessError::NotFound)?
+                    .require(Perms::MANAGE_SITE)?;
+                transaction
+            }
+        };
+        for column in columns {
+            upsert_column_on(&mut transaction, column).await?;
+        }
+        for content_type in types {
+            upsert_type_on(&mut transaction, content_type).await?;
+        }
+        record(&mut transaction, event).await?;
         sqlx::query(
-            "insert into content_types \
-                 (id, level_site, name, description, parent, version, record, created_at, \
-                  created_by, changed_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-             on conflict (id) do update set level_site = excluded.level_site, \
-                 name = excluded.name, description = excluded.description, \
-                 parent = excluded.parent, version = excluded.version, record = excluded.record, \
-                 created_at = excluded.created_at, created_by = excluded.created_by, \
-                 changed_at = excluded.changed_at",
+            "insert into schema_sync (only_row, synced_tip) values (true, $1) \
+             on conflict (only_row) do update set synced_tip = excluded.synced_tip",
         )
-        .bind(record.id)
-        .bind(level_site(&record.level))
-        .bind(&record.name)
-        .bind(&record.description)
-        .bind(record.parent)
-        .bind(version)
-        .bind(json(record)?)
-        .bind(&record.created.at)
-        .bind(json(&record.created.by)?)
-        .bind(record.changed.as_ref().map(json).transpose()?)
-        .execute(self.pool())
+        .bind(tip)
+        .execute(&mut *transaction)
         .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| AccessError::CommitOutcomeUnknown(error.into()))?;
         Ok(())
     }
 
@@ -292,15 +378,15 @@ impl Db {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
-    use collab_core::ids::NodeId;
+    use collab_core::ids::{NodeId, UserId};
     use revisions::{
         Author, ColumnKind, ColumnRecord, FieldUse, Level, ListRecord, Stamp, TypeRecord,
     };
     use sqlx::Row;
     use uuid::Uuid;
 
-    use crate::NodeKind;
     use crate::test_support::TestDb;
+    use crate::{AccessError, NewEvent, NodeKind};
 
     fn stamp() -> Stamp {
         Stamp {
@@ -425,6 +511,92 @@ mod tests {
             test.db.schema_synced_tip().await.expect("read schema tip"),
             Some("schema-tip".into())
         );
+    }
+
+    #[tokio::test]
+    async fn schema_change_is_atomic() {
+        let test = TestDb::create().await;
+        let actor = UserId(Uuid::new_v4());
+        sqlx::query(
+            "insert into users (id, email, name, password_hash, is_admin) \
+             values ($1, 'admin@example.test', 'Admin', 'unused', true)",
+        )
+        .bind(actor.0)
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert administrator");
+        let column = column(Uuid::new_v4(), Level::Org, "Supplier");
+        let mut broken_type = content_type(Uuid::new_v4(), column.id);
+        broken_type.parent = Some(Uuid::new_v4());
+
+        let result = test
+            .db
+            .apply_schema_change(
+                std::slice::from_ref(&column),
+                std::slice::from_ref(&broken_type),
+                actor,
+                &Level::Org,
+                NewEvent {
+                    kind: "content_type.created",
+                    actor: Some(actor),
+                    subject: None,
+                    document: None,
+                    node: None,
+                    detail: serde_json::json!({ "id": broken_type.id }),
+                },
+                "schema-tip",
+            )
+            .await;
+
+        assert!(matches!(result, Err(AccessError::Db(_))));
+        assert_eq!(test.db.column(column.id).await.expect("read column"), None);
+        assert_eq!(
+            test.db.schema_synced_tip().await.expect("read schema tip"),
+            None
+        );
+        let events: i64 =
+            sqlx::query_scalar("select count(*) from events where kind = 'content_type.created'")
+                .fetch_one(test.db.test_pool())
+                .await
+                .expect("count events");
+        assert_eq!(events, 0);
+    }
+
+    #[tokio::test]
+    async fn schema_change_rejudges_the_actor() {
+        let test = TestDb::create().await;
+        let actor = UserId(Uuid::new_v4());
+        sqlx::query(
+            "insert into users (id, email, name, password_hash, is_admin) \
+             values ($1, 'member@example.test', 'Member', 'unused', false)",
+        )
+        .bind(actor.0)
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert member");
+        let column = column(Uuid::new_v4(), Level::Org, "Supplier");
+
+        let result = test
+            .db
+            .apply_schema_change(
+                std::slice::from_ref(&column),
+                &[],
+                actor,
+                &Level::Org,
+                NewEvent {
+                    kind: "column.created",
+                    actor: Some(actor),
+                    subject: None,
+                    document: None,
+                    node: None,
+                    detail: serde_json::json!({ "id": column.id }),
+                },
+                "schema-tip",
+            )
+            .await;
+
+        assert_eq!(result, Err(AccessError::Forbidden));
+        assert_eq!(test.db.column(column.id).await.expect("read column"), None);
     }
 
     #[tokio::test]
