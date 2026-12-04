@@ -751,7 +751,10 @@ async fn mirror_restored_type(state: &AppState, record: &TypeRecord, revision: &
     let tip = revision.to_string();
     let result = async {
         state.db().upsert_type(record).await?;
-        state.db().set_schema_synced_tip(&tip).await
+        state
+            .db()
+            .set_schema_synced_tip_after_schema_change(&tip)
+            .await
     }
     .await;
     if let Err(error) = result {

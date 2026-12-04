@@ -241,7 +241,8 @@ impl Db {
         record(&mut transaction, event).await?;
         sqlx::query(
             "insert into schema_sync (only_row, synced_tip) values (true, $1) \
-             on conflict (only_row) do update set synced_tip = excluded.synced_tip",
+             on conflict (only_row) do update set synced_tip = excluded.synced_tip \
+             where schema_sync.synced_tip is not null",
         )
         .bind(tip)
         .execute(&mut *transaction)
@@ -362,8 +363,24 @@ impl Db {
             .map_err(DbError::from)
     }
 
-    /// Records the schema-ref tip now mirrored into PostgreSQL.
-    pub async fn set_schema_synced_tip(&self, tip: &str) -> Result<(), DbError> {
+    /// Records a schema-change tip unless the mirror already needs full reconciliation.
+    pub async fn set_schema_synced_tip_after_schema_change(
+        &self,
+        tip: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "insert into schema_sync (only_row, synced_tip) values (true, $1) \
+             on conflict (only_row) do update set synced_tip = excluded.synced_tip \
+             where schema_sync.synced_tip is not null",
+        )
+        .bind(tip)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Records the schema-ref tip after a full reconciliation from Git succeeds.
+    pub async fn set_schema_synced_tip_after_reconcile(&self, tip: &str) -> Result<(), DbError> {
         sqlx::query(
             "insert into schema_sync (only_row, synced_tip) values (true, $1) \
              on conflict (only_row) do update set synced_tip = excluded.synced_tip",
@@ -515,7 +532,7 @@ mod tests {
             None
         );
         test.db
-            .set_schema_synced_tip("schema-tip")
+            .set_schema_synced_tip_after_reconcile("schema-tip")
             .await
             .expect("write schema tip");
         assert_eq!(
@@ -528,7 +545,7 @@ mod tests {
     async fn mark_schema_out_of_step_clears_synced_tip() {
         let test = TestDb::create().await;
         test.db
-            .set_schema_synced_tip("schema-tip")
+            .set_schema_synced_tip_after_reconcile("schema-tip")
             .await
             .expect("write schema tip");
 
@@ -540,6 +557,69 @@ mod tests {
         assert_eq!(
             test.db.schema_synced_tip().await.expect("read schema tip"),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_change_keeps_out_of_step_tip_null_until_reconcile() {
+        let test = TestDb::create().await;
+        let actor = UserId(Uuid::new_v4());
+        sqlx::query(
+            "insert into users (id, email, name, password_hash, is_admin) \
+             values ($1, 'admin@example.test', 'Admin', 'unused', true)",
+        )
+        .bind(actor.0)
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert administrator");
+        test.db
+            .set_schema_synced_tip_after_reconcile("before-out-of-step")
+            .await
+            .expect("write schema tip");
+        test.db
+            .mark_schema_out_of_step()
+            .await
+            .expect("mark schema out of step");
+        let column = column(Uuid::new_v4(), Level::Org, "Supplier");
+
+        test.db
+            .apply_schema_change(
+                std::slice::from_ref(&column),
+                &[],
+                actor,
+                &Level::Org,
+                NewEvent {
+                    kind: "column.created",
+                    actor: Some(actor),
+                    subject: None,
+                    document: None,
+                    node: None,
+                    detail: serde_json::json!({ "id": column.id }),
+                },
+                "schema-change-tip",
+            )
+            .await
+            .expect("apply schema change");
+
+        assert_eq!(
+            test.db.schema_synced_tip().await.expect("read schema tip"),
+            None
+        );
+        test.db
+            .set_schema_synced_tip_after_schema_change("taken-back-tip")
+            .await
+            .expect("record taken-back schema tip");
+        assert_eq!(
+            test.db.schema_synced_tip().await.expect("read schema tip"),
+            None
+        );
+        test.db
+            .set_schema_synced_tip_after_reconcile("reconciled-tip")
+            .await
+            .expect("record reconciled schema tip");
+        assert_eq!(
+            test.db.schema_synced_tip().await.expect("read schema tip"),
+            Some("reconciled-tip".into())
         );
     }
 
