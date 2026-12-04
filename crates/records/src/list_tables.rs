@@ -471,6 +471,9 @@ pub enum WriteRefused {
     /// The generated structure changed while the item was being saved.
     #[error("the list structure is not ready for this write")]
     StructurePending,
+    /// A generated item or repeating-group table was dropped outside ShareCraft.
+    #[error("a generated list table is missing")]
+    MissingTable,
     /// PostgreSQL failed after the write was allowed.
     #[error("the allowed list write failed: {0}")]
     Failed(DbError),
@@ -1732,6 +1735,65 @@ impl Db {
         Ok(result.rows_affected())
     }
 
+    /// Removes stale mappings and group tables when the generated item table was dropped.
+    ///
+    /// Dropping the item table with `CASCADE` removes group foreign keys but leaves the group
+    /// tables and every logical mapping behind. Clearing that stale structure lets the next plan
+    /// rebuild the complete table set with valid relationships. Returns whether a reset ran.
+    pub async fn reset_structure_for_missing_item_table(
+        &self,
+        list: Uuid,
+        table_no: i32,
+    ) -> Result<bool, DbError> {
+        let item = item_table(table_no);
+        let missing: bool = sqlx::query_scalar("select to_regclass($1) is null")
+            .bind(&item)
+            .fetch_one(self.pool())
+            .await?;
+        if !missing {
+            return Ok(false);
+        }
+        let mut transaction = self.pool().begin().await?;
+        sqlx::query("select id from lists where id = $1 for update")
+            .bind(list)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or_else(|| DbError::new("unknown list"))?;
+        let missing: bool = sqlx::query_scalar("select to_regclass($1) is null")
+            .bind(&item)
+            .fetch_one(&mut *transaction)
+            .await?;
+        if !missing {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        let groups: Vec<String> = sqlx::query_scalar(
+            "select physical from list_group_map \
+             where list_id = $1 and physical is not null",
+        )
+        .bind(list)
+        .fetch_all(&mut *transaction)
+        .await?;
+        for group in groups {
+            if !safe_table(&group) {
+                return Err(DbError::new("unsafe generated group table identifier"));
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!("drop table if exists {group}")))
+                .execute(&mut *transaction)
+                .await?;
+        }
+        sqlx::query("delete from list_column_map where list_id = $1")
+            .bind(list)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("delete from list_group_map where list_id = $1")
+            .bind(list)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
     /// Returns lists whose content type is `type_id` or derives from it, in stable order.
     ///
     /// Purged lists are left out: their tables are only ever dropped, by the purge. Lists in the
@@ -2135,7 +2197,8 @@ fn classified_refusal(code: Option<&str>, constraint: Option<&str>) -> Option<Wr
             column: None,
             constraint: constraint.map(str::to_owned),
         }),
-        Some(UNDEFINED_COLUMN | UNDEFINED_TABLE) => Some(WriteRefused::StructurePending),
+        Some(UNDEFINED_COLUMN) => Some(WriteRefused::StructurePending),
+        Some(UNDEFINED_TABLE) => Some(WriteRefused::MissingTable),
         _ => None,
     }
 }
@@ -2443,7 +2506,7 @@ mod tests {
         ));
         assert!(matches!(
             classified_refusal(Some("42P01"), None),
-            Some(super::WriteRefused::StructurePending)
+            Some(super::WriteRefused::MissingTable)
         ));
     }
 

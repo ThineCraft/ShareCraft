@@ -273,7 +273,10 @@ impl Db {
         record(&mut transaction, event).await?;
         sqlx::query(
             "insert into schema_sync (only_row, synced_tip) values (true, $1) \
-             on conflict (only_row) do update set synced_tip = excluded.synced_tip \
+             on conflict (only_row) do update set synced_tip = case \
+                 when cardinality(schema_sync.broken_columns) = 0 \
+                  and cardinality(schema_sync.broken_types) = 0 \
+                 then excluded.synced_tip else null end \
              where schema_sync.synced_tip is not null",
         )
         .bind(tip)
@@ -447,6 +450,14 @@ impl Db {
             .map_err(DbError::from)
     }
 
+    /// Returns definition identifiers that failed at the last completed schema reconciliation.
+    pub async fn schema_reconcile_failures(&self) -> Result<(Vec<Uuid>, Vec<Uuid>), DbError> {
+        sqlx::query_as("select broken_columns, broken_types from schema_sync where only_row")
+            .fetch_one(self.pool())
+            .await
+            .map_err(DbError::from)
+    }
+
     /// Records a schema-change tip unless the mirror already needs full reconciliation.
     pub async fn set_schema_synced_tip_after_schema_change(
         &self,
@@ -465,11 +476,28 @@ impl Db {
 
     /// Records the schema-ref tip after a full reconciliation from Git succeeds.
     pub async fn set_schema_synced_tip_after_reconcile(&self, tip: &str) -> Result<(), DbError> {
+        self.set_schema_reconcile_result(tip, &[], &[]).await
+    }
+
+    /// Records a completed schema reconciliation and the definitions that could not be mirrored.
+    pub async fn set_schema_reconcile_result(
+        &self,
+        tip: &str,
+        broken_columns: &[Uuid],
+        broken_types: &[Uuid],
+    ) -> Result<(), DbError> {
         sqlx::query(
-            "insert into schema_sync (only_row, synced_tip) values (true, $1) \
-             on conflict (only_row) do update set synced_tip = excluded.synced_tip",
+            "insert into schema_sync \
+                 (only_row, synced_tip, broken_columns, broken_types) \
+             values (true, $1, $2, $3) \
+             on conflict (only_row) do update set \
+                 synced_tip = excluded.synced_tip, \
+                 broken_columns = excluded.broken_columns, \
+                 broken_types = excluded.broken_types",
         )
         .bind(tip)
+        .bind(broken_columns)
+        .bind(broken_types)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -478,8 +506,11 @@ impl Db {
     /// Marks the PostgreSQL schema mirror for a full reconciliation from Git.
     pub async fn mark_schema_out_of_step(&self) -> Result<(), DbError> {
         sqlx::query(
-            "insert into schema_sync (only_row, synced_tip) values (true, null) \
-             on conflict (only_row) do update set synced_tip = null",
+            "insert into schema_sync \
+                 (only_row, synced_tip, broken_columns, broken_types) \
+             values (true, null, '{}', '{}') \
+             on conflict (only_row) do update set \
+                 synced_tip = null, broken_columns = '{}', broken_types = '{}'",
         )
         .execute(self.pool())
         .await?;

@@ -170,7 +170,11 @@ async fn current_schema_failures(
     state: &AppState,
 ) -> Result<(HashSet<Uuid>, HashSet<Uuid>), ListError> {
     if state.db().schema_synced_tip().await?.is_some() {
-        return Ok((HashSet::new(), HashSet::new()));
+        let (broken_columns, broken_types) = state.db().schema_reconcile_failures().await?;
+        return Ok((
+            broken_types.into_iter().collect(),
+            broken_columns.into_iter().collect(),
+        ));
     }
     let store = Arc::clone(state.checkpointer());
     let snapshot = tokio::task::spawn_blocking(move || store.read_schema_for_reconcile())
@@ -191,7 +195,13 @@ async fn reconcile_definitions(
         changed: synced.as_deref() != Some(tip_text.as_str()),
         ..DefinitionResult::default()
     };
-    if synced.as_deref() != Some(tip_text.as_str()) {
+    if synced.as_deref() == Some(tip_text.as_str()) {
+        let (broken_columns, broken_types) = state.db().schema_reconcile_failures().await?;
+        result.broken_columns.extend(broken_columns);
+        result.broken_types.extend(broken_types);
+        return Ok(result);
+    }
+    {
         let store = Arc::clone(state.checkpointer());
         let snapshot = tokio::task::spawn_blocking(move || store.read_schema_for_reconcile())
             .await
@@ -222,14 +232,12 @@ async fn reconcile_definitions(
             }
         }
     }
-    if result.broken_columns.is_empty() && result.broken_types.is_empty() {
-        state
-            .db()
-            .set_schema_synced_tip_after_reconcile(&tip_text)
-            .await?;
-    } else {
-        state.db().mark_schema_out_of_step().await?;
-    }
+    let broken_columns = result.broken_columns.iter().copied().collect::<Vec<_>>();
+    let broken_types = result.broken_types.iter().copied().collect::<Vec<_>>();
+    state
+        .db()
+        .set_schema_reconcile_result(&tip_text, &broken_columns, &broken_types)
+        .await?;
     Ok(result)
 }
 
@@ -315,22 +323,23 @@ async fn repair_list_inner(
         }
     }
     let row = row.ok_or(AccessError::NotFound)?;
-    if !broken_types.is_empty() || !broken_columns.is_empty() {
-        let _ = resolved_for_repair(state, &row, broken_types, broken_columns).await?;
-    }
+    // Resolve before any Git item read. A missing or corrupt type is a cheap database failure,
+    // rather than a reason to walk an arbitrarily long list history on every retry.
+    let resolved = resolved_for_repair(state, &row, broken_types, broken_columns).await?;
     let structure_needed = schema_changed
         || original_row.is_none()
         || row.structure_pending
         || !list_state.tables_present
         || metadata_changed;
-    let repaired_map = if structure_needed {
-        let (finished, map) = tables::apply_structure_for_repair(state, list).await?;
+    let (repaired_map, tables_created) = if structure_needed {
+        let (finished, map, tables_created) =
+            tables::apply_structure_for_repair(state, list).await?;
         if !finished {
             return Err(ListError::Unavailable);
         }
-        map
+        (map, tables_created)
     } else {
-        None
+        (None, false)
     };
     if !schema_changed
         && !structure_needed
@@ -339,6 +348,7 @@ async fn repair_list_inner(
         && row.synced_tip.as_deref() == Some(tip_text.as_str())
     {
         state.db().finish_list_repair(list, &tip_text).await?;
+        tables::list_repair_succeeded(list);
         return Ok(RepairResult {
             compared: false,
             rewritten: 0,
@@ -349,12 +359,13 @@ async fn repair_list_inner(
         .synced_tip
         .as_deref()
         .and_then(|tip| tip.parse::<RevisionId>().ok());
-    let force_full = schema_changed
-        || original_row.is_none()
-        || !list_state.tables_present
-        || row.structure_pending
-        || metadata_changed
-        || row.unavailable;
+    let force_full = force_full_item_read(
+        schema_changed,
+        original_row.is_none(),
+        list_state.tables_present,
+        row.structure_pending,
+        metadata_changed,
+    );
     let store = Arc::clone(state.checkpointer());
     let snapshot = tokio::task::spawn_blocking(move || {
         store.read_items_for_repair(list, synced_tip.as_ref(), force_full)
@@ -374,11 +385,16 @@ async fn repair_list_inner(
     let changed = snapshot
         .items
         .iter()
-        .filter(|item| versions.get(&item.item.id) != Some(&item.version.revision.to_string()))
+        .filter(|item| {
+            item_needs_rewrite(
+                versions.get(&item.item.id).map(String::as_str),
+                &item.version.revision.to_string(),
+                tables_created,
+            )
+        })
         .collect::<Vec<_>>();
     let mut repairs = Vec::with_capacity(changed.len());
     if !changed.is_empty() {
-        let resolved = resolved_for_repair(state, &row, broken_types, broken_columns).await?;
         let map = match repaired_map {
             Some(map) => map,
             None => state.db().list_map(list).await?,
@@ -404,10 +420,29 @@ async fn repair_list_inner(
     let rewritten = repairs
         .len()
         .saturating_add(usize::try_from(removed).unwrap_or(usize::MAX));
+    tables::list_repair_succeeded(list);
     Ok(RepairResult {
         compared: true,
         rewritten,
     })
+}
+
+fn force_full_item_read(
+    schema_changed: bool,
+    original_row_missing: bool,
+    tables_present: bool,
+    structure_pending: bool,
+    metadata_changed: bool,
+) -> bool {
+    schema_changed
+        || original_row_missing
+        || !tables_present
+        || structure_pending
+        || metadata_changed
+}
+
+fn item_needs_rewrite(existing: Option<&str>, revision: &str, tables_created: bool) -> bool {
+    tables_created || existing != Some(revision)
 }
 
 fn list_record_matches(row: &records::ListRow, record: &ListRecord) -> bool {
@@ -489,5 +524,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)]
         );
+    }
+
+    #[test]
+    fn unavailable_list_with_present_tables_keeps_incremental_read() {
+        assert!(!force_full_item_read(false, false, true, false, false));
+    }
+
+    #[test]
+    fn a_created_table_rewrites_an_item_even_when_its_version_matches() {
+        assert!(item_needs_rewrite(Some("same"), "same", true));
+        assert!(!item_needs_rewrite(Some("same"), "same", false));
     }
 }

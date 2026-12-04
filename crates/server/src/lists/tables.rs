@@ -1,6 +1,8 @@
 //! Bringing each list's generated PostgreSQL tables in line with its resolved content type.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use collab_core::ids::NodeId;
 use records::{Applied, ColumnMap, GroupMap, ListMap, NewEvent, StructureStep, pg_type};
@@ -11,6 +13,79 @@ use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 use crate::AppState;
 
 const STRUCTURE_PASSES_PER_RUN: usize = 5;
+const REPAIR_RETRY_BASE: Duration = Duration::from_secs(60);
+const REPAIR_RETRY_CAP: Duration = Duration::from_secs(60 * 60);
+
+struct RepairRetryFailure {
+    attempts: u32,
+    retry_at: Instant,
+}
+
+#[derive(Default)]
+struct RepairRetryBackoff {
+    failures: HashMap<Uuid, RepairRetryFailure>,
+}
+
+impl RepairRetryBackoff {
+    fn ready(&self, list: Uuid, now: Instant) -> bool {
+        self.failures
+            .get(&list)
+            .is_none_or(|failure| now >= failure.retry_at)
+    }
+
+    fn failed(&mut self, list: Uuid, now: Instant) {
+        let attempts = self
+            .failures
+            .get(&list)
+            .map_or(1, |failure| failure.attempts.saturating_add(1));
+        self.failures.insert(
+            list,
+            RepairRetryFailure {
+                attempts,
+                retry_at: now + repair_retry_delay(attempts),
+            },
+        );
+    }
+
+    fn succeeded(&mut self, list: Uuid) {
+        self.failures.remove(&list);
+    }
+}
+
+fn repair_retry_delay(attempts: u32) -> Duration {
+    let exponent = attempts.saturating_sub(1).min(6);
+    REPAIR_RETRY_BASE
+        .checked_mul(1_u32 << exponent)
+        .unwrap_or(REPAIR_RETRY_CAP)
+        .min(REPAIR_RETRY_CAP)
+}
+
+fn repair_retry_backoff() -> &'static Mutex<RepairRetryBackoff> {
+    static BACKOFF: OnceLock<Mutex<RepairRetryBackoff>> = OnceLock::new();
+    BACKOFF.get_or_init(|| Mutex::new(RepairRetryBackoff::default()))
+}
+
+fn repair_retry_ready(list: Uuid, now: Instant) -> bool {
+    repair_retry_backoff()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ready(list, now)
+}
+
+fn record_repair_failure(list: Uuid, now: Instant) {
+    let mut backoff = repair_retry_backoff()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    backoff.failed(list, now);
+}
+
+/// Resets sweep retry pacing after any successful repair path.
+pub(super) fn list_repair_succeeded(list: Uuid) {
+    repair_retry_backoff()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .succeeded(list);
+}
 
 struct StructurePasses {
     generation: i64,
@@ -322,32 +397,37 @@ pub fn plan_structure(
 pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListError> {
     apply_structure_for_repair(state, list)
         .await
-        .map(|(finished, _)| finished)
+        .map(|(finished, _, _)| finished)
 }
 
 /// Applies one list's structure and returns its resulting mapping for an immediate repair.
 ///
 /// The returned mapping is derived from the applied plan, avoiding a second `list_map` read.
-/// It is absent when the list was purged or the structure remains pending.
+/// It is absent when the list was purged or the structure remains pending. The final boolean says
+/// whether this run created an item or repeating-group table, so repair can refill every row.
 pub async fn apply_structure_for_repair(
     state: &AppState,
     list: Uuid,
-) -> Result<(bool, Option<ListMap>), ListError> {
+) -> Result<(bool, Option<ListMap>, bool), ListError> {
     let db = state.db();
     if let Some(finished) = db.retry_list_purge(list).await? {
-        return Ok((finished, None));
+        return Ok((finished, None, false));
     }
     db.list(list).await?.ok_or(ListError::Unavailable)?;
     let result = db
         .with_list_structure_lock(list, |generation| async move {
             let mut passes = StructurePasses::new(generation);
+            let mut tables_created = false;
             while let Some(generation) = passes.next_generation() {
                 if purged(state, list).await? {
-                    return Ok((false, None));
+                    return Ok((false, None, tables_created));
                 }
                 let (map, steps) = current_plan(state, list).await?;
                 let should_record = map.structure_pending || !steps.is_empty();
                 let applied = db.apply_steps(list, generation, &steps).await?;
+                if applied != Applied::Pending && steps.iter().any(|step| step.counts().2 > 0) {
+                    tables_created = true;
+                }
                 if should_record && applied != Applied::Pending {
                     let (columns_added, columns_dropped, tables_added, tables_dropped) = steps
                         .iter()
@@ -378,13 +458,13 @@ pub async fn apply_structure_for_repair(
                 }
                 if let Some(finished) = passes.applied(applied) {
                     let map = finished.then(|| map_after_steps(map, &steps));
-                    return Ok((finished, map));
+                    return Ok((finished, map, tables_created));
                 }
             }
-            Ok((false, None))
+            Ok((false, None, tables_created))
         })
         .await?;
-    result.unwrap_or(Ok((false, None)))
+    result.unwrap_or(Ok((false, None, false)))
 }
 
 fn map_after_steps(mut map: ListMap, steps: &[StructureStep]) -> ListMap {
@@ -460,6 +540,8 @@ async fn current_plan(
         .map(|row| (row.record.id, row.record))
         .collect::<HashMap<_, _>>();
     let resolved = super::resolve(list_row.content_type, &types, &columns)?;
+    db.reset_structure_for_missing_item_table(list, list_row.table_no)
+        .await?;
     db.forget_missing_group_tables(list).await?;
     let map = db.list_map(list).await?;
     let steps = plan_structure(&resolved, &map)?;
@@ -471,6 +553,23 @@ async fn current_plan(
 pub async fn storable(state: &AppState, list: Uuid) -> Result<bool, ListError> {
     let (_, steps) = current_plan(state, list).await?;
     Ok(steps.iter().all(StructureStep::index))
+}
+
+/// Whether a write may use the list's generated tables.
+///
+/// Missing tables mark the list unavailable before planning can forget their mappings, ensuring
+/// the authoritative repair sweep refills data instead of a structure-only retry making empties.
+pub async fn storable_for_write(state: &AppState, list: Uuid) -> Result<bool, ListError> {
+    let present = state
+        .db()
+        .list_repair_state(list)
+        .await?
+        .is_some_and(|repair| repair.tables_present);
+    if !present {
+        state.db().mark_list_unavailable(list).await?;
+        return Ok(false);
+    }
+    storable(state, list).await
 }
 
 /// How many times a new list's structure is tried before its creation is reported unavailable.
@@ -531,9 +630,13 @@ pub async fn retry_pending(state: &AppState) -> usize {
     let mut finished = 0;
     for (list, unavailable) in lists {
         if unavailable {
+            if !repair_retry_ready(list, Instant::now()) {
+                continue;
+            }
             match super::reconcile::repair_list(state, list).await {
                 Ok(_) => finished += 1,
                 Err(error) => {
+                    record_repair_failure(list, Instant::now());
                     eprintln!("sharecraft-server: unavailable list {list} repair failed: {error}");
                 }
             }
@@ -560,7 +663,7 @@ mod tests {
     use revisions::{Author, ColumnKind, ColumnRecord, FieldUse, Level, Stamp};
     use uuid::Uuid;
 
-    use super::{StructurePasses, map_after_steps, plan_structure};
+    use super::{RepairRetryBackoff, StructurePasses, map_after_steps, plan_structure};
     use crate::lists::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 
     fn id(value: u128) -> Uuid {
@@ -952,5 +1055,25 @@ mod tests {
         let result = plan_structure(&resolved(Vec::new(), vec![changed]), &map);
 
         assert!(matches!(result, Err(ListError::KindChange)));
+    }
+
+    #[test]
+    fn unavailable_repair_failures_back_off_and_reset_after_success() {
+        let list = id(91);
+        let start = std::time::Instant::now();
+        let mut backoff = RepairRetryBackoff::default();
+        let expected = [60, 120, 240, 480, 960, 1_920, 3_600, 3_600];
+
+        for seconds in expected {
+            backoff.failed(list, start);
+            assert!(!backoff.ready(list, start));
+            assert!(!backoff.ready(list, start + std::time::Duration::from_secs(seconds - 1)));
+            assert!(backoff.ready(list, start + std::time::Duration::from_secs(seconds)));
+        }
+
+        backoff.succeeded(list);
+        assert!(backoff.ready(list, start));
+        backoff.failed(list, start);
+        assert!(backoff.ready(list, start + std::time::Duration::from_secs(60)));
     }
 }

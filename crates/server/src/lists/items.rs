@@ -167,7 +167,7 @@ pub async fn save_item(
     };
     tree::require(&access, needs)?;
     let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    if list_row.unavailable || !tables::storable(state, list).await? {
+    if list_row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
     }
     let id = item.unwrap_or_else(Uuid::new_v4);
@@ -298,6 +298,16 @@ pub async fn save_item(
             take_back(state, list, &author, &revision, previous, id).await;
             crate::blobs::release(state.db(), reservation).await;
             Err(ListError::StructurePending)
+        }
+        Err(WriteRefused::MissingTable) => {
+            take_back(state, list, &author, &revision, previous, id).await;
+            crate::blobs::release(state.db(), reservation).await;
+            if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
+                eprintln!(
+                    "sharecraft-server: list {list} could not be marked unavailable: {mark_error}"
+                );
+            }
+            Err(ListError::Unavailable)
         }
         Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
             crate::blobs::commit(state.db(), reservation).await;
@@ -706,7 +716,7 @@ async fn require_bin_access(
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, needs)?;
     let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    if row.unavailable || !tables::storable(state, list).await? {
+    if row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
     }
     Ok(())
@@ -721,7 +731,7 @@ async fn purge_locked(
     at: OffsetDateTime,
 ) -> Result<(), ListError> {
     let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    if list_row.unavailable || !tables::storable(state, list).await? {
+    if list_row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
     }
     let current = state
@@ -886,6 +896,15 @@ async fn commit_bin(
         Err(WriteRefused::StructurePending) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
             Err(ListError::StructurePending)
+        }
+        Err(WriteRefused::MissingTable) => {
+            take_back(state, list, &author, &revision, Some(previous), item).await;
+            if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
+                eprintln!(
+                    "sharecraft-server: list {list} could not be marked unavailable: {mark_error}"
+                );
+            }
+            Err(ListError::Unavailable)
         }
         Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
             if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
