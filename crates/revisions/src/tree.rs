@@ -26,7 +26,7 @@ const TREE_SCHEMA: u32 = 1;
 /// The folder of the tree records in a commit.
 const TREE_DIR: &str = "tree";
 /// The values a record's `kind` may have.
-const KINDS: [&str; 4] = ["site", "library", "folder", "document"];
+const KINDS: [&str; 5] = ["site", "library", "folder", "document", "list"];
 /// The message of the commit that moves the records into their sub-folders.
 pub const TREE_MOVE_MESSAGE: &str = "tree: move records into sub-folders";
 
@@ -47,7 +47,7 @@ pub struct TreeRecord {
     pub schema: u32,
     /// The node's lasting identifier; a file's is its document id.
     pub id: Uuid,
-    /// One of `site`, `library`, `folder` or `document`.
+    /// One of `site`, `library`, `folder`, `document` or `list`.
     pub kind: String,
     /// The node it is in; `None` for a site.
     pub parent: Option<Uuid>,

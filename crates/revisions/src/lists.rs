@@ -1,0 +1,752 @@
+//! List settings and item records, each list versioned on its own Git ref.
+
+use std::collections::HashSet;
+
+use gix::object::tree::EntryKind;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::schema::{commit_on_ref, ref_tip};
+use crate::sites::{file_bytes, read_sharded};
+use crate::store::{RevisionStore, corrupt, read_blob, ref_target, valid_author};
+use crate::tree::{Stamp, shard};
+use crate::{Author, CheckpointError, GitError, RevisionId};
+
+const RECORD_SCHEMA: u32 = 1;
+const MAX_ITEM_BYTES: usize = 1024 * 1024;
+
+/// The independent ref holding `list` and its items.
+#[must_use]
+pub fn list_ref(list: Uuid) -> String {
+    format!("refs/sharecraft/lists/{list}")
+}
+
+/// A list's durable settings, stored at `lists/<list>/list.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ListRecord {
+    /// Format version; currently 1.
+    pub schema: u32,
+    /// The list's tree-node identifier.
+    pub id: Uuid,
+    /// The site containing the list.
+    pub site: Uuid,
+    /// The one content type used by the list.
+    pub content_type: Uuid,
+    /// Home database; `main` in the first slice.
+    pub database: String,
+    /// What the list is for.
+    pub description: String,
+    /// When and by whom it was created.
+    pub created: Stamp,
+}
+
+/// The content type and version against which an item was saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeRef {
+    /// The content type.
+    pub id: Uuid,
+    /// Its structure version.
+    pub version: u32,
+}
+
+/// One item in a list, stored as a JSON file under that list's folder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ItemRecord {
+    /// Format version; currently 1.
+    pub schema: u32,
+    /// The item's lasting identifier.
+    pub id: Uuid,
+    /// The list containing it.
+    pub list: Uuid,
+    /// The type and version used to interpret its fields.
+    #[serde(rename = "type")]
+    pub content_type: TypeRef,
+    /// Values keyed by column identifier.
+    pub values: Map<String, Value>,
+    /// Group entries keyed by group identifier.
+    pub groups: Map<String, Value>,
+    /// When and by whom it was created.
+    pub created: Stamp,
+    /// Its latest ordinary change, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<Stamp>,
+    /// When and by whom it was deleted, if it is in the list's bin.
+    pub deleted: Option<Stamp>,
+    /// Recycle-bin stage, when explicitly recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_stage: Option<u8>,
+    /// When and by whom it was purged; the item remains as a tombstone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purged: Option<Stamp>,
+}
+
+/// One atomic change to a list record and its item files.
+#[derive(Clone, Debug)]
+pub struct ListChange<'a> {
+    /// Who made the change; the commit author.
+    pub author: &'a Author,
+    /// Commit message.
+    pub message: &'a str,
+    /// The list whose independent ref changes.
+    pub list: Uuid,
+    /// The list ref tip from which the change was prepared.
+    pub expected_tip: Option<&'a RevisionId>,
+    /// Replacement list record, when its settings change.
+    pub list_record: Option<&'a ListRecord>,
+    /// Item records to add or replace.
+    pub items: &'a [ItemRecord],
+    /// Item files to remove outright during take-back of a create.
+    pub remove: &'a [Uuid],
+}
+
+/// A commit that changed an item's file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemVersion {
+    /// The list commit.
+    pub revision: RevisionId,
+    /// Commit time in strict ISO 8601 form.
+    pub at: String,
+    /// Commit author.
+    pub by: Author,
+    /// Commit message without its final newline.
+    pub message: String,
+}
+
+impl ListRecord {
+    fn problem(&self, list: Uuid) -> Option<String> {
+        if self.schema != RECORD_SCHEMA {
+            return Some(format!("unknown schema {}", self.schema));
+        }
+        if self.id != list {
+            return Some(format!("list record {} belongs to {list}", self.id));
+        }
+        if self.database != "main" {
+            return Some(format!("unknown database {:?}", self.database));
+        }
+        None
+    }
+}
+
+impl ItemRecord {
+    fn problem(&self, list: Uuid) -> Option<String> {
+        if self.schema != RECORD_SCHEMA {
+            return Some(format!("unknown schema {}", self.schema));
+        }
+        if self.list != list {
+            return Some(format!("item {} belongs to list {}", self.id, self.list));
+        }
+        if self.content_type.version == 0 {
+            return Some("content type version is zero".into());
+        }
+        if self
+            .bin_stage
+            .is_some_and(|stage| !(1..=2).contains(&stage))
+        {
+            return Some("recycle-bin stage is not 1 or 2".into());
+        }
+        if self
+            .values
+            .keys()
+            .chain(self.groups.keys())
+            .any(|key| Uuid::parse_str(key).is_err())
+        {
+            return Some("a value or group key is not a UUID".into());
+        }
+        None
+    }
+}
+
+fn list_record_path(list: Uuid) -> String {
+    format!("lists/{list}/list.json")
+}
+
+fn items_dir(list: Uuid) -> String {
+    format!("lists/{list}/items")
+}
+
+fn item_path(list: Uuid, item: Uuid) -> String {
+    format!("{}/{}/{item}.json", items_dir(list), shard(item))
+}
+
+fn parse_list_record(
+    commit: &gix::Commit<'_>,
+    list: Uuid,
+    bytes: &[u8],
+) -> Result<ListRecord, CheckpointError> {
+    let path = list_record_path(list);
+    let record: ListRecord = serde_json::from_slice(bytes)
+        .map_err(|error| corrupt(commit, format!("{path} cannot be read: {error}")))?;
+    if let Some(problem) = record.problem(list) {
+        return Err(corrupt(commit, format!("{path}: {problem}")));
+    }
+    Ok(record)
+}
+
+fn parse_item(
+    commit: &gix::Commit<'_>,
+    path: &str,
+    bytes: &[u8],
+) -> Result<ItemRecord, CheckpointError> {
+    let record: ItemRecord = serde_json::from_slice(bytes)
+        .map_err(|error| corrupt(commit, format!("{path} cannot be read: {error}")))?;
+    if let Some(problem) = record.problem(record.list) {
+        return Err(corrupt(commit, format!("{path}: {problem}")));
+    }
+    if item_path(record.list, record.id) != path {
+        return Err(corrupt(
+            commit,
+            format!("{path} holds item {} of list {}", record.id, record.list),
+        ));
+    }
+    Ok(record)
+}
+
+fn read_item_from_commit(
+    commit: &gix::Commit<'_>,
+    list: Uuid,
+    item: Uuid,
+) -> Result<Option<ItemRecord>, CheckpointError> {
+    let path = item_path(list, item);
+    read_blob(&commit.tree()?, &path)?
+        .map(|bytes| parse_item(commit, &path, &bytes))
+        .transpose()
+}
+
+fn blob_id(commit: &gix::Commit<'_>, path: &str) -> Result<Option<gix::ObjectId>, GitError> {
+    Ok(commit
+        .tree()?
+        .lookup_entry_by_path(path)?
+        .map(|entry| entry.object_id()))
+}
+
+fn commit_author(commit: &gix::Commit<'_>) -> Result<Author, CheckpointError> {
+    let signature = commit.author()?;
+    let email = String::from_utf8_lossy(signature.email);
+    Ok(Author {
+        id: email.split('@').next().unwrap_or_default().to_owned(),
+        name: String::from_utf8_lossy(signature.name).into_owned(),
+    })
+}
+
+impl RevisionStore {
+    /// Writes one list commit on its own ref, provided the caller's expected tip is current.
+    ///
+    /// # Errors
+    /// `Stale` when `expected_tip` is not current, `InvalidTreeChange` for invalid input,
+    /// `InvalidAuthor` for a bad author, otherwise an encoding or Git error.
+    pub fn write_list(&self, change: &ListChange<'_>) -> Result<RevisionId, CheckpointError> {
+        if change.list_record.is_none() && change.items.is_empty() && change.remove.is_empty() {
+            return Err(CheckpointError::InvalidTreeChange(
+                "a list change needs a list record, item or removal".into(),
+            ));
+        }
+        if !valid_author(change.author) {
+            return Err(CheckpointError::InvalidAuthor);
+        }
+        let mut files =
+            Vec::with_capacity(change.items.len() + usize::from(change.list_record.is_some()));
+        if let Some(record) = change.list_record {
+            if let Some(problem) = record.problem(change.list) {
+                return Err(CheckpointError::InvalidTreeChange(problem));
+            }
+            files.push((list_record_path(change.list), file_bytes(record)?));
+        }
+        let mut ids = HashSet::new();
+        for record in change.items {
+            if !ids.insert(record.id) {
+                return Err(CheckpointError::InvalidTreeChange(format!(
+                    "item {} given twice",
+                    record.id
+                )));
+            }
+            if let Some(problem) = record.problem(change.list) {
+                return Err(CheckpointError::InvalidTreeChange(problem));
+            }
+            let bytes = file_bytes(record)?;
+            if bytes.len() > MAX_ITEM_BYTES {
+                return Err(CheckpointError::InvalidTreeChange(format!(
+                    "item {} is larger than 1 MiB",
+                    record.id
+                )));
+            }
+            files.push((item_path(change.list, record.id), bytes));
+        }
+        let mut remove = Vec::with_capacity(change.remove.len());
+        for id in change.remove {
+            if !ids.insert(*id) {
+                return Err(CheckpointError::InvalidTreeChange(format!(
+                    "item {id} is both written and removed or removed twice"
+                )));
+            }
+            remove.push(item_path(change.list, *id));
+        }
+
+        let _guard = self.lock();
+        let repo = self.repo()?;
+        let reference = list_ref(change.list);
+        let current = ref_target(&repo, &reference)?;
+        let expected = change.expected_tip.map(RevisionId::to_oid).transpose()?;
+        if current != expected {
+            return Err(CheckpointError::Stale {
+                current: current.map(RevisionId::from_oid),
+            });
+        }
+        let parent = ref_tip(&repo, &reference)?;
+        let oid = commit_on_ref(
+            &repo,
+            parent.as_ref(),
+            change.author,
+            change.message,
+            &reference,
+            |editor| {
+                for path in remove {
+                    editor.remove(path.as_str())?;
+                }
+                for (path, bytes) in files {
+                    let blob = repo.write_blob(&bytes)?.detach();
+                    editor.upsert(path, EntryKind::Blob, blob)?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(RevisionId::from_oid(oid))
+    }
+
+    /// The current commit of `list`, or `None` before its first change.
+    ///
+    /// # Errors
+    /// Returns a Git error if the ref cannot be read.
+    pub fn list_tip(&self, list: Uuid) -> Result<Option<RevisionId>, CheckpointError> {
+        let repo = self.repo()?;
+        Ok(ref_target(&repo, &list_ref(list))?.map(RevisionId::from_oid))
+    }
+
+    /// Reads the current settings record of `list`.
+    ///
+    /// # Errors
+    /// `Corrupt` for an unreadable record, otherwise the Git error.
+    pub fn read_list_record(&self, list: Uuid) -> Result<Option<ListRecord>, CheckpointError> {
+        let repo = self.repo()?;
+        let Some(commit) = ref_tip(&repo, &list_ref(list))? else {
+            return Ok(None);
+        };
+        read_blob(&commit.tree()?, &list_record_path(list))?
+            .map(|bytes| parse_list_record(&commit, list, &bytes))
+            .transpose()
+    }
+
+    /// Reads the current version of `item` in `list`.
+    ///
+    /// # Errors
+    /// `Corrupt` for an unreadable record, otherwise the Git error.
+    pub fn read_item(&self, list: Uuid, item: Uuid) -> Result<Option<ItemRecord>, CheckpointError> {
+        let repo = self.repo()?;
+        let Some(commit) = ref_tip(&repo, &list_ref(list))? else {
+            return Ok(None);
+        };
+        read_item_from_commit(&commit, list, item)
+    }
+
+    /// Reads `item` from the tree held by `at`.
+    ///
+    /// # Errors
+    /// `Corrupt` for an unreadable record, otherwise the Git error.
+    pub fn read_item_at(
+        &self,
+        list: Uuid,
+        item: Uuid,
+        at: &RevisionId,
+    ) -> Result<Option<ItemRecord>, CheckpointError> {
+        let repo = self.repo()?;
+        let Some(object) = repo.try_find_object(at.to_oid()?)? else {
+            return Ok(None);
+        };
+        let Ok(commit) = object.try_into_commit() else {
+            return Ok(None);
+        };
+        read_item_from_commit(&commit, list, item)
+    }
+
+    /// Reads every current item in `list`, in no particular order.
+    ///
+    /// # Errors
+    /// `Corrupt` for an unreadable or misplaced record, otherwise the Git error.
+    pub fn read_items(&self, list: Uuid) -> Result<Vec<ItemRecord>, CheckpointError> {
+        let repo = self.repo()?;
+        let Some(commit) = ref_tip(&repo, &list_ref(list))? else {
+            return Ok(Vec::new());
+        };
+        read_sharded(&repo, &commit, &items_dir(list), parse_item)
+    }
+
+    /// Lists commits that changed `item`, newest first and excluding `before` when supplied.
+    ///
+    /// # Errors
+    /// Returns a Git error if history cannot be read.
+    pub fn item_history(
+        &self,
+        list: Uuid,
+        item: Uuid,
+        before: Option<&RevisionId>,
+        limit: usize,
+    ) -> Result<Vec<ItemVersion>, CheckpointError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let repo = self.repo()?;
+        let mut current = match before {
+            Some(revision) => {
+                let Some(object) = repo.try_find_object(revision.to_oid()?)? else {
+                    return Ok(Vec::new());
+                };
+                let Ok(commit) = object.try_into_commit() else {
+                    return Ok(Vec::new());
+                };
+                commit.parent_ids().next().map(gix::Id::detach)
+            }
+            None => ref_target(&repo, &list_ref(list))?,
+        };
+        let path = item_path(list, item);
+        let mut versions = Vec::new();
+        while let Some(oid) = current {
+            let commit = repo.find_commit(oid)?;
+            let parent_id = commit.parent_ids().next().map(gix::Id::detach);
+            let parent_blob = match parent_id {
+                Some(parent) => blob_id(&repo.find_commit(parent)?, &path)?,
+                None => None,
+            };
+            if blob_id(&commit, &path)? != parent_blob {
+                let time = commit.time()?;
+                let at = time
+                    .format(gix::date::time::format::ISO8601_STRICT)
+                    .map_err(GitError::new)?;
+                versions.push(ItemVersion {
+                    revision: RevisionId::from_oid(commit.id().detach()),
+                    at,
+                    by: commit_author(&commit)?,
+                    message: String::from_utf8_lossy(commit.message_raw()?)
+                        .trim_end_matches('\n')
+                        .to_owned(),
+                });
+                if versions.len() == limit {
+                    break;
+                }
+            }
+            current = parent_id;
+        }
+        Ok(versions)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::*;
+    use crate::store::{MAIN, ref_target};
+    use crate::{
+        Author, CheckpointError, RevisionStore, SCHEMA_REF, Stamp, TreeChange, TreeRecord,
+    };
+    use serde_json::{Map, Value, json};
+    use uuid::Uuid;
+
+    fn author(id: &str) -> Author {
+        Author {
+            id: id.into(),
+            name: id.into(),
+        }
+    }
+
+    fn stamp(by: &str) -> Stamp {
+        Stamp {
+            at: "2026-12-03T12:00:00Z".into(),
+            by: author(by),
+        }
+    }
+
+    fn list_record(id: Uuid) -> ListRecord {
+        ListRecord {
+            schema: 1,
+            id,
+            site: Uuid::new_v4(),
+            content_type: Uuid::new_v4(),
+            database: "main".into(),
+            description: "Orders".into(),
+            created: stamp("ann"),
+        }
+    }
+
+    fn item(list: Uuid, id: Uuid, value: i64) -> ItemRecord {
+        let mut values = Map::new();
+        values.insert("11111111-1111-4111-8111-111111111111".into(), json!(value));
+        ItemRecord {
+            schema: 1,
+            id,
+            list,
+            content_type: TypeRef {
+                id: Uuid::new_v4(),
+                version: 1,
+            },
+            values,
+            groups: Map::new(),
+            created: stamp("ann"),
+            modified: None,
+            deleted: None,
+            bin_stage: None,
+            purged: None,
+        }
+    }
+
+    fn store() -> (tempfile::TempDir, RevisionStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RevisionStore::open(&dir.path().join("lib.git")).unwrap();
+        (dir, store)
+    }
+
+    fn save(
+        store: &RevisionStore,
+        list: Uuid,
+        by: &Author,
+        message: &str,
+        record: Option<&ListRecord>,
+        items: &[ItemRecord],
+    ) -> crate::RevisionId {
+        let tip = store.list_tip(list).unwrap();
+        store
+            .write_list(&ListChange {
+                author: by,
+                message,
+                list,
+                expected_tip: tip.as_ref(),
+                list_record: record,
+                items,
+                remove: &[],
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn items_commit_on_the_list_ref() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let record = list_record(list);
+        let one = item(list, Uuid::new_v4(), 1);
+        let repo = store.repo().unwrap();
+        let main = ref_target(&repo, MAIN).unwrap();
+        let schema = ref_target(&repo, SCHEMA_REF).unwrap();
+        let revision = save(
+            &store,
+            list,
+            &author("ann"),
+            "Create",
+            Some(&record),
+            &[one],
+        );
+        let repo = store.repo().unwrap();
+        assert_eq!(ref_target(&repo, MAIN).unwrap(), main);
+        assert_eq!(ref_target(&repo, SCHEMA_REF).unwrap(), schema);
+        assert_eq!(store.list_tip(list).unwrap(), Some(revision.clone()));
+        assert_eq!(
+            repo.find_commit(revision.to_oid().unwrap())
+                .unwrap()
+                .parent_ids()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn two_lists_do_not_share_history() {
+        let (_dir, store) = store();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let a_item = Uuid::new_v4();
+        let b_item = Uuid::new_v4();
+        save(
+            &store,
+            a,
+            &author("ann"),
+            "A",
+            Some(&list_record(a)),
+            &[item(a, a_item, 1)],
+        );
+        save(
+            &store,
+            b,
+            &author("bob"),
+            "B",
+            Some(&list_record(b)),
+            &[item(b, b_item, 2)],
+        );
+        assert!(store.read_item(a, b_item).unwrap().is_none());
+        assert!(store.read_item(b, a_item).unwrap().is_none());
+        assert_ne!(store.list_tip(a).unwrap(), store.list_tip(b).unwrap());
+    }
+
+    #[test]
+    fn stale_tip_is_refused() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let first = save(
+            &store,
+            list,
+            &author("ann"),
+            "First",
+            None,
+            &[item(list, id, 1)],
+        );
+        let second = save(
+            &store,
+            list,
+            &author("ann"),
+            "Second",
+            None,
+            &[item(list, id, 2)],
+        );
+        let result = store.write_list(&ListChange {
+            author: &author("bob"),
+            message: "Stale",
+            list,
+            expected_tip: Some(&first),
+            list_record: None,
+            items: &[item(list, id, 3)],
+            remove: &[],
+        });
+        assert!(
+            matches!(result, Err(CheckpointError::Stale { current: Some(ref id) }) if id == &second)
+        );
+        assert_eq!(store.list_tip(list).unwrap(), Some(second));
+        assert_eq!(
+            store
+                .read_item(list, id)
+                .unwrap()
+                .unwrap()
+                .values
+                .values()
+                .next(),
+            Some(&Value::from(2))
+        );
+    }
+
+    #[test]
+    fn history_lists_only_commits_that_changed_the_item() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        save(
+            &store,
+            list,
+            &author("ann"),
+            "A1",
+            None,
+            &[item(list, a, 1)],
+        );
+        save(
+            &store,
+            list,
+            &author("bob"),
+            "B1",
+            None,
+            &[item(list, b, 1)],
+        );
+        save(
+            &store,
+            list,
+            &author("cam"),
+            "A2",
+            None,
+            &[item(list, a, 2)],
+        );
+        save(
+            &store,
+            list,
+            &author("dan"),
+            "B2",
+            None,
+            &[item(list, b, 2)],
+        );
+        save(
+            &store,
+            list,
+            &author("eve"),
+            "A3",
+            None,
+            &[item(list, a, 3)],
+        );
+        let history = store.item_history(list, a, None, 20).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(
+            history.iter().map(|v| v.by.id.as_str()).collect::<Vec<_>>(),
+            vec!["eve", "cam", "ann"]
+        );
+        assert_eq!(
+            history
+                .iter()
+                .map(|v| v.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A3", "A2", "A1"]
+        );
+    }
+
+    #[test]
+    fn read_item_at_gives_the_old_values() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let first = save(
+            &store,
+            list,
+            &author("ann"),
+            "First",
+            None,
+            &[item(list, id, 1)],
+        );
+        save(
+            &store,
+            list,
+            &author("bob"),
+            "Second",
+            None,
+            &[item(list, id, 2)],
+        );
+        let old = store.read_item_at(list, id, &first).unwrap().unwrap();
+        assert_eq!(old.values.values().next(), Some(&Value::from(1)));
+    }
+
+    #[test]
+    fn tree_accepts_list_kind() {
+        let (_dir, store) = store();
+        let id = Uuid::new_v4();
+        let records = [TreeRecord {
+            schema: 1,
+            id,
+            kind: "list".into(),
+            parent: Some(Uuid::new_v4()),
+            site: Uuid::new_v4(),
+            name: "Orders".into(),
+            created: stamp("ann"),
+            deleted: None,
+            bin_stage: None,
+            deleted_with: None,
+            purged: None,
+        }];
+        store
+            .write_tree(&TreeChange {
+                author: &author("ann"),
+                message: "Create list",
+                records: &records,
+            })
+            .unwrap();
+        assert_eq!(
+            store.read_tree_record(id).unwrap(),
+            Some(records[0].clone())
+        );
+    }
+}
