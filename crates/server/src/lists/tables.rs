@@ -1,0 +1,544 @@
+//! Bringing each list's generated PostgreSQL tables in line with its resolved content type.
+
+use std::collections::{HashMap, HashSet};
+
+use collab_core::ids::NodeId;
+use records::{Applied, ColumnMap, GroupMap, ListMap, NewEvent, StructureStep, pg_type};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
+use crate::AppState;
+
+struct DesiredField<'a> {
+    field: &'a ResolvedField,
+    group: Option<Uuid>,
+}
+
+struct PlannedGroups {
+    steps: Vec<StructureStep>,
+    maps: HashMap<Uuid, GroupMap>,
+    desired: HashSet<Uuid>,
+    next_group: i32,
+}
+
+impl PlannedGroups {
+    fn new(next_group: i32) -> Self {
+        Self {
+            steps: Vec::new(),
+            maps: HashMap::new(),
+            desired: HashSet::new(),
+            next_group,
+        }
+    }
+
+    fn visit(&mut self, group: &ResolvedGroup, parent: Option<Uuid>, map: &ListMap) {
+        self.desired.insert(group.id);
+        let physical_parent = parent;
+        let group_map = if let Some(existing) = map.groups.get(&group.id) {
+            existing.clone()
+        } else {
+            let group_no = group.repeating.then(|| {
+                let number = self.next_group;
+                self.next_group += 1;
+                number
+            });
+            let new_map = GroupMap {
+                group: group.id,
+                parent_group: physical_parent,
+                repeating: group.repeating,
+                group_no,
+                item_indexed: false,
+                parent_indexed: false,
+            };
+            if group.repeating {
+                self.steps
+                    .push(StructureStep::add_group(map.table_no, new_map.clone()));
+            } else {
+                self.steps
+                    .push(StructureStep::record_group(new_map.clone()));
+            }
+            new_map
+        };
+        if let Some(group_no) = group_map.group_no {
+            if !group_map.item_indexed {
+                self.steps.push(StructureStep::CreateGroupIndex {
+                    table_no: map.table_no,
+                    group_no,
+                    parent: false,
+                });
+            }
+            if !group_map.parent_indexed {
+                self.steps.push(StructureStep::CreateGroupIndex {
+                    table_no: map.table_no,
+                    group_no,
+                    parent: true,
+                });
+            }
+        }
+        let child_parent = if group.repeating {
+            Some(group.id)
+        } else {
+            parent
+        };
+        self.maps.insert(group.id, group_map);
+        for child in &group.groups {
+            self.visit(child, child_parent, map);
+        }
+    }
+}
+
+fn desired_fields<'a>(
+    group: &'a ResolvedGroup,
+    parent: Option<Uuid>,
+    fields: &mut Vec<DesiredField<'a>>,
+) {
+    fields.extend(group.fields.iter().map(|field| DesiredField {
+        field,
+        group: parent,
+    }));
+    for child in &group.groups {
+        let child_parent = if child.repeating {
+            Some(child.id)
+        } else {
+            parent
+        };
+        desired_fields(child, child_parent, fields);
+    }
+}
+
+fn group_number(group: Option<Uuid>, groups: &HashMap<Uuid, GroupMap>) -> Option<i32> {
+    group
+        .and_then(|id| groups.get(&id))
+        .and_then(|map| map.group_no)
+}
+
+fn index_step(
+    table_no: i32,
+    group_no: Option<i32>,
+    map: &ColumnMap,
+    field: &ResolvedField,
+) -> Option<StructureStep> {
+    let unique = field.uses.unique;
+    let wanted = unique || field.uses.indexed;
+    (wanted && (!map.indexed || unique && !map.unique)).then_some(StructureStep::CreateIndex {
+        table_no,
+        group_no,
+        column_no: map.column_no,
+        unique,
+    })
+}
+
+/// Plans the generated DDL and mapping changes needed to match a resolved content type.
+#[must_use]
+pub fn plan_structure(resolved: &ResolvedType, map: &ListMap) -> Vec<StructureStep> {
+    let mut steps = Vec::new();
+    if !map.item_exists {
+        steps.push(StructureStep::create_item_table(map.table_no));
+    }
+
+    let mut groups = PlannedGroups::new(map.next_group);
+    for group in &resolved.root.groups {
+        groups.visit(group, None, map);
+    }
+    steps.append(&mut groups.steps);
+
+    let mut wanted_fields = Vec::new();
+    desired_fields(&resolved.root, None, &mut wanted_fields);
+    let desired_columns: HashSet<Uuid> = wanted_fields
+        .iter()
+        .map(|wanted| wanted.field.column.id)
+        .collect();
+
+    let mut drops: Vec<_> = map
+        .columns
+        .values()
+        .filter(|column| {
+            !desired_columns.contains(&column.column)
+                || wanted_fields.iter().any(|wanted| {
+                    wanted.field.column.id == column.column && wanted.group != column.group
+                })
+        })
+        .cloned()
+        .collect();
+    drops.sort_by_key(|column| column.column_no);
+    for column in drops {
+        steps.push(StructureStep::DropColumn {
+            table_no: map.table_no,
+            group_no: group_number(column.group, &map.groups),
+            map: column,
+        });
+    }
+
+    let moved: HashSet<Uuid> = wanted_fields
+        .iter()
+        .filter_map(|wanted| {
+            map.columns
+                .get(&wanted.field.column.id)
+                .filter(|existing| existing.group != wanted.group)
+                .map(|_| wanted.field.column.id)
+        })
+        .collect();
+    let mut next_column = map.next_column;
+    for wanted in wanted_fields {
+        let existing = map.columns.get(&wanted.field.column.id);
+        if existing.is_none() || moved.contains(&wanted.field.column.id) {
+            let (data_type, shown) = pg_type(&wanted.field.column.kind);
+            let column = ColumnMap {
+                column: wanted.field.column.id,
+                group: wanted.group,
+                column_no: next_column,
+                pg_type: data_type.into(),
+                indexed: false,
+                unique: false,
+            };
+            next_column += 1;
+            let group_no = group_number(wanted.group, &groups.maps);
+            steps.push(StructureStep::add_column(
+                map.table_no,
+                group_no,
+                column.clone(),
+                shown,
+            ));
+            if let Some(index) = index_step(map.table_no, group_no, &column, wanted.field) {
+                steps.push(index);
+            }
+        } else if let Some(existing) = existing {
+            let group_no = group_number(wanted.group, &groups.maps);
+            if let Some(index) = index_step(map.table_no, group_no, existing, wanted.field) {
+                steps.push(index);
+            }
+        }
+    }
+
+    let mut removed_groups: Vec<_> = map
+        .groups
+        .values()
+        .filter(|group| !groups.desired.contains(&group.group))
+        .cloned()
+        .collect();
+    removed_groups.sort_by_key(|group| std::cmp::Reverse(group.group_no.unwrap_or_default()));
+    for group in removed_groups {
+        steps.push(StructureStep::DropGroup {
+            table_no: map.table_no,
+            map: group,
+        });
+    }
+    steps
+}
+
+/// Applies one list's resolved content type to its generated PostgreSQL tables.
+///
+/// Returns `false` when a DDL lock could not be acquired within two seconds and the list was
+/// left pending for a later retry.
+pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListError> {
+    let db = state.db();
+    let list_row = db.list(list).await?.ok_or(ListError::Unavailable)?;
+    let types = db
+        .types(Some(list_row.site))
+        .await?
+        .into_iter()
+        .map(|row| (row.record.id, row.record))
+        .collect::<HashMap<_, _>>();
+    let columns = db
+        .columns(Some(list_row.site))
+        .await?
+        .into_iter()
+        .map(|row| (row.record.id, row.record))
+        .collect::<HashMap<_, _>>();
+    let resolved = super::resolve(list_row.content_type, &types, &columns)?;
+    let map = db.list_map(list).await?;
+    let steps = plan_structure(&resolved, &map);
+    let should_record = map.structure_pending || !steps.is_empty();
+    if db.apply_steps(list, &steps).await? == Applied::Pending {
+        return Ok(false);
+    }
+    if should_record {
+        let (columns_added, columns_dropped, tables_added, tables_dropped) = steps
+            .iter()
+            .map(StructureStep::counts)
+            .fold((0, 0, 0, 0), |sum, counts| {
+                (
+                    sum.0 + counts.0,
+                    sum.1 + counts.1,
+                    sum.2 + counts.2,
+                    sum.3 + counts.3,
+                )
+            });
+        db.append_event(&NewEvent {
+            kind: "list.structure.changed",
+            actor: None,
+            subject: None,
+            document: None,
+            node: Some(NodeId(list)),
+            detail: json!({
+                "list": list,
+                "columns_added": columns_added,
+                "columns_dropped": columns_dropped,
+                "tables_added": tables_added,
+                "tables_dropped": tables_dropped,
+            }),
+        })
+        .await?;
+    }
+    Ok(true)
+}
+
+/// Applies a changed type to direct and derived lists, one list at a time.
+pub async fn apply_to_lists(state: &AppState, type_id: Uuid) -> Result<(), ListError> {
+    let lists = state.db().lists_affected_by_type(type_id).await?;
+    let mut first_error = None;
+    for list in lists {
+        if let Err(error) = apply_structure(state, list).await {
+            eprintln!("sharecraft-server: list {list} structure could not be applied: {error}");
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Retries every list whose physical structure is pending, returning how many finished.
+pub async fn retry_pending(state: &AppState) -> usize {
+    let lists = match state.db().pending_list_structures().await {
+        Ok(lists) => lists,
+        Err(error) => {
+            eprintln!("sharecraft-server: pending list structures could not be read: {error}");
+            return 0;
+        }
+    };
+    let mut finished = 0;
+    for list in lists {
+        match apply_structure(state, list).await {
+            Ok(true) => finished += 1,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("sharecraft-server: list {list} structure retry failed: {error}");
+            }
+        }
+    }
+    finished
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
+mod tests {
+    use std::collections::HashMap;
+
+    use records::{ColumnMap, GroupMap, ListMap, StructureStep};
+    use revisions::{Author, ColumnKind, ColumnRecord, FieldUse, Level, Stamp};
+    use uuid::Uuid;
+
+    use super::plan_structure;
+    use crate::lists::{ResolvedField, ResolvedGroup, ResolvedType};
+
+    fn id(value: u128) -> Uuid {
+        Uuid::from_u128(value)
+    }
+
+    fn field(value: u128, kind: ColumnKind) -> ResolvedField {
+        let column = id(value);
+        ResolvedField {
+            column: ColumnRecord {
+                schema: 1,
+                id: column,
+                level: Level::Org,
+                name: format!("Field {value}"),
+                description: String::new(),
+                group: String::new(),
+                kind,
+                created: Stamp {
+                    at: "2026-12-03T12:00:00Z".into(),
+                    by: Author {
+                        id: id(900).to_string(),
+                        name: "Ann Tester".into(),
+                    },
+                },
+                changed: None,
+            },
+            uses: FieldUse {
+                column,
+                required: false,
+                hidden: false,
+                default: None,
+                read_only: false,
+                indexed: false,
+                unique: false,
+            },
+        }
+    }
+
+    fn text(value: u128) -> ResolvedField {
+        field(
+            value,
+            ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        )
+    }
+
+    fn group(
+        value: u128,
+        repeating: bool,
+        fields: Vec<ResolvedField>,
+        groups: Vec<ResolvedGroup>,
+    ) -> ResolvedGroup {
+        ResolvedGroup {
+            id: id(value),
+            name: format!("Group {value}"),
+            repeating,
+            fields,
+            groups,
+        }
+    }
+
+    fn resolved(fields: Vec<ResolvedField>, groups: Vec<ResolvedGroup>) -> ResolvedType {
+        ResolvedType {
+            id: id(1),
+            version: 1,
+            chain: vec![(id(1), 1)],
+            root: group(1, false, fields, groups),
+        }
+    }
+
+    fn empty_map() -> ListMap {
+        ListMap {
+            list: id(2),
+            table_no: 17,
+            next_column: 1,
+            next_group: 1,
+            structure_pending: false,
+            item_exists: false,
+            columns: HashMap::new(),
+            groups: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn plan_for_new_list_creates_everything() {
+        let person = field(
+            11,
+            ColumnKind::Person {
+                multiple: false,
+                groups: false,
+            },
+        );
+        let lines = group(20, true, vec![text(12)], Vec::new());
+
+        let steps = plan_structure(&resolved(vec![person], vec![lines]), &empty_map());
+
+        assert!(matches!(
+            steps[0],
+            StructureStep::CreateItemTable { table_no: 17 }
+        ));
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            StructureStep::AddGroup { map, .. } if map.group == id(20) && map.group_no == Some(1)
+        )));
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| matches!(step, StructureStep::AddColumn { .. }))
+                .count(),
+            2
+        );
+        assert!(steps.iter().filter_map(StructureStep::sql).any(|sql| {
+            sql == "alter table lt_17 add column c_1 uuid, add column c_1_shown text"
+        }));
+    }
+
+    #[test]
+    fn plan_adds_only_whats_missing() {
+        let mut map = empty_map();
+        map.item_exists = true;
+        map.next_column = 2;
+        map.columns.insert(
+            id(10),
+            ColumnMap {
+                column: id(10),
+                group: None,
+                column_no: 1,
+                pg_type: "text".into(),
+                indexed: false,
+                unique: false,
+            },
+        );
+
+        let steps = plan_structure(&resolved(vec![text(10), text(11)], Vec::new()), &map);
+
+        assert_eq!(steps.len(), 1);
+        assert!(matches!(
+            &steps[0],
+            StructureStep::AddColumn { map, .. }
+                if map.column == id(11) && map.column_no == 2
+        ));
+    }
+
+    #[test]
+    fn plan_drops_removed_field_and_group() {
+        let mut map = empty_map();
+        map.item_exists = true;
+        map.columns.insert(
+            id(10),
+            ColumnMap {
+                column: id(10),
+                group: Some(id(20)),
+                column_no: 1,
+                pg_type: "text".into(),
+                indexed: false,
+                unique: false,
+            },
+        );
+        map.groups.insert(
+            id(20),
+            GroupMap {
+                group: id(20),
+                parent_group: None,
+                repeating: true,
+                group_no: Some(1),
+                item_indexed: true,
+                parent_indexed: true,
+            },
+        );
+
+        let steps = plan_structure(&resolved(Vec::new(), Vec::new()), &map);
+
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| matches!(step, StructureStep::DropColumn { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| matches!(step, StructureStep::DropGroup { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn single_group_fields_live_in_parent_table() {
+        let nested_single = group(40, false, vec![text(14)], Vec::new());
+        let repeating = group(30, true, vec![text(13)], vec![nested_single]);
+        let single = group(20, false, vec![text(12)], vec![repeating]);
+
+        let steps = plan_structure(&resolved(vec![text(11)], vec![single]), &empty_map());
+        let destinations: HashMap<Uuid, Option<Uuid>> = steps
+            .iter()
+            .filter_map(|step| match step {
+                StructureStep::AddColumn { map, .. } => Some((map.column, map.group)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(destinations[&id(11)], None);
+        assert_eq!(destinations[&id(12)], None);
+        assert_eq!(destinations[&id(13)], Some(id(30)));
+        assert_eq!(destinations[&id(14)], Some(id(30)));
+    }
+}

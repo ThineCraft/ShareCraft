@@ -398,6 +398,7 @@ pub async fn sweep_once(state: &AppState, now: OffsetDateTime) -> usize {
     crate::blobs::settle_stale_claims(state, now).await;
     crate::api::uploads::sweep_uploads(state, now).await;
     crate::tree::purge_due(state, now).await;
+    crate::lists::tables::retry_pending(state).await;
     crate::tree::purge_due_sites(state, now).await;
     crate::source_write::sweep_holds(state, now).await;
     let erased = crate::projection::sweep_unnamed(state, now).await;

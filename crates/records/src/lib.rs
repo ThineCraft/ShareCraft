@@ -22,6 +22,7 @@ mod insights;
 mod libraries;
 mod links;
 mod list_schema;
+mod list_tables;
 mod live;
 mod navigation;
 pub mod policies;
@@ -86,6 +87,9 @@ pub use libraries::{
 };
 pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
 pub use list_schema::{ColumnRow, ListRow, TypeRow};
+pub use list_tables::{
+    Applied, ColumnMap, GroupMap, ListMap, StructureStep, group_table, item_table, pg_type,
+};
 pub use live::{
     GoneReason, LIVE_CANCEL_BYTES, LIVE_KEEP_DAYS, LiveBehind, LiveCheckpointRow,
     LiveCheckpointWriter, LiveDisputeMark, LiveEntryRow, LiveLoaded, LiveLocal, LiveParticipantRow,

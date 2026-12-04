@@ -1,0 +1,899 @@
+//! Physical PostgreSQL tables generated for each list.
+
+use std::collections::HashMap;
+
+use revisions::ColumnKind;
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::{Db, DbError};
+
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+
+/// The generated item-table name for a list's permanent table number.
+#[must_use]
+pub fn item_table(table_no: i32) -> String {
+    format!("lt_{table_no}")
+}
+
+/// The generated table name for one repeating group of a list.
+#[must_use]
+pub fn group_table(table_no: i32, group_no: i32) -> String {
+    format!("lt_{table_no}_g_{group_no}")
+}
+
+fn column_name(column_no: i32) -> String {
+    format!("c_{column_no}")
+}
+
+fn shown_name(column_no: i32) -> String {
+    format!("c_{column_no}_shown")
+}
+
+/// The PostgreSQL value type for a column kind and whether it also has a shown-text column.
+#[must_use]
+pub fn pg_type(kind: &ColumnKind) -> (&'static str, bool) {
+    match kind {
+        ColumnKind::Text { .. } => ("text", false),
+        ColumnKind::Number { .. } => ("numeric", false),
+        ColumnKind::Currency { .. } => ("numeric(19,4)", false),
+        ColumnKind::Date { time: false } => ("date", false),
+        ColumnKind::Date { time: true } => ("timestamptz", false),
+        ColumnKind::YesNo { .. } => ("boolean", false),
+        ColumnKind::Choice {
+            multiple: false, ..
+        } => ("text", false),
+        ColumnKind::Choice { multiple: true, .. } => ("text[]", false),
+        ColumnKind::Person {
+            multiple: false, ..
+        }
+        | ColumnKind::Lookup { .. } => ("uuid", true),
+        ColumnKind::Person { multiple: true, .. } => ("uuid[]", true),
+    }
+}
+
+/// One field's stable mapping to a generated physical column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnMap {
+    /// The reusable column definition.
+    pub column: Uuid,
+    /// The repeating group whose table holds it, or the item table when absent.
+    pub group: Option<Uuid>,
+    /// The number in its generated `c_<n>` name.
+    pub column_no: i32,
+    /// The PostgreSQL type recorded when the column was created.
+    pub pg_type: String,
+    /// Whether an index currently covers the physical value column.
+    pub indexed: bool,
+    /// Whether that covering index is unique.
+    pub unique: bool,
+}
+
+impl ColumnMap {
+    fn shown(&self) -> bool {
+        matches!(self.pg_type.as_str(), "uuid" | "uuid[]")
+    }
+}
+
+/// One content-type group's stable mapping to an optional generated table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupMap {
+    /// The group's lasting identifier.
+    pub group: Uuid,
+    /// Its nearest repeating ancestor, if one exists.
+    pub parent_group: Option<Uuid>,
+    /// Whether this group gets its own table.
+    pub repeating: bool,
+    /// The number in its generated group-table name, only for repeating groups.
+    pub group_no: Option<i32>,
+    /// Whether the repeating table has its `item_id` index.
+    pub item_indexed: bool,
+    /// Whether the repeating table has its `parent_entry_id` index.
+    pub parent_indexed: bool,
+}
+
+/// The physical mapping and allocation counters for one list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListMap {
+    /// The list's identifier.
+    pub list: Uuid,
+    /// The number in its generated item-table name.
+    pub table_no: i32,
+    /// The next unused generated field-column number.
+    pub next_column: i32,
+    /// The next unused generated repeating-group number.
+    pub next_group: i32,
+    /// Whether a previous structure run stopped before finishing.
+    pub structure_pending: bool,
+    /// Whether the generated item table already exists.
+    pub item_exists: bool,
+    /// Field mappings by column identifier.
+    pub columns: HashMap<Uuid, ColumnMap>,
+    /// Group mappings by group identifier.
+    pub groups: HashMap<Uuid, GroupMap>,
+}
+
+/// One independently applied physical-structure operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StructureStep {
+    /// Create the list's base item table.
+    CreateItemTable {
+        /// The number in the generated table name.
+        table_no: i32,
+    },
+    /// Create and record a repeating group table.
+    AddGroup {
+        /// The list item-table number.
+        table_no: i32,
+        /// The mapping recorded with the new table.
+        map: GroupMap,
+    },
+    /// Record a single group, which has no table of its own.
+    RecordGroup {
+        /// The mapping to record.
+        map: GroupMap,
+    },
+    /// Add and record one logical field and its optional shown-text column.
+    AddColumn {
+        /// The list item-table number.
+        table_no: i32,
+        /// The containing repeating group's physical number, if any.
+        group_no: Option<i32>,
+        /// The mapping recorded with the new column.
+        map: ColumnMap,
+        /// Whether to add the paired shown-text column.
+        shown: bool,
+    },
+    /// Add a field index without a surrounding transaction.
+    CreateIndex {
+        /// The list item-table number.
+        table_no: i32,
+        /// The containing repeating group's physical number, if any.
+        group_no: Option<i32>,
+        /// The generated field-column number.
+        column_no: i32,
+        /// Whether the index enforces uniqueness.
+        unique: bool,
+    },
+    /// Add one of a repeating group table's fixed relationship indexes.
+    CreateGroupIndex {
+        /// The list item-table number.
+        table_no: i32,
+        /// The generated repeating-group number.
+        group_no: i32,
+        /// Whether this is the `parent_entry_id` index rather than `item_id`.
+        parent: bool,
+    },
+    /// Drop one logical field and forget its mapping.
+    DropColumn {
+        /// The list item-table number.
+        table_no: i32,
+        /// The containing repeating group's physical number, if any.
+        group_no: Option<i32>,
+        /// The mapping to remove.
+        map: ColumnMap,
+    },
+    /// Drop or forget a group and remove its mapping.
+    DropGroup {
+        /// The list item-table number.
+        table_no: i32,
+        /// The mapping to remove.
+        map: GroupMap,
+    },
+}
+
+impl StructureStep {
+    /// A step that creates a list's base item table.
+    #[must_use]
+    pub fn create_item_table(table_no: i32) -> Self {
+        Self::CreateItemTable { table_no }
+    }
+
+    /// A step that creates and records a repeating group table.
+    #[must_use]
+    pub fn add_group(table_no: i32, map: GroupMap) -> Self {
+        Self::AddGroup { table_no, map }
+    }
+
+    /// A step that records a single group without making a table.
+    #[must_use]
+    pub fn record_group(map: GroupMap) -> Self {
+        Self::RecordGroup { map }
+    }
+
+    /// A step that adds and records one field.
+    #[must_use]
+    pub fn add_column(table_no: i32, group_no: Option<i32>, map: ColumnMap, shown: bool) -> Self {
+        Self::AddColumn {
+            table_no,
+            group_no,
+            map,
+            shown,
+        }
+    }
+
+    /// The DDL statement for this step, or none for a metadata-only single group.
+    #[must_use]
+    pub fn sql(&self) -> Option<String> {
+        match self {
+            Self::CreateItemTable { table_no } => Some(format!(
+                "create table {} (id uuid primary key, version text not null, \
+                 type_version int not null, created_at timestamptz not null, \
+                 created_by uuid not null, modified_at timestamptz not null, \
+                 modified_by uuid not null, deleted_at timestamptz null, \
+                 bin_stage smallint null, deleted_with uuid null, \
+                 unconverted boolean not null default false)",
+                item_table(*table_no)
+            )),
+            Self::AddGroup { table_no, map } => map.group_no.map(|group_no| {
+                format!(
+                    "create table {} (id uuid primary key, item_id uuid not null references \
+                     {}(id) on delete cascade, parent_entry_id uuid null, pos int not null)",
+                    group_table(*table_no, group_no),
+                    item_table(*table_no)
+                )
+            }),
+            Self::RecordGroup { .. } => None,
+            Self::AddColumn {
+                table_no,
+                group_no,
+                map,
+                shown,
+            } => {
+                let table = physical_table(*table_no, *group_no);
+                let mut sql = format!(
+                    "alter table {table} add column {} {}",
+                    column_name(map.column_no),
+                    map.pg_type
+                );
+                if *shown {
+                    sql.push_str(&format!(", add column {} text", shown_name(map.column_no)));
+                }
+                Some(sql)
+            }
+            Self::CreateIndex {
+                table_no,
+                group_no,
+                column_no,
+                unique,
+            } => {
+                let table = physical_table(*table_no, *group_no);
+                let qualifier = if *unique { "unique " } else { "" };
+                let predicate = if *unique && group_no.is_none() {
+                    " where deleted_at is null"
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "create {qualifier}index concurrently on {table} ({}){predicate}",
+                    column_name(*column_no)
+                ))
+            }
+            Self::CreateGroupIndex {
+                table_no,
+                group_no,
+                parent,
+            } => Some(format!(
+                "create index concurrently on {} ({})",
+                group_table(*table_no, *group_no),
+                if *parent {
+                    "parent_entry_id"
+                } else {
+                    "item_id"
+                }
+            )),
+            Self::DropColumn {
+                table_no,
+                group_no,
+                map,
+            } => {
+                let table = physical_table(*table_no, *group_no);
+                let mut sql = format!(
+                    "alter table {table} drop column {}",
+                    column_name(map.column_no)
+                );
+                if map.shown() {
+                    sql.push_str(&format!(", drop column {}", shown_name(map.column_no)));
+                }
+                Some(sql)
+            }
+            Self::DropGroup { table_no, map } => map
+                .group_no
+                .map(|group_no| format!("drop table {}", group_table(*table_no, group_no))),
+        }
+    }
+
+    /// Whether the step must run outside a transaction for PostgreSQL's concurrent-index rule.
+    #[must_use]
+    pub fn concurrent(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateIndex { .. } | Self::CreateGroupIndex { .. }
+        )
+    }
+
+    /// The logical columns and physical tables added and dropped by this step.
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        match self {
+            Self::CreateItemTable { .. } | Self::AddGroup { .. } => (0, 0, 1, 0),
+            Self::AddColumn { .. } => (1, 0, 0, 0),
+            Self::DropColumn { .. } => (0, 1, 0, 0),
+            Self::DropGroup { map, .. } if map.repeating => (0, 0, 0, 1),
+            Self::RecordGroup { .. }
+            | Self::CreateIndex { .. }
+            | Self::CreateGroupIndex { .. }
+            | Self::DropGroup { .. } => (0, 0, 0, 0),
+        }
+    }
+}
+
+fn physical_table(table_no: i32, group_no: Option<i32>) -> String {
+    group_no.map_or_else(
+        || item_table(table_no),
+        |group| group_table(table_no, group),
+    )
+}
+
+/// The result of applying a sequence of structure steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// Every step completed and the list is ready.
+    Done,
+    /// A DDL lock could not be taken within two seconds; a later run must resume.
+    Pending,
+}
+
+fn number_after(value: &str, prefix: &str) -> Result<i32, DbError> {
+    let number = value
+        .strip_prefix(prefix)
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|number| *number > 0)
+        .ok_or_else(|| DbError::new(format!("invalid generated name {value:?}")))?;
+    Ok(number)
+}
+
+async fn index_state(pool: &PgPool, table: &str, column: &str) -> Result<(bool, bool), DbError> {
+    let rows = sqlx::query(
+        "select index_row.indisunique \
+         from pg_class table_class \
+         join pg_namespace namespace on namespace.oid = table_class.relnamespace \
+         join pg_index index_row on index_row.indrelid = table_class.oid \
+         join pg_attribute attribute on attribute.attrelid = table_class.oid \
+             and attribute.attnum = any(index_row.indkey) \
+         where namespace.nspname = current_schema() and table_class.relname = $1 \
+             and attribute.attname = $2 and index_row.indisvalid \
+             and index_row.indnkeyatts = 1",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_all(pool)
+    .await?;
+    Ok((
+        !rows.is_empty(),
+        rows.iter().any(|row| row.get::<bool, _>("indisunique")),
+    ))
+}
+
+impl Db {
+    /// Reads one list's generated-table mappings and current physical index state.
+    pub async fn list_map(&self, list: Uuid) -> Result<ListMap, DbError> {
+        let row = sqlx::query(
+            "select table_no, next_column, next_group, structure_pending \
+             from lists where id = $1",
+        )
+        .bind(list)
+        .fetch_optional(self.pool())
+        .await?
+        .ok_or_else(|| DbError::new(format!("unknown list {list}")))?;
+        let table_no: i32 = row.get("table_no");
+        let table = item_table(table_no);
+        let item_exists: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+            .bind(&table)
+            .fetch_one(self.pool())
+            .await?;
+
+        let group_rows = sqlx::query(
+            "select group_id, parent_group, repeating, physical \
+             from list_group_map where list_id = $1 order by group_id",
+        )
+        .bind(list)
+        .fetch_all(self.pool())
+        .await?;
+        let mut groups = HashMap::new();
+        for group_row in group_rows {
+            let group: Uuid = group_row.get("group_id");
+            let physical: Option<String> = group_row.get("physical");
+            let group_no = physical
+                .as_deref()
+                .map(|value| number_after(value, &format!("{table}_g_")))
+                .transpose()?;
+            let (item_indexed, parent_indexed) = match group_no {
+                Some(number) => {
+                    let group_name = group_table(table_no, number);
+                    (
+                        index_state(self.pool(), &group_name, "item_id").await?.0,
+                        index_state(self.pool(), &group_name, "parent_entry_id")
+                            .await?
+                            .0,
+                    )
+                }
+                None => (false, false),
+            };
+            groups.insert(
+                group,
+                GroupMap {
+                    group,
+                    parent_group: group_row.get("parent_group"),
+                    repeating: group_row.get("repeating"),
+                    group_no,
+                    item_indexed,
+                    parent_indexed,
+                },
+            );
+        }
+
+        let column_rows = sqlx::query(
+            "select column_id, group_id, physical, pg_type \
+             from list_column_map where list_id = $1 order by column_id",
+        )
+        .bind(list)
+        .fetch_all(self.pool())
+        .await?;
+        let mut columns = HashMap::new();
+        for column_row in column_rows {
+            let column: Uuid = column_row.get("column_id");
+            let group: Option<Uuid> = column_row.get("group_id");
+            let physical: String = column_row.get("physical");
+            let column_no = number_after(&physical, "c_")?;
+            let target = match group {
+                Some(group) => {
+                    let number = groups
+                        .get(&group)
+                        .and_then(|map| map.group_no)
+                        .ok_or_else(|| DbError::new(format!("missing physical group {group}")))?;
+                    group_table(table_no, number)
+                }
+                None => table.clone(),
+            };
+            let (indexed, unique) =
+                index_state(self.pool(), &target, &column_name(column_no)).await?;
+            columns.insert(
+                column,
+                ColumnMap {
+                    column,
+                    group,
+                    column_no,
+                    pg_type: column_row.get("pg_type"),
+                    indexed,
+                    unique,
+                },
+            );
+        }
+
+        Ok(ListMap {
+            list,
+            table_no,
+            next_column: row.get("next_column"),
+            next_group: row.get("next_group"),
+            structure_pending: row.get("structure_pending"),
+            item_exists,
+            columns,
+            groups,
+        })
+    }
+
+    /// Returns lists whose content type is `type_id` or derives from it, in stable order.
+    pub async fn lists_affected_by_type(&self, type_id: Uuid) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar(
+            "with recursive affected(id) as ( \
+                 select $1::uuid union \
+                 select child.id from content_types child join affected on child.parent = affected.id \
+             ) \
+             select lists.id from lists join affected on affected.id = lists.content_type \
+             order by lists.id",
+        )
+        .bind(type_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(DbError::from)
+    }
+
+    /// Returns lists whose last physical-structure run stopped before completion.
+    pub async fn pending_list_structures(&self) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar("select id from lists where structure_pending order by id")
+            .fetch_all(self.pool())
+            .await
+            .map_err(DbError::from)
+    }
+
+    /// Applies structure steps in order, leaving the list pending after a two-second lock timeout.
+    pub async fn apply_steps(
+        &self,
+        list: Uuid,
+        steps: &[StructureStep],
+    ) -> Result<Applied, DbError> {
+        sqlx::query("update lists set structure_pending = true where id = $1")
+            .bind(list)
+            .execute(self.pool())
+            .await?;
+        for step in steps {
+            let result = if step.concurrent() {
+                match step.sql() {
+                    Some(sql) => sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .execute(self.pool())
+                        .await
+                        .map(drop),
+                    None => Ok(()),
+                }
+            } else {
+                self.apply_transactional_step(list, step).await
+            };
+            match result {
+                Ok(()) => {}
+                Err(sqlx::Error::Database(error))
+                    if error.code().as_deref() == Some(LOCK_NOT_AVAILABLE) =>
+                {
+                    return Ok(Applied::Pending);
+                }
+                Err(error) => return Err(DbError::from(error)),
+            }
+        }
+        sqlx::query("update lists set structure_pending = false where id = $1")
+            .bind(list)
+            .execute(self.pool())
+            .await?;
+        Ok(Applied::Done)
+    }
+
+    async fn apply_transactional_step(
+        &self,
+        list: Uuid,
+        step: &StructureStep,
+    ) -> Result<(), sqlx::Error> {
+        let mut transaction = self.pool().begin().await?;
+        if step.sql().is_some() {
+            sqlx::query("set local lock_timeout = '2s'")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if let Some(sql) = step.sql() {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut *transaction)
+                .await?;
+        }
+        apply_map(&mut transaction, list, step).await?;
+        transaction.commit().await
+    }
+}
+
+async fn apply_map(
+    transaction: &mut Transaction<'_, Postgres>,
+    list: Uuid,
+    step: &StructureStep,
+) -> Result<(), sqlx::Error> {
+    match step {
+        StructureStep::AddGroup { table_no, map } => {
+            insert_group(transaction, list, *table_no, map).await?;
+        }
+        StructureStep::RecordGroup { map } => {
+            insert_group(transaction, list, 0, map).await?;
+        }
+        StructureStep::AddColumn { map, .. } => {
+            sqlx::query(
+                "insert into list_column_map \
+                     (list_id, column_id, group_id, physical, pg_type) \
+                 values ($1, $2, $3, $4, $5)",
+            )
+            .bind(list)
+            .bind(map.column)
+            .bind(map.group)
+            .bind(column_name(map.column_no))
+            .bind(&map.pg_type)
+            .execute(&mut **transaction)
+            .await?;
+            sqlx::query("update lists set next_column = greatest(next_column, $2) where id = $1")
+                .bind(list)
+                .bind(map.column_no + 1)
+                .execute(&mut **transaction)
+                .await?;
+        }
+        StructureStep::DropColumn { map, .. } => {
+            sqlx::query("delete from list_column_map where list_id = $1 and column_id = $2")
+                .bind(list)
+                .bind(map.column)
+                .execute(&mut **transaction)
+                .await?;
+        }
+        StructureStep::DropGroup { map, .. } => {
+            sqlx::query("delete from list_group_map where list_id = $1 and group_id = $2")
+                .bind(list)
+                .bind(map.group)
+                .execute(&mut **transaction)
+                .await?;
+        }
+        StructureStep::CreateItemTable { .. }
+        | StructureStep::CreateIndex { .. }
+        | StructureStep::CreateGroupIndex { .. } => {}
+    }
+    Ok(())
+}
+
+async fn insert_group(
+    transaction: &mut Transaction<'_, Postgres>,
+    list: Uuid,
+    table_no: i32,
+    map: &GroupMap,
+) -> Result<(), sqlx::Error> {
+    let physical = map.group_no.map(|number| group_table(table_no, number));
+    sqlx::query(
+        "insert into list_group_map \
+             (list_id, group_id, parent_group, repeating, physical) \
+         values ($1, $2, $3, $4, $5)",
+    )
+    .bind(list)
+    .bind(map.group)
+    .bind(map.parent_group)
+    .bind(map.repeating)
+    .bind(physical)
+    .execute(&mut **transaction)
+    .await?;
+    if let Some(number) = map.group_no {
+        sqlx::query("update lists set next_group = greatest(next_group, $2) where id = $1")
+            .bind(list)
+            .bind(number + 1)
+            .execute(&mut **transaction)
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::time::Duration;
+
+    use revisions::{Author, ColumnKind, ColumnRecord, Level, Stamp};
+    use sqlx::Executor;
+    use uuid::Uuid;
+
+    use crate::test_support::TestDb;
+    use crate::{Applied, ColumnMap, GroupMap, StructureStep, group_table, item_table, pg_type};
+
+    async fn list(test: &TestDb) -> (Uuid, i32) {
+        let site = Uuid::new_v4();
+        let list = Uuid::new_v4();
+        let type_id = Uuid::new_v4();
+        sqlx::query(
+            "insert into nodes (id, kind, site_id, name, created_at) \
+             values ($1, 'site', $1, 'Site', now()), \
+                    ($2, 'list', $1, 'List', now())",
+        )
+        .bind(site)
+        .bind(list)
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert nodes");
+        sqlx::query(
+            "insert into content_types \
+                 (id, level_site, name, description, version, record, created_at, created_by) \
+             values ($1, null, 'Type', '', 1, '{}'::jsonb, '', '{}'::jsonb)",
+        )
+        .bind(type_id)
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert type");
+        let table_no: i32 = sqlx::query_scalar(
+            "insert into lists (id, site, content_type) values ($1, $2, $3) \
+             returning table_no",
+        )
+        .bind(list)
+        .bind(site)
+        .bind(type_id)
+        .fetch_one(test.db.test_pool())
+        .await
+        .expect("insert list");
+        (list, table_no)
+    }
+
+    fn column(column: Uuid, number: i32, pg_type: &str) -> ColumnMap {
+        ColumnMap {
+            column,
+            group: None,
+            column_no: number,
+            pg_type: pg_type.into(),
+            indexed: false,
+            unique: false,
+        }
+    }
+
+    async fn definition(test: &TestDb, column: Uuid, name: &str, kind: &ColumnKind) {
+        sqlx::query(
+            "insert into list_columns_def \
+                 (id, name, description, grp, kind, created_at, created_by) \
+             values ($1, $2, '', '', $3, '', '{}'::jsonb)",
+        )
+        .bind(column)
+        .bind(name)
+        .bind(serde_json::to_value(kind).expect("serialize kind"))
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert column definition");
+    }
+
+    #[test]
+    fn names_are_generated_only() {
+        let hostile = ColumnRecord {
+            schema: 1,
+            id: Uuid::new_v4(),
+            level: Level::Org,
+            name: "; drop table nodes; --".into(),
+            description: String::new(),
+            group: String::new(),
+            kind: ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+            created: Stamp {
+                at: "2026-12-03T12:00:00Z".into(),
+                by: Author {
+                    id: Uuid::new_v4().to_string(),
+                    name: "Ann Tester".into(),
+                },
+            },
+            changed: None,
+        };
+        let (data_type, shown) = pg_type(&hostile.kind);
+        let step = StructureStep::add_column(17, None, column(hostile.id, 4, data_type), shown);
+        let ddl = step.sql().expect("add column has DDL");
+
+        assert_eq!(item_table(17), "lt_17");
+        assert_eq!(group_table(17, 3), "lt_17_g_3");
+        assert!(!ddl.contains(&hostile.name));
+        assert_eq!(ddl, "alter table lt_17 add column c_4 text");
+    }
+
+    #[tokio::test]
+    async fn lock_timeout_leaves_list_pending() {
+        let test = TestDb::create().await;
+        let (list, table_no) = list(&test).await;
+        assert_eq!(
+            test.db
+                .apply_steps(list, &[StructureStep::create_item_table(table_no)])
+                .await
+                .expect("create item table"),
+            Applied::Done
+        );
+        let mut held = test
+            .db
+            .test_pool()
+            .acquire()
+            .await
+            .expect("held connection");
+        held.execute("begin").await.expect("begin held transaction");
+        held.execute(sqlx::AssertSqlSafe(format!(
+            "lock table {} in access share mode",
+            item_table(table_no)
+        )))
+        .await
+        .expect("hold table lock");
+
+        let column_id = Uuid::new_v4();
+        definition(
+            &test,
+            column_id,
+            "Title",
+            &ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        )
+        .await;
+        let step = StructureStep::add_column(table_no, None, column(column_id, 1, "text"), false);
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_millis(2_500),
+                test.db.apply_steps(list, std::slice::from_ref(&step)),
+            )
+            .await
+            .expect("lock timeout completes promptly")
+            .expect("lock timeout becomes pending"),
+            Applied::Pending
+        );
+        assert!(
+            test.db
+                .list_map(list)
+                .await
+                .expect("pending map")
+                .structure_pending
+        );
+
+        held.execute("rollback").await.expect("release table lock");
+        assert_eq!(
+            test.db
+                .apply_steps(list, &[step])
+                .await
+                .expect("retry add column"),
+            Applied::Done
+        );
+        assert!(
+            !test
+                .db
+                .list_map(list)
+                .await
+                .expect("finished map")
+                .structure_pending
+        );
+    }
+
+    #[tokio::test]
+    async fn person_and_lookup_get_shown_columns() {
+        let test = TestDb::create().await;
+        let (list, table_no) = list(&test).await;
+        let person = ColumnKind::Person {
+            multiple: true,
+            groups: false,
+        };
+        let lookup = ColumnKind::Lookup {
+            list: Uuid::new_v4(),
+            shown: Uuid::new_v4(),
+        };
+        assert_eq!(pg_type(&person), ("uuid[]", true));
+        assert_eq!(pg_type(&lookup), ("uuid", true));
+        let person_id = Uuid::new_v4();
+        let lookup_id = Uuid::new_v4();
+        definition(&test, person_id, "People", &person).await;
+        definition(&test, lookup_id, "Product", &lookup).await;
+        let steps = [
+            StructureStep::create_item_table(table_no),
+            StructureStep::add_column(
+                table_no,
+                None,
+                column(person_id, 1, pg_type(&person).0),
+                pg_type(&person).1,
+            ),
+            StructureStep::add_column(
+                table_no,
+                None,
+                column(lookup_id, 2, pg_type(&lookup).0),
+                pg_type(&lookup).1,
+            ),
+        ];
+        assert_eq!(
+            test.db
+                .apply_steps(list, &steps)
+                .await
+                .expect("apply structure"),
+            Applied::Done
+        );
+        let names: Vec<String> = sqlx::query_scalar(
+            "select column_name from information_schema.columns \
+             where table_schema = current_schema() and table_name = $1 \
+             order by ordinal_position",
+        )
+        .bind(item_table(table_no))
+        .fetch_all(test.db.test_pool())
+        .await
+        .expect("read physical columns");
+        assert!(names.contains(&"c_1_shown".into()));
+        assert!(names.contains(&"c_2_shown".into()));
+    }
+
+    #[test]
+    fn group_map_can_describe_generated_table() {
+        let map = GroupMap {
+            group: Uuid::new_v4(),
+            parent_group: None,
+            repeating: true,
+            group_no: Some(3),
+            item_indexed: false,
+            parent_indexed: false,
+        };
+        let step = StructureStep::add_group(17, map);
+        assert!(
+            step.sql()
+                .expect("group has DDL")
+                .starts_with("create table lt_17_g_3")
+        );
+    }
+}
