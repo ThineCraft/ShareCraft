@@ -320,7 +320,7 @@ pub async fn change_type(
     edit: TypeEdit,
     expected_version: u32,
 ) -> Result<TypeRecord, ListError> {
-    let _turn = state.tree_lock().lock().await;
+    let turn = state.tree_lock().lock().await;
     let (columns, mut types) = read_schema(state).await?;
     let before = types.get(&id).cloned().ok_or(AccessError::NotFound)?;
     authorize(state, actor, &before.level).await?;
@@ -404,6 +404,9 @@ pub async fn change_type(
         }
         return Err(error.into());
     }
+    // The change is committed; each list's structure run is serialised by its own advisory lock
+    // and generation counter, so the tree need not wait for them.
+    drop(turn);
     if let Err(error) = super::tables::apply_to_lists(state, record.id).await {
         eprintln!(
             "sharecraft-server: content-type change {} committed, but one or more lists remain \
@@ -412,6 +415,31 @@ pub async fn change_type(
         );
     }
     Ok(record)
+}
+
+/// The authoritative columns and content types read once, for resolving several types.
+pub struct SchemaSnapshot {
+    columns: HashMap<Uuid, ColumnRecord>,
+    types: HashMap<Uuid, TypeRecord>,
+}
+
+impl SchemaSnapshot {
+    /// Reads the schema ref once.
+    ///
+    /// # Errors
+    /// Returns the Git read failure.
+    pub async fn read(state: &AppState) -> Result<Self, ListError> {
+        let (columns, types) = read_schema(state).await?;
+        Ok(Self { columns, types })
+    }
+
+    /// Resolves one content type from this snapshot.
+    ///
+    /// # Errors
+    /// Returns the structure failure.
+    pub fn resolve(&self, type_id: Uuid) -> Result<ResolvedType, ListError> {
+        resolve(type_id, &self.types, &self.columns).map_err(ListError::from)
+    }
 }
 
 /// Resolves one current content type from the authoritative schema ref.

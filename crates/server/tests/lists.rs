@@ -15,6 +15,11 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Tests that hold a snapshot or a table lock open make every concurrent index build in the
+/// shared database wait out its two-second lock timeout, which can push a create past the
+/// client's timeout. They run alone; tests whose lists build indexes share the read side.
+static DATABASE_WIDE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 async fn call(
     site: &Site,
     user: &TestUser,
@@ -410,6 +415,7 @@ async fn org_type_change_reaches_both_lists() {
 
 #[tokio::test]
 async fn hostile_names_are_only_data() {
+    let _shared = DATABASE_WIDE.read().await;
     let server = spawn_server().await;
     let root = server.admin("Root").await;
     let site = create_site(&server, &root, "Team").await;
@@ -494,6 +500,7 @@ async fn hostile_names_are_only_data() {
 
 #[tokio::test]
 async fn deleted_list_goes_to_site_bin_and_purge_drops_tables() {
+    let _shared = DATABASE_WIDE.read().await;
     let server = spawn_server().await;
     let root = server.admin("Root").await;
     let site = create_site(&server, &root, "Team").await;
@@ -637,6 +644,7 @@ async fn deleted_list_goes_to_site_bin_and_purge_drops_tables() {
 /// rows in place; only its indexes stay pending, and the pending sweep finishes them.
 #[tokio::test]
 async fn created_list_has_tables_and_maps_while_its_indexes_wait() {
+    let _alone = DATABASE_WIDE.write().await;
     let server = spawn_server().await;
     let root = server.admin("Root").await;
     let site = create_site(&server, &root, "Team").await;
@@ -792,4 +800,318 @@ async fn list_cannot_hold_folders_or_move() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "wrong_place");
+}
+
+async fn structure_pending(server: &Site, list: Uuid) -> bool {
+    sqlx::query_scalar("select structure_pending from lists where id = $1")
+        .bind(list)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+async fn relation_exists(server: &Site, name: &str) -> bool {
+    sqlx::query_scalar("select to_regclass($1) is not null")
+        .bind(name)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+async fn list_row_exists(server: &Site, list: Uuid) -> bool {
+    sqlx::query_scalar("select exists (select 1 from lists where id = $1)")
+        .bind(list)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+/// Runs the periodic sweep until the list's row is gone, at most five times.
+async fn sweep_until_list_gone(server: &Site, list: Uuid) {
+    let state = server.app_state().await;
+    for _ in 0..5 {
+        if !list_row_exists(server, list).await {
+            return;
+        }
+        server::sweep_once(&state, time::OffsetDateTime::now_utc()).await;
+    }
+    assert!(
+        !list_row_exists(server, list).await,
+        "the sweep did not finish purging list {list}"
+    );
+}
+
+/// A purge that waits for a table lock leaves the list pending; a type change landing then must
+/// not give the purged list tables or clear its pending flag, and the sweep still purges it.
+#[tokio::test]
+async fn type_change_during_pending_purge_still_purges() {
+    let _alone = DATABASE_WIDE.write().await;
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = create_site(&server, &root, "Team").await;
+    let (content_type, first_column) = one_field_type(&server, &root, "Task").await;
+    let (status, body) = new_list(&server, &root, &site, "Tasks", content_type).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let list = list_id(&body);
+    let table = physical_table(&server, list).await;
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::DELETE,
+        &format!("/api/nodes/{list}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let mut held = server.records_db().test_pool().acquire().await.unwrap();
+    sqlx::query("begin").execute(&mut *held).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "lock table {table} in access share mode"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let (status, body) = call(
+            &server,
+            &root,
+            Method::DELETE,
+            &format!("/api/bin/{list}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    assert!(list_row_exists(&server, list).await);
+    assert!(structure_pending(&server, list).await);
+
+    let amount = Uuid::new_v4();
+    new_column(&server, &root, None, amount, "Amount").await;
+    let (status, changed) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{content_type}"),
+        Some(json!({
+            "version": 1,
+            "fields": [field(first_column), field(amount)],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let amount_mapped: bool = sqlx::query_scalar(
+        "select exists (select 1 from list_column_map where list_id = $1 and column_id = $2)",
+    )
+    .bind(list)
+    .bind(amount)
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap();
+    assert!(!amount_mapped, "a purged list was given a new column");
+    assert!(structure_pending(&server, list).await);
+
+    sqlx::query("rollback").execute(&mut *held).await.unwrap();
+    drop(held);
+    sweep_until_list_gone(&server, list).await;
+    assert!(!relation_exists(&server, &table).await);
+}
+
+/// A create that committed answers 201 even when the list's tables cannot be made yet; the
+/// answer and the list say the structure is pending.
+#[tokio::test]
+async fn create_answers_201_with_structure_pending_when_tables_wait() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = create_site(&server, &root, "Team").await;
+    let content_type = one_field_type(&server, &root, "Task").await.0;
+    // A view already holding the next list's table name makes adding its columns fail.
+    let next: i64 = sqlx::query_scalar(
+        "select case when is_called then last_value + 1 else last_value end from list_table_no",
+    )
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create view lt_{next} as select 1 as placeholder"
+    )))
+    .execute(server.records_db().test_pool())
+    .await
+    .unwrap();
+
+    let (status, body) = new_list(&server, &root, &site, "Tasks", content_type).await;
+
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["structure_pending"], true, "{body}");
+    let list = list_id(&body);
+    assert_eq!(physical_table(&server, list).await, format!("lt_{next}"));
+    assert!(structure_pending(&server, list).await);
+    let (status, shown) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/lists/{list}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["structure_pending"], true);
+}
+
+#[tokio::test]
+async fn site_member_cannot_rename_or_delete_a_list() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let member = server.user("Mina").await;
+    let site = create_site(&server, &root, "Team").await;
+    grant(&server, &root, &site, &member, "editor").await;
+    let content_type = one_field_type(&server, &root, "Task").await.0;
+    let (status, body) = new_list(&server, &root, &site, "Tasks", content_type).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let list = list_id(&body);
+
+    let (rename_status, renamed) = call(
+        &server,
+        &member,
+        Method::PATCH,
+        &format!("/api/nodes/{list}"),
+        Some(json!({ "name": "Renamed" })),
+    )
+    .await;
+    let (delete_status, deleted) = call(
+        &server,
+        &member,
+        Method::DELETE,
+        &format!("/api/nodes/{list}"),
+        None,
+    )
+    .await;
+
+    assert_eq!(rename_status, StatusCode::FORBIDDEN, "{renamed}");
+    assert_eq!(delete_status, StatusCode::FORBIDDEN, "{deleted}");
+    let (status, shown) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/lists/{list}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["name"], "Tasks");
+}
+
+#[tokio::test]
+async fn site_purge_drops_its_lists_tables() {
+    let _shared = DATABASE_WIDE.read().await;
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = create_site(&server, &root, "Team").await;
+    let column = Uuid::new_v4();
+    new_column(&server, &root, None, column, "Step").await;
+    let content_type = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        json!({
+            "id": content_type,
+            "name": "Task",
+            "description": "",
+            "parent": null,
+            "fields": [],
+            "groups": [{
+                "id": group,
+                "name": "Steps",
+                "repeating": true,
+                "fields": [field(column)],
+                "groups": [],
+            }],
+            "changes": [],
+        }),
+    )
+    .await;
+    let (status, body) = new_list(&server, &root, &site, "Tasks", content_type).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let list = list_id(&body);
+    let table = physical_table(&server, list).await;
+    let group_table: String = sqlx::query_scalar(
+        "select physical from list_group_map where list_id = $1 and group_id = $2",
+    )
+    .bind(list)
+    .bind(group)
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap();
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::DELETE,
+        &format!("/api/sites/{site}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::DELETE,
+        &format!("/api/admin/sites/{site}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    sweep_until_list_gone(&server, list).await;
+
+    assert!(!relation_exists(&server, &table).await);
+    assert!(!relation_exists(&server, &group_table).await);
+}
+
+/// One list that cannot be described does not fail its site's listing.
+#[tokio::test]
+async fn broken_list_is_marked_unavailable_in_the_site_listing() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = create_site(&server, &root, "Team").await;
+    let content_type = one_field_type(&server, &root, "Task").await.0;
+    let (status, good) = new_list(&server, &root, &site, "Good", content_type).await;
+    assert_eq!(status, StatusCode::CREATED, "{good}");
+    let (status, broken) = new_list(&server, &root, &site, "Broken", content_type).await;
+    assert_eq!(status, StatusCode::CREATED, "{broken}");
+    // A content type known only to the database mirror cannot be resolved from Git.
+    let mirror_only = Uuid::new_v4();
+    sqlx::query(
+        "insert into content_types \
+             (id, level_site, name, description, version, record, created_at, created_by) \
+         values ($1, null, 'Mirror only', '', 1, '{}'::jsonb, '', '{}'::jsonb)",
+    )
+    .bind(mirror_only)
+    .execute(server.records_db().test_pool())
+    .await
+    .unwrap();
+    sqlx::query("update lists set content_type = $2 where id = $1")
+        .bind(list_id(&broken))
+        .bind(mirror_only)
+        .execute(server.records_db().test_pool())
+        .await
+        .unwrap();
+
+    let (status, lists) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/sites/{site}/lists"),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{lists}");
+    let lists = lists.as_array().unwrap();
+    assert_eq!(lists.len(), 2);
+    assert_eq!(lists[0]["name"], "Broken");
+    assert_eq!(lists[0]["unavailable"], true);
+    assert_eq!(lists[1]["name"], "Good");
+    assert_eq!(lists[1]["structure_pending"], false);
 }

@@ -14,6 +14,7 @@ use super::nodes::node_id;
 use super::{ApiError, JsonBody, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
+use crate::lists::schema::SchemaSnapshot;
 use crate::lists::{ResolvedGroup, ResolvedType};
 use crate::tree;
 
@@ -55,8 +56,36 @@ pub(crate) async fn create(
         .map_err(ApiError::from)
     })
     .await?;
-    let out = list_out(&state, &actor, list).await?;
+    // The list is committed, so the answer is 201 even if describing it fails now.
+    let out = match list_out(&state, &actor, list, None).await {
+        Ok(out) => out,
+        Err(error) => {
+            eprintln!(
+                "sharecraft-server: new list {} could not be described: {error:?}",
+                list.0
+            );
+            created_fallback(&state, list).await
+        }
+    };
     Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+/// The smallest description of a just-created list, for when the full one cannot be read.
+async fn created_fallback(state: &AppState, list: NodeId) -> Value {
+    let node = state.db().node(list).await.ok().flatten();
+    let pending = state
+        .db()
+        .list(list.0)
+        .await
+        .ok()
+        .flatten()
+        .is_none_or(|row| row.structure_pending);
+    json!({
+        "id": list.0,
+        "name": node.as_ref().map(|node| node.name.clone()),
+        "site": node.as_ref().map(|node| node.site.0),
+        "structure_pending": pending,
+    })
 }
 
 /// `GET /api/lists/{id}`: returns one visible live list with its current resolved content type
@@ -67,7 +96,9 @@ pub(crate) async fn show(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let list = node_id(&id)?;
-    list_out(&state, &signed.session.user, list).await.map(Json)
+    list_out(&state, &signed.session.user, list, None)
+        .await
+        .map(Json)
 }
 
 /// `GET /api/sites/{id}/lists`: the live lists in the site that the caller can view, by name.
@@ -95,18 +126,37 @@ pub(crate) async fn in_site(
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.id.0.cmp(&right.id.0))
     });
+    // The schema is read from Git once for the whole listing.
+    let schema = SchemaSnapshot::read(&state).await.map_err(ApiError::from)?;
     let mut lists = Vec::with_capacity(nodes.len());
     for node in nodes {
-        match list_out(&state, &actor, node.id).await {
+        match list_out(&state, &actor, node.id, Some(&schema)).await {
             Ok(list) => lists.push(list),
-            Err(ApiError::NotFound) => {}
-            Err(error) => return Err(error),
+            Err(ApiError::NotFound | ApiError::Forbidden) => {}
+            // One list that cannot be described is shown as unavailable, not the whole listing.
+            Err(error) => {
+                eprintln!(
+                    "sharecraft-server: list {} could not be described: {error:?}",
+                    node.id.0
+                );
+                lists.push(json!({
+                    "id": node.id.0,
+                    "name": node.name,
+                    "site": node.site.0,
+                    "unavailable": true,
+                }));
+            }
         }
     }
     Ok(Json(lists))
 }
 
-async fn list_out(state: &AppState, actor: &User, id: NodeId) -> Result<Value, ApiError> {
+async fn list_out(
+    state: &AppState,
+    actor: &User,
+    id: NodeId,
+    schema: Option<&SchemaSnapshot>,
+) -> Result<Value, ApiError> {
     let (node, access) = tree::visible(state.db(), actor, id).await?;
     if node.kind != NodeKind::List {
         return Err(ApiError::NotFound);
@@ -123,9 +173,11 @@ async fn list_out(state: &AppState, actor: &User, id: NodeId) -> Result<Value, A
         .await
         .map_err(|error| ApiError::unavailable(&error))?
         .ok_or(ApiError::Unavailable)?;
-    let resolved = crate::lists::schema::resolved(state, list.content_type)
-        .await
-        .map_err(ApiError::from)?;
+    let resolved = match schema {
+        Some(schema) => schema.resolve(list.content_type),
+        None => crate::lists::schema::resolved(state, list.content_type).await,
+    }
+    .map_err(ApiError::from)?;
     Ok(json!({
         "id": node.id.0,
         "name": node.name,
@@ -137,6 +189,7 @@ async fn list_out(state: &AppState, actor: &User, id: NodeId) -> Result<Value, A
         },
         "resolved": resolved_out(&resolved),
         "can": permissions_out(&access),
+        "structure_pending": list.structure_pending,
     }))
 }
 

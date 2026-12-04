@@ -17,10 +17,17 @@ const LIST_STRUCTURE_TRY_LOCK: &str =
     "select pg_try_advisory_lock(hashtextextended('list-structure:' || $1::text, 0))";
 const LIST_STRUCTURE_UNLOCK: &str =
     "select pg_advisory_unlock(hashtextextended('list-structure:' || $1::text, 0))";
+/// The same lock taken for the rest of a transaction, by a purge.
+const LIST_STRUCTURE_TRY_XACT_LOCK: &str =
+    "select pg_try_advisory_xact_lock(hashtextextended('list-structure:' || $1::text, 0))";
 const PENDING_LIST_LIMIT: i64 = 10;
 
-/// Drops one list's generated tables and removes its metadata on an existing connection.
-/// Returns false after a lock timeout leaves the metadata pending for a later retry.
+/// Drops one list's generated tables and removes its metadata on an existing connection, which
+/// must be inside a transaction.
+///
+/// Returns false, leaving the metadata pending for a later retry, when a structure run holds the
+/// list's structure lock or a drop waits longer than two seconds for a table lock. The two-second
+/// lock timeout applies only to the drops: the transaction's own timeout is restored afterwards.
 pub(crate) async fn purge_list_on(conn: &mut PgConnection, list: Uuid) -> Result<bool, DbError> {
     let table_no: Option<i32> =
         sqlx::query_scalar("select table_no from lists where id = $1 for update")
@@ -30,6 +37,49 @@ pub(crate) async fn purge_list_on(conn: &mut PgConnection, list: Uuid) -> Result
     let Some(table_no) = table_no else {
         return Ok(true);
     };
+    // Held to the end of the transaction, so no structure run starts on the list meanwhile.
+    let locked: bool = sqlx::query_scalar(LIST_STRUCTURE_TRY_XACT_LOCK)
+        .bind(list)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !locked {
+        mark_purge_pending(conn, list).await?;
+        return Ok(false);
+    }
+    let lock_timeout: String = sqlx::query_scalar("select current_setting('lock_timeout')")
+        .fetch_one(&mut *conn)
+        .await?;
+    let purged = drop_list_tables(conn, list, table_no).await;
+    // A rollback to the savepoint already undoes the local setting; a released savepoint keeps
+    // it, so it is put back on every path that leaves the transaction usable.
+    if purged.is_ok() {
+        sqlx::query("select set_config('lock_timeout', $1, true)")
+            .bind(&lock_timeout)
+            .execute(&mut *conn)
+            .await?;
+    }
+    purged
+}
+
+/// Marks a list whose purge could not finish pending, and advances its structure generation so
+/// that a structure run already under way cannot clear the flag when it completes.
+async fn mark_purge_pending(conn: &mut PgConnection, list: Uuid) -> Result<(), DbError> {
+    sqlx::query(
+        "update lists set structure_pending = true, \
+             structure_generation = structure_generation + 1 \
+         where id = $1",
+    )
+    .bind(list)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn drop_list_tables(
+    conn: &mut PgConnection,
+    list: Uuid,
+    table_no: i32,
+) -> Result<bool, DbError> {
     let physicals: Vec<String> = sqlx::query_scalar(
         "select physical from list_group_map where list_id = $1 and physical is not null",
     )
@@ -96,10 +146,7 @@ async fn leave_purge_pending(
             sqlx::query("rollback to savepoint purge_list_tables")
                 .execute(&mut *conn)
                 .await?;
-            sqlx::query("update lists set structure_pending = true where id = $1")
-                .bind(list)
-                .execute(conn)
-                .await?;
+            mark_purge_pending(conn, list).await?;
             Ok(true)
         }
         Err(error) => Err(DbError::from(error)),
@@ -630,6 +677,9 @@ impl Db {
     }
 
     /// Returns lists whose content type is `type_id` or derives from it, in stable order.
+    ///
+    /// Purged lists are left out: their tables are only ever dropped, by the purge. Lists in the
+    /// bin are included, so a restored list's tables match its type.
     pub async fn lists_affected_by_type(&self, type_id: Uuid) -> Result<Vec<Uuid>, DbError> {
         sqlx::query_scalar(
             "with recursive affected(id) as ( \
@@ -637,6 +687,9 @@ impl Db {
                  select child.id from content_types child join affected on child.parent = affected.id \
              ) \
              select lists.id from lists join affected on affected.id = lists.content_type \
+             where not exists ( \
+                 select 1 from nodes where nodes.id = lists.id and nodes.purged_at is not null \
+             ) \
              order by lists.id",
         )
         .bind(type_id)
@@ -645,13 +698,39 @@ impl Db {
         .map_err(DbError::from)
     }
 
-    /// Returns up to ten lists whose last physical-structure run stopped before completion.
+    /// Returns up to ten lists whose last physical-structure run stopped before completion,
+    /// those tried longest ago (or never) first, and records that they are being tried now. Ten
+    /// lists that keep failing therefore never hold back an eleventh.
     pub async fn pending_list_structures(&self) -> Result<Vec<Uuid>, DbError> {
-        sqlx::query_scalar("select id from lists where structure_pending order by id limit $1")
-            .bind(PENDING_LIST_LIMIT)
-            .fetch_all(self.pool())
-            .await
-            .map_err(DbError::from)
+        sqlx::query_scalar(
+            "with chosen as ( \
+                 select id from lists where structure_pending \
+                 order by structure_tried_at nulls first, id \
+                 limit $1 for update skip locked \
+             ) \
+             update lists set structure_tried_at = clock_timestamp() \
+             from chosen where lists.id = chosen.id \
+             returning lists.id",
+        )
+        .bind(PENDING_LIST_LIMIT)
+        .fetch_all(self.pool())
+        .await
+        .map(|mut lists: Vec<Uuid>| {
+            lists.sort_unstable();
+            lists
+        })
+        .map_err(DbError::from)
+    }
+
+    /// Whether a list's node has been purged from the bin.
+    pub async fn list_purged(&self, list: Uuid) -> Result<bool, DbError> {
+        sqlx::query_scalar(
+            "select exists (select 1 from nodes where id = $1 and purged_at is not null)",
+        )
+        .bind(list)
+        .fetch_one(self.pool())
+        .await
+        .map_err(DbError::from)
     }
 
     /// Retries the physical cleanup for a purged list selected by the pending sweep.
@@ -1485,6 +1564,165 @@ mod tests {
             .expect("read pending batch");
 
         assert_eq!(pending.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn pending_lists_that_keep_failing_do_not_starve_the_rest() {
+        let test = TestDb::create().await;
+        let mut all = Vec::new();
+        for _ in 0..11 {
+            let (list, _) = list(&test).await;
+            sqlx::query("update lists set structure_pending = true where id = $1")
+                .bind(list)
+                .execute(test.db.test_pool())
+                .await
+                .expect("mark list pending");
+            all.push(list);
+        }
+
+        let first = test
+            .db
+            .pending_list_structures()
+            .await
+            .expect("first batch");
+        // Every list in the first batch stays pending, as if each retry failed again.
+        let second = test
+            .db
+            .pending_list_structures()
+            .await
+            .expect("second batch");
+
+        assert_eq!(first.len(), 10);
+        let left_out: Vec<Uuid> = all
+            .iter()
+            .copied()
+            .filter(|list| !first.contains(list))
+            .collect();
+        assert_eq!(left_out.len(), 1);
+        assert!(
+            left_out.first().is_some_and(|list| second.contains(list)),
+            "the list left out of the first batch must come next"
+        );
+    }
+
+    async fn purged_list_with_table(test: &TestDb) -> (Uuid, i32) {
+        let (list, table_no) = list(test).await;
+        assert_eq!(
+            test.db
+                .apply_steps(list, 0, &[StructureStep::create_item_table(table_no)])
+                .await
+                .expect("create item table"),
+            Applied::Done
+        );
+        sqlx::query(
+            "update nodes set deleted_at = now(), deleted_with = id, purged_at = now() \
+             where id = $1",
+        )
+        .bind(list)
+        .execute(test.db.test_pool())
+        .await
+        .expect("mark list node purged");
+        (list, table_no)
+    }
+
+    #[tokio::test]
+    async fn purge_restores_the_transaction_lock_timeout() {
+        let test = TestDb::create().await;
+        let (finished_list, _) = purged_list_with_table(&test).await;
+        let (waiting_list, waiting_table) = purged_list_with_table(&test).await;
+        let mut held = test
+            .db
+            .test_pool()
+            .acquire()
+            .await
+            .expect("held connection");
+        held.execute("begin").await.expect("begin held transaction");
+        held.execute(sqlx::AssertSqlSafe(format!(
+            "lock table {} in access share mode",
+            item_table(waiting_table)
+        )))
+        .await
+        .expect("hold table lock");
+
+        let mut transaction = test.db.test_pool().begin().await.expect("begin purge");
+        sqlx::query("set local lock_timeout = '7s'")
+            .execute(&mut *transaction)
+            .await
+            .expect("set transaction timeout");
+        let finished = super::purge_list_on(&mut transaction, finished_list)
+            .await
+            .expect("purge free list");
+        let after_finished: String = sqlx::query_scalar("select current_setting('lock_timeout')")
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("read timeout after purge");
+        let waited = super::purge_list_on(&mut transaction, waiting_list)
+            .await
+            .expect("purge locked list");
+        let after_waited: String = sqlx::query_scalar("select current_setting('lock_timeout')")
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("read timeout after pending purge");
+        transaction.commit().await.expect("commit purge");
+        held.execute("rollback").await.expect("release table lock");
+
+        assert!(finished);
+        assert!(!waited);
+        assert_eq!(after_finished, "7s");
+        assert_eq!(after_waited, "7s");
+    }
+
+    #[tokio::test]
+    async fn purge_waits_for_a_running_structure_run() {
+        let test = TestDb::create().await;
+        let (list, _) = purged_list_with_table(&test).await;
+        let (started_tx, started_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel::<()>();
+        let run_db = test.db.clone();
+        let run = tokio::spawn(async move {
+            run_db
+                .with_list_structure_lock(list, move |generation| async move {
+                    started_tx.send(generation).expect("announce run");
+                    finish_rx.await.expect("finish run");
+                })
+                .await
+                .expect("structure run")
+        });
+        let generation = started_rx.await.expect("run acquired lock");
+
+        let purged = test
+            .db
+            .retry_list_purge(list)
+            .await
+            .expect("purge during run");
+
+        assert_eq!(purged, Some(false));
+        let map = test.db.list_map(list).await.expect("pending map");
+        assert!(map.structure_pending);
+        finish_tx.send(()).expect("release run");
+        run.await.expect("join run");
+        // The run finishing its own generation must not clear the purge's pending flag.
+        let changed = test
+            .db
+            .apply_steps(list, generation, &[])
+            .await
+            .expect("finish stale generation");
+        assert!(matches!(changed, Applied::Changed { .. }));
+        assert!(
+            test.db
+                .list_map(list)
+                .await
+                .expect("still pending")
+                .structure_pending
+        );
+        assert_eq!(
+            test.db
+                .retry_list_purge(list)
+                .await
+                .expect("purge after run"),
+            Some(true)
+        );
+        assert!(test.db.list(list).await.expect("read list row").is_none());
     }
 
     #[tokio::test]

@@ -288,13 +288,23 @@ pub fn plan_structure(
 ///
 /// Returns `false` when the list remains pending after a lock timeout, advisory-lock contention,
 /// or five generations arriving within the same run.
+///
+/// A purged list is never given tables: it is handed to the purge instead, and `true` means
+/// its tables are gone. A purge that lands during the run stops it, still pending, so the sweep
+/// finishes the purge.
 pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListError> {
     let db = state.db();
+    if let Some(finished) = db.retry_list_purge(list).await? {
+        return Ok(finished);
+    }
     db.list(list).await?.ok_or(ListError::Unavailable)?;
     let result = db
         .with_list_structure_lock(list, |generation| async move {
             let mut passes = StructurePasses::new(generation);
             while let Some(generation) = passes.next_generation() {
+                if purged(state, list).await? {
+                    return Ok(false);
+                }
                 let (map, steps) = current_plan(state, list).await?;
                 let should_record = map.structure_pending || !steps.is_empty();
                 let applied = db.apply_steps(list, generation, &steps).await?;
@@ -334,6 +344,11 @@ pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListE
         })
         .await?;
     result.unwrap_or(Ok(false))
+}
+
+/// Whether the list's node has been purged from the bin.
+async fn purged(state: &AppState, list: Uuid) -> Result<bool, ListError> {
+    Ok(state.db().list_purged(list).await?)
 }
 
 /// The list's current mapping and the steps that would bring it in line with its type.
@@ -425,18 +440,7 @@ pub async fn retry_pending(state: &AppState) -> usize {
     };
     let mut finished = 0;
     for list in lists {
-        match state.db().retry_list_purge(list).await {
-            Ok(Some(true)) => {
-                finished += 1;
-                continue;
-            }
-            Ok(Some(false)) => continue,
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("sharecraft-server: list {list} purge retry failed: {error}");
-                continue;
-            }
-        }
+        // A purged list is handed to its purge by `apply_structure`.
         match apply_structure(state, list).await {
             Ok(true) => finished += 1,
             Ok(false) => {}

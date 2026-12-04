@@ -2332,15 +2332,13 @@ pub async fn create_library(
 /// Creates list node `id` named `name` directly in `site`, using the organisation content type
 /// or same-site content type `content_type`. The actor needs `manage_site` on the site. Its tree
 /// record is written on `main`, its settings on its own list ref, and its node and list rows in
-/// one re-judged PostgreSQL transaction before its physical structure is applied. It returns
-/// only once the list's generated tables and mapping rows exist; its indexes may still be
-/// pending.
+/// one re-judged PostgreSQL transaction before its physical structure is applied. Once those are
+/// committed it succeeds: its generated tables are tried until they can store items, and if they
+/// still cannot (or only its indexes wait) the list stays pending for the retry sweep.
 ///
 /// # Errors
 /// Returns `InvalidStructure` for an absent or other-site content type, or the access, Git,
-/// structure, or database error from creating the list. `Unavailable` (or the structure error)
-/// after the list was recorded means its tables could not be made yet: it stays pending for
-/// the retry sweep.
+/// structure, or database error from creating the list, all before anything is committed.
 pub async fn create_list(
     state: &AppState,
     actor: &User,
@@ -2352,7 +2350,7 @@ pub async fn create_list(
 ) -> Result<Applied, crate::lists::ListError> {
     use revisions::Level;
 
-    let _turn = state.tree_lock().lock().await;
+    let turn = state.tree_lock().lock().await;
     ensure_in_step(state).await?;
     validate_description(description)?;
     let mut plan = plan_create_list(state, actor, site, name, id).await?;
@@ -2380,11 +2378,14 @@ pub async fn create_list(
     });
     let done = commit(state, Some(actor), plan).await?;
     erase_released(state, done).await;
-    // The list is answered as created only once it can store items; only its indexes may be
-    // left for the pending sweep.
+    // The list is committed: its structure runs are serialised by the list's own advisory lock
+    // and generation counter, so the tree need not wait for them.
+    drop(turn);
+    // A committed create always succeeds. Tables that cannot be made yet leave the list pending
+    // for the sweep, and the answer says so.
     if let Err(error) = crate::lists::tables::apply_new_list(state, id.0).await {
         eprintln!(
-            "sharecraft-server: new list {} structure could not be applied: {error}",
+            "sharecraft-server: new list {} structure could not be applied yet: {error}",
             id.0
         );
         if let Err(mark_error) = state.db().mark_list_structure_pending(id.0).await {
@@ -2393,7 +2394,6 @@ pub async fn create_list(
                 id.0
             );
         }
-        return Err(error);
     }
     let node = state.db().node(id).await?.ok_or(AccessError::NotFound)?;
     Ok(Applied {
