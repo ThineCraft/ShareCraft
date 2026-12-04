@@ -11,7 +11,12 @@ use crate::{Db, DbError};
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 const QUERY_CANCELED: &str = "57014";
 const UNIQUE_VIOLATION: &str = "23505";
-const LIST_STRUCTURE_LOCK_NAMESPACE: i32 = 1_279_873_876;
+/// One list's structure lock, keyed by its identifier so that schemas sharing a database never
+/// contend (see [`Db::with_list_structure_lock`]).
+const LIST_STRUCTURE_TRY_LOCK: &str =
+    "select pg_try_advisory_lock(hashtextextended('list-structure:' || $1::text, 0))";
+const LIST_STRUCTURE_UNLOCK: &str =
+    "select pg_advisory_unlock(hashtextextended('list-structure:' || $1::text, 0))";
 const PENDING_LIST_LIMIT: i64 = 10;
 
 /// Drops one list's generated tables and removes its metadata on an existing connection.
@@ -674,10 +679,13 @@ impl Db {
     /// the list pending when another structure operation already holds the lock. The dedicated
     /// connection is closed if the future is cancelled, which also releases PostgreSQL's session
     /// lock.
+    ///
+    /// The lock is keyed by the list's identifier, not its table number: advisory locks are
+    /// shared by the whole database, while table numbers come from a per-schema sequence, so
+    /// two schemas in one database (each test, or two installations) reuse the same numbers.
     pub async fn with_list_structure_lock<T, F, Fut>(
         &self,
         list: Uuid,
-        table_no: i32,
         run: F,
     ) -> Result<Option<T>, DbError>
     where
@@ -692,9 +700,8 @@ impl Db {
         .bind(list)
         .fetch_one(&mut connection)
         .await?;
-        let acquired: bool = sqlx::query_scalar("select pg_try_advisory_lock($1, $2)")
-            .bind(LIST_STRUCTURE_LOCK_NAMESPACE)
-            .bind(table_no)
+        let acquired: bool = sqlx::query_scalar(LIST_STRUCTURE_TRY_LOCK)
+            .bind(list)
             .fetch_one(&mut connection)
             .await?;
         if !acquired {
@@ -706,14 +713,13 @@ impl Db {
         }
 
         let result = run(generation).await;
-        let unlocked: bool = sqlx::query_scalar("select pg_advisory_unlock($1, $2)")
-            .bind(LIST_STRUCTURE_LOCK_NAMESPACE)
-            .bind(table_no)
+        let unlocked: bool = sqlx::query_scalar(LIST_STRUCTURE_UNLOCK)
+            .bind(list)
             .fetch_one(&mut connection)
             .await?;
         if !unlocked {
             return Err(DbError::new(format!(
-                "list structure lock was not held for table {table_no}"
+                "list structure lock was not held for list {list}"
             )));
         }
         Ok(Some(result))
@@ -1063,14 +1069,14 @@ mod tests {
     #[tokio::test]
     async fn request_during_structure_run_advances_generation_and_is_picked_up() {
         let test = TestDb::create().await;
-        let (list, table_no) = list(&test).await;
+        let (list, _) = list(&test).await;
         let (started_tx, started_rx) = oneshot::channel();
         let (finish_tx, finish_rx) = oneshot::channel();
         let first_db = test.db.clone();
         let first = tokio::spawn(async move {
             let pass_db = first_db.clone();
             first_db
-                .with_list_structure_lock(list, table_no, move |generation| async move {
+                .with_list_structure_lock(list, move |generation| async move {
                     assert_eq!(generation, 1);
                     started_tx.send(()).expect("announce first run");
                     finish_rx.await.expect("finish first run");
@@ -1097,7 +1103,7 @@ mod tests {
 
         let second = test
             .db
-            .with_list_structure_lock(list, table_no, |_| async { false })
+            .with_list_structure_lock(list, |_| async { false })
             .await
             .expect("second structure run");
 
@@ -1119,6 +1125,72 @@ mod tests {
                 .expect("finished map")
                 .structure_pending
         );
+    }
+
+    /// Two schemas in one database number their lists from 1 independently; holding one
+    /// schema's list structure lock must not leave the other schema's list pending.
+    #[tokio::test]
+    async fn structure_lock_is_per_list_across_schemas_sharing_a_database() {
+        let first_test = TestDb::create().await;
+        let second_test = TestDb::create().await;
+        let (first_list, first_table) = list(&first_test).await;
+        let (second_list, second_table) = list(&second_test).await;
+        assert_eq!(
+            first_table, second_table,
+            "each schema numbers its lists alike"
+        );
+        let (started_tx, started_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel::<()>();
+        let first_db = first_test.db.clone();
+        let first = tokio::spawn(async move {
+            first_db
+                .with_list_structure_lock(first_list, move |_| async move {
+                    started_tx.send(()).expect("announce first run");
+                    finish_rx.await.expect("finish first run");
+                })
+                .await
+                .expect("first structure run")
+        });
+        started_rx.await.expect("first run acquired lock");
+
+        let second = second_test
+            .db
+            .with_list_structure_lock(second_list, |_| async { true })
+            .await
+            .expect("second structure run");
+
+        assert_eq!(second, Some(true));
+        assert!(
+            !second_test
+                .db
+                .list_map(second_list)
+                .await
+                .expect("second map")
+                .structure_pending
+        );
+        finish_tx.send(()).expect("release first run");
+        assert_eq!(first.await.expect("join first run"), Some(()));
+    }
+
+    /// Applies steps until they stop answering `Pending`. A concurrent index build waits for
+    /// every older transaction in the database, so tests running alongside in the same
+    /// database can make one attempt time out; that is the designed pending outcome.
+    async fn apply_until_not_pending(
+        test: &TestDb,
+        list: Uuid,
+        steps: &[StructureStep],
+    ) -> Applied {
+        for _ in 0..10 {
+            let applied = test
+                .db
+                .apply_steps(list, 0, steps)
+                .await
+                .expect("apply steps");
+            if applied != Applied::Pending {
+                return applied;
+            }
+        }
+        panic!("steps stayed pending after ten attempts");
     }
 
     #[tokio::test]
@@ -1318,10 +1390,7 @@ mod tests {
         );
         held.execute("rollback").await.expect("release table lock");
         assert_eq!(
-            test.db
-                .apply_steps(list, 0, &[step])
-                .await
-                .expect("retry index"),
+            apply_until_not_pending(&test, list, &[step]).await,
             Applied::Done
         );
     }
@@ -1372,10 +1441,7 @@ mod tests {
 
         for attempt in 1..=2 {
             assert_eq!(
-                test.db
-                    .apply_steps(list, 0, std::slice::from_ref(&step))
-                    .await
-                    .expect("record duplicate unique index"),
+                apply_until_not_pending(&test, list, std::slice::from_ref(&step)).await,
                 Applied::Done,
                 "attempt {attempt}"
             );

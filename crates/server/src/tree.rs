@@ -2332,11 +2332,15 @@ pub async fn create_library(
 /// Creates list node `id` named `name` directly in `site`, using the organisation content type
 /// or same-site content type `content_type`. The actor needs `manage_site` on the site. Its tree
 /// record is written on `main`, its settings on its own list ref, and its node and list rows in
-/// one re-judged PostgreSQL transaction before its physical structure is applied.
+/// one re-judged PostgreSQL transaction before its physical structure is applied. It returns
+/// only once the list's generated tables and mapping rows exist; its indexes may still be
+/// pending.
 ///
 /// # Errors
 /// Returns `InvalidStructure` for an absent or other-site content type, or the access, Git,
-/// structure, or database error from creating the list.
+/// structure, or database error from creating the list. `Unavailable` (or the structure error)
+/// after the list was recorded means its tables could not be made yet: it stays pending for
+/// the retry sweep.
 pub async fn create_list(
     state: &AppState,
     actor: &User,
@@ -2376,20 +2380,20 @@ pub async fn create_list(
     });
     let done = commit(state, Some(actor), plan).await?;
     erase_released(state, done).await;
-    match crate::lists::tables::apply_structure(state, id.0).await {
-        Ok(_) => {}
-        Err(error) => {
+    // The list is answered as created only once it can store items; only its indexes may be
+    // left for the pending sweep.
+    if let Err(error) = crate::lists::tables::apply_new_list(state, id.0).await {
+        eprintln!(
+            "sharecraft-server: new list {} structure could not be applied: {error}",
+            id.0
+        );
+        if let Err(mark_error) = state.db().mark_list_structure_pending(id.0).await {
             eprintln!(
-                "sharecraft-server: new list {} structure could not be applied: {error}",
+                "sharecraft-server: new list {} could not be marked pending: {mark_error}",
                 id.0
             );
-            if let Err(mark_error) = state.db().mark_list_structure_pending(id.0).await {
-                eprintln!(
-                    "sharecraft-server: new list {} could not be marked pending: {mark_error}",
-                    id.0
-                );
-            }
         }
+        return Err(error);
     }
     let node = state.db().node(id).await?.ok_or(AccessError::NotFound)?;
     Ok(Applied {

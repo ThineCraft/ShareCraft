@@ -52,6 +52,8 @@ struct DesiredField<'a> {
 
 struct PlannedGroups {
     steps: Vec<StructureStep>,
+    /// Relationship indexes, applied only after every table, column and mapping step.
+    indexes: Vec<StructureStep>,
     maps: HashMap<Uuid, GroupMap>,
     desired: HashSet<Uuid>,
     next_group: i32,
@@ -61,6 +63,7 @@ impl PlannedGroups {
     fn new(next_group: i32) -> Self {
         Self {
             steps: Vec::new(),
+            indexes: Vec::new(),
             maps: HashMap::new(),
             desired: HashSet::new(),
             next_group,
@@ -105,14 +108,14 @@ impl PlannedGroups {
         };
         if let Some(group_no) = group_map.group_no {
             if !group_map.item_indexed {
-                self.steps.push(StructureStep::CreateGroupIndex {
+                self.indexes.push(StructureStep::CreateGroupIndex {
                     table_no: map.table_no,
                     group_no,
                     parent: false,
                 });
             }
             if !group_map.parent_indexed {
-                self.steps.push(StructureStep::CreateGroupIndex {
+                self.indexes.push(StructureStep::CreateGroupIndex {
                     table_no: map.table_no,
                     group_no,
                     parent: true,
@@ -175,6 +178,11 @@ fn index_step(
 }
 
 /// Plans the generated DDL and mapping changes needed to match a resolved content type.
+///
+/// Every table, column and mapping step comes before any index step. An index is built
+/// concurrently and waits for older transactions anywhere in the database, so it may time out
+/// and leave the list pending; ordering the indexes last means such a timeout never holds back
+/// the tables and mapping rows that let the list store items.
 pub fn plan_structure(
     resolved: &ResolvedType,
     map: &ListMap,
@@ -226,6 +234,7 @@ pub fn plan_structure(
                 .map(|_| wanted.field.column.id)
         })
         .collect();
+    let mut indexes = std::mem::take(&mut groups.indexes);
     let mut next_column = map.next_column;
     for wanted in wanted_fields {
         let existing = map.columns.get(&wanted.field.column.id);
@@ -248,12 +257,12 @@ pub fn plan_structure(
                 shown,
             ));
             if let Some(index) = index_step(map.table_no, group_no, &column, wanted.field) {
-                steps.push(index);
+                indexes.push(index);
             }
         } else if let Some(existing) = existing {
             let group_no = group_number(wanted.group, &groups.maps);
             if let Some(index) = index_step(map.table_no, group_no, existing, wanted.field) {
-                steps.push(index);
+                indexes.push(index);
             }
         }
     }
@@ -271,6 +280,7 @@ pub fn plan_structure(
             map: group,
         });
     }
+    steps.append(&mut indexes);
     Ok(steps)
 }
 
@@ -280,28 +290,12 @@ pub fn plan_structure(
 /// or five generations arriving within the same run.
 pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListError> {
     let db = state.db();
-    let list_row = db.list(list).await?.ok_or(ListError::Unavailable)?;
-    let table_no = list_row.table_no;
+    db.list(list).await?.ok_or(ListError::Unavailable)?;
     let result = db
-        .with_list_structure_lock(list, table_no, |generation| async move {
+        .with_list_structure_lock(list, |generation| async move {
             let mut passes = StructurePasses::new(generation);
             while let Some(generation) = passes.next_generation() {
-                let list_row = db.list(list).await?.ok_or(ListError::Unavailable)?;
-                let types = db
-                    .types(Some(list_row.site))
-                    .await?
-                    .into_iter()
-                    .map(|row| (row.record.id, row.record))
-                    .collect::<HashMap<_, _>>();
-                let columns = db
-                    .columns(Some(list_row.site))
-                    .await?
-                    .into_iter()
-                    .map(|row| (row.record.id, row.record))
-                    .collect::<HashMap<_, _>>();
-                let resolved = super::resolve(list_row.content_type, &types, &columns)?;
-                let map = db.list_map(list).await?;
-                let steps = plan_structure(&resolved, &map)?;
+                let (map, steps) = current_plan(state, list).await?;
                 let should_record = map.structure_pending || !steps.is_empty();
                 let applied = db.apply_steps(list, generation, &steps).await?;
                 if should_record && applied != Applied::Pending {
@@ -340,6 +334,64 @@ pub async fn apply_structure(state: &AppState, list: Uuid) -> Result<bool, ListE
         })
         .await?;
     result.unwrap_or(Ok(false))
+}
+
+/// The list's current mapping and the steps that would bring it in line with its type.
+async fn current_plan(
+    state: &AppState,
+    list: Uuid,
+) -> Result<(ListMap, Vec<StructureStep>), ListError> {
+    let db = state.db();
+    let list_row = db.list(list).await?.ok_or(ListError::Unavailable)?;
+    let types = db
+        .types(Some(list_row.site))
+        .await?
+        .into_iter()
+        .map(|row| (row.record.id, row.record))
+        .collect::<HashMap<_, _>>();
+    let columns = db
+        .columns(Some(list_row.site))
+        .await?
+        .into_iter()
+        .map(|row| (row.record.id, row.record))
+        .collect::<HashMap<_, _>>();
+    let resolved = super::resolve(list_row.content_type, &types, &columns)?;
+    let map = db.list_map(list).await?;
+    let steps = plan_structure(&resolved, &map)?;
+    Ok((map, steps))
+}
+
+/// Whether the list's generated tables and mapping rows hold every field of its type, so it
+/// can store items. Only index steps may still be outstanding.
+pub async fn storable(state: &AppState, list: Uuid) -> Result<bool, ListError> {
+    let (_, steps) = current_plan(state, list).await?;
+    Ok(steps.iter().all(StructureStep::concurrent))
+}
+
+/// How many times a new list's structure is tried before its creation is reported unavailable.
+const NEW_LIST_ATTEMPTS: usize = 10;
+/// The pause between those tries, while another structure run for the list finishes.
+const NEW_LIST_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Applies a newly created list's structure until it can store items.
+///
+/// Index creation may stay pending for the retry sweep; tables and mapping rows may not. When
+/// another run holds the list's structure lock, or a table step times out, the structure is
+/// tried again a bounded number of times.
+///
+/// # Errors
+/// Returns `Unavailable` when the list still cannot store items after every try, or the error
+/// from planning or applying its structure.
+pub async fn apply_new_list(state: &AppState, list: Uuid) -> Result<(), ListError> {
+    for attempt in 0..NEW_LIST_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(NEW_LIST_RETRY_DELAY).await;
+        }
+        if apply_structure(state, list).await? || storable(state, list).await? {
+            return Ok(());
+        }
+    }
+    Err(ListError::Unavailable)
 }
 
 /// Applies a changed type to direct and derived lists, one list at a time.
@@ -549,6 +601,42 @@ mod tests {
         assert!(steps.iter().filter_map(StructureStep::sql).any(|sql| {
             sql == "alter table lt_17 add column c_1 uuid, add column c_1_shown text"
         }));
+    }
+
+    #[test]
+    fn plan_puts_every_index_after_tables_columns_and_mappings() {
+        let mut indexed = text(11);
+        indexed.uses.indexed = true;
+        let mut unique = text(13);
+        unique.uses.unique = true;
+        let lines = group(20, true, vec![unique, text(14)], Vec::new());
+
+        let steps = plan_structure(
+            &resolved(vec![indexed, text(12)], vec![lines]),
+            &empty_map(),
+        )
+        .expect("valid plan");
+
+        let first_index = steps
+            .iter()
+            .position(StructureStep::concurrent)
+            .expect("plan has index steps");
+        assert_eq!(
+            steps.iter().filter(|step| step.concurrent()).count(),
+            4,
+            "two field indexes and two relationship indexes"
+        );
+        assert!(
+            steps[first_index..].iter().all(StructureStep::concurrent),
+            "a table, column or mapping step follows an index step: {steps:?}"
+        );
+        assert_eq!(
+            steps[..first_index]
+                .iter()
+                .filter(|step| matches!(step, StructureStep::AddColumn { .. }))
+                .count(),
+            4
+        );
     }
 
     #[test]

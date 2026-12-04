@@ -632,6 +632,124 @@ async fn deleted_list_goes_to_site_bin_and_purge_drops_tables() {
     assert!(!maps_exist);
 }
 
+/// A concurrent index build waits for every older snapshot in the database, past its two-second
+/// lock timeout here. The list is still answered as created only with its tables and mapping
+/// rows in place; only its indexes stay pending, and the pending sweep finishes them.
+#[tokio::test]
+async fn created_list_has_tables_and_maps_while_its_indexes_wait() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = create_site(&server, &root, "Team").await;
+    let title = Uuid::new_v4();
+    new_column(&server, &root, None, title, "Title").await;
+    let step = Uuid::new_v4();
+    new_column(&server, &root, None, step, "Step").await;
+    let content_type = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let mut indexed_title = field(title);
+    indexed_title["indexed"] = json!(true);
+    new_type(
+        &server,
+        &root,
+        None,
+        json!({
+            "id": content_type,
+            "name": "Task",
+            "description": "",
+            "parent": null,
+            "fields": [indexed_title],
+            "groups": [{
+                "id": group,
+                "name": "Steps",
+                "repeating": true,
+                "fields": [field(step)],
+                "groups": [],
+            }],
+            "changes": [],
+        }),
+    )
+    .await;
+    let mut held = server.records_db().test_pool().acquire().await.unwrap();
+    sqlx::query("begin isolation level repeatable read")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    sqlx::query("select 1").execute(&mut *held).await.unwrap();
+
+    let (status, body) = new_list(&server, &root, &site, "Tasks", content_type).await;
+
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let list = list_id(&body);
+    let table = physical_table(&server, list).await;
+    let mapped_columns: i64 =
+        sqlx::query_scalar("select count(*) from list_column_map where list_id = $1")
+            .bind(list)
+            .fetch_one(server.records_db().test_pool())
+            .await
+            .unwrap();
+    let group_table: String = sqlx::query_scalar(
+        "select physical from list_group_map where list_id = $1 and group_id = $2",
+    )
+    .bind(list)
+    .bind(group)
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap();
+    let tables_exist: bool =
+        sqlx::query_scalar("select to_regclass($1) is not null and to_regclass($2) is not null")
+            .bind(&table)
+            .bind(&group_table)
+            .fetch_one(server.records_db().test_pool())
+            .await
+            .unwrap();
+    let pending: bool = sqlx::query_scalar("select structure_pending from lists where id = $1")
+        .bind(list)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap();
+    assert_eq!(mapped_columns, 2);
+    assert!(tables_exist);
+    assert!(
+        pending,
+        "the index builds should have waited on the open snapshot"
+    );
+
+    sqlx::query("rollback").execute(&mut *held).await.unwrap();
+    drop(held);
+    let state = server.app_state().await;
+    let mut pending = true;
+    for _ in 0..5 {
+        server::sweep_once(&state, time::OffsetDateTime::now_utc()).await;
+        pending = sqlx::query_scalar("select structure_pending from lists where id = $1")
+            .bind(list)
+            .fetch_one(server.records_db().test_pool())
+            .await
+            .unwrap();
+        if !pending {
+            break;
+        }
+    }
+    assert!(!pending, "the pending sweep did not finish the indexes");
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "select indexname::text from pg_indexes \
+         where schemaname = current_schema() and tablename = any($1) order by indexname",
+    )
+    .bind(vec![table.clone(), group_table.clone()])
+    .fetch_all(server.records_db().test_pool())
+    .await
+    .unwrap();
+    let title_index = format!("{table}_c_1_ix");
+    assert!(indexes.contains(&title_index), "{indexes:?}");
+    assert!(
+        indexes.contains(&format!("{group_table}_item_ix")),
+        "{indexes:?}"
+    );
+    assert!(
+        indexes.contains(&format!("{group_table}_parent_ix")),
+        "{indexes:?}"
+    );
+}
+
 #[tokio::test]
 async fn list_cannot_hold_folders_or_move() {
     let server = spawn_server().await;
