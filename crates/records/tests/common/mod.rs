@@ -142,6 +142,7 @@ pub async fn raw_node(
     let kind = match kind {
         NodeKind::Site => "site",
         NodeKind::Library => "library",
+        NodeKind::List => "list",
         NodeKind::Folder => "folder",
         NodeKind::Document => "document",
     };

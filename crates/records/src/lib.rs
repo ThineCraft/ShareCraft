@@ -21,6 +21,7 @@ mod groups;
 mod insights;
 mod libraries;
 mod links;
+mod list_schema;
 mod live;
 mod navigation;
 pub mod policies;
@@ -84,6 +85,7 @@ pub use libraries::{
     is_extension, validate_library_fields, validate_library_settings,
 };
 pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
+pub use list_schema::{ColumnRow, ListRow, TypeRow};
 pub use live::{
     GoneReason, LIVE_CANCEL_BYTES, LIVE_KEEP_DAYS, LiveBehind, LiveCheckpointRow,
     LiveCheckpointWriter, LiveDisputeMark, LiveEntryRow, LiveLoaded, LiveLocal, LiveParticipantRow,

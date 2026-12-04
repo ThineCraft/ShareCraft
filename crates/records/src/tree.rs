@@ -35,6 +35,7 @@ const REFUSED_CHARS: [char; 9] = ['"', '*', ':', '<', '>', '?', '/', '\\', '|'];
 pub enum NodeKind {
     Site,
     Library,
+    List,
     Folder,
     Document,
 }
@@ -44,6 +45,7 @@ impl NodeKind {
         match self {
             NodeKind::Site => "site",
             NodeKind::Library => "library",
+            NodeKind::List => "list",
             NodeKind::Folder => "folder",
             NodeKind::Document => "document",
         }
@@ -53,6 +55,7 @@ impl NodeKind {
         match text {
             "site" => Some(NodeKind::Site),
             "library" => Some(NodeKind::Library),
+            "list" => Some(NodeKind::List),
             "folder" => Some(NodeKind::Folder),
             "document" => Some(NodeKind::Document),
             _ => None,
