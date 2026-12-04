@@ -2150,6 +2150,7 @@ async fn plan_create(
             matches!(parent_node.kind, NodeKind::Library | NodeKind::Folder),
             Perms::ADD,
         ),
+        NodeKind::List => (false, Perms::MANAGE_SITE),
         NodeKind::Site | NodeKind::Document => (false, Perms::ADD),
     };
     if !fits {
@@ -2264,7 +2265,7 @@ async fn refuse_files_into(
                 .map(|r| (DocId(r.id), r.name.clone()))
                 .collect()
         }
-        NodeKind::Site | NodeKind::Library => Vec::new(),
+        NodeKind::Site | NodeKind::Library | NodeKind::List => Vec::new(),
     };
     for (_, name) in &files {
         check_name(name, &library, &org)?;
@@ -2479,7 +2480,7 @@ async fn plan_rename(
     let db = state.db();
     let (node, access) = visible(db, actor, id).await?;
     let needed = match node.kind {
-        NodeKind::Site | NodeKind::Library => Perms::MANAGE_SITE,
+        NodeKind::Site | NodeKind::Library | NodeKind::List => Perms::MANAGE_SITE,
         NodeKind::Folder | NodeKind::Document => Perms::EDIT,
     };
     require(&access, needed)?;
@@ -2632,6 +2633,7 @@ async fn plan_delete(state: &AppState, actor: &User, id: NodeId) -> Result<Plan,
                 below_from.push(id);
             }
         }
+        NodeKind::List => return Err(AccessError::WrongPlace),
         NodeKind::Folder | NodeKind::Document => {
             require(&access, Perms::DELETE)?;
             needs.push((id, Perms::DELETE));
@@ -3962,6 +3964,7 @@ fn kind_word(kind: NodeKind) -> &'static str {
     match kind {
         NodeKind::Site => "site",
         NodeKind::Library => "library",
+        NodeKind::List => "list",
         NodeKind::Folder => "folder",
         NodeKind::Document => "document",
     }
@@ -3972,6 +3975,7 @@ fn parse_kind(word: &str) -> Option<NodeKind> {
     [
         NodeKind::Site,
         NodeKind::Library,
+        NodeKind::List,
         NodeKind::Folder,
         NodeKind::Document,
     ]

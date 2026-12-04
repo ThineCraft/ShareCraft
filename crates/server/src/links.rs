@@ -176,6 +176,7 @@ fn page_for(node: &Node, editor: Option<Editor>) -> String {
     match node.kind {
         NodeKind::Site => format!("/site.html?id={id}"),
         NodeKind::Library | NodeKind::Folder => format!("/library.html?id={id}"),
+        NodeKind::List => format!("/list.html?id={id}"),
         NodeKind::Document if editor == Some(Editor::Text) => format!("/doc.html#{id}"),
         NodeKind::Document => format!("/file.html?doc={id}"),
     }

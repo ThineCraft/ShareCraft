@@ -497,8 +497,12 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(of_type, expected);
 
+        let highest = rows
+            .iter()
+            .max_by_key(|row| row.table_no)
+            .expect("a highest table number");
         sqlx::query("delete from lists where id = $1")
-            .bind(rows[0].id)
+            .bind(highest.id)
             .execute(test.db.test_pool())
             .await
             .expect("delete list metadata");
@@ -517,7 +521,7 @@ mod tests {
             })
             .await
             .expect("insert third list");
-        assert!(third.table_no > rows[1].table_no);
+        assert!(third.table_no > highest.table_no);
     }
 
     #[tokio::test]
