@@ -4,6 +4,7 @@
 import {
   api,
   can,
+  confirmDialog,
   h,
   messageFor,
   organisationChrome,
@@ -62,6 +63,7 @@ let editorLocked = false;
 let fieldTarget = null;
 let groupTarget = null;
 let addMenuNumber = 0;
+let editorDirty = false;
 
 await boot();
 
@@ -93,6 +95,13 @@ function wirePage() {
   $('field-form').addEventListener('submit', finishField);
   $('cancel-field').addEventListener('click', () => $('field-dialog').close());
   $('field-column').addEventListener('change', describeDefault);
+  $('type-name').addEventListener('input', markEditorDirty);
+  $('type-description').addEventListener('input', markEditorDirty);
+  addEventListener('beforeunload', (event) => {
+    if (!editorDirty) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
 }
 
 async function bootOrganisation() {
@@ -321,6 +330,10 @@ function readChoices() {
     .filter((line) => line.trim() !== '')
     .map((line) => {
       const split = line.indexOf('|');
+      const pipeCount = line.split('|').length - 1;
+      if (pipeCount > 1) {
+        throw new Error('A choice value cannot contain |. Use only one | to separate its optional colour.');
+      }
       return split === -1
         ? { value: line.trim(), colour: null }
         : { value: line.slice(0, split).trim(), colour: line.slice(split + 1).trim() || null };
@@ -335,9 +348,15 @@ async function saveColumn(event) {
     description: $('column-description').value,
     group: $('column-group').value.trim(),
   };
+  let kind;
+  try {
+    kind = editingColumn ? null : readKind();
+  } catch (error) {
+    return showMessage($('column-message'), error.message);
+  }
   const result = editingColumn
     ? await api('PATCH', `/columns/${seg(editingColumn.id)}`, details)
-    : await api('POST', `/columns${levelQuery()}`, { id: crypto.randomUUID(), ...details, kind: readKind() });
+    : await api('POST', `/columns${levelQuery()}`, { id: crypto.randomUUID(), ...details, kind });
   if (!result.ok) return showMessage($('column-message'), COLUMN_ERRORS[result.error] ?? messageFor(result.error));
   $('column-dialog').close();
   await loadColumns();
@@ -372,11 +391,13 @@ function typeRow(record) {
   );
 }
 
-function startType() {
+async function startType() {
+  if (!(await confirmDiscardChanges())) return;
   editorRecord = null;
   editorParentTree = null;
   editorParentId = null;
   editorLocked = false;
+  editorDirty = false;
   editorState = emptyType(pageLevel());
   $('type-editor-title').textContent = 'New content type';
   $('type-name').value = '';
@@ -404,26 +425,35 @@ function fillParentChoices() {
 
 async function changeParent() {
   showMessage($('type-message'), '');
-  editorParentId = $('type-parent').value || null;
-  if (!editorParentId) {
+  const nextParentId = $('type-parent').value || null;
+  if (nextParentId === editorParentId) return;
+  if (!(await confirmDiscardChanges())) {
+    $('type-parent').value = editorParentId ?? '';
+    return;
+  }
+  if (!nextParentId) {
+    editorParentId = null;
     editorParentTree = null;
     editorState = emptyType(pageLevel());
+    editorDirty = true;
     drawTypeTree();
     return;
   }
-  const result = await api('GET', `/types/${seg(editorParentId)}`);
+  const result = await api('GET', `/types/${seg(nextParentId)}`);
   if (!result.ok) {
-    editorParentId = null;
-    $('type-parent').value = '';
+    $('type-parent').value = editorParentId ?? '';
     showMessage($('type-message'), messageFor(result.error));
     return;
   }
+  editorParentId = nextParentId;
   editorParentTree = treeFromResolved(result.data.resolved.root);
   editorState = { ...emptyType(pageLevel()), fields: editorParentTree.fields, groups: editorParentTree.groups };
+  editorDirty = true;
   drawTypeTree();
 }
 
-async function openType(id) {
+async function openType(id, { discard = true } = {}) {
+  if (discard && !(await confirmDiscardChanges())) return;
   showMessage($('type-message'), '');
   const result = await api('GET', `/types/${seg(id)}`);
   if (!result.ok) return showMessage($('error'), messageFor(result.error));
@@ -450,6 +480,7 @@ async function openType(id) {
   $('save-type').hidden = editorLocked;
   $('cancel-type').textContent = editorLocked ? 'Close' : 'Cancel';
   $('reload-type').hidden = true;
+  editorDirty = false;
   drawTypeTree();
   $('type-editor').hidden = false;
   $('type-editor-title').focus?.();
@@ -482,34 +513,44 @@ function drawTypeTree() {
 
 function renderChildren(node, nested) {
   const children = [];
-  node.fields.forEach((field, index) => children.push(fieldRow(field, index, node.fields.length)));
-  node.groups.forEach((group, index) => children.push(groupRow(group, index, node.groups.length)));
+  const siblingIds = [...node.fields.map((field) => field.column), ...node.groups.map((group) => group.id)];
+  const parentId = nested ? node.id : null;
+  node.fields.forEach((field, index) => children.push(fieldRow(field, index, node.fields.length, parentId, siblingIds, index)));
+  node.groups.forEach((group, index) => children.push(groupRow(group, index, node.groups.length, parentId, siblingIds, node.fields.length + index)));
   if (children.length === 0) return null;
   return h('ul', { class: nested ? 'list nav-children' : 'list' }, ...children);
 }
 
-function fieldRow(field, index, count) {
+function fieldRow(field, index, count, parentId, siblingIds, siblingIndex) {
   const column = columnRows.find((entry) => entry.id === field.column);
   const name = column?.name ?? 'Unknown column';
   const actions = h('span', { class: 'actions' });
   if (!editorLocked) {
-    const settings = actionButton('Settings', `Settings of ${name}`, () => openFieldDialog(null, field.column));
-    const up = actionButton('Up', `Move ${name} up`, () => move(field.column, -1), index === 0);
-    const down = actionButton('Down', `Move ${name} down`, () => move(field.column, 1), index === count - 1);
-    const remove = actionButton('Remove', `Remove ${name}`, () => remove(field.column), false, 'ghost danger small');
-    actions.append(settings, up, down, remove);
+    const settings = actionButton('Settings', `Settings of ${name}`, () => openFieldDialog(null, field.column), false, 'plain small', field.column, 'settings');
+    actions.append(settings);
+    if (!editorParentId) {
+      const up = actionButton('Up', `Move ${name} up`, () => move(field.column, -1, 'up'), index === 0, 'plain small', field.column, 'up');
+      const down = actionButton('Down', `Move ${name} down`, () => move(field.column, 1, 'down'), index === count - 1, 'plain small', field.column, 'down');
+      actions.append(up, down);
+    }
+    const removeButton = actionButton('Remove', `Remove ${name}`, () => remove(field.column, siblingIds, siblingIndex, parentId), false, 'ghost danger small', field.column, 'remove');
+    actions.append(removeButton);
   }
   const marks = [field.required ? 'Required' : '', field.hidden ? 'Hidden' : '', field.read_only ? 'Read-only' : '', field.indexed ? 'Indexed' : '', field.unique ? 'Unique' : ''].filter(Boolean);
   return h('li', {}, h('span', { class: 'grow' }, h('strong', {}, name), h('br'), h('small', {}, `${kindLabel(column?.kind)}${marks.length ? ` · ${marks.join(', ')}` : ''}`)), actions);
 }
 
-function groupRow(group, index, count) {
+function groupRow(group, index, count, parentId, siblingIds, siblingIndex) {
   const actions = h('span', { class: 'actions' });
   if (!editorLocked) {
-    const up = actionButton('Up', `Move ${group.name} up`, () => move(group.id, -1), index === 0);
-    const down = actionButton('Down', `Move ${group.name} down`, () => move(group.id, 1), index === count - 1);
-    const removeButton = actionButton('Remove', `Remove ${group.name}`, () => remove(group.id), false, 'ghost danger small');
-    actions.append(addMenu(group.id, `Add to ${group.name}`), up, down, removeButton);
+    actions.append(addMenu(group.id, `Add to ${group.name}`));
+    if (!editorParentId) {
+      const up = actionButton('Up', `Move ${group.name} up`, () => move(group.id, -1, 'up'), index === 0, 'plain small', group.id, 'up');
+      const down = actionButton('Down', `Move ${group.name} down`, () => move(group.id, 1, 'down'), index === count - 1, 'plain small', group.id, 'down');
+      actions.append(up, down);
+    }
+    const removeButton = actionButton('Remove', `Remove ${group.name}`, () => remove(group.id, siblingIds, siblingIndex, parentId), false, 'ghost danger small', group.id, 'remove');
+    actions.append(removeButton);
   }
   const nested = renderChildren(group, true);
   return h(
@@ -520,15 +561,15 @@ function groupRow(group, index, count) {
   );
 }
 
-function actionButton(text, label, action, disabled = false, className = 'plain small') {
-  const button = h('button', { type: 'button', class: className, 'aria-label': label, disabled }, text);
+function actionButton(text, label, action, disabled = false, className = 'plain small', nodeId = null, treeAction = null) {
+  const button = h('button', { type: 'button', class: className, 'aria-label': label, disabled, 'data-node-id': nodeId, 'data-tree-action': treeAction }, text);
   button.addEventListener('click', action);
   return button;
 }
 
 function addMenu(parentId, label) {
   addMenuNumber += 1;
-  const button = h('button', { type: 'button', class: 'plain small', id: `type-add-${addMenuNumber}` }, 'Add');
+  const button = h('button', { type: 'button', class: 'plain small', id: `type-add-${addMenuNumber}`, 'aria-label': label, 'data-add-parent': parentId ?? 'item' }, 'Add');
   const field = h('button', { type: 'button', role: 'menuitem' }, 'Add field');
   const group = h('button', { type: 'button', role: 'menuitem' }, 'Add group');
   const menu = h('ul', { class: 'menu', id: `type-add-menu-${addMenuNumber}`, 'aria-label': label }, h('li', { role: 'none' }, field), h('li', { role: 'none' }, group));
@@ -538,14 +579,33 @@ function addMenu(parentId, label) {
   return h('span', { class: 'menu-wrap' }, button, menu);
 }
 
-function move(id, delta) {
+function move(id, delta, action) {
   editorState = moveNode(editorState, id, delta);
+  editorDirty = true;
   drawTypeTree();
+  focusTreeAction(id, action);
 }
 
-function remove(id) {
+function remove(id, siblingIds, index, parentId) {
+  const siblingId = siblingIds[index + 1] ?? siblingIds[index - 1] ?? null;
   editorState = removeNode(editorState, id);
+  editorDirty = true;
   drawTypeTree();
+  if (siblingId) focusTreeAction(siblingId, 'remove');
+  else focusAdd(parentId);
+}
+
+function focusTreeAction(id, action) {
+  const button = [...$('type-tree').querySelectorAll('button[data-node-id]')]
+    .find((entry) => entry.dataset.nodeId === id && entry.dataset.treeAction === action);
+  button?.focus();
+}
+
+function focusAdd(parentId) {
+  const key = parentId ?? 'item';
+  const button = [...$('type-tree').querySelectorAll('button[data-add-parent]')]
+    .find((entry) => entry.dataset.addParent === key);
+  button?.focus();
 }
 
 function openGroupDialog(parentId) {
@@ -566,6 +626,7 @@ function finishGroup(event) {
     return showMessage($('group-message'), error.message);
   }
   $('group-dialog').close();
+  editorDirty = true;
   drawTypeTree();
 }
 
@@ -666,8 +727,11 @@ function finishField(event) {
   } catch (error) {
     return showMessage($('field-message'), error.message);
   }
+  const settingsId = fieldTarget.columnId;
   $('field-dialog').close();
+  editorDirty = true;
   drawTypeTree();
+  if (settingsId) focusTreeAction(settingsId, 'settings');
 }
 
 function columnName(id) {
@@ -704,8 +768,9 @@ async function saveType(event) {
     }
     return showMessage($('type-message'), TYPE_ERRORS[result.error] ?? messageFor(result.error));
   }
+  editorDirty = false;
   await loadTypes();
-  await openType(id);
+  await openType(id, { discard: false });
   showMessage($('type-message'), wasEditing ? 'The content type was saved.' : 'The content type was added.');
 }
 
@@ -713,11 +778,22 @@ async function reloadType() {
   if (editorRecord) await openType(editorRecord.id);
 }
 
-function closeTypeEditor() {
+async function closeTypeEditor() {
+  if (!(await confirmDiscardChanges())) return;
   $('type-editor').hidden = true;
   editorRecord = null;
   editorState = null;
   editorParentTree = null;
   editorParentId = null;
+  editorDirty = false;
   $('new-type').focus();
+}
+
+function markEditorDirty() {
+  if (!editorLocked && !$('type-editor').hidden) editorDirty = true;
+}
+
+async function confirmDiscardChanges() {
+  if (!editorDirty) return true;
+  return confirmDialog('Discard the unsaved changes to this content type?', 'Discard changes');
 }
