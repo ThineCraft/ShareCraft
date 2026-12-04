@@ -192,6 +192,96 @@ impl World {
     }
 }
 
+struct LookupFixture {
+    target_list: Uuid,
+    target_item: Uuid,
+    lookup: Uuid,
+}
+
+async fn install_lookup(w: &World) -> LookupFixture {
+    let (status, hidden_site) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/sites",
+        Some(json!({ "name": "Hidden" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{hidden_site}");
+    let hidden_site = Uuid::parse_str(hidden_site["id"].as_str().unwrap()).unwrap();
+    let target_type = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": target_type, "name": "Inventory item", "description": "", "parent": null,
+            "fields": [field(w.title)], "groups": [], "changes": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, target_list) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/sites/{hidden_site}/lists"),
+        Some(json!({ "name": "Inventory", "type": target_type, "description": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{target_list}");
+    let target_list = Uuid::parse_str(target_list["id"].as_str().unwrap()).unwrap();
+    let (status, target) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{target_list}/items"),
+        Some(json!({ "values": { (w.title.to_string()): "Desk" }, "groups": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{target}");
+    let target_item = Uuid::parse_str(target["item"]["id"].as_str().unwrap()).unwrap();
+    let lookup = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": lookup, "name": "Inventory item", "description": "", "group": "General",
+            "kind": { "kind": "lookup", "list": target_list, "shown": w.title }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title), field(lookup)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [field(w.serial)], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    LookupFixture {
+        target_list,
+        target_item,
+        lookup,
+    }
+}
+
 #[tokio::test]
 async fn add_purchase_order_with_lines_and_serials() {
     let _shared = DATABASE_WIDE.read().await;
@@ -288,7 +378,7 @@ async fn stale_version_is_409_with_current_item() {
     let id = first["item"]["id"].as_str().unwrap();
     let mut next = w.item("two");
     next["version"] = first["version"].clone();
-    let (_, current) = call(
+    let (current_status, current) = call(
         &w.server,
         &w.root,
         Method::PUT,
@@ -296,6 +386,7 @@ async fn stale_version_is_409_with_current_item() {
         Some(next),
     )
     .await;
+    assert_eq!(current_status, StatusCode::OK, "{current}");
     let mut stale = w.item("three");
     stale["version"] = first["version"].clone();
     let (status, body) = call(
@@ -343,6 +434,21 @@ async fn concurrent_saves_one_wins() {
             .count(),
         1
     );
+    let winner = if a.0.is_success() { &a.1 } else { &b.1 };
+    let item = Uuid::parse_str(winner["item"]["id"].as_str().unwrap()).unwrap();
+    let git = w.server.store().read_item(w.list, item).unwrap().unwrap();
+    let database_version = w
+        .server
+        .records_db()
+        .item_version(w.list, item)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        git.values[&w.title.to_string()],
+        winner["item"]["values"][w.title.to_string()]
+    );
+    assert_eq!(database_version, winner["version"]);
 }
 
 #[tokio::test]
@@ -362,6 +468,57 @@ async fn bad_values_are_refused_before_git() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(w.server.store().list_tip(w.list).unwrap(), tip);
+}
+
+#[tokio::test]
+async fn refused_write_is_taken_back() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("first").await;
+    let line_id = first["item"]["groups"][w.lines.to_string()][0]["id"].clone();
+    let before = w.server.store().list_tip(w.list).unwrap();
+    let mut second = w.item("second");
+    second["groups"][w.lines.to_string()][0]["id"] = line_id;
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(second),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_value");
+    assert_eq!(body["column"], w.lines.to_string());
+    let after = w.server.store().list_tip(w.list).unwrap();
+    assert_ne!(
+        after, before,
+        "the refusal is recorded by a take-back commit"
+    );
+    let after = after.unwrap();
+    let (synced_tip, unavailable): (Option<String>, bool) =
+        sqlx::query_as("select synced_tip, unavailable from lists where id = $1")
+            .bind(w.list)
+            .fetch_one(w.server.records_db().test_pool())
+            .await
+            .unwrap();
+    assert_eq!(synced_tip.as_deref(), Some(after.to_string().as_str()));
+    assert!(!unavailable);
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select count(*) from lt_{} where deleted_at is null",
+        w.server
+            .records_db()
+            .list_map(w.list)
+            .await
+            .unwrap()
+            .table_no
+    )))
+    .fetch_one(w.server.records_db().test_pool())
+    .await
+    .unwrap();
+    assert_eq!(total, 1);
 }
 
 #[tokio::test]
@@ -421,86 +578,13 @@ async fn editor_without_edit_cannot_change() {
 async fn lookup_to_unreadable_list_is_refused() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
-    let (_, hidden_site) = call(
-        &w.server,
-        &w.root,
-        Method::POST,
-        "/api/sites",
-        Some(json!({ "name": "Hidden" })),
-    )
-    .await;
-    let hidden_site = Uuid::parse_str(hidden_site["id"].as_str().unwrap()).unwrap();
-    let target_type = Uuid::new_v4();
-    let (status, body) = call(
-        &w.server,
-        &w.root,
-        Method::POST,
-        "/api/types",
-        Some(json!({
-            "id": target_type, "name": "Inventory item", "description": "", "parent": null,
-            "fields": [field(w.title)], "groups": [], "changes": []
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let (status, target_list) = call(
-        &w.server,
-        &w.root,
-        Method::POST,
-        &format!("/api/sites/{hidden_site}/lists"),
-        Some(json!({ "name": "Inventory", "type": target_type, "description": "" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{target_list}");
-    let target_list = Uuid::parse_str(target_list["id"].as_str().unwrap()).unwrap();
-    let (status, target) = call(
-        &w.server,
-        &w.root,
-        Method::POST,
-        &format!("/api/lists/{target_list}/items"),
-        Some(json!({ "values": { (w.title.to_string()): "Desk" }, "groups": {} })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{target}");
-    let target_item = target["item"]["id"].clone();
-    let lookup = Uuid::new_v4();
-    let (status, body) = call(
-        &w.server,
-        &w.root,
-        Method::POST,
-        "/api/columns",
-        Some(json!({
-            "id": lookup, "name": "Inventory item", "description": "", "group": "General",
-            "kind": { "kind": "lookup", "list": target_list, "shown": w.title }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let (status, body) = call(
-        &w.server,
-        &w.root,
-        Method::PUT,
-        &format!("/api/types/{}", w.content_type),
-        Some(json!({
-            "version": 1,
-            "fields": [field(w.title), field(lookup)],
-            "groups": [{
-                "id": w.lines, "name": "Lines", "repeating": true,
-                "fields": [field(w.product), field(w.quantity)],
-                "groups": [{
-                    "id": w.serials, "name": "Serial numbers", "repeating": true,
-                    "fields": [field(w.serial)], "groups": []
-                }]
-            }]
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let fixture = install_lookup(&w).await;
     let outsider = w.server.user("Outsider").await;
     grant(&w.server, &w.root, w.list, &outsider, "editor").await;
     let mut input = w.item("PO");
-    input["values"][lookup.to_string()] =
-        json!({ "id": target_item, "list": target_list, "shown": "Desk" });
+    input["values"][fixture.lookup.to_string()] = json!({
+        "id": fixture.target_item, "list": fixture.target_list, "shown": "Desk"
+    });
     let (status, body) = call(
         &w.server,
         &outsider,
@@ -511,7 +595,80 @@ async fn lookup_to_unreadable_list_is_refused() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "invalid_value");
-    assert_eq!(body["column"], lookup.to_string());
+    assert_eq!(body["column"], fixture.lookup.to_string());
+}
+
+#[tokio::test]
+async fn lookup_shown_text_is_stamped() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let fixture = install_lookup(&w).await;
+    let mut input = w.item("PO");
+    input["values"][fixture.lookup.to_string()] = json!({
+        "id": fixture.target_item, "list": fixture.target_list, "shown": "Forged"
+    });
+
+    let (status, saved) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(input),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(
+        saved["item"]["values"][fixture.lookup.to_string()]["shown"],
+        "Desk"
+    );
+}
+
+#[tokio::test]
+async fn editor_without_target_read_keeps_lookup_and_saves() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let fixture = install_lookup(&w).await;
+    let mut input = w.item("Before");
+    input["values"][fixture.lookup.to_string()] = json!({
+        "id": fixture.target_item, "list": fixture.target_list, "shown": "Desk"
+    });
+    let (status, saved) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    let outsider = w.server.user("Outsider").await;
+    grant(&w.server, &w.root, w.list, &outsider, "editor").await;
+    let mut update = json!({
+        "version": saved["version"],
+        "values": saved["item"]["values"],
+        "groups": saved["item"]["groups"]
+    });
+    update["values"][w.title.to_string()] = json!("After");
+
+    let (status, changed) = call(
+        &w.server,
+        &outsider,
+        Method::PUT,
+        &format!(
+            "/api/lists/{}/items/{}",
+            w.list,
+            saved["item"]["id"].as_str().unwrap()
+        ),
+        Some(update),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(
+        changed["item"]["values"][fixture.lookup.to_string()]["shown"],
+        "Desk"
+    );
 }
 
 #[tokio::test]
@@ -557,10 +714,91 @@ async fn page_lists_newest_first_with_total() {
 }
 
 #[tokio::test]
+async fn page_keeps_19_digit_currency() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let currency = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": currency, "name": "Amount", "description": "", "group": "General",
+            "kind": { "kind": "currency", "code": "USD", "decimals": 4 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1, "fields": [field(w.title), field(currency)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [field(w.serial)], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut input = w.item("Precise");
+    input["values"][currency.to_string()] = json!("999999999999999.1234");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, page) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items", w.list),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["items"][0]["values"][currency.to_string()],
+        "999999999999999.1234"
+    );
+}
+
+#[tokio::test]
 async fn one_line_matches_both_conditions() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
-    let saved = w.add("PO").await;
+    let mut input = w.item("PO");
+    input["groups"][w.lines.to_string()][0]["values"][w.quantity.to_string()] = json!("1");
+    let mut second = input["groups"][w.lines.to_string()][0].clone();
+    second["values"][w.product.to_string()] = json!("Table");
+    second["values"][w.quantity.to_string()] = json!("9");
+    input["groups"][w.lines.to_string()]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    let (status, saved) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
     let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
     let table: String = sqlx::query_scalar(
         "select physical from list_group_map where list_id = $1 and group_id = $2",
@@ -595,5 +833,5 @@ async fn one_line_matches_both_conditions() {
     .fetch_one(w.server.records_db().test_pool())
     .await
     .unwrap();
-    assert!(exists);
+    assert!(!exists);
 }

@@ -346,6 +346,7 @@ pub fn check_item(
         targets,
     )?;
     let mut seen = HashSet::new();
+    let mut group_counts = HashMap::new();
     let checked_groups = check_groups(
         &resolved.root.groups,
         &incoming.groups,
@@ -353,6 +354,7 @@ pub fn check_item(
         people,
         targets,
         &mut seen,
+        &mut group_counts,
     )?;
     for group in &resolved.root.groups {
         if let Some(entries) = checked_groups.get(&group.id.to_string()) {
@@ -389,7 +391,7 @@ fn check_fields(
                 .or_else(|| default_value(field))
         };
         let normalized = match candidate {
-            Some(value) => check_value(field, &value, people, targets)?,
+            Some(value) => check_field_value(field, &value, before, people, targets)?,
             None => Value::Null,
         };
         if field.uses.required && missing(&normalized) {
@@ -398,6 +400,123 @@ fn check_fields(
         out.insert(key, normalized);
     }
     Ok(())
+}
+
+fn check_field_value(
+    field: &ResolvedField,
+    value: &Value,
+    previous: Option<&Value>,
+    people: &HashMap<Uuid, String>,
+    targets: &HashMap<Uuid, String>,
+) -> Result<Value, ListError> {
+    if matches!(field.column.kind, ColumnKind::Person { multiple: true, .. }) {
+        return check_multiple_people(field.column.id, value, previous, people);
+    }
+    if let Some(previous) = previous
+        && reference_ids(&field.column.kind, value).is_some_and(|ids| {
+            reference_ids(&field.column.kind, previous).is_some_and(|before| before == ids)
+        })
+    {
+        return Ok(refresh_reference(
+            &field.column.kind,
+            previous,
+            people,
+            targets,
+        ));
+    }
+    check_value(field, value, people, targets)
+}
+
+fn check_multiple_people(
+    column: Uuid,
+    value: &Value,
+    previous: Option<&Value>,
+    people: &HashMap<Uuid, String>,
+) -> Result<Value, ListError> {
+    let selected = value
+        .as_array()
+        .ok_or_else(|| invalid_error(column, "Choose people."))?;
+    let previous = previous.and_then(Value::as_array);
+    let mut seen = HashSet::new();
+    let mut checked = Vec::with_capacity(selected.len());
+    for person in selected {
+        let id = person_id(column, person)?;
+        if !seen.insert(id) {
+            return invalid(column, "Choose each person only once.");
+        }
+        if let Some(before) = previous.and_then(|people| {
+            people
+                .iter()
+                .find(|before| person_id(column, before).ok() == Some(id))
+        }) {
+            let mut before = before.clone();
+            if let Some(name) = people.get(&id)
+                && let Some(object) = before.as_object_mut()
+            {
+                object.insert("name".into(), Value::String(name.clone()));
+            }
+            checked.push(before);
+        } else {
+            checked.push(checked_person(column, person, people)?);
+        }
+    }
+    Ok(Value::Array(checked))
+}
+
+fn reference_ids(kind: &ColumnKind, value: &Value) -> Option<Vec<Uuid>> {
+    let id = |value: &Value| {
+        value
+            .as_object()?
+            .get("id")?
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+    };
+    match kind {
+        ColumnKind::Person {
+            multiple: false, ..
+        }
+        | ColumnKind::Lookup { .. } => Some(vec![id(value)?]),
+        ColumnKind::Person { multiple: true, .. } => {
+            value.as_array()?.iter().map(id).collect::<Option<Vec<_>>>()
+        }
+        _ => None,
+    }
+}
+
+fn refresh_reference(
+    kind: &ColumnKind,
+    previous: &Value,
+    people: &HashMap<Uuid, String>,
+    targets: &HashMap<Uuid, String>,
+) -> Value {
+    let refresh = |value: &Value, member: &str, names: &HashMap<Uuid, String>| {
+        let mut value = value.clone();
+        if let Some(object) = value.as_object_mut()
+            && let Some(id) = object
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+            && let Some(name) = names.get(&id)
+        {
+            object.insert(member.into(), Value::String(name.clone()));
+        }
+        value
+    };
+    match kind {
+        ColumnKind::Person {
+            multiple: false, ..
+        } => refresh(previous, "name", people),
+        ColumnKind::Person { multiple: true, .. } => Value::Array(
+            previous
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|person| refresh(person, "name", people))
+                .collect(),
+        ),
+        ColumnKind::Lookup { .. } => refresh(previous, "shown", targets),
+        _ => previous.clone(),
+    }
 }
 
 fn default_value(field: &ResolvedField) -> Option<Value> {
@@ -434,6 +553,9 @@ fn check_value(
             if !multiline && text.contains(['\r', '\n']) {
                 return invalid(column, "Enter one line of text.");
             }
+            if text.contains('\0') {
+                return invalid(column, "Text cannot contain a NUL character.");
+            }
             let length = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
             if length > *max_length {
                 return invalid(column, format!("Use {max_length} characters or fewer."));
@@ -444,13 +566,25 @@ fn check_value(
             let text = decimal_text(value, column)?;
             let parts = DecimalParts::parse(text)
                 .ok_or_else(|| invalid_error(column, "Enter a decimal number."))?;
-            if decimals.is_some_and(|places| parts.scale > usize::from(places)) {
+            if parts.whole.len() > 15 {
+                return invalid(
+                    column,
+                    "Enter no more than 15 digits before the decimal point.",
+                );
+            }
+            if decimals.is_some_and(|places| parts.fraction.len() > usize::from(places)) {
                 return invalid(
                     column,
                     format!(
                         "Use at most {} decimal places.",
                         decimals.unwrap_or_default()
                     ),
+                );
+            }
+            if decimals.is_none() && parts.fraction.len() > 15 {
+                return invalid(
+                    column,
+                    "Enter no more than 15 digits after the decimal point.",
                 );
             }
             if min
@@ -477,13 +611,13 @@ fn check_value(
                     ),
                 );
             }
-            Ok(Value::String(text.to_owned()))
+            Ok(Value::String(parts.canonical(decimals.map(usize::from))))
         }
         ColumnKind::Currency { decimals, .. } => {
             let text = decimal_text(value, column)?;
             let parts = DecimalParts::parse(text)
                 .ok_or_else(|| invalid_error(column, "Enter a decimal amount."))?;
-            if parts.scale > usize::from(*decimals) || parts.scale > 4 {
+            if parts.fraction.len() > usize::from(*decimals) || *decimals > 4 {
                 return invalid(column, format!("Use at most {decimals} decimal places."));
             }
             if parts.whole.len() > 15 {
@@ -492,7 +626,7 @@ fn check_value(
                     "Enter no more than 15 digits before the decimal point.",
                 );
             }
-            Ok(Value::String(text.to_owned()))
+            Ok(Value::String(parts.canonical(Some(usize::from(*decimals)))))
         }
         ColumnKind::Date { time: false } => {
             let text = value
@@ -500,8 +634,11 @@ fn check_value(
                 .ok_or_else(|| invalid_error(column, "Enter a date as YYYY-MM-DD."))?;
             let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
                 .map_err(|error| invalid_error(column, error.to_string()))?;
-            Date::parse(text, &format)
+            let date = Date::parse(text, &format)
                 .map_err(|_| invalid_error(column, "Enter a real date as YYYY-MM-DD."))?;
+            if !(1..=9999).contains(&date.year()) {
+                return invalid(column, "Enter a year from 0001 through 9999.");
+            }
             Ok(Value::String(text.to_owned()))
         }
         ColumnKind::Date { time: true } => {
@@ -511,8 +648,14 @@ fn check_value(
             let instant = OffsetDateTime::parse(text, &Rfc3339).map_err(|_| {
                 invalid_error(column, "Enter a real date and time with its time zone.")
             })?;
-            let normalized = instant
+            let instant = instant
                 .to_offset(UtcOffset::UTC)
+                .replace_nanosecond(0)
+                .map_err(|error| invalid_error(column, error.to_string()))?;
+            if !(1..=9999).contains(&instant.year()) {
+                return invalid(column, "Enter a year from 0001 through 9999.");
+            }
+            let normalized = instant
                 .format(&Rfc3339)
                 .map_err(|error| invalid_error(column, error.to_string()))?;
             Ok(Value::String(normalized))
@@ -530,10 +673,11 @@ fn check_value(
                 let selected = value
                     .as_array()
                     .ok_or_else(|| invalid_error(column, "Choose values from the list."))?;
+                let mut seen = HashSet::new();
                 if selected.iter().any(|choice| {
-                    choice
-                        .as_str()
-                        .is_none_or(|choice| !allowed.contains(choice))
+                    choice.as_str().is_none_or(|choice| {
+                        choice.contains('\0') || !allowed.contains(choice) || !seen.insert(choice)
+                    })
                 }) {
                     return invalid(column, "Choose values from the list.");
                 }
@@ -541,7 +685,7 @@ fn check_value(
             } else {
                 let selected = value
                     .as_str()
-                    .filter(|choice| allowed.contains(*choice))
+                    .filter(|choice| !choice.contains('\0') && allowed.contains(*choice))
                     .ok_or_else(|| invalid_error(column, "Choose a value from the list."))?;
                 Ok(Value::String(selected.to_owned()))
             }
@@ -551,11 +695,20 @@ fn check_value(
                 let selected = value
                     .as_array()
                     .ok_or_else(|| invalid_error(column, "Choose people."))?;
-                selected
+                let checked = selected
                     .iter()
                     .map(|person| checked_person(column, person, people))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(Value::Array)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut seen = HashSet::new();
+                if checked.iter().any(|person| {
+                    person
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| !seen.insert(id))
+                }) {
+                    return invalid(column, "Choose each person only once.");
+                }
+                Ok(Value::Array(checked))
             } else {
                 checked_person(column, value, people)
             }
@@ -595,16 +748,20 @@ fn checked_person(
     value: &Value,
     people: &HashMap<Uuid, String>,
 ) -> Result<Value, ListError> {
-    let id = value
-        .as_object()
-        .and_then(|object| object.get("id"))
-        .and_then(Value::as_str)
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or_else(|| invalid_error(column, "Choose a person."))?;
+    let id = person_id(column, value)?;
     let name = people
         .get(&id)
         .ok_or_else(|| invalid_error(column, "Choose a known person."))?;
     Ok(json!({ "id": id, "name": name }))
+}
+
+fn person_id(column: Uuid, value: &Value) -> Result<Uuid, ListError> {
+    value
+        .as_object()
+        .and_then(|object| object.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(|| invalid_error(column, "Choose a person."))
 }
 
 fn check_groups(
@@ -614,10 +771,14 @@ fn check_groups(
     people: &HashMap<Uuid, String>,
     targets: &HashMap<Uuid, String>,
     seen: &mut HashSet<Uuid>,
+    counts: &mut HashMap<Uuid, usize>,
 ) -> Result<Map<String, Value>, ListError> {
     let mut out = Map::new();
     for definition in definitions {
         let key = definition.id.to_string();
+        let before_entries = previous
+            .and_then(|groups| groups.get(&key))
+            .and_then(Value::as_array);
         let supplied = incoming
             .get(&key)
             .and_then(Value::as_array)
@@ -633,7 +794,14 @@ fn check_groups(
         } else {
             1
         };
-        if entries.len() > limit {
+        let total = if definition.repeating {
+            let total = counts.entry(definition.id).or_default();
+            *total = total.saturating_add(entries.len());
+            *total
+        } else {
+            entries.len()
+        };
+        if total > limit {
             return invalid(
                 definition.id,
                 if definition.repeating {
@@ -643,9 +811,6 @@ fn check_groups(
                 },
             );
         }
-        let before_entries = previous
-            .and_then(|groups| groups.get(&key))
-            .and_then(Value::as_array);
         let mut checked_entries = Vec::with_capacity(entries.len());
         for entry in entries {
             checked_entries.push(check_entry(
@@ -655,6 +820,7 @@ fn check_groups(
                 people,
                 targets,
                 seen,
+                counts,
             )?);
         }
         out.insert(key, Value::Array(checked_entries));
@@ -669,12 +835,19 @@ fn check_entry(
     people: &HashMap<Uuid, String>,
     targets: &HashMap<Uuid, String>,
     seen: &mut HashSet<Uuid>,
+    counts: &mut HashMap<Uuid, usize>,
 ) -> Result<Value, ListError> {
     let object = incoming
         .as_object()
         .ok_or_else(|| invalid_error(definition.id, "A group entry must be an object."))?;
+    let previous_single_id = (!definition.repeating)
+        .then(|| previous.and_then(|entries| entries.first()))
+        .flatten()
+        .and_then(|entry| entry.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok());
     let entry_id = match object.get("id") {
-        None | Some(Value::Null) => Uuid::new_v4(),
+        None | Some(Value::Null) => previous_single_id.unwrap_or_else(Uuid::new_v4),
         Some(Value::String(id)) => Uuid::parse_str(id)
             .map_err(|_| invalid_error(definition.id, "A group entry id must be a UUID."))?,
         Some(_) => return invalid(definition.id, "A group entry id must be a UUID."),
@@ -724,6 +897,7 @@ fn check_entry(
         people,
         targets,
         seen,
+        counts,
     )?;
     for nested in &definition.groups {
         if let Some(entries) = checked_groups.get(&nested.id.to_string()) {
@@ -748,7 +922,6 @@ struct DecimalParts {
     negative: bool,
     whole: String,
     fraction: String,
-    scale: usize,
 }
 
 impl DecimalParts {
@@ -769,7 +942,6 @@ impl DecimalParts {
             return None;
         }
         let fraction = fraction.unwrap_or_default();
-        let scale = fraction.len();
         let whole = whole.trim_start_matches('0');
         let fraction = fraction.trim_end_matches('0');
         let is_zero = whole.is_empty() && fraction.is_empty();
@@ -777,8 +949,27 @@ impl DecimalParts {
             negative: negative && !is_zero,
             whole: if whole.is_empty() { "0" } else { whole }.to_owned(),
             fraction: fraction.to_owned(),
-            scale,
         })
+    }
+
+    fn canonical(&self, decimals: Option<usize>) -> String {
+        let mut fraction = self.fraction.clone();
+        if let Some(decimals) = decimals {
+            fraction.extend(std::iter::repeat_n(
+                '0',
+                decimals.saturating_sub(fraction.len()),
+            ));
+        }
+        let unsigned = if fraction.is_empty() {
+            self.whole.clone()
+        } else {
+            format!("{}.{fraction}", self.whole)
+        };
+        if self.negative {
+            format!("-{unsigned}")
+        } else {
+            unsigned
+        }
     }
 }
 
@@ -985,6 +1176,48 @@ mod tests {
     }
 
     #[test]
+    fn nul_text_is_refused_before_git() {
+        let text = id(10);
+        let choice = id(11);
+        let resolved = resolved(
+            vec![
+                field(
+                    10,
+                    ColumnKind::Text {
+                        multiline: true,
+                        max_length: 255,
+                    },
+                ),
+                field(
+                    11,
+                    ColumnKind::Choice {
+                        choices: vec![Choice {
+                            value: "bad\0choice".into(),
+                            colour: None,
+                        }],
+                        multiple: false,
+                    },
+                ),
+            ],
+            Vec::new(),
+        );
+
+        invalid(
+            &resolved,
+            input(json!({ (text.to_string()): "bad\0text" }), json!({})),
+            text,
+        );
+        invalid(
+            &resolved,
+            input(
+                json!({ (text.to_string()): "good", (choice.to_string()): "bad\0choice" }),
+                json!({}),
+            ),
+            choice,
+        );
+    }
+
+    #[test]
     fn good_number_decimal_string_is_kept() {
         let column = id(11);
         let resolved = resolved(
@@ -1027,6 +1260,101 @@ mod tests {
             input(json!({ (column.to_string()): 12.5 }), json!({})),
             column,
         );
+    }
+
+    #[test]
+    fn number_digit_bounds_are_enforced() {
+        let fixed = id(11);
+        let free = id(12);
+        let resolved = resolved(
+            vec![
+                field(
+                    11,
+                    ColumnKind::Number {
+                        decimals: Some(2),
+                        min: None,
+                        max: None,
+                    },
+                ),
+                field(
+                    12,
+                    ColumnKind::Number {
+                        decimals: None,
+                        min: None,
+                        max: None,
+                    },
+                ),
+            ],
+            Vec::new(),
+        );
+
+        invalid(
+            &resolved,
+            input(
+                json!({ (fixed.to_string()): "1000000000000000.00" }),
+                json!({}),
+            ),
+            fixed,
+        );
+        invalid(
+            &resolved,
+            input(
+                json!({ (fixed.to_string()): "1.00", (free.to_string()): "0.1234567890123456" }),
+                json!({}),
+            ),
+            free,
+        );
+    }
+
+    #[test]
+    fn decimal_strings_are_canonical_for_the_column() {
+        let fixed = id(11);
+        let free = id(12);
+        let money = id(13);
+        let resolved = resolved(
+            vec![
+                field(
+                    11,
+                    ColumnKind::Number {
+                        decimals: Some(2),
+                        min: None,
+                        max: None,
+                    },
+                ),
+                field(
+                    12,
+                    ColumnKind::Number {
+                        decimals: None,
+                        min: None,
+                        max: None,
+                    },
+                ),
+                field(
+                    13,
+                    ColumnKind::Currency {
+                        code: "USD".into(),
+                        decimals: 2,
+                    },
+                ),
+            ],
+            Vec::new(),
+        );
+
+        let item = checked(
+            &resolved,
+            input(
+                json!({
+                    (fixed.to_string()): "+005.",
+                    (free.to_string()): "0005.000",
+                    (money.to_string()): ".5"
+                }),
+                json!({}),
+            ),
+        );
+
+        assert_eq!(item.values[&fixed.to_string()], "5.00");
+        assert_eq!(item.values[&free.to_string()], "5");
+        assert_eq!(item.values[&money.to_string()], "0.50");
     }
 
     #[test]
@@ -1131,6 +1459,33 @@ mod tests {
     }
 
     #[test]
+    fn year_zero_is_refused() {
+        let date = id(13);
+        let date_time = id(14);
+        let resolved = resolved(
+            vec![
+                field(13, ColumnKind::Date { time: false }),
+                field(14, ColumnKind::Date { time: true }),
+            ],
+            Vec::new(),
+        );
+
+        invalid(
+            &resolved,
+            input(json!({ (date.to_string()): "0000-01-01" }), json!({})),
+            date,
+        );
+        invalid(
+            &resolved,
+            input(
+                json!({ (date.to_string()): "2026-01-01", (date_time.to_string()): "0000-01-01T00:00:00Z" }),
+                json!({}),
+            ),
+            date_time,
+        );
+    }
+
+    #[test]
     fn date_time_is_normalized_to_utc_and_equal_instants_match() {
         let column = id(14);
         let resolved = resolved(vec![field(14, ColumnKind::Date { time: true })], Vec::new());
@@ -1171,6 +1526,22 @@ mod tests {
             ),
             column,
         );
+    }
+
+    #[test]
+    fn date_time_is_truncated_to_whole_seconds() {
+        let column = id(14);
+        let resolved = resolved(vec![field(14, ColumnKind::Date { time: true })], Vec::new());
+
+        let item = checked(
+            &resolved,
+            input(
+                json!({ (column.to_string()): "2026-01-15T07:30:00.999999999Z" }),
+                json!({}),
+            ),
+        );
+
+        assert_eq!(item.values[&column.to_string()], "2026-01-15T07:30:00Z");
     }
 
     #[test]
@@ -1266,6 +1637,33 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_multi_choice_is_refused() {
+        let column = id(16);
+        let resolved = resolved(
+            vec![field(
+                16,
+                ColumnKind::Choice {
+                    choices: vec![Choice {
+                        value: "Draft".into(),
+                        colour: None,
+                    }],
+                    multiple: true,
+                },
+            )],
+            Vec::new(),
+        );
+
+        invalid(
+            &resolved,
+            input(
+                json!({ (column.to_string()): ["Draft", "Draft"] }),
+                json!({}),
+            ),
+            column,
+        );
+    }
+
+    #[test]
     fn good_person_is_stamped_from_accounts() {
         let column = id(17);
         let person = id(300);
@@ -1320,6 +1718,133 @@ mod tests {
                 json!({}),
             ),
             column,
+        );
+    }
+
+    #[test]
+    fn duplicate_multi_person_is_refused() {
+        let column = id(17);
+        let person = id(701);
+        let resolved = resolved(
+            vec![field(
+                17,
+                ColumnKind::Person {
+                    multiple: true,
+                    groups: false,
+                },
+            )],
+            Vec::new(),
+        );
+        let people = HashMap::from([(person, "Ann".to_owned())]);
+        let input = input(
+            json!({ (column.to_string()): [{ "id": person }, { "id": person }] }),
+            json!({}),
+        );
+
+        assert!(matches!(
+            check_item(&resolved, &input, None, &people, &HashMap::new()),
+            Err(ListError::InvalidValue { column: found, .. }) if found == column
+        ));
+    }
+
+    #[test]
+    fn unchanged_person_and_lookup_keep_previous_stamps() {
+        let person_column = id(17);
+        let lookup_column = id(18);
+        let person = id(701);
+        let target_list = id(702);
+        let target = id(703);
+        let resolved = resolved(
+            vec![
+                field(
+                    17,
+                    ColumnKind::Person {
+                        multiple: false,
+                        groups: false,
+                    },
+                ),
+                field(
+                    18,
+                    ColumnKind::Lookup {
+                        list: target_list,
+                        shown: id(704),
+                    },
+                ),
+            ],
+            Vec::new(),
+        );
+        let previous = previous(
+            json!({
+                (person_column.to_string()): { "id": person, "name": "Disabled person" },
+                (lookup_column.to_string()): { "id": target, "list": target_list, "shown": "Old target" }
+            }),
+            json!({}),
+        );
+        let input = input(
+            json!({
+                (person_column.to_string()): { "id": person, "name": "Spoofed" },
+                (lookup_column.to_string()): { "id": target, "list": target_list, "shown": "Spoofed" }
+            }),
+            json!({}),
+        );
+
+        let checked = check_item(
+            &resolved,
+            &input,
+            Some(&previous),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("unchanged references");
+
+        assert_eq!(
+            checked.item.values[&person_column.to_string()]["name"],
+            "Disabled person"
+        );
+        assert_eq!(
+            checked.item.values[&lookup_column.to_string()]["shown"],
+            "Old target"
+        );
+        assert!(!checked.changed);
+    }
+
+    #[test]
+    fn changed_multi_person_keeps_a_previous_disabled_person() {
+        let column = id(17);
+        let disabled = id(701);
+        let active = id(702);
+        let resolved = resolved(
+            vec![field(
+                17,
+                ColumnKind::Person {
+                    multiple: true,
+                    groups: false,
+                },
+            )],
+            Vec::new(),
+        );
+        let previous = previous(
+            json!({ (column.to_string()): [{ "id": disabled, "name": "Disabled" }] }),
+            json!({}),
+        );
+        let input = input(
+            json!({ (column.to_string()): [
+                { "id": active, "name": "Forged" },
+                { "id": disabled, "name": "Also forged" }
+            ] }),
+            json!({}),
+        );
+        let people = HashMap::from([(active, "Active".to_owned())]);
+
+        let checked = check_item(&resolved, &input, Some(&previous), &people, &HashMap::new())
+            .expect("known and kept people");
+
+        assert_eq!(
+            checked.item.values[&column.to_string()],
+            json!([
+                { "id": active, "name": "Active" },
+                { "id": disabled, "name": "Disabled" }
+            ])
         );
     }
 
@@ -1546,6 +2071,56 @@ mod tests {
     }
 
     #[test]
+    fn single_entry_reuses_previous_id_when_id_is_missing() {
+        let group_id = id(32);
+        let read_only_column = id(33);
+        let removed_column = id(34);
+        let entry_id = id(501);
+        let mut read_only = field(
+            33,
+            ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        );
+        read_only.uses.read_only = true;
+        let resolved = resolved(
+            Vec::new(),
+            vec![group(32, false, vec![read_only], Vec::new())],
+        );
+        let previous = previous(
+            json!({}),
+            json!({ (group_id.to_string()): [{
+                "id": entry_id,
+                "values": {
+                    (read_only_column.to_string()): "Keep",
+                    (removed_column.to_string()): "Also keep"
+                },
+                "groups": {}
+            }] }),
+        );
+        let input = input(
+            json!({}),
+            json!({ (group_id.to_string()): [{ "values": {}, "groups": {} }] }),
+        );
+
+        let checked = check_item(
+            &resolved,
+            &input,
+            Some(&previous),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("single entry");
+
+        let entry = &checked.item.groups[&group_id.to_string()][0];
+        assert_eq!(entry["id"], entry_id.to_string());
+        assert_eq!(entry["values"][read_only_column.to_string()], "Keep");
+        assert_eq!(entry["values"][removed_column.to_string()], "Also keep");
+        assert!(!checked.changed);
+    }
+
+    #[test]
     fn thousand_and_first_entry_is_refused() {
         let group_id = id(33);
         let resolved = resolved(Vec::new(), vec![group(33, true, Vec::new(), Vec::new())]);
@@ -1556,5 +2131,34 @@ mod tests {
         groups.insert(group_id.to_string(), Value::Array(entries));
 
         invalid(&resolved, input(json!({}), Value::Object(groups)), group_id);
+    }
+
+    #[test]
+    fn thousand_entries_across_parents_is_the_limit() {
+        let parents = id(35);
+        let children = id(36);
+        let resolved = resolved(
+            Vec::new(),
+            vec![group(
+                35,
+                true,
+                Vec::new(),
+                vec![group(36, true, Vec::new(), Vec::new())],
+            )],
+        );
+        let entries = |count| {
+            (0..count)
+                .map(|_| json!({ "values": {}, "groups": {} }))
+                .collect::<Vec<_>>()
+        };
+        let input = input(
+            json!({}),
+            json!({ (parents.to_string()): [
+                { "values": {}, "groups": { (children.to_string()): entries(500) } },
+                { "values": {}, "groups": { (children.to_string()): entries(501) } }
+            ] }),
+        );
+
+        invalid(&resolved, input, children);
     }
 }

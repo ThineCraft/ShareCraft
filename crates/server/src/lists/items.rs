@@ -81,7 +81,7 @@ pub async fn save_item(
         .filter(|user| !user.disabled)
         .map(|user| (user.id.0, user.name))
         .collect::<HashMap<_, _>>();
-    let targets = lookup_targets(state, actor, &resolved, &input).await?;
+    let targets = lookup_targets(state, actor, &resolved, &input, previous.as_ref()).await?;
     let checked = check_item(&resolved, &input, previous.as_ref(), &people, &targets)?;
     if item.is_some() && !checked.changed {
         return Ok(SavedItem {
@@ -97,6 +97,7 @@ pub async fn save_item(
     if bytes > MAX_ITEM_BYTES {
         return Err(ListError::TooLarge);
     }
+    // D224 follows the document model: every Git-stored item version counts its full JSON size.
     let reservation = state
         .db()
         .reserve_bytes(NodeId(list_row.site), bytes as u64)
@@ -177,6 +178,19 @@ pub async fn save_item(
                 column: unique_column(&map, constraint.as_deref()),
                 reason: "That value is already used.".into(),
             })
+        }
+        Err(WriteRefused::Invalid(column)) => {
+            take_back(state, list, &author, &revision, previous, id).await;
+            crate::blobs::release(state.db(), reservation).await;
+            Err(ListError::InvalidValue {
+                column: column.unwrap_or_else(Uuid::nil),
+                reason: "The database refused that value.".into(),
+            })
+        }
+        Err(WriteRefused::StructurePending) => {
+            take_back(state, list, &author, &revision, previous, id).await;
+            crate::blobs::release(state.db(), reservation).await;
+            Err(ListError::StructurePending)
         }
         Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
             crate::blobs::commit(state.db(), reservation).await;
@@ -389,9 +403,17 @@ async fn lookup_targets(
     actor: &User,
     resolved: &ResolvedType,
     input: &ItemInput,
+    previous: Option<&ItemRecord>,
 ) -> Result<HashMap<Uuid, String>, ListError> {
     let mut wanted = Vec::new();
-    collect_lookups(&resolved.root, &input.values, &input.groups, &mut wanted);
+    collect_lookups(
+        &resolved.root,
+        &input.values,
+        &input.groups,
+        previous.map(|item| &item.values),
+        previous.map(|item| &item.groups),
+        &mut wanted,
+    );
     let mut targets = HashMap::new();
     for (column, target_list, shown, target_item) in wanted {
         let (_, access) = tree::visible(state.db(), actor, NodeId(target_list))
@@ -422,15 +444,24 @@ fn collect_lookups(
     group: &ResolvedGroup,
     values: &serde_json::Map<String, Value>,
     groups: &serde_json::Map<String, Value>,
+    previous_values: Option<&serde_json::Map<String, Value>>,
+    previous_groups: Option<&serde_json::Map<String, Value>>,
     out: &mut Vec<(Uuid, Uuid, Uuid, Uuid)>,
 ) {
     for field in &group.fields {
         if let ColumnKind::Lookup { list, shown } = field.column.kind
+            && !field.uses.read_only
             && let Some(item) = values
                 .get(&field.column.id.to_string())
                 .and_then(|value| value.get("id"))
                 .and_then(Value::as_str)
                 .and_then(|id| Uuid::parse_str(id).ok())
+            && previous_values
+                .and_then(|values| values.get(&field.column.id.to_string()))
+                .and_then(|value| value.get("id"))
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                != Some(item)
         {
             out.push((field.column.id, list, shown, item));
         }
@@ -438,12 +469,55 @@ fn collect_lookups(
     for nested in &group.groups {
         if let Some(entries) = groups.get(&nested.id.to_string()).and_then(Value::as_array) {
             for entry in entries {
-                if let (Some(values), Some(groups)) = (
-                    entry.get("values").and_then(Value::as_object),
-                    entry.get("groups").and_then(Value::as_object),
-                ) {
-                    collect_lookups(nested, values, groups, out);
-                }
+                let empty_values = serde_json::Map::new();
+                let empty_groups = serde_json::Map::new();
+                let values = entry
+                    .get("values")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&empty_values);
+                let groups = entry
+                    .get("groups")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&empty_groups);
+                let entry_id = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok());
+                let previous = previous_groups
+                    .and_then(|groups| groups.get(&nested.id.to_string()))
+                    .and_then(Value::as_array)
+                    .and_then(|entries| {
+                        if nested.repeating {
+                            entries.iter().find(|entry| {
+                                entry
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .and_then(|id| Uuid::parse_str(id).ok())
+                                    == entry_id
+                            })
+                        } else {
+                            entries.first().filter(|entry| {
+                                entry_id.is_none()
+                                    || entry
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .and_then(|id| Uuid::parse_str(id).ok())
+                                        == entry_id
+                            })
+                        }
+                    });
+                collect_lookups(
+                    nested,
+                    values,
+                    groups,
+                    previous
+                        .and_then(|entry| entry.get("values"))
+                        .and_then(Value::as_object),
+                    previous
+                        .and_then(|entry| entry.get("groups"))
+                        .and_then(Value::as_object),
+                    out,
+                );
             }
         }
     }
@@ -462,3 +536,97 @@ fn lookup_lists(group: &ResolvedGroup, out: &mut HashSet<Uuid>) {
 
 /// Task 11 fills this hook with `lists::reconcile::repair_list` scheduling.
 fn repair_after_allowed_failure(_state: &AppState, _list: Uuid) {}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use revisions::{Author, ColumnKind, ColumnRecord, FieldUse, Level, Stamp};
+    use serde_json::{Map, json};
+    use uuid::Uuid;
+
+    use super::collect_lookups;
+    use crate::lists::{ResolvedField, ResolvedGroup};
+
+    #[test]
+    fn collect_lookups_treats_missing_values_or_groups_as_empty() {
+        let lookup = Uuid::new_v4();
+        let target_list = Uuid::new_v4();
+        let shown = Uuid::new_v4();
+        let target_item = Uuid::new_v4();
+        let nested_id = Uuid::new_v4();
+        let previous_entry = Uuid::new_v4();
+        let replacement_entry = Uuid::new_v4();
+        let stamp = Stamp {
+            at: "2026-12-04T12:00:00Z".into(),
+            by: Author {
+                id: Uuid::new_v4().to_string(),
+                name: "Ann".into(),
+            },
+        };
+        let field = ResolvedField {
+            column: ColumnRecord {
+                schema: 1,
+                id: lookup,
+                level: Level::Org,
+                name: "Lookup".into(),
+                description: String::new(),
+                group: String::new(),
+                kind: ColumnKind::Lookup {
+                    list: target_list,
+                    shown,
+                },
+                created: stamp,
+                changed: None,
+            },
+            uses: FieldUse {
+                column: lookup,
+                required: false,
+                hidden: false,
+                default: None,
+                read_only: false,
+                indexed: false,
+                unique: false,
+            },
+        };
+        let root = ResolvedGroup {
+            id: Uuid::new_v4(),
+            name: "Root".into(),
+            repeating: false,
+            fields: Vec::new(),
+            groups: vec![ResolvedGroup {
+                id: nested_id,
+                name: "Nested".into(),
+                repeating: false,
+                fields: vec![field],
+                groups: Vec::new(),
+            }],
+        };
+        let groups = json!({
+            (nested_id.to_string()): [
+                {
+                    "id": replacement_entry,
+                    "values": { (lookup.to_string()): { "id": target_item } }
+                }
+            ]
+        });
+        let previous_groups = json!({
+            (nested_id.to_string()): [{
+                "id": previous_entry,
+                "values": { (lookup.to_string()): { "id": target_item } },
+                "groups": {}
+            }]
+        });
+        let mut wanted = Vec::new();
+
+        collect_lookups(
+            &root,
+            &Map::new(),
+            groups.as_object().expect("groups object"),
+            None,
+            previous_groups.as_object(),
+            &mut wanted,
+        );
+
+        assert_eq!(wanted, vec![(lookup, target_list, shown, target_item)]);
+    }
+}

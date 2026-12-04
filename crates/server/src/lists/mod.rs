@@ -58,6 +58,9 @@ pub enum ListError {
     /// The content type changed after the caller read it.
     #[error("the content type changed")]
     TypeChanged,
+    /// The list's generated tables changed while this item was being saved; retry later.
+    #[error("the list structure is pending")]
+    StructurePending,
     /// The submitted item is larger than the one-mebibyte limit.
     #[error("the item is too large")]
     TooLarge,

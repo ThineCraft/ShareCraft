@@ -5,7 +5,7 @@ use std::{collections::HashMap, future::Future};
 use collab_core::ids::{NodeId, UserId};
 use revisions::ColumnKind;
 use serde_json::{Map, Value, json};
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 use crate::events::record;
@@ -14,6 +14,8 @@ use crate::{AccessError, Db, DbError, NewEvent, NodeKind, Perms};
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 const QUERY_CANCELED: &str = "57014";
 const UNIQUE_VIOLATION: &str = "23505";
+const UNDEFINED_TABLE: &str = "42P01";
+const UNDEFINED_COLUMN: &str = "42703";
 /// One list's structure lock, keyed by its identifier so that schemas sharing a database never
 /// contend (see [`Db::with_list_structure_lock`]).
 const LIST_STRUCTURE_TRY_LOCK: &str =
@@ -330,6 +332,12 @@ pub enum WriteRefused {
     /// A unique generated index refused a value; carries its constraint name when PostgreSQL did.
     #[error("a unique list value is already used")]
     Unique(Option<String>),
+    /// A database value refusal that is safe to take back, optionally naming its field or group.
+    #[error("a list value was refused")]
+    Invalid(Option<Uuid>),
+    /// The generated structure changed while the item was being saved.
+    #[error("the list structure is not ready for this write")]
+    StructurePending,
     /// PostgreSQL failed after the write was allowed.
     #[error("the allowed list write failed: {0}")]
     Failed(DbError),
@@ -755,39 +763,69 @@ impl Db {
             return Err(WriteRefused::Failed(DbError::new("list unavailable")));
         }
         let table = item_table(table_no);
+        if !safe_table(&table)
+            || rows.item.iter().any(|(column, _)| !safe_column(column))
+            || rows
+                .groups
+                .iter()
+                .flat_map(|group| &group.values)
+                .any(|(column, _)| !safe_column(column))
+        {
+            return Err(failed(DbError::new(
+                "unsafe generated identifier in list item rows",
+            )));
+        }
         let current: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "select version from {table} where id = $1"
         )))
         .bind(rows.id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(failed)?;
+        .map_err(classify_error)?;
         if current.as_deref() != base {
             return Err(WriteRefused::Changed);
         }
         let type_version = i32::try_from(rows.type_version)
             .map_err(|error| WriteRefused::Failed(DbError::new(error)))?;
-        classify(
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "insert into {table} (id, version, type_version, created_at, created_by, \
-                 modified_at, modified_by) values ($1, $2, $3, $4::timestamptz, $5, \
-                 $6::timestamptz, $7) on conflict (id) do update set \
-                 version = excluded.version, type_version = excluded.type_version, \
-                 modified_at = excluded.modified_at, modified_by = excluded.modified_by"
-            )))
-            .bind(rows.id)
-            .bind(version)
-            .bind(type_version)
-            .bind(&rows.created_at)
-            .bind(rows.created_by)
-            .bind(&rows.modified_at)
-            .bind(rows.modified_by)
-            .execute(&mut *tx)
-            .await,
-        )?;
-        for (column, value) in &rows.item {
-            set_value(&mut tx, &table, rows.id, column, value).await?;
+        let mut item_query = QueryBuilder::<Postgres>::new(format!(
+            "insert into {table} (id, version, type_version, created_at, created_by, \
+             modified_at, modified_by"
+        ));
+        for (column, _) in &rows.item {
+            item_query.push(", ").push(column);
         }
+        item_query.push(") values (");
+        item_query
+            .push_bind(rows.id)
+            .push(", ")
+            .push_bind(version)
+            .push(", ")
+            .push_bind(type_version)
+            .push(", ")
+            .push_bind(&rows.created_at)
+            .push("::timestamptz, ")
+            .push_bind(rows.created_by)
+            .push(", ")
+            .push_bind(&rows.modified_at)
+            .push("::timestamptz, ")
+            .push_bind(rows.modified_by);
+        for (column, value) in &rows.item {
+            item_query.push(", ");
+            set_value(&mut item_query, column, value)?;
+        }
+        item_query.push(
+            ") on conflict (id) do update set \
+            version = excluded.version, type_version = excluded.type_version, \
+            modified_at = excluded.modified_at, modified_by = excluded.modified_by",
+        );
+        for (column, _) in &rows.item {
+            item_query
+                .push(", ")
+                .push(column)
+                .push(" = excluded.")
+                .push(column);
+        }
+        classify(item_query.build().execute(&mut *tx).await)?;
         let mappings: Vec<(Uuid, String)> = sqlx::query_as(
             "select group_id, physical from list_group_map \
              where list_id = $1 and physical is not null",
@@ -797,6 +835,11 @@ impl Db {
         .await
         .map_err(failed)?;
         for (_, physical) in &mappings {
+            if !safe_table(physical) {
+                return Err(failed(DbError::new(
+                    "unsafe generated group table identifier",
+                )));
+            }
             classify(
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "delete from {physical} where item_id = $1"
@@ -810,21 +853,34 @@ impl Db {
         for group in &rows.groups {
             let physical = physicals
                 .get(&group.group)
-                .ok_or_else(|| failed(DbError::new("missing group mapping")))?;
-            classify(
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "insert into {physical} (id, item_id, parent_entry_id, pos) \
-                     values ($1, $2, $3, $4)"
-                )))
-                .bind(group.id)
-                .bind(rows.id)
-                .bind(group.parent_entry_id)
-                .bind(group.pos)
-                .execute(&mut *tx)
-                .await,
-            )?;
+                .ok_or(WriteRefused::StructurePending)?;
+            let mut group_query = QueryBuilder::<Postgres>::new(format!(
+                "insert into {physical} (id, item_id, parent_entry_id, pos"
+            ));
+            for (column, _) in &group.values {
+                group_query.push(", ").push(column);
+            }
+            group_query.push(") values (");
+            group_query
+                .push_bind(group.id)
+                .push(", ")
+                .push_bind(rows.id)
+                .push(", ")
+                .push_bind(group.parent_entry_id)
+                .push(", ")
+                .push_bind(group.pos);
             for (column, value) in &group.values {
-                set_value(&mut tx, physical, group.id, column, value).await?;
+                group_query.push(", ");
+                set_value(&mut group_query, column, value)?;
+            }
+            group_query.push(")");
+            match classify(group_query.build().execute(&mut *tx).await) {
+                Err(WriteRefused::Unique(Some(constraint)))
+                    if constraint == format!("{physical}_pkey") =>
+                {
+                    return Err(WriteRefused::Invalid(Some(group.group)));
+                }
+                result => result?,
             }
         }
         record(&mut tx, event).await.map_err(failed)?;
@@ -852,10 +908,68 @@ impl Db {
         if map.list != list {
             return Err(DbError::new("item page map belongs to another list"));
         }
+        let table = item_table(map.table_no);
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated item table identifier"));
+        }
+        let numeric = map
+            .columns
+            .values()
+            .filter(|mapping| mapping.group.is_none() && mapping.pg_type.starts_with("numeric"))
+            .collect::<Vec<_>>();
+        let ids = numeric
+            .iter()
+            .map(|mapping| mapping.column)
+            .collect::<Vec<_>>();
+        let definitions: Vec<(Uuid, Value)> = if ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as("select id, kind from list_columns_def where id = any($1)")
+                .bind(&ids)
+                .fetch_all(self.pool())
+                .await?
+        };
+        let mut scales = HashMap::new();
+        for (column, kind) in definitions {
+            let kind: ColumnKind = serde_json::from_value(kind).map_err(DbError::new)?;
+            let scale = match kind {
+                ColumnKind::Number { decimals, .. } => decimals,
+                ColumnKind::Currency { decimals, .. } => Some(decimals),
+                _ => continue,
+            };
+            scales.insert(column, scale);
+        }
+        if scales.len() != numeric.len() {
+            return Err(DbError::new("numeric list column definition is missing"));
+        }
+        let mut numeric_json = String::from("jsonb_build_object(");
+        for (index, mapping) in numeric.iter().enumerate() {
+            let physical = column_name(mapping.column_no);
+            if !safe_column(&physical) {
+                return Err(DbError::new("unsafe generated list column identifier"));
+            }
+            if index > 0 {
+                numeric_json.push_str(", ");
+            }
+            numeric_json.push('\'');
+            numeric_json.push_str(&physical);
+            numeric_json.push_str("', ");
+            let scale = scales
+                .get(&mapping.column)
+                .ok_or_else(|| DbError::new("numeric list column definition is missing"))?;
+            if let Some(scale) = scale {
+                numeric_json.push_str(&format!("round(item_row.{physical}, {scale})::text"));
+            } else {
+                numeric_json.push_str(&format!("item_row.{physical}::text"));
+            }
+        }
+        numeric_json.push(')');
+        if numeric.is_empty() {
+            numeric_json = "'{}'::jsonb".into();
+        }
         let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "select to_jsonb(item_row) from {} item_row where deleted_at is null \
+            "select to_jsonb(item_row) || {numeric_json} from {table} item_row where deleted_at is null \
              order by modified_at desc, id desc offset $1 limit $2",
-            item_table(map.table_no)
         )))
         .bind(offset)
         .bind(limit)
@@ -1342,90 +1456,72 @@ fn classify(
 ) -> Result<(), WriteRefused> {
     match result {
         Ok(_) => Ok(()),
-        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(UNIQUE_VIOLATION) => {
-            Err(WriteRefused::Unique(error.constraint().map(str::to_owned)))
-        }
-        Err(error) => Err(failed(error)),
+        Err(error) => Err(classify_error(error)),
     }
 }
 
-async fn set_value(
-    tx: &mut Transaction<'_, Postgres>,
-    table: &str,
-    row: Uuid,
+fn classify_error(error: sqlx::Error) -> WriteRefused {
+    if let sqlx::Error::Database(database) = &error
+        && let Some(refusal) = classified_refusal(database.code().as_deref(), database.constraint())
+    {
+        return refusal;
+    }
+    failed(error)
+}
+
+fn classified_refusal(code: Option<&str>, constraint: Option<&str>) -> Option<WriteRefused> {
+    match code {
+        Some(UNIQUE_VIOLATION) => Some(WriteRefused::Unique(constraint.map(str::to_owned))),
+        Some(code) if code.starts_with("22") => Some(WriteRefused::Invalid(None)),
+        Some(UNDEFINED_COLUMN | UNDEFINED_TABLE) => Some(WriteRefused::StructurePending),
+        _ => None,
+    }
+}
+
+fn safe_column(value: &str) -> bool {
+    let value = value.strip_suffix("_shown").unwrap_or(value);
+    value.strip_prefix("c_").is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn safe_table(value: &str) -> bool {
+    let Some(value) = value.strip_prefix("lt_") else {
+        return false;
+    };
+    let mut parts = value.split("_g_");
+    let item = parts.next().unwrap_or_default();
+    let group = parts.next();
+    parts.next().is_none()
+        && !item.is_empty()
+        && item.bytes().all(|byte| byte.is_ascii_digit())
+        && group.is_none_or(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn set_value(
+    query: &mut QueryBuilder<Postgres>,
     column: &str,
     value: &SqlValue,
 ) -> Result<(), WriteRefused> {
-    let sql = |expression: &str, row_parameter: usize| {
-        sqlx::AssertSqlSafe(format!(
-            "update {table} set {column} = {expression} where id = ${row_parameter}"
-        ))
+    if !safe_column(column) {
+        return Err(failed(DbError::new(
+            "unsafe generated list column identifier",
+        )));
+    }
+    match value {
+        SqlValue::Null => query.push("null"),
+        SqlValue::Text(value) => query.push_bind(value.clone()),
+        SqlValue::Decimal(value) => query.push_bind(value.clone()).push("::numeric"),
+        SqlValue::Date(value) => query.push_bind(value.clone()).push("::date"),
+        SqlValue::DateTime(value) => query.push_bind(value.clone()).push("::timestamptz"),
+        SqlValue::Bool(value) => query.push_bind(*value),
+        SqlValue::Uuid(value) => query.push_bind(*value),
+        SqlValue::TextArray(value) => query.push_bind(value.clone()),
+        SqlValue::UuidArray(value) => query.push_bind(value.clone()),
     };
-    let result = match value {
-        SqlValue::Null => {
-            sqlx::query(sql("null", 1))
-                .bind(row)
-                .execute(&mut **tx)
-                .await
-        }
-        SqlValue::Text(value) => {
-            sqlx::query(sql("$1", 2))
-                .bind(value)
-                .bind(row)
-                .execute(&mut **tx)
-                .await
-        }
-        SqlValue::Decimal(value) => {
-            sqlx::query(sql("$1::numeric", 2))
-                .bind(value)
-                .bind(row)
-                .execute(&mut **tx)
-                .await
-        }
-        SqlValue::Date(value) => {
-            sqlx::query(sql("$1::date", 2))
-                .bind(value)
-                .bind(row)
-                .execute(&mut **tx)
-                .await
-        }
-        SqlValue::DateTime(value) => {
-            sqlx::query(sql("$1::timestamptz", 2))
-                .bind(value)
-                .bind(row)
-                .execute(&mut **tx)
-                .await
-        }
-        SqlValue::Bool(value) => {
-            sqlx::query(sql("$1", 2))
-                .bind(value)
-                .bind(row)
-                .execute(&mut **tx)
-                .await
-        }
-        SqlValue::Uuid(value) => {
-            sqlx::query(sql("$1", 2))
-                .bind(value)
-                .bind(row)
-                .execute(&mut **tx)
-                .await
-        }
-        SqlValue::TextArray(value) => {
-            sqlx::query(sql("$1", 2))
-                .bind(value)
-                .bind(row)
-                .execute(&mut **tx)
-                .await
-        }
-        SqlValue::UuidArray(value) => {
-            sqlx::query(sql("$1", 2))
-                .bind(value)
-                .bind(row)
-                .execute(&mut **tx)
-                .await
-        }
-    };
-    classify(result)
+    Ok(())
 }
 
 fn page_item(list: Uuid, map: &ListMap, row: Value) -> Result<Value, DbError> {
@@ -1441,7 +1537,9 @@ fn page_item(list: Uuid, map: &ListMap, row: Value) -> Result<Value, DbError> {
         let physical = column_name(mapping.column_no);
         let mut value = object.get(&physical).cloned().unwrap_or(Value::Null);
         if mapping.pg_type.starts_with("numeric") && !value.is_null() {
-            value = Value::String(value.to_string());
+            if !value.is_string() {
+                return Err(DbError::new("generated numeric value was not text"));
+            }
         } else if mapping.shown() && !value.is_null() {
             let shown = object
                 .get(&shown_name(mapping.column_no))
@@ -1510,7 +1608,7 @@ mod tests {
         Applied, ColumnMap, GroupMap, ListMap, StructureStep, group_table, item_table, pg_type,
     };
 
-    use super::page_item;
+    use super::{classified_refusal, page_item, safe_column, safe_table};
 
     async fn list(test: &TestDb) -> (Uuid, i32) {
         let site = Uuid::new_v4();
@@ -1620,6 +1718,32 @@ mod tests {
     }
 
     #[test]
+    fn data_and_missing_structure_sqlstates_are_refusals() {
+        assert!(matches!(
+            classified_refusal(Some("22008"), None),
+            Some(super::WriteRefused::Invalid(None))
+        ));
+        assert!(matches!(
+            classified_refusal(Some("42703"), None),
+            Some(super::WriteRefused::StructurePending)
+        ));
+        assert!(matches!(
+            classified_refusal(Some("42P01"), None),
+            Some(super::WriteRefused::StructurePending)
+        ));
+    }
+
+    #[test]
+    fn generated_write_identifiers_are_checked() {
+        assert!(safe_column("c_12"));
+        assert!(safe_column("c_12_shown"));
+        assert!(!safe_column("c_12; delete from nodes"));
+        assert!(safe_table("lt_3"));
+        assert!(safe_table("lt_3_g_4"));
+        assert!(!safe_table("lt_3_g_4 where true"));
+    }
+
+    #[test]
     fn page_values_keep_decimal_strings_and_shown_objects() {
         let number = Uuid::new_v4();
         let person = Uuid::new_v4();
@@ -1649,13 +1773,13 @@ mod tests {
                 "id": Uuid::new_v4(), "type_version": 1,
                 "created_at": "2026-12-04T12:00:00Z", "created_by": first,
                 "modified_at": "2026-12-04T12:00:00Z", "modified_by": first,
-                "c_1": 12.50, "c_2": first, "c_2_shown": "Ann",
+                "c_1": "999999999999999.1234", "c_2": first, "c_2_shown": "Ann",
                 "c_3": [first, second], "c_3_shown": "[\"Ann\",\"Bo\"]"
             }),
         )
         .expect("page item");
 
-        assert_eq!(item["values"][number.to_string()], "12.5");
+        assert_eq!(item["values"][number.to_string()], "999999999999999.1234");
         assert_eq!(item["values"][person.to_string()]["name"], "Ann");
         assert_eq!(item["values"][person.to_string()]["shown"], "Ann");
         assert_eq!(
