@@ -35,6 +35,8 @@ pub mod icap;
 pub mod libraries;
 pub mod library_events;
 mod links;
+#[allow(dead_code)]
+mod lists;
 mod live_cancel;
 mod live_presence;
 mod live_room;
