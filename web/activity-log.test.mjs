@@ -13,6 +13,13 @@ test('filters: unique keys, Everything first, prefixes end with a dot', () => {
   assert.equal(filterOf('sign_in').label, 'Sign-ins');
 });
 
+test('eventSentence: list items in and out of the recycle bin', () => {
+  const list = { name: 'Purchase orders' };
+  assert.equal(eventSentence({ kind: 'list.item.deleted', actor: ann, node: list, detail: { title: 'PO-1042' } }), 'Ann put “PO-1042” of “Purchase orders” in the recycle bin');
+  assert.equal(eventSentence({ kind: 'list.item.restored', actor: ann, node: list, detail: { title: 'PO-1042' } }), 'Ann restored “PO-1042” of “Purchase orders” from the recycle bin');
+  assert.equal(eventSentence({ kind: 'list.item.purged', actor: null, node: list, detail: {} }), 'ShareCraft deleted an item of “Purchase orders” for good');
+});
+
 test('eventSentence: people, sign-ins, settings and a fallback', () => {
   assert.equal(eventSentence({ kind: 'session.started', subject: ann }), 'Ann signed in');
   assert.equal(eventSentence({ kind: 'sign_in.failed', subject: ann, detail: { reason: 'wrong_password' } }), 'A sign-in as Ann was refused: wrong password');

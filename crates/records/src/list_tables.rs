@@ -334,7 +334,7 @@ pub struct ListBinRow {
     pub stage: i16,
 }
 
-/// One list-bin item whose current stage has lasted [`crate::BIN_DAYS`] days.
+/// One list-bin item deleted at least [`crate::BIN_DAYS`] days ago.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DueListItem {
     /// List containing the item.
@@ -343,6 +343,8 @@ pub struct DueListItem {
     pub item: Uuid,
     /// Current list-ref commit mirrored by the row.
     pub version: String,
+    /// When the item was deleted.
+    pub deleted_at: OffsetDateTime,
     /// Current recycle-bin stage, 1 or 2.
     pub stage: i16,
 }
@@ -805,7 +807,37 @@ impl Db {
             .collect())
     }
 
-    /// Finds list-bin rows whose current stage has lasted [`crate::BIN_DAYS`] days.
+    /// Reads one item's current list-bin row, if it is deleted.
+    pub async fn list_bin_item(
+        &self,
+        list: Uuid,
+        item: Uuid,
+    ) -> Result<Option<ListBinRow>, DbError> {
+        let list = self
+            .list(list)
+            .await?
+            .ok_or_else(|| DbError::new("unknown list"))?;
+        let table = item_table(list.table_no);
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated item table identifier"));
+        }
+        let row: Option<(Uuid, String, OffsetDateTime, i16)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select id, version, deleted_at, coalesce(bin_stage, 1::smallint) from {table} \
+                 where id = $1 and deleted_at is not null"
+            )))
+            .bind(item)
+            .fetch_optional(self.pool())
+            .await?;
+        Ok(row.map(|(item, version, deleted_at, stage)| ListBinRow {
+            item,
+            version,
+            deleted_at,
+            stage,
+        }))
+    }
+
+    /// Finds list-bin rows deleted at least [`crate::BIN_DAYS`] days before `now`.
     pub async fn due_list_items(&self, now: OffsetDateTime) -> Result<Vec<DueListItem>, DbError> {
         let lists: Vec<(Uuid, i32)> = sqlx::query_as(
             "select id, table_no from lists \
@@ -820,22 +852,25 @@ impl Db {
             if !safe_table(&table) {
                 return Err(DbError::new("unsafe generated item table identifier"));
             }
-            let rows: Vec<(Uuid, String, i16)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "select id, version, coalesce(bin_stage, 1::smallint) from {table} \
-                     where deleted_at is not null and (\
-                         (coalesce(bin_stage, 1) = 1 and deleted_at <= $1) or \
-                         (bin_stage = 2 and modified_at <= $1)) \
+            let rows: Vec<(Uuid, String, OffsetDateTime, i16)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "select id, version, deleted_at, coalesce(bin_stage, 1::smallint) \
+                     from {table} where deleted_at is not null and deleted_at <= $1 \
                      order by deleted_at, id"
-            )))
-            .bind(cutoff)
-            .fetch_all(self.pool())
-            .await?;
-            due.extend(rows.into_iter().map(|(item, version, stage)| DueListItem {
-                list,
-                item,
-                version,
-                stage,
-            }));
+                )))
+                .bind(cutoff)
+                .fetch_all(self.pool())
+                .await?;
+            due.extend(
+                rows.into_iter()
+                    .map(|(item, version, deleted_at, stage)| DueListItem {
+                        list,
+                        item,
+                        version,
+                        deleted_at,
+                        stage,
+                    }),
+            );
         }
         Ok(due)
     }
@@ -852,6 +887,7 @@ impl Db {
         actor: Option<UserId>,
         needs: Perms,
         expected_version: &str,
+        expected_deleted_at: Option<OffsetDateTime>,
         version: &str,
         at: OffsetDateTime,
         action: ListBinAction,
@@ -904,6 +940,9 @@ impl Db {
             .map_err(classify_error)?;
         let (current_version, deleted_at, stage) = current.ok_or(AccessError::NotFound)?;
         if current_version != expected_version {
+            return Err(WriteRefused::Changed);
+        }
+        if expected_deleted_at.is_some_and(|expected| deleted_at != Some(expected)) {
             return Err(WriteRefused::Changed);
         }
         match action {
@@ -980,7 +1019,7 @@ impl Db {
                 if deleted_at.is_none() {
                     return Err(AccessError::NotFound.into());
                 }
-                if stage.unwrap_or(1) != 2 {
+                if actor.is_some() && stage.unwrap_or(1) != 2 {
                     return Err(AccessError::WrongPlace.into());
                 }
                 classify(

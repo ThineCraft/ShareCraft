@@ -9,18 +9,20 @@
 
 mod common;
 
+use collab_core::ids::NodeId;
 use common::{Site, TestServer, TestUser, spawn_server};
 use reqwest::{Method, StatusCode};
+use revisions::{Author, ListChange};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 static DATABASE_WIDE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-fn field(column: Uuid) -> Value {
+fn field(column: Uuid, unique: bool) -> Value {
     json!({
         "column": column, "required": false, "hidden": false, "default": null,
-        "read_only": false, "indexed": false, "unique": false
+        "read_only": false, "indexed": false, "unique": unique
     })
 }
 
@@ -57,12 +59,17 @@ async fn grant(server: &Site, root: &TestUser, node: Uuid, user: &TestUser, role
 struct World {
     server: TestServer,
     root: TestUser,
+    site: Uuid,
     list: Uuid,
     title: Uuid,
 }
 
 impl World {
     async fn new() -> Self {
+        Self::with_unique_title(false).await
+    }
+
+    async fn with_unique_title(unique: bool) -> Self {
         let server = spawn_server().await;
         let root = server.admin("Root").await;
         let (status, site) = call(
@@ -96,7 +103,7 @@ impl World {
             "/api/types",
             Some(json!({
                 "id": content_type, "name": "Purchase order", "description": "",
-                "parent": null, "fields": [field(title)], "changes": [], "groups": []
+                "parent": null, "fields": [field(title, unique)], "changes": [], "groups": []
             })),
         )
         .await;
@@ -114,6 +121,7 @@ impl World {
         Self {
             server,
             root,
+            site,
             list,
             title,
         }
@@ -141,6 +149,38 @@ impl World {
             None,
         )
         .await
+    }
+
+    async fn set_quota(&self, bytes: u64) {
+        let (status, body) = call(
+            &self.server,
+            &self.root,
+            Method::PUT,
+            &format!("/api/sites/{}/quota", self.site),
+            Some(json!({ "bytes": bytes })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    async fn set_deleted_at(&self, item: Uuid, deleted_at: OffsetDateTime) {
+        let list = self
+            .server
+            .records_db()
+            .list(self.list)
+            .await
+            .unwrap()
+            .unwrap();
+        let sql = format!(
+            "update {} set deleted_at = $2 where id = $1",
+            records::item_table(list.table_no)
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(item)
+            .bind(deleted_at)
+            .execute(self.server.records_db().test_pool())
+            .await
+            .unwrap();
     }
 }
 
@@ -219,6 +259,39 @@ async fn delete_restore_purge_round_trip() {
             .purged
             .is_some()
     );
+
+    let events: Vec<(String, Option<Uuid>, Option<Uuid>, Value)> = sqlx::query_as(
+        "select kind, actor, node_id, detail from events \
+         where node_id = $1 and kind in \
+         ('list.item.deleted', 'list.item.restored', 'list.item.purged') order by id",
+    )
+    .bind(w.list)
+    .fetch_all(w.server.records_db().test_pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.0.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "list.item.deleted",
+            "list.item.restored",
+            "list.item.deleted",
+            "list.item.purged"
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event.1 == Some(w.root.id.0) && event.2 == Some(w.list))
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event.3["item"] == item.to_string())
+    );
+    assert_eq!(events.last().unwrap().3["title"], "PO 100");
 }
 
 #[tokio::test]
@@ -291,6 +364,38 @@ async fn purge_needs_second_stage_and_manage_site() {
 
     let (status, body) = call(
         &w.server,
+        &viewer,
+        Method::DELETE,
+        &format!(
+            "/api/lists/{}/items/{item}?version={}",
+            w.list,
+            saved["version"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &viewer,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{item}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &viewer,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{item}/second-stage", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = call(
+        &w.server,
         &w.root,
         Method::POST,
         &format!("/api/lists/{}/bin/{item}/purge", w.list),
@@ -338,11 +443,177 @@ async fn purge_needs_second_stage_and_manage_site() {
 }
 
 #[tokio::test]
+async fn stage_two_restore_needs_manage_site() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let editor = w.server.user("Ed").await;
+    grant(&w.server, &w.root, w.list, &editor, "editor").await;
+    let saved = w.add("Managers only").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        w.delete(item, saved["version"].as_str().unwrap()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &w.server,
+            &editor,
+            Method::POST,
+            &format!("/api/lists/{}/bin/{item}/second-stage", w.list),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    let (status, body) = call(
+        &w.server,
+        &editor,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{item}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{item}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
 async fn purge_due_moves_and_purges_by_age() {
     let _exclusive = DATABASE_WIDE.write().await;
     let w = World::new().await;
     let saved = w.add("Old").await;
     let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    let (status, body) = w.delete(item, saved["version"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let deleted_at = OffsetDateTime::now_utc() - Duration::days(92);
+    w.set_deleted_at(item, deleted_at).await;
+    let state = w.server.app_state().await;
+
+    assert_eq!(
+        server::lists::items::purge_due(&state, deleted_at + Duration::days(92)).await,
+        0
+    );
+    let (status, bin) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/bin?stage=1", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bin}");
+    assert_eq!(bin["entries"][0]["item"], item.to_string());
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{item}/second-stage", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, bin) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/bin?stage=2", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bin}");
+    assert_eq!(bin["entries"][0]["item"], item.to_string());
+    assert_eq!(
+        server::lists::items::purge_due(&state, deleted_at + Duration::days(94)).await,
+        1
+    );
+    assert!(
+        w.server
+            .store()
+            .read_item(w.list, item)
+            .unwrap()
+            .unwrap()
+            .purged
+            .is_some()
+    );
+    let (status, bin) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/bin?stage=1", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bin}");
+    assert!(bin["entries"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bin_listing_uses_the_rows_version_during_a_restore() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Still listable").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        w.delete(item, saved["version"].as_str().unwrap()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let store = w.server.store();
+    let tip = store.list_tip(w.list).unwrap().unwrap();
+    let mut restored = store.read_item(w.list, item).unwrap().unwrap();
+    restored.deleted = None;
+    restored.bin_stage = None;
+    store
+        .write_list(&ListChange {
+            author: &Author {
+                id: w.root.id.0.to_string(),
+                name: "Root".into(),
+            },
+            message: &format!("list: restore {item}"),
+            list: w.list,
+            expected_tip: Some(&tip),
+            list_record: None,
+            items: &[restored],
+            remove: &[],
+        })
+        .unwrap();
+
+    let (status, bin) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/bin?stage=1", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bin}");
+    assert_eq!(bin["entries"][0]["item"], item.to_string());
+}
+
+#[tokio::test]
+async fn bin_housekeeping_works_at_quota() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let saved = w.add("Full site").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    let before = w
+        .server
+        .records_db()
+        .site_usage(NodeId(w.site))
+        .await
+        .unwrap()
+        .used;
+    w.set_quota(1).await;
+
     let (status, body) = w.delete(item, saved["version"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let (status, bin) = call(
@@ -360,23 +631,8 @@ async fn purge_due_moves_and_purges_by_age() {
     )
     .unwrap();
     let state = w.server.app_state().await;
-
     assert_eq!(
         server::lists::items::purge_due(&state, deleted_at + Duration::days(94)).await,
-        0
-    );
-    let (status, bin) = call(
-        &w.server,
-        &w.root,
-        Method::GET,
-        &format!("/api/lists/{}/bin?stage=2", w.list),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{bin}");
-    assert_eq!(bin["entries"][0]["item"], item.to_string());
-    assert_eq!(
-        server::lists::items::purge_due(&state, deleted_at + Duration::days(188)).await,
         1
     );
     assert!(
@@ -388,6 +644,141 @@ async fn purge_due_moves_and_purges_by_age() {
             .purged
             .is_some()
     );
+    assert_eq!(
+        w.server
+            .records_db()
+            .site_usage(NodeId(w.site))
+            .await
+            .unwrap()
+            .used,
+        before,
+        "list-bin commits and purge neither reserve nor return quota"
+    );
+}
+
+#[tokio::test]
+async fn restored_and_redeleted_item_is_not_purged_at_its_old_deadline() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let saved = w.add("A new deletion").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        w.delete(item, saved["version"].as_str().unwrap()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let now = OffsetDateTime::now_utc();
+    w.set_deleted_at(item, now - Duration::days(94)).await;
+    let selected = w
+        .server
+        .records_db()
+        .due_list_items(now)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|due| due.list == w.list && due.item == item)
+        .unwrap();
+
+    let (status, restored) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{item}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(
+        w.delete(item, restored["version"].as_str().unwrap())
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &w.server,
+            &w.root,
+            Method::POST,
+            &format!("/api/lists/{}/bin/{item}/second-stage", w.list),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let current = w
+        .server
+        .records_db()
+        .list_bin_item(w.list, item)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(current.version, selected.version);
+    assert_ne!(current.deleted_at, selected.deleted_at);
+
+    let state = w.server.app_state().await;
+    assert_eq!(server::lists::items::purge_due(&state, now).await, 0);
+    assert!(
+        w.server
+            .store()
+            .read_item(w.list, item)
+            .unwrap()
+            .unwrap()
+            .purged
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn restore_unique_refusal_names_the_column() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::with_unique_title(true).await;
+    let first = w.add("Taken").await;
+    let first_id = Uuid::parse_str(first["item"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        w.delete(first_id, first["version"].as_str().unwrap())
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    w.add("Taken").await;
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{first_id}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_value");
+    assert_eq!(body["column"], w.title.to_string());
+    assert_eq!(body["reason"], "That value is already used.");
+}
+
+#[tokio::test]
+async fn unknown_history_restore_and_version_are_404() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Known").await;
+    let unknown = Uuid::new_v4();
+    let version = saved["version"].as_str().unwrap();
+
+    for (method, path, body) in [
+        (
+            Method::POST,
+            format!("/api/lists/{}/items/{unknown}/restore", w.list),
+            Some(json!({ "from": version, "version": version })),
+        ),
+        (
+            Method::GET,
+            format!("/api/lists/{}/items/{unknown}/versions/{version}", w.list),
+            None,
+        ),
+    ] {
+        let (status, response) = call(&w.server, &w.root, method, &path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    }
 }
 
 #[tokio::test]
