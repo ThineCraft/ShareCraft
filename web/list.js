@@ -16,7 +16,7 @@ import {
   siteChrome,
 } from './common.js';
 import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
-import { formatValue, parseInput } from './list-values.js';
+import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
 
 const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = 50;
@@ -117,7 +117,7 @@ async function loadItems({ focus = null } = {}) {
   if (pageTotal === 0) pageOffset = 0;
   drawTable(items);
   drawPager(items.length);
-  if (focus) findItemButton(focus)?.focus();
+  if (focus && panels().every((panel) => panel.hidden)) findItemButton(focus)?.focus();
 }
 
 function itemRecord(row) {
@@ -235,7 +235,12 @@ function renderGroup(group, depth) {
   const section = h('fieldset', { class: 'list-group', 'data-depth': depth });
   const legend = h('legend', {}, group.name);
   if (group.repeating) {
-    const add = h('button', { type: 'button', class: 'plain small', 'data-group-add': group.id }, `Add ${group.name}`);
+    const add = h('button', {
+      type: 'button',
+      class: 'plain small',
+      'data-group-add': group.id,
+      'data-group-parent-key': group.parentEntryKey ?? '',
+    }, `Add ${group.name}`);
     add.addEventListener('click', () => addGroupEntry(group, null));
     legend.append(' ', add);
   }
@@ -246,11 +251,11 @@ function renderGroup(group, depth) {
 }
 
 function renderEntry(group, entry, index, depth) {
-  const article = h('section', { class: 'list-entry', 'data-entry-id': entry.id ?? '' });
+  const article = h('section', { class: 'list-entry', 'data-entry-key': entry.key });
   if (group.repeating) {
     const actions = h('div', { class: 'entry-actions' }, h('strong', {}, `${group.name} ${index + 1}`));
-    const up = entryButton('Up', `Move ${group.name} ${index + 1} up`, entry, 'up', index === 0, () => moveGroupEntry(entry.id, -1, 'up'));
-    const down = entryButton('Down', `Move ${group.name} ${index + 1} down`, entry, 'down', index === group.entries.length - 1, () => moveGroupEntry(entry.id, 1, 'down'));
+    const up = entryButton('Up', `Move ${group.name} ${index + 1} up`, entry, 'up', index === 0, () => moveGroupEntry(entry.key, -1, 'up'));
+    const down = entryButton('Down', `Move ${group.name} ${index + 1} down`, entry, 'down', index === group.entries.length - 1, () => moveGroupEntry(entry.key, 1, 'down'));
     const remove = entryButton('Remove', `Remove ${group.name} ${index + 1}`, entry, 'remove', false, () => removeGroupEntry(group, entry, index));
     actions.append(h('span', { class: 'spacer' }), up, down, remove);
     article.append(actions);
@@ -268,10 +273,13 @@ function renderEntry(group, entry, index, depth) {
 }
 
 function nestedAddButton(group, parentEntry) {
-  const button = h('button', { type: 'button', class: 'plain small', 'data-group-add': group.id }, `Add ${group.name}`);
-  // A single group's model entry may have no id. Passing null keeps the new entry nested in
-  // toInput's structure; it must never invent an id merely to use it as a parent.
-  button.addEventListener('click', () => addGroupEntry(group, parentEntry.id));
+  const button = h('button', {
+    type: 'button',
+    class: 'plain small',
+    'data-group-add': group.id,
+    'data-group-parent-key': parentEntry.key,
+  }, `Add ${group.name}`);
+  button.addEventListener('click', () => addGroupEntry(group, parentEntry.key));
   return button;
 }
 
@@ -281,60 +289,66 @@ function entryButton(text, label, entry, action, disabled, run) {
     class: action === 'remove' ? 'ghost danger small' : 'plain small',
     'aria-label': label,
     'data-entry-action': action,
-    'data-entry-id': entry.id,
+    'data-entry-key': entry.key,
     disabled,
   }, text);
   button.addEventListener('click', run);
   return button;
 }
 
-function addGroupEntry(group, parentEntryId) {
+function addGroupEntry(group, parentEntryKey) {
   try {
-    editorModel = addEntry(editorModel, group.id, parentEntryId);
+    syncFormValues();
+    editorModel = addEntry(editorModel, group.id, parentEntryKey);
     editorDirty = true;
-    const added = groupAt(editorModel.groups, group.id, parentEntryId)?.entries.at(-1);
-    drawItemForm(added?.id ? { id: added.id, action: 'remove' } : null);
+    const added = groupAt(editorModel.groups, group.id, parentEntryKey)?.entries.at(-1);
+    drawItemForm(added?.key ? { key: added.key, action: 'remove' } : null);
   } catch (error) {
     showMessage($('item-error'), error.message);
   }
 }
 
-function groupAt(groups, groupId, parentEntryId) {
+function groupAt(groups, groupId, parentEntryKey) {
   for (const group of groups) {
-    if (group.id === groupId && parentEntryId === null) return group;
+    if (group.id === groupId && parentEntryKey === null) return group;
     for (const entry of group.entries) {
-      if (entry.id === parentEntryId) {
+      if (entry.key === parentEntryKey) {
         const direct = entry.groups.find((nested) => nested.id === groupId);
         if (direct) return direct;
       }
-      const nested = groupAt(entry.groups, groupId, parentEntryId);
+      const nested = groupAt(entry.groups, groupId, parentEntryKey);
       if (nested) return nested;
     }
   }
   return null;
 }
 
-function moveGroupEntry(entryId, delta, action) {
-  editorModel = moveEntry(editorModel, entryId, delta);
+function moveGroupEntry(entryKey, delta, action) {
+  syncFormValues();
+  editorModel = moveEntry(editorModel, entryKey, delta);
   editorDirty = true;
-  drawItemForm({ id: entryId, action });
+  drawItemForm({ key: entryKey, action });
 }
 
 function removeGroupEntry(group, entry, index) {
+  syncFormValues();
   const sibling = group.entries[index + 1] ?? group.entries[index - 1] ?? null;
-  editorModel = removeEntry(editorModel, entry.id);
+  editorModel = removeEntry(editorModel, entry.key);
   editorDirty = true;
-  drawItemForm(sibling?.id ? { id: sibling.id, action: 'remove' } : { group: group.id });
+  drawItemForm(sibling?.key
+    ? { key: sibling.key, action: 'remove' }
+    : { group: group.id, parentKey: group.parentEntryKey });
 }
 
 function focusFormAction(target) {
   let button;
-  if (target.id) {
+  if (target.key) {
     button = [...$('item-fields').querySelectorAll('[data-entry-action]')]
-      .find((entry) => entry.dataset.entryId === target.id && entry.dataset.entryAction === target.action);
+      .find((entry) => entry.dataset.entryKey === target.key && entry.dataset.entryAction === target.action);
   } else if (target.group) {
     button = [...$('item-fields').querySelectorAll('[data-group-add]')]
-      .find((entry) => entry.dataset.groupAdd === target.group);
+      .find((entry) => entry.dataset.groupAdd === target.group
+        && entry.dataset.groupParentKey === (target.parentKey ?? ''));
   }
   button?.focus();
 }
@@ -365,40 +379,58 @@ function inputFor(field, id, errorId) {
     const element = kind.multiline
       ? h('textarea', { id, class: 'short', maxlength: kind.max_length, disabled, 'aria-describedby': errorId }, field.value ?? '')
       : h('input', { id, type: 'text', maxlength: kind.max_length, value: field.value ?? '', disabled, 'aria-describedby': errorId });
-    dirtyOnInput(element);
+    dirtyOnInput(element, field, () => element.value);
     return { element, focus: element, read: () => element.value };
   }
   if (kind.kind === 'number' || kind.kind === 'currency') {
     const element = h('input', { id, type: 'text', inputmode: 'decimal', value: field.value ?? '', disabled, 'aria-describedby': errorId });
-    dirtyOnInput(element);
+    dirtyOnInput(element, field, () => element.value);
     return { element, focus: element, read: () => element.value };
   }
   if (kind.kind === 'date') {
-    const element = h('input', { id, type: kind.time ? 'datetime-local' : 'date', value: kind.time ? localDateTime(field.value) : field.value ?? '', disabled, 'aria-describedby': errorId });
-    dirtyOnInput(element);
-    return { element, focus: element, read: () => kind.time && element.value ? new Date(element.value).toISOString() : element.value };
+    const timeZone = regionalSettings().timeZone;
+    const initialValue = field.value;
+    const initialInput = kind.time ? dateTimeInput(initialValue, timeZone) : field.value ?? '';
+    const element = h('input', {
+      id,
+      type: kind.time ? 'datetime-local' : 'date',
+      value: initialInput,
+      step: kind.time ? 1 : null,
+      disabled,
+      'aria-describedby': errorId,
+    });
+    const read = () => {
+      if (!kind.time) return element.value;
+      if (element.value === initialInput) return initialValue ?? '';
+      return dateTimeValue(element.value, timeZone) ?? element.value;
+    };
+    dirtyOnInput(element, field, read);
+    return { element, focus: element, read };
   }
   if (kind.kind === 'yes_no') {
     const element = h('input', { id, type: 'checkbox', role: 'switch', checked: field.value === true, disabled, 'aria-describedby': errorId });
-    element.addEventListener('change', markDirty);
-    return { element: h('label', { class: 'check switch', for: id }, element, h('span', {}, 'Yes')), focus: element, read: () => element.checked };
+    const read = () => element.checked;
+    syncOn(element, 'change', field, read);
+    return { element: h('label', { class: 'check switch', for: id }, element, h('span', {}, 'Yes')), focus: element, read };
   }
   if (kind.kind === 'choice' && kind.multiple) {
     const chosen = new Set(Array.isArray(field.value) ? field.value : []);
     const checks = kind.choices.map((choice, index) => {
       const checkId = `${id}-${index}`;
       const input = h('input', { id: checkId, type: 'checkbox', value: choice.value, checked: chosen.has(choice.value), disabled });
-      input.addEventListener('change', markDirty);
       return h('label', { class: 'check', for: checkId }, input, h('span', {}, choice.value));
     });
     const set = h('fieldset', { id, class: 'choice-set compact', 'aria-describedby': errorId }, h('legend', { class: 'visually-hidden' }, field.column.name), ...checks);
-    return { element: set, focus: checks[0]?.querySelector('input') ?? set, read: () => [...set.querySelectorAll('input:checked')].map((input) => input.value) };
+    const read = () => [...set.querySelectorAll('input:checked')].map((input) => input.value);
+    for (const input of set.querySelectorAll('input')) syncOn(input, 'change', field, read);
+    return { element: set, focus: checks[0]?.querySelector('input') ?? set, read };
   }
   if (kind.kind === 'choice') {
     const select = h('select', { id, disabled, 'aria-describedby': errorId }, h('option', { value: '' }, 'Choose…'), ...kind.choices.map((choice) => h('option', { value: choice.value }, choice.value)));
     select.value = field.value ?? '';
-    select.addEventListener('change', markDirty);
-    return { element: select, focus: select, read: () => select.value };
+    const read = () => select.value;
+    syncOn(select, 'change', field, read);
+    return { element: select, focus: select, read };
   }
   if (kind.kind === 'person') return searchControl(field, id, errorId, personOptions, 'Search people', 'name', Boolean(kind.multiple));
   if (kind.kind === 'lookup') return searchControl(field, id, errorId, (query) => lookupOptions(kind, query), 'Search items', 'shown', false);
@@ -406,20 +438,19 @@ function inputFor(field, id, errorId) {
   return { element: unsupported, focus: unsupported, read: () => null };
 }
 
-function dirtyOnInput(element) {
-  element.addEventListener('input', markDirty);
+function dirtyOnInput(element, field, read) {
+  syncOn(element, 'input', field, read);
+}
+
+function syncOn(element, eventName, field, read) {
+  element.addEventListener(eventName, () => {
+    field.value = read();
+    markDirty();
+  });
 }
 
 function markDirty() {
   editorDirty = true;
-}
-
-function localDateTime(value) {
-  if (!value) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
-  return local.toISOString().slice(0, 16);
 }
 
 function searchControl(field, id, errorId, find, placeholder, shownKey, multiple) {
@@ -432,6 +463,7 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
       const remove = h('button', { type: 'button', class: 'ghost small', 'aria-label': `Remove ${entry[shownKey]}` }, 'Remove');
       remove.addEventListener('click', () => {
         selected.splice(index, 1);
+        field.value = multiple ? structuredClone(selected) : selected[0] ?? null;
         markDirty();
         drawPicked(Math.min(index, selected.length - 1));
       });
@@ -448,6 +480,7 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
       button.addEventListener('click', () => {
         selected = multiple ? [...selected, structuredClone(entry)] : [structuredClone(entry)];
         input.value = '';
+        field.value = multiple ? structuredClone(selected) : structuredClone(selected[0]);
         markDirty();
         drawPicked();
         hideOptions();
@@ -463,7 +496,6 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
     input.setAttribute('aria-expanded', 'false');
   }
   input.addEventListener('input', () => {
-    markDirty();
     drawOptions();
   });
   input.addEventListener('focus', drawOptions);
@@ -489,7 +521,7 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
   return {
     element: h('div', { class: 'list-search' }, input, listbox, picked),
     focus: input,
-    read: () => multiple ? selected : selected[0] ?? null,
+    read: () => multiple ? structuredClone(selected) : structuredClone(selected[0] ?? null),
   };
 }
 
@@ -539,6 +571,16 @@ function readForm() {
   return firstInvalid === null;
 }
 
+function syncFormValues() {
+  for (const reader of fieldReaders) {
+    try {
+      reader.field.value = reader.read();
+    } catch {
+      // Keep the previous raw value if a control is between valid browser states.
+    }
+  }
+}
+
 function emptyValue(value) {
   return value === null || value === undefined || value === '' || (Array.isArray(value) && value.length === 0);
 }
@@ -585,7 +627,13 @@ function showConflict(data) {
 }
 
 function savedByName(data) {
-  const candidates = [data?.by, data?.saved_by, data?.item?.changed?.by, data?.item?.modified?.by];
+  const candidates = [
+    data?.by,
+    data?.saved_by,
+    data?.item?.changed?.by,
+    data?.item?.modified?.by,
+    data?.item?.created?.by,
+  ];
   for (const candidate of candidates) {
     if (typeof candidate === 'string' && candidate) return candidate;
     if (typeof candidate?.name === 'string' && candidate.name) return candidate.name;
@@ -652,7 +700,11 @@ async function loadHistory(replace) {
 
 function historyRow(version) {
   const names = (version.changed ?? []).map(nameOfStructure).join(', ') || 'Item';
-  const restore = h('button', { type: 'button', class: 'plain small', hidden: !listInfo.can.edit }, 'Restore');
+  const restore = h('button', {
+    type: 'button',
+    class: 'plain small',
+    hidden: !listInfo.can.edit || version.version === editorVersion,
+  }, 'Restore');
   restore.addEventListener('click', () => restoreVersion(version.version, restore));
   return h('li', {},
     h('span', { class: 'grow' },
@@ -707,13 +759,13 @@ async function openBin(trigger) {
 
 async function loadBin() {
   showMessage($('bin-error'), '');
-  const [first, second] = await Promise.all([
+  const answers = await Promise.all([
     api('GET', `/lists/${seg(listId)}/bin?stage=1`),
-    api('GET', `/lists/${seg(listId)}/bin?stage=2`),
+    ...(listInfo.can.manage ? [api('GET', `/lists/${seg(listId)}/bin?stage=2`)] : []),
   ]);
-  const failed = [first, second].find((answer) => !answer.ok);
+  const failed = answers.find((answer) => !answer.ok);
   if (failed) return showMessage($('bin-error'), messageFor(failed.error));
-  const entries = [...(first.data.entries ?? []), ...(second.data.entries ?? [])];
+  const entries = answers.flatMap((answer) => answer.data.entries ?? []);
   $('bin-list').replaceChildren(...entries.map(binRow));
   $('bin-empty').hidden = entries.length !== 0;
 }
@@ -721,6 +773,12 @@ async function loadBin() {
 function binRow(entry) {
   const restore = h('button', { type: 'button', class: 'plain small', hidden: !listInfo.can.delete }, 'Restore');
   restore.addEventListener('click', () => restoreFromBin(entry.item, restore));
+  const secondStage = h('button', {
+    type: 'button',
+    class: 'plain small',
+    hidden: !listInfo.can.delete || entry.stage !== 1,
+  }, 'Move to second stage');
+  secondStage.addEventListener('click', () => moveToSecondStage(entry, secondStage));
   const purge = h('button', { type: 'button', class: 'danger small', hidden: !listInfo.can.manage || entry.stage !== 2 }, 'Purge');
   purge.addEventListener('click', () => purgeFromBin(entry, purge));
   const by = typeof entry.deleted_by === 'string' ? entry.deleted_by : entry.deleted_by?.name;
@@ -731,6 +789,7 @@ function binRow(entry) {
       h('small', {}, `Stage ${entry.stage} · deleted ${formatDate(entry.deleted_at)}${by ? ` by ${by}` : ''}`),
     ),
     restore,
+    secondStage,
     purge,
   );
 }
@@ -742,6 +801,15 @@ async function restoreFromBin(itemId, button) {
   if (!result.ok) return showMessage($('bin-error'), messageFor(result.error));
   await Promise.all([loadBin(), loadItems()]);
   showMessage($('status'), 'The item was restored.');
+}
+
+async function moveToSecondStage(entry, button) {
+  button.disabled = true;
+  const result = await api('POST', `/lists/${seg(listId)}/bin/${seg(entry.item)}/second-stage`);
+  button.disabled = false;
+  if (!result.ok) return showMessage($('bin-error'), messageFor(result.error));
+  await loadBin();
+  showMessage($('status'), 'The item was moved to the second recycle-bin stage.');
 }
 
 async function purgeFromBin(entry, button) {

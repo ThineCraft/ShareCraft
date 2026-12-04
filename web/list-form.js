@@ -19,25 +19,35 @@ const fieldsFor = (definitions, values = {}) => definitions.map((definition) => 
   value: initialValue(definition, values),
 }));
 
-const groupsFor = (definitions, stored = {}, parentEntryId = null) => definitions.map((definition) => {
+const groupsFor = (definitions, stored = {}, parentEntryId = null, parentEntryKey = null, path = 'root') => definitions.map((definition) => {
   const entries = stored[definition.id] ?? [];
+  const groupPath = `${path}/${definition.id}`;
   return {
     id: definition.id,
     name: definition.name,
     repeating: definition.repeating,
+    parentEntryKey,
     definition: clone(definition),
     entries: entries.length === 0 && !definition.repeating
-      ? [newEntry(definition, parentEntryId, null)]
-      : entries.map((entry) => entryFor(definition, entry, parentEntryId)),
+      ? [newEntry(definition, parentEntryId, parentEntryKey, null, `${groupPath}/0`)]
+      : entries.map((entry, index) => entryFor(definition, entry, parentEntryId, parentEntryKey, `${groupPath}/${index}`)),
   };
 });
 
-const entryFor = (definition, stored, parentEntryId) => ({
-  id: stored.id,
-  parentEntryId,
-  fields: fieldsFor(definition.fields, stored.values),
-  groups: groupsFor(definition.groups, stored.groups, stored.id),
-});
+const localKey = (id, path) => id ?? `local:${path}`;
+
+const entryFor = (definition, stored, parentEntryId, parentEntryKey, path) => {
+  const id = stored.id ?? null;
+  const key = localKey(id, path);
+  return {
+    id,
+    key,
+    parentEntryId,
+    parentEntryKey,
+    fields: fieldsFor(definition.fields, stored.values),
+    groups: groupsFor(definition.groups, stored.groups, id, key, key),
+  };
+};
 
 /** Builds the drawable, nested field-and-entry model for an open item. */
 export function formModel(resolved, item = null) {
@@ -51,90 +61,93 @@ export function formModel(resolved, item = null) {
   };
 }
 
-const newEntry = (definition, parentEntryId, id) => {
+const newEntry = (definition, parentEntryId, parentEntryKey, id, path = id) => {
+  const key = localKey(id, path);
   return {
     id,
+    key,
     parentEntryId,
+    parentEntryKey,
     fields: fieldsFor(definition.fields),
-    groups: groupsFor(definition.groups, {}, id),
+    groups: groupsFor(definition.groups, {}, id, key, key),
   };
 };
 
-const groupBelow = (groups, groupId, parentEntryId) => {
+const groupBelow = (groups, groupId, parentEntryKey) => {
   for (const group of groups) {
-    if (group.id === groupId && parentEntryId === null) return group;
+    if (group.id === groupId && parentEntryKey === null) return group;
     for (const entry of group.entries) {
       for (const nested of entry.groups) {
-        if (nested.id === groupId && entry.id === parentEntryId) return nested;
+        if (nested.id === groupId && entry.key === parentEntryKey) return nested;
       }
-      const found = groupBelow(entry.groups, groupId, parentEntryId);
+      const found = groupBelow(entry.groups, groupId, parentEntryKey);
       if (found) return found;
     }
   }
   return null;
 };
 
-const addToGroup = (groups, groupId, parentEntryId) => {
+const addToGroup = (groups, groupId, parentEntryKey) => {
   for (const group of groups) {
-    if (group.id === groupId && parentEntryId === null) {
+    if (group.id === groupId && parentEntryKey === null) {
       if (group.entries.length >= 1000) throw new RangeError('A repeating group may have at most 1,000 entries.');
-      group.entries.push(newEntry(group.definition, null, globalThis.crypto.randomUUID()));
+      group.entries.push(newEntry(group.definition, null, null, globalThis.crypto.randomUUID()));
       return true;
     }
     for (const entry of group.entries) {
       for (const nested of entry.groups) {
-        if (nested.id === groupId && entry.id === parentEntryId) {
+        if (nested.id === groupId && entry.key === parentEntryKey) {
           if (nested.entries.length >= 1000) throw new RangeError('A repeating group may have at most 1,000 entries.');
-          nested.entries.push(newEntry(nested.definition, entry.id, globalThis.crypto.randomUUID()));
+          nested.entries.push(newEntry(nested.definition, entry.id, entry.key, globalThis.crypto.randomUUID()));
           return true;
         }
       }
-      if (addToGroup(entry.groups, groupId, parentEntryId)) return true;
+      if (addToGroup(entry.groups, groupId, parentEntryKey)) return true;
     }
   }
   return false;
 };
 
-/** Adds a lasting entry to a root group or beneath `parentEntryId`. */
-export function addEntry(model, groupId, parentEntryId) {
-  const group = groupBelow(model.groups, groupId, parentEntryId);
+/** Adds a lasting entry to a root group or beneath the stable local `parentEntryKey`. */
+export function addEntry(model, groupId, parentEntryKey) {
+  const group = groupBelow(model.groups, groupId, parentEntryKey);
   if (!group) throw new Error(`Group ${groupId} is not available below that entry.`);
   if (!group.repeating) return model;
   const result = clone(model);
-  addToGroup(result.groups, groupId, parentEntryId);
+  addToGroup(result.groups, groupId, parentEntryKey);
   return result;
 }
 
-const groupContainingEntry = (groups, entryId) => {
+const groupContainingEntry = (groups, entryKey) => {
   for (const group of groups) {
-    if (group.entries.some((entry) => entry.id === entryId)) return group;
+    if (group.entries.some((entry) => entry.key === entryKey)) return group;
     for (const entry of group.entries) {
-      const found = groupContainingEntry(entry.groups, entryId);
+      const found = groupContainingEntry(entry.groups, entryKey);
       if (found) return found;
     }
   }
   return null;
 };
 
-const editEntryArray = (groups, entryId, edit) => {
+const editEntryArray = (groups, entryKey, edit) => {
   for (const group of groups) {
-    const index = group.entries.findIndex((entry) => entry.id === entryId);
+    const index = group.entries.findIndex((entry) => entry.key === entryKey);
     if (index !== -1) {
       edit(group.entries, index);
       return true;
     }
     for (const entry of group.entries) {
-      if (editEntryArray(entry.groups, entryId, edit)) return true;
+      if (editEntryArray(entry.groups, entryKey, edit)) return true;
     }
   }
   return false;
 };
 
 /** Moves an entry by `delta` inside its group while preserving every entry id. */
-export function moveEntry(model, entryId, delta) {
-  if (groupContainingEntry(model.groups, entryId)?.repeating === false) return model;
+export function moveEntry(model, entryKey, delta) {
+  if (groupContainingEntry(model.groups, entryKey)?.repeating === false) return model;
   const result = clone(model);
-  editEntryArray(result.groups, entryId, (entries, index) => {
+  editEntryArray(result.groups, entryKey, (entries, index) => {
     const destination = index + delta;
     if (destination < 0 || destination >= entries.length) return;
     const [entry] = entries.splice(index, 1);
@@ -144,10 +157,10 @@ export function moveEntry(model, entryId, delta) {
 }
 
 /** Removes an entry and its nested entries. */
-export function removeEntry(model, entryId) {
-  if (groupContainingEntry(model.groups, entryId)?.repeating === false) return model;
+export function removeEntry(model, entryKey) {
+  if (groupContainingEntry(model.groups, entryKey)?.repeating === false) return model;
   const result = clone(model);
-  editEntryArray(result.groups, entryId, (entries, index) => entries.splice(index, 1));
+  editEntryArray(result.groups, entryKey, (entries, index) => entries.splice(index, 1));
   return result;
 }
 

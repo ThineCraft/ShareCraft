@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatValue, parseInput } from './list-values.js';
+import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
 
 const column = (kind) => ({ id: 'column-1', name: 'Value', kind });
 
@@ -20,6 +20,29 @@ test('date-and-time uses the given time zone', () => {
   const dateTime = column({ kind: 'date', time: true });
 
   assert.equal(formatValue(dateTime, '2026-01-15T12:30:00Z', 'en-US', 'America/New_York'), 'Jan 15, 2026, 7:30 AM');
+});
+
+test('wall_clock_in_zone_round_trips', () => {
+  const stored = '2026-01-15T12:30:45Z';
+
+  const wallClock = dateTimeInput(stored, 'America/New_York');
+
+  assert.equal(wallClock, '2026-01-15T07:30:45');
+  assert.equal(dateTimeValue(wallClock, 'America/New_York'), stored);
+});
+
+test('london_vs_new_york', () => {
+  const stored = '2026-01-15T12:30:45Z';
+
+  assert.equal(dateTimeInput(stored, 'Europe/London'), '2026-01-15T12:30:45');
+  assert.equal(dateTimeInput(stored, 'America/New_York'), '2026-01-15T07:30:45');
+  assert.equal(dateTimeValue('2026-01-15T12:30:45', 'Europe/London'), '2026-01-15T12:30:45Z');
+  assert.equal(dateTimeValue('2026-01-15T12:30:45', 'America/New_York'), '2026-01-15T17:30:45Z');
+});
+
+test('dst_gap_and_overlap_are_handled_deterministically', () => {
+  assert.equal(dateTimeValue('2026-03-08T02:30:00', 'America/New_York'), '2026-03-08T07:30:00Z');
+  assert.equal(dateTimeValue('2026-11-01T01:30:00', 'America/New_York'), '2026-11-01T05:30:00Z');
 });
 
 test('choice outside the list is refused', () => {

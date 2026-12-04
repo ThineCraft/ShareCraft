@@ -21,6 +21,98 @@ const dateTime = (text) => {
   return Number.isNaN(date.getTime()) ? null : date;
 };
 
+const zonedParts = (instant, timeZone) => Object.fromEntries(
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    calendar: 'iso8601',
+    numberingSystem: 'latn',
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(instant)
+    .filter((part) => part.type !== 'literal')
+    .map((part) => [part.type, Number(part.value)]),
+);
+
+const pad = (value, width = 2) => String(value).padStart(width, '0');
+
+const wallClock = (parts, milliseconds = 0) =>
+  `${pad(parts.year, 4)}-${pad(parts.month)}-${pad(parts.day)}T${pad(parts.hour)}:${pad(parts.minute)}:${pad(parts.second)}`
+  + (milliseconds ? `.${pad(milliseconds, 3)}` : '');
+
+const parsedWallClock = (text) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(text);
+  if (!match || !actualDate(`${match[1]}-${match[2]}-${match[3]}`)) return null;
+  const parts = {
+    year: Number(match[1]),
+    month: Number(match[2]),
+    day: Number(match[3]),
+    hour: Number(match[4]),
+    minute: Number(match[5]),
+    second: Number(match[6] ?? 0),
+    millisecond: Number((match[7] ?? '').padEnd(3, '0')),
+  };
+  if (parts.hour > 23 || parts.minute > 59 || parts.second > 59) return null;
+  return parts;
+};
+
+const localEpoch = (parts) => Date.UTC(
+  parts.year,
+  parts.month - 1,
+  parts.day,
+  parts.hour,
+  parts.minute,
+  parts.second,
+  parts.millisecond ?? 0,
+);
+
+const zoneOffset = (instant, timeZone) => {
+  const parts = zonedParts(instant, timeZone);
+  const wholeSecond = instant.getTime() - instant.getMilliseconds();
+  return localEpoch(parts) - wholeSecond;
+};
+
+const isoInstant = (milliseconds) => new Date(milliseconds).toISOString().replace('.000Z', 'Z');
+
+/** Converts a stored UTC instant to the account-zone wall clock used by `datetime-local`. */
+export function dateTimeInput(value, timeZone) {
+  if (!value) return '';
+  const instant = new Date(value);
+  if (Number.isNaN(instant.getTime())) return '';
+  return wallClock(zonedParts(instant, timeZone), instant.getUTCMilliseconds());
+}
+
+/**
+ * Converts an account-zone wall clock to UTC. Overlaps choose the earlier instant; gaps move
+ * forward by the gap, matching the wall-clock behavior people get from native date controls.
+ */
+export function dateTimeValue(value, timeZone) {
+  if (!value) return '';
+  const wanted = parsedWallClock(value);
+  if (!wanted) return null;
+  const wantedEpoch = localEpoch(wanted);
+  const offsets = new Set();
+  for (let hours = -48; hours <= 48; hours += 6) {
+    const sample = new Date(wantedEpoch + hours * 3_600_000);
+    offsets.add(zoneOffset(sample, timeZone));
+  }
+  const candidates = [...offsets].map((offset) => {
+    const instant = wantedEpoch - offset;
+    const shown = zonedParts(new Date(instant), timeZone);
+    const shownEpoch = localEpoch({ ...shown, millisecond: wanted.millisecond });
+    return { instant, difference: shownEpoch - wantedEpoch };
+  });
+  const exact = candidates.filter((candidate) => candidate.difference === 0).sort((a, b) => a.instant - b.instant);
+  if (exact.length) return isoInstant(exact[0].instant);
+  const afterGap = candidates.filter((candidate) => candidate.difference > 0)
+    .sort((a, b) => a.difference - b.difference || a.instant - b.instant);
+  return afterGap.length ? isoInstant(afterGap[0].instant) : null;
+}
+
 const names = (value, property) => {
   const entries = Array.isArray(value) ? value : [value];
   return entries.map((entry) => entry?.[property] ?? '').filter(Boolean).join(', ');

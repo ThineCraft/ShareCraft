@@ -64,6 +64,32 @@ const resolvedWithDelivery = {
   },
 };
 
+const resolvedWithLineDeliveryPackages = {
+  ...resolved,
+  root: {
+    ...resolved.root,
+    groups: [{
+      id: 'lines',
+      name: 'Lines',
+      repeating: true,
+      fields: [field('product', 'Product')],
+      groups: [{
+        id: 'delivery',
+        name: 'Delivery',
+        repeating: false,
+        fields: [field('address', 'Address')],
+        groups: [{
+          id: 'packages',
+          name: 'Packages',
+          repeating: true,
+          fields: [field('label', 'Label')],
+          groups: [],
+        }],
+      }],
+    }],
+  },
+};
+
 const item = {
   schema: 1,
   id: 'po-1',
@@ -172,6 +198,54 @@ test('a nested entry under a null-id single entry needs no invented parent id', 
     values: { label: null },
     groups: {},
   });
+});
+
+test('add_under_second_lines_single_child_lands_in_second_line', () => {
+  let model = formModel(resolvedWithLineDeliveryPackages, null);
+  model = addEntry(model, 'lines', null);
+  model = addEntry(model, 'lines', null);
+  const [firstLine, secondLine] = model.groups[0].entries;
+  const secondDelivery = secondLine.groups[0].entries[0];
+
+  const changed = addEntry(model, 'packages', secondDelivery.key);
+
+  assert.equal(firstLine.groups[0].entries[0].groups[0].entries.length, 0);
+  assert.equal(changed.groups[0].entries[0].groups[0].entries[0].groups[0].entries.length, 0);
+  assert.equal(changed.groups[0].entries[1].groups[0].entries[0].groups[0].entries.length, 1);
+});
+
+test('moveEntry under nested null-id single entries targets its local parent', () => {
+  let model = formModel(resolvedWithLineDeliveryPackages, null);
+  model = addEntry(model, 'lines', null);
+  model = addEntry(model, 'lines', null);
+  const secondDelivery = model.groups[0].entries[1].groups[0].entries[0];
+  model = addEntry(model, 'packages', secondDelivery.key);
+  model = addEntry(model, 'packages', secondDelivery.key);
+  const packages = model.groups[0].entries[1].groups[0].entries[0].groups[0].entries;
+
+  const changed = moveEntry(model, packages[1].key, -1);
+
+  assert.deepEqual(
+    changed.groups[0].entries[1].groups[0].entries[0].groups[0].entries.map((entry) => entry.id),
+    [packages[1].id, packages[0].id],
+  );
+  assert.equal(changed.groups[0].entries[0].groups[0].entries[0].groups[0].entries.length, 0);
+});
+
+test('removeEntry under nested null-id single entries targets its local parent', () => {
+  let model = formModel(resolvedWithLineDeliveryPackages, null);
+  model = addEntry(model, 'lines', null);
+  model = addEntry(model, 'lines', null);
+  const firstDelivery = model.groups[0].entries[0].groups[0].entries[0];
+  const secondDelivery = model.groups[0].entries[1].groups[0].entries[0];
+  model = addEntry(model, 'packages', firstDelivery.key);
+  model = addEntry(model, 'packages', secondDelivery.key);
+  const secondPackage = model.groups[0].entries[1].groups[0].entries[0].groups[0].entries[0];
+
+  const changed = removeEntry(model, secondPackage.key);
+
+  assert.equal(changed.groups[0].entries[0].groups[0].entries[0].groups[0].entries.length, 1);
+  assert.equal(changed.groups[0].entries[1].groups[0].entries[0].groups[0].entries.length, 0);
 });
 
 test('addEntry under a nested entry sets its parent', () => {
