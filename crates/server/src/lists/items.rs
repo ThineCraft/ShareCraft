@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::values::{ItemInput, check_item};
 use super::{ListError, ResolvedGroup, ResolvedType, locks, schema, tables};
+use crate::checkpoint::Checkpointer;
 use crate::{AppState, tree};
 
 const MAX_ITEM_BYTES: usize = 1024 * 1024;
@@ -65,8 +66,13 @@ pub struct HistoryPage {
 #[must_use]
 pub fn changed_fields(old: &ItemRecord, new: &ItemRecord) -> Vec<Uuid> {
     let mut changed = HashSet::new();
-    changed_ids(&old.values, &new.values, &mut changed);
-    changed_ids(&old.groups, &new.groups, &mut changed);
+    changed_ids(&old.values, &new.values, Value::is_null, &mut changed);
+    changed_ids(
+        &old.groups,
+        &new.groups,
+        |value| value.is_null() || value.as_array().is_some_and(Vec::is_empty),
+        &mut changed,
+    );
     let mut changed = changed.into_iter().collect::<Vec<_>>();
     changed.sort_unstable();
     changed
@@ -106,12 +112,14 @@ fn accepted_versions(raw: Vec<ItemVersion>, item: Uuid, skip_next: &mut bool) ->
 fn changed_ids(
     old: &serde_json::Map<String, Value>,
     new: &serde_json::Map<String, Value>,
+    empty: impl Fn(&Value) -> bool,
     changed: &mut HashSet<Uuid>,
 ) {
     for key in old.keys().chain(new.keys()) {
-        if old.get(key) != new.get(key)
-            && let Ok(id) = Uuid::parse_str(key)
-        {
+        let old = old.get(key);
+        let new = new.get(key);
+        let equivalent = old == new || (old.is_none_or(&empty) && new.is_none_or(&empty));
+        if !equivalent && let Ok(id) = Uuid::parse_str(key) {
             changed.insert(id);
         }
     }
@@ -389,7 +397,7 @@ pub async fn version(
         .item_version(list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
-    let record = read_git_item_at(state, list, item, version)
+    let record = read_accepted_git_item_at(state, list, item, version)
         .await?
         .ok_or(AccessError::NotFound)?;
     upgrade_for_display(state, list, record).await
@@ -409,21 +417,82 @@ pub async fn restore(
 ) -> Result<SavedItem, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::EDIT)?;
-    let old = read_git_item_at(state, list, item, from)
+    let old = read_accepted_git_item_at(state, list, item, from)
         .await?
         .ok_or(AccessError::NotFound)?;
-    save_item(
-        state,
-        actor,
-        list,
-        Some(item),
-        ItemInput {
-            values: old.values,
-            groups: old.groups,
-        },
-        Some(current_version),
-    )
-    .await
+    let current = read_current_item(state, list, item)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    let input = restore_input(&old, &current);
+    save_item(state, actor, list, Some(item), input, Some(current_version)).await
+}
+
+fn restore_input(old: &ItemRecord, current: &ItemRecord) -> ItemInput {
+    let mut values = old.values.clone();
+    copy_missing(&mut values, &current.values);
+    let mut groups = old.groups.clone();
+    merge_missing_group_fields(&mut groups, &current.groups);
+    ItemInput { values, groups }
+}
+
+fn copy_missing(
+    target: &mut serde_json::Map<String, Value>,
+    current: &serde_json::Map<String, Value>,
+) {
+    for (key, value) in current {
+        target.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+}
+
+fn merge_missing_group_fields(
+    target: &mut serde_json::Map<String, Value>,
+    current: &serde_json::Map<String, Value>,
+) {
+    for (key, current_entries) in current {
+        let Some(target_entries) = target.get_mut(key) else {
+            target.insert(key.clone(), current_entries.clone());
+            continue;
+        };
+        let (Some(target_entries), Some(current_entries)) =
+            (target_entries.as_array_mut(), current_entries.as_array())
+        else {
+            continue;
+        };
+        for target_entry in target_entries {
+            let Some(id) = target_entry.get("id") else {
+                continue;
+            };
+            let Some(current_entry) = current_entries
+                .iter()
+                .find(|entry| entry.get("id") == Some(id))
+            else {
+                continue;
+            };
+            merge_missing_entry_fields(target_entry, current_entry);
+        }
+    }
+}
+
+fn merge_missing_entry_fields(target: &mut Value, current: &Value) {
+    let (Some(target), Some(current)) = (target.as_object_mut(), current.as_object()) else {
+        return;
+    };
+    if let Some(current_values) = current.get("values").and_then(Value::as_object) {
+        let target_values = target
+            .entry("values")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(target_values) = target_values.as_object_mut() {
+            copy_missing(target_values, current_values);
+        }
+    }
+    if let Some(current_groups) = current.get("groups").and_then(Value::as_object) {
+        let target_groups = target
+            .entry("groups")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(target_groups) = target_groups.as_object_mut() {
+            merge_missing_group_fields(target_groups, current_groups);
+        }
+    }
 }
 
 /// Lookup target lists used by this list that the caller may currently view.
@@ -516,17 +585,45 @@ async fn read_git_item(
         .map_err(ListError::from)
 }
 
-async fn read_git_item_at(
+async fn read_accepted_git_item_at(
     state: &AppState,
     list: Uuid,
     item: Uuid,
     version: RevisionId,
 ) -> Result<Option<ItemRecord>, ListError> {
     let store = Arc::clone(state.checkpointer());
-    tokio::task::spawn_blocking(move || store.read_item_at(list, item, &version))
+    tokio::task::spawn_blocking(move || read_accepted_item_at(store.as_ref(), list, item, &version))
         .await
         .map_err(|error| revisions::CheckpointError::Git(revisions::GitError::new(error)))?
         .map_err(ListError::from)
+}
+
+fn read_accepted_item_at(
+    store: &dyn Checkpointer,
+    list: Uuid,
+    item: Uuid,
+    version: &RevisionId,
+) -> Result<Option<ItemRecord>, revisions::CheckpointError> {
+    const CHUNK: usize = 100;
+    let mut cursor = None;
+    let mut skip_next = false;
+    loop {
+        let raw = store.item_history(list, item, cursor.as_ref(), CHUNK)?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let raw_len = raw.len();
+        cursor = raw.last().map(|entry| entry.revision.clone());
+        if accepted_versions(raw, item, &mut skip_next)
+            .iter()
+            .any(|entry| &entry.revision == version)
+        {
+            return store.read_item_at(list, item, version);
+        }
+        if raw_len < CHUNK {
+            return Ok(None);
+        }
+    }
 }
 
 async fn list_tip(state: &AppState, list: Uuid) -> Result<Option<RevisionId>, ListError> {
@@ -788,11 +885,16 @@ mod tests {
     use std::collections::HashMap;
 
     use records::{ColumnMap, GroupMap, ListMap};
-    use revisions::{Author, ColumnKind, ColumnRecord, FieldUse, Level, Stamp};
-    use serde_json::{Map, json};
+    use revisions::{
+        Author, ColumnKind, ColumnRecord, FieldUse, Level, ListChange, RevisionStore, Stamp,
+    };
+    use serde_json::{Map, Value, json};
     use uuid::Uuid;
 
-    use super::{accepted_versions, changed_fields, collect_lookups, refused_column};
+    use super::{
+        accepted_versions, changed_fields, changed_from, collect_lookups, read_accepted_item_at,
+        refused_column, restore_input,
+    };
     use crate::lists::{ResolvedField, ResolvedGroup};
 
     #[test]
@@ -923,6 +1025,193 @@ mod tests {
         assert!(changed.contains(&title));
         assert!(changed.contains(&lines));
         assert!(!changed.contains(&unchanged));
+    }
+
+    fn item_record(
+        values: serde_json::Map<String, Value>,
+        groups: serde_json::Map<String, Value>,
+    ) -> revisions::ItemRecord {
+        revisions::ItemRecord {
+            schema: 1,
+            id: Uuid::new_v4(),
+            list: Uuid::new_v4(),
+            content_type: revisions::TypeRef {
+                id: Uuid::new_v4(),
+                version: 1,
+            },
+            values,
+            groups,
+            created: Stamp {
+                at: "2026-12-04T12:00:00Z".into(),
+                by: Author {
+                    id: Uuid::new_v4().to_string(),
+                    name: "Ann".into(),
+                },
+            },
+            modified: None,
+            deleted: None,
+            bin_stage: None,
+            purged: None,
+        }
+    }
+
+    #[test]
+    fn changed_fields_treats_missing_as_empty() {
+        let empty_column = Uuid::new_v4();
+        let filled_column = Uuid::new_v4();
+        let empty_group = Uuid::new_v4();
+        let old = item_record(Map::new(), Map::new());
+        let new = item_record(
+            json!({
+                (empty_column.to_string()): null,
+                (filled_column.to_string()): "value"
+            })
+            .as_object()
+            .expect("values")
+            .clone(),
+            json!({ (empty_group.to_string()): [] })
+                .as_object()
+                .expect("groups")
+                .clone(),
+        );
+
+        assert_eq!(changed_fields(&old, &new), vec![filled_column]);
+    }
+
+    #[test]
+    fn first_version_lists_only_fields_with_values() {
+        let empty_column = Uuid::new_v4();
+        let filled_column = Uuid::new_v4();
+        let empty_group = Uuid::new_v4();
+        let new = item_record(
+            json!({
+                (empty_column.to_string()): null,
+                (filled_column.to_string()): "value"
+            })
+            .as_object()
+            .expect("values")
+            .clone(),
+            json!({ (empty_group.to_string()): [] })
+                .as_object()
+                .expect("groups")
+                .clone(),
+        );
+
+        assert_eq!(changed_from(None, &new), vec![filled_column]);
+    }
+
+    #[test]
+    fn restore_keeps_fields_added_since() {
+        let title = Uuid::new_v4();
+        let required_since = Uuid::new_v4();
+        let group_since = Uuid::new_v4();
+        let old = item_record(
+            json!({ (title.to_string()): "Old title" })
+                .as_object()
+                .expect("values")
+                .clone(),
+            Map::new(),
+        );
+        let current = item_record(
+            json!({
+                (title.to_string()): "Current title",
+                (required_since.to_string()): "required value"
+            })
+            .as_object()
+            .expect("values")
+            .clone(),
+            json!({ (group_since.to_string()): [{
+                "id": Uuid::new_v4(), "values": {}, "groups": {}
+            }] })
+            .as_object()
+            .expect("groups")
+            .clone(),
+        );
+
+        let input = restore_input(&old, &current);
+
+        assert_eq!(
+            input.values.get(&title.to_string()),
+            Some(&json!("Old title"))
+        );
+        assert_eq!(
+            input.values.get(&required_since.to_string()),
+            Some(&json!("required value"))
+        );
+        assert_eq!(
+            input.groups.get(&group_since.to_string()),
+            current.groups.get(&group_since.to_string())
+        );
+    }
+
+    #[test]
+    fn taken_back_save_is_not_an_accepted_item_version() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let store = RevisionStore::open(&dir.path().join("lib.git")).expect("store");
+        let list = Uuid::new_v4();
+        let item = Uuid::new_v4();
+        let author = Author {
+            id: Uuid::new_v4().to_string(),
+            name: "Ann".into(),
+        };
+        let mut original = item_record(
+            json!({ (Uuid::new_v4().to_string()): "original" })
+                .as_object()
+                .expect("values")
+                .clone(),
+            Map::new(),
+        );
+        original.list = list;
+        original.id = item;
+        let add_message = format!("list: add {item}");
+        let add = store
+            .write_list(&ListChange {
+                author: &author,
+                message: &add_message,
+                list,
+                expected_tip: None,
+                list_record: None,
+                items: &[original.clone()],
+                remove: &[],
+            })
+            .expect("add");
+        let mut refused = original.clone();
+        refused.modified = Some(original.created.clone());
+        let change_message = format!("list: change {item}");
+        let refused_version = store
+            .write_list(&ListChange {
+                author: &author,
+                message: &change_message,
+                list,
+                expected_tip: Some(&add),
+                list_record: None,
+                items: &[refused],
+                remove: &[],
+            })
+            .expect("refused save");
+        let take_back_message = format!("list: take back {item}");
+        store
+            .write_list(&ListChange {
+                author: &author,
+                message: &take_back_message,
+                list,
+                expected_tip: Some(&refused_version),
+                list_record: None,
+                items: &[original],
+                remove: &[],
+            })
+            .expect("take back");
+
+        assert!(
+            read_accepted_item_at(&store, list, item, &refused_version)
+                .expect("history")
+                .is_none()
+        );
+        assert!(
+            read_accepted_item_at(&store, list, item, &add)
+                .expect("history")
+                .is_some()
+        );
     }
 
     #[test]

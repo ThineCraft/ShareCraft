@@ -391,10 +391,23 @@ impl RevisionStore {
         before: Option<&RevisionId>,
         limit: usize,
     ) -> Result<Vec<ItemVersion>, CheckpointError> {
+        self.item_history_with_visit(list, item, before, limit, || {})
+    }
+
+    fn item_history_with_visit(
+        &self,
+        list: Uuid,
+        item: Uuid,
+        before: Option<&RevisionId>,
+        limit: usize,
+        mut visit: impl FnMut(),
+    ) -> Result<Vec<ItemVersion>, CheckpointError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let repo = self.repo()?;
+        let path = item_path(list, item);
+        let mut current_blob = None;
         let mut current = match before {
             Some(revision) => {
                 let Some(object) = repo.try_find_object(revision.to_oid()?)? else {
@@ -403,20 +416,33 @@ impl RevisionStore {
                 let Ok(commit) = object.try_into_commit() else {
                     return Ok(Vec::new());
                 };
-                commit.parent_ids().next().map(gix::Id::detach)
+                let parent_id = commit.parent_ids().next().map(gix::Id::detach);
+                let parent_blob = match parent_id {
+                    Some(parent) => blob_id(&repo.find_commit(parent)?, &path)?,
+                    None => None,
+                };
+                if parent_blob.is_none() {
+                    return Ok(Vec::new());
+                }
+                current_blob = Some(parent_blob);
+                parent_id
             }
             None => ref_target(&repo, &list_ref(list))?,
         };
-        let path = item_path(list, item);
         let mut versions = Vec::new();
         while let Some(oid) = current {
+            visit();
             let commit = repo.find_commit(oid)?;
+            let commit_blob = match current_blob.take() {
+                Some(blob) => blob,
+                None => blob_id(&commit, &path)?,
+            };
             let parent_id = commit.parent_ids().next().map(gix::Id::detach);
             let parent_blob = match parent_id {
                 Some(parent) => blob_id(&repo.find_commit(parent)?, &path)?,
                 None => None,
             };
-            if blob_id(&commit, &path)? != parent_blob {
+            if commit_blob != parent_blob {
                 let time = commit.time()?;
                 let at = time
                     .format(gix::date::time::format::ISO8601_STRICT)
@@ -433,7 +459,11 @@ impl RevisionStore {
                     break;
                 }
             }
+            if parent_blob.is_none() {
+                break;
+            }
             current = parent_id;
+            current_blob = Some(parent_blob);
         }
         Ok(versions)
     }
@@ -752,6 +782,83 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["A3", "A2", "A1"]
         );
+    }
+
+    #[test]
+    fn item_history_stops_at_the_items_add_commit() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let item_id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut before_add = None;
+        for value in 0..8 {
+            let revision = save(
+                &store,
+                list,
+                &author("other"),
+                "Other before",
+                None,
+                &[item(list, other, value)],
+            );
+            if value == 4 {
+                before_add = Some(revision);
+            }
+        }
+        save(
+            &store,
+            list,
+            &author("ann"),
+            "Add item",
+            None,
+            &[item(list, item_id, 1)],
+        );
+        save(
+            &store,
+            list,
+            &author("other"),
+            "Other after add",
+            None,
+            &[item(list, other, 8)],
+        );
+        save(
+            &store,
+            list,
+            &author("bob"),
+            "Change item",
+            None,
+            &[item(list, item_id, 2)],
+        );
+        save(
+            &store,
+            list,
+            &author("other"),
+            "Other after change",
+            None,
+            &[item(list, other, 9)],
+        );
+        save(
+            &store,
+            list,
+            &author("cam"),
+            "Change item again",
+            None,
+            &[item(list, item_id, 3)],
+        );
+        let mut visited = 0;
+
+        let history = store
+            .item_history_with_visit(list, item_id, None, 20, || visited += 1)
+            .unwrap();
+
+        assert_eq!(history.len(), 3);
+        assert_eq!(visited, 5, "commits older than the add must not be walked");
+
+        visited = 0;
+        let older = store
+            .item_history_with_visit(list, item_id, before_add.as_ref(), 20, || visited += 1)
+            .unwrap();
+        assert!(older.is_empty());
+        assert_eq!(visited, 0, "an already-absent parent ends the walk");
     }
 
     #[test]

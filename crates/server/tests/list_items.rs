@@ -503,6 +503,86 @@ async fn restore_from_a_stale_version_is_409() {
 }
 
 #[tokio::test]
+async fn version_of_taken_back_save_is_404() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("first").await;
+    let second = w.add("second").await;
+    let item = Uuid::parse_str(second["item"]["id"].as_str().unwrap()).unwrap();
+    let mut refused = w.item("refused");
+    refused["version"] = second["version"].clone();
+    refused["groups"][w.lines.to_string()][0]["id"] =
+        first["item"]["groups"][w.lines.to_string()][0]["id"].clone();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(refused),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let raw = w
+        .server
+        .store()
+        .item_history(w.list, item, None, 10)
+        .unwrap();
+    let refused_version = raw
+        .iter()
+        .find(|version| version.message == format!("list: change {item}"))
+        .expect("refused save")
+        .revision
+        .to_string();
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!(
+            "/api/lists/{}/items/{item}/versions/{refused_version}",
+            w.list
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, history) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}/history", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(history["versions"][0]["version"], second["version"]);
+}
+
+#[tokio::test]
+async fn restore_of_another_items_version_is_404() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("first").await;
+    let second = w.add("second").await;
+    let item = second["item"]["id"].as_str().unwrap();
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items/{item}/restore", w.list),
+        Some(json!({
+            "from": first["version"],
+            "version": second["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
 async fn history_pages_with_before() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
