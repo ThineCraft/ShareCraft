@@ -118,6 +118,18 @@ const names = (value, property) => {
   return entries.map((entry) => entry?.[property] ?? '').filter(Boolean).join(', ');
 };
 
+/** Plain shown text for a scalar or collection of person/lookup display objects. */
+export function shownText(value) {
+  const entries = Array.isArray(value) ? value : [value];
+  return entries
+    .map((entry) => {
+      if (entry && typeof entry === 'object') return entry.shown ?? entry.name ?? '';
+      return entry ?? '';
+    })
+    .filter((entry) => entry !== '')
+    .join(', ');
+}
+
 /** Formats one JSON value for a list cell in the viewer's locale and time zone. */
 export function formatValue(column, value, locale, timeZone) {
   if (value === null || value === undefined) return '';
@@ -128,12 +140,17 @@ export function formatValue(column, value, locale, timeZone) {
     case 'number':
       return new Intl.NumberFormat(locale, decimalOptions(kind.decimals)).format(value);
     case 'currency':
-      return new Intl.NumberFormat(locale, {
-        style: 'currency',
-        currency: kind.code,
-        currencyDisplay: 'code',
-        ...decimalOptions(kind.decimals),
-      }).format(value);
+      try {
+        return new Intl.NumberFormat(locale, {
+          style: 'currency',
+          currency: kind.code,
+          currencyDisplay: 'code',
+          ...decimalOptions(kind.decimals),
+        }).format(value);
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        return `${value} ${kind.code}`.trim();
+      }
     case 'date': {
       const date = kind.time ? new Date(value) : actualDate(String(value));
       if (!date || Number.isNaN(date.getTime())) return '';

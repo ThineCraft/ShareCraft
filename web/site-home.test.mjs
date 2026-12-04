@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { LIBRARY_ICON_KINDS, itemCountText, libraryCardModel, ownerColour, recentAcrossLibraries } from './site-home.js';
+import { LIBRARY_ICON_KINDS, itemCountText, libraryCardModel, listCardModel, ownerColour, recentAcrossLibraries } from './site-home.js';
 
 const id = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const doc = (n, at, extra = {}) => ({ id: id(n), kind: 'document', name: `File ${n}.docx`, editor: 'wordcraft', revised_at: at, ...extra });
@@ -98,6 +98,15 @@ test('itemCountText says how many items in words', () => {
   assert.equal(itemCountText(undefined), null);
   assert.equal(itemCountText(-1), null);
   assert.equal(itemCountText(2.5), null);
+});
+
+test('listCardModel makes unavailable lists non-links', () => {
+  const unavailable = listCardModel({ id: id(9), name: 'Orders', type: { name: 'Order' }, unavailable: true });
+  assert.equal(unavailable.href, null);
+  assert.equal(unavailable.status, 'Unavailable');
+  const available = listCardModel({ id: id(10), name: 'Stock', type: { name: 'Item' }, unavailable: false });
+  assert.equal(available.href, `/list.html?id=${id(10)}`);
+  assert.equal(available.status, 'Item');
 });
 
 test('an owner keeps the same avatar colour', () => {

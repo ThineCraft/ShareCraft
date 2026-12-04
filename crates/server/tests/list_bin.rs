@@ -291,7 +291,7 @@ async fn delete_restore_purge_round_trip() {
             .iter()
             .all(|event| event.3["item"] == item.to_string())
     );
-    assert_eq!(events.last().unwrap().3["title"], "PO 100");
+    assert!(events.last().unwrap().3.get("title").is_none());
 }
 
 #[tokio::test]

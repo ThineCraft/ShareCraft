@@ -16,6 +16,7 @@ import {
   siteChrome,
 } from './common.js';
 import { setupMenu } from './menu.js';
+import { addLocationLabel, currencyCodeProblem, movedFocusAction, typeSavedMessage } from './types-ui.js';
 import {
   addField,
   addGroup,
@@ -148,6 +149,7 @@ function levelLabel(level) {
 }
 
 function selectTab(name) {
+  showMessage($('status'), '');
   const columns = name === 'columns';
   $('columns-tab').setAttribute('aria-selected', String(columns));
   $('columns-tab').tabIndex = columns ? 0 : -1;
@@ -214,6 +216,7 @@ function kindLabel(kind) {
 }
 
 function openColumnDialog(column = null) {
+  showMessage($('status'), '');
   editingColumn = column;
   $('column-dialog-title').textContent = column ? `Edit ${column.name}` : 'New column';
   $('save-column').textContent = column ? 'Save column' : 'Add column';
@@ -354,6 +357,8 @@ async function saveColumn(event) {
   } catch (error) {
     return showMessage($('column-message'), error.message);
   }
+  const currencyProblem = kind?.kind === 'currency' ? currencyCodeProblem(kind.code) : '';
+  if (currencyProblem) return showMessage($('column-message'), currencyProblem);
   const result = editingColumn
     ? await api('PATCH', `/columns/${seg(editingColumn.id)}`, details)
     : await api('POST', `/columns${levelQuery()}`, { id: crypto.randomUUID(), ...details, kind });
@@ -393,6 +398,7 @@ function typeRow(record) {
 
 async function startType() {
   if (!(await confirmDiscardChanges())) return;
+  showMessage($('status'), '');
   editorRecord = null;
   editorParentTree = null;
   editorParentId = null;
@@ -454,6 +460,7 @@ async function changeParent() {
 
 async function openType(id, { discard = true } = {}) {
   if (discard && !(await confirmDiscardChanges())) return;
+  showMessage($('status'), '');
   showMessage($('type-message'), '');
   const result = await api('GET', `/types/${seg(id)}`);
   if (!result.ok) return showMessage($('error'), messageFor(result.error));
@@ -506,7 +513,7 @@ function groupFromResolved(group) {
 function drawTypeTree() {
   addMenuNumber = 0;
   const itemHead = h('div', { class: 'toolbar' }, h('strong', {}, 'Item'));
-  if (!editorLocked) itemHead.append(addMenu(null, 'Add to the item'));
+  if (!editorLocked) itemHead.append(addMenu(null, addLocationLabel('the item')));
   const children = renderChildren(editorState, false);
   $('type-tree').replaceChildren(itemHead, children ?? h('p', { class: 'meta' }, 'The item has no fields or groups yet.'));
 }
@@ -543,7 +550,7 @@ function fieldRow(field, index, count, parentId, siblingIds, siblingIndex) {
 function groupRow(group, index, count, parentId, siblingIds, siblingIndex) {
   const actions = h('span', { class: 'actions' });
   if (!editorLocked) {
-    actions.append(addMenu(group.id, `Add to ${group.name}`));
+    actions.append(addMenu(group.id, addLocationLabel(group.name)));
     if (!editorParentId) {
       const up = actionButton('Up', `Move ${group.name} up`, () => move(group.id, -1, 'up'), index === 0, 'plain small', group.id, 'up');
       const down = actionButton('Down', `Move ${group.name} down`, () => move(group.id, 1, 'down'), index === count - 1, 'plain small', group.id, 'down');
@@ -596,9 +603,10 @@ function remove(id, siblingIds, index, parentId) {
 }
 
 function focusTreeAction(id, action) {
-  const button = [...$('type-tree').querySelectorAll('button[data-node-id]')]
-    .find((entry) => entry.dataset.nodeId === id && entry.dataset.treeAction === action);
-  button?.focus();
+  const buttons = [...$('type-tree').querySelectorAll('button[data-node-id]')];
+  const button = buttons.find((entry) => entry.dataset.nodeId === id && entry.dataset.treeAction === action);
+  const wanted = movedFocusAction(action, button?.disabled === true);
+  buttons.find((entry) => entry.dataset.nodeId === id && entry.dataset.treeAction === wanted)?.focus();
 }
 
 function focusAdd(parentId) {
@@ -742,7 +750,6 @@ async function saveType(event) {
   event.preventDefault();
   showMessage($('type-message'), '');
   $('reload-type').hidden = true;
-  const wasEditing = Boolean(editorRecord);
   const name = $('type-name').value.trim();
   const description = $('type-description').value;
   const derived = Boolean(editorParentId);
@@ -771,7 +778,7 @@ async function saveType(event) {
   editorDirty = false;
   await loadTypes();
   await openType(id, { discard: false });
-  showMessage($('type-message'), wasEditing ? 'The content type was saved.' : 'The content type was added.');
+  showMessage($('status'), typeSavedMessage());
 }
 
 async function reloadType() {

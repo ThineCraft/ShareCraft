@@ -2376,6 +2376,12 @@ pub async fn create_list(
             by: author,
         },
     });
+    let committed_node = plan
+        .records
+        .iter()
+        .find(|record| record.id == id.0)
+        .ok_or_else(|| DbError::new("new list plan has no tree record"))
+        .and_then(node_from_created_record)?;
     let done = commit(state, Some(actor), plan).await?;
     erase_released(state, done).await;
     // The list is committed: its structure runs are serialised by the list's own advisory lock
@@ -2395,11 +2401,42 @@ pub async fn create_list(
             );
         }
     }
-    let node = state.db().node(id).await?.ok_or(AccessError::NotFound)?;
+    let node = match state.db().node(id).await {
+        Ok(Some(node)) => node,
+        Ok(None) => {
+            eprintln!(
+                "sharecraft-server: committed list {} was absent from its answer read",
+                id.0
+            );
+            committed_node
+        }
+        Err(error) => {
+            eprintln!(
+                "sharecraft-server: committed list {} answer read failed: {error}",
+                id.0
+            );
+            committed_node
+        }
+    };
     Ok(Applied {
         node,
         deleted: Vec::new(),
         renamed: None,
+    })
+}
+
+fn node_from_created_record(record: &TreeRecord) -> Result<Node, DbError> {
+    let row = to_row(record).map_err(DbError::new)?;
+    Ok(Node {
+        id: row.id,
+        kind: row.kind,
+        parent: row.parent,
+        site: row.site,
+        name: row.name,
+        unique_scope: row.kind == NodeKind::Site,
+        deleted: row.deleted_at.is_some(),
+        created_by: row.created_by,
+        created_at: row.created_at,
     })
 }
 
@@ -4249,5 +4286,41 @@ mod tests {
         for name in ["x_y.docx", "a_b_c", "notes_", "Untitled.xlsx"] {
             assert!(validate_node_name(name).is_ok(), "{name}");
         }
+    }
+
+    #[test]
+    fn committed_list_answer_is_built_from_its_record() -> Result<(), records::DbError> {
+        let id = NodeId(Uuid::new_v4());
+        let site = NodeId(Uuid::new_v4());
+        let actor = UserId(Uuid::new_v4());
+        let record = TreeRecord {
+            schema: TREE_SCHEMA,
+            id: id.0,
+            kind: "list".into(),
+            parent: Some(site.0),
+            site: site.0,
+            name: "Orders".into(),
+            created: Stamp {
+                at: "2026-12-04T12:00:00Z".into(),
+                by: Author {
+                    id: actor.0.to_string(),
+                    name: "Ann".into(),
+                },
+            },
+            deleted: None,
+            deleted_with: None,
+            bin_stage: None,
+            purged: None,
+        };
+
+        let node = node_from_created_record(&record)?;
+
+        assert_eq!(node.id, id);
+        assert_eq!(node.parent, Some(site));
+        assert_eq!(node.site, site);
+        assert_eq!(node.name, "Orders");
+        assert_eq!(node.created_by, Some(actor));
+        assert!(!node.deleted);
+        Ok(())
     }
 }

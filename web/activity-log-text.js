@@ -111,7 +111,7 @@ export function eventSentence(event) {
     case 'list.item.restored':
       return `${actor} restored ${itemTitle(detail)} of ${node || 'a list'} from the recycle bin`;
     case 'list.item.purged':
-      return `${actor} deleted ${itemTitle(detail)} of ${node || 'a list'} for good`;
+      return `${actor} deleted an item of ${node || 'a list'} for good`;
     case 'upload.completed':
       return `${actor} uploaded ${node || 'a file'}`;
     case 'content.released':

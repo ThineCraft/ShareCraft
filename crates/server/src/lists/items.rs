@@ -337,9 +337,10 @@ pub async fn item(
         .item_version(list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
-    let item = read_current_item(state, list, item)
+    let item = read_git_item_at(state, list, item, &version)
         .await?
         .ok_or(AccessError::NotFound)?;
+    let item = upgrade_for_display(state, list, item).await?;
     Ok((item, version))
 }
 
@@ -785,13 +786,7 @@ async fn commit_bin(
     expected_deleted_at: Option<OffsetDateTime>,
     at: OffsetDateTime,
 ) -> Result<SavedItem, ListError> {
-    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    let purge_title = if action == ListBinAction::Purge {
-        let resolved = schema::resolved(state, list_row.content_type).await?;
-        Some(item_title(&previous, title_column(&resolved).as_deref()))
-    } else {
-        None
-    };
+    state.db().list(list).await?.ok_or(AccessError::NotFound)?;
     let author = actor.map_or_else(tree::server_author, tree::author_of);
     let restore_needs = if previous.bin_stage.unwrap_or(1) == 2 {
         Perms::MANAGE_SITE
@@ -831,19 +826,13 @@ async fn commit_bin(
         Ok(revision) => revision,
         Err(error) => return Err(error),
     };
-    let event = event_kind.map(|kind| {
-        let mut detail = json!({ "list": list, "item": item, "items": 1 });
-        if let (Some(title), Some(detail)) = (&purge_title, detail.as_object_mut()) {
-            detail.insert("title".into(), Value::String(title.clone()));
-        }
-        NewEvent {
-            kind,
-            actor: actor.map(|actor| actor.id),
-            subject: None,
-            document: None,
-            node: Some(NodeId(list)),
-            detail,
-        }
+    let event = event_kind.map(|kind| NewEvent {
+        kind,
+        actor: actor.map(|actor| actor.id),
+        subject: None,
+        document: None,
+        node: Some(NodeId(list)),
+        detail: json!({ "list": list, "item": item, "items": 1 }),
     });
     match state
         .db()

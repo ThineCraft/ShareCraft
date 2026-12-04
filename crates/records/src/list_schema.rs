@@ -270,6 +270,31 @@ impl Db {
         for content_type in types {
             upsert_type_on(&mut transaction, content_type).await?;
         }
+        let changed_types = types.iter().map(|record| record.id).collect::<Vec<_>>();
+        let changed_columns = columns.iter().map(|record| record.id).collect::<Vec<_>>();
+        sqlx::query(
+            "with recursive affected_types(id) as ( \
+                 select unnest($1::uuid[]) union \
+                 select child.id from content_types child \
+                 join affected_types parent on child.parent = parent.id \
+             ), affected_lists(id) as ( \
+                 select lists.id from lists \
+                 join affected_types on affected_types.id = lists.content_type \
+                 union \
+                 select map.list_id from list_column_map map \
+                 where map.column_id = any($2::uuid[]) \
+             ) \
+             update lists set structure_pending = true, \
+                 structure_generation = structure_generation + 1 \
+             from affected_lists \
+             where lists.id = affected_lists.id and not exists ( \
+                 select 1 from nodes where nodes.id = lists.id and nodes.purged_at is not null \
+             )",
+        )
+        .bind(&changed_types)
+        .bind(&changed_columns)
+        .execute(&mut *transaction)
+        .await?;
         record(&mut transaction, event).await?;
         sqlx::query(
             "insert into schema_sync (only_row, synced_tip) values (true, $1) \
@@ -811,6 +836,85 @@ mod tests {
                 .await
                 .expect("count events");
         assert_eq!(events, 0);
+    }
+
+    #[tokio::test]
+    async fn schema_mirror_marks_every_affected_list_pending_in_the_same_transaction() {
+        let test = TestDb::create().await;
+        let actor = UserId(Uuid::new_v4());
+        sqlx::query(
+            "insert into users (id, email, name, password_hash, is_admin) \
+             values ($1, 'admin@example.test', 'Admin', 'unused', true)",
+        )
+        .bind(actor.0)
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert administrator");
+        let site = Uuid::new_v4();
+        insert_site(&test, site, "Team").await;
+        let column = column(Uuid::new_v4(), Level::Org, "Supplier");
+        let mut record = content_type(Uuid::new_v4(), column.id);
+        test.db.upsert_column(&column).await.expect("upsert column");
+        test.db.upsert_type(&record).await.expect("upsert type");
+        let lists = [Uuid::new_v4(), Uuid::new_v4()];
+        for (number, list) in lists.into_iter().enumerate() {
+            insert_list_node(&test, list, site, &format!("List {number}")).await;
+            test.db
+                .insert_list(&ListRecord {
+                    schema: 1,
+                    id: list,
+                    site,
+                    content_type: record.id,
+                    database: "main".into(),
+                    description: String::new(),
+                    created: stamp(),
+                })
+                .await
+                .expect("insert list");
+        }
+        sqlx::query(
+            "update lists set structure_pending = false, structure_generation = 7 \
+             where id = any($1)",
+        )
+        .bind(lists)
+        .execute(test.db.test_pool())
+        .await
+        .expect("settle lists");
+        record.version = 2;
+
+        test.db
+            .apply_schema_change(
+                &[],
+                std::slice::from_ref(&record),
+                actor,
+                &Level::Org,
+                NewEvent {
+                    kind: "content_type.changed",
+                    actor: Some(actor),
+                    subject: None,
+                    document: None,
+                    node: None,
+                    detail: serde_json::json!({ "id": record.id, "version": 2 }),
+                },
+                "changed-tip",
+            )
+            .await
+            .expect("mirror type change only");
+
+        let pending: Vec<(Uuid, bool, i64)> = sqlx::query_as(
+            "select id, structure_pending, structure_generation from lists \
+             where id = any($1) order by id",
+        )
+        .bind(lists)
+        .fetch_all(test.db.test_pool())
+        .await
+        .expect("read affected lists");
+        assert_eq!(pending.len(), 2);
+        assert!(
+            pending
+                .iter()
+                .all(|(_, pending, generation)| *pending && *generation == 8)
+        );
     }
 
     #[tokio::test]

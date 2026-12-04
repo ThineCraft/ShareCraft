@@ -30,7 +30,7 @@ import { setupMenu } from './menu.js';
 import { showToast } from './toast.js';
 import { buildUndo, performUndo } from './undo.js';
 import { relativeTime } from './files.js';
-import { libraryCardModel, libraryIcon, ownerChip, recentAcrossLibraries, recentIcon } from './site-home.js';
+import { libraryCardModel, libraryIcon, listCardModel, ownerChip, recentAcrossLibraries, recentIcon } from './site-home.js';
 import { checklistModel, newlyDone, readWelcome, showChecklist, unsetParts, unsetText, writeWelcome } from './new-site.js';
 import { sparks } from './quests.js';
 import { motionNow } from './flee.js';
@@ -697,15 +697,19 @@ function newListCard() {
 }
 
 function listCard(list) {
+  const model = listCardModel(list);
+  const heading = model.href
+    ? h('a', { class: 'card-link', href: model.href }, model.name)
+    : h('span', {}, model.name);
   return h(
     'li',
-    { class: 'library-card' },
+    { class: `library-card${model.unavailable ? ' unavailable' : ''}` },
     h('span', { class: 'lib-pic list-pic', 'aria-hidden': 'true' }, '≡'),
     h(
       'div',
       { class: 'lib-body' },
-      h('h3', {}, h('a', { class: 'card-link', href: pageFor('list', list.id) }, list.name)),
-      h('p', { class: 'lib-facts' }, list.type?.name ?? 'List'),
+      h('h3', {}, heading),
+      h('p', { class: 'lib-facts' }, model.status),
     ),
   );
 }

@@ -55,6 +55,8 @@ use crate::room::AccessChange;
 
 /// Largest request body accepted.
 const MAX_BODY: usize = 16 * 1024;
+/// Largest reusable-column or content-type request body.
+const MAX_SCHEMA_BODY: usize = 256 * 1024;
 
 /// The `message` of `409 source_read_only`.
 const SOURCE_READ_ONLY: &str =
@@ -119,10 +121,10 @@ const READ_WRITE_ADMIN_ONLY: &str =
     "Only an administrator may let people change the files in a bucket.";
 
 /// The `/api` routes, to be nested under `/api`. Unknown paths answer `404 {"error":"not_found"}`
-/// and pass the same guard as the others. File content is the only thing allowed a body larger
-/// than [`MAX_BODY`]: it is streamed into the content store, up to the largest file allowed
-/// (`max_file_bytes`), which the content routes check themselves, or into an upload's part file,
-/// up to the size the upload declared.
+/// and pass the same guard as the others. Schema routes accept up to [`MAX_SCHEMA_BODY`], item
+/// routes accept up to [`crate::lists::items::MAX_ITEM_BODY`], and file content is streamed into
+/// the content store up to the largest file allowed (`max_file_bytes`) or into an upload's part
+/// file up to the size the upload declared. Other JSON routes use [`MAX_BODY`].
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/session", post(session::sign_in).delete(session::sign_out))
@@ -131,16 +133,25 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/sites", get(sites::list).post(sites::create))
         .route(
             "/columns",
-            get(list_schema::columns).post(list_schema::create_column),
+            get(list_schema::columns)
+                .post(list_schema::create_column)
+                .layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
         )
-        .route("/columns/{id}", patch(list_schema::change_column))
+        .route(
+            "/columns/{id}",
+            patch(list_schema::change_column).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
         .route(
             "/types",
-            get(list_schema::types).post(list_schema::create_type),
+            get(list_schema::types)
+                .post(list_schema::create_type)
+                .layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
         )
         .route(
             "/types/{id}",
-            get(list_schema::show_type).put(list_schema::change_type),
+            get(list_schema::show_type)
+                .put(list_schema::change_type)
+                .layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
         )
         .route(
             "/sites/{id}",
@@ -1764,8 +1775,8 @@ fn source_unavailable_message(reason: &str, kind: SourceKind) -> &'static str {
     }
 }
 
-/// A JSON request body, refused with an [`ApiError`] when it is not `application/json`, is
-/// larger than 16 KiB or does not parse.
+/// A JSON request body, refused with an [`ApiError`] when it is not `application/json`, exceeds
+/// its route's configured limit or does not parse.
 pub(crate) struct JsonBody<T>(pub T);
 
 impl<T, S> FromRequest<S> for JsonBody<T>

@@ -18,6 +18,7 @@ test('eventSentence: list items in and out of the recycle bin', () => {
   assert.equal(eventSentence({ kind: 'list.item.deleted', actor: ann, node: list, detail: { title: 'PO-1042' } }), 'Ann put “PO-1042” of “Purchase orders” in the recycle bin');
   assert.equal(eventSentence({ kind: 'list.item.restored', actor: ann, node: list, detail: { title: 'PO-1042' } }), 'Ann restored “PO-1042” of “Purchase orders” from the recycle bin');
   assert.equal(eventSentence({ kind: 'list.item.purged', actor: null, node: list, detail: {} }), 'ShareCraft deleted an item of “Purchase orders” for good');
+  assert.equal(eventSentence({ kind: 'list.item.purged', actor: null, node: list, detail: { title: 'Secret' } }), 'ShareCraft deleted an item of “Purchase orders” for good');
 });
 
 test('eventSentence: people, sign-ins, settings and a fallback', () => {

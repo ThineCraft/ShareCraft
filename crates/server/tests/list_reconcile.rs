@@ -10,9 +10,9 @@
 mod common;
 
 use common::{Site, StoppableServer, TIMEOUT, TestUser};
-use records::test_support::TestDb;
+use records::{NewEvent, test_support::TestDb};
 use reqwest::{Method, StatusCode};
-use revisions::{Author, ItemRecord, ListChange, Stamp, TypeRef};
+use revisions::{Author, FieldUse, ItemRecord, ListChange, SchemaChange, Stamp, TypeRef};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -1045,5 +1045,189 @@ async fn removed_column_value_stays_in_git_but_not_in_repaired_row() {
     assert_eq!(
         store.read_item(w.list, id).unwrap().unwrap().values[&removed.to_string()],
         "Git only"
+    );
+}
+
+#[tokio::test]
+async fn field_added_back_is_refilled_from_git() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    w.add("Kept in Git").await;
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({ "version": 1, "fields": [], "groups": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({ "version": 2, "fields": [field(w.title, false)], "groups": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let page = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (status, page) = w.page(w.list).await;
+            if status == StatusCode::OK
+                && page["items"][0]["values"][w.title.to_string()] == "Kept in Git"
+            {
+                break page;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the added column is repaired from Git");
+    assert_eq!(
+        page["items"][0]["values"][w.title.to_string()],
+        "Kept in Git"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_type_application_is_completed_after_restart() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    let second =
+        World::create_list(&w.server, &w.root, w.site, w.content_type, "Other records").await;
+    let extra = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": extra, "name": "Extra", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut changed =
+        w.db.db
+            .types(Some(w.site))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.record.id == w.content_type)
+            .unwrap()
+            .record;
+    changed.version = 2;
+    changed.fields.push(FieldUse {
+        column: extra,
+        required: false,
+        hidden: false,
+        default: None,
+        read_only: false,
+        indexed: false,
+        unique: false,
+    });
+    changed.changed = Some(Stamp {
+        at: "2026-12-04T12:00:00Z".into(),
+        by: Author {
+            id: w.root.id.0.to_string(),
+            name: "Root".into(),
+        },
+    });
+    let store = revisions::RevisionStore::open(&server::library_path(w.data_dir.path())).unwrap();
+    let expected_tip = store.schema_tip().unwrap();
+    let revision = store
+        .write_schema(&SchemaChange {
+            author: &changed.changed.as_ref().unwrap().by,
+            message: "Change content type Record",
+            expected_tip: expected_tip.as_ref(),
+            columns: &[],
+            types: std::slice::from_ref(&changed),
+            removed_columns: &[],
+            removed_types: &[],
+        })
+        .unwrap();
+    drop(store);
+    w.db.db
+        .apply_schema_change(
+            &[],
+            std::slice::from_ref(&changed),
+            w.root.id,
+            &changed.level,
+            NewEvent {
+                kind: "content_type.changed",
+                actor: Some(w.root.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": changed.id, "version": changed.version }),
+            },
+            &revision.to_string(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        server::lists::tables::apply_structure(w.server.state().await, w.list)
+            .await
+            .unwrap()
+    );
+    let pending: bool = sqlx::query_scalar("select structure_pending from lists where id = $1")
+        .bind(second)
+        .fetch_one(w.db.db.test_pool())
+        .await
+        .unwrap();
+    assert!(pending);
+    w.server.stop();
+    w.start_and_wait().await;
+
+    for list in [w.list, second] {
+        let (status, saved) = call(
+            &w.server,
+            &w.root,
+            Method::POST,
+            &format!("/api/lists/{list}/items"),
+            Some(json!({
+                "values": {
+                    (w.title.to_string()): "After restart",
+                    (extra.to_string()): "New field"
+                },
+                "groups": {}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        assert_eq!(saved["item"]["values"][extra.to_string()], "New field");
+    }
+}
+
+#[tokio::test]
+async fn relaxing_unique_drops_the_generated_index() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::with_unique_title(true).await;
+    w.add("Duplicate").await;
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title, false)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [], "groups": []
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let duplicate = w.add("Duplicate").await;
+    assert_eq!(
+        duplicate["item"]["values"][w.title.to_string()],
+        "Duplicate"
     );
 }

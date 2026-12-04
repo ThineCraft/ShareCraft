@@ -133,6 +133,33 @@ fn base_type(id: Uuid, name: &str, fields: Vec<Value>, groups: Vec<Value>) -> Va
     })
 }
 
+#[tokio::test]
+async fn type_route_accepts_two_hundred_fields() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let mut fields = Vec::new();
+    for number in 0..200 {
+        let id = Uuid::new_v4();
+        new_column(
+            &server,
+            &root,
+            None,
+            id,
+            &format!("Field {number}"),
+            text_kind(),
+        )
+        .await;
+        fields.push(field(id));
+    }
+    let body = base_type(Uuid::new_v4(), "Wide type", fields, Vec::new());
+    assert!(serde_json::to_vec(&body).unwrap().len() > 16 * 1024);
+
+    let (status, answer) = call(&server, &root, Method::POST, "/api/types", Some(body)).await;
+
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(answer["fields"].as_array().unwrap().len(), 200);
+}
+
 async fn events(server: &Site, kind: &str) -> Vec<Value> {
     sqlx::query_scalar("select detail from events where kind = $1 order by id")
         .bind(kind)

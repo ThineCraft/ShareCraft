@@ -529,6 +529,21 @@ pub enum StructureStep {
         /// [`StructureStep::concurrent`].
         concurrently: bool,
     },
+    /// Drop a generated field index whose use no longer requests it.
+    DropIndex {
+        /// The list item-table number.
+        table_no: i32,
+        /// The containing repeating group's physical number, if any.
+        group_no: Option<i32>,
+        /// The logical column whose mapping is updated.
+        column: Uuid,
+        /// The generated field-column number.
+        column_no: i32,
+        /// Whether the generated index being dropped is unique.
+        unique: bool,
+        /// Whether to drop it concurrently for an existing table.
+        concurrently: bool,
+    },
     /// Add one of a repeating group table's fixed relationship indexes.
     CreateGroupIndex {
         /// The list item-table number.
@@ -654,6 +669,17 @@ impl StructureStep {
                     column_name(*column_no)
                 ))
             }
+            Self::DropIndex {
+                table_no,
+                column_no,
+                unique,
+                concurrently,
+                ..
+            } => Some(format!(
+                "drop index {}if exists lt_{table_no}_c_{column_no}_{}",
+                if *concurrently { "concurrently " } else { "" },
+                if *unique { "ux" } else { "ix" }
+            )),
             Self::CreateGroupIndex {
                 table_no,
                 group_no,
@@ -706,6 +732,9 @@ impl StructureStep {
             Self::CreateIndex {
                 concurrently: true,
                 ..
+            } | Self::DropIndex {
+                concurrently: true,
+                ..
             } | Self::CreateGroupIndex {
                 concurrently: true,
                 ..
@@ -718,13 +747,22 @@ impl StructureStep {
     pub fn index(&self) -> bool {
         matches!(
             self,
-            Self::CreateIndex { .. } | Self::CreateGroupIndex { .. }
+            Self::CreateIndex { .. } | Self::DropIndex { .. } | Self::CreateGroupIndex { .. }
         )
     }
 
     fn index_name(&self) -> Option<String> {
         match self {
             Self::CreateIndex {
+                table_no,
+                column_no,
+                unique,
+                ..
+            } => Some(format!(
+                "lt_{table_no}_c_{column_no}_{}",
+                if *unique { "ux" } else { "ix" }
+            )),
+            Self::DropIndex {
                 table_no,
                 column_no,
                 unique,
@@ -767,6 +805,7 @@ impl StructureStep {
             Self::DropGroup { map, .. } if map.repeating => (0, 0, 0, 1),
             Self::RecordGroup { .. }
             | Self::CreateIndex { .. }
+            | Self::DropIndex { .. }
             | Self::CreateGroupIndex { .. }
             | Self::DropGroup { .. } => (0, 0, 0, 0),
         }
@@ -778,6 +817,26 @@ fn physical_table(table_no: i32, group_no: Option<i32>) -> String {
         || item_table(table_no),
         |group| group_table(table_no, group),
     )
+}
+
+fn item_table_index_sql(table_no: i32) -> [String; 2] {
+    let table = item_table(table_no);
+    [
+        format!("create index lt_{table_no}_deleted_at_ix on {table} (deleted_at)"),
+        format!(
+            "create index lt_{table_no}_modified_ix on {table} \
+             (modified_at desc, id desc) where deleted_at is null"
+        ),
+    ]
+}
+
+fn needs_full_repair(steps: &[StructureStep]) -> bool {
+    !steps
+        .iter()
+        .any(|step| matches!(step, StructureStep::CreateItemTable { .. }))
+        && steps
+            .iter()
+            .any(|step| matches!(step, StructureStep::AddColumn { .. }))
 }
 
 /// The result of applying a sequence of structure steps.
@@ -917,6 +976,16 @@ impl Db {
             let table = item_table(table_no);
             if !safe_table(&table) {
                 return Err(DbError::new("unsafe generated item table identifier"));
+            }
+            let present: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+                .bind(&table)
+                .fetch_one(self.pool())
+                .await?;
+            if !present {
+                eprintln!(
+                    "sharecraft-records: list {list} bin rows skipped because table {table} is missing"
+                );
+                continue;
             }
             let rows: Vec<(Uuid, String, OffsetDateTime, i16)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -1957,6 +2026,12 @@ impl Db {
         generation: i64,
         steps: &[StructureStep],
     ) -> Result<Applied, DbError> {
+        if needs_full_repair(steps) {
+            sqlx::query("update lists set synced_tip = null, unavailable = true where id = $1")
+                .bind(list)
+                .execute(self.pool())
+                .await?;
+        }
         sqlx::query("update lists set structure_pending = true where id = $1")
             .bind(list)
             .execute(self.pool())
@@ -2056,6 +2131,13 @@ impl Db {
                 .execute(&mut *transaction)
                 .await?;
         }
+        if let StructureStep::CreateItemTable { table_no } = step {
+            for sql in item_table_index_sql(*table_no) {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
         apply_map(&mut transaction, list, step).await?;
         transaction.commit().await
     }
@@ -2134,6 +2216,7 @@ async fn apply_map(
         }
         StructureStep::CreateItemTable { .. }
         | StructureStep::CreateIndex { .. }
+        | StructureStep::DropIndex { .. }
         | StructureStep::CreateGroupIndex { .. } => {}
     }
     Ok(())
@@ -2369,7 +2452,10 @@ mod tests {
         Applied, ColumnMap, GroupMap, ListMap, StructureStep, group_table, item_table, pg_type,
     };
 
-    use super::{classified_refusal, numeric_json_overlay, page_item, safe_column, safe_table};
+    use super::{
+        classified_refusal, item_table_index_sql, needs_full_repair, numeric_json_overlay,
+        page_item, safe_column, safe_table,
+    };
 
     async fn list(test: &TestDb) -> (Uuid, i32) {
         let site = Uuid::new_v4();
@@ -2488,6 +2574,35 @@ mod tests {
         assert_eq!(
             fresh_index_ddl,
             "create index lt_17_g_3_parent_ix on lt_17_g_3 (parent_entry_id)"
+        );
+    }
+
+    #[test]
+    fn existing_table_additions_force_a_full_repair() {
+        let added = StructureStep::add_column(17, None, column(Uuid::new_v4(), 2, "text"), false);
+        assert!(needs_full_repair(std::slice::from_ref(&added)));
+        assert!(!needs_full_repair(&[
+            StructureStep::create_item_table(17),
+            added,
+        ]));
+        assert!(!needs_full_repair(&[StructureStep::CreateIndex {
+            table_no: 17,
+            group_no: None,
+            column: Uuid::new_v4(),
+            column_no: 2,
+            unique: false,
+            concurrently: true,
+        }]));
+    }
+
+    #[test]
+    fn item_tables_get_bin_and_newest_first_indexes() {
+        assert_eq!(
+            item_table_index_sql(17),
+            [
+                "create index lt_17_deleted_at_ix on lt_17 (deleted_at)".to_owned(),
+                "create index lt_17_modified_ix on lt_17 (modified_at desc, id desc) where deleted_at is null".to_owned(),
+            ]
         );
     }
 
@@ -2644,6 +2759,66 @@ mod tests {
                 .expect("finished map")
                 .structure_pending
         );
+    }
+
+    #[tokio::test]
+    async fn due_list_items_skips_a_list_whose_table_is_missing() {
+        let test = TestDb::create().await;
+        let (present, present_table) = list(&test).await;
+        let (_missing, _) = list(&test).await;
+        let create = StructureStep::create_item_table(present_table)
+            .sql()
+            .expect("item table DDL");
+        sqlx::query(sqlx::AssertSqlSafe(create))
+            .execute(test.db.test_pool())
+            .await
+            .expect("create one item table");
+        let item = Uuid::new_v4();
+        let table = item_table(present_table);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into {table} \
+             (id, version, type_version, created_at, created_by, modified_at, modified_by, deleted_at) \
+             values ($1, 'v1', 1, now(), $2, now(), $2, now() - interval '100 days')"
+        )))
+        .bind(item)
+        .bind(Uuid::new_v4())
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert due item");
+
+        let due = test
+            .db
+            .due_list_items(time::OffsetDateTime::now_utc())
+            .await
+            .expect("missing table is isolated");
+
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].list, present);
+        assert_eq!(due[0].item, item);
+    }
+
+    #[tokio::test]
+    async fn create_item_table_step_creates_query_indexes() {
+        let test = TestDb::create().await;
+        let (list, table_no) = list(&test).await;
+
+        assert_eq!(
+            test.db
+                .apply_steps(list, 0, &[StructureStep::create_item_table(table_no)])
+                .await
+                .expect("apply item table"),
+            Applied::Done
+        );
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "select indexname from pg_indexes where schemaname = current_schema() \
+             and tablename = $1 order by indexname",
+        )
+        .bind(item_table(table_no))
+        .fetch_all(test.db.test_pool())
+        .await
+        .expect("read item indexes");
+        assert!(indexes.contains(&format!("lt_{table_no}_deleted_at_ix")));
+        assert!(indexes.contains(&format!("lt_{table_no}_modified_ix")));
     }
 
     /// Two schemas in one database number their lists from 1 independently; holding one

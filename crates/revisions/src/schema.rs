@@ -362,9 +362,15 @@ impl ColumnRecord {
             } if *max_length == 0 || *max_length > if *multiline { 65_536 } else { 4_000 } => {
                 Some(format!("invalid text maximum {max_length}"))
             }
-            ColumnKind::Currency { code, decimals } if code.is_empty() || *decimals > 4 => Some(
-                format!("invalid currency settings {code:?}, {decimals} decimals"),
-            ),
+            ColumnKind::Currency { code, decimals }
+                if code.len() != 3
+                    || !code.bytes().all(|byte| byte.is_ascii_uppercase())
+                    || *decimals > 4 =>
+            {
+                Some(format!(
+                    "invalid currency settings {code:?}, {decimals} decimals"
+                ))
+            }
             ColumnKind::Choice { choices, .. } if choices.len() > 200 => {
                 Some("more than 200 choices".into())
             }
@@ -1140,6 +1146,27 @@ mod tests {
             currency.validate(),
             Err("invalid currency settings \"USD\", 5 decimals".into())
         );
+    }
+
+    #[test]
+    fn currency_code_is_exactly_three_ascii_capitals() {
+        for code in ["US", "usd", "US1", "EURO", "\u{20ac}EU"] {
+            let mut currency = column(Uuid::new_v4(), "Currency");
+            currency.kind = ColumnKind::Currency {
+                code: code.into(),
+                decimals: 2,
+            };
+            assert_eq!(
+                currency.validate(),
+                Err(format!("invalid currency settings {code:?}, 2 decimals"))
+            );
+        }
+        let mut currency = column(Uuid::new_v4(), "Currency");
+        currency.kind = ColumnKind::Currency {
+            code: "USD".into(),
+            decimals: 2,
+        };
+        assert_eq!(currency.validate(), Ok(()));
     }
 
     #[test]

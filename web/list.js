@@ -16,7 +16,8 @@ import {
   siteChrome,
 } from './common.js';
 import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
-import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
+import { conflictReloadOptions, hydrateResolved, visibleRootFields } from './list-page-model.js';
+import { dateTimeInput, dateTimeValue, formatValue, parseInput, shownText } from './list-values.js';
 
 const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = 50;
@@ -58,8 +59,8 @@ async function boot() {
   const columnAnswer = await api('GET', `/columns?site=${seg(listInfo.site)}`);
   if (!columnAnswer.ok) return fail(messageFor(columnAnswer.error));
   columns = new Map(columnAnswer.data.map((column) => [column.id, column]));
-  resolved = hydrateResolved(listInfo.resolved);
-  visibleFields = resolved.root.fields.filter((field) => !field.uses.hidden && field.column);
+  resolved = hydrateResolved(listInfo.resolved, columns);
+  visibleFields = visibleRootFields(resolved);
   $('title').textContent = listInfo.name;
   $('type-name').textContent = `${listInfo.type.name} · newest first`;
   document.title = `${listInfo.name} — ShareCraft`;
@@ -90,18 +91,6 @@ function wirePage() {
 function fail(text) {
   showMessage($('error'), text);
   throw new Error(text);
-}
-
-function hydrateResolved(source) {
-  return { ...source, root: hydrateGroup(source.root) };
-}
-
-function hydrateGroup(group) {
-  return {
-    ...group,
-    fields: (group.fields ?? []).map((field) => ({ ...field, column: columns.get(field.column) ?? null })),
-    groups: (group.groups ?? []).map(hydrateGroup),
-  };
 }
 
 async function loadItems({ focus = null } = {}) {
@@ -540,7 +529,7 @@ async function lookupOptions(kind, query) {
     const result = await api('GET', `/lists/${seg(kind.list)}/items?offset=0&limit=200`);
     const options = result.ok ? result.data.items.map((row) => {
       const item = itemRecord(row);
-      return { id: item.id, list: kind.list, shown: String(item.values?.[kind.shown] ?? '') };
+      return { id: item.id, list: kind.list, shown: shownText(item.values?.[kind.shown]) };
     }) : [];
     lookupCache.set(kind.list, options);
   }
@@ -644,7 +633,7 @@ function savedByName(data) {
 async function reloadItem() {
   if (!editorItemId) return;
   editorDirty = false;
-  await openItem(editorItemId, returnFocus, { discard: false });
+  await openItem(editorItemId, returnFocus, conflictReloadOptions());
 }
 
 async function deleteItem() {

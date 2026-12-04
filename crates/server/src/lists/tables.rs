@@ -251,23 +251,38 @@ fn group_number(group: Option<Uuid>, groups: &HashMap<Uuid, GroupMap>) -> Option
         .and_then(|map| map.group_no)
 }
 
-fn index_step(
+fn index_steps(
     table_no: i32,
     group_no: Option<i32>,
     map: &ColumnMap,
     field: &ResolvedField,
     concurrently: bool,
-) -> Option<StructureStep> {
-    let unique = field.uses.unique;
-    let wanted = unique || field.uses.indexed;
-    (wanted && (!map.indexed || unique && !map.unique)).then_some(StructureStep::CreateIndex {
-        table_no,
-        group_no,
-        column: map.column,
-        column_no: map.column_no,
-        unique,
-        concurrently,
-    })
+) -> Vec<StructureStep> {
+    let wanted = field.uses.unique || field.uses.indexed;
+    let wanted_unique = field.uses.unique;
+    let changed = map.indexed && (!wanted || map.unique != wanted_unique);
+    let mut steps = Vec::with_capacity(2);
+    if changed {
+        steps.push(StructureStep::DropIndex {
+            table_no,
+            group_no,
+            column: map.column,
+            column_no: map.column_no,
+            unique: map.unique,
+            concurrently,
+        });
+    }
+    if wanted && (!map.indexed || map.unique != wanted_unique) {
+        steps.push(StructureStep::CreateIndex {
+            table_no,
+            group_no,
+            column: map.column,
+            column_no: map.column_no,
+            unique: wanted_unique,
+            concurrently,
+        });
+    }
+    steps
 }
 
 /// Plans the generated DDL and mapping changes needed to match a resolved content type.
@@ -353,19 +368,23 @@ pub fn plan_structure(
                 shown,
             ));
             let concurrently = groups.concurrently(map, group_no);
-            if let Some(index) =
-                index_step(map.table_no, group_no, &column, wanted.field, concurrently)
-            {
-                indexes.push(index);
-            }
+            indexes.extend(index_steps(
+                map.table_no,
+                group_no,
+                &column,
+                wanted.field,
+                concurrently,
+            ));
         } else if let Some(existing) = existing {
             let group_no = group_number(wanted.group, &groups.maps);
             let concurrently = groups.concurrently(map, group_no);
-            if let Some(index) =
-                index_step(map.table_no, group_no, existing, wanted.field, concurrently)
-            {
-                indexes.push(index);
-            }
+            indexes.extend(index_steps(
+                map.table_no,
+                group_no,
+                existing,
+                wanted.field,
+                concurrently,
+            ));
         }
     }
 
@@ -488,6 +507,12 @@ fn map_after_steps(mut map: ListMap, steps: &[StructureStep]) -> ListMap {
                     mapped.unique = *unique;
                 }
             }
+            StructureStep::DropIndex { column, .. } => {
+                if let Some(mapped) = map.columns.get_mut(column) {
+                    mapped.indexed = false;
+                    mapped.unique = false;
+                }
+            }
             StructureStep::CreateGroupIndex {
                 group_no, parent, ..
             } => {
@@ -603,15 +628,34 @@ pub async fn apply_to_lists(state: &AppState, type_id: Uuid) -> Result<(), ListE
     let lists = state.db().lists_affected_by_type(type_id).await?;
     let mut first_error = None;
     for list in lists {
-        if let Err(error) = apply_structure(state, list).await {
-            eprintln!("sharecraft-server: list {list} structure could not be applied: {error}");
-            if let Err(mark_error) = state.db().mark_list_structure_pending(list).await {
-                eprintln!(
-                    "sharecraft-server: list {list} could not be marked pending: {mark_error}"
-                );
+        match apply_structure(state, list).await {
+            Ok(_) => {
+                if state
+                    .db()
+                    .list(list)
+                    .await?
+                    .is_some_and(|row| row.unavailable)
+                {
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = super::reconcile::repair_list(&state, list).await {
+                            eprintln!(
+                                "sharecraft-server: list {list} repair after structure change failed: {error}"
+                            );
+                        }
+                    });
+                }
             }
-            if first_error.is_none() {
-                first_error = Some(error);
+            Err(error) => {
+                eprintln!("sharecraft-server: list {list} structure could not be applied: {error}");
+                if let Err(mark_error) = state.db().mark_list_structure_pending(list).await {
+                    eprintln!(
+                        "sharecraft-server: list {list} could not be marked pending: {mark_error}"
+                    );
+                }
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
         }
     }
@@ -966,6 +1010,64 @@ mod tests {
             StructureStep::AddColumn { map, .. }
                 if map.column == id(11) && map.column_no == 2
         ));
+    }
+
+    #[test]
+    fn plan_drops_generated_indexes_when_the_use_relaxes() {
+        let mut map = empty_map();
+        map.item_exists = true;
+        map.next_column = 3;
+        map.columns.insert(
+            id(10),
+            ColumnMap {
+                column: id(10),
+                group: None,
+                column_no: 1,
+                pg_type: "text".into(),
+                indexed: true,
+                unique: true,
+            },
+        );
+        map.columns.insert(
+            id(11),
+            ColumnMap {
+                column: id(11),
+                group: None,
+                column_no: 2,
+                pg_type: "text".into(),
+                indexed: true,
+                unique: false,
+            },
+        );
+
+        let steps = plan_structure(&resolved(vec![text(10), text(11)], Vec::new()), &map)
+            .expect("valid plan");
+
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            StructureStep::DropIndex {
+                table_no: 17,
+                column_no: 1,
+                unique: true,
+                concurrently: true,
+                ..
+            }
+        )));
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            StructureStep::DropIndex {
+                table_no: 17,
+                column_no: 2,
+                unique: false,
+                concurrently: true,
+                ..
+            }
+        )));
+        assert!(
+            steps
+                .iter()
+                .all(|step| !matches!(step, StructureStep::CreateIndex { .. }))
+        );
     }
 
     #[test]

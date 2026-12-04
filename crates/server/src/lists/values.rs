@@ -40,7 +40,7 @@ impl CheckedItem {
     /// Supplies save metadata and converts logical values to generated PostgreSQL rows.
     ///
     /// # Errors
-    /// Returns `Unavailable` when a checked field has no physical mapping.
+    /// Returns `StructurePending` when a checked field has no physical mapping.
     #[allow(clippy::too_many_arguments)]
     pub fn finish(
         mut self,
@@ -119,7 +119,7 @@ fn add_fields(
         let mapping = map
             .columns
             .get(&field.column.id)
-            .ok_or(ListError::Unavailable)?;
+            .ok_or(ListError::StructurePending)?;
         let physical = format!("c_{}", mapping.column_no);
         let value = values
             .get(&field.column.id.to_string())
@@ -1036,8 +1036,9 @@ mod tests {
     use serde_json::{Map, Value, json};
     use uuid::Uuid;
 
-    use super::{ItemInput, check_item};
+    use super::{ItemInput, check_item, rows_for_record};
     use crate::lists::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
+    use records::ListMap;
 
     fn id(value: u128) -> Uuid {
         Uuid::from_u128(value)
@@ -1111,6 +1112,39 @@ mod tests {
         check_item(resolved, &input, None, &HashMap::new(), &HashMap::new())
             .expect("valid item")
             .item
+    }
+
+    #[test]
+    fn a_resolved_field_without_a_physical_map_is_structure_pending() {
+        let resolved = resolved(
+            vec![field(
+                10,
+                ColumnKind::Text {
+                    multiline: false,
+                    max_length: 255,
+                },
+            )],
+            Vec::new(),
+        );
+        let item = checked(
+            &resolved,
+            input(json!({ (id(10).to_string()): "kept" }), json!({})),
+        );
+        let map = ListMap {
+            list: item.list,
+            table_no: 17,
+            next_column: 1,
+            next_group: 1,
+            structure_pending: true,
+            item_exists: true,
+            columns: HashMap::new(),
+            groups: HashMap::new(),
+        };
+
+        assert!(matches!(
+            rows_for_record(&resolved, &map, &item),
+            Err(ListError::StructurePending)
+        ));
     }
 
     fn invalid(resolved: &ResolvedType, input: ItemInput, column: Uuid) {

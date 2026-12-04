@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
+import { dateTimeInput, dateTimeValue, formatValue, parseInput, shownText } from './list-values.js';
 
 const column = (kind) => ({ id: 'column-1', name: 'Value', kind });
 
@@ -8,6 +8,17 @@ test('currency formats with its code and decimals', () => {
   const money = column({ kind: 'currency', code: 'USD', decimals: 2 });
 
   assert.equal(formatValue(money, '1234.5', 'en-US', 'UTC'), 'USD\u00a01,234.50');
+});
+
+test('bad currency metadata falls back to the plain number and code', () => {
+  const money = column({ kind: 'currency', code: 'US', decimals: 2 });
+  assert.equal(formatValue(money, '12.50', 'en-US', 'UTC'), '12.50 US');
+});
+
+test('shownText reads person and lookup display objects', () => {
+  assert.equal(shownText({ id: 'a', name: 'Ann' }), 'Ann');
+  assert.equal(shownText({ id: 'b', shown: 'Desk' }), 'Desk');
+  assert.equal(shownText([{ name: 'Ann' }, { shown: 'Desk' }]), 'Ann, Desk');
 });
 
 test('parseInput refuses 2026-02-30', () => {
