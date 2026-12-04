@@ -69,6 +69,8 @@ async function redrawChrome() {
 if (manageSite) {
   $('look').hidden = false;
   $('look-link').setAttribute('href', `/site-look.html?id=${seg(siteId)}`);
+  $('list-schema').hidden = false;
+  $('list-schema-link').setAttribute('href', `/types.html?site=${seg(siteId)}`);
 }
 
 // An archived site can be read but not changed; administrators may still save it as a template.
