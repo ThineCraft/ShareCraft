@@ -380,6 +380,36 @@ impl RevisionStore {
         read_sharded(&repo, &commit, &items_dir(list), parse_item)
     }
 
+    /// Reads every current item together with the newest commit that changed its file.
+    ///
+    /// # Errors
+    /// `Corrupt` when a current item has no change in the list-ref history, otherwise the Git
+    /// or item-read error.
+    pub fn read_items_with_versions(
+        &self,
+        list: Uuid,
+    ) -> Result<Vec<(ItemRecord, RevisionId)>, CheckpointError> {
+        let items = self.read_items(list)?;
+        let Some(tip) = self.list_tip(list)? else {
+            return Ok(Vec::new());
+        };
+        items
+            .into_iter()
+            .map(|item| {
+                let version = self
+                    .item_history(list, item.id, None, 1)?
+                    .into_iter()
+                    .next()
+                    .map(|entry| entry.revision)
+                    .ok_or_else(|| CheckpointError::Corrupt {
+                        revision: tip.clone(),
+                        reason: format!("item {} has no change in list history", item.id),
+                    })?;
+                Ok((item, version))
+            })
+            .collect()
+    }
+
     /// Lists commits that changed `item`, newest first and excluding `before` when supplied.
     ///
     /// # Errors
@@ -703,6 +733,40 @@ mod tests {
                 .next(),
             Some(&Value::from(2))
         );
+    }
+
+    #[test]
+    fn current_items_include_the_revision_that_last_changed_each_file() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let first_id = Uuid::new_v4();
+        let second_id = Uuid::new_v4();
+        let first = save(
+            &store,
+            list,
+            &author("ann"),
+            "First",
+            Some(&list_record(list)),
+            &[item(list, first_id, 1)],
+        );
+        let second = save(
+            &store,
+            list,
+            &author("ann"),
+            "Second",
+            None,
+            &[item(list, second_id, 2)],
+        );
+
+        let versions = store
+            .read_items_with_versions(list)
+            .unwrap()
+            .into_iter()
+            .map(|(item, version)| (item.id, version))
+            .collect::<std::collections::HashMap<_, _>>();
+
+        assert_eq!(versions.get(&first_id), Some(&first));
+        assert_eq!(versions.get(&second_id), Some(&second));
     }
 
     #[test]

@@ -69,38 +69,44 @@ impl CheckedItem {
         } else if self.changed {
             self.item.modified = Some(stamp.clone());
         }
-        let created_by =
-            Uuid::parse_str(&self.item.created.by.id).map_err(|_| ListError::Unavailable)?;
-        let latest = self.item.modified.as_ref().unwrap_or(&self.item.created);
-        let modified_by = Uuid::parse_str(&latest.by.id).map_err(|_| ListError::Unavailable)?;
-        let mut item_values = Vec::new();
-        add_fields(
-            &resolved.root.fields,
-            &self.item.values,
-            map,
-            &mut item_values,
-        )?;
-        let mut group_rows = Vec::new();
-        add_groups(
-            &resolved.root.groups,
-            &self.item.groups,
-            map,
-            None,
-            &mut item_values,
-            &mut group_rows,
-        )?;
-        let rows = RowSet {
-            id,
-            type_version: resolved.version,
-            created_at: self.item.created.at.clone(),
-            created_by,
-            modified_at: latest.at.clone(),
-            modified_by,
-            item: item_values,
-            groups: group_rows,
-        };
+        let rows = rows_for_record(resolved, map, &self.item)?;
         Ok((self.item, rows))
     }
+}
+
+/// Converts an authoritative item into the generated rows used by ordinary saves.
+///
+/// Values for columns absent from the resolved type remain in Git and are intentionally not
+/// represented in the returned rows.
+pub(crate) fn rows_for_record(
+    resolved: &ResolvedType,
+    map: &ListMap,
+    item: &ItemRecord,
+) -> Result<RowSet, ListError> {
+    let created_by = Uuid::parse_str(&item.created.by.id).map_err(|_| ListError::Unavailable)?;
+    let latest = item.modified.as_ref().unwrap_or(&item.created);
+    let modified_by = Uuid::parse_str(&latest.by.id).map_err(|_| ListError::Unavailable)?;
+    let mut item_values = Vec::new();
+    add_fields(&resolved.root.fields, &item.values, map, &mut item_values)?;
+    let mut group_rows = Vec::new();
+    add_groups(
+        &resolved.root.groups,
+        &item.groups,
+        map,
+        None,
+        &mut item_values,
+        &mut group_rows,
+    )?;
+    Ok(RowSet {
+        id: item.id,
+        type_version: resolved.version,
+        created_at: item.created.at.clone(),
+        created_by,
+        modified_at: latest.at.clone(),
+        modified_by,
+        item: item_values,
+        groups: group_rows,
+    })
 }
 
 fn add_fields(

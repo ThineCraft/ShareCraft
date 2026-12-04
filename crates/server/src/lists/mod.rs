@@ -1,6 +1,7 @@
 //! Lists and their content types.
 
 pub mod items;
+pub mod reconcile;
 pub mod schema;
 pub mod structure;
 pub mod tables;

@@ -1067,6 +1067,189 @@ impl Db {
         Ok(())
     }
 
+    /// Returns every mirrored item identifier and version, including rows in the list's bin.
+    pub async fn list_item_versions(&self, list: Uuid) -> Result<HashMap<Uuid, String>, DbError> {
+        let row = self
+            .list(list)
+            .await?
+            .ok_or_else(|| DbError::new("unknown list"))?;
+        let table = item_table(row.table_no);
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated item table identifier"));
+        }
+        let versions: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select id, version from {table}"
+        )))
+        .fetch_all(self.pool())
+        .await?;
+        Ok(versions.into_iter().collect())
+    }
+
+    /// Rewrites one authoritative item row and all of its repeating-group rows during repair.
+    ///
+    /// This path records no event and performs no quota accounting: both belong to the original
+    /// accepted write. `deleted_at` and `bin_stage` mirror the list's own recycle-bin state.
+    pub async fn repair_list_item(
+        &self,
+        list: Uuid,
+        version: &str,
+        rows: &RowSet,
+        deleted_at: Option<&str>,
+        bin_stage: Option<i16>,
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool().begin().await?;
+        let table_no: i32 =
+            sqlx::query_scalar("select table_no from lists where id = $1 for update")
+                .bind(list)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| DbError::new("unknown list"))?;
+        let table = item_table(table_no);
+        if !safe_table(&table)
+            || rows.item.iter().any(|(column, _)| !safe_column(column))
+            || rows
+                .groups
+                .iter()
+                .flat_map(|group| &group.values)
+                .any(|(column, _)| !safe_column(column))
+        {
+            return Err(DbError::new(
+                "unsafe generated identifier in repaired list item rows",
+            ));
+        }
+        let type_version = i32::try_from(rows.type_version).map_err(DbError::new)?;
+        let mut item_query = QueryBuilder::<Postgres>::new(format!(
+            "insert into {table} (id, version, type_version, created_at, created_by, \
+             modified_at, modified_by, deleted_at, bin_stage, deleted_with"
+        ));
+        for (column, _) in &rows.item {
+            item_query.push(", ").push(column);
+        }
+        item_query.push(") values (");
+        item_query
+            .push_bind(rows.id)
+            .push(", ")
+            .push_bind(version)
+            .push(", ")
+            .push_bind(type_version)
+            .push(", ")
+            .push_bind(&rows.created_at)
+            .push("::timestamptz, ")
+            .push_bind(rows.created_by)
+            .push(", ")
+            .push_bind(&rows.modified_at)
+            .push("::timestamptz, ")
+            .push_bind(rows.modified_by)
+            .push(", ")
+            .push_bind(deleted_at)
+            .push("::timestamptz, ")
+            .push_bind(bin_stage)
+            .push(", ")
+            .push_bind(deleted_at.map(|_| rows.id));
+        for (column, value) in &rows.item {
+            item_query.push(", ");
+            set_value(&mut item_query, column, value)
+                .map_err(|error| DbError::new(error.to_string()))?;
+        }
+        item_query.push(
+            ") on conflict (id) do update set \
+             version = excluded.version, type_version = excluded.type_version, \
+             created_at = excluded.created_at, created_by = excluded.created_by, \
+             modified_at = excluded.modified_at, modified_by = excluded.modified_by, \
+             deleted_at = excluded.deleted_at, bin_stage = excluded.bin_stage, \
+             deleted_with = excluded.deleted_with",
+        );
+        for (column, _) in &rows.item {
+            item_query
+                .push(", ")
+                .push(column)
+                .push(" = excluded.")
+                .push(column);
+        }
+        item_query.build().execute(&mut *tx).await?;
+
+        let mappings: Vec<(Uuid, String)> = sqlx::query_as(
+            "select group_id, physical from list_group_map \
+             where list_id = $1 and physical is not null",
+        )
+        .bind(list)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (_, physical) in &mappings {
+            if !safe_table(physical) {
+                return Err(DbError::new("unsafe generated group table identifier"));
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "delete from {physical} where item_id = $1"
+            )))
+            .bind(rows.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let physicals: HashMap<Uuid, String> = mappings.into_iter().collect();
+        for group in &rows.groups {
+            let physical = physicals
+                .get(&group.group)
+                .ok_or_else(|| DbError::new("repaired item group has no physical table"))?;
+            let mut group_query = QueryBuilder::<Postgres>::new(format!(
+                "insert into {physical} (id, item_id, parent_entry_id, pos"
+            ));
+            for (column, _) in &group.values {
+                group_query.push(", ").push(column);
+            }
+            group_query.push(") values (");
+            group_query
+                .push_bind(group.id)
+                .push(", ")
+                .push_bind(rows.id)
+                .push(", ")
+                .push_bind(group.parent_entry_id)
+                .push(", ")
+                .push_bind(group.pos);
+            for (column, value) in &group.values {
+                group_query.push(", ");
+                set_value(&mut group_query, column, value)
+                    .map_err(|error| DbError::new(error.to_string()))?;
+            }
+            group_query.push(")").build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Deletes mirrored rows whose identifiers are absent from the current non-purged Git items.
+    pub async fn delete_list_items_except(
+        &self,
+        list: Uuid,
+        keep: &[Uuid],
+    ) -> Result<u64, DbError> {
+        let row = self
+            .list(list)
+            .await?
+            .ok_or_else(|| DbError::new("unknown list"))?;
+        let table = item_table(row.table_no);
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated item table identifier"));
+        }
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "delete from {table} where not (id = any($1))"
+        )))
+        .bind(keep)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Records a completely repaired list tip and allows item operations again.
+    pub async fn finish_list_repair(&self, list: Uuid, tip: &str) -> Result<(), DbError> {
+        sqlx::query("update lists set synced_tip = $2, unavailable = false where id = $1")
+            .bind(list)
+            .bind(tip)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     /// Reads one lookup target's shown item-column value as text.
     pub async fn lookup_shown(
         &self,

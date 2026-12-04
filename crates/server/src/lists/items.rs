@@ -1402,8 +1402,15 @@ fn lookup_lists(group: &ResolvedGroup, out: &mut HashSet<Uuid>) {
     }
 }
 
-/// Task 11 fills this hook with `lists::reconcile::repair_list` scheduling.
-fn repair_after_allowed_failure(_state: &AppState, _list: Uuid) {}
+/// Schedules the authoritative Git state to repair one list after an allowed write failed.
+fn repair_after_allowed_failure(state: &AppState, list: Uuid) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(error) = super::reconcile::repair_list(&state, list).await {
+            eprintln!("sharecraft-server: background repair of list {list} failed: {error}");
+        }
+    });
+}
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]

@@ -179,6 +179,29 @@ pub trait Checkpointer: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Every current item in `list`, paired with the newest revision that changed its file.
+    ///
+    /// # Errors
+    /// Whatever the store reports for unreadable records or history.
+    fn read_items_with_versions(
+        &self,
+        list: Uuid,
+    ) -> Result<Vec<(ItemRecord, RevisionId)>, CheckpointError> {
+        let items = self.read_items(list)?;
+        items
+            .into_iter()
+            .map(|item| {
+                let version = self
+                    .item_history(list, item.id, None, 1)?
+                    .into_iter()
+                    .next()
+                    .map(|entry| entry.revision)
+                    .ok_or_else(|| CheckpointError::Git(GitError::new("item has no history")))?;
+                Ok((item, version))
+            })
+            .collect()
+    }
+
     /// Revisions that changed one item, newest first.
     ///
     /// # Errors
@@ -382,6 +405,13 @@ impl Checkpointer for RevisionStore {
 
     fn read_items(&self, list: Uuid) -> Result<Vec<ItemRecord>, CheckpointError> {
         RevisionStore::read_items(self, list)
+    }
+
+    fn read_items_with_versions(
+        &self,
+        list: Uuid,
+    ) -> Result<Vec<(ItemRecord, RevisionId)>, CheckpointError> {
+        RevisionStore::read_items_with_versions(self, list)
     }
 
     fn item_history(
