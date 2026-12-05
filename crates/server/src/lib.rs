@@ -35,6 +35,7 @@ pub mod icap;
 pub mod libraries;
 pub mod library_events;
 mod links;
+pub mod lists;
 mod live_cancel;
 mod live_presence;
 mod live_room;
@@ -832,7 +833,8 @@ pub async fn serve(config: Config, listener: TcpListener) -> std::io::Result<()>
 /// into them (see [`tree::move_records`]), reconciles the content tree in the database with Git
 /// (see [`tree::reconcile`]), adopts documents recorded before the tree (see
 /// [`tree::adopt_flat_documents`]), reconciles the revisions recorded in the database with Git
-/// (see [`reconcile`]), rebuilds the content rows from Git when a flag asks for it (see
+/// (see [`reconcile`]), repairs list definitions, structures and item rows from Git (see
+/// [`lists::reconcile::reconcile`]), rebuilds the content rows from Git when a flag asks for it (see
 /// [`reconcile_blobs`]), drops interrupted quota reservations and rebuilds the sites' usage
 /// when a flag asks for it (see [`reconcile_usage`]), and prints one line with the counts of
 /// each.
@@ -914,6 +916,13 @@ pub async fn prepare(config: Config) -> std::io::Result<AppState> {
         );
     }
     let state = AppState::new(config, store, blobs, db)?;
+    let lists_report = lists::reconcile::reconcile(&state)
+        .await
+        .map_err(|e| std::io::Error::other(format!("cannot reconcile lists from Git: {e}")))?;
+    println!("Reconciled lists with Git: {lists_report}");
+    for (list, error) in &lists_report.failed {
+        eprintln!("sharecraft-server: list {list} not reconciled: {error}");
+    }
     // No sync runs before the server starts: one left `syncing` was cut short.
     let stale = source_sync::recover_stale_syncs(&state, time::OffsetDateTime::now_utc()).await;
     if stale > 0 {

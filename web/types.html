@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShareCraft — Columns and types</title>
+<script src="./appearance.js"></script>
+<link rel="stylesheet" href="./style.css">
+<link rel="icon" href="/favicon.svg">
+</head>
+<body>
+<div class="page wide">
+ <nav class="topbar" aria-label="Account">
+  <a class="wordmark" href="/" aria-label="ShareCraft, all sites"><span class="wordmark-word">ShareCraft</span></a>
+  <span class="spacer"></span>
+ </nav>
+ <nav id="crumbs" class="crumbs" aria-label="Breadcrumb"></nav>
+ <p id="status" role="status" aria-live="polite" class="meta"></p>
+ <h1 id="title">Columns and types</h1>
+ <p id="intro" class="meta">Reusable columns describe values. Content types arrange those columns into an item and its groups.</p>
+ <p id="error" role="alert" class="msg"></p>
+
+ <div class="studio-tabs" role="tablist" aria-label="Columns and content types">
+  <button type="button" id="columns-tab" role="tab" aria-selected="true" aria-controls="columns-panel">Columns</button>
+  <button type="button" id="types-tab" role="tab" aria-selected="false" aria-controls="types-panel" tabindex="-1">Types</button>
+ </div>
+
+ <section id="columns-panel" role="tabpanel" aria-labelledby="columns-tab">
+  <div class="toolbar"><button type="button" id="new-column">New column</button></div>
+  <div class="scroll">
+   <table class="banded">
+    <thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Group</th><th scope="col">Level</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+    <tbody id="columns"></tbody>
+   </table>
+  </div>
+  <p id="columns-empty" class="meta" hidden>No columns have been made yet.</p>
+ </section>
+
+ <section id="types-panel" role="tabpanel" aria-labelledby="types-tab" hidden>
+  <div class="toolbar"><button type="button" id="new-type">New content type</button></div>
+  <ul id="types" class="list" aria-label="Content types"></ul>
+  <p id="types-empty" class="meta" hidden>No content types have been made yet.</p>
+
+  <section id="type-editor" class="card" aria-labelledby="type-editor-title" hidden>
+   <div class="share">
+    <h2 id="type-editor-title" tabindex="-1">New content type</h2>
+    <form id="type-form" class="stack-wide">
+     <div class="field">
+      <label for="type-name">Name</label>
+      <input type="text" id="type-name" maxlength="120" autocomplete="off" required>
+     </div>
+     <div class="field">
+      <label for="type-description">Description</label>
+      <textarea id="type-description" class="short" maxlength="500"></textarea>
+     </div>
+     <div id="parent-field" class="field">
+      <label for="type-parent">Derive from</label>
+      <select id="type-parent"><option value="">Nothing — start with an empty type</option></select>
+      <small class="meta">A derived type starts with its parent's fields and keeps only its own differences.</small>
+     </div>
+     <p id="parent-line" class="meta" hidden></p>
+     <section aria-labelledby="structure-heading">
+      <h3 id="structure-heading">Structure</h3>
+      <p class="meta">The item is the top level. Add fields or groups at any level. Every row has keyboard-accessible move and remove buttons.</p>
+      <div id="type-tree"></div>
+     </section>
+     <div class="row">
+      <button type="submit" id="save-type">Save content type</button>
+      <button type="button" id="cancel-type" class="plain">Cancel</button>
+      <button type="button" id="reload-type" class="plain" hidden>Reload the current version</button>
+     </div>
+     <p id="type-message" role="alert" class="msg"></p>
+    </form>
+   </div>
+  </section>
+ </section>
+</div>
+
+<dialog id="column-dialog" aria-labelledby="column-dialog-title">
+ <h2 id="column-dialog-title">New column</h2>
+ <form id="column-form" class="stack-wide">
+  <div class="field"><label for="column-name">Name</label><input type="text" id="column-name" maxlength="120" autocomplete="off" required></div>
+  <div class="field"><label for="column-description">Description</label><textarea id="column-description" class="short" maxlength="500"></textarea></div>
+  <div class="field"><label for="column-group">Gallery group</label><input type="text" id="column-group" maxlength="120" autocomplete="off"></div>
+  <div class="field">
+   <label for="column-kind">Kind</label>
+   <select id="column-kind">
+    <option value="text">Text</option><option value="number">Number</option><option value="currency">Currency</option><option value="date">Date</option>
+    <option value="yes_no">Yes/no</option><option value="choice">Choice</option><option value="person">Person</option><option value="lookup">Lookup</option>
+   </select>
+   <small id="kind-fixed" class="meta" hidden>The kind and its settings are fixed after the column is saved.</small>
+  </div>
+  <div id="kind-settings"></div>
+  <div class="row end"><button type="button" id="cancel-column" class="plain">Cancel</button><button type="submit" id="save-column">Add column</button></div>
+  <p id="column-message" role="alert" class="msg"></p>
+ </form>
+</dialog>
+
+<dialog id="group-dialog" aria-labelledby="group-dialog-title">
+ <h2 id="group-dialog-title">Add group</h2>
+ <form id="group-form" class="stack-wide">
+  <div class="field"><label for="group-name">Name</label><input type="text" id="group-name" maxlength="120" autocomplete="off" required></div>
+  <label class="check"><input type="checkbox" id="group-repeating"> Repeating group</label>
+  <div class="row end"><button type="button" id="cancel-group" class="plain">Cancel</button><button type="submit">Add group</button></div>
+  <p id="group-message" role="alert" class="msg"></p>
+ </form>
+</dialog>
+
+<dialog id="field-dialog" aria-labelledby="field-dialog-title">
+ <h2 id="field-dialog-title">Add field</h2>
+ <form id="field-form" class="stack-wide">
+  <div id="field-picker" class="field"><label for="field-column">Column</label><select id="field-column"></select></div>
+  <fieldset class="kinds">
+   <legend>Use in this type</legend>
+   <label class="check"><input type="checkbox" id="field-required"> Required</label>
+   <label class="check"><input type="checkbox" id="field-hidden"> Hidden</label>
+   <label class="check"><input type="checkbox" id="field-read-only"> Read-only</label>
+   <label class="check"><input type="checkbox" id="field-indexed"> Indexed</label>
+   <label class="check"><input type="checkbox" id="field-unique"> Unique</label>
+  </fieldset>
+  <div class="field"><label for="field-default">Default value</label><input type="text" id="field-default" autocomplete="off"><small id="field-default-note" class="meta">Leave empty for no default.</small></div>
+  <div class="row end"><button type="button" id="cancel-field" class="plain">Cancel</button><button type="submit" id="save-field">Add field</button></div>
+  <p id="field-message" role="alert" class="msg"></p>
+ </form>
+</dialog>
+
+<script type="module" src="./types.js"></script>
+</body>
+</html>

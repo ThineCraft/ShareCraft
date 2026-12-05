@@ -16,6 +16,8 @@ pub(crate) mod history;
 mod libraries;
 mod library_events;
 mod links;
+mod list_schema;
+mod lists;
 mod looks;
 mod navigation;
 pub(crate) mod nodes;
@@ -53,6 +55,8 @@ use crate::room::AccessChange;
 
 /// Largest request body accepted.
 const MAX_BODY: usize = 16 * 1024;
+/// Largest reusable-column or content-type request body.
+const MAX_SCHEMA_BODY: usize = 256 * 1024;
 
 /// The `message` of `409 source_read_only`.
 const SOURCE_READ_ONLY: &str =
@@ -117,16 +121,38 @@ const READ_WRITE_ADMIN_ONLY: &str =
     "Only an administrator may let people change the files in a bucket.";
 
 /// The `/api` routes, to be nested under `/api`. Unknown paths answer `404 {"error":"not_found"}`
-/// and pass the same guard as the others. File content is the only thing allowed a body larger
-/// than [`MAX_BODY`]: it is streamed into the content store, up to the largest file allowed
-/// (`max_file_bytes`), which the content routes check themselves, or into an upload's part file,
-/// up to the size the upload declared.
+/// and pass the same guard as the others. Schema routes accept up to [`MAX_SCHEMA_BODY`], item
+/// routes accept up to [`crate::lists::items::MAX_ITEM_BODY`], and file content is streamed into
+/// the content store up to the largest file allowed (`max_file_bytes`) or into an upload's part
+/// file up to the size the upload declared. Other JSON routes use [`MAX_BODY`].
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/session", post(session::sign_in).delete(session::sign_out))
         .route("/me", get(session::me))
         .route("/editors", get(crate::editors::list))
         .route("/sites", get(sites::list).post(sites::create))
+        .route(
+            "/columns",
+            get(list_schema::columns)
+                .post(list_schema::create_column)
+                .layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route(
+            "/columns/{id}",
+            patch(list_schema::change_column).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route(
+            "/types",
+            get(list_schema::types)
+                .post(list_schema::create_type)
+                .layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route(
+            "/types/{id}",
+            get(list_schema::show_type)
+                .put(list_schema::change_type)
+                .layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
         .route(
             "/sites/{id}",
             get(sites::show).patch(sites::change).delete(sites::remove),
@@ -135,6 +161,40 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/sites/{id}/archive", post(sites::archive))
         .route("/sites/{id}/reactivate", post(sites::reactivate))
         .route("/sites/{id}/groups", get(sites::groups))
+        .route("/sites/{id}/lists", get(lists::in_site).post(lists::create))
+        .route("/lists/{id}", get(lists::show))
+        .route(
+            "/lists/{id}/items",
+            get(lists::items)
+                .post(lists::create_item)
+                .layer(DefaultBodyLimit::max(crate::lists::items::MAX_ITEM_BODY)),
+        )
+        .route(
+            "/lists/{id}/items/{item}",
+            get(lists::get_item)
+                .put(lists::update_item)
+                .delete(lists::delete_item)
+                .layer(DefaultBodyLimit::max(crate::lists::items::MAX_ITEM_BODY)),
+        )
+        .route("/lists/{id}/items/{item}/history", get(lists::item_history))
+        .route(
+            "/lists/{id}/items/{item}/versions/{version}",
+            get(lists::item_version),
+        )
+        .route(
+            "/lists/{id}/items/{item}/restore",
+            post(lists::restore_item),
+        )
+        .route("/lists/{id}/bin", get(lists::bin))
+        .route(
+            "/lists/{id}/bin/{item}/restore",
+            post(lists::restore_from_bin),
+        )
+        .route(
+            "/lists/{id}/bin/{item}/second-stage",
+            post(lists::second_stage),
+        )
+        .route("/lists/{id}/bin/{item}/purge", post(lists::purge))
         .route("/sites/{id}/libraries", post(libraries::create))
         .route("/sites/{id}/libraries/github", post(sources::connect))
         .route("/sites/{id}/libraries/share", post(sources::connect_share))
@@ -811,6 +871,18 @@ pub(crate) enum ApiError {
     SetupCommandUsed,
     /// 409: a Microsoft 365 connection for this SharePoint host (carried) exists already.
     AlreadyConnected(String),
+    /// 422: a content type does not resolve to a valid structure.
+    InvalidStructure,
+    /// 422: a value is invalid for the named column.
+    InvalidListValue { column: Uuid, reason: String },
+    /// 409: an item changed after the caller read it; carries the current item.
+    ItemChanged(Box<serde_json::Value>),
+    /// 409: a content type changed after the caller read it.
+    TypeChanged,
+    /// 503: generated list tables changed during the save; a retry can use the new structure.
+    StructurePending,
+    /// 422: changing a column's kind is deferred to the conversion plan.
+    KindChange,
     /// 503: the database failed.
     Unavailable,
 }
@@ -1037,6 +1109,14 @@ impl ApiError {
             ApiError::AddressNotRegistered => (StatusCode::CONFLICT, "address_not_registered"),
             ApiError::SetupCommandUsed => (StatusCode::GONE, "setup_command_used"),
             ApiError::AlreadyConnected(_) => (StatusCode::CONFLICT, "tenant_exists"),
+            ApiError::InvalidStructure => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_structure"),
+            ApiError::InvalidListValue { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_value")
+            }
+            ApiError::ItemChanged(_) => (StatusCode::CONFLICT, "item_changed"),
+            ApiError::TypeChanged => (StatusCode::CONFLICT, "type_changed"),
+            ApiError::StructurePending => (StatusCode::SERVICE_UNAVAILABLE, "structure_pending"),
+            ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }
@@ -1109,6 +1189,36 @@ impl From<AccessError> for ApiError {
             | AccessError::CommitOutcomeUnknown(_) => ApiError::unavailable(&e),
             // The tree is being repaired; a later attempt can succeed.
             AccessError::OutOfStep => ApiError::Unavailable,
+        }
+    }
+}
+
+impl From<crate::lists::ListError> for ApiError {
+    fn from(error: crate::lists::ListError) -> Self {
+        use crate::lists::ListError;
+
+        match error {
+            ListError::Access(error) => ApiError::from(error),
+            ListError::Structure(_) => ApiError::InvalidStructure,
+            ListError::InvalidValue { column, reason } => {
+                ApiError::InvalidListValue { column, reason }
+            }
+            ListError::ItemChanged(item) => ApiError::ItemChanged(Box::new(
+                serde_json::to_value(item).unwrap_or(serde_json::Value::Null),
+            )),
+            ListError::TypeChanged => ApiError::TypeChanged,
+            ListError::StructurePending => ApiError::StructurePending,
+            ListError::TooLarge => ApiError::TooLarge,
+            ListError::Unavailable => ApiError::Unavailable,
+            ListError::KindChange => ApiError::KindChange,
+            ListError::Git(revisions::CheckpointError::InvalidSchemaChange(_)) => {
+                ApiError::InvalidStructure
+            }
+            ListError::Git(error) => {
+                eprintln!("sharecraft-server: schema Git failure: {error}");
+                ApiError::Unavailable
+            }
+            ListError::Db(error) => ApiError::unavailable(&error),
         }
     }
 }
@@ -1268,6 +1378,15 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
         let body = match self {
+            ApiError::InvalidListValue { column, reason } => json!({
+                "error": code,
+                "column": column,
+                "reason": reason,
+            }),
+            ApiError::ItemChanged(item) => json!({
+                "error": code,
+                "item": item,
+            }),
             ApiError::InvalidSharePath(reason) => json!({
                 "error": code,
                 "reason": reason,
@@ -1656,8 +1775,8 @@ fn source_unavailable_message(reason: &str, kind: SourceKind) -> &'static str {
     }
 }
 
-/// A JSON request body, refused with an [`ApiError`] when it is not `application/json`, is
-/// larger than 16 KiB or does not parse.
+/// A JSON request body, refused with an [`ApiError`] when it is not `application/json`, exceeds
+/// its route's configured limit or does not parse.
 pub(crate) struct JsonBody<T>(pub T);
 
 impl<T, S> FromRequest<S> for JsonBody<T>

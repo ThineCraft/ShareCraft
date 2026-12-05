@@ -344,6 +344,10 @@ impl Site {
 
     async fn signed_in(&self, name: &str, is_admin: bool) -> TestUser {
         let account = self.account(name, is_admin).await;
+        // A `StoppableServer` answers only once `prepare` (migrations, reconciliation) is done;
+        // wait for that without a deadline, so the request's `TIMEOUT` covers the sign-in alone,
+        // not start-up, which many servers starting in parallel can stretch past it.
+        self.state().await;
         let response = self
             .http(None)
             .post(self.url("/api/session"))

@@ -1,7 +1,7 @@
 //! The content tree: sites, libraries, folders and files, mirrored from Git into PostgreSQL.
 
 use collab_core::ids::{DocId, GroupId, NodeId, UserId};
-use revisions::{BlobRef, parse_hex};
+use revisions::{BlobRef, ListRecord, parse_hex};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Postgres, QueryBuilder, Row};
@@ -15,6 +15,8 @@ use crate::groups::{
 };
 use crate::libraries::{LibrarySettings, ensure_library_row, lock_library_rows, upsert_library};
 use crate::links::{after_deletion, lock_links_below, revoke_locked};
+use crate::list_schema::upsert_list_on;
+use crate::list_tables::purge_list_on;
 use crate::quotas::{UsageChanges, apply_usage_changes, usage_changes};
 use crate::roles::lock_roles;
 use crate::scopes::{
@@ -35,6 +37,7 @@ const REFUSED_CHARS: [char; 9] = ['"', '*', ':', '<', '>', '?', '/', '\\', '|'];
 pub enum NodeKind {
     Site,
     Library,
+    List,
     Folder,
     Document,
 }
@@ -44,6 +47,7 @@ impl NodeKind {
         match self {
             NodeKind::Site => "site",
             NodeKind::Library => "library",
+            NodeKind::List => "list",
             NodeKind::Folder => "folder",
             NodeKind::Document => "document",
         }
@@ -53,6 +57,7 @@ impl NodeKind {
         match text {
             "site" => Some(NodeKind::Site),
             "library" => Some(NodeKind::Library),
+            "list" => Some(NodeKind::List),
             "folder" => Some(NodeKind::Folder),
             "document" => Some(NodeKind::Document),
             _ => None,
@@ -255,6 +260,8 @@ pub struct NodeChange<'a> {
     /// The `libraries` rows of new libraries among `rows`, written with exactly these values
     /// (rather than the defaults), after the rows.
     pub new_libraries: &'a [LibrarySettings],
+    /// The `lists` rows of new list nodes, written after their node rows.
+    pub new_lists: &'a [ListRecord],
     /// The deleted site whose purge this is (every row of it among `rows`, purged): once the
     /// rows are written, everything else the site owned goes in the same transaction (see
     /// [`crate::sites::purge_site_rows`]).
@@ -838,6 +845,9 @@ impl Db {
         for library in change.new_libraries {
             upsert_library(&mut tx, library).await?;
         }
+        for list in change.new_lists {
+            upsert_list_on(&mut tx, list).await?;
+        }
         // A person's move into a site without room is refused; Git's own changes are mirrored.
         apply_usage_changes(&mut tx, &locked.usage, change.actor.is_some()).await?;
         if let (Some(creator), Some(first)) = (change.site_groups, change.rows.first()) {
@@ -848,6 +858,13 @@ impl Db {
             after_deletion(&mut tx, change.actor, &locked.doomed, &sites).await?;
         }
         let purged = purging(&change);
+        for list in change
+            .rows
+            .iter()
+            .filter(|row| row.kind == NodeKind::List && row.purged_at.is_some())
+        {
+            let _ = purge_list_on(&mut tx, list.id.0).await?;
+        }
         let mut events = change.events;
         let mut done = NodesApplied::default();
         if !purged.is_empty() {

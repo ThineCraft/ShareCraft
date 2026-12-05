@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lists foundation plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+ol.steps{list-style:none;padding-left:0}
+ol.steps>li{padding:4px 8px 4px 2em;text-indent:-1.4em}
+ol.steps>li::before{content:"\2610\00a0\00a0"}
+ol.steps>li:nth-child(even){background:var(--band);border-radius:4px}
+ol.steps pre{text-indent:0}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.85em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Lists foundation: implementation plan</h1>
+<p class="sub">Plan 1 of 4 for the first slice of lists, 3 December 2026, branch <code>lists-design</code>, from <code>main</code> at <code>7187385</code>.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry out this plan task by task. Each step is a checkbox (&#9744;) to tick in the ledger.</p>
+</div>
+
+<p><b>Goal:</b> organisation and site columns and content types (derived types, groups nested to any depth), lists as site nodes with one real PostgreSQL table per list and per repeating group, items saved as versioned JSON in Git with History, restore, a per-list recycle bin and start-up repair, and plain pages to manage types and to add, edit and find items.</p>
+<p><b>Architecture:</b> the <code>revisions</code> crate stores column, type, list and item records in Git: definitions on <code>refs/sharecraft/schema</code>, each list on <code>refs/sharecraft/lists/&lt;list_id&gt;</code>, and the list&rsquo;s place in the site as a <code>tree/</code> record of kind <code>list</code> on <code>main</code>. The <code>records</code> crate mirrors definitions into PostgreSQL and owns the generated item tables. The <code>server</code> crate resolves derived types, judges permissions, runs the commit-then-mirror write path with take-backs, and serves the routes; plain JavaScript modules in <code>web/</code> draw the pages.</p>
+<p><b>Tech stack:</b> Rust (gix, sqlx on PostgreSQL 18, axum), plain JavaScript modules tested with <code>node --test</code>.</p>
+<p><b>Spec:</b> <a href="2026-12-03-lists-design.html">plans/2026-12-03-lists-design.html</a> (decisions D191&ndash;D224). Read sections 4 to 8, 11 and 13 before starting any task.</p>
+
+<h2>The four plans</h2>
+<p>The design&rsquo;s first slice (section 13) holds four parts that can each be built, tested and reviewed apart. This plan is the first; the others are written when it is merged, so they can build on its real interfaces.</p>
+<div class="scroll"><table>
+<thead><tr><th>Plan</th><th>Covers</th><th>Acceptance checks (section 14)</th></tr></thead>
+<tbody>
+<tr><td><b>1. Foundation (this plan)</b></td><td>Columns, content types, derived types, nested groups; lists; item tables and the mapping; save, versions, History, restore; the 409 clash answer; delete and the list&rsquo;s bin; events; start-up repair; additive type changes and removals reaching every list; the types page, the list page and the item form.</td><td>1, 2 (without &ldquo;change columns from the list&rdquo;), 3, 4, 7 (the query only), 9</td></tr>
+<tr><td>2. Views</td><td>FlexTable views: typed filters, relative dates, multi-column sort, personal and shared views, reset to parent, pinned items, kanban, editing in the grid, the expandable group row, group filters with <code>EXISTS</code>.</td><td>6, 7</td></tr>
+<tr><td>3. Type changes</td><td>Changing columns from the list and the save dialog (D193, D219), add-copy-drop with dual writes (D197, D208&ndash;D210), migration jobs and progress (D212), the test-only bulk generator (D223), required/unique on existing values, the background job that updates lookup and person shown text (D220).</td><td>2 (the rest), 5</td></tr>
+<tr><td>4. Live updates</td><td>The list event stream naming items, live view rows, the notice and blinking on an open form, the field-by-field merge of D206.</td><td>8</td></tr>
+</tbody></table></div>
+<p>Check 10 (375 px, dark mode, keyboard) applies to every page each plan makes.</p>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Git is the authority, PostgreSQL the queryable copy. Every PostgreSQL row of item data must be rebuildable from Git (D195).</li>
+<li>Each list commits to <code>refs/sharecraft/lists/&lt;list_id&gt;</code>, never to <code>main</code>; column and type definitions commit to <code>refs/sharecraft/schema</code> (D223). The list&rsquo;s <code>tree/</code> record is written on <code>main</code> by the existing tree code.</li>
+<li>Git paths: <code>columns/&lt;xx&gt;/&lt;column_id&gt;.json</code>, <code>types/&lt;xx&gt;/&lt;type_id&gt;.json</code>, <code>lists/&lt;list_id&gt;/list.json</code>, <code>lists/&lt;list_id&gt;/items/&lt;xx&gt;/&lt;item_id&gt;.json</code>; <code>xx</code> is the id&rsquo;s first two hex digits, as for <code>tree/</code>. Files are two-space-indented JSON with a trailing newline.</li>
+<li>Item JSON has exactly the shape in design section 6: <code>schema</code> (1), <code>id</code>, <code>list</code>, <code>type</code> {<code>id</code>, <code>version</code>}, <code>values</code> keyed by column id, <code>groups</code> keyed by group id holding arrays of {<code>id</code>, <code>values</code>, <code>groups</code>}, <code>created</code>, <code>deleted</code>. A person value is {<code>id</code>, <code>name</code>}; a lookup is {<code>id</code>, <code>list</code>, <code>shown</code>}.</li>
+<li>Generated database names only (D203): item tables <code>lt_&lt;n&gt;</code>, group tables <code>lt_&lt;n&gt;_g_&lt;m&gt;</code>, field columns <code>c_&lt;n&gt;</code>, shown text <code>c_&lt;n&gt;_shown</code>. No display name or identifier ever appears in SQL text; values are always bound parameters.</li>
+<li>PostgreSQL types per kind are those of design section 5 (text <code>text</code>; number <code>numeric</code>; currency <code>numeric(19,4)</code>; date <code>date</code> or <code>timestamptz</code>; yes/no <code>boolean</code>; choice <code>text</code> or <code>text[]</code>; person <code>uuid</code> or <code>uuid[]</code> plus <code>_shown</code>; lookup <code>uuid</code> plus <code>_shown</code>).</li>
+<li>Every <code>ADD COLUMN</code>, <code>DROP COLUMN</code>, <code>CREATE TABLE</code> on an existing list and <code>DROP TABLE</code> runs with <code>SET LOCAL lock_timeout = '2s'</code> and is retried later if it cannot start (D208). Indexes are made with <code>CREATE INDEX CONCURRENTLY</code>.</li>
+<li>No query joins a list&rsquo;s tables to anything but its own group tables and the mapping tables (section 12).</li>
+<li>Permissions (D222): items need <code>view</code>, <code>add</code>, <code>edit</code>, <code>delete</code> on the list; creating a list, and site columns and types, need <code>manage_site</code> on the site; organisation columns and types need an administrator. No new permission.</li>
+<li>Events name identifiers and counts, never item values (section 11).</li>
+<li>Deleted items use the list&rsquo;s own bin: two stages, <code>records::BIN_DAYS</code> (93) days, purge leaves a tombstone in Git (D224, D29).</li>
+<li>Limits (plan&rsquo;s calls): a type has at most 200 fields in all and groups nested at most 5 deep; a repeating group holds at most 1,000 entries per item; an item&rsquo;s JSON is at most 1 MiB (413 above it); a single-line text defaults to 255 characters and may be set up to 4,000, a multi-line one up to 65,536; a choice column has at most 200 choices; names follow <code>validate_node_name</code>.</li>
+<li>Pages work at 375 px, in dark mode and by keyboard. Plain JavaScript modules, no build step, no new dependency.</li>
+<li>Commits end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Work stays on <code>lists-design</code>; no push, merge or install without the owner&rsquo;s yes.</li>
+<li>Shell: PowerShell only. Every helper is told: never call Bash or Monitor for anything. Never print or edit <code>.env</code>, database URLs or passwords.</li>
+<li>Build output: <code>$env:CARGO_TARGET_DIR = 'J:\cargo-target\sharecraft-lists'</code> (its own folder; C: if J: is not attached). Locally run only the targeted tests each step names; the full run is GitHub&rsquo;s <code>check.yml</code>.</li>
+</ul>
+
+<h2>Review focus</h2>
+<p>Inputs the design implies but no acceptance check names, most likely to bite first. Each has its test in the owning task.</p>
+<ol class="band">
+<li><b>An item holding a column its type no longer has</b> (removed, or from a parent change). Expected: it opens, saves and lists without error; the value stays in Git, is not shown, and is carried forward unchanged on the next save. Test: <code>item_keeps_values_of_removed_columns</code> (Task 8).</li>
+<li><b>Two saves of one item from the same version at once.</b> Expected: exactly one succeeds; the other gets <code>409 item_changed</code> with the winner&rsquo;s item; Git holds one new commit. Test: <code>concurrent_saves_one_wins</code> (Task 8).</li>
+<li><b>Names that look like SQL or carry odd characters</b> (<code>"; drop table nodes; --</code>, quotes, emoji, 120 characters) for lists, columns, types, groups and choice values. Expected: stored and shown as typed; no SQL error. Test: <code>hostile_names_are_only_data</code> (Task 7).</li>
+<li><b>Values outside what the column allows</b>: currency with 5 decimals, a number beyond <code>numeric(19,4)</code>, <code>"2026-02-30"</code>, a choice not in the list, an unknown person or lookup target, text over its maximum. Expected: <code>422 invalid_value</code> naming the column, nothing committed. Test: <code>bad_values_are_refused_before_git</code> (Task 8).</li>
+<li><b>Group entries three levels deep, reordered and partly removed in one save.</b> Expected: surviving entries keep their ids; <code>pos</code> and <code>parent_entry_id</code> are right; removed entries&rsquo; children are gone from PostgreSQL. Test: <code>nested_entries_keep_ids_through_reorder</code> (Task 8).</li>
+</ol>
+
+<h2>File structure</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>crates/revisions/src/schema.rs</code> (new)</td><td><code>ColumnRecord</code>, <code>TypeRecord</code> and their kinds; writing and reading <code>refs/sharecraft/schema</code>.</td></tr>
+<tr><td><code>crates/revisions/src/lists.rs</code> (new)</td><td><code>ListRecord</code>, <code>ItemRecord</code>; per-list ref commits, reads, item history, reads at a revision.</td></tr>
+<tr><td><code>crates/revisions/src/tree.rs</code></td><td>Kind <code>list</code> accepted.</td></tr>
+<tr><td><code>crates/records/migrations/0041_lists.sql</code> (new)</td><td>Definition, list, mapping and pending tables; <code>nodes.kind</code> gains <code>list</code>.</td></tr>
+<tr><td><code>crates/records/src/list_schema.rs</code> (new)</td><td>Mirror of columns, types and lists.</td></tr>
+<tr><td><code>crates/records/src/list_tables.rs</code> (new)</td><td>Generated names, DDL with lock timeout, item row writes and reads, bin queries.</td></tr>
+<tr><td><code>crates/records/src/tree.rs</code></td><td><code>NodeKind::List</code>.</td></tr>
+<tr><td><code>crates/server/src/lists/mod.rs</code> (new)</td><td><code>ListError</code>, per-list locks, re-exports.</td></tr>
+<tr><td><code>crates/server/src/lists/structure.rs</code> (new)</td><td>Resolving a type (with its parents&rsquo; changes) into a <code>ResolvedType</code>; validating it.</td></tr>
+<tr><td><code>crates/server/src/lists/schema.rs</code> (new)</td><td>Creating and changing columns and types; propagating a type change to its lists.</td></tr>
+<tr><td><code>crates/server/src/lists/tables.rs</code> (new)</td><td><code>apply_structure</code>: bringing a list&rsquo;s tables in line with its resolved type; retries.</td></tr>
+<tr><td><code>crates/server/src/lists/values.rs</code> (new)</td><td>Checking and converting an item&rsquo;s values against the resolved type.</td></tr>
+<tr><td><code>crates/server/src/lists/items.rs</code> (new)</td><td>Save, delete, bin, restore, History, the take-back path.</td></tr>
+<tr><td><code>crates/server/src/lists/reconcile.rs</code> (new)</td><td>Start-up comparison and rebuild from Git.</td></tr>
+<tr><td><code>crates/server/src/api/lists.rs</code>, <code>api/list_schema.rs</code> (new)</td><td>The routes.</td></tr>
+<tr><td><code>web/types.html</code>, <code>types.js</code>, <code>type-model.js</code> (new)</td><td>Columns and types page; pure model of a type tree.</td></tr>
+<tr><td><code>web/list.html</code>, <code>list.js</code>, <code>list-form.js</code>, <code>list-values.js</code> (new)</td><td>List page, item form, value formatting and parsing.</td></tr>
+<tr><td><code>web/site.js</code></td><td>&ldquo;New list&rdquo; beside &ldquo;New library&rdquo;; lists shown on the site home.</td></tr>
+<tr><td><code>BUILDING.html</code>, <code>scope.html</code></td><td>A new section on lists; the stale line about write-back.</td></tr>
+</tbody></table></div>
+
+<h2>Tasks</h2>
+
+<h3>Task 1: Column and type records in Git</h3>
+<p><b>Files:</b> create <code>crates/revisions/src/schema.rs</code>; modify <code>crates/revisions/src/lib.rs</code> (module and exports), <code>crates/server/src/checkpoint.rs</code> (trait methods with default bodies returning empty, as <code>read_tree</code> does, and the <code>RevisionStore</code> forwarding).</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>pub const SCHEMA_REF: &amp;str = "refs/sharecraft/schema";
+pub enum Level { Org, Site(Uuid) }                     // JSON: "org" or {"site": "&lt;id&gt;"}
+pub enum ColumnKind {                                   // JSON: {"kind": "text", ...settings}
+    Text { multiline: bool, max_length: u32 },
+    Number { decimals: Option&lt;u8&gt;, min: Option&lt;Decimal&gt;, max: Option&lt;Decimal&gt; },
+    Currency { code: String, decimals: u8 },            // decimals 0..=4
+    Date { time: bool },
+    YesNo { default: bool },
+    Choice { choices: Vec&lt;Choice&gt;, multiple: bool },  // Choice { value: String, colour: Option&lt;String&gt; }
+    Person { multiple: bool, groups: bool },
+    Lookup { list: Uuid, shown: Uuid },                 // target list; target column shown
+}
+pub struct ColumnRecord { schema: u32, id: Uuid, level: Level, name: String,
+    description: String, group: String, kind: ColumnKind, created: Stamp, changed: Option&lt;Stamp&gt; }
+pub struct FieldUse { column: Uuid, required: bool, hidden: bool, default: Option&lt;Value&gt;,
+    read_only: bool, indexed: bool, unique: bool }
+pub struct GroupDef { id: Uuid, name: String, repeating: bool,
+    fields: Vec&lt;FieldUse&gt;, groups: Vec&lt;GroupDef&gt; }
+pub enum TypeChange {                                   // JSON tagged by "change"
+    AddField { under: Option&lt;Uuid&gt;, field: FieldUse },   // under: group id, None = item
+    AddGroup { under: Option&lt;Uuid&gt;, group: GroupDef },
+    Remove { id: Uuid },                                // a column id or a group id
+    ChangeUse { column: Uuid, field: FieldUse },
+}
+pub struct TypeRecord { schema: u32, id: Uuid, level: Level, name: String, description: String,
+    parent: Option&lt;Uuid&gt;, version: u32,
+    fields: Vec&lt;FieldUse&gt;, groups: Vec&lt;GroupDef&gt;,  // a base type's structure; empty when derived
+    changes: Vec&lt;TypeChange&gt;,                         // a derived type's differences; empty when base
+    created: Stamp, changed: Option&lt;Stamp&gt; }
+pub struct SchemaChange&lt;'a&gt; { author: &amp;'a Author, message: &amp;'a str,
+    columns: &amp;'a [ColumnRecord], types: &amp;'a [TypeRecord] }
+impl RevisionStore {
+    pub fn write_schema(&amp;self, change: &amp;SchemaChange&lt;'_&gt;) -&gt; Result&lt;RevisionId, CheckpointError&gt;;
+    pub fn read_schema(&amp;self) -&gt; Result&lt;(Vec&lt;ColumnRecord&gt;, Vec&lt;TypeRecord&gt;), CheckpointError&gt;;
+    pub fn schema_tip(&amp;self) -&gt; Result&lt;Option&lt;RevisionId&gt;, CheckpointError&gt;;
+}</code></pre>
+<p><code>Decimal</code> is kept as a JSON string in the record to avoid float rounding; use <code>rust_decimal</code> only if it is already in <code>Cargo.lock</code>, otherwise a validated <code>String</code> newtype (no new dependency).</p>
+<ol class="steps">
+<li>Write the failing tests in <code>schema.rs</code>&rsquo;s test module: <code>schema_round_trips</code> (write two columns and one base type with a repeating group inside a repeating group, read them back equal); <code>schema_commits_on_its_own_ref</code> (after a write, <code>main</code>&rsquo;s tip is unchanged and <code>schema_tip()</code> is the returned id, whose parent is the previous schema tip); <code>record_is_sharded_two_space_json</code> (the blob at <code>columns/&lt;xx&gt;/&lt;id&gt;.json</code> ends with <code>"\n"</code> and its second line starts with two spaces); <code>problem_refuses_bad_records</code> (unknown schema; a type with both <code>groups</code> and <code>changes</code>; a base type with a parent; currency decimals 5; a group nested 6 deep: each refused with <code>InvalidTreeChange</code>-style <code>CheckpointError::InvalidSchemaChange</code>).</li>
+<li>Run <code>cargo test -p revisions schema</code>; expect compile failure (module missing).</li>
+<li>Implement the records, <code>problem()</code>, <code>to_file_bytes()</code>, and the three store methods. Commit on <code>SCHEMA_REF</code> with the ref&rsquo;s tip as parent (not <code>main</code>), reusing the tree&rsquo;s shard helpers; add <code>CheckpointError::InvalidSchemaChange(String)</code>.</li>
+<li>Run <code>cargo test -p revisions schema</code>; expect all pass. Run <code>cargo clippy -p revisions --all-targets -- -D warnings</code>; expect no warnings.</li>
+<li>Commit: <code>Lists: column and type records in Git</code>.</li>
+</ol>
+
+<h3>Task 2: List and item records in Git</h3>
+<p><b>Files:</b> create <code>crates/revisions/src/lists.rs</code>; modify <code>crates/revisions/src/tree.rs</code> (<code>KINDS</code> gains <code>"list"</code>), <code>lib.rs</code>, <code>crates/server/src/checkpoint.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>pub fn list_ref(list: Uuid) -&gt; String;                  // "refs/sharecraft/lists/&lt;list&gt;"
+pub struct ListRecord { schema: u32, id: Uuid, site: Uuid, content_type: Uuid,
+    database: String,                                   // "main" (D207)
+    description: String, created: Stamp }
+pub struct ItemRecord { schema: u32, id: Uuid, list: Uuid, content_type: TypeRef,   // serialised as "type"
+    values: Map&lt;String, Value&gt;, groups: Map&lt;String, Value&gt;,
+    created: Stamp, modified: Option&lt;Stamp&gt;, deleted: Option&lt;Stamp&gt;,
+    bin_stage: Option&lt;u8&gt;, purged: Option&lt;Stamp&gt; }
+pub struct TypeRef { id: Uuid, version: u32 }
+pub struct ListChange&lt;'a&gt; { author: &amp;'a Author, message: &amp;'a str, list: Uuid,
+    expected_tip: Option&lt;&amp;'a RevisionId&gt;,              // refuse with Stale if the ref moved
+    list_record: Option&lt;&amp;'a ListRecord&gt;, items: &amp;'a [ItemRecord], remove: &amp;'a [Uuid] }
+pub struct ItemVersion { revision: RevisionId, at: String, by: Author, message: String }
+impl RevisionStore {
+    pub fn write_list(&amp;self, change: &amp;ListChange&lt;'_&gt;) -&gt; Result&lt;RevisionId, CheckpointError&gt;;
+    pub fn list_tip(&amp;self, list: Uuid) -&gt; Result&lt;Option&lt;RevisionId&gt;, CheckpointError&gt;;
+    pub fn read_list_record(&amp;self, list: Uuid) -&gt; Result&lt;Option&lt;ListRecord&gt;, CheckpointError&gt;;
+    pub fn read_item(&amp;self, list: Uuid, item: Uuid) -&gt; Result&lt;Option&lt;ItemRecord&gt;, CheckpointError&gt;;
+    pub fn read_item_at(&amp;self, list: Uuid, item: Uuid, at: &amp;RevisionId) -&gt; Result&lt;Option&lt;ItemRecord&gt;, CheckpointError&gt;;
+    pub fn read_items(&amp;self, list: Uuid) -&gt; Result&lt;Vec&lt;ItemRecord&gt;, CheckpointError&gt;;
+    pub fn item_history(&amp;self, list: Uuid, item: Uuid, before: Option&lt;&amp;RevisionId&gt;, limit: usize)
+        -&gt; Result&lt;Vec&lt;ItemVersion&gt;, CheckpointError&gt;;   // newest first; commits whose blob for the item changed
+}</code></pre>
+<p><code>remove</code> deletes item files outright; it is used only by the take-back of a create. Purge keeps a tombstone instead. An item&rsquo;s <code>version</code> in PostgreSQL and in the API is the <code>RevisionId</code> of the commit that last changed its file.</p>
+<ol class="steps">
+<li>Write the failing tests: <code>items_commit_on_the_list_ref</code> (main and schema tips unchanged; the list ref&rsquo;s first commit has no parent); <code>two_lists_do_not_share_history</code>; <code>stale_tip_is_refused</code> (<code>expected_tip</code> older than the ref gives <code>CheckpointError::Stale</code>, nothing written); <code>history_lists_only_commits_that_changed_the_item</code> (three saves of A and two of B: A&rsquo;s history has three entries newest first with the right authors); <code>read_item_at_gives_the_old_values</code>; <code>tree_accepts_list_kind</code>.</li>
+<li>Run <code>cargo test -p revisions lists</code>; expect failure.</li>
+<li>Implement. Commit trees hold the full paths <code>lists/&lt;list&gt;/...</code> so a list&rsquo;s files sit where the design says. <code>item_history</code> walks first parents of the list ref, comparing the item&rsquo;s blob id with the parent&rsquo;s.</li>
+<li>Run <code>cargo test -p revisions</code>; expect all pass; clippy clean.</li>
+<li>Commit: <code>Lists: list and item records on per-list refs</code>.</li>
+</ol>
+
+<h3>Task 3: PostgreSQL mirror of definitions and lists</h3>
+<p><b>Files:</b> create <code>crates/records/migrations/0041_lists.sql</code> (LF, as <code>.gitattributes</code> pins migrations), <code>crates/records/src/list_schema.rs</code>; modify <code>crates/records/src/tree.rs</code> (<code>NodeKind::List</code>, <code>"list"</code>), <code>lib.rs</code>.</p>
+<p><b>Tables</b> (the plan fixes these names; the builder chooses indexes beyond the keys):</p>
+<pre><code>nodes.kind check gains 'list'
+list_columns_def (id uuid pk, level_site uuid null references nodes, name text, description text,
+                  grp text, kind jsonb, created_at, created_by, changed_at)
+content_types   (id uuid pk, level_site uuid null, name text, description text, parent uuid null
+                  references content_types, version int, record jsonb, created_at, created_by, changed_at)
+lists           (id uuid pk references nodes, site uuid, content_type uuid references content_types,
+                  database text default 'main', table_no int unique,          -- lt_&lt;table_no&gt;
+                  next_column int default 1, next_group int default 1,
+                  synced_tip text null,                                       -- list ref tip mirrored
+                  structure_pending boolean default false, unavailable boolean default false)
+list_column_map (list_id uuid, column_id uuid, group_id uuid null, physical text, pg_type text,
+                  primary key (list_id, column_id))
+list_group_map  (list_id uuid, group_id uuid, parent_group uuid null, repeating bool,
+                  physical text null,                                         -- null for single groups
+                  primary key (list_id, group_id))
+schema_sync     (only_row bool pk default true check (only_row), synced_tip text)
+create sequence list_table_no</code></pre>
+<p><b>Interfaces produced</b> (on <code>Db</code>): <code>upsert_column(&amp;ColumnRecord)</code>, <code>upsert_type(&amp;TypeRecord)</code>, <code>columns(level: Option&lt;Uuid&gt;) -&gt; Vec&lt;ColumnRow&gt;</code> (org columns plus the site&rsquo;s when <code>Some</code>), <code>types(level)</code>, <code>column(id)</code>, <code>content_type(id)</code>, <code>lists_of_type(type_id) -&gt; Vec&lt;Uuid&gt;</code>, <code>list(id) -&gt; Option&lt;ListRow&gt;</code>, <code>insert_list(&amp;ListRecord) -&gt; ListRow</code> (takes the next <code>table_no</code>), <code>schema_synced_tip()</code>, <code>set_schema_synced_tip(&amp;str)</code>.</p>
+<ol class="steps">
+<li>Write failing tests in <code>list_schema.rs</code> using <code>test_support::TestDb</code>: <code>definitions_round_trip</code>; <code>site_sees_org_and_own_columns_only</code>; <code>table_numbers_never_repeat</code> (two lists get different <code>table_no</code>; deleting one does not free its number); <code>node_kind_list_is_accepted</code>.</li>
+<li>Run <code>cargo xtask test -p records list_schema</code>; expect failure.</li>
+<li>Write the migration and the functions.</li>
+<li>Run the same command; expect pass. Run <code>cargo xtask test -p records tree</code> to see the kind change broke nothing.</li>
+<li>Commit: <code>Lists: definitions and lists in PostgreSQL</code>.</li>
+</ol>
+
+<h3>Task 4: Resolving a type</h3>
+<p><b>Files:</b> create <code>crates/server/src/lists/mod.rs</code>, <code>crates/server/src/lists/structure.rs</code>; modify <code>crates/server/src/lib.rs</code> (<code>mod lists</code>).</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>pub struct ResolvedType { id: Uuid, version: u32, chain: Vec&lt;(Uuid, u32)&gt;,   // self first, then parents
+    root: ResolvedGroup }                                // the item itself, id = type id, repeating = false
+pub struct ResolvedGroup { id: Uuid, name: String, repeating: bool,
+    fields: Vec&lt;ResolvedField&gt;, groups: Vec&lt;ResolvedGroup&gt; }
+pub struct ResolvedField { column: ColumnRecord, uses: FieldUse }
+pub fn resolve(type_id: Uuid, types: &amp;HashMap&lt;Uuid, TypeRecord&gt;, columns: &amp;HashMap&lt;Uuid, ColumnRecord&gt;)
+    -&gt; Result&lt;ResolvedType, StructureError&gt;;
+pub enum StructureError { UnknownType(Uuid), UnknownColumn(Uuid), UnknownGroup(Uuid), Cycle,
+    DuplicateColumn(Uuid), DuplicateGroup(Uuid), TooDeep, TooManyFields, WrongLevel(Uuid) }
+impl ResolvedType { pub fn field(&amp;self, column: Uuid) -&gt; Option&lt;(&amp;ResolvedField, &amp;ResolvedGroup)&gt;;
+                    pub fn group(&amp;self, id: Uuid) -&gt; Option&lt;&amp;ResolvedGroup&gt;; }</code></pre>
+<p>D205: a derived type applies its <code>changes</code> to its parent&rsquo;s resolved tree in order. A parent change reaches it except where it changed the same thing: a <code>ChangeUse</code> in the child wins over the parent&rsquo;s use of that column; a child&rsquo;s <code>Remove</code> keeps the thing removed even if the parent changes it. A change naming something the parent no longer has is skipped, not an error (the parent may have removed it). A column appears at most once in a resolved type. An org type may use only org columns; a site type org columns and its own site&rsquo;s.</p>
+<ol class="steps">
+<li>Write failing unit tests: <code>base_type_resolves_as_written</code>; <code>derived_adds_and_removes</code>; <code>parent_change_reaches_child</code> (parent adds Approved by; child that added Cost centre has both, check 4 of the design); <code>child_change_use_wins</code>; <code>child_removal_survives_parent_change</code>; <code>change_on_missing_target_is_skipped</code>; <code>cycle_is_refused</code>; <code>sixth_level_is_too_deep</code>; <code>org_type_cannot_use_site_column</code>; <code>column_used_twice_is_refused</code>.</li>
+<li>Run <code>cargo test -p server --lib lists::structure</code>; expect failure.</li>
+<li>Implement <code>resolve</code>.</li>
+<li>Run again; expect pass; clippy clean.</li>
+<li>Commit: <code>Lists: resolving derived types</code>.</li>
+</ol>
+
+<h3>Task 5: Columns and types: changes, permissions, events, routes</h3>
+<p><b>Files:</b> create <code>crates/server/src/lists/schema.rs</code>, <code>crates/server/src/api/list_schema.rs</code>; modify <code>crates/server/src/api/mod.rs</code>; test <code>crates/server/tests/list_types.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>pub async fn create_column(state, actor: &amp;User, level: Level, new: NewColumn) -&gt; Result&lt;ColumnRecord, ListError&gt;;
+pub async fn change_column(state, actor, id: Uuid, change: ColumnEdit) -&gt; Result&lt;ColumnRecord, ListError&gt;;
+pub async fn create_type(state, actor, level: Level, new: NewType) -&gt; Result&lt;TypeRecord, ListError&gt;;
+pub async fn change_type(state, actor, id: Uuid, edit: TypeEdit, expected_version: u32) -&gt; Result&lt;TypeRecord, ListError&gt;;
+pub async fn resolved(state, type_id: Uuid) -&gt; Result&lt;ResolvedType, ListError&gt;;
+pub enum ListError { Access(AccessError), Structure(StructureError), InvalidValue { column: Uuid, reason: String },
+    ItemChanged(Box&lt;ItemRecord&gt;), TypeChanged, TooLarge, Unavailable, KindChange, Git(CheckpointError), Db(DbError) }</code></pre>
+<p><code>ListError</code> maps to: <code>Access</code> as today; <code>Structure</code> 422 <code>invalid_structure</code>; <code>InvalidValue</code> 422 <code>invalid_value</code> with <code>column</code>; <code>ItemChanged</code> 409 <code>item_changed</code> with <code>item</code>; <code>TypeChanged</code> 409 <code>type_changed</code>; <code>TooLarge</code> 413; <code>Unavailable</code> 503 <code>unavailable</code>; <code>KindChange</code> 422 <code>kind_change_not_yet</code> (changing a column&rsquo;s kind arrives in plan 3; renames, description, group, choices added or recoloured, lengths raised are allowed now).</p>
+<p>Routes: <code>GET/POST /api/columns?site=&lt;id&gt;</code> (no <code>site</code>: organisation), <code>PATCH /api/columns/{id}</code>, <code>GET/POST /api/types?site=&lt;id&gt;</code>, <code>GET /api/types/{id}</code> (the record and its <code>resolved</code> tree), <code>PUT /api/types/{id}</code> with <code>version</code>. Reading needs a signed-in account (site level: <code>view</code> on the site). Every change: the same order as the tree&rsquo;s write path &mdash; judge, write Git on <code>refs/sharecraft/schema</code>, mirror in one transaction that judges again and writes the event, take back on refusal. Events: <code>column.created</code>, <code>column.changed</code>, <code>content_type.created</code>, <code>content_type.changed</code> (detail: ids and the new version). A type change then calls <code>tables::apply_to_lists(state, type_id)</code> from Task 6 (in this task, an empty function with a comment naming Task 6; Task 6 fills it in).</p>
+<ol class="steps">
+<li>Write failing integration tests in <code>list_types.rs</code> (use the <code>call</code>/<code>answer</code> helpers pattern of <code>tests/libraries.rs</code>): <code>admin_makes_org_columns_and_purchase_order</code> (design check 1: Supplier, Status choice, Order date, Amount currency, Product lookup, Quantity, Unit price, Serial; type with Lines holding Serial numbers; GET gives the resolved tree); <code>site_manager_makes_site_type_derived_from_org</code>; <code>non_admin_cannot_change_org_definitions</code> (403); <code>member_without_manage_site_cannot_make_site_columns</code> (403); <code>stale_type_version_is_409</code>; <code>kind_change_is_refused_for_now</code>; <code>definitions_are_in_git_on_schema_ref</code> (read with <code>server.store().read_schema()</code>); <code>events_name_ids_only</code>.</li>
+<li>Run <code>cargo xtask test -p server --test list_types</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run again; expect pass. Clippy on <code>server</code>.</li>
+<li>Commit: <code>Lists: columns and content types over HTTP</code>.</li>
+</ol>
+
+<h3>Task 6: A list&rsquo;s tables</h3>
+<p><b>Files:</b> create <code>crates/records/src/list_tables.rs</code>, <code>crates/server/src/lists/tables.rs</code>; modify <code>crates/server/src/lists/schema.rs</code> (wire <code>apply_to_lists</code>), the periodic loop in <code>crates/server/src/links.rs</code> beside <code>tree::purge_due</code> (retry pending lists).</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>// records
+pub fn item_table(table_no: i32) -&gt; String;                     // "lt_17"
+pub fn group_table(table_no: i32, group_no: i32) -&gt; String;    // "lt_17_g_3"
+pub fn pg_type(kind: &amp;ColumnKind) -&gt; (&amp;'static str, bool);    // (type, has _shown column)
+pub struct StructureStep { .. }                                 // one DDL statement and the map row it records
+impl Db {
+    pub async fn list_map(&amp;self, list: Uuid) -&gt; Result&lt;ListMap, DbError&gt;;   // columns and groups by id
+    pub async fn apply_steps(&amp;self, list: Uuid, steps: &amp;[StructureStep]) -&gt; Result&lt;Applied, DbError&gt;;
+        // each step in its own transaction with lock_timeout 2s; stops at the first lock timeout
+        // and returns Applied::Pending (structure_pending = true); indexes CONCURRENTLY outside a transaction
+}
+// server
+pub fn plan_structure(resolved: &amp;ResolvedType, map: &amp;ListMap) -&gt; Vec&lt;StructureStep&gt;;
+pub async fn apply_structure(state: &amp;AppState, list: Uuid) -&gt; Result&lt;bool, ListError&gt;;  // true when done
+pub async fn apply_to_lists(state: &amp;AppState, type_id: Uuid) -&gt; Result&lt;(), ListError&gt;;  // lists of the type and of types derived from it, one at a time
+pub async fn retry_pending(state: &amp;AppState) -&gt; usize;</code></pre>
+<p>Item table columns, in this order: <code>id uuid primary key</code>, <code>version text not null</code>, <code>type_version int not null</code>, <code>created_at</code>, <code>created_by uuid</code>, <code>modified_at</code>, <code>modified_by uuid</code>, <code>deleted_at timestamptz null</code>, <code>bin_stage smallint null</code>, <code>deleted_with uuid null</code>, <code>unconverted boolean not null default false</code>, then the fields. Group tables: <code>id uuid primary key</code>, <code>item_id uuid not null references lt_&lt;n&gt;(id) on delete cascade</code>, <code>parent_entry_id uuid null</code>, <code>pos int not null</code>, then fields; indexes on <code>item_id</code> and <code>parent_entry_id</code>. Single groups&rsquo; fields go into the nearest repeating ancestor&rsquo;s table, or the item table (D217). <code>plan_structure</code> only adds and drops (kind changes are plan 3): a field in the type but not the map is added; a field in the map but not the type is dropped; likewise group tables; indexed and unique uses get <code>CREATE [UNIQUE] INDEX CONCURRENTLY</code>, unique ones on <code>(c_n) where deleted_at is null</code>. When a list&rsquo;s steps finish, record <code>list.structure.changed</code> (detail: the list, counts of columns and tables added and dropped).</p>
+<ol class="steps">
+<li>Write failing tests. Unit (server): <code>plan_for_new_list_creates_everything</code>; <code>plan_adds_only_whats_missing</code>; <code>plan_drops_removed_field_and_group</code>; <code>single_group_fields_live_in_parent_table</code>. Records (TestDb): <code>names_are_generated_only</code> (a column named <code>"; drop table nodes; --</code> produces DDL containing only <code>lt_</code>/<code>c_</code> names); <code>lock_timeout_leaves_list_pending</code> (hold <code>ACCESS SHARE</code> in an open transaction on <code>lt_n</code>, apply an add: returns pending within about 2.5 s, <code>structure_pending</code> true; release, retry succeeds); <code>person_and_lookup_get_shown_columns</code>.</li>
+<li>Run <code>cargo xtask test -p records list_tables</code> and <code>cargo test -p server --lib lists::tables</code>; expect failure.</li>
+<li>Implement, then wire <code>apply_to_lists</code> into <code>change_type</code> and <code>retry_pending</code> into the periodic loop.</li>
+<li>Run both again; expect pass.</li>
+<li>Commit: <code>Lists: generated tables per list and per repeating group</code>.</li>
+</ol>
+
+<h3>Task 7: Creating lists</h3>
+<p><b>Files:</b> modify <code>crates/server/src/tree.rs</code> (a <code>create_list</code> beside <code>create_library</code>: kind <code>List</code> only directly in a site, <code>manage_site</code>; list nodes cannot hold children, be moved or copied: <code>WrongPlace</code>); create <code>crates/server/src/api/lists.rs</code>; test <code>crates/server/tests/lists.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>pub async fn create_list(state, actor: &amp;User, site: NodeId, id: NodeId, name: &amp;str,
+    content_type: Uuid, description: &amp;str) -&gt; Result&lt;Applied, ListError&gt;;
+// order: judge (manage_site; type visible at this site), tree record on main, list.json on the
+// list ref, PostgreSQL (node + lists row) in one transaction, then apply_structure.
+// A list whose structure is still pending answers reads normally and saves with 503 until it is done.
+POST /api/sites/{id}/lists     {name, type, description}  -&gt; 201 {id, name, type, ...}
+GET  /api/lists/{id}           -&gt; {id, name, site, type: {id, version, name}, resolved, can: {add, edit, delete, manage}}
+GET  /api/sites/{id}/lists     -&gt; the lists the caller can view</code></pre>
+<p>Rename and delete of a list go through the existing tree operations (<code>TreeOp::Rename</code>, <code>TreeOp::Delete</code> to the site&rsquo;s bin, D215); purging the node drops its tables. Extend those paths for the new kind.</p>
+<ol class="steps">
+<li>Write failing tests: <code>site_manager_creates_lists_on_two_sites</code> (design check 2: Inventory items and Purchase orders on A, Purchase orders on B with a derived type made through the types routes); <code>member_cannot_create_list</code>; <code>list_record_is_on_its_own_ref_and_node_on_main</code>; <code>list_tables_exist_after_create</code> (query <code>information_schema.columns</code> through <code>records_db()</code>); <code>org_type_change_reaches_both_lists</code> (design check 4); <code>hostile_names_are_only_data</code> (review focus 3); <code>deleted_list_goes_to_site_bin_and_purge_drops_tables</code>; <code>list_cannot_hold_folders_or_move</code>.</li>
+<li>Run <code>cargo xtask test -p server --test lists</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run again; expect pass. Run <code>cargo xtask test -p server --test libraries --test nodes</code> to see the tree changes broke nothing.</li>
+<li>Commit: <code>Lists: lists as site nodes</code>.</li>
+</ol>
+
+<h3>Task 8: Saving and reading items</h3>
+<p><b>Files:</b> create <code>crates/server/src/lists/values.rs</code>, <code>crates/server/src/lists/items.rs</code>; extend <code>records/src/list_tables.rs</code> and <code>api/lists.rs</code>; test <code>crates/server/tests/list_items.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>// values.rs
+pub fn check_item(resolved: &amp;ResolvedType, incoming: &amp;ItemInput, previous: Option&lt;&amp;ItemRecord&gt;,
+    people: &amp;HashMap&lt;Uuid, String&gt;, targets: &amp;HashMap&lt;Uuid, String&gt;) -&gt; Result&lt;CheckedItem, ListError&gt;;
+    // fills defaults; enforces required, read_only (keeps previous), limits; gives entries without
+    // an id a new UUID v4; refuses duplicate entry ids; keeps values of columns not in the type
+    // unchanged from `previous` (review focus 1); stamps person names and lookup shown text from
+    // the maps; `CheckedItem` holds the ItemRecord and the RowSet below
+pub struct RowSet { item: Vec&lt;(String, SqlValue)&gt;, groups: Vec&lt;GroupRow&gt; }   // physical names from ListMap
+// items.rs
+pub async fn save_item(state, actor: &amp;User, list: Uuid, item: Option&lt;Uuid&gt;, input: ItemInput,
+    base_version: Option&lt;String&gt;) -&gt; Result&lt;SavedItem, ListError&gt;;   // SavedItem { item: ItemRecord, version: String }
+pub async fn item(state, actor, list, item) -&gt; Result&lt;(ItemRecord, String), ListError&gt;;  // from Git, upgraded (D214)
+pub async fn page(state, actor, list, offset: u32, limit: u32) -&gt; Result&lt;ItemPage, ListError&gt;;  // from PostgreSQL
+// records
+impl Db { pub async fn write_item(&amp;self, list: Uuid, actor: UserId, needs: Perms, base: Option&lt;&amp;str&gt;,
+             version: &amp;str, rows: &amp;RowSet, event: NewEvent) -&gt; Result&lt;(), WriteRefused&gt;;
+          pub async fn item_page(&amp;self, list: Uuid, map: &amp;ListMap, offset: i64, limit: i64) -&gt; Result&lt;Vec&lt;Value&gt;, DbError&gt;; }
+POST /api/lists/{id}/items                 {values, groups}               -&gt; 201 {item, version}
+GET  /api/lists/{id}/items?offset=&amp;limit=  (limit 1..=200, default 50; newest first)  -&gt; {items, total}
+GET  /api/lists/{id}/items/{item}          -&gt; {item, version}
+PUT  /api/lists/{id}/items/{item}          {values, groups, version}       -&gt; 200 {item, version}</code></pre>
+<p>Write path, under the list&rsquo;s in-process lock (<code>lists::locks</code>, a map of <code>tokio::sync::Mutex</code> per list): judge <code>add</code> or <code>edit</code>; read the item&rsquo;s current version from PostgreSQL; if it differs from <code>base_version</code>, answer <code>ItemChanged</code> with the item from Git, before any commit; check values (refuse before Git); commit on the list ref with <code>expected_tip</code>, credited to the person, message <code>list: add &lt;item&gt;</code> or <code>list: change &lt;item&gt;</code>; then <code>write_item</code> in one transaction that judges again, checks the version again, upserts the row, deletes and re-inserts group rows, records <code>list.item.created</code> or <code>list.item.changed</code>, and sets <code>lists.synced_tip</code>. If PostgreSQL refuses (permission gone, unique value taken), commit the take-back (previous file, or remove it for a create) and answer the refusal. If PostgreSQL fails after it was allowed, set <code>lists.unavailable</code>, answer 503, and run the repair of Task 11 for that list; saves answer 503 until it succeeds. People names come from accounts; lookup shown text from the target list&rsquo;s row <code>c_&lt;shown&gt;</code> (target must be readable by the person, D221; otherwise <code>invalid_value</code>). <code>GET</code> of an item also returns <code>readable_lists</code>, the lookup target lists the caller can view, so the form links a lookup only when it may (D221). An item&rsquo;s JSON size counts towards the site&rsquo;s quota through the existing reservation path (<code>records::Reservation</code>), refused with the existing quota answer (D224).</p>
+<ol class="steps">
+<li>Write failing unit tests in <code>values.rs</code>: one per kind for good and bad values (review focus 4: currency 5 decimals, 10^16 currency, <code>2026-02-30</code>, unknown choice, text over max); <code>required_missing_is_refused</code>; <code>read_only_keeps_previous</code>; <code>item_keeps_values_of_removed_columns</code>; <code>new_entries_get_ids_and_duplicates_are_refused</code>; <code>thousand_and_first_entry_is_refused</code>.</li>
+<li>Write failing integration tests in <code>list_items.rs</code>: <code>add_purchase_order_with_lines_and_serials</code> (design check 3, first half; the row and three group rows are in PostgreSQL; the JSON is in Git at the right path); <code>nested_entries_keep_ids_through_reorder</code> (review focus 5); <code>stale_version_is_409_with_current_item</code>; <code>concurrent_saves_one_wins</code> (review focus 2: two PUTs from the same version joined with <code>tokio::join!</code>); <code>bad_values_are_refused_before_git</code> (list ref tip unchanged); <code>viewer_cannot_add</code>; <code>editor_without_edit_cannot_change</code>; <code>lookup_to_unreadable_list_is_refused</code>; <code>large_item_is_413</code>; <code>page_lists_newest_first_with_total</code>; <code>one_line_matches_both_conditions</code> (design check 7: a direct SQL <code>EXISTS</code> on the Lines table through <code>records_db()</code>, proving the shape; the view filter is plan 2).</li>
+<li>Run <code>cargo test -p server --lib lists::values</code> and <code>cargo xtask test -p server --test list_items</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run both; expect pass; clippy clean.</li>
+<li>Commit: <code>Lists: saving items in Git and their tables</code>.</li>
+</ol>
+
+<h3>Task 9: History and restore</h3>
+<p><b>Files:</b> extend <code>lists/items.rs</code>, <code>api/lists.rs</code>; tests in <code>list_items.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>GET  /api/lists/{id}/items/{item}/history?before=&lt;version&gt;&amp;limit=   (limit 1..=100, default 50)
+     -&gt; {versions: [{version, at, by: {id, name}, changed: [column or group ids]}], more: bool}
+GET  /api/lists/{id}/items/{item}/versions/{version}  -&gt; {item}   (the old values, upgraded for display)
+POST /api/lists/{id}/items/{item}/restore  {from: &lt;old version&gt;, version: &lt;current&gt;}  -&gt; 200 {item, version}
+pub fn changed_fields(old: &amp;ItemRecord, new: &amp;ItemRecord) -&gt; Vec&lt;Uuid&gt;;   // column ids, and group ids whose entries differ</code></pre>
+<p>Restore is a new save of the old values through <code>save_item</code> (needs <code>edit</code>, carries the current version, so a clash is a 409 like any save).</p>
+<ol class="steps">
+<li>Write failing tests: <code>history_shows_each_save_with_its_person</code> (design check 3: Ann creates, Bob changes Amount, Ann removes a line: three versions newest first, the right names, <code>changed</code> right); <code>restore_makes_a_new_version</code>; <code>restore_from_a_stale_version_is_409</code>; <code>history_pages_with_before</code>; <code>changed_fields_names_groups</code> (unit).</li>
+<li>Run <code>cargo xtask test -p server --test list_items history</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass.</li>
+<li>Commit: <code>Lists: item History and restore</code>.</li>
+</ol>
+
+<h3>Task 10: Deleting items and the list&rsquo;s bin</h3>
+<p><b>Files:</b> extend <code>lists/items.rs</code>, <code>records/src/list_tables.rs</code>, <code>api/lists.rs</code>; modify <code>crates/server/src/links.rs</code> (call <code>lists::items::purge_due</code> beside <code>tree::purge_due</code>); test <code>crates/server/tests/list_bin.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>DELETE /api/lists/{id}/items/{item}?version=     -&gt; 204   (delete; stage 1)
+GET    /api/lists/{id}/bin?stage=1|2             -&gt; {entries: [{item, title, deleted_at, deleted_by, stage}]}
+POST   /api/lists/{id}/bin/{item}/restore        -&gt; 200 {item, version}   (needs delete)
+POST   /api/lists/{id}/bin/{item}/second-stage   -&gt; 204                   (needs delete)
+POST   /api/lists/{id}/bin/{item}/purge          -&gt; 204                   (second stage only; manage_site)
+pub async fn purge_due(state: &amp;AppState, now: OffsetDateTime) -&gt; usize;</code></pre>
+<p>Delete writes <code>deleted</code> and <code>bin_stage: 1</code> into the JSON and sets <code>deleted_at</code>, <code>bin_stage</code> on the row; pages leave deleted rows out. Purge writes a tombstone (<code>purged</code>) to Git and deletes the row (group rows cascade). Timings follow the site bin: <code>BIN_DAYS</code> in the first stage, then the second, as <code>tree::purge_due</code> does. &ldquo;Title&rdquo; is the first text field of the type. Events: <code>list.item.deleted</code>, <code>list.item.restored</code>, and the purge event the site bin writes, with the list node.</p>
+<ol class="steps">
+<li>Write failing tests: <code>delete_restore_purge_round_trip</code>; <code>deleted_items_leave_pages</code>; <code>purge_needs_second_stage_and_manage_site</code>; <code>purge_due_moves_and_purges_by_age</code> (call <code>purge_due</code> with <code>now</code> 94 and 188 days on); <code>purged_item_keeps_history_in_git</code>; <code>delete_from_stale_version_is_409</code>.</li>
+<li>Run <code>cargo xtask test -p server --test list_bin</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass.</li>
+<li>Commit: <code>Lists: the list's recycle bin</code>.</li>
+</ol>
+
+<h3>Task 11: Start-up repair from Git</h3>
+<p><b>Files:</b> create <code>crates/server/src/lists/reconcile.rs</code>; modify <code>crates/server/src/lib.rs</code> (call it after <code>tree::reconcile</code>, before serving); test <code>crates/server/tests/list_reconcile.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>pub struct ListsReport { definitions: usize, lists: usize, compared: usize, rewritten: usize, failed: Vec&lt;(Uuid, String)&gt; }
+pub async fn reconcile(state: &amp;AppState) -&gt; Result&lt;ListsReport, ListError&gt;;
+pub async fn repair_list(state: &amp;AppState, list: Uuid) -&gt; Result&lt;usize, ListError&gt;;   // rows rewritten; clears `unavailable`</code></pre>
+<p>Order: if the schema ref tip differs from <code>schema_sync</code>, upsert every column and type. For each list node in the tree: ensure its <code>lists</code> row (from <code>list.json</code>), run <code>apply_structure</code> (missing tables are created, which is how a dropped table comes back), then compare the list ref tip with <code>synced_tip</code>; only on a difference (or a table just created) read every item from Git and upsert rows whose <code>version</code> differs, delete rows with no live file. A list that fails is reported and marked <code>unavailable</code>; the others carry on. One line is logged with the counts, as the tree&rsquo;s report is.</p>
+<ol class="steps">
+<li>Write failing tests (with <code>StoppableServer</code>): <code>dropped_tables_are_rebuilt_from_git</code> (design check 9: add items, stop, drop every <code>lt_</code> table and the map rows, start: pages and items answer the same as before); <code>rows_missing_after_a_crash_are_restored</code> (write an item to Git directly with <code>write_list</code>, start, it appears); <code>row_without_a_file_is_removed</code>; <code>unchanged_lists_are_not_read_in_full</code> (report <code>compared</code> 0 on a second start); <code>one_broken_list_does_not_stop_others</code>; <code>unavailable_list_recovers_after_repair</code>.</li>
+<li>Run <code>cargo xtask test -p server --test list_reconcile</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass.</li>
+<li>Commit: <code>Lists: start-up repair from Git</code>.</li>
+</ol>
+
+<h3>Task 12: The columns and types page</h3>
+<p><b>Files:</b> create <code>web/types.html</code>, <code>web/types.js</code>, <code>web/type-model.js</code>, <code>web/type-model.test.mjs</code>; link it from the Admin centre&rsquo;s settings index (<code>web/admin-settings-index.js</code>, organisation level) and from site settings (site level, <code>types.html?site=&lt;id&gt;</code>).</p>
+<p><b>Interfaces produced</b> (<code>type-model.js</code>, pure functions over the JSON of Task 1):</p>
+<pre><code>export function emptyType(level)                       // {level, name: '', fields: [], groups: []}
+export function addField(type, groupId, column)        // groupId null = the item; returns a new type
+export function addGroup(type, parentId, name, repeating)   // new group with crypto.randomUUID()
+export function removeNode(type, id)
+export function moveNode(type, id, delta)              // within its siblings; -1 up, +1 down
+export function setUse(type, columnId, patch)
+export function diffFromParent(resolvedParent, edited) // the TypeChange list a derived type stores
+export function depth(type)                            // for the 5-level limit</code></pre>
+<p>The page: a tab for Columns (a table with name, kind, group, level; a dialog to add or edit, the kind fixed once saved) and one for Types (a list; the editor shows the tree with indented groups, &ldquo;Add field&rdquo;, &ldquo;Add group&rdquo; with a Repeating switch, up/down buttons and Remove on every row so it all works by keyboard, and a &ldquo;Derive from&rdquo; picker for new types). Saving sends <code>version</code>; a 409 says someone else changed the type and offers to reload. Follow the look of the existing settings pages; reuse <code>common.js</code> and <code>menu.js</code>.</p>
+<ol class="steps">
+<li>Write failing tests in <code>type-model.test.mjs</code>: <code>addGroup nests to five levels and refuses the sixth</code>; <code>moveNode keeps ids</code>; <code>removeNode removes children</code>; <code>diffFromParent gives AddField, Remove and ChangeUse</code>; <code>functions never mutate their input</code>.</li>
+<li>Run <code>node --test web/type-model.test.mjs</code>; expect failure.</li>
+<li>Implement the model, then the page.</li>
+<li>Run the test again; expect pass. Then check the page in the browser pane (preview server built into <code>J:\cargo-target\sharecraft-lists</code>): make the design&rsquo;s check-1 columns and Purchase order type by keyboard only, at 375 px and in dark mode; screenshot both.</li>
+<li>Commit: <code>Lists: columns and types page</code>.</li>
+</ol>
+
+<h3>Task 13: The list page and the item form</h3>
+<p><b>Files:</b> create <code>web/list.html</code>, <code>web/list.js</code>, <code>web/list-form.js</code>, <code>web/list-values.js</code>, <code>web/list-values.test.mjs</code>, <code>web/list-form.test.mjs</code>; modify <code>web/site.js</code> (&ldquo;New list&rdquo; for those with <code>manage_site</code>, a dialog with name and type; lists shown on the site home beside libraries) and the navigation so <code>list.html?id=</code> opens from the site.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>// list-values.js: per kind, for the viewer's locale and time zone
+export function formatValue(column, value, locale, timeZone)   // text shown in a cell
+export function parseInput(column, text)                       // {ok, value} or {ok: false, reason}
+// list-form.js: pure model of an open item
+export function formModel(resolved, item)          // fields and nested entries, ready to draw
+export function addEntry(model, groupId, parentEntryId)
+export function moveEntry(model, entryId, delta)
+export function removeEntry(model, entryId)
+export function toInput(model)                     // {values, groups} for POST/PUT</code></pre>
+<p>The page: the list&rsquo;s name, a table of items (the item-level fields that are not hidden, newest first, paging of 50), &ldquo;New item&rdquo;, and a form that opens beside the table on wide screens and over it at 375 px. The form draws fields by kind (text, number, currency with its code, date or date-and-time, a switch, choices as a select or ticks, people and lookups as a search box listing matches), groups as nested sections with &ldquo;Add&rdquo;, up/down and Remove on each entry. Save sends <code>version</code>; a 409 in this plan shows &ldquo;Ann Tester saved this item meanwhile&rdquo; with Reload (the merge is plan 4). A History panel lists versions with what changed and Restore; a Recycle bin panel lists deleted items with Restore and, for managers, Purge.</p>
+<ol class="steps">
+<li>Write failing tests: in <code>list-values.test.mjs</code>, <code>currency formats with its code and decimals</code>, <code>parseInput refuses 2026-02-30</code>, <code>date-and-time uses the given time zone</code>, <code>choice outside the list is refused</code>; in <code>list-form.test.mjs</code>, <code>addEntry under a nested entry sets its parent</code>, <code>moveEntry keeps ids</code>, <code>removeEntry drops its children</code>, <code>toInput matches the item JSON shape</code>.</li>
+<li>Run <code>node --test web/list-values.test.mjs web/list-form.test.mjs</code>; expect failure.</li>
+<li>Implement the modules, then the page and the site-page changes.</li>
+<li>Run the tests; expect pass. Then in the browser pane, as one test account, carry out design check 3 end to end (a purchase order with two lines and serial numbers, reorder, remove, History, restore, delete and restore from the bin), by keyboard, at 375 px and in dark mode; screenshot the form and the History panel.</li>
+<li>Commit: <code>Lists: list page and item form</code>.</li>
+</ol>
+
+<h3>Task 14: Documentation</h3>
+<p><b>Files:</b> modify <code>BUILDING.html</code> (a new section &ldquo;Lists&rdquo;: Git layout and refs, the tables and the mapping, the write path, the bin, the repair, the routes and events; banded tables as the rest), <code>scope.html</code> (SC-03, SC-04, SC-06 marked as started with a link to the design; and line 352, which still says file-share and GitHub write-back are not built: they are, in <code>main</code> since <code>7187385</code>).</p>
+<ol class="steps">
+<li>Write the section and the two scope changes.</li>
+<li>Open both files in the browser pane; check the new tables band and nothing else moved.</li>
+<li>Commit: <code>Lists: BUILDING and scope</code>.</li>
+</ol>
+
+<h2>After the last task</h2>
+<ul class="band">
+<li>Run locally: <code>cargo clippy --workspace --all-targets -- -D warnings</code>, <code>node --test web/*.test.mjs</code>, and the new test files. The full test run is GitHub&rsquo;s <code>check.yml</code>, which needs a push: ask the owner first.</li>
+<li>Write plans 2 to 4 from the merged interfaces.</li>
+</ul>
+</main>
+</body>
+</html>

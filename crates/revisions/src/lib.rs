@@ -10,7 +10,9 @@
 mod blobs;
 pub mod brand;
 mod libraries;
+mod lists;
 mod meta;
+mod schema;
 mod sites;
 mod store;
 mod tree;
@@ -27,7 +29,16 @@ pub use libraries::{
     HERO_POINT_MAX, HERO_ZOOM_MAX, HERO_ZOOM_MIN, HeroFrame, LIBRARY_KINDS, LIBRARY_SCHEMA,
     LibraryFields, LibraryRecord,
 };
+pub use lists::{
+    ItemRecord, ItemVersion, ListChange, ListRecord, ListRepairScope, ListRepairSnapshot, TypeRef,
+    VersionedItem, accepted_item_change, list_ref,
+};
 pub use meta::{Author, Meta};
+pub use schema::{
+    Choice, ColumnKind, ColumnRecord, Decimal, FieldUse, GroupDef, Level, ParseDecimalError,
+    SCHEMA_REF, SchemaChange, SchemaDefinitionKind, SchemaReadFailure, SchemaSnapshot, TypeChange,
+    TypeRecord,
+};
 pub use sites::{
     HubRecord, MAX_DESCRIPTION_CHARS, MAX_TEMPLATE_NAME_CHARS, NavItem, NavTarget, OrgNavigation,
     SITE_KINDS, SITE_SCHEMA, SiteRecord, SiteTheme, SitesChange, TemplateBody, TemplateFolder,
@@ -163,6 +174,9 @@ pub enum CheckpointError {
     /// A tree change had no records, or a record with an unknown schema or kind.
     #[error("invalid tree change: {0}")]
     InvalidTreeChange(String),
+    /// A schema change had no records, or contained an invalid column or content type.
+    #[error("invalid schema change: {0}")]
+    InvalidSchemaChange(String),
     /// The checkpointer does not keep a content tree.
     #[error("this checkpointer does not support the content tree")]
     Unsupported,

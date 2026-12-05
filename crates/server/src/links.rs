@@ -176,6 +176,7 @@ fn page_for(node: &Node, editor: Option<Editor>) -> String {
     match node.kind {
         NodeKind::Site => format!("/site.html?id={id}"),
         NodeKind::Library | NodeKind::Folder => format!("/library.html?id={id}"),
+        NodeKind::List => format!("/list.html?id={id}"),
         NodeKind::Document if editor == Some(Editor::Text) => format!("/doc.html#{id}"),
         NodeKind::Document => format!("/file.html?doc={id}"),
     }
@@ -342,8 +343,9 @@ async fn text(
 /// requests for access submitted more than a day before `now`, settles from Git the content
 /// claims pending for more than an hour, ends the upload sessions that have received nothing
 /// for a day (see [`crate::api::uploads::sweep_uploads`]), and purges the recycle bin entries
-/// whose time is up as of `now` (see [`crate::tree::purge_due`]), finishes every site purge a
-/// stop interrupted and purges every deleted site whose time is up (see
+/// whose time is up as of `now` (see [`crate::tree::purge_due`]), advances list recycle-bin
+/// items whose stage has expired (see [`crate::lists::items::purge_due`]), finishes every site
+/// purge a stop interrupted and purges every deleted site whose time is up (see
 /// [`crate::tree::purge_due_sites`]), runs the daily holding sweep of each read-and-write S3
 /// library (see [`crate::source_write::sweep_holds`]), and erases the content
 /// nothing names that is a day old (see [`crate::projection::sweep_unnamed`]). Logs one line if
@@ -397,6 +399,8 @@ pub async fn sweep_once(state: &AppState, now: OffsetDateTime) -> usize {
     crate::blobs::settle_stale_claims(state, now).await;
     crate::api::uploads::sweep_uploads(state, now).await;
     crate::tree::purge_due(state, now).await;
+    crate::lists::items::purge_due(state, now).await;
+    crate::lists::tables::retry_pending(state).await;
     crate::tree::purge_due_sites(state, now).await;
     crate::source_write::sweep_holds(state, now).await;
     let erased = crate::projection::sweep_unnamed(state, now).await;

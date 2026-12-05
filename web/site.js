@@ -30,7 +30,7 @@ import { setupMenu } from './menu.js';
 import { showToast } from './toast.js';
 import { buildUndo, performUndo } from './undo.js';
 import { relativeTime } from './files.js';
-import { libraryCardModel, libraryIcon, ownerChip, recentAcrossLibraries, recentIcon } from './site-home.js';
+import { libraryCardModel, libraryIcon, listCardModel, ownerChip, recentAcrossLibraries, recentIcon } from './site-home.js';
 import { checklistModel, newlyDone, readWelcome, showChecklist, unsetParts, unsetText, writeWelcome } from './new-site.js';
 import { sparks } from './quests.js';
 import { motionNow } from './flee.js';
@@ -88,6 +88,7 @@ if (welcome || params.has('unset')) history.replaceState(null, '', `${location.p
 let libraryFacts = null; // what showLibraries found: { count, files, first }
 let checklistFacts = null; // people, look and hubs, read for owners only
 let newLibraryButton = null; // the New library card's button, which the checklist opens too
+let listTypes = null;
 const mayGetStarted = () => manageSite && !info?.archived && !readWelcome(me.id, siteId).dismissed;
 
 // ---- Manage site: one menu, shown only to people who may use something in it ----
@@ -277,6 +278,7 @@ $('library-kind').replaceChildren(
   ...libraryKindChoices(me.is_admin).map((choice) => h('option', { value: choice.value }, choice.label)),
 );
 const mayAddLibrary = () => manageSite && !info?.archived;
+const mayAddList = () => manageSite && !info?.archived;
 
 function githubLibraryChosen() {
   return document.querySelector('input[name="library-source"]:checked')?.value === 'github';
@@ -659,6 +661,96 @@ function newLibraryCard() {
   return h('li', { class: 'library-card new' }, button);
 }
 
+// ---- Lists: shown beside libraries, with creation only for site managers ----
+
+async function loadListTypes() {
+  if (listTypes !== null) return listTypes;
+  const result = await api('GET', `/types?site=${seg(siteId)}`);
+  listTypes = result.ok ? result.data : [];
+  if (!result.ok) showMessage($('new-list-error'), messageFor(result.error));
+  return listTypes;
+}
+
+async function openNewList(button) {
+  $('list-name').value = '';
+  $('list-description').value = '';
+  showMessage($('new-list-error'), '');
+  const types = await loadListTypes();
+  $('list-type').replaceChildren(...types.map((type) => h('option', { value: type.id }, type.name)));
+  $('list-type-note').textContent = types.length
+    ? 'A list has one content type. Its item form follows that type.'
+    : 'Make a content type under Columns and types before making a list.';
+  $('list-type').hidden = types.length === 0;
+  $('new-list-submit').disabled = types.length === 0;
+  openDialog($('new-list-dialog'), types.length ? $('list-name') : $('new-list-cancel'), button);
+}
+
+function newListCard() {
+  const button = h(
+    'button',
+    { type: 'button', class: 'new-card' },
+    h('span', { class: 'new-plus', 'aria-hidden': 'true' }, '+'),
+    'New list',
+  );
+  button.addEventListener('click', () => openNewList(button));
+  return h('li', { class: 'library-card new' }, button);
+}
+
+function listCard(list) {
+  const model = listCardModel(list);
+  const heading = model.href
+    ? h('a', { class: 'card-link', href: model.href }, model.name)
+    : h('span', {}, model.name);
+  return h(
+    'li',
+    { class: `library-card${model.unavailable ? ' unavailable' : ''}` },
+    h('span', { class: 'lib-pic list-pic', 'aria-hidden': 'true' }, '≡'),
+    h(
+      'div',
+      { class: 'lib-body' },
+      h('h3', {}, heading),
+      h('p', { class: 'lib-facts' }, model.status),
+    ),
+  );
+}
+
+async function showLists() {
+  const result = await api('GET', `/sites/${seg(siteId)}/lists`);
+  if (!result.ok) {
+    showMessage($('lists-error'), messageFor(result.error));
+    return;
+  }
+  const lists = Array.isArray(result.data) ? result.data : [];
+  $('lists').replaceChildren(...lists.map(listCard), ...(mayAddList() ? [newListCard()] : []));
+  $('lists-empty').hidden = lists.length > 0 || mayAddList();
+}
+
+$('new-list-cancel').addEventListener('click', () => $('new-list-dialog').close());
+$('new-list').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const name = $('list-name').value.trim();
+  const type = $('list-type').value;
+  if (!name) {
+    showMessage($('new-list-error'), 'Give the list a name.');
+    return $('list-name').focus();
+  }
+  if (!type) {
+    showMessage($('new-list-error'), 'Choose a content type.');
+    return $('list-type').focus();
+  }
+  showMessage($('new-list-error'), '');
+  $('new-list-submit').disabled = true;
+  const result = await api('POST', `/sites/${seg(siteId)}/lists`, {
+    name,
+    type,
+    description: $('list-description').value.trim(),
+  });
+  $('new-list-submit').disabled = false;
+  if (result.ok) return location.assign(pageFor('list', result.data.id));
+  showMessage($('new-list-error'), messageFor(result.error));
+  $('new-list-error').focus();
+});
+
 // ---- the libraries as cards, and the files changed lately across them ----
 
 /** The libraries of the site the person can see, their kinds and first pages, then both sections. */
@@ -900,7 +992,7 @@ $('gs-dismiss').addEventListener('click', () => {
 });
 
 if (mayGetStarted()) await readChecklistFacts();
-await showLibraries();
+await Promise.all([showLibraries(), showLists()]);
 settle($('get-started'));
 settleAll(); // whatever the page could not draw is put back as it was
 // What the wizard could not set on the new site is said once, with the way to try again.

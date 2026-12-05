@@ -340,6 +340,8 @@ export function pageFor(kind, id, editor) {
   switch (kind) {
     case 'site':
       return `/site.html?id=${seg(id)}`;
+    case 'list':
+      return `/list.html?id=${seg(id)}`;
     case 'library':
     case 'folder':
       return `/library.html?id=${seg(id)}`;

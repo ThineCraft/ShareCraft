@@ -1,0 +1,822 @@
+//! Creating, changing, and resolving reusable columns and content types.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use collab_core::ids::NodeId;
+use records::{AccessError, NewEvent, NodeKind, Perms, User};
+use revisions::{
+    Author, CheckpointError, ColumnKind, ColumnRecord, FieldUse, GroupDef, Level, RevisionId,
+    SchemaChange, Stamp, TypeChange, TypeRecord,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{ListError, ResolvedType, resolve};
+use crate::AppState;
+use crate::tree::{self, author_of, now_text};
+
+/// The fields supplied when a reusable column is created.
+#[derive(Clone, Debug)]
+pub struct NewColumn {
+    /// The column's lasting identifier.
+    pub id: Uuid,
+    /// Display name.
+    pub name: String,
+    /// Explanatory text.
+    pub description: String,
+    /// Gallery group used to find the column.
+    pub group: String,
+    /// Value kind and its settings.
+    pub kind: ColumnKind,
+}
+
+/// The fields of a reusable column that may be changed in this plan.
+#[derive(Clone, Debug, Default)]
+pub struct ColumnEdit {
+    /// A replacement display name.
+    pub name: Option<String>,
+    /// Replacement explanatory text.
+    pub description: Option<String>,
+    /// A replacement gallery group.
+    pub group: Option<String>,
+    /// Replacement settings. The value kind itself cannot change yet.
+    pub kind: Option<ColumnKind>,
+}
+
+/// The fields supplied when a content type is created.
+#[derive(Clone, Debug)]
+pub struct NewType {
+    /// The type's lasting identifier.
+    pub id: Uuid,
+    /// Display name.
+    pub name: String,
+    /// Explanatory text.
+    pub description: String,
+    /// The inherited type, for a derived type.
+    pub parent: Option<Uuid>,
+    /// Fields of a base type.
+    pub fields: Vec<FieldUse>,
+    /// Groups of a base type.
+    pub groups: Vec<GroupDef>,
+    /// Differences of a derived type.
+    pub changes: Vec<TypeChange>,
+}
+
+/// The fields of a content type that may be replaced by one new version.
+#[derive(Clone, Debug, Default)]
+pub struct TypeEdit {
+    /// A replacement display name.
+    pub name: Option<String>,
+    /// Replacement explanatory text.
+    pub description: Option<String>,
+    /// A replacement parent; `Some(None)` makes the type a base type.
+    pub parent: Option<Option<Uuid>>,
+    /// Replacement base fields.
+    pub fields: Option<Vec<FieldUse>>,
+    /// Replacement base groups.
+    pub groups: Option<Vec<GroupDef>>,
+    /// Replacement derived changes.
+    pub changes: Option<Vec<TypeChange>>,
+}
+
+/// Creates a reusable column, writing Git before its PostgreSQL mirror and event.
+///
+/// # Errors
+/// Returns an access, Git, or database failure without answering a partial success.
+pub async fn create_column(
+    state: &AppState,
+    actor: &User,
+    level: Level,
+    new: NewColumn,
+) -> Result<ColumnRecord, ListError> {
+    let _turn = state.tree_lock().lock().await;
+    authorize(state, actor, &level).await?;
+    let (columns, _) = read_schema(state).await?;
+    if columns.contains_key(&new.id) {
+        return Err(ListError::Unavailable);
+    }
+    let author = author_of(actor);
+    let record = ColumnRecord {
+        schema: 1,
+        id: new.id,
+        level,
+        name: new.name,
+        description: new.description,
+        group: new.group,
+        kind: new.kind,
+        created: stamp(&author),
+        changed: None,
+    };
+    validate_column(&record)?;
+    let expected_tip = schema_tip(state).await?;
+    let revision = write_columns(
+        state,
+        author.clone(),
+        format!("Create column {}", record.name),
+        expected_tip,
+        vec![record.clone()],
+        Vec::new(),
+    )
+    .await?;
+    let applied = state
+        .db()
+        .apply_schema_change(
+            std::slice::from_ref(&record),
+            &[],
+            actor.id,
+            &record.level,
+            NewEvent {
+                kind: "column.created",
+                actor: Some(actor.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": record.id }),
+            },
+            &revision.to_string(),
+        )
+        .await;
+    if let Err(error) = applied {
+        if take_back_after_apply_failure(&error) {
+            take_back_created_column(state, author, revision, record.id).await;
+        } else {
+            eprintln!(
+                "sharecraft-server: column creation {} may or may not be in the database: \
+                 {error}",
+                record.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
+        return Err(error.into());
+    }
+    Ok(record)
+}
+
+/// Changes a reusable column. Kind conversions and narrowing settings are deferred.
+///
+/// # Errors
+/// Returns an access, kind-change, Git, or database failure.
+pub async fn change_column(
+    state: &AppState,
+    actor: &User,
+    id: Uuid,
+    edit: ColumnEdit,
+) -> Result<ColumnRecord, ListError> {
+    let _turn = state.tree_lock().lock().await;
+    let (columns, _) = read_schema(state).await?;
+    let before = columns.get(&id).cloned().ok_or(AccessError::NotFound)?;
+    authorize(state, actor, &before.level).await?;
+    let mut record = before.clone();
+    if let Some(name) = edit.name {
+        record.name = name;
+    }
+    if let Some(description) = edit.description {
+        record.description = description;
+    }
+    if let Some(group) = edit.group {
+        record.group = group;
+    }
+    if let Some(kind) = edit.kind {
+        if !allowed_kind_edit(&record.kind, &kind) {
+            return Err(ListError::KindChange);
+        }
+        record.kind = kind;
+    }
+    let author = author_of(actor);
+    record.changed = Some(stamp(&author));
+    validate_column(&record)?;
+    let expected_tip = schema_tip(state).await?;
+    let revision = write_columns(
+        state,
+        author.clone(),
+        format!("Change column {}", record.name),
+        expected_tip,
+        vec![record.clone()],
+        Vec::new(),
+    )
+    .await?;
+    let applied = state
+        .db()
+        .apply_schema_change(
+            std::slice::from_ref(&record),
+            &[],
+            actor.id,
+            &record.level,
+            NewEvent {
+                kind: "column.changed",
+                actor: Some(actor.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": record.id }),
+            },
+            &revision.to_string(),
+        )
+        .await;
+    if let Err(error) = applied {
+        if take_back_after_apply_failure(&error) {
+            take_back_column(state, author, revision, before).await;
+        } else {
+            eprintln!(
+                "sharecraft-server: column change {} may or may not be in the database: {error}",
+                record.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
+        return Err(error.into());
+    }
+    Ok(record)
+}
+
+/// Creates a content type after resolving it with every current definition.
+///
+/// # Errors
+/// Returns a structure error before Git, or an access, Git, or database failure.
+pub async fn create_type(
+    state: &AppState,
+    actor: &User,
+    level: Level,
+    new: NewType,
+) -> Result<TypeRecord, ListError> {
+    let _turn = state.tree_lock().lock().await;
+    authorize(state, actor, &level).await?;
+    let (columns, mut types) = read_schema(state).await?;
+    if types.contains_key(&new.id) {
+        return Err(ListError::Unavailable);
+    }
+    let author = author_of(actor);
+    let record = TypeRecord {
+        schema: 1,
+        id: new.id,
+        level,
+        name: new.name,
+        description: new.description,
+        parent: new.parent,
+        version: 1,
+        fields: new.fields,
+        groups: new.groups,
+        changes: new.changes,
+        created: stamp(&author),
+        changed: None,
+    };
+    validate_type(&record)?;
+    validate_parent_level(&record, &types)?;
+    types.insert(record.id, record.clone());
+    resolve(record.id, &types, &columns)?;
+    let expected_tip = schema_tip(state).await?;
+    let revision = write_types(
+        state,
+        author.clone(),
+        format!("Create content type {}", record.name),
+        expected_tip,
+        vec![record.clone()],
+        Vec::new(),
+    )
+    .await?;
+    let applied = state
+        .db()
+        .apply_schema_change(
+            &[],
+            std::slice::from_ref(&record),
+            actor.id,
+            &record.level,
+            NewEvent {
+                kind: "content_type.created",
+                actor: Some(actor.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": record.id, "version": record.version }),
+            },
+            &revision.to_string(),
+        )
+        .await;
+    if let Err(error) = applied {
+        if take_back_after_apply_failure(&error) {
+            take_back_created_type(state, author, revision, record.id).await;
+        } else {
+            eprintln!(
+                "sharecraft-server: content-type creation {} may or may not be in the database: \
+                 {error}",
+                record.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
+        return Err(error.into());
+    }
+    Ok(record)
+}
+
+/// Writes one new version after resolving the type and every type derived from it.
+///
+/// # Errors
+/// Returns `TypeChanged` for a stale version, a structure error before Git, or an access, Git,
+/// or database failure.
+pub async fn change_type(
+    state: &AppState,
+    actor: &User,
+    id: Uuid,
+    edit: TypeEdit,
+    expected_version: u32,
+) -> Result<TypeRecord, ListError> {
+    let turn = state.tree_lock().lock().await;
+    let (columns, mut types) = read_schema(state).await?;
+    let before = types.get(&id).cloned().ok_or(AccessError::NotFound)?;
+    authorize(state, actor, &before.level).await?;
+    if before.version != expected_version {
+        return Err(ListError::TypeChanged);
+    }
+    let before_resolved = resolve(before.id, &types, &columns)?;
+    let mut record = before.clone();
+    if let Some(name) = edit.name {
+        record.name = name;
+    }
+    if let Some(description) = edit.description {
+        record.description = description;
+    }
+    if let Some(parent) = edit.parent {
+        record.parent = parent;
+    }
+    if let Some(fields) = edit.fields {
+        record.fields = fields;
+    }
+    if let Some(groups) = edit.groups {
+        record.groups = groups;
+    }
+    if let Some(changes) = edit.changes {
+        record.changes = changes;
+    }
+    record.version = record
+        .version
+        .checked_add(1)
+        .ok_or(ListError::TypeChanged)?;
+    let author = author_of(actor);
+    record.changed = Some(stamp(&author));
+    validate_type(&record)?;
+    validate_parent_level(&record, &types)?;
+    types.insert(record.id, record.clone());
+    let changed_resolved = resolve(record.id, &types, &columns)?;
+    if repeating_changed(&before_resolved.root, &changed_resolved.root) {
+        return Err(ListError::KindChange);
+    }
+    for descendant in descendants_of(record.id, &types) {
+        resolve(descendant, &types, &columns)?;
+    }
+    let expected_tip = schema_tip(state).await?;
+    let revision = write_types(
+        state,
+        author.clone(),
+        format!("Change content type {}", record.name),
+        expected_tip,
+        vec![record.clone()],
+        Vec::new(),
+    )
+    .await?;
+    let applied = state
+        .db()
+        .apply_schema_change(
+            &[],
+            std::slice::from_ref(&record),
+            actor.id,
+            &record.level,
+            NewEvent {
+                kind: "content_type.changed",
+                actor: Some(actor.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": record.id, "version": record.version }),
+            },
+            &revision.to_string(),
+        )
+        .await;
+    if let Err(error) = applied {
+        if take_back_after_apply_failure(&error) {
+            take_back_type(state, author, revision, before, record.version).await;
+        } else {
+            eprintln!(
+                "sharecraft-server: content-type change {} may or may not be in the database: \
+                 {error}",
+                record.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
+        return Err(error.into());
+    }
+    // The change is committed; each list's structure run is serialised by its own advisory lock
+    // and generation counter, so the tree need not wait for them.
+    drop(turn);
+    if let Err(error) = super::tables::apply_to_lists(state, record.id).await {
+        eprintln!(
+            "sharecraft-server: content-type change {} committed, but one or more lists remain \
+             pending: {error}",
+            record.id
+        );
+    }
+    Ok(record)
+}
+
+/// The authoritative columns and content types read once, for resolving several types.
+pub struct SchemaSnapshot {
+    columns: HashMap<Uuid, ColumnRecord>,
+    types: HashMap<Uuid, TypeRecord>,
+}
+
+impl SchemaSnapshot {
+    /// Reads the schema ref once.
+    ///
+    /// # Errors
+    /// Returns the Git read failure.
+    pub async fn read(state: &AppState) -> Result<Self, ListError> {
+        let (columns, types) = read_schema(state).await?;
+        Ok(Self { columns, types })
+    }
+
+    /// Resolves one content type from this snapshot.
+    ///
+    /// # Errors
+    /// Returns the structure failure.
+    pub fn resolve(&self, type_id: Uuid) -> Result<ResolvedType, ListError> {
+        resolve(type_id, &self.types, &self.columns).map_err(ListError::from)
+    }
+}
+
+/// Resolves one current content type from the authoritative schema ref.
+///
+/// # Errors
+/// Returns a structure or Git failure.
+pub async fn resolved(state: &AppState, type_id: Uuid) -> Result<ResolvedType, ListError> {
+    let (columns, types) = read_schema(state).await?;
+    resolve(type_id, &types, &columns).map_err(ListError::from)
+}
+
+/// Reads one current content-type record from the authoritative schema ref.
+///
+/// # Errors
+/// Returns `NotFound` when Git has no such type, or the Git read failure.
+pub async fn type_record(state: &AppState, type_id: Uuid) -> Result<TypeRecord, ListError> {
+    let (_, types) = read_schema(state).await?;
+    types
+        .get(&type_id)
+        .cloned()
+        .ok_or(AccessError::NotFound.into())
+}
+
+fn stamp(author: &Author) -> Stamp {
+    Stamp {
+        at: now_text(),
+        by: author.clone(),
+    }
+}
+
+async fn authorize(state: &AppState, actor: &User, level: &Level) -> Result<(), ListError> {
+    match level {
+        Level::Org => {
+            let current = state.db().user(actor.id).await?;
+            if current.is_some_and(|user| user.is_admin && !user.disabled) {
+                Ok(())
+            } else {
+                Err(AccessError::Forbidden.into())
+            }
+        }
+        Level::Site(site) => {
+            let (node, access) = tree::visible(state.db(), actor, NodeId(*site)).await?;
+            if node.kind != NodeKind::Site || node.deleted {
+                return Err(AccessError::NotFound.into());
+            }
+            tree::require(&access, Perms::MANAGE_SITE)?;
+            Ok(())
+        }
+    }
+}
+
+fn allowed_kind_edit(before: &ColumnKind, after: &ColumnKind) -> bool {
+    match (before, after) {
+        (
+            ColumnKind::Text {
+                multiline: old_multiline,
+                max_length: old_max,
+            },
+            ColumnKind::Text {
+                multiline: new_multiline,
+                max_length: new_max,
+            },
+        ) => old_multiline == new_multiline && new_max >= old_max,
+        (
+            ColumnKind::Choice {
+                choices: old_choices,
+                multiple: old_multiple,
+            },
+            ColumnKind::Choice {
+                choices: new_choices,
+                multiple: new_multiple,
+            },
+        ) => {
+            old_multiple == new_multiple
+                && new_choices.len() >= old_choices.len()
+                && old_choices
+                    .iter()
+                    .zip(new_choices)
+                    .all(|(old, new)| old.value == new.value)
+        }
+        _ => before == after,
+    }
+}
+
+fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
+    record
+        .validate()
+        .map_err(CheckpointError::InvalidSchemaChange)
+        .map_err(ListError::from)
+}
+
+fn validate_type(record: &TypeRecord) -> Result<(), ListError> {
+    record
+        .validate()
+        .map_err(CheckpointError::InvalidSchemaChange)
+        .map_err(ListError::from)
+}
+
+fn validate_parent_level(
+    record: &TypeRecord,
+    types: &HashMap<Uuid, TypeRecord>,
+) -> Result<(), ListError> {
+    let Some(parent_id) = record.parent else {
+        return Ok(());
+    };
+    let Some(parent) = types.get(&parent_id) else {
+        return Ok(());
+    };
+    let allowed = match (&record.level, &parent.level) {
+        (Level::Org, Level::Org) | (Level::Site(_), Level::Org) => true,
+        (Level::Site(site), Level::Site(parent_site)) => site == parent_site,
+        (Level::Org, Level::Site(_)) => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(CheckpointError::InvalidSchemaChange(
+            "a content type's parent is unavailable at its level".into(),
+        )
+        .into())
+    }
+}
+
+fn repeating_changed(before: &super::ResolvedGroup, after: &super::ResolvedGroup) -> bool {
+    let mut before_groups = HashMap::new();
+    let mut after_groups = HashMap::new();
+    collect_repeating(&before.groups, &mut before_groups);
+    collect_repeating(&after.groups, &mut after_groups);
+    before_groups.iter().any(|(id, repeating)| {
+        after_groups
+            .get(id)
+            .is_some_and(|after_repeating| *after_repeating != *repeating)
+    })
+}
+
+fn collect_repeating(groups: &[super::ResolvedGroup], found: &mut HashMap<Uuid, bool>) {
+    for group in groups {
+        found.insert(group.id, group.repeating);
+        collect_repeating(&group.groups, found);
+    }
+}
+
+fn descendants_of(id: Uuid, types: &HashMap<Uuid, TypeRecord>) -> Vec<Uuid> {
+    types
+        .keys()
+        .copied()
+        .filter(|candidate| *candidate != id && descends_from(*candidate, id, types))
+        .collect()
+}
+
+fn descends_from(candidate: Uuid, ancestor: Uuid, types: &HashMap<Uuid, TypeRecord>) -> bool {
+    let mut seen = HashSet::new();
+    let mut next = types.get(&candidate).and_then(|record| record.parent);
+    while let Some(parent) = next {
+        if parent == ancestor {
+            return true;
+        }
+        if !seen.insert(parent) {
+            return false;
+        }
+        next = types.get(&parent).and_then(|record| record.parent);
+    }
+    false
+}
+
+async fn read_schema(
+    state: &AppState,
+) -> Result<(HashMap<Uuid, ColumnRecord>, HashMap<Uuid, TypeRecord>), ListError> {
+    let store = Arc::clone(state.checkpointer());
+    let (columns, types) = tokio::task::spawn_blocking(move || store.read_schema())
+        .await
+        .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))??;
+    Ok((
+        columns
+            .into_iter()
+            .map(|record| (record.id, record))
+            .collect(),
+        types
+            .into_iter()
+            .map(|record| (record.id, record))
+            .collect(),
+    ))
+}
+
+async fn schema_tip(state: &AppState) -> Result<Option<RevisionId>, ListError> {
+    let store = Arc::clone(state.checkpointer());
+    tokio::task::spawn_blocking(move || store.schema_tip())
+        .await
+        .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))?
+        .map_err(ListError::from)
+}
+
+async fn write_columns(
+    state: &AppState,
+    author: Author,
+    message: String,
+    expected_tip: Option<RevisionId>,
+    columns: Vec<ColumnRecord>,
+    removed_columns: Vec<Uuid>,
+) -> Result<RevisionId, ListError> {
+    let store = Arc::clone(state.checkpointer());
+    tokio::task::spawn_blocking(move || {
+        store.write_schema(&SchemaChange {
+            author: &author,
+            message: &message,
+            expected_tip: expected_tip.as_ref(),
+            columns: &columns,
+            types: &[],
+            removed_columns: &removed_columns,
+            removed_types: &[],
+        })
+    })
+    .await
+    .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))?
+    .map_err(ListError::from)
+}
+
+async fn write_types(
+    state: &AppState,
+    author: Author,
+    message: String,
+    expected_tip: Option<RevisionId>,
+    types: Vec<TypeRecord>,
+    removed_types: Vec<Uuid>,
+) -> Result<RevisionId, ListError> {
+    let store = Arc::clone(state.checkpointer());
+    tokio::task::spawn_blocking(move || {
+        store.write_schema(&SchemaChange {
+            author: &author,
+            message: &message,
+            expected_tip: expected_tip.as_ref(),
+            columns: &[],
+            types: &types,
+            removed_columns: &[],
+            removed_types: &removed_types,
+        })
+    })
+    .await
+    .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))?
+    .map_err(ListError::from)
+}
+
+async fn take_back_column(
+    state: &AppState,
+    author: Author,
+    expected_tip: RevisionId,
+    before: ColumnRecord,
+) {
+    let result = write_columns(
+        state,
+        author,
+        format!("Undo: Change column {}", before.name),
+        Some(expected_tip),
+        vec![before],
+        Vec::new(),
+    )
+    .await;
+    if let Err(error) = result {
+        eprintln!("sharecraft-server: could not take back a column change: {error}");
+        mark_schema_out_of_step(state).await;
+    }
+}
+
+async fn take_back_created_column(
+    state: &AppState,
+    author: Author,
+    expected_tip: RevisionId,
+    id: Uuid,
+) {
+    let result = write_columns(
+        state,
+        author,
+        "Undo: Create column".into(),
+        Some(expected_tip),
+        Vec::new(),
+        vec![id],
+    )
+    .await;
+    if let Err(error) = result {
+        eprintln!("sharecraft-server: could not take back a column creation: {error}");
+        mark_schema_out_of_step(state).await;
+    }
+}
+
+async fn take_back_type(
+    state: &AppState,
+    author: Author,
+    expected_tip: RevisionId,
+    mut before: TypeRecord,
+    written_version: u32,
+) {
+    let Some(undo_version) = written_version.checked_add(1) else {
+        eprintln!("sharecraft-server: could not take back a content-type version overflow");
+        mark_schema_out_of_step(state).await;
+        return;
+    };
+    before.version = undo_version;
+    before.changed = Some(stamp(&author));
+    let result = write_types(
+        state,
+        author,
+        format!("Undo: Change content type {}", before.name),
+        Some(expected_tip),
+        vec![before.clone()],
+        Vec::new(),
+    )
+    .await;
+    match result {
+        Ok(revision) => mirror_restored_type(state, &before, &revision).await,
+        Err(error) => {
+            eprintln!("sharecraft-server: could not take back a content-type change: {error}");
+            mark_schema_out_of_step(state).await;
+        }
+    }
+}
+
+async fn take_back_created_type(
+    state: &AppState,
+    author: Author,
+    expected_tip: RevisionId,
+    id: Uuid,
+) {
+    let result = write_types(
+        state,
+        author,
+        "Undo: Create content type".into(),
+        Some(expected_tip),
+        Vec::new(),
+        vec![id],
+    )
+    .await;
+    if let Err(error) = result {
+        eprintln!("sharecraft-server: could not take back a content-type creation: {error}");
+        mark_schema_out_of_step(state).await;
+    }
+}
+
+fn take_back_after_apply_failure(error: &AccessError) -> bool {
+    !matches!(error, AccessError::CommitOutcomeUnknown(_))
+}
+
+async fn mirror_restored_type(state: &AppState, record: &TypeRecord, revision: &RevisionId) {
+    let tip = revision.to_string();
+    let result = async {
+        state.db().upsert_type(record).await?;
+        state
+            .db()
+            .set_schema_synced_tip_after_schema_change(&tip)
+            .await
+    }
+    .await;
+    if let Err(error) = result {
+        eprintln!(
+            "sharecraft-server: could not mirror taken-back content type {}: {error}",
+            record.id
+        );
+        mark_schema_out_of_step(state).await;
+    }
+}
+
+async fn mark_schema_out_of_step(state: &AppState) {
+    if let Err(error) = state.db().mark_schema_out_of_step().await {
+        eprintln!("sharecraft-server: could not mark the schema out of step: {error}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod tests {
+    use records::{AccessError, DbError};
+
+    use super::take_back_after_apply_failure;
+
+    #[test]
+    fn commit_outcome_unknown_does_not_take_back_git() {
+        let error = AccessError::CommitOutcomeUnknown(DbError::new("commit outcome unknown"));
+
+        assert!(!take_back_after_apply_failure(&error));
+    }
+}

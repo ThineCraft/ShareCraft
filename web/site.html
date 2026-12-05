@@ -59,6 +59,12 @@
   <ul id="libraries" class="library-cards" aria-labelledby="libraries-heading"></ul>
   <p id="empty" class="meta" hidden>There are no libraries you can open here.</p>
  </section>
+ <section class="home-section" aria-labelledby="lists-heading">
+  <h2 id="lists-heading">Lists</h2>
+  <ul id="lists" class="library-cards" aria-labelledby="lists-heading"></ul>
+  <p id="lists-empty" class="meta" hidden>There are no lists you can open here.</p>
+  <p id="lists-error" role="alert" class="msg"></p>
+ </section>
  <section class="home-section" aria-labelledby="recent-heading">
   <h2 id="recent-heading">Recent in this site</h2>
   <ul id="recent" class="recent" aria-labelledby="recent-heading"></ul>
@@ -187,6 +193,29 @@
   <div class="row end">
    <button type="button" id="new-library-cancel" class="plain">Cancel</button>
    <button type="submit" id="new-library-submit">Create library</button>
+  </div>
+ </form>
+</dialog>
+<dialog id="new-list-dialog" aria-labelledby="new-list-title">
+ <form id="new-list" method="dialog">
+  <h2 id="new-list-title">New list</h2>
+  <div class="field">
+   <label for="list-name">List name</label>
+   <input type="text" id="list-name" maxlength="120" autocomplete="off" required>
+  </div>
+  <div class="field">
+   <label for="list-type">Content type</label>
+   <select id="list-type" required></select>
+   <small id="list-type-note" class="meta"></small>
+  </div>
+  <div class="field">
+   <label for="list-description">Description</label>
+   <textarea id="list-description" class="short" maxlength="4000"></textarea>
+  </div>
+  <p id="new-list-error" role="alert" class="msg" tabindex="-1"></p>
+  <div class="row end">
+   <button type="button" id="new-list-cancel" class="plain">Cancel</button>
+   <button type="submit" id="new-list-submit">Create list</button>
   </div>
  </form>
 </dialog>

@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use collab_core::ids::{DocId, Seq};
 use revisions::{
-    Author, BlobRef, Checkpoint, CheckpointError, GitError, LibraryRecord, Outcome, RevisionId,
-    RevisionInfo, RevisionStore, SiteRecord, SitesChange, Stored, TemplateRecord, TreeChange,
-    TreeMove, TreeRecord,
+    Author, BlobRef, Checkpoint, CheckpointError, ColumnRecord, GitError, ItemRecord, ItemVersion,
+    LibraryRecord, ListChange, ListRecord, ListRepairSnapshot, Outcome, RevisionId, RevisionInfo,
+    RevisionStore, SchemaChange, SchemaSnapshot, SiteRecord, SitesChange, Stored, TemplateRecord,
+    TreeChange, TreeMove, TreeRecord, TypeRecord,
 };
 use serde_json::{Map, Value};
 use tokio::time::Instant;
@@ -98,6 +99,136 @@ pub trait Checkpointer: Send + Sync + 'static {
     /// unless the implementation keeps a tree.
     fn read_tree_record(&self, _id: Uuid) -> Result<Option<TreeRecord>, CheckpointError> {
         Err(CheckpointError::Unsupported)
+    }
+
+    /// Stores column and content-type definitions on the schema ref.
+    ///
+    /// # Errors
+    /// Whatever the store reports, including `Stale` when the schema ref moved; `Unsupported`
+    /// unless the implementation keeps schema records.
+    fn write_schema(&self, _change: &SchemaChange<'_>) -> Result<RevisionId, CheckpointError> {
+        Err(CheckpointError::Unsupported)
+    }
+
+    /// Every current column and content-type definition.
+    ///
+    /// # Errors
+    /// Whatever the store reports for unreadable records.
+    fn read_schema(&self) -> Result<(Vec<ColumnRecord>, Vec<TypeRecord>), CheckpointError> {
+        Ok((Vec::new(), Vec::new()))
+    }
+
+    /// Valid current definitions and individual corrupt files for start-up reconciliation.
+    ///
+    /// # Errors
+    /// Whatever the store reports for an unreadable schema tree.
+    fn read_schema_for_reconcile(&self) -> Result<SchemaSnapshot, CheckpointError> {
+        let (columns, types) = self.read_schema()?;
+        Ok(SchemaSnapshot {
+            columns,
+            types,
+            failures: Vec::new(),
+        })
+    }
+
+    /// The schema ref's current revision, or `None` when this checkpointer keeps no schema.
+    ///
+    /// # Errors
+    /// Whatever the store reports when the ref cannot be read.
+    fn schema_tip(&self) -> Result<Option<RevisionId>, CheckpointError> {
+        Ok(None)
+    }
+
+    /// Stores one list change on that list's independent ref.
+    ///
+    /// # Errors
+    /// Whatever the store reports; `Unsupported` unless the implementation keeps lists.
+    fn write_list(&self, _change: &ListChange<'_>) -> Result<RevisionId, CheckpointError> {
+        Err(CheckpointError::Unsupported)
+    }
+
+    /// The current revision of `list`, if the implementation keeps it.
+    ///
+    /// # Errors
+    /// Whatever the store reports when the ref cannot be read.
+    fn list_tip(&self, _list: Uuid) -> Result<Option<RevisionId>, CheckpointError> {
+        Ok(None)
+    }
+
+    /// The settings record of `list`, if one is stored.
+    ///
+    /// # Errors
+    /// Whatever the store reports for an unreadable record.
+    fn read_list_record(&self, _list: Uuid) -> Result<Option<ListRecord>, CheckpointError> {
+        Ok(None)
+    }
+
+    /// The current item record, if one is stored.
+    ///
+    /// # Errors
+    /// Whatever the store reports for an unreadable record.
+    fn read_item(&self, _list: Uuid, _item: Uuid) -> Result<Option<ItemRecord>, CheckpointError> {
+        Ok(None)
+    }
+
+    /// The item record at a particular list revision, if one is stored there.
+    ///
+    /// # Errors
+    /// Whatever the store reports for an unreadable record.
+    fn read_item_at(
+        &self,
+        _list: Uuid,
+        _item: Uuid,
+        _at: &RevisionId,
+    ) -> Result<Option<ItemRecord>, CheckpointError> {
+        Ok(None)
+    }
+
+    /// Every current item in `list`.
+    ///
+    /// # Errors
+    /// Whatever the store reports for unreadable records.
+    fn read_items(&self, _list: Uuid) -> Result<Vec<ItemRecord>, CheckpointError> {
+        Ok(Vec::new())
+    }
+
+    /// Every current item in `list`, paired with its accepted mirrored revision.
+    ///
+    /// # Errors
+    /// Whatever the store reports for unreadable records or history.
+    fn read_items_with_versions(
+        &self,
+        _list: Uuid,
+    ) -> Result<Vec<(ItemRecord, RevisionId)>, CheckpointError> {
+        Err(CheckpointError::Unsupported)
+    }
+
+    /// The authoritative full or incremental item snapshot needed to repair a list mirror.
+    ///
+    /// # Errors
+    /// Whatever the store reports for unreadable records or history; `Unsupported` unless the
+    /// implementation supports list repair.
+    fn read_items_for_repair(
+        &self,
+        _list: Uuid,
+        _synced_tip: Option<&RevisionId>,
+        _force_full: bool,
+    ) -> Result<ListRepairSnapshot, CheckpointError> {
+        Err(CheckpointError::Unsupported)
+    }
+
+    /// Revisions that changed one item, newest first.
+    ///
+    /// # Errors
+    /// Whatever the store reports when history cannot be read.
+    fn item_history(
+        &self,
+        _list: Uuid,
+        _item: Uuid,
+        _before: Option<&RevisionId>,
+        _limit: usize,
+    ) -> Result<Vec<ItemVersion>, CheckpointError> {
+        Ok(Vec::new())
     }
 
     /// Moves the tree records still at their places from before the sub-folders into them, in
@@ -248,6 +379,77 @@ impl Checkpointer for RevisionStore {
 
     fn read_tree_record(&self, id: Uuid) -> Result<Option<TreeRecord>, CheckpointError> {
         RevisionStore::read_tree_record(self, id)
+    }
+
+    fn write_schema(&self, change: &SchemaChange<'_>) -> Result<RevisionId, CheckpointError> {
+        RevisionStore::write_schema(self, change)
+    }
+
+    fn read_schema(&self) -> Result<(Vec<ColumnRecord>, Vec<TypeRecord>), CheckpointError> {
+        RevisionStore::read_schema(self)
+    }
+
+    fn read_schema_for_reconcile(&self) -> Result<SchemaSnapshot, CheckpointError> {
+        RevisionStore::read_schema_for_reconcile(self)
+    }
+
+    fn schema_tip(&self) -> Result<Option<RevisionId>, CheckpointError> {
+        RevisionStore::schema_tip(self)
+    }
+
+    fn write_list(&self, change: &ListChange<'_>) -> Result<RevisionId, CheckpointError> {
+        RevisionStore::write_list(self, change)
+    }
+
+    fn list_tip(&self, list: Uuid) -> Result<Option<RevisionId>, CheckpointError> {
+        RevisionStore::list_tip(self, list)
+    }
+
+    fn read_list_record(&self, list: Uuid) -> Result<Option<ListRecord>, CheckpointError> {
+        RevisionStore::read_list_record(self, list)
+    }
+
+    fn read_item(&self, list: Uuid, item: Uuid) -> Result<Option<ItemRecord>, CheckpointError> {
+        RevisionStore::read_item(self, list, item)
+    }
+
+    fn read_item_at(
+        &self,
+        list: Uuid,
+        item: Uuid,
+        at: &RevisionId,
+    ) -> Result<Option<ItemRecord>, CheckpointError> {
+        RevisionStore::read_item_at(self, list, item, at)
+    }
+
+    fn read_items(&self, list: Uuid) -> Result<Vec<ItemRecord>, CheckpointError> {
+        RevisionStore::read_items(self, list)
+    }
+
+    fn read_items_with_versions(
+        &self,
+        list: Uuid,
+    ) -> Result<Vec<(ItemRecord, RevisionId)>, CheckpointError> {
+        RevisionStore::read_items_with_versions(self, list)
+    }
+
+    fn read_items_for_repair(
+        &self,
+        list: Uuid,
+        synced_tip: Option<&RevisionId>,
+        force_full: bool,
+    ) -> Result<ListRepairSnapshot, CheckpointError> {
+        RevisionStore::read_items_for_repair(self, list, synced_tip, force_full)
+    }
+
+    fn item_history(
+        &self,
+        list: Uuid,
+        item: Uuid,
+        before: Option<&RevisionId>,
+        limit: usize,
+    ) -> Result<Vec<ItemVersion>, CheckpointError> {
+        RevisionStore::item_history(self, list, item, before, limit)
     }
 
     fn move_tree_records(&self, author: &Author) -> Result<TreeMove, CheckpointError> {

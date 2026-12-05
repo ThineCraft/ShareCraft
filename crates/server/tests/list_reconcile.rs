@@ -1,0 +1,1304 @@
+//! Rebuilding list definitions, structures, and item rows from authoritative Git refs.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+mod common;
+
+use common::{Site, StoppableServer, TIMEOUT, TestUser};
+use records::{NewEvent, test_support::TestDb};
+use reqwest::{Method, StatusCode};
+use revisions::{Author, FieldUse, ItemRecord, ListChange, SchemaChange, Stamp, TypeRef};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+static DATABASE_WIDE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+fn field(column: Uuid, unique: bool) -> Value {
+    json!({
+        "column": column, "required": false, "hidden": false, "default": null,
+        "read_only": false, "indexed": false, "unique": unique
+    })
+}
+
+async fn call(
+    server: &Site,
+    user: &TestUser,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = server.http(Some(user)).request(method, server.url(path));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+    (status, body)
+}
+
+struct World {
+    data_dir: tempfile::TempDir,
+    db: TestDb,
+    server: StoppableServer,
+    root: TestUser,
+    site: Uuid,
+    list: Uuid,
+    content_type: Uuid,
+    title: Uuid,
+    lines: Uuid,
+}
+
+impl World {
+    async fn new() -> Self {
+        Self::with_unique_title(false).await
+    }
+
+    async fn with_unique_title(unique: bool) -> Self {
+        let data_dir = tempfile::tempdir().unwrap();
+        let db = TestDb::create().await;
+        let server = StoppableServer::start(data_dir.path(), &db, |_| {});
+        // Wait for start-up (migrations, reconciliation) without a deadline: the first request's
+        // 5 s client timeout would otherwise also cover start-up, which several servers starting
+        // in parallel can exceed.
+        server.state().await;
+        let root = server.admin("Root").await;
+        let (status, site) = call(
+            &server,
+            &root,
+            Method::POST,
+            "/api/sites",
+            Some(json!({ "name": "Team" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{site}");
+        let site = Uuid::parse_str(site["id"].as_str().unwrap()).unwrap();
+        let title = Uuid::new_v4();
+        let (status, body) = call(
+            &server,
+            &root,
+            Method::POST,
+            "/api/columns",
+            Some(json!({
+                "id": title, "name": "Title", "description": "", "group": "General",
+                "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let content_type = Uuid::new_v4();
+        let lines = Uuid::new_v4();
+        let (status, body) = call(
+            &server,
+            &root,
+            Method::POST,
+            "/api/types",
+            Some(json!({
+                "id": content_type, "name": "Record", "description": "", "parent": null,
+                "fields": [field(title, unique)], "changes": [],
+                "groups": [{
+                    "id": lines, "name": "Lines", "repeating": true,
+                    "fields": [], "groups": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let list = Self::create_list(&server, &root, site, content_type, "Records").await;
+        Self {
+            data_dir,
+            db,
+            server,
+            root,
+            site,
+            list,
+            content_type,
+            title,
+            lines,
+        }
+    }
+
+    async fn create_list(
+        server: &Site,
+        root: &TestUser,
+        site: Uuid,
+        content_type: Uuid,
+        name: &str,
+    ) -> Uuid {
+        let (status, body) = call(
+            server,
+            root,
+            Method::POST,
+            &format!("/api/sites/{site}/lists"),
+            Some(json!({ "name": name, "type": content_type, "description": "" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+    }
+
+    async fn add_to(&self, list: Uuid, title: &str) -> Value {
+        let (status, body) = call(
+            &self.server,
+            &self.root,
+            Method::POST,
+            &format!("/api/lists/{list}/items"),
+            Some(json!({ "values": { (self.title.to_string()): title }, "groups": {} })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body
+    }
+
+    async fn add(&self, title: &str) -> Value {
+        self.add_to(self.list, title).await
+    }
+
+    async fn add_with_line(&self, title: &str) -> Value {
+        let (status, body) = call(
+            &self.server,
+            &self.root,
+            Method::POST,
+            &format!("/api/lists/{}/items", self.list),
+            Some(json!({
+                "values": { (self.title.to_string()): title },
+                "groups": { (self.lines.to_string()): [{ "values": {}, "groups": {} }] }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body
+    }
+
+    fn direct_item(&self, list: Uuid, title: &str) -> ItemRecord {
+        let mut values = Map::new();
+        values.insert(self.title.to_string(), json!(title));
+        ItemRecord {
+            schema: 1,
+            id: Uuid::new_v4(),
+            list,
+            content_type: TypeRef {
+                id: self.content_type,
+                version: 1,
+            },
+            values,
+            groups: Map::new(),
+            created: Stamp {
+                at: "2026-12-04T12:00:00Z".into(),
+                by: Author {
+                    id: self.root.id.0.to_string(),
+                    name: "Root".into(),
+                },
+            },
+            modified: None,
+            deleted: None,
+            bin_stage: None,
+            purged: None,
+        }
+    }
+
+    fn write_direct(&self, item: ItemRecord) {
+        let id = item.id;
+        let action = if revisions::RevisionStore::open(&server::library_path(self.data_dir.path()))
+            .unwrap()
+            .read_item(item.list, id)
+            .unwrap()
+            .is_some()
+        {
+            "change"
+        } else {
+            "add"
+        };
+        self.write_direct_with_message(item, &format!("list: {action} {id}"));
+    }
+
+    fn write_direct_with_message(&self, item: ItemRecord, message: &str) {
+        let store =
+            revisions::RevisionStore::open(&server::library_path(self.data_dir.path())).unwrap();
+        let tip = store.list_tip(item.list).unwrap();
+        let author = item.created.by.clone();
+        store
+            .write_list(&ListChange {
+                author: &author,
+                message,
+                list: item.list,
+                expected_tip: tip.as_ref(),
+                list_record: None,
+                items: &[item],
+                remove: &[],
+            })
+            .unwrap();
+    }
+
+    fn restart(&mut self) {
+        self.server.stop();
+        self.server = StoppableServer::start(self.data_dir.path(), &self.db, |_| {});
+    }
+
+    /// Starts the stopped server and waits until its start-up reconciliation has finished.
+    ///
+    /// `StoppableServer::start` returns before `prepare` runs; a test that reads PostgreSQL
+    /// directly (rather than through a request, which waits for the server) must wait here, or
+    /// it races the repair it is checking.
+    async fn start_and_wait(&mut self) {
+        self.server = StoppableServer::start(self.data_dir.path(), &self.db, |_| {});
+        self.server.state().await;
+    }
+
+    async fn page(&self, list: Uuid) -> (StatusCode, Value) {
+        call(
+            &self.server,
+            &self.root,
+            Method::GET,
+            &format!("/api/lists/{list}/items?offset=0&limit=100"),
+            None,
+        )
+        .await
+    }
+
+    async fn group_rows(&self, table: &str, item: Uuid) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {table} where item_id = $1"
+        )))
+        .bind(item)
+        .fetch_one(self.db.db.test_pool())
+        .await
+        .unwrap()
+    }
+
+    async fn row_xmin(&self, table: &str, item: Uuid) -> String {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select xmin::text from {table} where id = $1"
+        )))
+        .bind(item)
+        .fetch_one(self.db.db.test_pool())
+        .await
+        .unwrap()
+    }
+}
+
+fn corrupt_type_record(data_dir: &std::path::Path, content_type: Uuid) {
+    let repo = gix::open(server::library_path(data_dir)).unwrap();
+    let tip = repo
+        .find_reference(revisions::SCHEMA_REF)
+        .unwrap()
+        .id()
+        .detach();
+    let commit = repo.find_commit(tip).unwrap();
+    let corrupt = repo.write_blob(b"not json\n").unwrap().detach();
+    let shard = content_type
+        .simple()
+        .to_string()
+        .chars()
+        .take(2)
+        .collect::<String>();
+    let mut editor = repo.edit_tree(commit.tree_id().unwrap()).unwrap();
+    editor
+        .upsert(
+            format!("types/{shard}/{content_type}.json"),
+            gix::object::tree::EntryKind::Blob,
+            corrupt,
+        )
+        .unwrap();
+    let tree = editor.write().unwrap().detach();
+    let signature = gix::actor::Signature {
+        name: "Root".into(),
+        email: "root@sharecraft.invalid".into(),
+        time: gix::date::Time::now_utc(),
+    };
+    let broken = repo
+        .write_object(&gix::objs::Commit {
+            tree,
+            parents: [tip].into_iter().collect(),
+            author: signature.clone(),
+            committer: signature,
+            encoding: None,
+            message: "test: corrupt content type\n".into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach();
+    repo.reference(
+        revisions::SCHEMA_REF,
+        broken,
+        gix::refs::transaction::PreviousValue::Any,
+        "test",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dropped_tables_are_rebuilt_from_git() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let mut w = World::new().await;
+    let first = w.add("one").await;
+    let second = w.add("two").await;
+    let item = first["item"]["id"].as_str().unwrap().to_owned();
+    let map = w.server.records_db().list_map(w.list).await.unwrap();
+    w.server.stop();
+    for group in map.groups.values().filter_map(|group| group.group_no) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "drop table {}",
+            records::group_table(map.table_no, group)
+        )))
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop table {}",
+        records::item_table(map.table_no)
+    )))
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
+    sqlx::query("delete from list_column_map where list_id = $1")
+        .bind(w.list)
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+    sqlx::query("delete from list_group_map where list_id = $1")
+        .bind(w.list)
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+    w.start_and_wait().await;
+
+    let (status, page) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 2);
+    assert!(page["items"].as_array().unwrap().iter().any(|item| {
+        item["id"] == second["item"]["id"]
+            && item["values"][w.title.to_string()] == second["item"]["values"][w.title.to_string()]
+    }));
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["item"], first["item"]);
+}
+
+#[tokio::test]
+async fn rows_missing_after_a_crash_are_restored() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    w.server.stop();
+    let item = w.direct_item(w.list, "written only to Git");
+    let id = item.id;
+    w.write_direct(item);
+    w.start_and_wait().await;
+
+    let (status, page) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["id"], id.to_string());
+    assert_eq!(
+        page["items"][0]["values"][w.title.to_string()],
+        "written only to Git"
+    );
+}
+
+#[tokio::test]
+async fn row_without_a_file_is_removed() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    let saved = w.add("remove me").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    w.server.stop();
+    let store = revisions::RevisionStore::open(&server::library_path(w.data_dir.path())).unwrap();
+    let tip = store.list_tip(w.list).unwrap();
+    let author = Author {
+        id: w.root.id.0.to_string(),
+        name: "Root".into(),
+    };
+    store
+        .write_list(&ListChange {
+            author: &author,
+            message: "test: remove item file",
+            list: w.list,
+            expected_tip: tip.as_ref(),
+            list_record: None,
+            items: &[],
+            remove: &[item],
+        })
+        .unwrap();
+    w.start_and_wait().await;
+
+    let (status, page) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 0);
+    assert_eq!(
+        w.server
+            .records_db()
+            .any_item_version(w.list, item)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn unchanged_lists_are_not_read_in_full() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    w.add("steady").await;
+    w.restart();
+    let report = server::lists::reconcile::reconcile(w.server.state().await)
+        .await
+        .unwrap();
+
+    assert_eq!(report.compared, 0, "{report:?}");
+    assert_eq!(report.rewritten, 0, "{report:?}");
+    assert!(report.failed.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn one_broken_list_does_not_stop_others() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    let good = World::create_list(&w.server, &w.root, w.site, w.content_type, "Good records").await;
+    w.server.stop();
+    let store = revisions::RevisionStore::open(&server::library_path(w.data_dir.path())).unwrap();
+    let mut broken = store.read_list_record(w.list).unwrap().unwrap();
+    broken.content_type = Uuid::new_v4();
+    let tip = store.list_tip(w.list).unwrap();
+    store
+        .write_list(&ListChange {
+            author: &broken.created.by,
+            message: "test: break list type",
+            list: w.list,
+            expected_tip: tip.as_ref(),
+            list_record: Some(&broken),
+            items: &[],
+            remove: &[],
+        })
+        .unwrap();
+    let item = w.direct_item(good, "good row");
+    w.write_direct(item);
+    w.start_and_wait().await;
+
+    let report = server::lists::reconcile::reconcile(w.server.state().await)
+        .await
+        .unwrap();
+    assert!(report.failed.iter().any(|(list, _)| *list == w.list));
+    assert!(
+        w.server
+            .records_db()
+            .list(w.list)
+            .await
+            .unwrap()
+            .unwrap()
+            .unavailable
+    );
+    let (status, page) = w.page(good).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 1);
+}
+
+#[tokio::test]
+async fn missing_type_is_retried_without_reading_list_items() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    // `lists.content_type` references `content_types`, so a list cannot point at an absent type
+    // row. A type is missing for repair when the schema step recorded its Git record as broken
+    // (N2): repair leaves recorded broken types out before resolving, exactly as for a type
+    // whose file cannot be read.
+    sqlx::query("update schema_sync set broken_types = array[$1]::uuid[] where only_row")
+        .bind(w.content_type)
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+    sqlx::query("update lists set unavailable = true where id = $1")
+        .bind(w.list)
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+
+    let report = server::lists::reconcile::reconcile(w.server.state().await)
+        .await
+        .unwrap();
+
+    assert_eq!(report.compared, 0, "{report:?}");
+    assert_eq!(report.rewritten, 0, "{report:?}");
+    assert!(report.failed.iter().any(|(list, _)| *list == w.list));
+}
+
+#[tokio::test]
+async fn unchanged_broken_schema_tip_skips_definition_work_and_full_compare() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let mut w = World::new().await;
+    w.server.stop();
+    corrupt_type_record(w.data_dir.path(), w.content_type);
+    w.start_and_wait().await;
+
+    let report = server::lists::reconcile::reconcile(w.server.state().await)
+        .await
+        .unwrap();
+
+    assert_eq!(report.definitions, 0, "{report:?}");
+    assert_eq!(report.compared, 0, "{report:?}");
+    assert_eq!(report.rewritten, 0, "{report:?}");
+    assert!(report.failed.iter().any(|(list, _)| *list == w.list));
+}
+
+#[tokio::test]
+async fn unavailable_list_recovers_after_repair() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let map = w.server.records_db().list_map(w.list).await.unwrap();
+    let table = records::item_table(map.table_no);
+    // A trigger refuses every insert into and delete from the item table with an error the
+    // mirror write does not classify as a refusal, so the save's mirror write fails after its Git
+    // commit (marking the list unavailable and starting the immediate repair). A repair always
+    // starts its row rewrite with a delete, which the trigger counts before refusing it: the
+    // count proves a repair ran and failed, without relying on any event being written.
+    for statement in [
+        "create sequence list_repair_attempts".to_owned(),
+        "create function refuse_list_rows() returns trigger language plpgsql as $$ \
+         begin \
+             if tg_op = 'DELETE' then perform nextval('list_repair_attempts'); end if; \
+             raise exception 'list rows refused by the test'; \
+         end $$"
+            .to_owned(),
+        format!(
+            "create trigger refuse_list_rows before insert or delete on {table} \
+             for each statement execute function refuse_list_rows()"
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(w.db.db.test_pool())
+            .await
+            .unwrap();
+    }
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(json!({ "values": { (w.title.to_string()): "recover" }, "groups": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let repair_tried: bool =
+                sqlx::query_scalar("select is_called from list_repair_attempts")
+                    .fetch_one(w.db.db.test_pool())
+                    .await
+                    .unwrap();
+            let unavailable = w
+                .server
+                .records_db()
+                .list(w.list)
+                .await
+                .unwrap()
+                .unwrap()
+                .unavailable;
+            if repair_tried && unavailable {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the immediate repair must run and fail while the item table refuses rows");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop trigger refuse_list_rows on {table}"
+    )))
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
+    // The immediate repair has given up; only the pending-structure sweep's retry of unavailable
+    // lists can bring the row back now.
+    server::sweep_once(w.server.state().await, OffsetDateTime::now_utc()).await;
+
+    let page = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (status, page) = w.page(w.list).await;
+            if status == StatusCode::OK && page["total"] == 1 {
+                break page;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background list repair");
+    assert_eq!(page["items"][0]["values"][w.title.to_string()], "recover");
+    assert!(
+        !w.server
+            .records_db()
+            .list(w.list)
+            .await
+            .unwrap()
+            .unwrap()
+            .unavailable
+    );
+}
+
+#[tokio::test]
+async fn incremental_repair_rewrites_only_changed_items() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    let changed = w.add("before").await;
+    let steady = w.add("steady").await;
+    let changed_id = Uuid::parse_str(changed["item"]["id"].as_str().unwrap()).unwrap();
+    let steady_id = Uuid::parse_str(steady["item"]["id"].as_str().unwrap()).unwrap();
+    let map = w.server.records_db().list_map(w.list).await.unwrap();
+    let table = records::item_table(map.table_no);
+    let steady_before = w.row_xmin(&table, steady_id).await;
+    w.server.stop();
+    let store = revisions::RevisionStore::open(&server::library_path(w.data_dir.path())).unwrap();
+    let mut record = store.read_item(w.list, changed_id).unwrap().unwrap();
+    record
+        .values
+        .insert(w.title.to_string(), Value::String("after".into()));
+    w.write_direct(record);
+    w.start_and_wait().await;
+
+    let steady_after = w.row_xmin(&table, steady_id).await;
+    let (status, page) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        steady_after, steady_before,
+        "the unchanged row was rewritten"
+    );
+    assert!(page["items"].as_array().unwrap().iter().any(|item| {
+        item["id"] == changed_id.to_string() && item["values"][w.title.to_string()] == "after"
+    }));
+}
+
+#[tokio::test]
+async fn repair_after_take_back_keeps_the_clients_accepted_version() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::with_unique_title(true).await;
+    w.add("taken").await;
+    let held = w.add("held").await;
+    let item = Uuid::parse_str(held["item"]["id"].as_str().unwrap()).unwrap();
+    let (status, refused) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": held["version"],
+            "values": { (w.title.to_string()): "taken" },
+            "groups": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    w.server.stop();
+    sqlx::query("update lists set synced_tip = null where id = $1")
+        .bind(w.list)
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+    w.start_and_wait().await;
+
+    assert_eq!(
+        w.server
+            .records_db()
+            .any_item_version(w.list, item)
+            .await
+            .unwrap(),
+        Some(held["version"].as_str().unwrap().to_owned())
+    );
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": held["version"],
+            "values": { (w.title.to_string()): "free" },
+            "groups": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn repair_allows_two_unique_values_to_swap() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::with_unique_title(true).await;
+    let first = w.add("A").await;
+    let second = w.add("B").await;
+    let first_id = Uuid::parse_str(first["item"]["id"].as_str().unwrap()).unwrap();
+    let second_id = Uuid::parse_str(second["item"]["id"].as_str().unwrap()).unwrap();
+    w.server.stop();
+    let store = revisions::RevisionStore::open(&server::library_path(w.data_dir.path())).unwrap();
+    let mut first_record = store.read_item(w.list, first_id).unwrap().unwrap();
+    let mut second_record = store.read_item(w.list, second_id).unwrap().unwrap();
+    first_record
+        .values
+        .insert(w.title.to_string(), Value::String("B".into()));
+    second_record
+        .values
+        .insert(w.title.to_string(), Value::String("A".into()));
+    let tip = store.list_tip(w.list).unwrap();
+    let author = first_record.created.by.clone();
+    store
+        .write_list(&ListChange {
+            author: &author,
+            message: "test: swap unique values",
+            list: w.list,
+            expected_tip: tip.as_ref(),
+            list_record: None,
+            items: &[first_record, second_record],
+            remove: &[],
+        })
+        .unwrap();
+    w.start_and_wait().await;
+
+    let (status, page) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page["items"].as_array().unwrap().iter().any(|item| {
+        item["id"] == first_id.to_string() && item["values"][w.title.to_string()] == "B"
+    }));
+    assert!(page["items"].as_array().unwrap().iter().any(|item| {
+        item["id"] == second_id.to_string() && item["values"][w.title.to_string()] == "A"
+    }));
+}
+
+#[tokio::test]
+async fn dropping_only_a_group_table_rebuilds_it() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let mut w = World::new().await;
+    let saved = w.add_with_line("has a line").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    let map = w.server.records_db().list_map(w.list).await.unwrap();
+    let group_no = map.groups[&w.lines].group_no.unwrap();
+    let group_table = records::group_table(map.table_no, group_no);
+    w.server.stop();
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop table {group_table}")))
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+    w.start_and_wait().await;
+
+    // Group numbers are allocated, never reused: the rebuilt table gets a fresh number, and the
+    // list's mapping must name a table that exists.
+    let rebuilt = w.server.records_db().list_map(w.list).await.unwrap();
+    let rebuilt_no = rebuilt.groups[&w.lines]
+        .group_no
+        .expect("the group is mapped to a table again");
+    let rebuilt_table = records::group_table(rebuilt.table_no, rebuilt_no);
+    for (table, wanted) in [
+        (&group_table, rebuilt_table == group_table),
+        (&rebuilt_table, true),
+    ] {
+        let exists: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+            .bind(table)
+            .fetch_one(w.db.db.test_pool())
+            .await
+            .unwrap();
+        assert_eq!(exists, wanted, "{table}");
+    }
+    assert!(!rebuilt.structure_pending);
+    let (status, page) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == item.to_string()),
+        "{page}"
+    );
+    // A page carries item columns only (its `groups` is always empty), so the rebuilt lines are
+    // checked where they live: the item's entry must be back in the rebuilt group table.
+    assert_eq!(w.group_rows(&rebuilt_table, item).await, 1);
+}
+
+#[tokio::test]
+async fn missing_item_table_save_is_taken_back_and_sweep_repairs_the_list() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let saved = w.add_with_line("survives").await;
+    let saved_id = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    let map = w.server.records_db().list_map(w.list).await.unwrap();
+    let table = records::item_table(map.table_no);
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop table {table} cascade")))
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(json!({ "values": { (w.title.to_string()): "refused" }, "groups": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        w.server
+            .records_db()
+            .list(w.list)
+            .await
+            .unwrap()
+            .unwrap()
+            .unavailable
+    );
+
+    server::sweep_once(w.server.state().await, OffsetDateTime::now_utc()).await;
+
+    let (status, page) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page["items"].as_array().unwrap().iter().any(|item| {
+            item["id"] == saved_id.to_string() && item["values"][w.title.to_string()] == "survives"
+        }),
+        "{page}"
+    );
+    // Pages carry item columns only; the item's line must be back in its group table.
+    let repaired = w.server.records_db().list_map(w.list).await.unwrap();
+    let lines_table = records::group_table(
+        repaired.table_no,
+        repaired.groups[&w.lines].group_no.unwrap(),
+    );
+    assert_eq!(w.group_rows(&lines_table, saved_id).await, 1);
+    let fks: i64 = sqlx::query_scalar(
+        "select count(*) from pg_constraint where contype = 'f' and conrelid = to_regclass($1)",
+    )
+    .bind(&lines_table)
+    .fetch_one(w.db.db.test_pool())
+    .await
+    .unwrap();
+    let old_table = records::group_table(map.table_no, map.groups[&w.lines].group_no.unwrap());
+    let old_exists: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+        .bind(&old_table)
+        .fetch_one(w.db.db.test_pool())
+        .await
+        .unwrap();
+    // The stale group table (whose key to the dropped item table went with it) is replaced by
+    // one that references the rebuilt item table again.
+    assert!(
+        old_table == lines_table || !old_exists,
+        "{old_table} left behind"
+    );
+    assert_eq!(
+        fks, 1,
+        "{lines_table} must reference the rebuilt item table"
+    );
+    let saved_again = w.add_with_line("works again").await;
+    assert_eq!(
+        saved_again["item"]["values"][w.title.to_string()],
+        "works again"
+    );
+}
+
+#[tokio::test]
+async fn deleted_bin_row_keeps_its_action_metadata_after_full_repair() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    let saved = w.add("in the bin").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::DELETE,
+        &format!(
+            "/api/lists/{}/items/{item}?version={}",
+            w.list,
+            saved["version"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let map = w.server.records_db().list_map(w.list).await.unwrap();
+    let table = records::item_table(map.table_no);
+    let before: (OffsetDateTime, i16, OffsetDateTime, Uuid) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select deleted_at, bin_stage, modified_at, modified_by from {table} where id = $1"
+        )))
+        .bind(item)
+        .fetch_one(w.db.db.test_pool())
+        .await
+        .unwrap();
+    w.server.stop();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "delete from {table} where id = $1"
+    )))
+    .bind(item)
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
+    sqlx::query("update lists set synced_tip = null where id = $1")
+        .bind(w.list)
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+    w.start_and_wait().await;
+
+    let after: (OffsetDateTime, i16, OffsetDateTime, Uuid) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select deleted_at, bin_stage, modified_at, modified_by from {table} where id = $1"
+        )))
+        .bind(item)
+        .fetch_one(w.db.db.test_pool())
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn purged_tombstone_has_no_row_after_full_repair() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    let saved = w.add("purge me").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        call(
+            &w.server,
+            &w.root,
+            Method::DELETE,
+            &format!(
+                "/api/lists/{}/items/{item}?version={}",
+                w.list,
+                saved["version"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &w.server,
+            &w.root,
+            Method::POST,
+            &format!("/api/lists/{}/bin/{item}/second-stage", w.list),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &w.server,
+            &w.root,
+            Method::POST,
+            &format!("/api/lists/{}/bin/{item}/purge", w.list),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    w.server.stop();
+    sqlx::query("update lists set synced_tip = null where id = $1")
+        .bind(w.list)
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+    w.start_and_wait().await;
+
+    assert_eq!(
+        w.server
+            .records_db()
+            .any_item_version(w.list, item)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn removed_column_value_stays_in_git_but_not_in_repaired_row() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    let removed = Uuid::new_v4();
+    w.server.stop();
+    let mut item = w.direct_item(w.list, "visible");
+    let id = item.id;
+    item.values
+        .insert(removed.to_string(), Value::String("Git only".into()));
+    w.write_direct(item);
+    w.start_and_wait().await;
+
+    let (status, page) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page["items"][0]["values"]
+            .get(removed.to_string())
+            .is_none()
+    );
+    let store = revisions::RevisionStore::open(&server::library_path(w.data_dir.path())).unwrap();
+    assert_eq!(
+        store.read_item(w.list, id).unwrap().unwrap().values[&removed.to_string()],
+        "Git only"
+    );
+}
+
+#[tokio::test]
+async fn field_added_back_is_refilled_from_git() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    w.add("Kept in Git").await;
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({ "version": 1, "fields": [], "groups": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({ "version": 2, "fields": [field(w.title, false)], "groups": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let page = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (status, page) = w.page(w.list).await;
+            if status == StatusCode::OK
+                && page["items"][0]["values"][w.title.to_string()] == "Kept in Git"
+            {
+                break page;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the added column is repaired from Git");
+    assert_eq!(
+        page["items"][0]["values"][w.title.to_string()],
+        "Kept in Git"
+    );
+}
+
+#[tokio::test]
+async fn save_right_after_field_is_added_stays_available() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let extra = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": extra, "name": "Extra", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title, false), field(extra, false)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [], "groups": []
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(json!({
+            "values": {
+                (w.title.to_string()): "Saved now",
+                (extra.to_string()): "Present"
+            },
+            "groups": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["item"]["values"][extra.to_string()], "Present");
+}
+
+#[tokio::test]
+async fn interrupted_type_application_is_completed_after_restart() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    let second =
+        World::create_list(&w.server, &w.root, w.site, w.content_type, "Other records").await;
+    let extra = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": extra, "name": "Extra", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut changed =
+        w.db.db
+            .types(Some(w.site))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.record.id == w.content_type)
+            .unwrap()
+            .record;
+    changed.version = 2;
+    changed.fields.push(FieldUse {
+        column: extra,
+        required: false,
+        hidden: false,
+        default: None,
+        read_only: false,
+        indexed: false,
+        unique: false,
+    });
+    changed.changed = Some(Stamp {
+        at: "2026-12-04T12:00:00Z".into(),
+        by: Author {
+            id: w.root.id.0.to_string(),
+            name: "Root".into(),
+        },
+    });
+    let store = revisions::RevisionStore::open(&server::library_path(w.data_dir.path())).unwrap();
+    let expected_tip = store.schema_tip().unwrap();
+    let revision = store
+        .write_schema(&SchemaChange {
+            author: &changed.changed.as_ref().unwrap().by,
+            message: "Change content type Record",
+            expected_tip: expected_tip.as_ref(),
+            columns: &[],
+            types: std::slice::from_ref(&changed),
+            removed_columns: &[],
+            removed_types: &[],
+        })
+        .unwrap();
+    drop(store);
+    w.db.db
+        .apply_schema_change(
+            &[],
+            std::slice::from_ref(&changed),
+            w.root.id,
+            &changed.level,
+            NewEvent {
+                kind: "content_type.changed",
+                actor: Some(w.root.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": changed.id, "version": changed.version }),
+            },
+            &revision.to_string(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        server::lists::tables::apply_structure(w.server.state().await, w.list)
+            .await
+            .unwrap()
+    );
+    let pending: bool = sqlx::query_scalar("select structure_pending from lists where id = $1")
+        .bind(second)
+        .fetch_one(w.db.db.test_pool())
+        .await
+        .unwrap();
+    assert!(pending);
+    w.server.stop();
+    w.start_and_wait().await;
+
+    for list in [w.list, second] {
+        let (status, saved) = call(
+            &w.server,
+            &w.root,
+            Method::POST,
+            &format!("/api/lists/{list}/items"),
+            Some(json!({
+                "values": {
+                    (w.title.to_string()): "After restart",
+                    (extra.to_string()): "New field"
+                },
+                "groups": {}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        assert_eq!(saved["item"]["values"][extra.to_string()], "New field");
+    }
+}
+
+#[tokio::test]
+async fn relaxing_unique_drops_the_generated_index() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::with_unique_title(true).await;
+    w.add("Duplicate").await;
+    let map = w.server.records_db().list_map(w.list).await.unwrap();
+    let column = &map.columns[&w.title];
+    let plain = format!("lt_{}_c_{}_ix", map.table_no, column.column_no);
+    let unique = format!("lt_{}_c_{}_ux", map.table_no, column.column_no);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create index {plain} on lt_{} (c_{})",
+        map.table_no, column.column_no
+    )))
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title, false)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [], "groups": []
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for index in [&plain, &unique] {
+        let present: Option<String> = sqlx::query_scalar("select to_regclass($1)::text")
+            .bind(index)
+            .fetch_one(w.db.db.test_pool())
+            .await
+            .unwrap();
+        assert_eq!(present, None, "{index} survived the structure run");
+    }
+
+    let duplicate = w.add("Duplicate").await;
+    assert_eq!(
+        duplicate["item"]["values"][w.title.to_string()],
+        "Duplicate"
+    );
+}

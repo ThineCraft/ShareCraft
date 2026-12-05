@@ -25,6 +25,11 @@ function nodeText(event) {
   return event.node?.name ? `“${event.node.name}”` : '';
 }
 
+/** The title a list-item event names: "“PO-1042”", or 'an item' when the item had none. */
+function itemTitle(detail) {
+  return detail?.title ? `“${detail.title}”` : 'an item';
+}
+
 /**
  * A plain sentence for `event` ({ kind, actor, subject, node, detail }): who did what, to whom or
  * to which item. Kinds without their own sentence say what happened in words made from the kind.
@@ -101,6 +106,12 @@ export function eventSentence(event) {
       return `${actor} restored ${node || 'an item'} from the recycle bin`;
     case 'node.purged':
       return `${actor} deleted ${node || 'an item'} for good`;
+    case 'list.item.deleted':
+      return `${actor} put ${itemTitle(detail)} of ${node || 'a list'} in the recycle bin`;
+    case 'list.item.restored':
+      return `${actor} restored ${itemTitle(detail)} of ${node || 'a list'} from the recycle bin`;
+    case 'list.item.purged':
+      return `${actor} deleted an item of ${node || 'a list'} for good`;
     case 'upload.completed':
       return `${actor} uploaded ${node || 'a file'}`;
     case 'content.released':

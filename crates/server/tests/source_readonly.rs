@@ -98,6 +98,25 @@ const ROUTES: &[(&str, Decision)] = &[
     ("DELETE /api/session", Allowed("signs out")),
     ("GET /api/me", Read),
     ("GET /api/editors", Read),
+    ("GET /api/columns", Read),
+    (
+        "POST /api/columns",
+        Allowed("defines list data, not a library's files"),
+    ),
+    (
+        "PATCH /api/columns/{id}",
+        Allowed("changes a list-data definition, not a library's files"),
+    ),
+    ("GET /api/types", Read),
+    (
+        "POST /api/types",
+        Allowed("defines list data, not a library's files"),
+    ),
+    ("GET /api/types/{id}", Read),
+    (
+        "PUT /api/types/{id}",
+        Allowed("changes a list-data definition, not a library's files"),
+    ),
     ("GET /api/sites", Read),
     (
         "POST /api/sites",
@@ -123,6 +142,45 @@ const ROUTES: &[(&str, Decision)] = &[
     ),
     ("POST /api/sites/{id}/reactivate", Allowed("site lifecycle")),
     ("GET /api/sites/{id}/groups", Read),
+    ("GET /api/sites/{id}/lists", Read),
+    (
+        "POST /api/sites/{id}/lists",
+        Allowed("makes a list, not a library file"),
+    ),
+    ("GET /api/lists/{id}", Read),
+    ("GET /api/lists/{id}/items", Read),
+    (
+        "POST /api/lists/{id}/items",
+        Allowed("changes list data, not a library's files"),
+    ),
+    ("GET /api/lists/{id}/items/{item}", Read),
+    (
+        "PUT /api/lists/{id}/items/{item}",
+        Allowed("changes list data, not a library's files"),
+    ),
+    (
+        "DELETE /api/lists/{id}/items/{item}",
+        Allowed("moves list data to its bin, not a library file"),
+    ),
+    ("GET /api/lists/{id}/items/{item}/history", Read),
+    ("GET /api/lists/{id}/items/{item}/versions/{version}", Read),
+    (
+        "POST /api/lists/{id}/items/{item}/restore",
+        Allowed("restores list data, not a library file"),
+    ),
+    ("GET /api/lists/{id}/bin", Read),
+    (
+        "POST /api/lists/{id}/bin/{item}/restore",
+        Allowed("restores list data, not a library file"),
+    ),
+    (
+        "POST /api/lists/{id}/bin/{item}/second-stage",
+        Allowed("moves list data within its bin, not a library file"),
+    ),
+    (
+        "POST /api/lists/{id}/bin/{item}/purge",
+        Allowed("purges list data, not a library file"),
+    ),
     (
         "POST /api/sites/{id}/libraries",
         Allowed("makes a new library, which is not connected"),
@@ -732,7 +790,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 193, "the number of registered routes changed");
+    assert_eq!(routes.len(), 215, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

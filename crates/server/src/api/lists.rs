@@ -1,0 +1,491 @@
+//! HTTP routes for list nodes and their resolved content types.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use collab_core::ids::NodeId;
+use records::{Access, NodeKind, Perms, User};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::nodes::node_id;
+use super::{ApiError, JsonBody, to_completion};
+use crate::AppState;
+use crate::auth::Signed;
+use crate::lists::schema::SchemaSnapshot;
+use crate::lists::values::ItemInput;
+use crate::lists::{ResolvedGroup, ResolvedType};
+use crate::tree;
+
+/// The body of `POST /api/sites/{id}/lists`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewList {
+    name: String,
+    #[serde(rename = "type")]
+    content_type: Uuid,
+    description: String,
+}
+
+/// The body of an item update, including its optimistic base version.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateItem {
+    values: serde_json::Map<String, Value>,
+    groups: serde_json::Map<String, Value>,
+    version: String,
+}
+
+/// Paging parameters for a list's live items.
+#[derive(Deserialize)]
+pub(crate) struct ItemPaging {
+    #[serde(default)]
+    offset: u32,
+    #[serde(default = "default_item_limit")]
+    limit: u32,
+}
+
+/// Optimistic base version supplied by an item delete.
+#[derive(Deserialize)]
+pub(crate) struct DeleteItemQuery {
+    version: String,
+}
+
+/// The requested stage of a list's recycle bin.
+#[derive(Deserialize)]
+pub(crate) struct BinQuery {
+    stage: u8,
+}
+
+/// Paging parameters for one item's accepted saves.
+#[derive(Deserialize)]
+pub(crate) struct HistoryPaging {
+    before: Option<String>,
+    #[serde(default = "default_history_limit")]
+    limit: usize,
+}
+
+/// The historical and current versions used to restore an item.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreItem {
+    from: String,
+    version: String,
+}
+
+fn default_item_limit() -> u32 {
+    50
+}
+
+fn default_history_limit() -> usize {
+    50
+}
+
+/// `POST /api/lists/{id}/items`: creates one checked item.
+pub(crate) async fn create_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    JsonBody(input): JsonBody<ItemInput>,
+) -> Result<Response, ApiError> {
+    let actor = signed.session.user;
+    let saved = to_completion(async move {
+        crate::lists::items::save_item(&state, &actor, id, None, input, None)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(saved)).into_response())
+}
+
+/// `PUT /api/lists/{id}/items/{item}`: replaces one item from its supplied version.
+pub(crate) async fn update_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<UpdateItem>,
+) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::save_item(
+            &state,
+            &actor,
+            id,
+            Some(item),
+            ItemInput {
+                values: input.values,
+                groups: input.groups,
+            },
+            Some(input.version),
+        )
+        .await
+        .map_err(ApiError::from)
+    })
+    .await
+    .map(Json)
+}
+
+/// `DELETE /api/lists/{id}/items/{item}?version=...`: moves one live item to stage 1.
+pub(crate) async fn delete_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    Query(query): Query<DeleteItemQuery>,
+) -> Result<StatusCode, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::delete_item(&state, &actor, id, item, query.version)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/lists/{id}/bin?stage=1|2`: lists one stage of the list's recycle bin.
+pub(crate) async fn bin(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    Query(query): Query<BinQuery>,
+) -> Result<Json<crate::lists::items::BinPage>, ApiError> {
+    crate::lists::items::bin(&state, &signed.session.user, id, query.stage)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `POST /api/lists/{id}/bin/{item}/restore`: restores one deleted item.
+pub(crate) async fn restore_from_bin(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::restore_from_bin(&state, &actor, id, item)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await
+    .map(Json)
+}
+
+/// `POST /api/lists/{id}/bin/{item}/second-stage`: moves one item to stage 2.
+pub(crate) async fn second_stage(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::to_second_stage(&state, &actor, id, item)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/lists/{id}/bin/{item}/purge`: purges one stage-2 item.
+pub(crate) async fn purge(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::purge(&state, &actor, id, item)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/lists/{id}/items/{item}`: reads one authoritative item and version.
+pub(crate) async fn get_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>, ApiError> {
+    let (item, version) = crate::lists::items::item(&state, &signed.session.user, id, item).await?;
+    let readable_lists =
+        crate::lists::items::readable_lists(&state, &signed.session.user, id).await?;
+    Ok(Json(json!({
+        "item": item,
+        "version": version,
+        "readable_lists": readable_lists
+    })))
+}
+
+/// `GET /api/lists/{id}/items`: reads a newest-first PostgreSQL page.
+pub(crate) async fn items(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    Query(paging): Query<ItemPaging>,
+) -> Result<Json<crate::lists::items::ItemPage>, ApiError> {
+    if !(1..=200).contains(&paging.limit) {
+        return Err(ApiError::InvalidRequest);
+    }
+    crate::lists::items::page(
+        &state,
+        &signed.session.user,
+        id,
+        paging.offset,
+        paging.limit,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// `GET /api/lists/{id}/items/{item}/history`: reads accepted saves newest first.
+pub(crate) async fn item_history(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    Query(paging): Query<HistoryPaging>,
+) -> Result<Json<crate::lists::items::HistoryPage>, ApiError> {
+    if !(1..=100).contains(&paging.limit) {
+        return Err(ApiError::InvalidRequest);
+    }
+    let before = paging
+        .before
+        .map(|version| version.parse())
+        .transpose()
+        .map_err(|_| ApiError::InvalidRequest)?;
+    crate::lists::items::history(&state, &signed.session.user, id, item, before, paging.limit)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `GET /api/lists/{id}/items/{item}/versions/{version}`: reads an old save for display.
+pub(crate) async fn item_version(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item, version)): Path<(Uuid, Uuid, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let version = version.parse().map_err(|_| ApiError::InvalidRequest)?;
+    let item =
+        crate::lists::items::version(&state, &signed.session.user, id, item, version).await?;
+    Ok(Json(json!({ "item": item })))
+}
+
+/// `POST /api/lists/{id}/items/{item}/restore`: saves one old version as a new version.
+pub(crate) async fn restore_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<RestoreItem>,
+) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+    let from = input.from.parse().map_err(|_| ApiError::InvalidRequest)?;
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::restore(&state, &actor, id, item, from, input.version)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await
+    .map(Json)
+}
+
+/// `POST /api/sites/{id}/lists {name, type, description}`: creates a list directly in the
+/// site, using an organisation content type or a type belonging to that site. The caller needs
+/// `manage_site`. Answers `201` with the list.
+pub(crate) async fn create(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody<NewList>,
+) -> Result<Response, ApiError> {
+    let site = node_id(&id)?;
+    let actor = signed.session.user;
+    let list = NodeId(Uuid::new_v4());
+    let state_for_create = state.clone();
+    let actor_for_create = actor.clone();
+    to_completion(async move {
+        tree::create_list(
+            &state_for_create,
+            &actor_for_create,
+            site,
+            list,
+            &body.name,
+            body.content_type,
+            &body.description,
+        )
+        .await
+        .map_err(ApiError::from)
+    })
+    .await?;
+    // The list is committed, so the answer is 201 even if describing it fails now.
+    let out = match list_out(&state, &actor, list, None).await {
+        Ok(out) => out,
+        Err(error) => {
+            eprintln!(
+                "sharecraft-server: new list {} could not be described: {error:?}",
+                list.0
+            );
+            created_fallback(&state, list).await
+        }
+    };
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+/// The smallest description of a just-created list, for when the full one cannot be read.
+async fn created_fallback(state: &AppState, list: NodeId) -> Value {
+    let node = state.db().node(list).await.ok().flatten();
+    let pending = state
+        .db()
+        .list(list.0)
+        .await
+        .ok()
+        .flatten()
+        .is_none_or(|row| row.structure_pending);
+    json!({
+        "id": list.0,
+        "name": node.as_ref().map(|node| node.name.clone()),
+        "site": node.as_ref().map(|node| node.site.0),
+        "structure_pending": pending,
+    })
+}
+
+/// `GET /api/lists/{id}`: returns one visible live list with its current resolved content type
+/// and the caller's item permissions; `404` otherwise.
+pub(crate) async fn show(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let list = node_id(&id)?;
+    list_out(&state, &signed.session.user, list, None)
+        .await
+        .map(Json)
+}
+
+/// `GET /api/sites/{id}/lists`: the live lists in the site that the caller can view, by name.
+pub(crate) async fn in_site(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let site = node_id(&id)?;
+    let actor = signed.session.user;
+    let (site_node, access) = tree::visible(state.db(), &actor, site).await?;
+    if site_node.kind != NodeKind::Site {
+        return Err(ApiError::NotFound);
+    }
+    tree::require(&access, Perms::VIEW)?;
+    let mut nodes = state
+        .db()
+        .live_children(site)
+        .await
+        .map_err(|error| ApiError::unavailable(&error))?;
+    nodes.retain(|node| node.kind == NodeKind::List);
+    nodes.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.id.0.cmp(&right.id.0))
+    });
+    // The schema is read from Git once for the whole listing.
+    let schema = SchemaSnapshot::read(&state).await.map_err(ApiError::from)?;
+    let mut lists = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match list_out(&state, &actor, node.id, Some(&schema)).await {
+            Ok(list) => lists.push(list),
+            Err(ApiError::NotFound | ApiError::Forbidden) => {}
+            // One list that cannot be described is shown as unavailable, not the whole listing.
+            Err(error) => {
+                eprintln!(
+                    "sharecraft-server: list {} could not be described: {error:?}",
+                    node.id.0
+                );
+                lists.push(json!({
+                    "id": node.id.0,
+                    "name": node.name,
+                    "site": node.site.0,
+                    "unavailable": true,
+                }));
+            }
+        }
+    }
+    Ok(Json(lists))
+}
+
+async fn list_out(
+    state: &AppState,
+    actor: &User,
+    id: NodeId,
+    schema: Option<&SchemaSnapshot>,
+) -> Result<Value, ApiError> {
+    let (node, access) = tree::visible(state.db(), actor, id).await?;
+    if node.kind != NodeKind::List {
+        return Err(ApiError::NotFound);
+    }
+    let list = state
+        .db()
+        .list(id.0)
+        .await
+        .map_err(|error| ApiError::unavailable(&error))?
+        .ok_or(ApiError::NotFound)?;
+    let content_type = state
+        .db()
+        .content_type(list.content_type)
+        .await
+        .map_err(|error| ApiError::unavailable(&error))?
+        .ok_or(ApiError::Unavailable)?;
+    let resolved = match schema {
+        Some(schema) => schema.resolve(list.content_type),
+        None => crate::lists::schema::resolved(state, list.content_type).await,
+    }
+    .map_err(ApiError::from)?;
+    Ok(json!({
+        "id": node.id.0,
+        "name": node.name,
+        "site": node.site.0,
+        "type": {
+            "id": content_type.record.id,
+            "version": content_type.record.version,
+            "name": content_type.record.name,
+        },
+        "resolved": resolved_out(&resolved),
+        "can": permissions_out(&access),
+        "structure_pending": list.structure_pending,
+    }))
+}
+
+fn permissions_out(access: &Access) -> Value {
+    json!({
+        "add": access.can_add(),
+        "edit": access.can_edit(),
+        "delete": access.can_delete(),
+        "manage": access.can_manage_site(),
+    })
+}
+
+fn resolved_out(resolved: &ResolvedType) -> Value {
+    json!({
+        "id": resolved.id,
+        "version": resolved.version,
+        "chain": resolved.chain,
+        "root": group_out(&resolved.root),
+    })
+}
+
+fn group_out(group: &ResolvedGroup) -> Value {
+    json!({
+        "id": group.id,
+        "name": group.name,
+        "repeating": group.repeating,
+        "fields": group.fields.iter().map(|field| json!({
+            "column": field.column,
+            "uses": field.uses,
+        })).collect::<Vec<_>>(),
+        "groups": group.groups.iter().map(group_out).collect::<Vec<_>>(),
+    })
+}

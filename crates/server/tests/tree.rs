@@ -234,6 +234,7 @@ impl Env {
                 let kind = match r.kind {
                     NodeKind::Site => "site",
                     NodeKind::Library => "library",
+                    NodeKind::List => "list",
                     NodeKind::Folder => "folder",
                     NodeKind::Document => "document",
                 };

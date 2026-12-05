@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lists design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.85em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Lists: design</h1>
+<p class="sub">Design, 3 December 2026, from <code>main</code> at <code>7187385</code>, branch <code>lists-design</code>. Covers SC-03 (lists), the parts of SC-04 (columns), SC-06 (content types), SC-26 (hierarchical metadata) and SC-07 (views and forms) that a first slice of lists needs. Decisions D191 to D224. Those marked &ldquo;Owner, 3 December 2026&rdquo; are the owner&rsquo;s, from the conversation of that day; the rest are Claude&rsquo;s calls the owner can still change. Nothing is built yet.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> A site can hold lists beside its libraries. A list is a set of items of one content type: purchase orders, to-dos, notes, inventory items, daily sales. Content types are defined for the whole organisation or for one site; a site can derive its own type from an organisation type, and an organisation change still reaches it. A type is a tree: header fields plus single and repeating groups nested to any depth, so a purchase order holds its lines and a line its serial numbers. Each item is one JSON file in Git, which is the authority; every save also writes the item into real PostgreSQL tables, one table per list and one per repeating group, which views query. Rearranging, sorting and filtering are view changes; adding or changing columns is a type change, and on saving it the editor chooses &ldquo;a new derived type&rdquo; or &ldquo;update the type itself&rdquo;. ShareCraft applies a type change to each list&rsquo;s tables by adding a column (instant), copying and converting in small batches, and dropping the old one (instant), so no list is ever locked. Saving an item makes a new version; nobody co-edits an item, but an open form or view shows other people&rsquo;s saves as they happen. Views follow the owner&rsquo;s KBlazor FlexTable: typed filters, relative dates, multi-column sort, table and kanban, personal and shared views.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> People need to keep business records in ShareCraft, not only files: orders, to-dos, notes, inventory items, purchase orders and daily sales records (owner, 3 December 2026). The scope names lists (SC-03), reusable columns (SC-04), content types (SC-06) and hierarchical metadata (SC-26: &ldquo;A document can be about an order but it can also contain items. That&rsquo;s important.&rdquo;) as requirements. ShareCraft has none of them today: no list, column or content-type table exists. The owner already solved sorting and filtering of tabular data in KBlazor&rsquo;s FlexTable and pointed to it as the model for views.</p>
+<ul class="band">
+<li>Goal: a site manager can make a list of purchase orders with lines, and people can add, edit, view, sort, filter and find them quickly, with full history, at hundreds of thousands of items per list.</li>
+<li>Goal: an organisation defines a purchase order once; sites use it and may adapt it, and an organisation change reaches every list that uses it, including adapted ones.</li>
+<li>Goal: changing a list&rsquo;s structure never locks the list for people using it, and never silently loses a value.</li>
+<li>Goal: views feel like FlexTable: typed filters, relative dates, multi-column sort, saved personal and shared views, table and kanban.</li>
+<li>Non-goal in the first slice: calculated columns, the term store (managed metadata, SC-05), attachments, comments, Excel import and export, list templates, gallery and calendar views, filling values from files, lists on other databases, per-item permissions, organisation-wide reports across lists.</li>
+<li>Non-goal: co-editing one item live (owner, 3 December 2026). Items are saved whole, as versions.</li>
+<li>Anti-goal: a value dropped without anyone being told.</li>
+<li>Anti-goal: a list or view unusable for more than about two seconds because its structure is changing (the owner&rsquo;s Dynamics experience: a long locked table while other systems wait).</li>
+<li>Anti-goal: CSV as the only way in or out. People avoid it; import and export, when built, take Excel files (owner, 3 December 2026).</li>
+<li>Anti-goal: database objects named after display names, so a rename or two sites choosing the same name can break something.</li>
+</ul>
+
+<h2>2. Constraints</h2>
+<ul class="band">
+<li>Git is the authority, PostgreSQL the queryable copy (SC-21; owner, 3 December 2026). Everything in PostgreSQL that holds item data must be rebuildable from Git.</li>
+<li>The existing pattern for the content tree applies (BUILDING.html, section 18): one JSON file per record, one commit per change credited to the person, PostgreSQL written after the commit, a take-back commit when PostgreSQL refuses, and a check at start-up.</li>
+<li>Rust on the server, plain JavaScript modules in <code>web/</code> on the pages. KBlazor is C#; its ideas carry over, its code does not.</li>
+<li>One server process per database (the existing limit). The migration worker&rsquo;s claim on a list is in-process.</li>
+<li>PostgreSQL identifiers are at most 63 bytes.</li>
+<li>Pages work at 375 px and in dark mode, by keyboard, like the rest of ShareCraft.</li>
+</ul>
+
+<h2>3. Approaches considered</h2>
+<h3>Where item values live in PostgreSQL</h3>
+<p>Measured on 3 December 2026 on the local PostgreSQL 18 with 1,000,000 purchase orders in 50 lists and 3,000,000 lines, the same indexes both ways, median of 7 runs:</p>
+<div class="scroll"><table>
+<thead><tr><th>Query</th><th>Real columns (ms)</th><th>JSONB (ms)</th></tr></thead>
+<tbody>
+<tr><td>One page, filtered and sorted on indexed columns</td><td>0.06</td><td>0.06</td></tr>
+<tr><td>Open one order with its lines</td><td>0.14</td><td>0.11</td></tr>
+<tr><td>20 pages deep</td><td>0.13</td><td>0.67</td></tr>
+<tr><td>Filter on a column without an index, one list</td><td>25</td><td>124</td></tr>
+<tr><td>Totals by status, one list of 20,000</td><td>1.5</td><td>121</td></tr>
+<tr><td>Totals by status, all 1,000,000</td><td>108</td><td>192</td></tr>
+<tr><td>Orders where one line is a Chair with quantity over 8</td><td>140</td><td>270</td></tr>
+<tr><td>Size of orders and lines</td><td>313 MB</td><td>634 MB</td></tr>
+</tbody></table></div>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>For</th><th>Against</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td>Generic slot columns (SharePoint&rsquo;s wide table; Salesforce&rsquo;s value columns with typed index tables)</td><td>A structure change is metadata only</td><td>Nothing is truly typed; rows spill over; every query goes through a translation layer and extra index tables</td><td>Not chosen</td></tr>
+<tr><td>One shared items table, values in JSONB, expression indexes</td><td>No structure changes in the database</td><td>Up to 83&times; slower totals, 5&times; slower unindexed filters, twice the size; mismatched shapes must be corrected everywhere</td><td>Not chosen</td></tr>
+<tr><td>Real tables, one per content type, shared by its lists</td><td>Queries across lists are one table</td><td>Every view filters on the list; a type change touches every list at once</td><td>Not chosen</td></tr>
+<tr><td><b>Real tables, one per list</b>, one per repeating group</td><td>Fastest reads; a view reads only its list; lists can later live in different databases</td><td>Lists with the same structure exist many times over; a type update migrates each list</td><td><b>Chosen</b> (owner, D196)</td></tr>
+</tbody></table></div>
+<h3>How a structure change is applied</h3>
+<p>Measured on 1,000,000 real rows while a reader fetched a page and saved one item about every 50 ms:</p>
+<div class="scroll"><table>
+<thead><tr><th>Method</th><th>Time</th><th>Effect on people</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td>Change the column&rsquo;s type in place (<code>ALTER COLUMN ... TYPE</code>), as Dynamics does</td><td>12 s</td><td>The table is locked; a reader waiting 3 s was refused</td><td>Never used</td></tr>
+<tr><td><b>Add a column, copy in batches, drop the old one</b>, run by ShareCraft</td><td>55 ms + 32 s + 2.4 s index + 84 ms</td><td>None: the slowest page took 12 ms. The table grew from 165 MB to 365 MB, and VACUUM did not shrink it.</td><td><b>Chosen</b> (owner, D197)</td></tr>
+<tr><td>Build a second table beside the first, copy, swap</td><td>5.4 s + 8.6 s indexes + 1 ms swap</td><td>None, and no growth; changes made during the copy must be caught up</td><td>Kept for very large lists and for compaction (D211)</td></tr>
+</tbody></table></div>
+<p>One lesson from the first run: an &ldquo;instant&rdquo; add or drop still needs a brief exclusive lock, and it waits behind any long open transaction; while it waits, everyone after it waits too. So every add and drop is tried with a short lock timeout and retried later (D208).</p>
+
+<h2>4. Decisions</h2>
+<div class="scroll"><table>
+<thead><tr><th>No.</th><th>Decision</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>D191</td><td>Lists hold business records (orders, to-dos, notes, inventory items, purchase orders, daily sales). These are content types. A list has exactly one content type.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D192</td><td>Moving, hiding or resizing columns, sorting and filtering are view changes and never change the type.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D193</td><td>An editor may add, remove or change a list&rsquo;s columns on the fly. On saving, they choose: a new derived type, or an update to the type itself.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D194</td><td>Content types and columns exist at two levels: the organisation and the site. A site may derive its own type from an organisation type; an organisation change reaches every type derived from it.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D195</td><td>Each item is a JSON file in Git, the authority. Saving it also updates PostgreSQL, which is the queryable copy for views and performance.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D196</td><td>PostgreSQL holds real tables with real columns, one table per list and one per repeating group of that list. Lists with the same structure each have their own tables.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D197</td><td>A change that converts data is applied by adding a new column, copying and converting into it, then dropping the old one, managed by ShareCraft, never by one long database statement.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D198</td><td>No co-editing of items. Save makes a new version. When someone else saves an item a person has open, they get a notice and the changed values blink on the form.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D199</td><td>Views update live as items change, as library pages do.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D200</td><td>Import and export take and give Excel files, not only CSV. Later than the first slice.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D201</td><td>The first slice is as in section 13, proved with purchase orders and inventory items.</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D202</td><td>Views follow the concepts of the owner&rsquo;s KBlazor FlexTable (section 10).</td><td>Owner, 3 December 2026</td></tr>
+<tr><td>D203</td><td>Database tables and columns get short generated names (<code>lt_17</code>, <code>c_42</code>) recorded in metadata, never names from display names or identifiers. A rename changes no database object.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D204</td><td>Organisation types and columns: organisation administrators. Site types and columns: that site&rsquo;s managers. Changing a list&rsquo;s columns needs permission to manage the list; &ldquo;update the type itself&rdquo; also needs permission to manage that type, and is otherwise shown greyed out with the reason.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D205</td><td>A derived type inherits its parent&rsquo;s columns and groups and records only its own changes (added, removed, changed). A parent change reaches it except where it changed that same thing itself.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D206</td><td>A save carries the version it started from. If someone saved in between, fields only the other person changed take their values (and blink); a field both changed keeps the person&rsquo;s typing, is marked, and shows the other value beside it until they choose. Nothing is overwritten silently.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D207</td><td>Each list records its home database. In the first slice every list is in the one database; the field exists so that lists can move to other databases later without a redesign.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D208</td><td>Every add or drop of a column or index is tried with a lock timeout of 2 seconds and retried later if it cannot start.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D209</td><td>While a column is being copied, saves write both the old and the new column; the copy skips rows already filled.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D210</td><td>A value that does not convert is left empty in the new column and flagged on the item and the list for someone to correct. The item&rsquo;s JSON in Git is not rewritten by a migration, so the old value always remains.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D211</td><td>After a large change a list&rsquo;s table may be compacted by rebuilding it beside itself and swapping, at a quiet hour or by an administrator.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D212</td><td>Updating a type migrates each list that uses it (and each list of a derived type) separately, one after another, with progress on the type&rsquo;s page. A list that fails stops on its own; the others carry on.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D213</td><td>Filters are stored as structured settings per column, not as comma-separated text. A number range can be exactly 0. Relative dates (Today, This week, Last month&hellip;) use the viewer&rsquo;s time zone.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D214</td><td>Each item&rsquo;s JSON records its type and the type&rsquo;s version. Reading an older item upgrades it to the current version in memory; old items in Git history are never rewritten.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D215</td><td>A list is a tree node (kind <code>list</code>) inside a site, with the same permissions, inheritance, recycle bin and events as a library. A deleted list keeps its tables until it is purged.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D216</td><td>Shared views are versioned in Git with the list; personal views are kept in PostgreSQL only.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D217</td><td>Single (non-repeating) groups are stored as columns of their parent&rsquo;s table; only repeating groups get their own table.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D218</td><td>Every group entry has a lasting identifier that does not change when entries are reordered or others removed (spine rule S1).</td><td>Claude&rsquo;s call, from SC-26</td></tr>
+<tr><td>D219</td><td>A list edit never changes a shared column definition. Changing a column&rsquo;s kind or kind settings from a list makes a new column (new identifier) that <em>replaces</em> the old one in the type being saved (the new derived type, or the type itself). The type records &ldquo;column B replaces column A, converted by rule R&rdquo;, so old items are read through that mapping (D214). Changing a shared column itself is done in the column gallery by whoever manages it, and migrates every type and list that uses it.</td><td>Claude&rsquo;s call, after the builder check</td></tr>
+<tr><td>D220</td><td>A lookup or person value is stored in the list&rsquo;s table twice: the identifier, and the shown text (<code>c_&lt;n&gt;</code> and <code>c_&lt;n&gt;_shown</code>). Views sort and filter on the shown text, so no query joins another list. When a target item&rsquo;s shown column or a person&rsquo;s name changes, a background job updates the shown text in every list that points to it, through the migration worker; the item JSON in Git keeps the text as it was when saved.</td><td>Claude&rsquo;s call, after the builder check</td></tr>
+<tr><td>D221</td><td>Lookups may point to a list on another site. Picking a value needs read on the target list. Someone who can read the item but not the target sees the shown text, without a link, and cannot pick a new value.</td><td>Claude&rsquo;s call, after the builder check</td></tr>
+<tr><td>D222</td><td>Permissions map onto the existing six (BUILDING.html, section 23): reading items needs <code>view</code>; adding needs <code>add</code>; editing needs <code>edit</code>; deleting needs <code>delete</code>; creating a list, changing its columns and shared views, and managing site columns and types need <code>manage_site</code>, as for libraries. Organisation columns and types need an administrator. No new permission is added.</td><td>Claude&rsquo;s call, after the builder check</td></tr>
+<tr><td>D223</td><td>Each list commits to its own ref, <code>refs/sharecraft/lists/&lt;list_id&gt;</code>, in the library repository, not to <code>main</code>, so item saves never queue behind document checkpoints, and start-up compares each list by its own ref. Column and type definitions commit to <code>refs/sharecraft/schema</code>. A test-only generator may write many items in one commit for the large-list checks; it is not a product feature.</td><td>Claude&rsquo;s call, after the builder check</td></tr>
+<tr><td>D224</td><td>Deleted items go into the list&rsquo;s own recycle bin, not the site&rsquo;s node bin: the same two stages and 93 days (D29), the same people, shown on the list&rsquo;s page. Items count towards the site&rsquo;s quota by the size of their JSON. A deleted list itself goes into the site&rsquo;s bin as a node (D215).</td><td>Claude&rsquo;s call, after the builder check; replaces the item part of D215</td></tr>
+</tbody></table></div>
+
+<h2>5. The model</h2>
+<h3>Columns</h3>
+<p>A column is a reusable definition: lasting identifier, display name, description, group (for finding it), kind, and the kind&rsquo;s settings. It belongs to the organisation or to one site. First-slice kinds and their PostgreSQL types:</p>
+<div class="scroll"><table>
+<thead><tr><th>Kind</th><th>Settings</th><th>PostgreSQL type</th></tr></thead>
+<tbody>
+<tr><td>Text</td><td>One line or several; maximum length</td><td><code>text</code></td></tr>
+<tr><td>Number</td><td>Decimal places; minimum and maximum</td><td><code>numeric</code></td></tr>
+<tr><td>Currency</td><td>Currency code; decimal places</td><td><code>numeric(19,4)</code></td></tr>
+<tr><td>Date</td><td>Date only, or date and time</td><td><code>date</code> or <code>timestamptz</code></td></tr>
+<tr><td>Yes/no</td><td>Default</td><td><code>boolean</code></td></tr>
+<tr><td>Choice</td><td>The choices in order, each with an optional colour; one or several</td><td><code>text</code> or <code>text[]</code></td></tr>
+<tr><td>Person</td><td>One or several; accounts only, or groups too</td><td><code>uuid</code> or <code>uuid[]</code></td></tr>
+<tr><td>Lookup</td><td>Target list; the target column shown</td><td><code>uuid</code> (the target item&rsquo;s identifier)</td></tr>
+</tbody></table></div>
+<p>Per use in a type: required, hidden, default, read-only, indexed, unique. &ldquo;Indexed&rdquo; makes a database index on that column in every list of the type; &ldquo;unique&rdquo; makes a unique index per list.</p>
+<h3>Content types</h3>
+<p>A content type has a lasting identifier, a name, a description, a level (organisation or one site), an optional parent type, and a version number that rises with every change. Its structure is a tree:</p>
+<pre><code>Purchase order                      (the item)
+  Title, Supplier, Status, Order date, Amount       (fields)
+  Delivery          single group:    Address, Due date
+  Lines             repeating group: Product (lookup to Inventory items), Quantity, Unit price
+    Serial numbers  repeating group: Serial</code></pre>
+<p>A derived type (D205) stores only its differences from its parent: columns and groups added, removed or with changed settings. Its full structure is the parent&rsquo;s with those differences applied. An organisation type can be the parent of site types; a site type can be the parent of other site types on that site.</p>
+<h3>Lists</h3>
+<p>A list is a tree node of kind <code>list</code> inside a site (D215), with a name, description, its one content type, its home database (D207), its default view and its shared views.</p>
+
+<h2>6. Storage in Git</h2>
+<p>In the library repository, beside <code>docs/</code> and <code>tree/</code> (BUILDING.html, sections 09 and 18), with the same two-hex-digit sub-folders:</p>
+<ul class="band">
+<li><code>columns/&lt;xx&gt;/&lt;column_id&gt;.json</code>: one column definition.</li>
+<li><code>types/&lt;xx&gt;/&lt;type_id&gt;.json</code>: one content type, with its version.</li>
+<li><code>lists/&lt;list_id&gt;/list.json</code>: the list&rsquo;s settings and shared views. The list&rsquo;s place in the site is its <code>tree/</code> record, as for a library.</li>
+<li><code>lists/&lt;list_id&gt;/items/&lt;xx&gt;/&lt;item_id&gt;.json</code>: one item.</li>
+</ul>
+<p>An item (two-space indent, one line per field):</p>
+<pre><code>{
+  "schema": 1,
+  "id": "&lt;item id&gt;",
+  "list": "&lt;list id&gt;",
+  "type": { "id": "&lt;type id&gt;", "version": 7 },
+  "values": {
+    "&lt;column id&gt;": "PO-1042",
+    "&lt;column id&gt;": 1250.50,
+    "&lt;column id&gt;": { "id": "&lt;account id&gt;", "name": "Ann Tester" },
+    "&lt;column id&gt;": { "id": "&lt;item id&gt;", "list": "&lt;list id&gt;", "shown": "Chair" }
+  },
+  "groups": {
+    "&lt;group id&gt;": [
+      { "id": "&lt;entry id&gt;", "values": { ... }, "groups": { ... } }
+    ]
+  },
+  "created": { "at": "&lt;RFC 3339&gt;", "by": { "id": "&lt;account id&gt;", "name": "&lt;name&gt;" } },
+  "deleted": null
+}</code></pre>
+<p>Values are keyed by column identifier, never by name. A person or lookup keeps the name shown at the time of saving, so history stays readable after the person or item is renamed or deleted. Each save is one commit on the list&rsquo;s own ref (D223), credited to the person, as for the tree. Repeating-group entries are kept in their order in the array.</p>
+
+<h2>7. Storage in PostgreSQL</h2>
+<h3>Definitions</h3>
+<p>Tables for columns, content types, a type&rsquo;s structure (groups and column uses, with the derived type&rsquo;s differences already applied), lists, views and the migration jobs. They mirror Git and can be rebuilt from it, as the tree is.</p>
+<h3>Item tables</h3>
+<ul class="band">
+<li>One table per list, named <code>lt_&lt;n&gt;</code> (D203), with <code>id uuid primary key</code>, <code>version</code> (the commit id of the item&rsquo;s last save), <code>created_at</code>, <code>created_by</code>, <code>modified_at</code>, <code>modified_by</code>, <code>deleted_at</code>, a flag for unconverted values, and one column per field, named <code>c_&lt;n&gt;</code>. Single groups&rsquo; fields are columns of this table (D217).</li>
+<li>One table per repeating group of that list, named <code>lt_&lt;n&gt;_g_&lt;m&gt;</code>, with the entry&rsquo;s <code>id</code>, <code>item_id</code>, <code>parent_entry_id</code> (null at the first level), <code>pos</code>, and its fields&rsquo; columns. A query &ldquo;one line is a Chair with quantity over 8&rdquo; is a join on one group row, so both conditions must hold on the same line.</li>
+<li>A metadata table maps each (list, column) and (list, group) to its physical name. A migration switches that mapping (section 9), so the column&rsquo;s identity never changes while its physical column does.</li>
+<li>Indexes: the primary key, <code>item_id</code> and <code>parent_entry_id</code> on group tables, and one index per column marked indexed or unique. Indexes are made with <code>CREATE INDEX CONCURRENTLY</code>.</li>
+</ul>
+<h3>Writing</h3>
+<p>Like the tree: commit to Git, then in one PostgreSQL transaction upsert the item&rsquo;s row, replace its group rows, and write the event. If PostgreSQL refuses the change (permission gone, unique value taken, version moved), a take-back commit restores Git. If PostgreSQL fails after the change was allowed, the item is repaired from Git, and the list stops taking saves with <code>503 unavailable</code> until a repair of that list succeeds. At start-up each list&rsquo;s rows are compared with Git (newest commit per list first, then a full compare only for lists that differ), as for the tree.</p>
+
+<h2>8. Saving, versions and live updates</h2>
+<ul class="band">
+<li><b>Save.</b> The form or a grid edit sends the whole item with the <code>version</code> it started from. A save is one Git commit and a new version in the item&rsquo;s History.</li>
+<li><b>Someone saved in between (D206).</b> The answer is <code>409 item_changed</code> with the current item. The page merges by field: fields only the other person changed take the new values and blink; a field both changed keeps the person&rsquo;s typing, is marked, and shows the other value beside it; Save stays possible once every marked field is decided.</li>
+<li><b>Notice on an open form (D198).</b> When someone else saves an item a person has open, a notice says who saved, and the values that changed blink. Fields the person has not touched take the new values straight away; touched fields follow the rule above.</li>
+<li><b>Live views (D199).</b> A list page holds an event stream like the library&rsquo;s (<code>GET /api/lists/{id}/events</code>, the same rules as section 42 of BUILDING.html). Unlike the library stream, its <code>changed</code> event names the items that changed, so a view can refresh only those rows and highlight them briefly, and an open form knows its item changed. The page still reads the values through the normal routes.</li>
+<li><b>History and restore.</b> An item&rsquo;s History lists its commits: when, who, and what changed by field. Restoring an older version is a new save of its values, upgraded to the current type version (D214).</li>
+<li><b>Delete.</b> Deleting an item sets <code>deleted</code> in its JSON and <code>deleted_at</code> in its row and puts it in the list&rsquo;s recycle bin (D224); views leave it out. Restore clears it. Purge removes the row; Git keeps the history. A lookup to a deleted item shows its last name and &ldquo;deleted&rdquo;.</li>
+</ul>
+
+<h2>9. Changing a list&rsquo;s structure</h2>
+<h3>View change or type change</h3>
+<p>Moving, hiding, resizing, sorting and filtering change the view (D192): the person saves it as their personal view, or, if allowed, as the shared view. Adding, removing or changing a column or group is a type change (D193). When the editor saves a type change, ShareCraft shows:</p>
+<pre><code>Save changes to columns
+  ( ) Make a new type for this list       Name: [Purchase order (Sydney)]
+      Only this list changes. It will still get changes made to Purchase order.
+  ( ) Update the type "Purchase order"
+      7 lists and 12,345 items use it. 3 values in Amount will not convert.   [Show them]
+                                                      [Cancel]  [Save]</code></pre>
+<p>&ldquo;Update the type&rdquo; is greyed out with the reason when the editor may not manage that type (D204). The count of values that will not convert comes from a check query before saving.</p>
+<h3>Applying a type change to one list</h3>
+<ol class="band">
+<li>Additive change (new column or group): add the column or table. Instant. No copy.</li>
+<li>Removal: drop the column or table. Instant. The values stay in Git.</li>
+<li>Rename, description, display settings, choice colours: metadata only, no database change.</li>
+<li>Change that converts (text to number, one choice to several, date to date and time, a column moved into or out of a group): add a new physical column (D208), switch saves to write both (D209), copy and convert in batches of about 10,000 rows each in its own transaction, flag rows that do not convert (D210), create its index concurrently if it is indexed, switch the mapping to the new column, then drop the old one (D208).</li>
+<li>Adding &ldquo;required&rdquo; or &ldquo;unique&rdquo; to a column with values that break it: the save shows the items that break it first; the rule applies to new saves, and the existing items are flagged.</li>
+</ol>
+<p>While a list is being changed, its page shows a quiet &ldquo;Updating structure&rdquo; notice; viewing and saving carry on. A type update runs the steps for each list that uses the type, or a type derived from it, one list at a time (D212), with progress on the type&rsquo;s page (&ldquo;4 of 7 lists updated&rdquo;). The migration jobs are recorded in PostgreSQL so a restart resumes them. Items are not rewritten in Git by a migration; their JSON is upgraded when read (D214).</p>
+
+<h2>10. Views</h2>
+<p>From the owner&rsquo;s KBlazor <code>FlexTable</code> and <code>ListViewSetting</code> (D202), adapted:</p>
+<ul class="band">
+<li><b>A view</b> is a name, a parent view, the visible columns in order with their widths, a filter and sort direction per column with a sort priority, the page size, the mode (table or kanban), the kanban&rsquo;s group column and column order, and pinned items.</li>
+<li><b>Personal and shared.</b> A person can copy a shared view into a personal one, change it, and reset it to its parent. Shared views are kept with the list in Git (D216).</li>
+<li><b>Filters by kind (D213):</b> text contains (case-insensitive); number, currency and time ranges, either end open; date ranges or a relative date (Today, Yesterday, This week, Last week, This month, Last month, This year, Last year) in the viewer&rsquo;s time zone; yes/no; choice as ticked values; person and lookup as a ticked list with a name search, the ticked ones pinned at the top and at most 100 matches below.</li>
+<li><b>Sort</b> by several columns in priority order; a lookup or person sorts and filters by its stored shown text (D220), never by joining another list.</li>
+<li><b>Table mode:</b> paging, column resize and auto-size, editing one field in place where the column allows it, a row that expands to show its repeating groups (an order&rsquo;s lines), and row actions with tooltips.</li>
+<li><b>Kanban mode:</b> cards grouped by a choice column; dragging a card to another column saves that one value as a new version.</li>
+<li><b>Queries.</b> A view becomes one SQL query on the list&rsquo;s table, joined to group tables only for group filters (<code>EXISTS</code> on the group table, so one entry meets every group condition). Values are always bound parameters; column names come only from the mapping table.</li>
+</ul>
+
+<h2>11. Permissions and events</h2>
+<ul class="band">
+<li>A list takes its permissions from its site like a library does, with the same roles, inheritance and sharing (BUILDING.html, sections 07 and 23), mapped onto the existing permissions as D222 says.</li>
+<li>Columns and types are managed in the Admin centre (organisation level) and in site settings (site level).</li>
+<li>Events: <code>list.item.created</code>, <code>list.item.changed</code>, <code>list.item.deleted</code>, <code>list.item.restored</code>, <code>list.structure.changed</code>, <code>list.migration.finished</code>, <code>list.migration.failed</code>, <code>content_type.created</code>, <code>content_type.changed</code>, <code>column.created</code>, <code>column.changed</code>. Events name identifiers and counts, never item values.</li>
+</ul>
+
+<h2>12. Moving lists to other databases later</h2>
+<p>Because every list has its own tables and records its home database (D207), a later step can place a list&rsquo;s tables in another PostgreSQL database without copying every table everywhere (owner, 3 December 2026). The definitions stay in the main database. Nothing in the first slice may join a list&rsquo;s tables to tables other than its own group tables and the mapping, so that move stays possible.</p>
+
+<h2>13. The first slice</h2>
+<ul class="band">
+<li>Organisation and site columns and content types; derived types; repeating groups to any depth.</li>
+<li>Lists as tree nodes in sites; one table per list and per repeating group; the mapping of names.</li>
+<li>Column kinds: text, number, currency, date, yes/no, choice, person, lookup.</li>
+<li>The item form (with group entries added, reordered and removed at any depth) and editing in the grid; versions, History and restore; the save clash rule.</li>
+<li>Views: table and kanban, filters, sorts, personal and shared views, reset to parent, pinned items.</li>
+<li>Type changes: the save choice, add-copy-drop per list, progress, flags for unconverted values.</li>
+<li>Live updates of views and open forms.</li>
+<li>Recycle bin, events and start-up repair from Git.</li>
+</ul>
+<p><b>Later:</b> Excel import and export (D200), calculated columns, the term store, attachments, comments, list templates, gallery and calendar views, totals and showing group entries as rows (A19), filling values from files, lists on other databases, organisation-wide queries across lists, per-item permissions, compaction (D211) as an automatic task.</p>
+
+<h2>14. How the first slice is checked</h2>
+<ol class="band">
+<li>An organisation administrator creates columns Supplier, Status (choice), Order date, Amount (currency), Product (lookup), Quantity, Unit price, Serial, and an organisation type &ldquo;Purchase order&rdquo; with a repeating Lines group holding a repeating Serial numbers group. Also a type &ldquo;Inventory item&rdquo;.</li>
+<li>A site manager on site A creates an Inventory items list and a Purchase orders list. On site B they create a Purchase orders list, add a column Cost centre and save it as a new derived type.</li>
+<li>Items are added with lines and serial numbers, reordered and removed; History shows each save with the right person; restore works.</li>
+<li>The organisation administrator adds a column Approved by to Purchase order. Both lists, including site B&rsquo;s derived type, get it; site B keeps Cost centre.</li>
+<li>On a list of 1,000,000 items made by the test generator (D223), the editor changes Amount from text to currency and saves it as a new derived type (D219), while a second browser keeps paging and saving: no page waits more than a second, the change finishes, and the items whose Amount would not convert are flagged with their old values in Git.</li>
+<li>A view filters on Status and a relative date, sorts on Supplier then Order date, is saved personal and shared, and reset to parent. Kanban by Status; dragging a card saves a version.</li>
+<li>&ldquo;Product is Chair and quantity over 8&rdquo; finds only orders where one line meets both.</li>
+<li>Two browsers: one saves an order the other has open; the notice shows, changed values blink, and a field both changed is marked, not overwritten.</li>
+<li>PostgreSQL&rsquo;s item tables are dropped and rebuilt from Git, and every view gives the same answer.</li>
+<li>At 375 px and in dark mode, the list page, form and type editor work by keyboard.</li>
+</ol>
+
+<h2>15. Left to the builder</h2>
+<ul class="band">
+<li>The exact definition tables and their migrations; the conversion rules between kinds and their messages.</li>
+<li>Paging: offset as FlexTable does, or keyset for deep pages. Offset was fast to 20 pages deep at 1,000,000 rows.</li>
+<li>Batch size and pacing of the copy; when compaction runs.</li>
+<li>How the type editor and the list page are laid out, and which existing page modules they reuse.</li>
+<li>Item identifiers&rsquo; format and the two-hex-digit sharding, following the tree.</li>
+</ul>
+</main>
+</body>
+</html>

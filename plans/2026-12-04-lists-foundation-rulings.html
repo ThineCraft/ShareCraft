@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lists foundation: rulings and carry-over</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Lists foundation: rulings and carry-over</h1>
+<p class="sub">Plan 1 of 4, <a href="2026-12-03-lists-foundation-plan.html">lists foundation plan</a>, built on lists-design (7187385..4c1901e). 4 December 2026.</p>
+
+<div class="note"><p>These are the decisions made while the plan ran, where the plan, the <a href="2026-12-03-lists-design.html">design</a> or a review left a choice open. Each gives what was decided, why, and what it costs if it turns out wrong. The second table is what plans 2 and 3 must pick up.</p></div>
+
+<h2 id="rulings">Rulings</h2>
+<div class="scroll"><table>
+<thead><tr><th>Area</th><th>Ruling</th><th>Why</th><th>Cost if wrong</th></tr></thead>
+<tbody>
+<tr><td>Records</td><td>An item record may carry <code>modified</code>, <code>bin_stage</code> and <code>purged</code> as optional fields, omitted when empty.</td><td>D224 needs the bin stage; tree records do the same.</td><td>Renaming three JSON fields.</td></tr>
+<tr><td>Records</td><td>Bin actions stamp <code>modified</code> (time to microseconds, actor) in the Git record.</td><td>Repair must rebuild the same row the bin wrote.</td><td>A record-shape change to undo.</td></tr>
+<tr><td>Types</td><td>Column order is not stored in a derived type; Up and Down are hidden there.</td><td>D192: order is a view change.</td><td>Add a Move change later.</td></tr>
+<tr><td>Types</td><td>"The item" is named only by <code>under: None</code>; <code>under</code> equal to a type id is refused.</td><td>One way to say it.</td><td>A small API change.</td></tr>
+<tr><td>Types</td><td>A child's add of a column or group its parent now has is skipped, not refused.</td><td>D205's skip rule.</td><td>A child silently loses its own use settings for that column.</td></tr>
+<tr><td>Types</td><td>A group's repeating flag cannot change in plan 1 (<code>kind_change_not_yet</code>).</td><td>It converts data: plan 3.</td><td>Owners cannot flip single/repeating until plan 3.</td></tr>
+<tr><td>Types</td><td>A site type's parent is an organisation type or a type of the same site; an organisation type's parent is an organisation type.</td><td>D194.</td><td>None.</td></tr>
+<tr><td>Structure</td><td>A unique index that fails on existing duplicates is recorded and the list stays usable; it is not retried for ever.</td><td>Required and unique on existing values is plan 3.</td><td>An index missing until plan 3.</td></tr>
+<tr><td>Structure</td><td>"Schema out of step" clears <code>schema_sync.synced_tip</code>, so the next start re-reads every definition.</td><td>One simple signal for start-up.</td><td>Drift lasts until a restart.</td></tr>
+<tr><td>Structure</td><td>A committed list create answers 201 with <code>structure_pending: true</code> while tables are not ready.</td><td>The list exists; an error invites a retry that hits <code>name_taken</code>.</td><td>A client must read the flag.</td></tr>
+<tr><td>Structure</td><td>The tree lock is dropped after the commit in create_list and change_type; the per-list lock and the generation counter order structure runs.</td><td>Long index builds must not hold the tree.</td><td>An ordering not foreseen between tree operations and structure runs.</td></tr>
+<tr><td>Structure</td><td>A save that meets a structure change (42703, 42P01, or a field the map lacks) answers 503 <code>structure_pending</code>.</td><td>Avoids marking lists unavailable on a race.</td><td>A save during a type change needs one retry.</td></tr>
+<tr><td>Structure</td><td>A type change marks every affected list pending in the mirror transaction.</td><td>A restart part-way must leave them for the sweep.</td><td>More pending flips than strictly needed.</td></tr>
+<tr><td>Structure</td><td>A re-added field is refilled from Git in the background; the list stays readable and writable.</td><td>D195: PostgreSQL is rebuildable from Git.</td><td>A full history read per list after an added column.</td></tr>
+<tr><td>Saves</td><td>Item quota follows the document model: every saved version counts.</td><td>Every version is a Git blob.</td><td>Sites run out of quota faster on often-edited items.</td></tr>
+<tr><td>Saves</td><td>The 1,000-entry limit counts per group across the whole item.</td><td>Plain reading of the plan.</td><td>A slightly stricter limit.</td></tr>
+<tr><td>Saves</td><td>Date-times are kept to whole seconds.</td><td>Matches "with seconds and Z" and the form's step.</td><td>Sub-second precision lost for API clients.</td></tr>
+<tr><td>Saves</td><td>The hook keeps the name <code>repair_after_allowed_failure</code>.</td><td>Naming only.</td><td>None.</td></tr>
+<tr><td>History</td><td>Restore keeps read-only fields at their current value.</td><td>Restore is a save like any other.</td><td>Restore cannot bring back a read-only value.</td></tr>
+<tr><td>History</td><td>Restore keeps fields and groups added since the old version.</td><td>Avoids clearing new data and 422 on newer required fields.</td><td>Restore is less faithful to the old version.</td></tr>
+<tr><td>Bin</td><td>Stage 2 is visible only with manage_site, and stage-2 restore needs manage_site.</td><td>Matches the site bin (D224).</td><td>Editors lose sight of their stage-2 items.</td></tr>
+<tr><td>Bin</td><td>List bin timing follows the site bin exactly; a manual move to stage 2 does not restart the clock.</td><td>D224 and D29 bind over the brief's 93 + 93 days.</td><td>Items purge sooner than the brief said.</td></tr>
+<tr><td>Bin</td><td>Purge gives no quota back, and bin writes reserve none.</td><td>Git keeps every version; bin moves are housekeeping.</td><td>Bytes are never given back.</td></tr>
+<tr><td>Bin</td><td>Item purges write <code>list.item.purged</code>, without the item's title.</td><td>A node event would read "deleted the list for good"; events never hold item values.</td><td>A new event kind for Activity.</td></tr>
+<tr><td>Repair</td><td>Failed repairs retry in the pending-structure sweep, backing off from 60 s to 1 h.</td><td>Reuses the sweep's pacing.</td><td>An unavailable list waits up to one interval.</td></tr>
+<tr><td>Usage</td><td>Rebuilding usage counts document versions only; list-item bytes are a known limit for plan 2.</td><td>A fix needs summing every list ref's history.</td><td>A flagged rebuild undercounts list usage until plan 2.</td></tr>
+<tr><td>Tests</td><td><code>share_fs</code> <code>timed_out_listings_keep_the_global_permit_until_blocking_work_exits</code> fails locally on timing; not this branch.</td><td>No share code or test changed; no database; main CI green at 7187385.</td><td>CI on the branch would show it.</td></tr>
+<tr><td>Process</td><td>Codex implementers ran in parallel only where files and builds did not overlap; the JS modules of tasks 12 and 13 ran as 12a and 13a.</td><td>The owner asked for several implementers.</td><td>A merge fix-up.</td></tr>
+</tbody>
+</table></div>
+
+<h2 id="carry">Carried to plans 2 and 3</h2>
+<div class="scroll"><table>
+<thead><tr><th>Plan</th><th>Item</th></tr></thead>
+<tbody>
+<tr><td>2</td><td>Usage rebuild counts list-item bytes.</td></tr>
+<tr><td>2</td><td>Serving reads the schema tolerantly, failing only lists whose type chain touches a broken record.</td></tr>
+<tr><td>2</td><td>The list bin pages, reads in batches, and survives one inconsistent record.</td></tr>
+<tr><td>2</td><td>A refill holds the list lock for a full history read; saves to a large list wait behind it. <code>needs_column_refill</code> exists twice (records and server).</td></tr>
+<tr><td>2</td><td>Sweep work (repairs, CONCURRENTLY index builds) runs inline and can stall link revocation, bin purges and uploads.</td></tr>
+<tr><td>2</td><td>Per-save cost: cache the schema and the column map by schema tip.</td></tr>
+<tr><td>2</td><td>Choice values validated on the server (empty, duplicates, <code>|</code>); names use <code>validate_node_name</code>; decimal forms (+5, 007, -0), min above max, unbounded decimals.</td></tr>
+<tr><td>2</td><td>People search for non-admin editors, and lookup search past 200 (blocks acceptance check 4's "Approved by" for editors).</td></tr>
+<tr><td>2</td><td>Lookup ids typed as free text; object defaults shown as JSON.</td></tr>
+<tr><td>2</td><td>Class-22 refusals usually name no column; a duplicate id answers 503 rather than 409.</td></tr>
+<tr><td>2</td><td>History: a change shows after column settings change; missing equals null only at the top level; read-only values in removed group entries lost on restore; "restored as a new version" on a no-op restore.</td></tr>
+<tr><td>2</td><td>Activity filters have no <code>list.</code> prefix.</td></tr>
+<tr><td>2</td><td>42P01 always marks the list unavailable; the test harness's start-up wait has no time limit.</td></tr>
+<tr><td>2</td><td>Page: two "Add Serials" buttons share a name when there are two lines; History opened during a save lists stale versions; Escape does not close the item panel; the page listing's "by" names are empty; structure_pending is never shown.</td></tr>
+<tr><td>2</td><td>Number() precision over 9e15 and UTF-16 versus character counts in the page (the server is the authority).</td></tr>
+<tr><td>2</td><td>Clean-ups: <code>ChangeUse</code> does not check the column; <code>DuplicateGroup</code> skips the root id; remove-then-add of a field in one record; staging <code>allow(dead_code)</code>; no prune of definitions gone from Git; re-upsert and <code>types()</code> visibility untested; a test hard-codes a time string that newer ICU prints differently.</td></tr>
+<tr><td>3</td><td>Unique within a repeating group ignores binned items inconsistently with item-level unique.</td></tr>
+<tr><td>3</td><td>Choice reorder or rename, the repeating flag, and required or unique on existing values (add-copy-drop).</td></tr>
+</tbody>
+</table></div>
+</main>
+</body>
+</html>

@@ -26,6 +26,7 @@ export const ADMIN_SETTINGS = Object.freeze([
   { key: 'audit', label: 'Who changed what', section: 'Activity log', href: '/activity-log.html', keywords: 'audit history events log changes' },
   { key: 'groups', label: 'Groups', section: 'Groups', href: '/groups.html', keywords: 'teams members' },
   { key: 'roles', label: 'Roles and permissions', section: 'Roles', href: '/roles.html', keywords: 'permission levels access rights' },
+  { key: 'columns-types', label: 'Columns and content types', section: 'Lists', href: '/types.html', keywords: 'lists fields schema reusable columns types groups' },
   { key: 'sites', label: 'All sites', section: 'Sites', href: '/admin-sites.html', keywords: 'archive delete restore quota storage' },
   { key: 'templates', label: 'Site templates', section: 'Templates', href: '/templates.html', keywords: 'import package template' },
   { key: 'brand', label: 'Brand centre', section: 'Brand centre', href: '/brand-centre.html', keywords: 'theme colours colors logo fonts' },

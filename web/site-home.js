@@ -42,6 +42,18 @@ export function libraryCardModel(library) {
   };
 }
 
+/** The link and status shown by a site's list card. Unavailable lists never become links. */
+export function listCardModel(list) {
+  const unavailable = list?.unavailable === true;
+  return {
+    id: String(list?.id ?? ''),
+    name: String(list?.name ?? ''),
+    href: unavailable ? null : pageFor('list', list?.id ?? ''),
+    status: unavailable ? 'Unavailable' : String(list?.type?.name ?? 'List'),
+    unavailable,
+  };
+}
+
 /** Milliseconds of an RFC 3339 time, or null for none or nonsense. */
 function timeOf(text) {
   if (typeof text !== 'string' || text === '') return null;
