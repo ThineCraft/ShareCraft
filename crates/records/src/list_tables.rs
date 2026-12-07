@@ -1590,21 +1590,7 @@ impl Db {
         Ok(())
     }
 
-    /// Returns one page of live item JSON reconstructed from generated item columns.
-    pub async fn item_page(
-        &self,
-        list: Uuid,
-        map: &ListMap,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<Value>, DbError> {
-        if map.list != list {
-            return Err(DbError::new("item page map belongs to another list"));
-        }
-        let table = item_table(map.table_no);
-        if !safe_table(&table) {
-            return Err(DbError::new("unsafe generated item table identifier"));
-        }
+    pub(crate) async fn item_json_overlay(&self, map: &ListMap) -> Result<String, DbError> {
         let numeric = map
             .columns
             .values()
@@ -1635,7 +1621,25 @@ impl Db {
         if scales.len() != numeric.len() {
             return Err(DbError::new("numeric list column definition is missing"));
         }
-        let numeric_json = numeric_json_overlay(&numeric, &scales)?;
+        numeric_json_overlay(&numeric, &scales)
+    }
+
+    /// Returns one page of live item JSON reconstructed from generated item columns.
+    pub async fn item_page(
+        &self,
+        list: Uuid,
+        map: &ListMap,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<Value>, DbError> {
+        if map.list != list {
+            return Err(DbError::new("item page map belongs to another list"));
+        }
+        let table = item_table(map.table_no);
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated item table identifier"));
+        }
+        let numeric_json = self.item_json_overlay(map).await?;
         let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "select to_jsonb(item_row) || {numeric_json} from {table} item_row where deleted_at is null \
              order by modified_at desc, id desc offset $1 limit $2",
@@ -2301,14 +2305,14 @@ fn classified_refusal(code: Option<&str>, constraint: Option<&str>) -> Option<Wr
     }
 }
 
-fn safe_column(value: &str) -> bool {
+pub(crate) fn safe_column(value: &str) -> bool {
     let value = value.strip_suffix("_shown").unwrap_or(value);
     value.strip_prefix("c_").is_some_and(|number| {
         !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
     })
 }
 
-fn safe_table(value: &str) -> bool {
+pub(crate) fn safe_table(value: &str) -> bool {
     let Some(value) = value.strip_prefix("lt_") else {
         return false;
     };
@@ -2383,7 +2387,7 @@ fn set_value(
     Ok(())
 }
 
-fn page_item(list: Uuid, map: &ListMap, row: Value) -> Result<Value, DbError> {
+pub(crate) fn page_item(list: Uuid, map: &ListMap, row: Value) -> Result<Value, DbError> {
     let object = row
         .as_object()
         .ok_or_else(|| DbError::new("generated item row was not an object"))?;

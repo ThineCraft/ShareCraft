@@ -1,0 +1,723 @@
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::too_many_arguments,
+    clippy::unwrap_used
+)]
+
+use std::collections::HashSet;
+use std::str::FromStr;
+
+use jiff::{Timestamp, tz::TimeZone};
+use records::test_support::TestDb;
+use records::{ColumnMap, GroupMap, ItemQuery, ListMap, QueryError, StructureStep};
+use revisions::{ColumnKind, Condition, Decimal, Filter, RelativePeriod, SortKey};
+use serde_json::Value;
+use sqlx::AssertSqlSafe;
+use uuid::Uuid;
+
+const NOW: &str = "2026-12-05T12:00:00Z";
+
+struct World {
+    test: TestDb,
+    map: ListMap,
+    title: Uuid,
+    supplier: Uuid,
+    order_date: Uuid,
+    amount: Uuid,
+    ordered_at: Uuid,
+    lookup: Uuid,
+    tags: Uuid,
+    product: Uuid,
+    quantity: Uuid,
+    chair: Uuid,
+}
+
+#[derive(Default)]
+struct Item {
+    title: String,
+    supplier: Option<String>,
+    order_date: Option<String>,
+    amount: Option<String>,
+    ordered_at: Option<String>,
+    lookup: Option<(Uuid, String)>,
+    tags: Option<Vec<String>>,
+    lines: Vec<Line>,
+    modified_at: Option<String>,
+}
+
+struct Line {
+    product: Uuid,
+    shown: String,
+    quantity: String,
+}
+
+impl Item {
+    fn named(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            ..Self::default()
+        }
+    }
+}
+
+impl World {
+    async fn new() -> Self {
+        let test = TestDb::create().await;
+        let site = Uuid::new_v4();
+        let list = Uuid::new_v4();
+        let content_type = Uuid::new_v4();
+        sqlx::query(
+            "insert into nodes (id, kind, site_id, parent_id, name, created_at) \
+             values ($1, 'site', $1, null, 'Team', now()), \
+                    ($2, 'list', $1, $1, 'Orders', now())",
+        )
+        .bind(site)
+        .bind(list)
+        .execute(test.db.test_pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into content_types \
+                 (id, level_site, name, description, version, record, created_at, created_by) \
+             values ($1, null, 'Purchase order', '', 1, '{}'::jsonb, '', '{}'::jsonb)",
+        )
+        .bind(content_type)
+        .execute(test.db.test_pool())
+        .await
+        .unwrap();
+        let table_no: i32 = sqlx::query_scalar(
+            "insert into lists (id, site, content_type) values ($1, $2, $3) returning table_no",
+        )
+        .bind(list)
+        .bind(site)
+        .bind(content_type)
+        .fetch_one(test.db.test_pool())
+        .await
+        .unwrap();
+
+        let title = Uuid::new_v4();
+        let supplier = Uuid::new_v4();
+        let order_date = Uuid::new_v4();
+        let amount = Uuid::new_v4();
+        let ordered_at = Uuid::new_v4();
+        let lookup = Uuid::new_v4();
+        let tags = Uuid::new_v4();
+        let product = Uuid::new_v4();
+        let quantity = Uuid::new_v4();
+        let lines = Uuid::new_v4();
+        let chair = Uuid::new_v4();
+        let kinds = [
+            (
+                title,
+                "Title",
+                ColumnKind::Text {
+                    multiline: false,
+                    max_length: 255,
+                },
+            ),
+            (
+                supplier,
+                "Supplier",
+                ColumnKind::Text {
+                    multiline: false,
+                    max_length: 255,
+                },
+            ),
+            (order_date, "Order date", ColumnKind::Date { time: false }),
+            (
+                amount,
+                "Amount",
+                ColumnKind::Currency {
+                    code: "USD".into(),
+                    decimals: 2,
+                },
+            ),
+            (ordered_at, "Ordered at", ColumnKind::Date { time: true }),
+            (
+                lookup,
+                "Buyer",
+                ColumnKind::Lookup {
+                    list: Uuid::new_v4(),
+                    shown: Uuid::new_v4(),
+                },
+            ),
+            (
+                tags,
+                "Tags",
+                ColumnKind::Choice {
+                    choices: Vec::new(),
+                    multiple: true,
+                },
+            ),
+            (
+                product,
+                "Product",
+                ColumnKind::Lookup {
+                    list: Uuid::new_v4(),
+                    shown: Uuid::new_v4(),
+                },
+            ),
+            (
+                quantity,
+                "Quantity",
+                ColumnKind::Number {
+                    decimals: Some(0),
+                    min: Some(Decimal::from_str("0").unwrap()),
+                    max: None,
+                },
+            ),
+        ];
+        for (column, name, kind) in &kinds {
+            sqlx::query(
+                "insert into list_columns_def \
+                     (id, name, description, grp, kind, created_at, created_by) \
+                 values ($1, $2, '', '', $3, '', '{}'::jsonb)",
+            )
+            .bind(column)
+            .bind(name)
+            .bind(serde_json::to_value(kind).unwrap())
+            .execute(test.db.test_pool())
+            .await
+            .unwrap();
+        }
+
+        let group = GroupMap {
+            group: lines,
+            parent_group: None,
+            repeating: true,
+            group_no: Some(1),
+            item_indexed: false,
+            parent_indexed: false,
+        };
+        let mappings = [
+            mapping(title, None, 1, "text"),
+            mapping(supplier, None, 2, "text"),
+            mapping(order_date, None, 3, "date"),
+            mapping(amount, None, 4, "numeric(19,4)"),
+            mapping(ordered_at, None, 5, "timestamptz"),
+            mapping(lookup, None, 6, "uuid"),
+            mapping(tags, None, 7, "text[]"),
+            mapping(product, Some(lines), 8, "uuid"),
+            mapping(quantity, Some(lines), 9, "numeric"),
+        ];
+        let mut steps = vec![
+            StructureStep::create_item_table(table_no),
+            StructureStep::add_group(table_no, group),
+        ];
+        for map in mappings {
+            let group_no = map.group.map(|_| 1);
+            let shown = map.pg_type == "uuid";
+            steps.push(StructureStep::add_column(table_no, group_no, map, shown));
+        }
+        test.db.apply_steps(list, 0, &steps).await.unwrap();
+        let map = test.db.list_map(list).await.unwrap();
+
+        Self {
+            test,
+            map,
+            title,
+            supplier,
+            order_date,
+            amount,
+            ordered_at,
+            lookup,
+            tags,
+            product,
+            quantity,
+            chair,
+        }
+    }
+
+    async fn insert(&self, item: Item) -> Uuid {
+        let id = Uuid::new_v4();
+        let actor = Uuid::new_v4();
+        let modified_at = item.modified_at.as_deref().unwrap_or(NOW);
+        let (lookup, lookup_shown) = item
+            .lookup
+            .map_or((None, None), |(id, shown)| (Some(id), Some(shown)));
+        let table = records::item_table(self.map.table_no);
+        sqlx::query(AssertSqlSafe(format!(
+            "insert into {table} \
+                 (id, version, type_version, created_at, created_by, modified_at, modified_by, \
+                  c_1, c_2, c_3, c_4, c_5, c_6, c_6_shown, c_7) \
+             values ($1, 'v1', 1, $2::timestamptz, $3, $2::timestamptz, $3, \
+                     $4, $5, $6::date, $7::numeric, $8::timestamptz, $9, $10, $11)"
+        )))
+        .bind(id)
+        .bind(modified_at)
+        .bind(actor)
+        .bind(item.title)
+        .bind(item.supplier)
+        .bind(item.order_date)
+        .bind(item.amount)
+        .bind(item.ordered_at)
+        .bind(lookup)
+        .bind(lookup_shown)
+        .bind(item.tags)
+        .execute(self.test.db.test_pool())
+        .await
+        .unwrap();
+
+        let group = records::group_table(self.map.table_no, 1);
+        for (position, line) in item.lines.into_iter().enumerate() {
+            sqlx::query(AssertSqlSafe(format!(
+                "insert into {group} \
+                     (id, item_id, parent_entry_id, pos, c_8, c_8_shown, c_9) \
+                 values ($1, $2, null, $3, $4, $5, $6::numeric)"
+            )))
+            .bind(Uuid::new_v4())
+            .bind(id)
+            .bind(i32::try_from(position).unwrap())
+            .bind(line.product)
+            .bind(line.shown)
+            .bind(line.quantity)
+            .execute(self.test.db.test_pool())
+            .await
+            .unwrap();
+        }
+        id
+    }
+
+    async fn query(
+        &self,
+        filters: &[Filter],
+        sort: &[SortKey],
+        pinned: &[Uuid],
+        offset: i64,
+        limit: i64,
+        zone: &TimeZone,
+        now: Timestamp,
+    ) -> Result<records::QueryResult, QueryError> {
+        self.test
+            .db
+            .query_items(
+                &self.map,
+                &ItemQuery {
+                    filters,
+                    sort,
+                    pinned,
+                    offset,
+                    limit,
+                    zone,
+                    now,
+                },
+            )
+            .await
+    }
+}
+
+fn mapping(column: Uuid, group: Option<Uuid>, column_no: i32, pg_type: &str) -> ColumnMap {
+    ColumnMap {
+        column,
+        group,
+        column_no,
+        pg_type: pg_type.into(),
+        indexed: false,
+        unique: false,
+    }
+}
+
+fn now() -> Timestamp {
+    NOW.parse().unwrap()
+}
+
+fn ids(items: &[Value]) -> Vec<Uuid> {
+    items
+        .iter()
+        .map(|item| Uuid::parse_str(item["id"].as_str().unwrap()).unwrap())
+        .collect()
+}
+
+fn line(product: Uuid, shown: &str, quantity: &str) -> Line {
+    Line {
+        product,
+        shown: shown.into(),
+        quantity: quantity.into(),
+    }
+}
+
+#[tokio::test]
+async fn one_line_matches_both_conditions() {
+    let w = World::new().await;
+    let good = w
+        .insert(Item {
+            lines: vec![line(w.chair, "Chair", "9")],
+            ..Item::named("Good")
+        })
+        .await;
+    w.insert(Item {
+        lines: vec![
+            line(w.chair, "Chair", "1"),
+            line(Uuid::new_v4(), "Table", "9"),
+        ],
+        ..Item::named("Split")
+    })
+    .await;
+    let filters = [
+        Filter {
+            column: w.product,
+            condition: Condition::AnyOfIds { ids: vec![w.chair] },
+        },
+        Filter {
+            column: w.quantity,
+            condition: Condition::Range {
+                min: Some(Decimal::from_str("8").unwrap()),
+                max: None,
+            },
+        },
+    ];
+
+    let result = w
+        .query(&filters, &[], &[], 0, 25, &TimeZone::UTC, now())
+        .await
+        .unwrap();
+    assert_eq!(ids(&result.items), vec![good]);
+}
+
+#[tokio::test]
+async fn text_contains_escapes_wildcards() {
+    let w = World::new().await;
+    let literal = w.insert(Item::named("50% off")).await;
+    w.insert(Item::named("500 off")).await;
+    let filters = [Filter {
+        column: w.title,
+        condition: Condition::Contains { text: "50%".into() },
+    }];
+
+    let result = w
+        .query(&filters, &[], &[], 0, 25, &TimeZone::UTC, now())
+        .await
+        .unwrap();
+    assert_eq!(ids(&result.items), vec![literal]);
+}
+
+#[tokio::test]
+async fn hostile_filter_text_is_data() {
+    let w = World::new().await;
+    let hostile = "'; drop table lists; -- 🫠";
+    let matching = w.insert(Item::named(hostile)).await;
+    let filters = [Filter {
+        column: w.title,
+        condition: Condition::Contains {
+            text: hostile.into(),
+        },
+    }];
+
+    let result = w
+        .query(&filters, &[], &[], 0, 25, &TimeZone::UTC, now())
+        .await
+        .unwrap();
+    assert_eq!(ids(&result.items), vec![matching]);
+}
+
+#[tokio::test]
+async fn range_can_be_exactly_zero() {
+    let w = World::new().await;
+    let zero = w
+        .insert(Item {
+            amount: Some("0".into()),
+            ..Item::named("Zero")
+        })
+        .await;
+    w.insert(Item {
+        amount: Some("1".into()),
+        ..Item::named("One")
+    })
+    .await;
+    let filters = [Filter {
+        column: w.amount,
+        condition: Condition::Range {
+            min: Some(Decimal::from_str("0").unwrap()),
+            max: Some(Decimal::from_str("0").unwrap()),
+        },
+    }];
+
+    let result = w
+        .query(&filters, &[], &[], 0, 25, &TimeZone::UTC, now())
+        .await
+        .unwrap();
+    assert_eq!(ids(&result.items), vec![zero]);
+}
+
+#[tokio::test]
+async fn open_ended_ranges() {
+    let w = World::new().await;
+    let negative = w
+        .insert(Item {
+            amount: Some("-2".into()),
+            ..Item::named("Negative")
+        })
+        .await;
+    w.insert(Item {
+        amount: Some("0".into()),
+        ..Item::named("Zero")
+    })
+    .await;
+    let positive = w
+        .insert(Item {
+            amount: Some("5".into()),
+            ..Item::named("Positive")
+        })
+        .await;
+
+    let above = [Filter {
+        column: w.amount,
+        condition: Condition::Range {
+            min: Some(Decimal::from_str("1").unwrap()),
+            max: None,
+        },
+    }];
+    let below = [Filter {
+        column: w.amount,
+        condition: Condition::Range {
+            min: None,
+            max: Some(Decimal::from_str("-1").unwrap()),
+        },
+    }];
+    assert_eq!(
+        ids(&w
+            .query(&above, &[], &[], 0, 25, &TimeZone::UTC, now())
+            .await
+            .unwrap()
+            .items),
+        vec![positive]
+    );
+    assert_eq!(
+        ids(&w
+            .query(&below, &[], &[], 0, 25, &TimeZone::UTC, now())
+            .await
+            .unwrap()
+            .items),
+        vec![negative]
+    );
+}
+
+#[tokio::test]
+async fn relative_dates_use_the_time_zone() {
+    let w = World::new().await;
+    let order = w
+        .insert(Item {
+            ordered_at: Some("2026-12-05T10:00:00Z".into()),
+            ..Item::named("Order")
+        })
+        .await;
+    let today = [Filter {
+        column: w.ordered_at,
+        condition: Condition::Relative {
+            period: RelativePeriod::Today,
+        },
+    }];
+    let yesterday = [Filter {
+        column: w.ordered_at,
+        condition: Condition::Relative {
+            period: RelativePeriod::Yesterday,
+        },
+    }];
+    let auckland = TimeZone::get("Pacific/Auckland").unwrap();
+
+    assert_eq!(
+        ids(&w
+            .query(&today, &[], &[], 0, 25, &TimeZone::UTC, now())
+            .await
+            .unwrap()
+            .items),
+        vec![order]
+    );
+    assert_eq!(
+        ids(&w
+            .query(&yesterday, &[], &[], 0, 25, &auckland, now())
+            .await
+            .unwrap()
+            .items),
+        vec![order]
+    );
+}
+
+#[tokio::test]
+async fn multi_column_sort_with_nulls_last() {
+    let w = World::new().await;
+    let a_early = w
+        .insert(Item {
+            supplier: Some("A".into()),
+            order_date: Some("2026-12-01".into()),
+            ..Item::named("A early")
+        })
+        .await;
+    let a_late = w
+        .insert(Item {
+            supplier: Some("A".into()),
+            order_date: Some("2026-12-02".into()),
+            ..Item::named("A late")
+        })
+        .await;
+    let b = w
+        .insert(Item {
+            supplier: Some("B".into()),
+            order_date: Some("2026-11-01".into()),
+            ..Item::named("B")
+        })
+        .await;
+    let empty = w.insert(Item::named("Empty")).await;
+    let sort = [
+        SortKey {
+            column: w.supplier,
+            descending: false,
+        },
+        SortKey {
+            column: w.order_date,
+            descending: false,
+        },
+    ];
+
+    let result = w
+        .query(&[], &sort, &[], 0, 25, &TimeZone::UTC, now())
+        .await
+        .unwrap();
+    assert_eq!(ids(&result.items), vec![a_early, a_late, b, empty]);
+
+    let descending = [
+        SortKey {
+            column: w.supplier,
+            descending: true,
+        },
+        SortKey {
+            column: w.order_date,
+            descending: true,
+        },
+    ];
+    let result = w
+        .query(&[], &descending, &[], 0, 25, &TimeZone::UTC, now())
+        .await
+        .unwrap();
+    assert_eq!(ids(&result.items), vec![b, a_late, a_early, empty]);
+}
+
+#[tokio::test]
+async fn lookup_sorts_by_shown_text() {
+    let w = World::new().await;
+    let zulu = w
+        .insert(Item {
+            lookup: Some((Uuid::from_u128(1), "Zulu".into())),
+            ..Item::named("Zulu")
+        })
+        .await;
+    let alpha = w
+        .insert(Item {
+            lookup: Some((Uuid::from_u128(u128::MAX), "Alpha".into())),
+            ..Item::named("Alpha")
+        })
+        .await;
+    let sort = [SortKey {
+        column: w.lookup,
+        descending: false,
+    }];
+
+    let result = w
+        .query(&[], &sort, &[], 0, 25, &TimeZone::UTC, now())
+        .await
+        .unwrap();
+    assert_eq!(ids(&result.items), vec![alpha, zulu]);
+}
+
+#[tokio::test]
+async fn sort_on_group_or_multi_value_is_refused() {
+    let w = World::new().await;
+    let group = [SortKey {
+        column: w.product,
+        descending: false,
+    }];
+    let multiple = [SortKey {
+        column: w.tags,
+        descending: false,
+    }];
+
+    assert!(matches!(
+        w.query(&[], &group, &[], 0, 25, &TimeZone::UTC, now())
+            .await,
+        Err(QueryError::NotSortable(column)) if column == w.product
+    ));
+    assert!(matches!(
+        w.query(&[], &multiple, &[], 0, 25, &TimeZone::UTC, now())
+            .await,
+        Err(QueryError::NotSortable(column)) if column == w.tags
+    ));
+}
+
+#[tokio::test]
+async fn pinned_items_come_first_and_leave_the_page() {
+    let w = World::new().await;
+    let pinned_outside = w.insert(Item::named("Other")).await;
+    let pinned_matching = w.insert(Item::named("Match pin")).await;
+    let regular = w.insert(Item::named("Match row")).await;
+    let filters = [Filter {
+        column: w.title,
+        condition: Condition::Contains {
+            text: "match".into(),
+        },
+    }];
+    let pinned = [pinned_outside, pinned_matching];
+
+    let result = w
+        .query(&filters, &[], &pinned, 0, 25, &TimeZone::UTC, now())
+        .await
+        .unwrap();
+    assert_eq!(ids(&result.pinned), pinned);
+    assert_eq!(ids(&result.items), vec![regular]);
+    assert_eq!(result.total, 1);
+}
+
+#[tokio::test]
+async fn total_counts_the_filter() {
+    let w = World::new().await;
+    for (title, supplier) in [("One", "Acme"), ("Two", "Acme"), ("Three", "Other")] {
+        w.insert(Item {
+            supplier: Some(supplier.into()),
+            ..Item::named(title)
+        })
+        .await;
+    }
+    let filters = [Filter {
+        column: w.supplier,
+        condition: Condition::Contains {
+            text: "acme".into(),
+        },
+    }];
+
+    let result = w
+        .query(&filters, &[], &[], 0, 1, &TimeZone::UTC, now())
+        .await
+        .unwrap();
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.total, 2);
+}
+
+#[tokio::test]
+async fn paging_with_ties_is_stable() {
+    let w = World::new().await;
+    for number in 0..120 {
+        w.insert(Item {
+            supplier: (number < 20).then(|| "A".into()),
+            modified_at: Some("2026-12-05T12:00:00Z".into()),
+            ..Item::named(format!("Order {number}"))
+        })
+        .await;
+    }
+    let sort = [SortKey {
+        column: w.supplier,
+        descending: false,
+    }];
+    let mut all = Vec::new();
+    for offset in (0..125).step_by(25) {
+        let page = w
+            .query(&[], &sort, &[], offset, 25, &TimeZone::UTC, now())
+            .await
+            .unwrap();
+        assert_eq!(page.total, 120);
+        all.extend(ids(&page.items));
+    }
+
+    assert_eq!(all.len(), 120);
+    assert_eq!(all.iter().copied().collect::<HashSet<_>>().len(), 120);
+}

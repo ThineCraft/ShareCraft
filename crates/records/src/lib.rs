@@ -21,6 +21,7 @@ mod groups;
 mod insights;
 mod libraries;
 mod links;
+mod list_query;
 mod list_schema;
 mod list_tables;
 mod list_views;
@@ -87,6 +88,7 @@ pub use libraries::{
     is_extension, validate_library_fields, validate_library_settings,
 };
 pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
+pub use list_query::{ItemQuery, QueryError, QueryResult, relative_bounds};
 pub use list_schema::{ColumnRow, ListRepairState, ListRow, TypeRow};
 pub use list_tables::{
     Applied, ColumnMap, DueListItem, GroupMap, GroupRow, ListBinAction, ListBinRow, ListItemRepair,
