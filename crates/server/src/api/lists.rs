@@ -114,12 +114,53 @@ pub(crate) struct PersonalViewInput {
     version: Option<i32>,
 }
 
+/// Query text and person column for a list's people picker.
+#[derive(Deserialize)]
+pub(crate) struct PeopleSearch {
+    #[serde(default)]
+    q: String,
+    column: Uuid,
+}
+
+/// Query text for a lookup picker.
+#[derive(Deserialize)]
+pub(crate) struct LookupSearch {
+    #[serde(default)]
+    q: String,
+}
+
 fn default_item_limit() -> u32 {
     50
 }
 
 fn default_history_limit() -> usize {
     50
+}
+
+/// `GET /api/lists/{id}/people?q=&column=`: searches active accounts for a person field.
+pub(crate) async fn people(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    Query(input): Query<PeopleSearch>,
+) -> Result<Json<crate::lists::search::PeopleAnswer>, ApiError> {
+    crate::lists::search::people(&state, &signed.session.user, id, input.column, &input.q)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `GET /api/lists/{id}/lookup/{column}?q=`: searches one lookup field's target list.
+pub(crate) async fn lookup(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, column)): Path<(Uuid, Uuid)>,
+    Query(input): Query<LookupSearch>,
+) -> Result<Json<crate::lists::search::LookupAnswer>, ApiError> {
+    crate::lists::search::lookup(&state, &signed.session.user, id, column, &input.q)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
 }
 
 /// `POST /api/lists/{id}/query`: executes a saved or ad-hoc filtered list view.

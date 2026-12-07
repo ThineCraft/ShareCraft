@@ -8,6 +8,7 @@ import {
   h,
   messageFor,
   organisationChrome,
+  regionalSettings,
   requireMe,
   seg,
   setupTopbar,
@@ -15,6 +16,7 @@ import {
   showMessage,
   siteChrome,
 } from './common.js';
+import { dateTimeInput, dateTimeValue } from './list-values.js';
 import { setupMenu } from './menu.js';
 import { addLocationLabel, currencyCodeProblem, movedFocusAction, typeSavedMessage } from './types-ui.js';
 import {
@@ -65,6 +67,9 @@ let fieldTarget = null;
 let groupTarget = null;
 let addMenuNumber = 0;
 let editorDirty = false;
+let lookupLists = null;
+let lookupListsLoading = null;
+let fieldDefaultValue = null;
 
 await boot();
 
@@ -95,7 +100,10 @@ function wirePage() {
   $('cancel-group').addEventListener('click', () => $('group-dialog').close());
   $('field-form').addEventListener('submit', finishField);
   $('cancel-field').addEventListener('click', () => $('field-dialog').close());
-  $('field-column').addEventListener('change', describeDefault);
+  $('field-column').addEventListener('change', () => {
+    fieldDefaultValue = null;
+    describeDefault();
+  });
   $('type-name').addEventListener('input', markEditorDirty);
   $('type-description').addEventListener('input', markEditorDirty);
   addEventListener('beforeunload', (event) => {
@@ -258,10 +266,72 @@ function drawKindSettings() {
     controls.push(checkControl('kind-multiple', 'Allow several people', kind.multiple, disabled));
     controls.push(checkControl('kind-groups', 'Allow groups too', kind.groups, disabled));
   } else if (kindName === 'lookup') {
-    controls.push(textControl('kind-list', 'Target list ID', kind.list, disabled, { required: true }));
-    controls.push(textControl('kind-shown', 'Column ID to show', kind.shown, disabled, { required: true }));
+    controls.push(...lookupKindControls(kind, disabled));
   }
   $('kind-settings').replaceChildren(...controls);
+}
+
+function lookupKindControls(kind, disabled) {
+  if (lookupLists === null) {
+    loadLookupLists().then(() => {
+      if ($('column-dialog').open && (editingColumn?.kind?.kind ?? $('column-kind').value) === 'lookup') drawKindSettings();
+      if ($('field-dialog').open) describeDefault();
+    });
+  }
+  const lists = lookupLists ?? [];
+  const target = h('select', { id: 'kind-list', disabled: disabled || lookupLists === null, required: true },
+    ...(lookupLists === null ? [h('option', { value: '' }, 'Loading lists…')] : [h('option', { value: '' }, 'Choose a list…')]),
+    ...lists.map((list) => h('option', { value: list.id }, `${list.name} — ${list.siteName}`)));
+  if (kind.list && !lists.some((list) => list.id === kind.list)) target.append(h('option', { value: kind.list }, kind.list));
+  target.value = kind.list ?? '';
+  const shown = lookupShownSelect(target.value, kind.shown, disabled || lookupLists === null);
+  target.addEventListener('change', () => {
+    const replacement = lookupShownSelect(target.value, '', disabled);
+    $('kind-shown').closest('.field').replaceWith(replacement);
+  });
+  return [
+    h('div', { class: 'field' }, h('label', { for: 'kind-list' }, 'Target list'), target),
+    shown,
+  ];
+}
+
+function lookupShownSelect(listId, value, disabled) {
+  const list = lookupLists?.find((entry) => entry.id === listId);
+  const fields = list ? shownTextFields(list.resolved?.root) : [];
+  const select = h('select', { id: 'kind-shown', disabled, required: true }, h('option', { value: '' }, 'Choose a text field…'),
+    ...fields.map((field) => h('option', { value: field.id }, field.name)));
+  if (value && !fields.some((field) => field.id === value)) select.append(h('option', { value }, value));
+  select.value = value ?? '';
+  return h('div', { class: 'field' }, h('label', { for: 'kind-shown' }, 'Text field to show'), select);
+}
+
+function shownTextFields(group) {
+  if (!group || group.repeating) return [];
+  return [
+    ...(group.fields ?? [])
+      .filter((field) => field.column?.kind?.kind === 'text')
+      .map((field) => ({ id: field.column.id, name: field.column.name })),
+    ...(group.groups ?? []).flatMap(shownTextFields),
+  ];
+}
+
+async function loadLookupLists() {
+  if (lookupLists !== null) return lookupLists;
+  if (lookupListsLoading) return lookupListsLoading;
+  lookupListsLoading = (async () => {
+    const sites = await api('GET', '/sites');
+    if (!sites.ok) return [];
+    const answers = await Promise.all(sites.data.map(async (site) => ({
+      site,
+      answer: await api('GET', `/sites/${seg(site.id)}/lists`),
+    })));
+    return answers.flatMap(({ site, answer }) => answer.ok
+      ? answer.data.filter((list) => list.resolved).map((list) => ({ ...list, siteName: site.name }))
+      : []);
+  })();
+  lookupLists = await lookupListsLoading;
+  lookupListsLoading = null;
+  return lookupLists;
 }
 
 function defaultKind(name) {
@@ -681,38 +751,166 @@ function writeUse(use) {
   $('field-read-only').checked = Boolean(use?.read_only);
   $('field-indexed').checked = Boolean(use?.indexed);
   $('field-unique').checked = Boolean(use?.unique);
-  $('field-default').value = defaultText(use?.default);
+  fieldDefaultValue = structuredClone(use?.default ?? null);
   $('save-field').disabled = false;
+  describeDefault();
 }
 
-function defaultText(value) {
-  if (value == null) return '';
-  if (Array.isArray(value)) return value.join('\n');
-  if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
+function trackedDefault(element, eventName, read) {
+  element._readDefault = read;
+  element.addEventListener(eventName, () => {
+    fieldDefaultValue = structuredClone(read());
+  });
+  return element;
 }
 
 function describeDefault() {
   const id = fieldTarget?.columnId ?? $('field-column').value;
   const kind = columnRows.find((column) => column.id === id)?.kind;
-  if (kind?.kind === 'number' || kind?.kind === 'currency') $('field-default-note').textContent = 'Leave empty for no default. Decimals are kept as text so their value is exact.';
-  else if (kind?.kind === 'yes_no') $('field-default-note').textContent = 'Leave empty for no default, or enter true or false.';
-  else if ((kind?.kind === 'choice' || kind?.kind === 'person') && kind.multiple) $('field-default-note').textContent = 'Leave empty for no default, or put one value on each line.';
+  if (!kind) return;
+  const current = $('field-default');
+  (current.closest('.list-search') ?? current).replaceWith(defaultControl(id, kind, fieldDefaultValue));
+  if (kind.kind === 'number' || kind.kind === 'currency') $('field-default-note').textContent = 'Leave empty for no default. Decimals are kept as text so their value is exact.';
+  else if (kind.kind === 'person' || kind.kind === 'lookup') $('field-default-note').textContent = 'Leave the chosen values empty for no default.';
   else $('field-default-note').textContent = 'Leave empty for no default.';
 }
 
-function readDefault(columnId) {
-  const text = $('field-default').value;
-  if (text === '') return null;
-  const kind = columnRows.find((column) => column.id === columnId)?.kind;
-  if (kind?.kind === 'number' || kind?.kind === 'currency') return text.trim();
-  if (kind?.kind === 'yes_no') {
-    if (/^(true|yes|1)$/i.test(text.trim())) return true;
-    if (/^(false|no|0)$/i.test(text.trim())) return false;
-    throw new Error('Enter true or false for a yes/no default.');
+function defaultControl(columnId, kind, value) {
+  if (kind.kind === 'text') {
+    const element = kind.multiline
+      ? h('textarea', { id: 'field-default', class: 'short', maxlength: kind.max_length }, value ?? '')
+      : h('input', { id: 'field-default', type: 'text', maxlength: kind.max_length, value: value ?? '', autocomplete: 'off' });
+    return trackedDefault(element, 'input', () => element.value === '' ? null : element.value);
   }
-  if ((kind?.kind === 'choice' || kind?.kind === 'person') && kind.multiple) return text.split(/\r?\n/).filter((value) => value !== '');
-  return text;
+  if (kind.kind === 'number' || kind.kind === 'currency') {
+    const element = h('input', { id: 'field-default', type: 'text', inputmode: 'decimal', value: value ?? '', autocomplete: 'off' });
+    return trackedDefault(element, 'input', () => element.value.trim() || null);
+  }
+  if (kind.kind === 'date') {
+    const timeZone = regionalSettings().timeZone;
+    const initialValue = value;
+    const initialInput = kind.time ? dateTimeInput(value, timeZone) : value ?? '';
+    const element = h('input', { id: 'field-default', type: kind.time ? 'datetime-local' : 'date', value: initialInput, step: kind.time ? 1 : null });
+    return trackedDefault(element, 'input', () => {
+      if (!element.value) return null;
+      if (!kind.time) return element.value;
+      if (element.value === initialInput) return initialValue;
+      return dateTimeValue(element.value, timeZone) ?? element.value;
+    });
+  }
+  if (kind.kind === 'yes_no') {
+    const element = h('select', { id: 'field-default' },
+      h('option', { value: '' }, 'No default'),
+      h('option', { value: 'true' }, 'Yes'),
+      h('option', { value: 'false' }, 'No'));
+    element.value = value === true ? 'true' : value === false ? 'false' : '';
+    return trackedDefault(element, 'change', () => element.value === '' ? null : element.value === 'true');
+  }
+  if (kind.kind === 'choice' && kind.multiple) {
+    const selected = new Set(Array.isArray(value) ? value : []);
+    const element = h('fieldset', { id: 'field-default', class: 'choice-set compact' },
+      h('legend', { class: 'visually-hidden' }, 'Default choices'),
+      ...kind.choices.map((choice, index) => h('label', { class: 'check', for: `field-default-${index}` },
+        h('input', { id: `field-default-${index}`, type: 'checkbox', value: choice.value, checked: selected.has(choice.value) }),
+        h('span', {}, choice.value))));
+    return trackedDefault(element, 'change', () => {
+      const values = [...element.querySelectorAll('input:checked')].map((input) => input.value);
+      return values.length ? values : null;
+    });
+  }
+  if (kind.kind === 'choice') {
+    const element = h('select', { id: 'field-default' }, h('option', { value: '' }, 'No default'),
+      ...kind.choices.map((choice) => h('option', { value: choice.value }, choice.value)));
+    element.value = value ?? '';
+    return trackedDefault(element, 'change', () => element.value || null);
+  }
+  if (kind.kind === 'person' || kind.kind === 'lookup') return defaultSearchControl(columnId, kind, value);
+  return h('input', { id: 'field-default', type: 'text', value: '', disabled: true });
+}
+
+function groupHasColumn(group, columnId) {
+  return (group?.fields ?? []).some((field) => field.column?.id === columnId)
+    || (group?.groups ?? []).some((nested) => groupHasColumn(nested, columnId));
+}
+
+function sourceListForColumn(columnId) {
+  return lookupLists?.find((list) => groupHasColumn(list.resolved?.root, columnId)) ?? null;
+}
+
+function defaultSearchControl(columnId, kind, value) {
+  if (lookupLists === null) loadLookupLists().then(() => {
+    if ($('field-dialog').open) describeDefault();
+  });
+  const multiple = kind.kind === 'person' && kind.multiple;
+  const shownKey = kind.kind === 'person' ? 'name' : 'shown';
+  let selected = multiple ? (Array.isArray(value) ? structuredClone(value) : []) : value ? [structuredClone(value)] : [];
+  const input = h('input', { id: 'field-default', type: 'search', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', autocomplete: 'off', placeholder: kind.kind === 'person' ? 'Search people' : 'Search items' });
+  const listbox = h('ul', { class: 'combo-options list-search-options', role: 'listbox', hidden: true });
+  const picked = h('ul', { class: 'list picked-values', 'aria-label': 'Chosen default values' });
+  const read = () => multiple ? structuredClone(selected) : structuredClone(selected[0] ?? null);
+  input._readDefault = read;
+  function changed() {
+    fieldDefaultValue = read();
+  }
+  function drawPicked() {
+    picked.replaceChildren(...selected.map((entry, index) => {
+      const remove = h('button', { type: 'button', class: 'ghost small', 'aria-label': `Remove ${entry[shownKey]}` }, 'Remove');
+      remove.addEventListener('click', () => {
+        selected.splice(index, 1);
+        changed();
+        drawPicked();
+        input.focus();
+      });
+      return h('li', {}, h('span', { class: 'grow' }, entry[shownKey]), remove);
+    }));
+  }
+  async function find(query) {
+    const source = sourceListForColumn(columnId);
+    if (!source) return [];
+    if (kind.kind === 'person') {
+      const answer = await api('GET', `/lists/${seg(source.id)}/people?q=${seg(query)}&column=${seg(columnId)}`);
+      return answer.ok ? answer.data.people : [];
+    }
+    const answer = await api('GET', `/lists/${seg(source.id)}/lookup/${seg(columnId)}?q=${seg(query)}`);
+    return answer.ok ? answer.data.items.map((entry) => ({ ...entry, list: kind.list })) : [];
+  }
+  async function drawOptions() {
+    const options = await find(input.value.trim());
+    const chosen = new Set(selected.map((entry) => entry.id));
+    const available = options.filter((entry) => !chosen.has(entry.id));
+    listbox.replaceChildren(...available.map((entry) => {
+      const button = h('button', { type: 'button', role: 'option' }, entry[shownKey]);
+      button.addEventListener('click', () => {
+        selected = multiple ? [...selected, structuredClone(entry)] : [structuredClone(entry)];
+        input.value = '';
+        changed();
+        drawPicked();
+        listbox.hidden = true;
+        input.setAttribute('aria-expanded', 'false');
+        input.focus();
+      });
+      return h('li', { role: 'presentation' }, button);
+    }), ...(available.length ? [] : [h('li', { class: 'combo-empty', role: 'presentation' }, 'No matches.') ]));
+    listbox.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+  }
+  input.addEventListener('input', drawOptions);
+  input.addEventListener('focus', drawOptions);
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      listbox.hidden = true;
+      input.setAttribute('aria-expanded', 'false');
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      listbox.querySelector('button')?.focus();
+    }
+  });
+  drawPicked();
+  return h('div', { class: 'list-search' }, input, listbox, picked);
+}
+
+function readDefault() {
+  return $('field-default')._readDefault?.() ?? null;
 }
 
 function finishField(event) {
@@ -725,7 +923,7 @@ function finishField(event) {
     patch = {
       required: $('field-required').checked,
       hidden: $('field-hidden').checked,
-      default: readDefault(columnId),
+      default: readDefault(),
       read_only: $('field-read-only').checked,
       indexed: $('field-indexed').checked,
       unique: $('field-unique').checked,

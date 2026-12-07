@@ -163,6 +163,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/sites/{id}/groups", get(sites::groups))
         .route("/sites/{id}/lists", get(lists::in_site).post(lists::create))
         .route("/lists/{id}", get(lists::show))
+        .route("/lists/{id}/people", get(lists::people))
+        .route("/lists/{id}/lookup/{column}", get(lists::lookup))
         .route("/lists/{id}/query", post(lists::query))
         .route("/lists/{id}/views", get(lists::views))
         .route(

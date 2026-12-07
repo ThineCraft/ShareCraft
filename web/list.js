@@ -17,7 +17,7 @@ import {
 } from './common.js';
 import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { conflictReloadOptions, hydrateResolved, visibleRootFields } from './list-page-model.js';
-import { dateTimeInput, dateTimeValue, formatValue, parseInput, shownText } from './list-values.js';
+import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
 
 const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = 50;
@@ -38,8 +38,6 @@ let editorDirty = false;
 let fieldReaders = [];
 let controlNumber = 0;
 let historyBefore = null;
-let peopleCache = null;
-let lookupCache = new Map();
 let returnFocus = null;
 let conflictItem = null;
 
@@ -422,8 +420,8 @@ function inputFor(field, id, errorId) {
     syncOn(select, 'change', field, read);
     return { element: select, focus: select, read };
   }
-  if (kind.kind === 'person') return searchControl(field, id, errorId, personOptions, 'Search people', 'name', Boolean(kind.multiple));
-  if (kind.kind === 'lookup') return searchControl(field, id, errorId, (query) => lookupOptions(kind, query), 'Search items', 'shown', false);
+  if (kind.kind === 'person') return searchControl(field, id, errorId, (query) => personOptions(field.column.id, query), 'Search people', 'name', Boolean(kind.multiple));
+  if (kind.kind === 'lookup') return searchControl(field, id, errorId, (query) => lookupOptions(field.column.id, kind, query), 'Search items', 'shown', false);
   const unsupported = h('input', { id, type: 'text', value: '', disabled: true, 'aria-describedby': errorId });
   return { element: unsupported, focus: unsupported, read: () => null };
 }
@@ -515,27 +513,14 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
   };
 }
 
-async function personOptions(query) {
-  if (peopleCache === null) {
-    const result = me?.is_admin ? await api('GET', '/admin/users') : null;
-    peopleCache = result?.ok ? result.data.filter((person) => !person.disabled).map((person) => ({ id: person.id, name: person.name })) : [];
-    if (me?.id && !peopleCache.some((person) => person.id === me.id)) peopleCache.push({ id: me.id, name: me.name });
-  }
-  const term = query.toLocaleLowerCase();
-  return peopleCache.filter((person) => person.name.toLocaleLowerCase().includes(term)).slice(0, 20);
+async function personOptions(column, query) {
+  const result = await api('GET', `/lists/${seg(listId)}/people?q=${seg(query)}&column=${seg(column)}`);
+  return result.ok ? result.data.people : [];
 }
 
-async function lookupOptions(kind, query) {
-  if (!lookupCache.has(kind.list)) {
-    const result = await api('GET', `/lists/${seg(kind.list)}/items?offset=0&limit=200`);
-    const options = result.ok ? result.data.items.map((row) => {
-      const item = itemRecord(row);
-      return { id: item.id, list: kind.list, shown: shownText(item.values?.[kind.shown]) };
-    }) : [];
-    lookupCache.set(kind.list, options);
-  }
-  const term = query.toLocaleLowerCase();
-  return lookupCache.get(kind.list).filter((entry) => entry.shown.toLocaleLowerCase().includes(term)).slice(0, 20);
+async function lookupOptions(column, kind, query) {
+  const result = await api('GET', `/lists/${seg(listId)}/lookup/${seg(column)}?q=${seg(query)}`);
+  return result.ok ? result.data.items.map((entry) => ({ ...entry, list: kind.list })) : [];
 }
 
 function readForm() {

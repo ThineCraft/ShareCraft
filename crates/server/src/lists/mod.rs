@@ -3,6 +3,7 @@
 pub mod items;
 pub mod reconcile;
 pub mod schema;
+pub mod search;
 pub mod structure;
 pub mod tables;
 pub mod values;

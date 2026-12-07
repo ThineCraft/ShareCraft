@@ -148,6 +148,8 @@ const ROUTES: &[(&str, Decision)] = &[
         Allowed("makes a list, not a library file"),
     ),
     ("GET /api/lists/{id}", Read),
+    ("GET /api/lists/{id}/people", Read),
+    ("GET /api/lists/{id}/lookup/{column}", Read),
     ("POST /api/lists/{id}/query", Allowed("reads items")),
     ("GET /api/lists/{id}/views", Read),
     (
@@ -816,7 +818,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 223, "the number of registered routes changed");
+    assert_eq!(routes.len(), 225, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();
