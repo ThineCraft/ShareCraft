@@ -2,10 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  canDeleteView,
   columnCanSort,
+  createLatestRequest,
+  focusControl,
   initialViewId,
   normaliseViewsAnswer,
+  pagerRange,
   queryBody,
+  reconcilePinRows,
 } from './list-views.js';
 
 const savedView = (changes = {}) => ({
@@ -61,6 +66,101 @@ test('queryBody compares against the loaded saved view', () => {
     limit: 50,
     tz: 'UTC',
   });
+});
+
+test('queryBody sends changed filters', () => {
+  const saved = savedView();
+  const changed = savedView({
+    filters: [{ column: 'status', condition: { op: 'any_of', values: ['Sent'] } }],
+  });
+
+  assert.deepEqual(queryBody({ view: changed, saved }, 0, 'UTC'), {
+    view: 'shared-1',
+    filters: changed.filters,
+    offset: 0,
+    limit: 50,
+    tz: 'UTC',
+  });
+});
+
+test('queryBody sends changed sort', () => {
+  const saved = savedView();
+  const changed = savedView({ sort: [{ column: 'title', descending: true }] });
+
+  assert.deepEqual(queryBody({ view: changed, saved }, 0, 'UTC'), {
+    view: 'shared-1',
+    sort: changed.sort,
+    offset: 0,
+    limit: 50,
+    tz: 'UTC',
+  });
+});
+
+test('a stale query answer is not drawn', async () => {
+  const waiting = [];
+  const drawn = [];
+  const latest = createLatestRequest();
+  const request = (name) => latest.run(
+    () => new Promise((resolve) => waiting.push({ name, resolve })),
+    (answer) => {
+      drawn.push(answer);
+      return true;
+    },
+  );
+
+  const older = request('older');
+  const newer = request('newer');
+  waiting.find(({ name }) => name === 'newer').resolve('newer rows');
+  assert.equal(await newer, true);
+  waiting.find(({ name }) => name === 'older').resolve('older rows');
+  assert.equal(await older, false);
+  assert.deepEqual(drawn, ['newer rows']);
+});
+
+test('an unpinned saved pin appears only on page 0', () => {
+  const savedPin = { id: 'pinned-1', values: { title: 'Pinned' } };
+  const firstPage = reconcilePinRows({
+    items: [{ id: 'item-1' }],
+    pinned: [savedPin],
+    total: 1,
+    dropped: 0,
+  }, [], ['pinned-1'], 0);
+  const laterPage = reconcilePinRows({
+    items: [{ id: 'item-51' }],
+    pinned: [savedPin],
+    total: 51,
+    dropped: 0,
+  }, [], ['pinned-1'], 50);
+
+  assert.deepEqual(firstPage.items.map(({ id }) => id), ['pinned-1', 'item-1']);
+  assert.equal(firstPage.total, 2);
+  assert.equal(firstPage.offset, 0);
+  assert.deepEqual(pagerRange(firstPage.items.length, firstPage.total, firstPage.offset), { first: 1, last: 2 });
+  assert.deepEqual(laterPage.items.map(({ id }) => id), ['item-51']);
+  assert.equal(laterPage.total, 52);
+  assert.equal(laterPage.offset, 51);
+  assert.deepEqual(pagerRange(laterPage.items.length, laterPage.total, laterPage.offset), { first: 52, last: 52 });
+});
+
+test('only personal views and manageable shared views can be deleted', () => {
+  assert.equal(canDeleteView('personal', false), true);
+  assert.equal(canDeleteView('shared', true), true);
+  assert.equal(canDeleteView('shared', false), false);
+  assert.equal(canDeleteView(null, true), false);
+});
+
+test('focusControl restores the matching control or its fallback', () => {
+  const focused = [];
+  const controls = [
+    { dataset: { focusKind: 'sort', focusId: 'title' }, focus: () => focused.push('title') },
+    { dataset: { focusKind: 'sort', focusId: 'status' }, focus: () => focused.push('status') },
+  ];
+  const root = { querySelectorAll: () => controls };
+  const fallback = { focus: () => focused.push('fallback') };
+
+  assert.equal(focusControl(root, 'sort', 'status', fallback), true);
+  assert.equal(focusControl(root, 'pin', 'missing', fallback), false);
+  assert.deepEqual(focused, ['status', 'fallback']);
 });
 
 test('multi-choice and multi-person columns do not offer sorting', () => {

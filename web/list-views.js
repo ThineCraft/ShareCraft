@@ -62,6 +62,62 @@ export function columnCanSort(column) {
 
 const itemRecord = (row) => (row?.item && typeof row.item === 'object' ? row.item : row);
 
+/** Runs asynchronous work while allowing only the newest request to update the page. */
+export function createLatestRequest() {
+  let latestRequest = 0;
+  return {
+    async run(work, accept) {
+      const requestId = ++latestRequest;
+      const answer = await work();
+      if (requestId !== latestRequest) return false;
+      return accept(answer);
+    },
+  };
+}
+
+/** Whether the selected view may be deleted by the current viewer. */
+export function canDeleteView(kind, canManage) {
+  return kind === 'personal' || (kind === 'shared' && canManage);
+}
+
+/** Focuses a newly drawn control with the same stable kind and id. */
+export function focusControl(root, kind, id, fallback = null) {
+  const controls = root?.querySelectorAll?.('[data-focus-kind][data-focus-id]') ?? [];
+  const matching = [...controls].find((control) => control.dataset.focusKind === kind && control.dataset.focusId === id);
+  (matching ?? fallback)?.focus?.();
+  return Boolean(matching);
+}
+
+/** Reconciles saved server pins with the working view without repeating an unpinned row on later pages. */
+export function reconcilePinRows(data, currentPinned, savedPinned, queryOffset, extraRows = []) {
+  const wanted = new Set(Array.isArray(currentPinned) ? currentPinned : []);
+  const saved = new Set(Array.isArray(savedPinned) ? savedPinned : []);
+  const serverPinned = Array.isArray(data?.pinned) ? data.pinned : [];
+  const pageItems = Array.isArray(data?.items) ? data.items : [];
+  const known = new Map([...serverPinned, ...pageItems, ...extraRows]
+    .map((row) => [itemRecord(row)?.id, row])
+    .filter(([id]) => id));
+  const restored = serverPinned.filter((row) => {
+    const id = itemRecord(row)?.id;
+    return saved.has(id) && !wanted.has(id);
+  });
+  const shownItems = queryOffset === 0 ? [...restored, ...pageItems] : pageItems;
+  return {
+    items: shownItems.filter((row) => !wanted.has(itemRecord(row)?.id)),
+    pinned: [...wanted].flatMap((id) => known.has(id) ? [known.get(id)] : []),
+    total: (Number(data?.total) || 0) + restored.length,
+    offset: queryOffset + (queryOffset > 0 ? restored.length : 0),
+    dropped: Number(data?.dropped) || 0,
+    missing: [...wanted].filter((id) => !known.has(id)),
+  };
+}
+
+/** Gives the inclusive first and last item numbers represented by the drawn rows. */
+export function pagerRange(count, total, offset) {
+  if (count === 0) return { first: 0, last: 0 };
+  return { first: offset + 1, last: Math.min(offset + count, total) };
+}
+
 const sameView = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
 const fieldList = (resolved) => (resolved?.root?.fields ?? [])
@@ -100,6 +156,7 @@ export function createListViews({
   let total = 0;
   let localDropped = 0;
   let lastResult = null;
+  const latestQuery = createLatestRequest();
 
   function rememberedView() {
     try {
@@ -172,7 +229,9 @@ export function createListViews({
         ? [actionButton('Update this shared view', () => saveShared(true, false))]
         : []),
       ...(views?.can_manage ? [actionButton('Save as list default', () => saveAsDefault())] : []),
-      ...(selectedKind ? [actionButton(`Delete ${view.name}`, deleteSelected, 'danger')] : []),
+      ...(canDeleteView(selectedKind, Boolean(views?.can_manage))
+        ? [actionButton(`Delete ${view.name}`, deleteSelected, 'danger')]
+        : []),
     ];
     $('save-view-menu').replaceChildren(...actions.map((button) => h('li', { role: 'none' }, button)));
   }
@@ -203,13 +262,21 @@ export function createListViews({
       : `${dropped} filters no longer apply`;
     const parent = selectedKind === 'personal' ? selectedEntry(view.parent) : null;
     $('reset-view').hidden = !parent || parent.kind !== 'shared';
-    $('view-filters').replaceChildren(...filterChips(view, resolved, locale).map((chip) => {
+    const chips = filterChips(view, resolved, locale);
+    $('view-filters').replaceChildren(...chips.map((chip, index) => {
       const remove = h('button', {
         type: 'button',
         class: 'ghost small',
         'aria-label': `Remove ${chip.text} filter`,
+        'data-focus-kind': 'filter-chip',
+        'data-focus-id': chip.columnId,
       }, 'Remove');
-      remove.addEventListener('click', () => update(setFilter(view, chip.columnId, null)));
+      remove.addEventListener('click', async () => {
+        const nextId = chips[index + 1]?.columnId ?? null;
+        if (await update(setFilter(view, chip.columnId, null))) {
+          focusControl(document, 'filter-chip', nextId, $('view-picker'));
+        }
+      });
       return h('span', { class: 'chip' }, h('span', {}, chip.text), remove);
     }));
     drawMenus();
@@ -254,39 +321,47 @@ export function createListViews({
 
   async function query({ focus = null } = {}) {
     showMessage($('error'), '');
-    const result = await api('POST', `/lists/${seg(listId)}/query`, queryBody({ view, saved }, offset, timeZone));
-    if (!result.ok) {
-      showError(result);
-      return false;
-    }
-    total = Number(result.data?.total) || 0;
-    const items = Array.isArray(result.data?.items) ? result.data.items : [];
-    if (items.length === 0 && total > 0 && offset >= total) {
-      offset = Math.floor((total - 1) / view.page_size) * view.page_size;
-      return query({ focus });
-    }
-    if (total === 0) offset = 0;
-    const reconciled = await reconcilePins(result.data);
-    lastResult = { ...reconciled, total, offset, view: copy(view), focus };
-    drawBar(Math.max(localDropped, Number(result.data?.dropped) || 0));
-    onResults(lastResult);
-    return true;
+    const requestedView = copy(view);
+    const requestedSaved = copy(saved);
+    const requestedOffset = offset;
+    return latestQuery.run(async () => {
+      const result = await api('POST', `/lists/${seg(listId)}/query`, queryBody({
+        view: requestedView,
+        saved: requestedSaved,
+      }, requestedOffset, timeZone));
+      if (!result.ok) return { result };
+      const queryTotal = Number(result.data?.total) || 0;
+      const reconciled = await reconcilePins(result.data, requestedView, requestedSaved, requestedOffset);
+      return { result, queryTotal, reconciled };
+    }, async ({ result, queryTotal, reconciled }) => {
+      if (!result.ok) {
+        showError(result);
+        return false;
+      }
+      const items = Array.isArray(result.data?.items) ? result.data.items : [];
+      if (items.length === 0 && queryTotal > 0 && requestedOffset >= queryTotal) {
+        offset = Math.floor((queryTotal - 1) / requestedView.page_size) * requestedView.page_size;
+        return query({ focus });
+      }
+      total = queryTotal;
+      offset = queryTotal === 0 ? 0 : requestedOffset;
+      lastResult = { ...reconciled, view: copy(view), focus };
+      drawBar(Math.max(localDropped, Number(result.data?.dropped) || 0));
+      onResults(lastResult);
+      return true;
+    });
   }
 
-  async function reconcilePins(data) {
-    const wanted = new Set(view.pinned);
-    const rows = [...(data?.pinned ?? []), ...(data?.items ?? [])];
-    const known = new Map(rows.map((row) => [itemRecord(row)?.id, row]));
-    const missing = view.pinned.filter((id) => !known.has(id));
-    await Promise.all(missing.map(async (id) => {
+  async function reconcilePins(data, workingView, savedView, queryOffset) {
+    const first = reconcilePinRows(data, workingView.pinned, savedView?.pinned, queryOffset);
+    const extraRows = [];
+    await Promise.all(first.missing.map(async (id) => {
       const result = await api('GET', `/lists/${seg(listId)}/items/${seg(id)}`);
-      if (result.ok && result.data?.item) known.set(id, result.data.item);
+      if (result.ok && result.data?.item) extraRows.push(result.data.item);
     }));
-    return {
-      items: rows.filter((row) => !wanted.has(itemRecord(row)?.id)),
-      pinned: view.pinned.flatMap((id) => known.has(id) ? [known.get(id)] : []),
-      dropped: Number(data?.dropped) || 0,
-    };
+    const reconciled = reconcilePinRows(data, workingView.pinned, savedView?.pinned, queryOffset, extraRows);
+    delete reconciled.missing;
+    return reconciled;
   }
 
   function redraw() {
@@ -317,11 +392,7 @@ export function createListViews({
   function pin(itemId) {
     view = togglePin(view, itemId);
     drawBar();
-    if (!lastResult) return;
-    reconcilePins(lastResult).then((reconciled) => {
-      lastResult = { ...lastResult, ...reconciled, view: copy(view) };
-      onResults(lastResult);
-    });
+    return query();
   }
 
   function resize(columnId, width) {
@@ -438,16 +509,33 @@ export function createListViews({
         const columnId = field.column.id;
         const at = draft.columns.findIndex((entry) => entry.column === columnId);
         const shown = at !== -1;
-        const check = h('input', { type: 'checkbox', checked: shown, 'aria-label': `Show ${field.column.name}` });
+        const check = h('input', {
+          type: 'checkbox', checked: shown, 'aria-label': `Show ${field.column.name}`,
+          'data-focus-kind': 'column-check', 'data-focus-id': columnId,
+        });
         check.addEventListener('change', () => {
           draft = toggleColumn(draft, columnId);
           draw();
-          body.querySelectorAll('input[type=checkbox]')[availableFields.indexOf(field)]?.focus();
+          focusControl(body, 'column-check', columnId);
         });
-        const up = h('button', { type: 'button', class: 'plain small', disabled: !shown || at === 0, 'aria-label': `Move ${field.column.name} up` }, 'Up');
-        const down = h('button', { type: 'button', class: 'plain small', disabled: !shown || at === draft.columns.length - 1, 'aria-label': `Move ${field.column.name} down` }, 'Down');
-        up.addEventListener('click', () => { draft = moveColumn(draft, columnId, -1); draw(); });
-        down.addEventListener('click', () => { draft = moveColumn(draft, columnId, 1); draw(); });
+        const up = h('button', {
+          type: 'button', class: 'plain small', disabled: !shown || at === 0, 'aria-label': `Move ${field.column.name} up`,
+          'data-focus-kind': 'column-up', 'data-focus-id': columnId,
+        }, 'Up');
+        const down = h('button', {
+          type: 'button', class: 'plain small', disabled: !shown || at === draft.columns.length - 1, 'aria-label': `Move ${field.column.name} down`,
+          'data-focus-kind': 'column-down', 'data-focus-id': columnId,
+        }, 'Down');
+        up.addEventListener('click', () => {
+          draft = moveColumn(draft, columnId, -1);
+          draw();
+          focusControl(body, 'column-up', columnId);
+        });
+        down.addEventListener('click', () => {
+          draft = moveColumn(draft, columnId, 1);
+          draw();
+          focusControl(body, 'column-down', columnId);
+        });
         const width = h('input', {
           type: 'number', min: 60, max: 800, step: 1,
           value: shown ? draft.columns[at].width ?? '' : '',
@@ -458,10 +546,14 @@ export function createListViews({
         width.addEventListener('change', () => {
           if (width.value !== '') draft = setWidth(draft, columnId, Number(width.value));
         });
-        const fitButton = h('button', { type: 'button', class: 'plain small', disabled: !shown, 'aria-label': `Fit ${field.column.name} width` }, 'Fit');
+        const fitButton = h('button', {
+          type: 'button', class: 'plain small', disabled: !shown, 'aria-label': `Fit ${field.column.name} width`,
+          'data-focus-kind': 'column-fit', 'data-focus-id': columnId,
+        }, 'Fit');
         fitButton.addEventListener('click', () => {
           draft = setWidth(draft, columnId, fitWidth(columnId));
           draw();
+          focusControl(body, 'column-fit', columnId);
         });
         return h('div', { class: 'row' }, h('label', { class: 'check grow' }, check, h('span', {}, field.column.name)), up, down, width, fitButton);
       }));
@@ -486,9 +578,15 @@ export function createListViews({
     const cancel = h('button', { type: 'button', class: 'plain' }, 'Cancel');
     const apply = h('button', { type: 'button' }, 'Apply');
     dialog.append(h('div', { class: 'row end' }, clear, cancel, apply));
-    clear.addEventListener('click', () => { dialog.close(); update(setFilter(view, columnId, null)); });
+    clear.addEventListener('click', async () => {
+      dialog.close();
+      if (await update(setFilter(view, columnId, null))) focusControl(document, 'filter', columnId);
+    });
     cancel.addEventListener('click', () => dialog.close());
-    apply.addEventListener('click', () => { dialog.close(); update(setFilter(view, columnId, editor.read())); });
+    apply.addEventListener('click', async () => {
+      dialog.close();
+      if (await update(setFilter(view, columnId, editor.read()))) focusControl(document, 'filter', columnId);
+    });
     openDialog(dialog, opener, editor.cancel, () => opener.focus());
     editor.focus?.focus();
   }
@@ -578,11 +676,15 @@ export function createListViews({
       const selected = [...ids].map((id) => byId.get(id) ?? { id, name: pickerLabels.get(id) ?? id });
       const rest = matches.filter((entry) => !ids.has(entry.id));
       list.replaceChildren(...[...selected, ...rest].map((entry) => {
-        const check = h('input', { type: 'checkbox', checked: ids.has(entry.id), 'aria-label': `${ids.has(entry.id) ? 'Remove' : 'Add'} ${labelOf(entry)}` });
+        const check = h('input', {
+          type: 'checkbox', checked: ids.has(entry.id), 'aria-label': `${ids.has(entry.id) ? 'Remove' : 'Add'} ${labelOf(entry)}`,
+          'data-focus-kind': 'picker-tick', 'data-focus-id': entry.id,
+        });
         check.addEventListener('change', () => {
           if (check.checked && ids.size < 200) ids.add(entry.id);
           else ids.delete(entry.id);
           draw();
+          focusControl(list, 'picker-tick', entry.id);
         });
         return h('li', { role: 'option', 'aria-selected': ids.has(entry.id) ? 'true' : 'false' }, h('label', { class: 'check' }, check, h('span', {}, labelOf(entry))));
       }), ...(selected.length || rest.length ? [] : [h('li', { class: 'meta', role: 'presentation' }, 'No matches.') ]));

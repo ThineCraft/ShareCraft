@@ -18,7 +18,12 @@ import {
 import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { conflictReloadOptions, hydrateResolved, visibleRootFields } from './list-page-model.js';
 import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
-import { columnCanSort, createListViews } from './list-views.js';
+import {
+  columnCanSort,
+  createListViews,
+  focusControl,
+  pagerRange,
+} from './list-views.js';
 import { createPickerSearch } from './picker-search.js';
 
 const $ = (id) => document.getElementById(id);
@@ -142,22 +147,29 @@ function columnHeading(field, setting, view) {
     type: 'button',
     class: 'plain list-sort',
     'data-fit-column': columnId,
+    'data-focus-kind': 'sort',
+    'data-focus-id': columnId,
     disabled: !sortable,
     'aria-label': sortable
       ? `Sort by ${field.column.name}${direction ? `, ${direction}${priority}` : ''}`
       : `${field.column.name} cannot be sorted because it has multiple values`,
   }, field.column.name, direction ? ` ${view.sort[key].descending ? '↓' : '↑'} ${key + 1}` : '');
-  sort.addEventListener('click', (event) => viewBar.sort(columnId, event.shiftKey));
+  const applySort = async (additive) => {
+    if (await viewBar.sort(columnId, additive)) focusControl(document, 'sort', columnId);
+  };
+  sort.addEventListener('click', (event) => applySort(event.shiftKey));
   sort.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' || !event.shiftKey) return;
     event.preventDefault();
-    viewBar.sort(columnId, true);
+    applySort(true);
   });
   const filter = h('button', {
     type: 'button',
     class: 'ghost small',
     'aria-label': `Filter ${field.column.name}`,
     'aria-pressed': view.filters.some((entry) => entry.column === columnId) ? 'true' : 'false',
+    'data-focus-kind': 'filter',
+    'data-focus-id': columnId,
   }, 'Filter');
   filter.addEventListener('click', (event) => viewBar.openFilter(columnId, event.currentTarget));
   const handle = h('button', {
@@ -166,7 +178,12 @@ function columnHeading(field, setting, view) {
     'aria-label': `Resize ${field.column.name} column. Double-click to fit.`,
   }, 'Resize');
   const width = setting.width ? `width:${setting.width}px;min-width:${setting.width}px;max-width:${setting.width}px` : null;
-  const heading = h('th', { scope: 'col', 'data-column-id': columnId, style: width }, h('span', { class: 'row' }, sort, filter, handle));
+  const heading = h('th', {
+    scope: 'col',
+    'aria-sort': direction || 'none',
+    'data-column-id': columnId,
+    style: width,
+  }, h('span', { class: 'row' }, sort, filter, handle));
   wireResize(handle, heading, columnId);
   return heading;
 }
@@ -216,13 +233,20 @@ function fittedColumnWidth(columnId) {
 function itemRow(row, fields, pinned) {
   const item = itemRecord(row);
   const shown = fields.length ? fields : [{ field: null, setting: null }];
+  const titleField = resolved?.root?.fields?.find((field) => (field.column.kind?.kind ?? field.column.kind) === 'text');
+  const title = titleField ? item.values?.[titleField.column.id] : null;
+  const itemTitle = typeof title === 'string' && title.trim() ? title : 'Untitled item';
   const pin = h('button', {
     type: 'button',
     class: 'ghost small',
-    'aria-label': `${pinned ? 'Unpin' : 'Pin'} item`,
+    'aria-label': `${pinned ? 'Unpin' : 'Pin'} ${itemTitle}`,
     'aria-pressed': pinned ? 'true' : 'false',
+    'data-focus-kind': 'pin',
+    'data-focus-id': item.id,
   }, pinned ? 'Unpin' : 'Pin');
-  pin.addEventListener('click', () => viewBar.pin(item.id));
+  pin.addEventListener('click', async () => {
+    if (await viewBar.pin(item.id)) focusControl(document, 'pin', item.id);
+  });
   return h('tr', { class: pinned ? 'list-pinned-row' : null }, h('td', { class: 'list-pin-column' }, pin), ...shown.map(({ field, setting }, index) => {
     const text = field ? formatValue(field.column, item.values?.[field.column.id], regionalSettings().language, regionalSettings().timeZone) : 'Open item';
     const attributes = field ? {
@@ -246,8 +270,7 @@ function findItemButton(id) {
 }
 
 function drawPager(count, pinned, total, offset, pageSize) {
-  const first = total === 0 ? 0 : offset + 1;
-  const last = Math.min(offset + count, total);
+  const { first, last } = pagerRange(count, total, offset);
   const pinText = pinned ? ` · ${pinned} pinned` : '';
   $('page-status').textContent = `${first}–${last} of ${total}${pinText}`;
   $('previous-page').disabled = offset === 0;
