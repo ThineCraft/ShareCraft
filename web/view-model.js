@@ -18,6 +18,22 @@ const relativeLabels = new Map(RELATIVE_PERIODS.map(({ id, label }) => [id, labe
 
 const copy = (value) => structuredClone(value);
 
+const sameJson = (left, right) => {
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
+    return false;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left)
+      && Array.isArray(right)
+      && left.length === right.length
+      && left.every((value, index) => sameJson(value, right[index]));
+  }
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length
+    && keys.every((key) => Object.hasOwn(right, key) && sameJson(left[key], right[key]));
+};
+
 /** A local, unsaved view of the visible item fields in their type order. */
 export function defaultView(resolved) {
   const fields = resolved?.root?.fields ?? [];
@@ -58,6 +74,30 @@ export function conditionsFor(column) {
     default:
       return [];
   }
+}
+
+/** Removes settings that no longer fit the resolved type. */
+export function fitToType(view, resolved) {
+  const next = copy(view);
+  const visible = new Map(
+    (resolved?.root?.fields ?? [])
+      .filter((field) => field.column && typeof field.column === 'object' && !field.uses?.hidden)
+      .map((field) => [field.column.id, field.column]),
+  );
+  const filterCount = next.filters.length;
+  const sortCount = next.sort.length;
+
+  next.columns = next.columns.filter((entry) => visible.has(entry.column));
+  next.filters = next.filters.filter((filter) => {
+    const column = visible.get(filter.column);
+    return column && conditionsFor(column).includes(filter.condition?.op);
+  });
+  next.sort = next.sort.filter((key) => visible.has(key.column));
+
+  return {
+    view: next,
+    dropped: filterCount - next.filters.length + sortCount - next.sort.length,
+  };
 }
 
 /** Replaces one column's filter, or removes it when `condition` is null. */
@@ -152,12 +192,13 @@ export function resetToParent(personal, parent) {
   };
 }
 
-/** Builds the direct-filter query body, using a saved view for its pins when it has an id. */
-export function toQuery(view, offset, tz) {
+/** Builds the query body, omitting unchanged overrides when the saved view is available. */
+export function toQuery(view, offset, tz, saved) {
+  const compareSaved = Boolean(view.id && saved);
   return {
     ...(view.id ? { view: view.id } : {}),
-    filters: copy(view.filters),
-    sort: copy(view.sort),
+    ...(!compareSaved || !sameJson(view.filters, saved.filters) ? { filters: copy(view.filters) } : {}),
+    ...(!compareSaved || !sameJson(view.sort, saved.sort) ? { sort: copy(view.sort) } : {}),
     offset,
     limit: view.page_size,
     tz,

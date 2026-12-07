@@ -6,6 +6,7 @@ import {
   cycleSort,
   defaultView,
   filterChips,
+  fitToType,
   moveColumn,
   resetToParent,
   setFilter,
@@ -121,6 +122,63 @@ test('range of exactly zero is kept', () => {
     offset: 0,
     limit: 50,
     tz: 'America/Port_of_Spain',
+  });
+});
+
+test('toQuery leaves out unchanged filters and sort', () => {
+  const saved = view({
+    filters: [{ column: 'status', condition: { op: 'any_of', values: ['Approved'] } }],
+    sort: [{ column: 'order-date', descending: true }],
+  });
+
+  assert.deepEqual(toQuery(structuredClone(saved), 25, 'UTC', saved), {
+    view: 'view-1',
+    offset: 25,
+    limit: 50,
+    tz: 'UTC',
+  });
+});
+
+test('toQuery sends a cleared filter list', () => {
+  const saved = view({
+    filters: [{ column: 'status', condition: { op: 'any_of', values: ['Approved'] } }],
+    sort: [{ column: 'order-date', descending: true }],
+  });
+  const cleared = view({ filters: [], sort: structuredClone(saved.sort) });
+
+  assert.deepEqual(toQuery(cleared, 0, 'UTC', saved), {
+    view: 'view-1',
+    filters: [],
+    offset: 0,
+    limit: 50,
+    tz: 'UTC',
+  });
+});
+
+test('fitToType drops a removed column and counts it', () => {
+  const original = view({
+    columns: [
+      { column: 'title', width: null },
+      { column: 'removed', width: 200 },
+      { column: 'secret', width: null },
+    ],
+    filters: [
+      { column: 'removed', condition: { op: 'contains', text: 'old' } },
+      { column: 'title', condition: { op: 'range', min: '1', max: '2' } },
+    ],
+    sort: [
+      { column: 'removed', descending: false },
+      { column: 'status', descending: true },
+    ],
+  });
+
+  assert.deepEqual(fitToType(original, resolved), {
+    view: view({
+      columns: [{ column: 'title', width: null }],
+      filters: [],
+      sort: [{ column: 'status', descending: true }],
+    }),
+    dropped: 3,
   });
 });
 
@@ -244,6 +302,7 @@ test('functions never mutate their input', () => {
   togglePin(original, 'item-2');
   resetToParent(original, parent);
   toQuery(original, 25, 'UTC');
+  fitToType(original, resolved);
   filterChips(original, resolved, 'en-US');
 
   assert.deepEqual(resolved, originalResolved);
