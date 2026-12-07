@@ -16,6 +16,7 @@ mod schema;
 mod sites;
 mod store;
 mod tree;
+mod views;
 
 use std::fmt;
 use std::str::FromStr;
@@ -46,6 +47,10 @@ pub use sites::{
 };
 pub use store::{RevisionStore, is_valid_author_name};
 pub use tree::{Stamp, TREE_MOVE_MESSAGE, TreeChange, TreeMove, TreeRecord};
+pub use views::{
+    Condition, Filter, Kanban, RelativePeriod, SortKey, ViewColumn, ViewMode, ViewRecord,
+    ViewShapeError,
+};
 
 /// A Git commit identifier: 40 lowercase hexadecimal characters.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

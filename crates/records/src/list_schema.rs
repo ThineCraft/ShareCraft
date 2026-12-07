@@ -873,6 +873,9 @@ mod tests {
                     database: "main".into(),
                     description: String::new(),
                     created: stamp(),
+                    views: Vec::new(),
+                    default_view: None,
+                    views_version: 0,
                 })
                 .await
                 .expect("insert list");
@@ -1009,6 +1012,9 @@ mod tests {
                         database: "main".into(),
                         description: String::new(),
                         created: stamp(),
+                        views: Vec::new(),
+                        default_view: None,
+                        views_version: 0,
                     })
                     .await
                     .expect("insert list"),
@@ -1050,6 +1056,9 @@ mod tests {
                 database: "main".into(),
                 description: String::new(),
                 created: stamp(),
+                views: Vec::new(),
+                default_view: None,
+                views_version: 0,
             })
             .await
             .expect("insert third list");

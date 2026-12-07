@@ -39,6 +39,19 @@ pub struct ListRecord {
     pub description: String,
     /// When and by whom it was created.
     pub created: Stamp,
+    /// Views shared with everyone who can open the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<crate::ViewRecord>,
+    /// The shared view selected when a person has no remembered choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_view: Option<Uuid>,
+    /// Optimistic version for changes to shared views.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub views_version: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// The content type and version against which an item was saved.
@@ -822,6 +835,9 @@ mod tests {
             database: "main".into(),
             description: "Orders".into(),
             created: stamp("ann"),
+            views: Vec::new(),
+            default_view: None,
+            views_version: 0,
         }
     }
 
@@ -850,6 +866,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = RevisionStore::open(&dir.path().join("lib.git")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn list_record_without_views_reads_and_writes_as_before() {
+        let bytes = br#"{
+  "schema": 1,
+  "id": "11111111-1111-4111-8111-111111111111",
+  "site": "22222222-2222-4222-8222-222222222222",
+  "content_type": "33333333-3333-4333-8333-333333333333",
+  "database": "main",
+  "description": "Orders",
+  "created": {
+    "at": "2026-12-03T12:00:00Z",
+    "by": {
+      "id": "ann",
+      "name": "Ann"
+    }
+  }
+}
+"#;
+
+        let record: ListRecord = serde_json::from_slice(bytes).unwrap();
+
+        assert!(record.views.is_empty());
+        assert_eq!(record.default_view, None);
+        assert_eq!(record.views_version, 0);
+        assert_eq!(file_bytes(&record).unwrap(), bytes);
     }
 
     fn save(

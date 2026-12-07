@@ -1,0 +1,341 @@
+//! Stored settings for shared and personal list views.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::schema::Decimal;
+
+const MAX_SORT_KEYS: usize = 5;
+const MAX_TICKED_VALUES: usize = 200;
+const MAX_PINNED_ITEMS: usize = 50;
+const MIN_COLUMN_WIDTH: u16 = 60;
+const MAX_COLUMN_WIDTH: u16 = 800;
+const PAGE_SIZES: [u16; 4] = [25, 50, 100, 200];
+
+/// One saved presentation of a list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewRecord {
+    /// The view's lasting identifier.
+    pub id: Uuid,
+    /// Its display name.
+    pub name: String,
+    /// The shared view from which this personal view was copied, if any.
+    pub parent: Option<Uuid>,
+    /// Visible columns in display order.
+    pub columns: Vec<ViewColumn>,
+    /// Structured column filters.
+    pub filters: Vec<Filter>,
+    /// Sort keys in priority order.
+    pub sort: Vec<SortKey>,
+    /// Rows shown on one table page.
+    pub page_size: u16,
+    /// Table or kanban presentation.
+    pub mode: ViewMode,
+    /// Kanban settings, when configured.
+    pub kanban: Option<Kanban>,
+    /// Items displayed above the filtered, paged rows.
+    pub pinned: Vec<Uuid>,
+}
+
+/// One visible column and its optional fixed width.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewColumn {
+    /// The column definition identifier.
+    pub column: Uuid,
+    /// Width in pixels; `None` means automatic sizing.
+    pub width: Option<u16>,
+}
+
+/// One column's filter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filter {
+    /// The filtered column definition identifier.
+    pub column: Uuid,
+    /// The structured condition for the column's kind.
+    pub condition: Condition,
+}
+
+/// A typed filter condition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Condition {
+    /// Case-insensitive text containment.
+    Contains {
+        /// Text to find literally.
+        text: String,
+    },
+    /// An inclusive number or currency range with either end open.
+    Range {
+        /// Inclusive lower bound.
+        min: Option<Decimal>,
+        /// Inclusive upper bound.
+        max: Option<Decimal>,
+    },
+    /// A date or date-time range with either end open.
+    Between {
+        /// Inclusive lower bound as a date or RFC 3339 value.
+        from: Option<String>,
+        /// Inclusive upper bound as a date or RFC 3339 value.
+        to: Option<String>,
+    },
+    /// A date period relative to the viewer's time zone.
+    Relative {
+        /// The relative period.
+        period: RelativePeriod,
+    },
+    /// A yes/no value.
+    Is {
+        /// The required value.
+        value: bool,
+    },
+    /// Any of the selected choice values.
+    AnyOf {
+        /// Selected stored choice values.
+        values: Vec<String>,
+    },
+    /// Any of the selected person or lookup identifiers.
+    AnyOfIds {
+        /// Selected identifiers.
+        ids: Vec<Uuid>,
+    },
+}
+
+/// A date range relative to the viewer's current date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelativePeriod {
+    /// The current day.
+    Today,
+    /// The preceding day.
+    Yesterday,
+    /// Monday through the next Monday containing the current day.
+    ThisWeek,
+    /// The preceding Monday-through-Monday week.
+    LastWeek,
+    /// The current calendar month.
+    ThisMonth,
+    /// The preceding calendar month.
+    LastMonth,
+    /// The current calendar year.
+    ThisYear,
+    /// The preceding calendar year.
+    LastYear,
+}
+
+/// One item-level sort key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SortKey {
+    /// The sorted column definition identifier.
+    pub column: Uuid,
+    /// Whether values sort in descending order.
+    pub descending: bool,
+}
+
+/// How a view presents its items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    /// Rows and columns.
+    Table,
+    /// Cards grouped into lanes.
+    Kanban,
+}
+
+/// Kanban lane settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kanban {
+    /// The single-choice column grouping the cards.
+    pub column: Uuid,
+    /// Choice values placed first, in lane order.
+    pub order: Vec<String>,
+}
+
+/// A view exceeds a stored-shape limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid view shape")]
+pub struct ViewShapeError;
+
+impl ViewRecord {
+    /// Checks limits that are independent of a list's current column definitions.
+    pub fn check_shape(&self) -> Result<(), ViewShapeError> {
+        let filter_columns = self
+            .filters
+            .iter()
+            .map(|filter| filter.column)
+            .collect::<HashSet<_>>();
+        let filters_are_unique = filter_columns.len() == self.filters.len();
+        let ticked_values_fit = self.filters.iter().all(|filter| match &filter.condition {
+            Condition::AnyOf { values } => values.len() <= MAX_TICKED_VALUES,
+            Condition::AnyOfIds { ids } => ids.len() <= MAX_TICKED_VALUES,
+            _ => true,
+        });
+        let widths_fit = self.columns.iter().all(|column| {
+            column
+                .width
+                .is_none_or(|width| (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&width))
+        });
+        let valid = self.sort.len() <= MAX_SORT_KEYS
+            && filters_are_unique
+            && ticked_values_fit
+            && self.pinned.len() <= MAX_PINNED_ITEMS
+            && PAGE_SIZES.contains(&self.page_size)
+            && widths_fit;
+        valid.then_some(()).ok_or(ViewShapeError)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use std::str::FromStr;
+
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use crate::{
+        Condition, Decimal, Filter, Kanban, RelativePeriod, SortKey, ViewColumn, ViewMode,
+        ViewRecord,
+    };
+
+    fn id(value: u128) -> Uuid {
+        Uuid::from_u128(value)
+    }
+
+    fn view() -> ViewRecord {
+        ViewRecord {
+            id: id(1),
+            name: "Open orders".into(),
+            parent: Some(id(2)),
+            columns: vec![ViewColumn {
+                column: id(3),
+                width: Some(180),
+            }],
+            filters: vec![Filter {
+                column: id(4),
+                condition: Condition::Contains {
+                    text: "urgent".into(),
+                },
+            }],
+            sort: vec![SortKey {
+                column: id(5),
+                descending: true,
+            }],
+            page_size: 50,
+            mode: ViewMode::Kanban,
+            kanban: Some(Kanban {
+                column: id(6),
+                order: vec!["New".into(), "Done".into()],
+            }),
+            pinned: vec![id(7)],
+        }
+    }
+
+    #[test]
+    fn view_round_trips() {
+        let expected = view();
+        let encoded = serde_json::to_vec(&expected).unwrap();
+        let decoded: ViewRecord = serde_json::from_slice(&encoded).unwrap();
+
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn condition_json_shapes() {
+        let cases = [
+            (
+                Condition::Contains {
+                    text: "urgent".into(),
+                },
+                json!({"op": "contains", "text": "urgent"}),
+            ),
+            (
+                Condition::Range {
+                    min: Some(Decimal::from_str("0").unwrap()),
+                    max: Some(Decimal::from_str("0").unwrap()),
+                },
+                json!({"op": "range", "min": "0", "max": "0"}),
+            ),
+            (
+                Condition::Between {
+                    from: Some("2026-12-01".into()),
+                    to: None,
+                },
+                json!({"op": "between", "from": "2026-12-01", "to": null}),
+            ),
+            (
+                Condition::Relative {
+                    period: RelativePeriod::LastMonth,
+                },
+                json!({"op": "relative", "period": "last_month"}),
+            ),
+            (
+                Condition::Is { value: true },
+                json!({"op": "is", "value": true}),
+            ),
+            (
+                Condition::AnyOf {
+                    values: vec!["New".into(), "Done".into()],
+                },
+                json!({"op": "any_of", "values": ["New", "Done"]}),
+            ),
+            (
+                Condition::AnyOfIds {
+                    ids: vec![id(8), id(9)],
+                },
+                json!({"op": "any_of_ids", "ids": [id(8), id(9)]}),
+            ),
+        ];
+
+        for (condition, expected) in cases {
+            assert_eq!(serde_json::to_value(condition).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn check_shape_refuses_over_limits() {
+        let base = view();
+
+        let mut six_sorts = base.clone();
+        six_sorts.sort = (0..6)
+            .map(|number| SortKey {
+                column: id(100 + number),
+                descending: false,
+            })
+            .collect();
+        assert!(six_sorts.check_shape().is_err());
+
+        let mut duplicate_filter = base.clone();
+        duplicate_filter.filters.push(Filter {
+            column: duplicate_filter.filters[0].column,
+            condition: Condition::Is { value: true },
+        });
+        assert!(duplicate_filter.check_shape().is_err());
+
+        let mut too_many_ticked = base.clone();
+        too_many_ticked.filters = vec![Filter {
+            column: id(10),
+            condition: Condition::AnyOf {
+                values: (0..201).map(|number| number.to_string()).collect(),
+            },
+        }];
+        assert!(too_many_ticked.check_shape().is_err());
+
+        let mut too_many_pins = base.clone();
+        too_many_pins.pinned = (0..51).map(|number| id(200 + number)).collect();
+        assert!(too_many_pins.check_shape().is_err());
+
+        let mut bad_page_size = base.clone();
+        bad_page_size.page_size = 30;
+        assert!(bad_page_size.check_shape().is_err());
+
+        let mut too_narrow = base.clone();
+        too_narrow.columns[0].width = Some(59);
+        assert!(too_narrow.check_shape().is_err());
+
+        let mut too_wide = base;
+        too_wide.columns[0].width = Some(900);
+        assert!(too_wide.check_shape().is_err());
+    }
+}

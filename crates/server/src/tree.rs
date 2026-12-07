@@ -2375,6 +2375,9 @@ pub async fn create_list(
             at: now_text(),
             by: author,
         },
+        views: Vec::new(),
+        default_view: None,
+        views_version: 0,
     });
     let committed_node = plan
         .records

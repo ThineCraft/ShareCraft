@@ -23,6 +23,7 @@ mod libraries;
 mod links;
 mod list_schema;
 mod list_tables;
+mod list_views;
 mod live;
 mod navigation;
 pub mod policies;
@@ -91,6 +92,7 @@ pub use list_tables::{
     Applied, ColumnMap, DueListItem, GroupMap, GroupRow, ListBinAction, ListBinRow, ListItemRepair,
     ListMap, RowSet, SqlValue, StructureStep, WriteRefused, group_table, item_table, pg_type,
 };
+pub use list_views::ViewWriteError;
 pub use live::{
     GoneReason, LIVE_CANCEL_BYTES, LIVE_KEEP_DAYS, LiveBehind, LiveCheckpointRow,
     LiveCheckpointWriter, LiveDisputeMark, LiveEntryRow, LiveLoaded, LiveLocal, LiveParticipantRow,
