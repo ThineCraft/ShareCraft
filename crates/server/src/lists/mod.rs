@@ -47,6 +47,14 @@ pub enum ListError {
     /// A content type does not resolve to a valid structure.
     #[error("structure: {0}")]
     Structure(#[from] StructureError),
+    /// A submitted column or group definition is invalid.
+    #[error("invalid structure for field {field}: {reason}")]
+    InvalidStructure {
+        /// The column or group whose definition is invalid.
+        field: Uuid,
+        /// Why the definition is invalid.
+        reason: String,
+    },
     /// An item value is not allowed by its column.
     #[error("invalid value for column {column}: {reason}")]
     InvalidValue {

@@ -589,6 +589,7 @@ async fn choice_rules_are_checked() {
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(body["error"], "invalid_structure");
+        assert_eq!(body["column"], id.to_string());
         assert!(
             server
                 .store()
@@ -624,6 +625,7 @@ async fn min_above_max_is_refused() {
 
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "invalid_structure");
+    assert_eq!(body["column"], id.to_string());
     assert!(
         server
             .store()
@@ -649,13 +651,14 @@ async fn definition_names_and_decimal_limit_are_checked() {
             json!({ "kind": "number", "decimals": 11, "min": null, "max": null }),
         ),
     ] {
+        let id = Uuid::new_v4();
         let (status, body) = call(
             &server,
             &root,
             Method::POST,
             "/api/columns",
             Some(json!({
-                "id": Uuid::new_v4(),
+                "id": id,
                 "name": name,
                 "description": "",
                 "group": "General",
@@ -665,8 +668,10 @@ async fn definition_names_and_decimal_limit_are_checked() {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(body["error"], "invalid_structure");
+        assert_eq!(body["column"], id.to_string());
     }
 
+    let group_id = Uuid::new_v4();
     let (status, body) = call(
         &server,
         &root,
@@ -677,7 +682,7 @@ async fn definition_names_and_decimal_limit_are_checked() {
             "Order",
             Vec::new(),
             vec![json!({
-                "id": Uuid::new_v4(),
+                "id": group_id,
                 "name": "Bad\u{202e}group",
                 "repeating": false,
                 "fields": [],
@@ -688,6 +693,7 @@ async fn definition_names_and_decimal_limit_are_checked() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "invalid_structure");
+    assert_eq!(body["column"], group_id.to_string());
 }
 
 #[tokio::test]

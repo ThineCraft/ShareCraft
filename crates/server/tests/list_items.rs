@@ -24,6 +24,12 @@ fn field(column: Uuid) -> Value {
     })
 }
 
+fn field_with_unique(column: Uuid, unique: bool) -> Value {
+    let mut field = field(column);
+    field["unique"] = json!(unique);
+    field
+}
+
 async fn call(
     server: &Site,
     user: &TestUser,
@@ -69,6 +75,10 @@ struct World {
 
 impl World {
     async fn new() -> Self {
+        Self::with_unique_title(false).await
+    }
+
+    async fn with_unique_title(unique: bool) -> Self {
         let server = spawn_server().await;
         let root = server.admin("Root").await;
         let (status, site) = call(
@@ -129,7 +139,7 @@ impl World {
             "/api/types",
             Some(json!({
                 "id": content_type, "name": "Purchase order", "description": "",
-                "parent": null, "fields": [field(title)], "changes": [],
+                "parent": null, "fields": [field_with_unique(title, unique)], "changes": [],
                 "groups": [{
                     "id": lines, "name": "Lines", "repeating": true,
                     "fields": [field(product), field(quantity)],
@@ -542,17 +552,14 @@ async fn restore_from_a_stale_version_is_409() {
 }
 
 #[tokio::test]
-async fn entry_id_refusal_creates_no_version() {
+async fn version_of_taken_back_save_is_404() {
     let _shared = DATABASE_WIDE.read().await;
-    let w = World::new().await;
-    let first = w.add("first").await;
-    let second = w.add("second").await;
-    let item = Uuid::parse_str(second["item"]["id"].as_str().unwrap()).unwrap();
-    let before = w.server.store().list_tip(w.list).unwrap();
-    let mut refused = w.item("refused");
-    refused["version"] = second["version"].clone();
-    refused["groups"][w.lines.to_string()][0]["id"] =
-        first["item"]["groups"][w.lines.to_string()][0]["id"].clone();
+    let w = World::with_unique_title(true).await;
+    let first = w.add("free").await;
+    w.add("taken").await;
+    let item = Uuid::parse_str(first["item"]["id"].as_str().unwrap()).unwrap();
+    let mut refused = w.item("taken");
+    refused["version"] = first["version"].clone();
     let (status, body) = call(
         &w.server,
         &w.root,
@@ -562,10 +569,30 @@ async fn entry_id_refusal_creates_no_version() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["error"], "invalid_value");
-    assert_eq!(body["column"], w.lines.to_string());
-    assert_eq!(body["reason"], "entry_id_taken");
-    assert_eq!(w.server.store().list_tip(w.list).unwrap(), before);
+    let raw = w
+        .server
+        .store()
+        .item_history(w.list, item, None, 10)
+        .unwrap();
+    let refused_version = raw
+        .iter()
+        .find(|version| version.message == format!("list: change {item}"))
+        .expect("refused save")
+        .revision
+        .to_string();
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!(
+            "/api/lists/{}/items/{item}/versions/{refused_version}",
+            w.list
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     let (status, history) = call(
         &w.server,
@@ -577,7 +604,7 @@ async fn entry_id_refusal_creates_no_version() {
     .await;
     assert_eq!(status, StatusCode::OK, "{history}");
     assert_eq!(history["versions"].as_array().unwrap().len(), 1);
-    assert_eq!(history["versions"][0]["version"], second["version"]);
+    assert_eq!(history["versions"][0]["version"], first["version"]);
 }
 
 #[tokio::test]

@@ -885,8 +885,9 @@ pub(crate) enum ApiError {
     SetupCommandUsed,
     /// 409: a Microsoft 365 connection for this SharePoint host (carried) exists already.
     AlreadyConnected(String),
-    /// 422: a content type does not resolve to a valid structure.
-    InvalidStructure,
+    /// 422: a content type does not resolve to a valid structure; carries the responsible field
+    /// when it came from a submitted column or group definition.
+    InvalidStructure(Option<Uuid>),
     /// 422: a view's shape, column, condition, sort key, or paging is invalid.
     InvalidView(Option<Uuid>),
     /// 409: shared views changed after the caller read them; carries their current settings.
@@ -1136,7 +1137,9 @@ impl ApiError {
             ApiError::AddressNotRegistered => (StatusCode::CONFLICT, "address_not_registered"),
             ApiError::SetupCommandUsed => (StatusCode::GONE, "setup_command_used"),
             ApiError::AlreadyConnected(_) => (StatusCode::CONFLICT, "tenant_exists"),
-            ApiError::InvalidStructure => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_structure"),
+            ApiError::InvalidStructure(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_structure")
+            }
             ApiError::InvalidView(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_view"),
             ApiError::ViewsChanged { .. } => (StatusCode::CONFLICT, "views_changed"),
             ApiError::ViewChanged(_) => (StatusCode::CONFLICT, "view_changed"),
@@ -1229,7 +1232,8 @@ impl From<crate::lists::ListError> for ApiError {
 
         match error {
             ListError::Access(error) => ApiError::from(error),
-            ListError::Structure(_) => ApiError::InvalidStructure,
+            ListError::Structure(_) => ApiError::InvalidStructure(None),
+            ListError::InvalidStructure { field, .. } => ApiError::InvalidStructure(Some(field)),
             ListError::InvalidValue { column, reason } => {
                 ApiError::InvalidListValue { column, reason }
             }
@@ -1256,7 +1260,7 @@ impl From<crate::lists::ListError> for ApiError {
             ListError::ViewChanged(version) => ApiError::ViewChanged(version),
             ListError::ViewNameTaken => ApiError::NameTaken,
             ListError::Git(revisions::CheckpointError::InvalidSchemaChange(_)) => {
-                ApiError::InvalidStructure
+                ApiError::InvalidStructure(None)
             }
             ListError::Git(error) => {
                 eprintln!("sharecraft-server: schema Git failure: {error}");
@@ -1422,6 +1426,10 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
         let body = match self {
+            ApiError::InvalidStructure(Some(field)) => {
+                json!({ "error": code, "column": field })
+            }
+            ApiError::InvalidStructure(None) => json!({ "error": code }),
             ApiError::InvalidView(Some(column)) => json!({ "error": code, "column": column }),
             ApiError::InvalidView(None) => json!({ "error": code }),
             ApiError::ViewsChanged {

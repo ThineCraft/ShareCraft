@@ -1417,6 +1417,37 @@ impl Db {
         Ok(value.flatten())
     }
 
+    /// Whether another item owns one of the supplied entry identifiers in a repeating group.
+    pub async fn group_entry_ids_taken(
+        &self,
+        map: &ListMap,
+        group: Uuid,
+        item: Uuid,
+        entry_ids: &[Uuid],
+    ) -> Result<bool, DbError> {
+        if entry_ids.is_empty() {
+            return Ok(false);
+        }
+        let group_no = map
+            .groups
+            .get(&group)
+            .filter(|mapping| mapping.repeating)
+            .and_then(|mapping| mapping.group_no)
+            .ok_or_else(|| DbError::new("missing physical group mapping"))?;
+        let table = group_table(map.table_no, group_no);
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated group table identifier"));
+        }
+        let taken: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select exists(select 1 from {table} where id = any($1) and item_id <> $2)"
+        )))
+        .bind(entry_ids)
+        .bind(item)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(taken)
+    }
+
     /// Re-judges and mirrors one authoritative item commit in one transaction.
     #[allow(clippy::too_many_arguments)]
     pub async fn write_item(

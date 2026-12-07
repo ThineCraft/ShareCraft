@@ -207,8 +207,16 @@ async fn save_item_locked(
             version: current_version.ok_or(AccessError::NotFound)?,
         });
     }
-    refuse_taken_entry_ids(state, list, id, &resolved.root, &checked.item).await?;
     let map = state.db().list_map(list).await?;
+    refuse_taken_entry_ids(
+        state,
+        &map,
+        id,
+        &resolved.root,
+        &checked.item,
+        previous.as_ref(),
+    )
+    .await?;
     let author = tree::author_of(actor);
     let at = tree::now_text();
     let (record, rows) = checked.finish(&resolved, &map, id, list, &author, &at, item.is_none())?;
@@ -1355,29 +1363,29 @@ fn item_bytes(item: &ItemRecord) -> Result<usize, ListError> {
 
 async fn refuse_taken_entry_ids(
     state: &AppState,
-    list: Uuid,
+    map: &records::ListMap,
     item: Uuid,
     root: &ResolvedGroup,
     checked: &ItemRecord,
+    previous: Option<&ItemRecord>,
 ) -> Result<(), ListError> {
     let mut incoming = HashMap::<Uuid, HashSet<Uuid>>::new();
     collect_entry_ids(&root.groups, &checked.groups, &mut incoming);
+    let mut previous_ids = HashMap::<Uuid, HashSet<Uuid>>::new();
+    if let Some(previous) = previous {
+        collect_entry_ids(&root.groups, &previous.groups, &mut previous_ids);
+    }
+    let incoming = entry_ids_not_in_previous(incoming, &previous_ids);
     if incoming.is_empty() {
         return Ok(());
     }
-    let store = Arc::clone(state.checkpointer());
-    let records = tokio::task::spawn_blocking(move || store.read_items(list))
-        .await
-        .map_err(|error| revisions::CheckpointError::Git(revisions::GitError::new(error)))??;
-    for record in records.iter().filter(|record| record.id != item) {
-        let mut existing = HashMap::<Uuid, HashSet<Uuid>>::new();
-        collect_entry_ids(&root.groups, &record.groups, &mut existing);
-        if let Some(group) = incoming.iter().find_map(|(group, ids)| {
-            existing
-                .get(group)
-                .is_some_and(|other| !ids.is_disjoint(other))
-                .then_some(*group)
-        }) {
+    for (group, ids) in incoming {
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        if state
+            .db()
+            .group_entry_ids_taken(map, group, item, &ids)
+            .await?
+        {
             return Err(ListError::InvalidValue {
                 column: group,
                 reason: "entry_id_taken".into(),
@@ -1385,6 +1393,19 @@ async fn refuse_taken_entry_ids(
         }
     }
     Ok(())
+}
+
+fn entry_ids_not_in_previous(
+    mut incoming: HashMap<Uuid, HashSet<Uuid>>,
+    previous: &HashMap<Uuid, HashSet<Uuid>>,
+) -> HashMap<Uuid, HashSet<Uuid>> {
+    incoming.retain(|group, ids| {
+        if let Some(previous) = previous.get(group) {
+            ids.retain(|id| !previous.contains(id));
+        }
+        !ids.is_empty()
+    });
+    incoming
 }
 
 fn collect_entry_ids(
@@ -1616,7 +1637,7 @@ fn repair_after_allowed_failure(state: &AppState, list: Uuid) {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use records::{ColumnMap, GroupMap, ListMap};
     use revisions::{
@@ -1626,8 +1647,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        accepted_versions, changed_fields, changed_from, collect_lookups, purge_selection_matches,
-        purge_stage_allowed, read_accepted_item_at, refused_column, restore_input,
+        accepted_versions, changed_fields, changed_from, collect_lookups,
+        entry_ids_not_in_previous, purge_selection_matches, purge_stage_allowed,
+        read_accepted_item_at, refused_column, restore_input,
     };
     use crate::lists::{ResolvedField, ResolvedGroup};
 
@@ -1662,6 +1684,27 @@ mod tests {
         assert!(purge_stage_allowed(false, 2));
         assert!(!purge_stage_allowed(true, 1));
         assert!(purge_stage_allowed(true, 2));
+    }
+
+    #[test]
+    fn only_new_entry_ids_need_a_mirror_check() {
+        let lines = Uuid::new_v4();
+        let serials = Uuid::new_v4();
+        let kept = Uuid::new_v4();
+        let added = Uuid::new_v4();
+        let previous = HashMap::from([(lines, HashSet::from([kept]))]);
+        let incoming = HashMap::from([
+            (lines, HashSet::from([kept, added])),
+            (serials, HashSet::from([kept])),
+        ]);
+
+        assert_eq!(
+            entry_ids_not_in_previous(incoming, &previous),
+            HashMap::from([
+                (lines, HashSet::from([added])),
+                (serials, HashSet::from([kept])),
+            ])
+        );
     }
 
     #[test]

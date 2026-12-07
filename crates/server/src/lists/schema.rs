@@ -527,10 +527,9 @@ fn allowed_kind_edit(before: &ColumnKind, after: &ColumnKind) -> bool {
 fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
     record
         .validate()
-        .map_err(CheckpointError::InvalidSchemaChange)
-        .map_err(ListError::from)?;
+        .map_err(|reason| invalid_schema_error(record.id, reason))?;
     if validate_node_name(&record.name) != Ok(record.name.as_str()) {
-        return invalid_schema(format!("invalid column name {:?}", record.name));
+        return invalid_schema(record.id, format!("invalid column name {:?}", record.name));
     }
     match &record.kind {
         ColumnKind::Choice { choices, .. } => {
@@ -539,19 +538,28 @@ fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
                 let value = choice.value.trim();
                 value.is_empty() || value.contains('|') || !seen.insert(value)
             }) {
-                return invalid_schema(format!("invalid choices for column {}", record.id));
+                return invalid_schema(
+                    record.id,
+                    format!("invalid choices for column {}", record.id),
+                );
             }
         }
         ColumnKind::Number { decimals, min, max } => {
             if decimals.is_some_and(|decimals| decimals > 10) {
-                return invalid_schema(format!("invalid decimals for column {}", record.id));
+                return invalid_schema(
+                    record.id,
+                    format!("invalid decimals for column {}", record.id),
+                );
             }
             if min
                 .as_ref()
                 .zip(max.as_ref())
                 .is_some_and(|(min, max)| compare_decimal_text(min.as_str(), max.as_str()).is_gt())
             {
-                return invalid_schema(format!("minimum exceeds maximum for column {}", record.id));
+                return invalid_schema(
+                    record.id,
+                    format!("minimum exceeds maximum for column {}", record.id),
+                );
             }
         }
         _ => {}
@@ -560,10 +568,6 @@ fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
 }
 
 fn validate_type(record: &TypeRecord) -> Result<(), ListError> {
-    record
-        .validate()
-        .map_err(CheckpointError::InvalidSchemaChange)
-        .map_err(ListError::from)?;
     for group in &record.groups {
         validate_group_names(group)?;
     }
@@ -572,12 +576,15 @@ fn validate_type(record: &TypeRecord) -> Result<(), ListError> {
             validate_group_names(group)?;
         }
     }
+    record
+        .validate()
+        .map_err(|reason| invalid_schema_error(record.id, reason))?;
     Ok(())
 }
 
 fn validate_group_names(group: &GroupDef) -> Result<(), ListError> {
     if validate_node_name(&group.name) != Ok(group.name.as_str()) {
-        return invalid_schema(format!("invalid group name {:?}", group.name));
+        return invalid_schema(group.id, format!("invalid group name {:?}", group.name));
     }
     for child in &group.groups {
         validate_group_names(child)?;
@@ -585,8 +592,12 @@ fn validate_group_names(group: &GroupDef) -> Result<(), ListError> {
     Ok(())
 }
 
-fn invalid_schema<T>(reason: String) -> Result<T, ListError> {
-    Err(CheckpointError::InvalidSchemaChange(reason).into())
+fn invalid_schema<T>(field: Uuid, reason: String) -> Result<T, ListError> {
+    Err(invalid_schema_error(field, reason))
+}
+
+fn invalid_schema_error(field: Uuid, reason: String) -> ListError {
+    ListError::InvalidStructure { field, reason }
 }
 
 fn compare_decimal_text(left: &str, right: &str) -> std::cmp::Ordering {
