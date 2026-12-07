@@ -118,6 +118,11 @@ export function pagerRange(count, total, offset) {
   return { first: offset + 1, last: Math.min(offset + count, total) };
 }
 
+/** Whether the server has another unpinned page, independent of restored display-only rows. */
+export function hasNextPage(offset, pageSize, serverTotal) {
+  return offset + pageSize < serverTotal;
+}
+
 const sameView = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
 const fieldList = (resolved) => (resolved?.root?.fields ?? [])
@@ -345,7 +350,13 @@ export function createListViews({
       }
       total = queryTotal;
       offset = queryTotal === 0 ? 0 : requestedOffset;
-      lastResult = { ...reconciled, view: copy(view), focus };
+      lastResult = {
+        ...reconciled,
+        serverTotal: queryTotal,
+        hasNext: hasNextPage(requestedOffset, requestedView.page_size, queryTotal),
+        view: copy(view),
+        focus,
+      };
       drawBar(Math.max(localDropped, Number(result.data?.dropped) || 0));
       onResults(lastResult);
       return true;
@@ -759,6 +770,7 @@ export function createListViews({
   return {
     load,
     query,
+    update,
     page,
     sort,
     pin,

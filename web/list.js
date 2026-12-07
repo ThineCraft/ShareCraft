@@ -16,18 +16,22 @@ import {
   siteChrome,
 } from './common.js';
 import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
+import { editable, finishEdit, primarySortAria, startEdit } from './grid-model.js';
+import { drop, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
 import { conflictReloadOptions, hydrateResolved, visibleRootFields } from './list-page-model.js';
 import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
 import {
   columnCanSort,
   createListViews,
   focusControl,
+  hasNextPage,
   pagerRange,
 } from './list-views.js';
 import { createPickerSearch } from './picker-search.js';
 
 const $ = (id) => document.getElementById(id);
 const MISSING = 'This list does not exist, or you do not have access to it.';
+const cellFocusId = (itemId, columnId) => `${itemId}:${columnId}`;
 
 let me;
 let listId;
@@ -45,6 +49,10 @@ let controlNumber = 0;
 let historyBefore = null;
 let returnFocus = null;
 let conflictItem = null;
+let queryState = null;
+const expandedItems = new Map();
+const expandedRows = new Set();
+let draggedCardId = null;
 
 await boot();
 
@@ -85,6 +93,9 @@ function wirePage() {
   $('open-bin').addEventListener('click', (event) => openBin(event.currentTarget));
   $('previous-page').addEventListener('click', () => viewBar?.page(-1));
   $('next-page').addEventListener('click', () => viewBar?.page(1));
+  $('table-mode').addEventListener('click', () => setPresentation('table'));
+  $('kanban-mode').addEventListener('click', () => setPresentation('kanban'));
+  $('kanban-field').addEventListener('change', () => setPresentation('kanban', $('kanban-field').value));
   $('close-item').addEventListener('click', closeItem);
   $('item-form').addEventListener('submit', saveItem);
   $('delete-item').addEventListener('click', deleteItem);
@@ -113,24 +124,32 @@ function itemRecord(row) {
   return row?.item && typeof row.item === 'object' ? row.item : row;
 }
 
-function drawQuery({ items, pinned, total, offset, view, focus }) {
+function drawQuery({ items, pinned, total, offset, view, serverTotal = total, hasNext = hasNextPage(offset, view.page_size, serverTotal), focus }) {
+  queryState = { items, pinned, total, serverTotal, hasNext, offset, view, focus: null };
   const fields = view.columns.flatMap((entry) => {
     const field = visibleFields.find((candidate) => candidate.column.id === entry.column);
     return field ? [{ field, setting: entry }] : [];
   });
-  drawTable(items, pinned, fields, view);
-  drawPager(items.length, pinned.length, total, offset, view.page_size);
-  if (focus && panels().every((panel) => panel.hidden)) findItemButton(focus)?.focus();
+  syncPresentation(view);
+  if (view.mode === 'kanban') drawKanban(items, pinned, fields, view);
+  else drawTable(items, pinned, fields, view);
+  drawPager(items.length, pinned.length, total, offset, hasNext);
+  if (focus && panels().every((panel) => panel.hidden)) {
+    if (typeof focus === 'object') focusControl(document, focus.kind, focus.id);
+    else findItemButton(focus)?.focus();
+  }
 }
 
 function drawTable(rows, pinned, fields, view) {
+  $('table-panel').hidden = false;
+  $('kanban-panel').hidden = true;
   const pinHeading = h('th', { scope: 'col', class: 'list-pin-column' }, h('span', { class: 'visually-hidden' }, 'Pinned'));
   const headers = fields.map(({ field, setting }) => columnHeading(field, setting, view));
   if (headers.length === 0) headers.push(h('th', { scope: 'col' }, 'Item'));
   $('item-head').replaceChildren(pinHeading, ...headers);
   $('items').replaceChildren(
-    ...pinned.map((row) => itemRow(row, fields, true)),
-    ...rows.map((row) => itemRow(row, fields, false)),
+    ...pinned.flatMap((row) => itemRows(row, fields, true)),
+    ...rows.flatMap((row) => itemRows(row, fields, false)),
   );
   const empty = rows.length === 0 && pinned.length === 0;
   $('items-empty').hidden = !empty;
@@ -180,7 +199,7 @@ function columnHeading(field, setting, view) {
   const width = setting.width ? `width:${setting.width}px;min-width:${setting.width}px;max-width:${setting.width}px` : null;
   const heading = h('th', {
     scope: 'col',
-    'aria-sort': direction || 'none',
+    'aria-sort': primarySortAria(view, columnId),
     'data-column-id': columnId,
     style: width,
   }, h('span', { class: 'row' }, sort, filter, handle));
@@ -230,7 +249,7 @@ function fittedColumnWidth(columnId) {
   return Math.max(60, header ? header.scrollWidth + 32 : 0, ...cells.map((cell) => cell.scrollWidth + 24));
 }
 
-function itemRow(row, fields, pinned) {
+function itemRows(row, fields, pinned) {
   const item = itemRecord(row);
   const shown = fields.length ? fields : [{ field: null, setting: null }];
   const titleField = resolved?.root?.fields?.find((field) => (field.column.kind?.kind ?? field.column.kind) === 'text');
@@ -247,13 +266,44 @@ function itemRow(row, fields, pinned) {
   pin.addEventListener('click', async () => {
     if (await viewBar.pin(item.id)) focusControl(document, 'pin', item.id);
   });
-  return h('tr', { class: pinned ? 'list-pinned-row' : null }, h('td', { class: 'list-pin-column' }, pin), ...shown.map(({ field, setting }, index) => {
+  const actions = h('td', { class: 'list-pin-column' });
+  if (typeHasRepeatingGroups(resolved?.root)) {
+    const expand = h('button', {
+      type: 'button',
+      class: 'ghost small list-expand',
+      'aria-label': `${expandedRows.has(item.id) ? 'Collapse' : 'Expand'} ${itemTitle}`,
+      'aria-expanded': expandedRows.has(item.id) ? 'true' : 'false',
+      'data-focus-kind': 'expand',
+      'data-focus-id': item.id,
+    }, expandedRows.has(item.id) ? 'Collapse' : 'Expand');
+    expand.addEventListener('click', () => toggleExpanded(row, expand));
+    actions.append(expand);
+  }
+  actions.append(pin);
+  const ordinary = h('tr', { class: pinned ? 'list-pinned-row' : null, 'data-row-id': item.id }, actions, ...shown.map(({ field, setting }, index) => {
     const text = field ? formatValue(field.column, item.values?.[field.column.id], regionalSettings().language, regionalSettings().timeZone) : 'Open item';
     const attributes = field ? {
       'data-column-id': field.column.id,
+      'data-focus-kind': 'cell',
+      'data-focus-id': cellFocusId(item.id, field.column.id),
+      tabindex: listInfo.can.edit && editable(field) ? '0' : null,
       style: setting.width ? `width:${setting.width}px;min-width:${setting.width}px;max-width:${setting.width}px` : null,
     } : {};
-    if (index !== 0) return h('td', attributes, text);
+    const cell = h('td', attributes);
+    if (field && listInfo.can.edit && editable(field)) {
+      cell.addEventListener('keydown', (event) => {
+        if ((event.key !== 'Enter' && event.key !== 'F2') || event.target !== cell) return;
+        event.preventDefault();
+        beginGridEdit(cell, row, field);
+      });
+      cell.addEventListener('dblclick', (event) => {
+        if (event.target === cell) beginGridEdit(cell, row, field);
+      });
+    }
+    if (index !== 0) {
+      cell.append(text);
+      return cell;
+    }
     const button = h('button', {
       type: 'button',
       class: 'list-item-open',
@@ -261,20 +311,348 @@ function itemRow(row, fields, pinned) {
       'aria-label': `Open ${text || 'item'}`,
     }, text || 'Untitled item');
     button.addEventListener('click', () => openItem(item.id, button));
-    return h('td', attributes, button);
+    cell.append(button);
+    return cell;
   }));
+  const expanded = expandedRows.has(item.id) && expandedItems.has(item.id)
+    ? expandedItemRow(expandedItems.get(item.id), shown.length + 1)
+    : null;
+  return expanded ? [ordinary, expanded] : [ordinary];
+}
+
+function rowVersion(row) {
+  return row?.version ?? itemRecord(row)?.version ?? null;
+}
+
+async function ensureCurrentRow(row) {
+  if (rowVersion(row)) return row;
+  const item = itemRecord(row);
+  const result = await api('GET', `/lists/${seg(listId)}/items/${seg(item.id)}`);
+  if (!result.ok) {
+    showMessage($('error'), messageFor(result.error));
+    return null;
+  }
+  replaceQueryRow(result.data);
+  return { item: result.data.item, version: result.data.version };
+}
+
+function replaceQueryRow(answer) {
+  if (!queryState || !answer?.item) return;
+  queryState.items = replaceItem(queryState.items, answer);
+  queryState.pinned = replaceItem(queryState.pinned, answer);
+  if (expandedItems.has(answer.item.id)) expandedItems.set(answer.item.id, answer.item);
+}
+
+function redrawQuery(focus = null) {
+  if (!queryState) return;
+  drawQuery({ ...queryState, focus });
+}
+
+function gridInput(edit) {
+  const kind = edit.field.column.kind;
+  if (kind.kind === 'choice') {
+    const select = h('select', { 'aria-label': `Edit ${edit.field.column.name}` },
+      h('option', { value: '' }, 'No value'),
+      ...(kind.choices ?? []).map((choice) => h('option', { value: choice.value }, choice.value)));
+    select.value = edit.text;
+    return select;
+  }
+  if (kind.kind === 'yes_no') {
+    const select = h('select', { 'aria-label': `Edit ${edit.field.column.name}` },
+      h('option', { value: '' }, 'No value'),
+      h('option', { value: 'true' }, 'Yes'),
+      h('option', { value: 'false' }, 'No'));
+    select.value = edit.text;
+    return select;
+  }
+  const type = kind.kind === 'date' && !kind.time ? 'date' : 'text';
+  return h('input', {
+    type,
+    inputmode: kind.kind === 'number' || kind.kind === 'currency' ? 'decimal' : null,
+    value: edit.text,
+    'aria-label': `Edit ${edit.field.column.name}`,
+  });
+}
+
+async function beginGridEdit(cell, row, field) {
+  if (cell.dataset.editing === 'true') return;
+  const current = await ensureCurrentRow(row);
+  if (!current) return;
+  const edit = startEdit(current, field);
+  const input = gridInput(edit);
+  const error = h('p', { class: 'field-error', role: 'alert', hidden: true });
+  cell.dataset.editing = 'true';
+  cell.replaceChildren(input, error);
+  input.focus();
+  input.select?.();
+
+  input.addEventListener('keydown', async (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      redrawQuery({ kind: 'cell', id: cellFocusId(edit.itemId, edit.columnId) });
+      return;
+    }
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    const finished = finishEdit(edit, input.value);
+    if (!finished.ok) {
+      error.textContent = finished.reason;
+      error.hidden = false;
+      return;
+    }
+    input.disabled = true;
+    const result = await api('PATCH', `/lists/${seg(listId)}/items/${seg(edit.itemId)}`, finished.patch);
+    input.disabled = false;
+    if (!result.ok) {
+      if (result.status === 409 && result.error === 'item_changed' && result.data?.item) {
+        replaceQueryRow(result.data);
+        redrawQuery({ kind: 'cell', id: cellFocusId(edit.itemId, edit.columnId) });
+        showMessage($('status'), `${savedByName(result.data) || 'Someone'} saved this item meanwhile. Their value is shown.`);
+        return;
+      }
+      if (result.error === 'invalid_value' && result.data?.column === edit.columnId) {
+        error.textContent = result.data.reason || 'Check this value.';
+        error.hidden = false;
+        input.focus();
+        return;
+      }
+      showMessage($('error'), messageFor(result.error));
+      input.focus();
+      return;
+    }
+    replaceQueryRow(result.data);
+    redrawQuery({ kind: 'cell', id: cellFocusId(edit.itemId, edit.columnId) });
+    showMessage($('status'), 'The field was saved.');
+  });
+}
+
+function typeHasRepeatingGroups(group) {
+  return (group?.groups ?? []).some((child) => child.repeating || typeHasRepeatingGroups(child));
+}
+
+async function toggleExpanded(row, button) {
+  const item = itemRecord(row);
+  if (expandedRows.has(item.id)) {
+    expandedRows.delete(item.id);
+    redrawQuery({ kind: 'expand', id: item.id });
+    return;
+  }
+  button.disabled = true;
+  if (!expandedItems.has(item.id)) {
+    const result = await api('GET', `/lists/${seg(listId)}/items/${seg(item.id)}`);
+    button.disabled = false;
+    if (!result.ok) return showMessage($('error'), messageFor(result.error));
+    expandedItems.set(item.id, result.data.item);
+    replaceQueryRow(result.data);
+  }
+  expandedRows.add(item.id);
+  redrawQuery({ kind: 'expand', id: item.id });
+}
+
+function expandedItemRow(item, columnCount) {
+  const contents = (resolved?.root?.groups ?? []).map((group) => readOnlyGroup(group, item.groups ?? {}));
+  return h('tr', { class: 'list-expanded-row' },
+    h('td', { colspan: columnCount }, h('div', { class: 'list-expanded-content' }, ...contents)));
+}
+
+function readOnlyGroup(group, storedGroups) {
+  const entries = Array.isArray(storedGroups?.[group.id]) ? storedGroups[group.id] : [];
+  const visible = (group.fields ?? []).filter((field) => field.column && !field.uses?.hidden);
+  const hasNested = (group.groups ?? []).length > 0;
+  const headings = visible.map((field) => h('th', { scope: 'col' }, field.column.name));
+  if (hasNested) headings.push(h('th', { scope: 'col' }, 'Groups'));
+  const rows = entries.map((entry) => {
+    const cells = visible.map((field) => h('td', {}, formatValue(
+      field.column,
+      entry.values?.[field.column.id],
+      regionalSettings().language,
+      regionalSettings().timeZone,
+    )));
+    if (hasNested) {
+      cells.push(h('td', { class: 'list-nested-groups' },
+        ...group.groups.map((nested) => readOnlyGroup(nested, entry.groups ?? {}))));
+    }
+    if (cells.length === 0) cells.push(h('td', { class: 'meta' }, 'Entry'));
+    return h('tr', {}, ...cells);
+  });
+  if (rows.length === 0) {
+    rows.push(h('tr', {}, h('td', { colspan: Math.max(1, headings.length), class: 'meta' }, `No ${group.name.toLowerCase()}.`)));
+  }
+  return h('section', { class: 'list-expanded-group' },
+    h('h3', {}, group.name),
+    h('div', { class: 'scroll' }, h('table', { class: 'banded list-nested-table' },
+      h('thead', {}, h('tr', {}, ...(headings.length ? headings : [h('th', { scope: 'col' }, group.name)]))),
+      h('tbody', {}, ...rows))));
 }
 
 function findItemButton(id) {
   return [...$('items').querySelectorAll('[data-item-id]')].find((button) => button.dataset.itemId === id);
 }
 
-function drawPager(count, pinned, total, offset, pageSize) {
+function syncPresentation(view) {
+  const available = kanbanColumns(resolved);
+  const selected = available.find((field) => field.column.id === view.kanban?.column) ?? null;
+  $('table-mode').setAttribute('aria-pressed', view.mode === 'table' ? 'true' : 'false');
+  $('kanban-mode').setAttribute('aria-pressed', view.mode === 'kanban' ? 'true' : 'false');
+  $('kanban-field-label').hidden = view.mode !== 'kanban';
+  $('kanban-field').replaceChildren(
+    h('option', { value: '' }, 'Choose a field'),
+    ...available.map((field) => h('option', { value: field.column.id }, field.column.name)),
+  );
+  $('kanban-field').value = selected?.column.id ?? '';
+}
+
+async function setPresentation(mode, columnId = null) {
+  if (!viewBar) return;
+  const current = viewBar.view();
+  const available = kanbanColumns(resolved);
+  const chosen = available.find((field) => field.column.id === columnId)
+    ?? available.find((field) => field.column.id === current.kanban?.column)
+    ?? available[0]
+    ?? null;
+  const next = {
+    ...current,
+    mode,
+    kanban: chosen ? {
+      column: chosen.column.id,
+      order: current.kanban?.column === chosen.column.id ? current.kanban.order ?? [] : [],
+    } : null,
+  };
+  await viewBar.update(next, { reload: false });
+  if (queryState) {
+    queryState.view = next;
+    redrawQuery({ kind: 'mode', id: mode });
+  }
+  (mode === 'kanban' ? $('kanban-mode') : $('table-mode')).focus();
+}
+
+function drawKanban(rows, pinned, fields, view) {
+  $('table-panel').hidden = true;
+  $('kanban-panel').hidden = false;
+  const field = kanbanColumns(resolved).find((candidate) => candidate.column.id === view.kanban?.column) ?? null;
+  $('kanban-empty').hidden = Boolean(field);
+  if (!field) {
+    $('kanban-board').replaceChildren();
+    return;
+  }
+  const unique = new Map();
+  for (const row of [...pinned, ...rows]) unique.set(itemRecord(row)?.id, row);
+  const boardLanes = lanes(view, field, [...unique.values()]);
+  $('kanban-board').replaceChildren(...boardLanes.map((lane) => kanbanLane(lane, boardLanes, field, fields)));
+}
+
+function kanbanLane(lane, boardLanes, field, fields) {
+  const section = h('section', {
+    class: 'list-kanban-lane',
+    'data-lane-value': lane.value ?? '',
+  });
+  if (lane.colour) section.style.setProperty('--lane-colour', lane.colour);
+  const count = h('span', { class: 'mark' }, String(lane.items.length));
+  const body = h('div', { class: 'list-kanban-cards' });
+  let shown = 50;
+  const draw = () => {
+    const cards = lane.items.slice(0, shown).map((row) => kanbanCard(row, boardLanes, field, fields));
+    const more = lane.items.length > shown
+      ? h('button', { type: 'button', class: 'plain' }, `Show more (${lane.items.length - shown})`)
+      : null;
+    more?.addEventListener('click', () => {
+      shown += 50;
+      draw();
+    });
+    body.replaceChildren(...cards, ...(more ? [more] : []));
+  };
+  section.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    section.classList.add('drag-over');
+  });
+  section.addEventListener('dragleave', () => section.classList.remove('drag-over'));
+  section.addEventListener('drop', (event) => {
+    event.preventDefault();
+    section.classList.remove('drag-over');
+    const id = event.dataTransfer?.getData('text/plain') || draggedCardId;
+    const row = findQueryRow(id);
+    if (row) moveCard(row, field, lane.value);
+  });
+  draw();
+  section.append(h('h3', {}, h('span', {}, lane.label), count), body);
+  return section;
+}
+
+function kanbanCard(row, boardLanes, field, fields) {
+  const item = itemRecord(row);
+  const titleField = resolved?.root?.fields?.find((candidate) => (candidate.column?.kind?.kind ?? candidate.column?.kind) === 'text');
+  const rawTitle = titleField ? item.values?.[titleField.column.id] : null;
+  const title = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle : 'Untitled item';
+  const details = fields
+    .filter(({ field: visible }) => visible.column.id !== titleField?.column.id)
+    .slice(0, 3);
+  const article = h('article', {
+    class: 'card list-kanban-card',
+    draggable: 'true',
+    tabindex: '-1',
+    'data-focus-kind': 'card',
+    'data-focus-id': item.id,
+  });
+  article.addEventListener('dragstart', (event) => {
+    draggedCardId = item.id;
+    event.dataTransfer?.setData('text/plain', item.id);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+  });
+  article.addEventListener('dragend', () => { draggedCardId = null; });
+  const open = h('button', { type: 'button', class: 'plain list-kanban-open', 'data-item-id': item.id }, title);
+  open.addEventListener('click', () => openItem(item.id, open));
+  const values = details.map(({ field: visible }) => h('p', { class: 'meta' },
+    h('strong', {}, `${visible.column.name}: `),
+    formatValue(visible.column, item.values?.[visible.column.id], regionalSettings().language, regionalSettings().timeZone) || 'â€”'));
+  const move = h('details', { class: 'list-card-move' }, h('summary', {}, 'Move to'),
+    h('div', { class: 'toolbar' }, ...boardLanes
+      .filter((lane) => lane.value !== (item.values?.[field.column.id] ?? null))
+      .map((lane) => {
+        const button = h('button', { type: 'button', class: 'ghost small' }, lane.label);
+        button.addEventListener('click', () => moveCard(row, field, lane.value));
+        return button;
+      })));
+  article.append(open, ...values, move);
+  return article;
+}
+
+function findQueryRow(id) {
+  return [...(queryState?.pinned ?? []), ...(queryState?.items ?? [])]
+    .find((row) => itemRecord(row)?.id === id) ?? null;
+}
+
+async function moveCard(row, field, laneValue) {
+  const current = await ensureCurrentRow(row);
+  if (!current) return;
+  const item = itemRecord(current);
+  const patch = drop(current, field, laneValue);
+  if (!patch) {
+    focusControl(document, 'card', item.id);
+    return;
+  }
+  const result = await api('PATCH', `/lists/${seg(listId)}/items/${seg(item.id)}`, patch);
+  if (!result.ok) {
+    if (result.status === 409 && result.error === 'item_changed' && result.data?.item) {
+      replaceQueryRow(result.data);
+      redrawQuery({ kind: 'card', id: item.id });
+      showMessage($('status'), `${savedByName(result.data) || 'Someone'} saved this item meanwhile. The card was returned to its current lane.`);
+      return;
+    }
+    showMessage($('error'), messageFor(result.error));
+    focusControl(document, 'card', item.id);
+    return;
+  }
+  replaceQueryRow(result.data);
+  redrawQuery({ kind: 'card', id: item.id });
+  showMessage($('status'), 'The card was moved.');
+}
+
+function drawPager(count, pinned, total, offset, hasNext) {
   const { first, last } = pagerRange(count, total, offset);
   const pinText = pinned ? ` · ${pinned} pinned` : '';
   $('page-status').textContent = `${first}–${last} of ${total}${pinText}`;
   $('previous-page').disabled = offset === 0;
-  $('next-page').disabled = offset + pageSize >= total;
+  $('next-page').disabled = !hasNext;
 }
 
 function panels() {

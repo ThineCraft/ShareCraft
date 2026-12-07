@@ -6,6 +6,7 @@ import {
   columnCanSort,
   createLatestRequest,
   focusControl,
+  hasNextPage,
   initialViewId,
   normaliseViewsAnswer,
   pagerRange,
@@ -66,6 +67,12 @@ test('queryBody compares against the loaded saved view', () => {
     limit: 50,
     tz: 'UTC',
   });
+});
+
+test('Next is judged on the server total rather than restored pin rows', () => {
+  assert.equal(hasNextPage(0, 50, 50), false);
+  assert.equal(hasNextPage(0, 50, 51), true);
+  assert.equal(hasNextPage(50, 50, 101), true);
 });
 
 test('queryBody sends changed filters', () => {

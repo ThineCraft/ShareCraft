@@ -41,6 +41,14 @@
     <ul id="save-view-menu" class="menu"></ul>
    </span>
    <button type="button" id="reset-view" class="plain" hidden>Reset to shared view</button>
+   <span class="list-mode" role="group" aria-label="View mode">
+    <button type="button" id="table-mode" class="plain" aria-pressed="true">Table</button>
+    <button type="button" id="kanban-mode" class="plain" aria-pressed="false">Kanban</button>
+   </span>
+   <label id="kanban-field-label" class="field list-kanban-picker" hidden>
+    <span>Lane field</span>
+    <select id="kanban-field"></select>
+   </label>
   </div>
   <div id="view-filters" class="toolbar" aria-label="Active filters"></div>
   <p id="view-dropped" class="note" role="status" hidden></p>
@@ -61,6 +69,12 @@
     <span id="page-status" class="meta" aria-live="polite"></span>
     <button type="button" id="next-page" class="plain">Next</button>
    </nav>
+  </main>
+
+  <main id="kanban-panel" class="list-kanban-panel" aria-labelledby="kanban-heading" hidden>
+   <h2 id="kanban-heading" class="visually-hidden">Kanban board</h2>
+   <div id="kanban-board" class="list-kanban-board"></div>
+   <p id="kanban-empty" class="meta" hidden>No single-choice field is available for Kanban lanes.</p>
   </main>
 
   <aside id="item-panel" class="list-side-panel" aria-labelledby="item-panel-title" hidden>
