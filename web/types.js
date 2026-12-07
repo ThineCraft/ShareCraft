@@ -18,6 +18,7 @@ import {
 } from './common.js';
 import { dateTimeInput, dateTimeValue } from './list-values.js';
 import { setupMenu } from './menu.js';
+import { createPickerSearch } from './picker-search.js';
 import { addLocationLabel, currencyCodeProblem, movedFocusAction, typeSavedMessage } from './types-ui.js';
 import {
   addField,
@@ -874,8 +875,7 @@ function defaultSearchControl(columnId, kind, value) {
     const answer = await api('GET', `/lists/${seg(source.id)}/lookup/${seg(columnId)}?q=${seg(query)}`);
     return answer.ok ? answer.data.items.map((entry) => ({ ...entry, list: kind.list })) : [];
   }
-  async function drawOptions() {
-    const options = await find(input.value.trim());
+  function drawOptions(options) {
     const chosen = new Set(selected.map((entry) => entry.id));
     const available = options.filter((entry) => !chosen.has(entry.id));
     listbox.replaceChildren(...available.map((entry) => {
@@ -894,8 +894,13 @@ function defaultSearchControl(columnId, kind, value) {
     listbox.hidden = false;
     input.setAttribute('aria-expanded', 'true');
   }
-  input.addEventListener('input', drawOptions);
-  input.addEventListener('focus', drawOptions);
+  const search = createPickerSearch({ find, draw: drawOptions });
+  input.addEventListener('input', () => {
+    search.debounce(input.value.trim());
+  });
+  input.addEventListener('focus', () => {
+    search.now(input.value.trim());
+  });
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       listbox.hidden = true;

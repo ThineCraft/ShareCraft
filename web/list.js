@@ -18,6 +18,7 @@ import {
 import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { conflictReloadOptions, hydrateResolved, visibleRootFields } from './list-page-model.js';
 import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
+import { createPickerSearch } from './picker-search.js';
 
 const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = 50;
@@ -459,8 +460,7 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
     }));
     if (focusAt !== null && selected.length) picked.querySelectorAll('button')[focusAt]?.focus();
   }
-  async function drawOptions() {
-    const options = await find(input.value.trim());
+  function drawOptions(options) {
     const chosenIds = new Set(selected.map((entry) => entry.id));
     const available = options.filter((entry) => !chosenIds.has(entry.id));
     listbox.replaceChildren(...available.map((entry) => {
@@ -479,14 +479,17 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
     listbox.hidden = false;
     input.setAttribute('aria-expanded', 'true');
   }
+  const search = createPickerSearch({ find, draw: drawOptions });
   function hideOptions() {
     listbox.hidden = true;
     input.setAttribute('aria-expanded', 'false');
   }
   input.addEventListener('input', () => {
-    drawOptions();
+    search.debounce(input.value.trim());
   });
-  input.addEventListener('focus', drawOptions);
+  input.addEventListener('focus', () => {
+    search.now(input.value.trim());
+  });
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') hideOptions();
     if (event.key === 'ArrowDown') {
