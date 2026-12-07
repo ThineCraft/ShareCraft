@@ -1,4 +1,4 @@
-// One list: a newest-first page of items, with the item form, History and the list's own bin.
+// One list: saved views over its items, with the item form, History and the list's own bin.
 
 import {
   api,
@@ -18,10 +18,10 @@ import {
 import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { conflictReloadOptions, hydrateResolved, visibleRootFields } from './list-page-model.js';
 import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
+import { columnCanSort, createListViews } from './list-views.js';
 import { createPickerSearch } from './picker-search.js';
 
 const $ = (id) => document.getElementById(id);
-const PAGE_SIZE = 50;
 const MISSING = 'This list does not exist, or you do not have access to it.';
 
 let me;
@@ -30,8 +30,7 @@ let listInfo;
 let resolved;
 let columns = new Map();
 let visibleFields = [];
-let pageOffset = 0;
-let pageTotal = 0;
+let viewBar;
 let editorModel = null;
 let editorItemId = null;
 let editorVersion = null;
@@ -62,17 +61,25 @@ async function boot() {
   resolved = hydrateResolved(listInfo.resolved, columns);
   visibleFields = visibleRootFields(resolved);
   $('title').textContent = listInfo.name;
-  $('type-name').textContent = `${listInfo.type.name} · newest first`;
+  $('type-name').textContent = listInfo.type.name;
   document.title = `${listInfo.name} — ShareCraft`;
   $('new-item').hidden = !listInfo.can.add;
-  await loadItems();
+  viewBar = createListViews({
+    listId,
+    resolved,
+    locale: regionalSettings().language,
+    timeZone: regionalSettings().timeZone,
+    onResults: drawQuery,
+    fitWidth: fittedColumnWidth,
+  });
+  await viewBar.load();
 }
 
 function wirePage() {
   $('new-item').addEventListener('click', (event) => openNewItem(event.currentTarget));
   $('open-bin').addEventListener('click', (event) => openBin(event.currentTarget));
-  $('previous-page').addEventListener('click', () => changePage(-1));
-  $('next-page').addEventListener('click', () => changePage(1));
+  $('previous-page').addEventListener('click', () => viewBar?.page(-1));
+  $('next-page').addEventListener('click', () => viewBar?.page(1));
   $('close-item').addEventListener('click', closeItem);
   $('item-form').addEventListener('submit', saveItem);
   $('delete-item').addEventListener('click', deleteItem);
@@ -94,40 +101,135 @@ function fail(text) {
 }
 
 async function loadItems({ focus = null } = {}) {
-  showMessage($('error'), '');
-  const result = await api('GET', `/lists/${seg(listId)}/items?offset=${pageOffset}&limit=${PAGE_SIZE}`);
-  if (!result.ok) return showMessage($('error'), messageFor(result.error));
-  const items = Array.isArray(result.data?.items) ? result.data.items : [];
-  pageTotal = Number(result.data?.total) || 0;
-  if (items.length === 0 && pageTotal > 0 && pageOffset >= pageTotal) {
-    pageOffset = Math.floor((pageTotal - 1) / PAGE_SIZE) * PAGE_SIZE;
-    return loadItems({ focus });
-  }
-  if (pageTotal === 0) pageOffset = 0;
-  drawTable(items);
-  drawPager(items.length);
-  if (focus && panels().every((panel) => panel.hidden)) findItemButton(focus)?.focus();
+  return viewBar?.query({ focus });
 }
 
 function itemRecord(row) {
   return row?.item && typeof row.item === 'object' ? row.item : row;
 }
 
-function drawTable(rows) {
-  const headers = visibleFields.map((field) => h('th', { scope: 'col' }, field.column.name));
-  if (headers.length === 0) headers.push(h('th', { scope: 'col' }, 'Item'));
-  $('item-head').replaceChildren(...headers);
-  $('items').replaceChildren(...rows.map(itemRow));
-  $('items-empty').hidden = pageTotal !== 0;
-  document.querySelector('.list-table').hidden = pageTotal === 0;
+function drawQuery({ items, pinned, total, offset, view, focus }) {
+  const fields = view.columns.flatMap((entry) => {
+    const field = visibleFields.find((candidate) => candidate.column.id === entry.column);
+    return field ? [{ field, setting: entry }] : [];
+  });
+  drawTable(items, pinned, fields, view);
+  drawPager(items.length, pinned.length, total, offset, view.page_size);
+  if (focus && panels().every((panel) => panel.hidden)) findItemButton(focus)?.focus();
 }
 
-function itemRow(row) {
+function drawTable(rows, pinned, fields, view) {
+  const pinHeading = h('th', { scope: 'col', class: 'list-pin-column' }, h('span', { class: 'visually-hidden' }, 'Pinned'));
+  const headers = fields.map(({ field, setting }) => columnHeading(field, setting, view));
+  if (headers.length === 0) headers.push(h('th', { scope: 'col' }, 'Item'));
+  $('item-head').replaceChildren(pinHeading, ...headers);
+  $('items').replaceChildren(
+    ...pinned.map((row) => itemRow(row, fields, true)),
+    ...rows.map((row) => itemRow(row, fields, false)),
+  );
+  const empty = rows.length === 0 && pinned.length === 0;
+  $('items-empty').hidden = !empty;
+  document.querySelector('.list-table').hidden = empty;
+}
+
+function columnHeading(field, setting, view) {
+  const columnId = field.column.id;
+  const sortable = columnCanSort(field.column);
+  const key = view.sort.findIndex((entry) => entry.column === columnId);
+  const direction = key === -1 ? '' : view.sort[key].descending ? 'descending' : 'ascending';
+  const priority = key === -1 ? '' : `, priority ${key + 1}`;
+  const sort = h('button', {
+    type: 'button',
+    class: 'plain list-sort',
+    'data-fit-column': columnId,
+    disabled: !sortable,
+    'aria-label': sortable
+      ? `Sort by ${field.column.name}${direction ? `, ${direction}${priority}` : ''}`
+      : `${field.column.name} cannot be sorted because it has multiple values`,
+  }, field.column.name, direction ? ` ${view.sort[key].descending ? '↓' : '↑'} ${key + 1}` : '');
+  sort.addEventListener('click', (event) => viewBar.sort(columnId, event.shiftKey));
+  sort.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || !event.shiftKey) return;
+    event.preventDefault();
+    viewBar.sort(columnId, true);
+  });
+  const filter = h('button', {
+    type: 'button',
+    class: 'ghost small',
+    'aria-label': `Filter ${field.column.name}`,
+    'aria-pressed': view.filters.some((entry) => entry.column === columnId) ? 'true' : 'false',
+  }, 'Filter');
+  filter.addEventListener('click', (event) => viewBar.openFilter(columnId, event.currentTarget));
+  const handle = h('button', {
+    type: 'button',
+    class: 'ghost small list-column-handle',
+    'aria-label': `Resize ${field.column.name} column. Double-click to fit.`,
+  }, 'Resize');
+  const width = setting.width ? `width:${setting.width}px;min-width:${setting.width}px;max-width:${setting.width}px` : null;
+  const heading = h('th', { scope: 'col', 'data-column-id': columnId, style: width }, h('span', { class: 'row' }, sort, filter, handle));
+  wireResize(handle, heading, columnId);
+  return heading;
+}
+
+function wireResize(handle, heading, columnId) {
+  handle.addEventListener('dblclick', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    applyColumnWidth(columnId, viewBar.fit(columnId));
+  });
+  handle.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const start = event.clientX;
+    const width = heading.getBoundingClientRect().width;
+    handle.setPointerCapture?.(event.pointerId);
+    const move = (moved) => applyColumnWidth(columnId, viewBar.resize(columnId, width + moved.clientX - start));
+    const stop = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', stop);
+      handle.removeEventListener('pointercancel', stop);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', stop);
+    handle.addEventListener('pointercancel', stop);
+  });
+}
+
+function applyColumnWidth(columnId, width) {
+  if (!width) return;
+  for (const cell of document.querySelectorAll('[data-column-id]')) {
+    if (cell.dataset.columnId !== columnId) continue;
+    cell.style.width = `${width}px`;
+    cell.style.minWidth = `${width}px`;
+    cell.style.maxWidth = `${width}px`;
+  }
+}
+
+function fittedColumnWidth(columnId) {
+  const cells = [...document.querySelectorAll('td[data-column-id]')]
+    .filter((cell) => cell.dataset.columnId === columnId);
+  const header = [...document.querySelectorAll('[data-fit-column]')]
+    .find((button) => button.dataset.fitColumn === columnId);
+  return Math.max(60, header ? header.scrollWidth + 32 : 0, ...cells.map((cell) => cell.scrollWidth + 24));
+}
+
+function itemRow(row, fields, pinned) {
   const item = itemRecord(row);
-  const fields = visibleFields.length ? visibleFields : [null];
-  return h('tr', {}, ...fields.map((field, index) => {
+  const shown = fields.length ? fields : [{ field: null, setting: null }];
+  const pin = h('button', {
+    type: 'button',
+    class: 'ghost small',
+    'aria-label': `${pinned ? 'Unpin' : 'Pin'} item`,
+    'aria-pressed': pinned ? 'true' : 'false',
+  }, pinned ? 'Unpin' : 'Pin');
+  pin.addEventListener('click', () => viewBar.pin(item.id));
+  return h('tr', { class: pinned ? 'list-pinned-row' : null }, h('td', { class: 'list-pin-column' }, pin), ...shown.map(({ field, setting }, index) => {
     const text = field ? formatValue(field.column, item.values?.[field.column.id], regionalSettings().language, regionalSettings().timeZone) : 'Open item';
-    if (index !== 0) return h('td', {}, text);
+    const attributes = field ? {
+      'data-column-id': field.column.id,
+      style: setting.width ? `width:${setting.width}px;min-width:${setting.width}px;max-width:${setting.width}px` : null,
+    } : {};
+    if (index !== 0) return h('td', attributes, text);
     const button = h('button', {
       type: 'button',
       class: 'list-item-open',
@@ -135,7 +237,7 @@ function itemRow(row) {
       'aria-label': `Open ${text || 'item'}`,
     }, text || 'Untitled item');
     button.addEventListener('click', () => openItem(item.id, button));
-    return h('td', {}, button);
+    return h('td', attributes, button);
   }));
 }
 
@@ -143,20 +245,13 @@ function findItemButton(id) {
   return [...$('items').querySelectorAll('[data-item-id]')].find((button) => button.dataset.itemId === id);
 }
 
-function drawPager(count) {
-  const first = pageTotal === 0 ? 0 : pageOffset + 1;
-  const last = Math.min(pageOffset + count, pageTotal);
-  $('page-status').textContent = `${first}–${last} of ${pageTotal}`;
-  $('previous-page').disabled = pageOffset === 0;
-  $('next-page').disabled = pageOffset + count >= pageTotal;
-}
-
-async function changePage(direction) {
-  const next = Math.max(0, pageOffset + direction * PAGE_SIZE);
-  if (next === pageOffset || next >= Math.max(pageTotal, 1)) return;
-  pageOffset = next;
-  await loadItems();
-  $('items').querySelector('button')?.focus();
+function drawPager(count, pinned, total, offset, pageSize) {
+  const first = total === 0 ? 0 : offset + 1;
+  const last = Math.min(offset + count, total);
+  const pinText = pinned ? ` · ${pinned} pinned` : '';
+  $('page-status').textContent = `${first}–${last} of ${total}${pinText}`;
+  $('previous-page').disabled = offset === 0;
+  $('next-page').disabled = offset + pageSize >= total;
 }
 
 function panels() {
@@ -481,6 +576,7 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
   }
   const search = createPickerSearch({ find, draw: drawOptions });
   function hideOptions() {
+    search.cancel();
     listbox.hidden = true;
     input.setAttribute('aria-expanded', 'false');
   }

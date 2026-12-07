@@ -51,3 +51,19 @@ test('typing waits 200 ms and only searches the latest text', async () => {
   assert.deepEqual(calls, ['alice']);
   assert.deepEqual(drawn, [['alice']]);
 });
+
+test('an answer arriving after cancel is not drawn', async () => {
+  let resolve;
+  const drawn = [];
+  const search = createPickerSearch({
+    find: () => new Promise((done) => { resolve = done; }),
+    draw: (matches) => drawn.push(matches),
+  });
+
+  const pending = search.now('alice');
+  search.cancel();
+  resolve([{ id: 'alice', name: 'Alice' }]);
+  await pending;
+
+  assert.deepEqual(drawn, []);
+});

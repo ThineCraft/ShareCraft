@@ -903,6 +903,7 @@ function defaultSearchControl(columnId, kind, value) {
   });
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
+      search.cancel();
       listbox.hidden = true;
       input.setAttribute('aria-expanded', 'false');
     } else if (event.key === 'ArrowDown') {

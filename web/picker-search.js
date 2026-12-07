@@ -36,5 +36,10 @@ export function createPickerSearch({
     }, delay);
   }
 
-  return { now, debounce };
+  function cancel() {
+    latestRequest += 1;
+    cancelTimer();
+  }
+
+  return { now, debounce, cancel };
 }

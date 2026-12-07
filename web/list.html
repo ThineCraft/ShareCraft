@@ -28,6 +28,24 @@
  </div>
  <p id="error" role="alert" class="msg"></p>
 
+ <section class="list-view-bar" aria-label="List view">
+  <div class="toolbar">
+   <span class="menu-wrap">
+    <button type="button" id="view-picker" class="plain">All items</button>
+    <ul id="view-menu" class="menu"></ul>
+   </span>
+   <span id="view-changed" class="mark" hidden>Changed</span>
+   <button type="button" id="columns-button" class="plain">Columns</button>
+   <span class="menu-wrap">
+    <button type="button" id="save-view" class="plain">Save view</button>
+    <ul id="save-view-menu" class="menu"></ul>
+   </span>
+   <button type="button" id="reset-view" class="plain" hidden>Reset to shared view</button>
+  </div>
+  <div id="view-filters" class="toolbar" aria-label="Active filters"></div>
+  <p id="view-dropped" class="note" role="status" hidden></p>
+ </section>
+
  <div class="list-workspace">
   <main id="table-panel" class="list-table-panel" aria-labelledby="items-heading">
    <h2 id="items-heading" class="visually-hidden">Items</h2>
