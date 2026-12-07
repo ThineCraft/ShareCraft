@@ -7,12 +7,13 @@ use collab_core::ids::NodeId;
 use records::{AccessError, NewEvent, NodeKind, Perms, User, validate_node_name};
 use revisions::{
     Author, CheckpointError, ColumnKind, ColumnRecord, FieldUse, GroupDef, Level, RevisionId,
-    SchemaChange, Stamp, TypeChange, TypeRecord,
+    SchemaChange, SchemaDefinitionKind, Stamp, TypeChange, TypeRecord,
 };
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{ListError, ResolvedType, resolve};
+use super::structure::resolve_for_serving;
+use super::{ListError, ResolvedType, StructureError, resolve};
 use crate::AppState;
 use crate::tree::{self, author_of, now_text};
 
@@ -421,6 +422,8 @@ pub async fn change_type(
 pub struct SchemaSnapshot {
     columns: HashMap<Uuid, ColumnRecord>,
     types: HashMap<Uuid, TypeRecord>,
+    broken_columns: HashSet<Uuid>,
+    broken_types: HashSet<Uuid>,
 }
 
 impl SchemaSnapshot {
@@ -429,8 +432,13 @@ impl SchemaSnapshot {
     /// # Errors
     /// Returns the Git read failure.
     pub async fn read(state: &AppState) -> Result<Self, ListError> {
-        let (columns, types) = read_schema(state).await?;
-        Ok(Self { columns, types })
+        let (columns, types, broken_columns, broken_types) = read_schema_for_serving(state).await?;
+        Ok(Self {
+            columns,
+            types,
+            broken_columns,
+            broken_types,
+        })
     }
 
     /// Resolves one content type from this snapshot.
@@ -438,7 +446,14 @@ impl SchemaSnapshot {
     /// # Errors
     /// Returns the structure failure.
     pub fn resolve(&self, type_id: Uuid) -> Result<ResolvedType, ListError> {
-        resolve(type_id, &self.types, &self.columns).map_err(ListError::from)
+        resolve_for_serving(
+            type_id,
+            &self.types,
+            &self.columns,
+            &self.broken_types,
+            &self.broken_columns,
+        )
+        .map_err(serving_structure_error)
     }
 }
 
@@ -447,8 +462,16 @@ impl SchemaSnapshot {
 /// # Errors
 /// Returns a structure or Git failure.
 pub async fn resolved(state: &AppState, type_id: Uuid) -> Result<ResolvedType, ListError> {
-    let (columns, types) = read_schema(state).await?;
-    resolve(type_id, &types, &columns).map_err(ListError::from)
+    let (columns, types, broken_columns, broken_types) = read_schema_for_serving(state).await?;
+    resolve_for_serving(type_id, &types, &columns, &broken_types, &broken_columns)
+        .map_err(serving_structure_error)
+}
+
+fn serving_structure_error(error: StructureError) -> ListError {
+    match error {
+        StructureError::BrokenDefinition(_) => ListError::TypeBroken,
+        error => ListError::Structure(error),
+    }
 }
 
 /// Reads one current content-type record from the authoritative schema ref.
@@ -729,6 +752,53 @@ async fn read_schema(
             .into_iter()
             .map(|record| (record.id, record))
             .collect(),
+    ))
+}
+
+async fn read_schema_for_serving(
+    state: &AppState,
+) -> Result<
+    (
+        HashMap<Uuid, ColumnRecord>,
+        HashMap<Uuid, TypeRecord>,
+        HashSet<Uuid>,
+        HashSet<Uuid>,
+    ),
+    ListError,
+> {
+    let store = Arc::clone(state.checkpointer());
+    let snapshot = tokio::task::spawn_blocking(move || store.read_schema_for_reconcile())
+        .await
+        .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))??;
+    let (broken_columns, broken_types) = state.db().schema_reconcile_failures().await?;
+    let mut broken_columns = broken_columns.into_iter().collect::<HashSet<_>>();
+    let mut broken_types = broken_types.into_iter().collect::<HashSet<_>>();
+    for failure in snapshot.failures {
+        let Some(id) = failure.id else {
+            continue;
+        };
+        match failure.kind {
+            SchemaDefinitionKind::Column => {
+                broken_columns.insert(id);
+            }
+            SchemaDefinitionKind::Type => {
+                broken_types.insert(id);
+            }
+        }
+    }
+    Ok((
+        snapshot
+            .columns
+            .into_iter()
+            .map(|record| (record.id, record))
+            .collect(),
+        snapshot
+            .types
+            .into_iter()
+            .map(|record| (record.id, record))
+            .collect(),
+        broken_columns,
+        broken_types,
     ))
 }
 

@@ -508,6 +508,157 @@ async fn one_broken_list_does_not_stop_others() {
 }
 
 #[tokio::test]
+async fn broken_type_fails_only_its_lists() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Broken record").await;
+    let item = saved["item"]["id"].as_str().unwrap();
+    let healthy_type = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": healthy_type, "name": "Healthy record", "description": "", "parent": null,
+            "fields": [field(w.title, false)], "changes": [], "groups": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let healthy =
+        World::create_list(&w.server, &w.root, w.site, healthy_type, "Healthy records").await;
+    sqlx::query("update schema_sync set broken_types = array[$1]::uuid[] where only_row")
+        .bind(w.content_type)
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+
+    let routes = [
+        (Method::GET, format!("/api/lists/{}/items", w.list), None),
+        (
+            Method::POST,
+            format!("/api/lists/{}/query", w.list),
+            Some(json!({})),
+        ),
+        (
+            Method::GET,
+            format!("/api/lists/{}/items/{item}", w.list),
+            None,
+        ),
+        (Method::GET, format!("/api/lists/{}/views", w.list), None),
+        (
+            Method::GET,
+            format!("/api/lists/{}/bin?stage=1", w.list),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/lists/{}/people?column={}&q=", w.list, w.title),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/lists/{}/lookup/{}?q=", w.list, w.title),
+            None,
+        ),
+    ];
+    for (method, path, body) in routes {
+        let (status, broken) = call(&w.server, &w.root, method, &path, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {broken}");
+        assert_eq!(broken["error"], "type_broken", "{path}: {broken}");
+    }
+    let (status, page) = w.page(healthy).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+}
+
+#[tokio::test]
+async fn missing_table_marks_unavailable_but_a_race_does_not() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let missing =
+        World::create_list(&w.server, &w.root, w.site, w.content_type, "Missing table").await;
+    let racing =
+        World::create_list(&w.server, &w.root, w.site, w.content_type, "Racing table").await;
+
+    let missing_map = w.server.records_db().list_map(missing).await.unwrap();
+    let missing_group_table = records::group_table(
+        missing_map.table_no,
+        missing_map.groups[&w.lines].group_no.unwrap(),
+    );
+    let gate_id = Uuid::new_v4();
+    let suffix = gate_id.simple().to_string();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop table {missing_group_table}"
+    )))
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{missing}/items"),
+        Some(json!({
+            "values": { (w.title.to_string()): "Missing" },
+            "groups": { (w.lines.to_string()): [{ "values": {}, "groups": {} }] }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "unavailable");
+    assert!(
+        w.server
+            .records_db()
+            .list(missing)
+            .await
+            .unwrap()
+            .unwrap()
+            .unavailable
+    );
+
+    let racing_map = w.server.records_db().list_map(racing).await.unwrap();
+    let racing_item_table = records::item_table(racing_map.table_no);
+    let function = format!("task10_race_{suffix}");
+    let trigger = format!("task10_race_trigger_{suffix}");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create function {function}() returns trigger language plpgsql as $$ \
+         begin raise exception 'simulated relation race' using errcode = '42P01'; end $$"
+    )))
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create trigger {trigger} before insert on {racing_item_table} \
+         for each row execute function {function}()"
+    )))
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{racing}/items"),
+        Some(json!({
+            "values": { (w.title.to_string()): "Racing" }, "groups": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "structure_pending");
+    assert!(
+        !w.server
+            .records_db()
+            .list(racing)
+            .await
+            .unwrap()
+            .unwrap()
+            .unavailable
+    );
+}
+
+#[tokio::test]
 async fn missing_type_is_retried_without_reading_list_items() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;

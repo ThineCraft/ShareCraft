@@ -891,7 +891,7 @@ function binRow(entry) {
   const by = typeof entry.deleted_by === 'string' ? entry.deleted_by : entry.deleted_by?.name;
   return h('li', {},
     h('span', { class: 'grow' },
-      h('strong', {}, entry.title || 'Untitled item'),
+      h('strong', {}, entry.damaged ? '(damaged)' : (entry.title || 'Untitled item')),
       h('br'),
       h('small', {}, `Stage ${entry.stage} · deleted ${formatDate(entry.deleted_at)}${by ? ` by ${by}` : ''}`),
     ),

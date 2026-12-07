@@ -36,7 +36,9 @@ pub(crate) mod locks {
 }
 
 #[allow(unused_imports)]
-pub use structure::{ResolvedField, ResolvedGroup, ResolvedType, StructureError, resolve};
+pub use structure::{
+    ResolvedField, ResolvedGroup, ResolvedType, StructureError, resolve, resolve_for_serving,
+};
 
 /// Why a list, column, content-type, or item operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +76,9 @@ pub enum ListError {
     /// The content type changed after the caller read it.
     #[error("the content type changed")]
     TypeChanged,
+    /// The requested list's type chain contains a definition that failed reconciliation.
+    #[error("the list's content type is broken")]
+    TypeBroken,
     /// The list's generated tables changed while this item was being saved; retry later.
     #[error("the list structure is pending")]
     StructurePending,

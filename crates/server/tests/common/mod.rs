@@ -8,7 +8,7 @@
     dead_code
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -53,6 +53,10 @@ pub async fn start_fake_github(owner: &str, name: &str) -> fake_github::FakeGith
 
 /// How long any wait in a test may take before it fails.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stoppable test server may spend preparing before the harness reports its log tail.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Startup lines retained for a timeout or early-stop diagnostic.
+const STARTUP_LOG_LINES: usize = 20;
 
 /// The email of the administrator the harness acts as when it grants access directly.
 const HARNESS_ADMIN_EMAIL: &str = "harness-admin@test.invalid";
@@ -68,6 +72,7 @@ pub struct Site {
     /// changes take turns with the server's. Filled from `coming` on first use.
     state: tokio::sync::OnceCell<AppState>,
     coming: Mutex<Option<tokio::sync::oneshot::Receiver<AppState>>>,
+    startup_log: Arc<Mutex<VecDeque<String>>>,
     /// The places the harness made in the tree.
     places: tokio::sync::Mutex<Places>,
 }
@@ -111,6 +116,7 @@ impl Site {
         addr: SocketAddr,
         records: Db,
         coming: tokio::sync::oneshot::Receiver<AppState>,
+        startup_log: Arc<Mutex<VecDeque<String>>>,
     ) -> Site {
         Site {
             addr,
@@ -118,6 +124,7 @@ impl Site {
             accounts: Mutex::default(),
             state: tokio::sync::OnceCell::new(),
             coming: Mutex::new(Some(coming)),
+            startup_log,
             places: tokio::sync::Mutex::default(),
         }
     }
@@ -126,7 +133,7 @@ impl Site {
     fn ready(addr: SocketAddr, records: Db, state: AppState) -> Site {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let _ = tx.send(state);
-        Site::new(addr, records, rx)
+        Site::new(addr, records, rx, Arc::default())
     }
 
     /// The running server's state.
@@ -134,10 +141,18 @@ impl Site {
         self.state
             .get_or_init(|| async {
                 let coming = self.coming.lock().unwrap().take();
-                coming
-                    .expect("the server's state was taken")
-                    .await
-                    .expect("the server stopped before it was ready")
+                let coming = coming.expect("the server's state was taken");
+                match tokio::time::timeout(STARTUP_TIMEOUT, coming).await {
+                    Ok(Ok(state)) => state,
+                    Ok(Err(_)) => panic!(
+                        "the server stopped before it was ready; last server log lines:\n{}",
+                        startup_log_tail(&self.startup_log)
+                    ),
+                    Err(_) => panic!(
+                        "the server was not ready after 60 seconds; last server log lines:\n{}",
+                        startup_log_tail(&self.startup_log)
+                    ),
+                }
             })
             .await
     }
@@ -345,8 +360,7 @@ impl Site {
     async fn signed_in(&self, name: &str, is_admin: bool) -> TestUser {
         let account = self.account(name, is_admin).await;
         // A `StoppableServer` answers only once `prepare` (migrations, reconciliation) is done;
-        // wait for that without a deadline, so the request's `TIMEOUT` covers the sign-in alone,
-        // not start-up, which many servers starting in parallel can stretch past it.
+        // Wait separately from the request timeout; start-up has its own 60-second diagnostic.
         self.state().await;
         let response = self
             .http(None)
@@ -714,17 +728,29 @@ impl StoppableServer {
             .build()
             .unwrap();
         let (ready, coming) = tokio::sync::oneshot::channel();
+        let startup_log = Arc::new(Mutex::new(VecDeque::new()));
+        let server_log = Arc::clone(&startup_log);
         runtime.spawn(async move {
+            remember_startup_line(&server_log, "server preparation started");
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             let state = match server::prepare(config).await {
-                Ok(state) => state,
-                Err(e) => panic!("the test server stopped: {e}"),
+                Ok(state) => {
+                    remember_startup_line(&server_log, "server preparation completed");
+                    state
+                }
+                Err(error) => {
+                    remember_startup_line(
+                        &server_log,
+                        &format!("server preparation failed: {error}"),
+                    );
+                    panic!("the test server stopped: {error}")
+                }
             };
             let _ = ready.send(state.clone());
             fail_loudly(server::serve_state(state, listener)).await;
         });
         StoppableServer {
-            site: Site::new(addr, db.db.clone(), coming),
+            site: Site::new(addr, db.db.clone(), coming, startup_log),
             runtime: Some(runtime),
         }
     }
@@ -734,6 +760,23 @@ impl StoppableServer {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+    }
+}
+
+fn remember_startup_line(log: &Arc<Mutex<VecDeque<String>>>, line: &str) {
+    let mut log = log.lock().unwrap();
+    if log.len() == STARTUP_LOG_LINES {
+        log.pop_front();
+    }
+    log.push_back(line.to_owned());
+}
+
+fn startup_log_tail(log: &Arc<Mutex<VecDeque<String>>>) -> String {
+    let log = log.lock().unwrap();
+    if log.is_empty() {
+        "(no server log lines)".to_owned()
+    } else {
+        log.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 }
 

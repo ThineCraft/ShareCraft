@@ -48,6 +48,9 @@ pub struct ResolvedField {
 /// A content type could not be resolved into a valid tree.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StructureError {
+    /// A definition used by the requested type failed schema reconciliation.
+    #[error("broken schema definition {0}")]
+    BrokenDefinition(Uuid),
     /// A requested type or one of its ancestors is absent.
     #[error("unknown content type {0}")]
     UnknownType(Uuid),
@@ -75,6 +78,54 @@ pub enum StructureError {
     /// A type uses a column that is unavailable at its level.
     #[error("column {0} is unavailable at the content type's level")]
     WrongLevel(Uuid),
+}
+
+/// Resolves one content type while isolating definitions that failed schema reconciliation.
+///
+/// Broken definitions outside the requested type's effective inheritance tree do not affect the
+/// result. A broken requested type, ancestor, or effective column returns
+/// [`StructureError::BrokenDefinition`].
+pub fn resolve_for_serving(
+    type_id: Uuid,
+    types: &HashMap<Uuid, TypeRecord>,
+    columns: &HashMap<Uuid, ColumnRecord>,
+    broken_types: &HashSet<Uuid>,
+    broken_columns: &HashSet<Uuid>,
+) -> Result<ResolvedType, StructureError> {
+    let resolved = match resolve(type_id, types, columns) {
+        Err(StructureError::UnknownType(id)) if broken_types.contains(&id) => {
+            return Err(StructureError::BrokenDefinition(id));
+        }
+        Err(StructureError::UnknownColumn(id)) if broken_columns.contains(&id) => {
+            return Err(StructureError::BrokenDefinition(id));
+        }
+        result => result?,
+    };
+    if let Some((id, _)) = resolved
+        .chain
+        .iter()
+        .find(|(id, _)| broken_types.contains(id))
+    {
+        return Err(StructureError::BrokenDefinition(*id));
+    }
+    if let Some(id) = broken_field(&resolved.root, broken_columns) {
+        return Err(StructureError::BrokenDefinition(id));
+    }
+    Ok(resolved)
+}
+
+fn broken_field(group: &ResolvedGroup, broken_columns: &HashSet<Uuid>) -> Option<Uuid> {
+    group
+        .fields
+        .iter()
+        .map(|field| field.column.id)
+        .find(|id| broken_columns.contains(id))
+        .or_else(|| {
+            group
+                .groups
+                .iter()
+                .find_map(|group| broken_field(group, broken_columns))
+        })
 }
 
 impl ResolvedType {

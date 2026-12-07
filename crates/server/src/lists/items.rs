@@ -6,7 +6,8 @@ use std::sync::Arc;
 use collab_core::ids::NodeId;
 use records::{AccessError, ListBinAction, NewEvent, Perms, QuotaError, User, WriteRefused};
 use revisions::{
-    Author, ColumnKind, ItemRecord, ItemVersion, ListChange, RevisionId, Stamp, TypeRef,
+    Author, CheckpointError, ColumnKind, ItemRecord, ItemVersion, ListChange, RevisionId, Stamp,
+    TypeRef,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -49,6 +50,8 @@ pub struct ItemPage {
 pub struct BinPage {
     /// Deleted items, newest first.
     pub entries: Vec<BinEntry>,
+    /// Whether another entry follows this page.
+    pub more: bool,
 }
 
 /// One deleted item shown in a list's recycle bin.
@@ -64,6 +67,8 @@ pub struct BinEntry {
     pub deleted_by: Author,
     /// Recycle-bin stage, 1 or 2.
     pub stage: u8,
+    /// The authoritative item file could not be read consistently.
+    pub damaged: bool,
 }
 
 /// One accepted item save shown in History.
@@ -326,12 +331,7 @@ async fn save_item_locked(
         Err(WriteRefused::MissingTable) => {
             take_back(state, list, &author, &revision, previous, id).await;
             crate::blobs::release(state.db(), reservation).await;
-            if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
-                eprintln!(
-                    "sharecraft-server: list {list} could not be marked unavailable: {mark_error}"
-                );
-            }
-            Err(ListError::Unavailable)
+            Err(missing_table_error(state, list).await)
         }
         Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
             crate::blobs::commit(state.db(), reservation).await;
@@ -602,6 +602,8 @@ pub async fn bin(
     actor: &User,
     list: Uuid,
     stage: u8,
+    before: Option<Uuid>,
+    limit: usize,
 ) -> Result<BinPage, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
@@ -617,33 +619,102 @@ pub async fn bin(
     let resolved = schema::resolved(state, list_row.content_type).await?;
     let title = title_column(&resolved);
     let rows = state.db().list_bin(list, i16::from(stage)).await?;
-    let mut entries = Vec::with_capacity(rows.len());
-    for row in rows {
-        let record = read_git_item_at(state, list, row.item, &row.version).await?;
-        if state
-            .db()
-            .any_item_version(list, row.item)
-            .await?
-            .as_deref()
-            != Some(row.version.as_str())
-        {
-            continue;
+    let start = before.map_or(0, |before| {
+        rows.iter()
+            .position(|row| row.item == before)
+            .map_or(rows.len(), |position| position + 1)
+    });
+    let mut entries = Vec::with_capacity(limit.saturating_add(1));
+    for rows in rows.get(start..).unwrap_or_default().chunks(100) {
+        for (row, record) in read_bin_batch(state, list, rows.to_vec()).await? {
+            if state
+                .db()
+                .any_item_version(list, row.item)
+                .await?
+                .as_deref()
+                != Some(row.version.as_str())
+            {
+                continue;
+            }
+            let deleted_at = row.deleted_at.format(&Rfc3339).map_err(git_error)?;
+            let stage = u8::try_from(row.stage).map_err(git_error)?;
+            let entry = match record {
+                Ok(Some(record)) if record.deleted.is_some() && record.purged.is_none() => {
+                    let deleted = record.deleted.as_ref().ok_or(ListError::Unavailable)?;
+                    BinEntry {
+                        item: row.item,
+                        title: item_title(&record, title.as_deref()),
+                        deleted_at,
+                        deleted_by: deleted.by.clone(),
+                        stage,
+                        damaged: false,
+                    }
+                }
+                Ok(_) => damaged_bin_entry(row.item, deleted_at, stage),
+                Err(error) => {
+                    eprintln!(
+                        "sharecraft-server: list {list} bin item {} could not be read: {error}",
+                        row.item
+                    );
+                    damaged_bin_entry(row.item, deleted_at, stage)
+                }
+            };
+            entries.push(entry);
+            if entries.len() > limit {
+                entries.pop();
+                return Ok(BinPage {
+                    entries,
+                    more: true,
+                });
+            }
         }
-        let record = record
-            .filter(|record| record.deleted.is_some() && record.purged.is_none())
-            .ok_or(ListError::Unavailable)?;
-        let deleted = record.deleted.as_ref().ok_or(ListError::Unavailable)?;
-        let deleted_at = row.deleted_at.format(&Rfc3339).map_err(git_error)?;
-        let title = item_title(&record, title.as_deref());
-        entries.push(BinEntry {
-            item: row.item,
-            title,
-            deleted_at,
-            deleted_by: deleted.by.clone(),
-            stage: u8::try_from(row.stage).map_err(git_error)?,
-        });
     }
-    Ok(BinPage { entries })
+    Ok(BinPage {
+        entries,
+        more: false,
+    })
+}
+
+async fn read_bin_batch(
+    state: &AppState,
+    list: Uuid,
+    rows: Vec<records::ListBinRow>,
+) -> Result<
+    Vec<(
+        records::ListBinRow,
+        Result<Option<ItemRecord>, CheckpointError>,
+    )>,
+    ListError,
+> {
+    let store = Arc::clone(state.checkpointer());
+    tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .map(|row| {
+                let record = row
+                    .version
+                    .parse::<RevisionId>()
+                    .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))
+                    .and_then(|version| store.read_item_at(list, row.item, &version));
+                (row, record)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)).into())
+}
+
+fn damaged_bin_entry(item: Uuid, deleted_at: String, stage: u8) -> BinEntry {
+    BinEntry {
+        item,
+        title: String::new(),
+        deleted_at,
+        deleted_by: Author {
+            id: String::new(),
+            name: String::new(),
+        },
+        stage,
+        damaged: true,
+    }
 }
 
 /// Restores one deleted item from either bin stage.
@@ -981,12 +1052,7 @@ async fn commit_bin(
         }
         Err(WriteRefused::MissingTable) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
-            if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
-                eprintln!(
-                    "sharecraft-server: list {list} could not be marked unavailable: {mark_error}"
-                );
-            }
-            Err(ListError::Unavailable)
+            Err(missing_table_error(state, list).await)
         }
         Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
             if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
@@ -997,6 +1063,27 @@ async fn commit_bin(
             repair_after_allowed_failure(state, list);
             eprintln!("sharecraft-server: list {list} bin mirror failed after Git commit: {error}");
             Err(ListError::Unavailable)
+        }
+    }
+}
+
+async fn missing_table_error(state: &AppState, list: Uuid) -> ListError {
+    match state.db().list_repair_state(list).await {
+        Ok(Some(repair)) if !repair.tables_present => {
+            if let Err(error) = state.db().mark_list_unavailable(list).await {
+                eprintln!(
+                    "sharecraft-server: list {list} could not be marked unavailable: {error}"
+                );
+            }
+            ListError::Unavailable
+        }
+        Ok(_) => ListError::StructurePending,
+        Err(error) => {
+            eprintln!(
+                "sharecraft-server: list {list} table presence could not be checked after 42P01: \
+                 {error}"
+            );
+            ListError::StructurePending
         }
     }
 }
@@ -1159,6 +1246,7 @@ pub async fn page(
     if row.unavailable {
         return Err(ListError::Unavailable);
     }
+    schema::resolved(state, row.content_type).await?;
     let map = state.db().list_map(list).await?;
     let items = state
         .db()

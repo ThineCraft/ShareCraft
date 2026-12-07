@@ -66,6 +66,9 @@ pub(crate) struct DeleteItemQuery {
 #[derive(Deserialize)]
 pub(crate) struct BinQuery {
     stage: u8,
+    before: Option<Uuid>,
+    #[serde(default = "default_bin_limit")]
+    limit: usize,
 }
 
 /// Paging parameters for one item's accepted saves.
@@ -134,6 +137,10 @@ fn default_item_limit() -> u32 {
 }
 
 fn default_history_limit() -> usize {
+    50
+}
+
+fn default_bin_limit() -> usize {
     50
 }
 
@@ -352,17 +359,27 @@ pub(crate) async fn delete_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/lists/{id}/bin?stage=1|2`: lists one stage of the list's recycle bin.
+/// `GET /api/lists/{id}/bin?stage=1|2&before=&limit=`: lists one page of the list's recycle bin.
 pub(crate) async fn bin(
     State(state): State<AppState>,
     signed: Signed,
     Path(id): Path<Uuid>,
     Query(query): Query<BinQuery>,
 ) -> Result<Json<crate::lists::items::BinPage>, ApiError> {
-    crate::lists::items::bin(&state, &signed.session.user, id, query.stage)
-        .await
-        .map(Json)
-        .map_err(ApiError::from)
+    if !(1..=200).contains(&query.limit) {
+        return Err(ApiError::InvalidRequest);
+    }
+    crate::lists::items::bin(
+        &state,
+        &signed.session.user,
+        id,
+        query.stage,
+        query.before,
+        query.limit,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
 }
 
 /// `POST /api/lists/{id}/bin/{item}/restore`: restores one deleted item.

@@ -907,6 +907,8 @@ pub(crate) enum ApiError {
     },
     /// 409: a content type changed after the caller read it.
     TypeChanged,
+    /// 503: the list's content-type chain contains a broken schema definition.
+    TypeBroken,
     /// 503: generated list tables changed during the save; a retry can use the new structure.
     StructurePending,
     /// 422: changing a column's kind is deferred to the conversion plan.
@@ -1148,6 +1150,7 @@ impl ApiError {
             }
             ApiError::ItemChanged { .. } => (StatusCode::CONFLICT, "item_changed"),
             ApiError::TypeChanged => (StatusCode::CONFLICT, "type_changed"),
+            ApiError::TypeBroken => (StatusCode::SERVICE_UNAVAILABLE, "type_broken"),
             ApiError::StructurePending => (StatusCode::SERVICE_UNAVAILABLE, "structure_pending"),
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
@@ -1242,6 +1245,7 @@ impl From<crate::lists::ListError> for ApiError {
                 version,
             },
             ListError::TypeChanged => ApiError::TypeChanged,
+            ListError::TypeBroken => ApiError::TypeBroken,
             ListError::StructurePending => ApiError::StructurePending,
             ListError::TooLarge => ApiError::TooLarge,
             ListError::Unavailable => ApiError::Unavailable,
