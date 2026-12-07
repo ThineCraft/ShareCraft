@@ -39,6 +39,14 @@ pub(crate) struct UpdateItem {
     version: String,
 }
 
+/// The body of a one-field item update, including its optimistic base version.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PatchItem {
+    values: serde_json::Map<String, Value>,
+    version: String,
+}
+
 /// Paging parameters for a list's live items.
 #[derive(Deserialize)]
 pub(crate) struct ItemPaging {
@@ -264,6 +272,23 @@ pub(crate) async fn update_item(
         )
         .await
         .map_err(ApiError::from)
+    })
+    .await
+    .map(Json)
+}
+
+/// `PATCH /api/lists/{id}/items/{item}`: changes item-level values from its supplied version.
+pub(crate) async fn patch_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<PatchItem>,
+) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::patch_item(&state, &actor, id, item, input.values, input.version)
+            .await
+            .map_err(ApiError::from)
     })
     .await
     .map(Json)

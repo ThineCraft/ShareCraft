@@ -54,9 +54,14 @@ pub enum ListError {
         /// Why the value is invalid.
         reason: String,
     },
-    /// The item changed after the caller read it.
+    /// The item changed after the caller read it; carries the accepted item and version.
     #[error("the item changed")]
-    ItemChanged(Box<ItemRecord>),
+    ItemChanged {
+        /// The current accepted item.
+        item: Box<ItemRecord>,
+        /// The current accepted version.
+        version: String,
+    },
     /// The content type changed after the caller read it.
     #[error("the content type changed")]
     TypeChanged,

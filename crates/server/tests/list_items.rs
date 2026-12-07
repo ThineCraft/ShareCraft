@@ -769,7 +769,174 @@ async fn nested_entries_keep_ids_through_reorder() {
 }
 
 #[tokio::test]
-async fn stale_version_is_409_with_current_item() {
+async fn patch_changes_one_field_and_keeps_groups() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before").await;
+    let id = saved["item"]["id"].as_str().unwrap();
+
+    let (status, changed) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (w.title.to_string()): "After" },
+            "version": saved["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["item"]["values"][w.title.to_string()], "After");
+    assert_eq!(changed["item"]["groups"], saved["item"]["groups"]);
+}
+
+#[tokio::test]
+async fn patch_on_group_column_is_422() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before").await;
+    let id = saved["item"]["id"].as_str().unwrap();
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (w.product.to_string()): "Table" },
+            "version": saved["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_value");
+    assert_eq!(body["column"], w.product.to_string());
+}
+
+#[tokio::test]
+async fn patch_read_only_column_is_422() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before").await;
+    let id = saved["item"]["id"].as_str().unwrap();
+    let mut read_only_title = field(w.title);
+    read_only_title["read_only"] = json!(true);
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [read_only_title],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [field(w.serial)], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (w.title.to_string()): "After" },
+            "version": saved["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_value");
+    assert_eq!(body["column"], w.title.to_string());
+}
+
+#[tokio::test]
+async fn patch_from_stale_version_is_409_with_version() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Before").await;
+    let id = first["item"]["id"].as_str().unwrap();
+    let path = format!("/api/lists/{}/items/{id}", w.list);
+    let (status, current) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &path,
+        Some(json!({
+            "values": { (w.title.to_string()): "Current" },
+            "version": first["version"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &path,
+        Some(json!({
+            "values": { (w.title.to_string()): "Stale" },
+            "version": first["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "item_changed");
+    assert_eq!(body["item"]["values"][w.title.to_string()], "Current");
+    assert_eq!(body["version"], current["version"]);
+}
+
+#[tokio::test]
+async fn patch_makes_one_version_in_history() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Before").await;
+    let id = first["item"]["id"].as_str().unwrap();
+    let (status, changed) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (w.title.to_string()): "After" },
+            "version": first["version"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+
+    let (status, history) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{id}/history", w.list),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "{history}");
+    assert_eq!(versions[0]["version"], changed["version"]);
+    assert_eq!(versions[1]["version"], first["version"]);
+}
+
+#[tokio::test]
+async fn item_changed_carries_version() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
     let first = w.add("one").await;
@@ -801,6 +968,7 @@ async fn stale_version_is_409_with_current_item() {
         body["item"]["values"][w.title.to_string()],
         current["item"]["values"][w.title.to_string()]
     );
+    assert_eq!(body["version"], current["version"]);
 }
 
 #[tokio::test]

@@ -184,6 +184,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/lists/{id}/items/{item}",
             get(lists::get_item)
                 .put(lists::update_item)
+                .patch(lists::patch_item)
                 .delete(lists::delete_item)
                 .layer(DefaultBodyLimit::max(crate::lists::items::MAX_ITEM_BODY)),
         )
@@ -896,8 +897,11 @@ pub(crate) enum ApiError {
     ViewChanged(i32),
     /// 422: a value is invalid for the named column.
     InvalidListValue { column: Uuid, reason: String },
-    /// 409: an item changed after the caller read it; carries the current item.
-    ItemChanged(Box<serde_json::Value>),
+    /// 409: an item changed after the caller read it; carries the current item and version.
+    ItemChanged {
+        item: Box<serde_json::Value>,
+        version: String,
+    },
     /// 409: a content type changed after the caller read it.
     TypeChanged,
     /// 503: generated list tables changed during the save; a retry can use the new structure.
@@ -1137,7 +1141,7 @@ impl ApiError {
             ApiError::InvalidListValue { .. } => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_value")
             }
-            ApiError::ItemChanged(_) => (StatusCode::CONFLICT, "item_changed"),
+            ApiError::ItemChanged { .. } => (StatusCode::CONFLICT, "item_changed"),
             ApiError::TypeChanged => (StatusCode::CONFLICT, "type_changed"),
             ApiError::StructurePending => (StatusCode::SERVICE_UNAVAILABLE, "structure_pending"),
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
@@ -1227,9 +1231,10 @@ impl From<crate::lists::ListError> for ApiError {
             ListError::InvalidValue { column, reason } => {
                 ApiError::InvalidListValue { column, reason }
             }
-            ListError::ItemChanged(item) => ApiError::ItemChanged(Box::new(
-                serde_json::to_value(item).unwrap_or(serde_json::Value::Null),
-            )),
+            ListError::ItemChanged { item, version } => ApiError::ItemChanged {
+                item: Box::new(serde_json::to_value(item).unwrap_or(serde_json::Value::Null)),
+                version,
+            },
             ListError::TypeChanged => ApiError::TypeChanged,
             ListError::StructurePending => ApiError::StructurePending,
             ListError::TooLarge => ApiError::TooLarge,
@@ -1435,9 +1440,10 @@ impl IntoResponse for ApiError {
                 "column": column,
                 "reason": reason,
             }),
-            ApiError::ItemChanged(item) => json!({
+            ApiError::ItemChanged { item, version } => json!({
                 "error": code,
                 "item": item,
+                "version": version,
             }),
             ApiError::InvalidSharePath(reason) => json!({
                 "error": code,

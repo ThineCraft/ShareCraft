@@ -41,6 +41,7 @@ let historyBefore = null;
 let peopleCache = null;
 let lookupCache = new Map();
 let returnFocus = null;
+let conflictItem = null;
 
 await boot();
 
@@ -609,6 +610,7 @@ function showColumnError(columnId, reason) {
 }
 
 function showConflict(data) {
+  conflictItem = data?.item && data?.version ? { item: data.item, version: data.version } : null;
   const name = savedByName(data) || 'Someone';
   $('conflict-text').textContent = `${name} saved this item meanwhile`;
   $('conflict').hidden = false;
@@ -633,6 +635,15 @@ function savedByName(data) {
 async function reloadItem() {
   if (!editorItemId) return;
   editorDirty = false;
+  if (conflictItem) {
+    const current = conflictItem;
+    conflictItem = null;
+    editorVersion = current.version;
+    editorModel = formModel(resolved, { ...current.item, version: current.version });
+    drawItemForm();
+    showPanel('item-panel');
+    return;
+  }
   await openItem(editorItemId, returnFocus, conflictReloadOptions());
 }
 

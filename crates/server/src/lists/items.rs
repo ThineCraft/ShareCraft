@@ -159,6 +159,17 @@ pub async fn save_item(
     base_version: Option<String>,
 ) -> Result<SavedItem, ListError> {
     let _guard = locks::one(list).await;
+    save_item_locked(state, actor, list, item, input, base_version).await
+}
+
+async fn save_item_locked(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Option<Uuid>,
+    input: ItemInput,
+    base_version: Option<String>,
+) -> Result<SavedItem, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     let needs = if item.is_some() {
         Perms::EDIT
@@ -321,6 +332,71 @@ pub async fn save_item(
             Err(ListError::Unavailable)
         }
     }
+}
+
+/// Changes item-level values while preserving every other value and group.
+///
+/// # Errors
+/// Returns access, validation, conflict, quota, Git, or mirror errors described by [`ListError`].
+pub async fn patch_item(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Uuid,
+    values: serde_json::Map<String, Value>,
+    base_version: String,
+) -> Result<SavedItem, ListError> {
+    let _guard = locks::one(list).await;
+    let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
+    tree::require(&access, Perms::EDIT)?;
+    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let current_version = state
+        .db()
+        .item_version(list, item)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    if current_version != base_version {
+        return changed(state, list, item).await;
+    }
+    let mut current = read_git_item_at(state, list, item, &current_version)
+        .await?
+        .filter(live_item)
+        .ok_or(AccessError::NotFound)?;
+    let resolved = schema::resolved(state, list_row.content_type).await?;
+    for (key, value) in values {
+        let column = Uuid::parse_str(&key).unwrap_or_default();
+        let Some((field, group)) = resolved.field(column) else {
+            return Err(ListError::InvalidValue {
+                column,
+                reason: "That column is not in this content type.".into(),
+            });
+        };
+        if group.id != resolved.root.id {
+            return Err(ListError::InvalidValue {
+                column,
+                reason: "Group fields cannot be changed here.".into(),
+            });
+        }
+        if field.uses.read_only {
+            return Err(ListError::InvalidValue {
+                column,
+                reason: "This column is read-only.".into(),
+            });
+        }
+        current.values.insert(key, value);
+    }
+    save_item_locked(
+        state,
+        actor,
+        list,
+        Some(item),
+        ItemInput {
+            values: current.values,
+            groups: current.groups,
+        },
+        Some(base_version),
+    )
+    .await
 }
 
 /// Reads one visible item from Git and its mirrored version.
@@ -1076,10 +1152,20 @@ pub async fn page(
 }
 
 async fn changed<T>(state: &AppState, list: Uuid, item: Uuid) -> Result<T, ListError> {
-    let current = read_current_item(state, list, item)
+    let version = state
+        .db()
+        .item_version(list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
-    Err(ListError::ItemChanged(Box::new(current)))
+    let current = read_git_item_at(state, list, item, &version)
+        .await?
+        .filter(live_item)
+        .ok_or(AccessError::NotFound)?;
+    let current = upgrade_for_display(state, list, current).await?;
+    Err(ListError::ItemChanged {
+        item: Box::new(current),
+        version,
+    })
 }
 
 async fn read_current_item(

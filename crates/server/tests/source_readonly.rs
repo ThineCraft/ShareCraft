@@ -181,6 +181,10 @@ const ROUTES: &[(&str, Decision)] = &[
         Allowed("changes list data, not a library's files"),
     ),
     (
+        "PATCH /api/lists/{id}/items/{item}",
+        Allowed("changes one list value, not a library's files"),
+    ),
+    (
         "DELETE /api/lists/{id}/items/{item}",
         Allowed("moves list data to its bin, not a library file"),
     ),
@@ -812,7 +816,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 222, "the number of registered routes changed");
+    assert_eq!(routes.len(), 223, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();
