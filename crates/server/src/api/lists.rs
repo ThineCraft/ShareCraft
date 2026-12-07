@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use collab_core::ids::NodeId;
 use records::{Access, NodeKind, Perms, User};
+use revisions::ViewRecord;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -75,12 +76,153 @@ pub(crate) struct RestoreItem {
     version: String,
 }
 
+/// Optimistic body for a shared-view save.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SharedViewInput {
+    view: ViewRecord,
+    views_version: u32,
+}
+
+/// Optimistic version supplied by a shared-view delete.
+#[derive(Deserialize)]
+pub(crate) struct SharedViewVersion {
+    views_version: u32,
+}
+
+/// Body for changing the default shared view.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DefaultViewInput {
+    view: Option<Uuid>,
+    views_version: u32,
+}
+
+/// Body for a personal-view create or optimistic update.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersonalViewInput {
+    view: ViewRecord,
+    version: Option<i32>,
+}
+
 fn default_item_limit() -> u32 {
     50
 }
 
 fn default_history_limit() -> usize {
     50
+}
+
+/// `POST /api/lists/{id}/query`: executes a saved or ad-hoc filtered list view.
+pub(crate) async fn query(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    JsonBody(input): JsonBody<crate::lists::views::QueryInput>,
+) -> Result<Json<crate::lists::views::QueryAnswer>, ApiError> {
+    crate::lists::views::run_query(&state, &signed.session.user, id, input)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `GET /api/lists/{id}/views`: reads shared and caller-owned personal views.
+pub(crate) async fn views(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+) -> Result<Json<crate::lists::views::ViewsAnswer>, ApiError> {
+    crate::lists::views::views(&state, &signed.session.user, id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `PUT /api/lists/{id}/views/shared/{view}`: creates or replaces one shared view.
+pub(crate) async fn save_shared_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, view)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<SharedViewInput>,
+) -> Result<Json<crate::lists::views::SharedViewAnswer>, ApiError> {
+    crate::lists::views::save_shared_view(
+        &state,
+        &signed.session.user,
+        id,
+        view,
+        input.view,
+        input.views_version,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// `DELETE /api/lists/{id}/views/shared/{view}`: removes one shared view.
+pub(crate) async fn delete_shared_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, view)): Path<(Uuid, Uuid)>,
+    Query(input): Query<SharedViewVersion>,
+) -> Result<StatusCode, ApiError> {
+    crate::lists::views::delete_shared_view(
+        &state,
+        &signed.session.user,
+        id,
+        view,
+        input.views_version,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/lists/{id}/default-view`: sets or clears the default shared view.
+pub(crate) async fn set_default_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    JsonBody(input): JsonBody<DefaultViewInput>,
+) -> Result<Json<Value>, ApiError> {
+    let views_version = crate::lists::views::set_default_view(
+        &state,
+        &signed.session.user,
+        id,
+        input.view,
+        input.views_version,
+    )
+    .await?;
+    Ok(Json(json!({ "views_version": views_version })))
+}
+
+/// `PUT /api/lists/{id}/views/personal/{view}`: creates or updates a personal view.
+pub(crate) async fn save_personal_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, view)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<PersonalViewInput>,
+) -> Result<Json<crate::lists::views::PersonalViewAnswer>, ApiError> {
+    crate::lists::views::save_personal_view(
+        &state,
+        &signed.session.user,
+        id,
+        view,
+        input.view,
+        input.version,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// `DELETE /api/lists/{id}/views/personal/{view}`: removes a personal view.
+pub(crate) async fn delete_personal_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, view)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    crate::lists::views::delete_personal_view(&state, &signed.session.user, id, view).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/lists/{id}/items`: creates one checked item.

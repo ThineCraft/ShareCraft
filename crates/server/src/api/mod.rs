@@ -163,6 +163,17 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/sites/{id}/groups", get(sites::groups))
         .route("/sites/{id}/lists", get(lists::in_site).post(lists::create))
         .route("/lists/{id}", get(lists::show))
+        .route("/lists/{id}/query", post(lists::query))
+        .route("/lists/{id}/views", get(lists::views))
+        .route(
+            "/lists/{id}/views/shared/{view}",
+            put(lists::save_shared_view).delete(lists::delete_shared_view),
+        )
+        .route("/lists/{id}/default-view", put(lists::set_default_view))
+        .route(
+            "/lists/{id}/views/personal/{view}",
+            put(lists::save_personal_view).delete(lists::delete_personal_view),
+        )
         .route(
             "/lists/{id}/items",
             get(lists::items)
@@ -873,6 +884,16 @@ pub(crate) enum ApiError {
     AlreadyConnected(String),
     /// 422: a content type does not resolve to a valid structure.
     InvalidStructure,
+    /// 422: a view's shape, column, condition, sort key, or paging is invalid.
+    InvalidView(Option<Uuid>),
+    /// 409: shared views changed after the caller read them; carries their current settings.
+    ViewsChanged {
+        shared: Vec<revisions::ViewRecord>,
+        default_view: Option<Uuid>,
+        views_version: u32,
+    },
+    /// 409: a personal view changed after the caller read it; carries its current version.
+    ViewChanged(i32),
     /// 422: a value is invalid for the named column.
     InvalidListValue { column: Uuid, reason: String },
     /// 409: an item changed after the caller read it; carries the current item.
@@ -1110,6 +1131,9 @@ impl ApiError {
             ApiError::SetupCommandUsed => (StatusCode::GONE, "setup_command_used"),
             ApiError::AlreadyConnected(_) => (StatusCode::CONFLICT, "tenant_exists"),
             ApiError::InvalidStructure => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_structure"),
+            ApiError::InvalidView(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_view"),
+            ApiError::ViewsChanged { .. } => (StatusCode::CONFLICT, "views_changed"),
+            ApiError::ViewChanged(_) => (StatusCode::CONFLICT, "view_changed"),
             ApiError::InvalidListValue { .. } => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_value")
             }
@@ -1211,6 +1235,19 @@ impl From<crate::lists::ListError> for ApiError {
             ListError::TooLarge => ApiError::TooLarge,
             ListError::Unavailable => ApiError::Unavailable,
             ListError::KindChange => ApiError::KindChange,
+            ListError::InvalidView { column } => ApiError::InvalidView(column),
+            ListError::InvalidTimeZone => ApiError::InvalidTimeZone,
+            ListError::ViewsChanged {
+                shared,
+                default_view,
+                views_version,
+            } => ApiError::ViewsChanged {
+                shared,
+                default_view,
+                views_version,
+            },
+            ListError::ViewChanged(version) => ApiError::ViewChanged(version),
+            ListError::ViewNameTaken => ApiError::NameTaken,
             ListError::Git(revisions::CheckpointError::InvalidSchemaChange(_)) => {
                 ApiError::InvalidStructure
             }
@@ -1378,6 +1415,21 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
         let body = match self {
+            ApiError::InvalidView(Some(column)) => json!({ "error": code, "column": column }),
+            ApiError::InvalidView(None) => json!({ "error": code }),
+            ApiError::ViewsChanged {
+                shared,
+                default_view,
+                views_version,
+            } => json!({
+                "error": code,
+                "shared": shared,
+                "default_view": default_view,
+                "views_version": views_version,
+            }),
+            ApiError::ViewChanged(version) => {
+                json!({ "error": code, "version": version })
+            }
             ApiError::InvalidListValue { column, reason } => json!({
                 "error": code,
                 "column": column,

@@ -135,6 +135,21 @@ async fn stale_personal_version_is_changed() {
 }
 
 #[tokio::test]
+async fn missing_personal_view_update_is_not_found() {
+    let test = TestDb::create().await;
+    let list = list(&test).await;
+    let ann = owner(&test, "Ann").await;
+    let missing = view("Missing");
+
+    assert_eq!(
+        test.db
+            .save_personal_view(list, ann, &missing, Some(1))
+            .await,
+        Err(ViewWriteError::NotFound)
+    );
+}
+
+#[tokio::test]
 async fn fifty_first_personal_view_is_too_many() {
     let test = TestDb::create().await;
     let list = list(&test).await;

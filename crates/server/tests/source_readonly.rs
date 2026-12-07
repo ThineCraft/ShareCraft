@@ -148,6 +148,28 @@ const ROUTES: &[(&str, Decision)] = &[
         Allowed("makes a list, not a library file"),
     ),
     ("GET /api/lists/{id}", Read),
+    ("POST /api/lists/{id}/query", Allowed("reads items")),
+    ("GET /api/lists/{id}/views", Read),
+    (
+        "PUT /api/lists/{id}/views/shared/{view}",
+        Allowed("changes list view settings, not a library's files"),
+    ),
+    (
+        "DELETE /api/lists/{id}/views/shared/{view}",
+        Allowed("changes list view settings, not a library's files"),
+    ),
+    (
+        "PUT /api/lists/{id}/default-view",
+        Allowed("changes list view settings, not a library's files"),
+    ),
+    (
+        "PUT /api/lists/{id}/views/personal/{view}",
+        Allowed("changes personal list settings, not a library's files"),
+    ),
+    (
+        "DELETE /api/lists/{id}/views/personal/{view}",
+        Allowed("changes personal list settings, not a library's files"),
+    ),
     ("GET /api/lists/{id}/items", Read),
     (
         "POST /api/lists/{id}/items",
@@ -790,7 +812,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 215, "the number of registered routes changed");
+    assert_eq!(routes.len(), 222, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

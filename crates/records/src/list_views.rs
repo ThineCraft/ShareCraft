@@ -13,6 +13,9 @@ const UNIQUE_NAME_CONSTRAINT: &str = "list_personal_views_list_id_owner_name_key
 /// Why a personal view could not be saved.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ViewWriteError {
+    /// The personal view being updated does not exist for this owner and list.
+    #[error("personal view does not exist")]
+    NotFound,
     /// The supplied version was stale; contains the current version.
     #[error("the personal view changed (current version {0})")]
     Changed(i32),
@@ -109,11 +112,7 @@ impl Db {
             .await
             .map_err(DbError::from)?;
             return current.map_or_else(
-                || {
-                    Err(ViewWriteError::Db(DbError::new(
-                        "personal view does not exist",
-                    )))
-                },
+                || Err(ViewWriteError::NotFound),
                 |current| Err(ViewWriteError::Changed(current)),
             );
         }
@@ -171,5 +170,24 @@ impl Db {
         .execute(self.pool())
         .await?;
         Ok(result.rows_affected() != 0)
+    }
+
+    /// Detaches personal views made from a shared view that has been deleted.
+    pub async fn clear_personal_view_parent(
+        &self,
+        list: Uuid,
+        parent: Uuid,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "update list_personal_views \
+             set body = jsonb_set(body, '{parent}', 'null'::jsonb), \
+                 version = version + 1, updated_at = now() \
+             where list_id = $1 and body ->> 'parent' = $2",
+        )
+        .bind(list)
+        .bind(parent.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(())
     }
 }

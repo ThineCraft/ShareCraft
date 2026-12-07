@@ -98,6 +98,18 @@ pub fn relative_bounds(period: RelativePeriod, zone: &TimeZone, now: Timestamp) 
     }
 }
 
+/// Looks up a checked query time zone without requiring callers to depend on `jiff` directly.
+#[must_use]
+pub fn query_time_zone(name: &str) -> Option<TimeZone> {
+    TimeZone::get(name).ok()
+}
+
+/// The current instant used for relative list-view filters.
+#[must_use]
+pub fn query_now() -> Timestamp {
+    Timestamp::now()
+}
+
 fn escape_like(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {

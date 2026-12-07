@@ -6,9 +6,10 @@ pub mod schema;
 pub mod structure;
 pub mod tables;
 pub mod values;
+pub mod views;
 
 use records::{AccessError, DbError};
-use revisions::{CheckpointError, ItemRecord};
+use revisions::{CheckpointError, ItemRecord, ViewRecord};
 use uuid::Uuid;
 
 pub(crate) mod locks {
@@ -71,6 +72,31 @@ pub enum ListError {
     /// This column-kind change is deferred to the conversion plan.
     #[error("changing this column kind is not available yet")]
     KindChange,
+    /// A view's shape, column, condition, sort key, or paging is invalid.
+    #[error("invalid view")]
+    InvalidView {
+        /// The column responsible, when one is known.
+        column: Option<Uuid>,
+    },
+    /// The requested time zone is not in the bundled time-zone database.
+    #[error("invalid time zone")]
+    InvalidTimeZone,
+    /// Shared view settings changed after the caller read them.
+    #[error("the shared views changed")]
+    ViewsChanged {
+        /// Current shared views.
+        shared: Vec<ViewRecord>,
+        /// Current default shared view.
+        default_view: Option<Uuid>,
+        /// Current optimistic version.
+        views_version: u32,
+    },
+    /// A personal view changed after the caller read it.
+    #[error("the personal view changed")]
+    ViewChanged(i32),
+    /// Another personal view has the same name.
+    #[error("a personal view already has that name")]
+    ViewNameTaken,
     /// Git could not read or store the authoritative record.
     #[error("Git: {0}")]
     Git(#[from] CheckpointError),
