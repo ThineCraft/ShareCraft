@@ -143,6 +143,52 @@ fn push_column(query: &mut QueryBuilder<Postgres>, alias: &str, column: &str) {
     query.push(alias).push('.').push(column);
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BetweenValue {
+    Date(Date),
+    Timestamp(Timestamp),
+}
+
+fn parse_between_value(value: &str) -> Option<BetweenValue> {
+    if let Ok(date) = value.parse::<Date>()
+        && date.to_string() == value
+    {
+        return Some(BetweenValue::Date(date));
+    }
+    value.parse::<Timestamp>().map(BetweenValue::Timestamp).ok()
+}
+
+#[derive(Clone, Copy)]
+enum BetweenColumn {
+    Date,
+    DateTime,
+}
+
+fn normalize_between_bound(
+    value: &str,
+    upper: bool,
+    column: BetweenColumn,
+    zone: &TimeZone,
+) -> Option<(&'static str, String)> {
+    match (column, parse_between_value(value)?) {
+        (BetweenColumn::Date, BetweenValue::Date(date)) => {
+            Some((if upper { " <= " } else { " >= " }, date.to_string()))
+        }
+        (BetweenColumn::Date, BetweenValue::Timestamp(timestamp)) => Some((
+            if upper { " <= " } else { " >= " },
+            timestamp.to_zoned(zone.clone()).date().to_string(),
+        )),
+        (BetweenColumn::DateTime, BetweenValue::Date(date)) => {
+            let date = if upper { date.tomorrow().ok()? } else { date };
+            let timestamp = date.to_zoned(zone.clone()).ok()?.timestamp().to_string();
+            Some((if upper { " < " } else { " >= " }, timestamp))
+        }
+        (BetweenColumn::DateTime, BetweenValue::Timestamp(_)) => {
+            Some((if upper { " <= " } else { " >= " }, value.to_owned()))
+        }
+    }
+}
+
 fn push_condition(
     query: &mut QueryBuilder<Postgres>,
     alias: &str,
@@ -182,11 +228,25 @@ fn push_condition(
                 }
             }
         }
-        ("date", Condition::Between { from, to }) => {
-            push_between(query, alias, &column, from, to, "date");
+        ("date", Condition::Between { .. }) => {
+            push_between(
+                query,
+                alias,
+                &column,
+                filter,
+                BetweenColumn::Date,
+                item_query.zone,
+            )?;
         }
-        ("timestamptz", Condition::Between { from, to }) => {
-            push_between(query, alias, &column, from, to, "timestamptz");
+        ("timestamptz", Condition::Between { .. }) => {
+            push_between(
+                query,
+                alias,
+                &column,
+                filter,
+                BetweenColumn::DateTime,
+                item_query.zone,
+            )?;
         }
         ("date", Condition::Relative { period }) => {
             let (start, end) = relative_bounds(*period, item_query.zone, item_query.now);
@@ -247,33 +307,39 @@ fn push_between(
     query: &mut QueryBuilder<Postgres>,
     alias: &str,
     column: &str,
-    from: &Option<String>,
-    to: &Option<String>,
-    cast: &str,
-) {
+    filter: &Filter,
+    kind: BetweenColumn,
+    zone: &TimeZone,
+) -> Result<(), QueryError> {
+    let Condition::Between { from, to } = &filter.condition else {
+        return Err(QueryError::DoesNotFit(filter.column));
+    };
     if from.is_none() && to.is_none() {
         query.push("true");
-        return;
+        return Ok(());
     }
     if let Some(from) = from {
+        let (operator, value) = normalize_between_bound(from, false, kind, zone)
+            .ok_or(QueryError::DoesNotFit(filter.column))?;
         push_column(query, alias, column);
-        query
-            .push(" >= ")
-            .push_bind(from.clone())
-            .push("::")
-            .push(cast);
+        query.push(operator).push_bind(value).push(match kind {
+            BetweenColumn::Date => "::date",
+            BetweenColumn::DateTime => "::timestamptz",
+        });
     }
     if from.is_some() && to.is_some() {
         query.push(" and ");
     }
     if let Some(to) = to {
+        let (operator, value) = normalize_between_bound(to, true, kind, zone)
+            .ok_or(QueryError::DoesNotFit(filter.column))?;
         push_column(query, alias, column);
-        query
-            .push(" <= ")
-            .push_bind(to.clone())
-            .push("::")
-            .push(cast);
+        query.push(operator).push_bind(value).push(match kind {
+            BetweenColumn::Date => "::date",
+            BetweenColumn::DateTime => "::timestamptz",
+        });
     }
+    Ok(())
 }
 
 type MappedFilter<'a> = (&'a Filter, &'a ColumnMap);
@@ -488,7 +554,10 @@ mod tests {
     use jiff::{Timestamp, civil::date, tz::TimeZone};
     use revisions::{ColumnKind, Condition, RelativePeriod};
 
-    use super::{condition_fits, escape_like, relative_bounds};
+    use super::{
+        BetweenColumn, BetweenValue, condition_fits, escape_like, normalize_between_bound,
+        parse_between_value, relative_bounds,
+    };
 
     fn timestamp(value: &str) -> Timestamp {
         value.parse().expect("valid timestamp")
@@ -536,6 +605,46 @@ mod tests {
     #[test]
     fn escapes_like_wildcards() {
         assert_eq!(escape_like(r"50%_off\today"), r"50\%\_off\\today");
+    }
+
+    #[test]
+    fn between_value_parsing_accepts_only_dates_and_rfc3339() {
+        assert_eq!(
+            parse_between_value("2026-12-05"),
+            Some(BetweenValue::Date(date(2026, 12, 5)))
+        );
+        assert_eq!(
+            parse_between_value("2026-12-05T10:30:00Z"),
+            Some(BetweenValue::Timestamp(timestamp("2026-12-05T10:30:00Z")))
+        );
+        assert_eq!(
+            parse_between_value("2026-12-05T23:30:00+13:00"),
+            Some(BetweenValue::Timestamp(timestamp("2026-12-05T10:30:00Z")))
+        );
+        assert_eq!(parse_between_value("2026-12-05T10:30:00"), None);
+        assert_eq!(parse_between_value("tomorrow"), None);
+    }
+
+    #[test]
+    fn between_bounds_use_the_viewer_zone_and_half_open_date_time_days() {
+        let auckland = TimeZone::get("Pacific/Auckland").expect("Auckland time zone");
+        assert_eq!(
+            normalize_between_bound("2026-12-05", true, BetweenColumn::DateTime, &auckland),
+            Some((" < ", "2026-12-05T11:00:00Z".into()))
+        );
+        assert_eq!(
+            normalize_between_bound("2026-12-05T11:30:00Z", true, BetweenColumn::Date, &auckland),
+            Some((" <= ", "2026-12-06".into()))
+        );
+        assert_eq!(
+            normalize_between_bound(
+                "2026-12-05T23:30:00+13:00",
+                true,
+                BetweenColumn::DateTime,
+                &auckland
+            ),
+            Some((" <= ", "2026-12-05T23:30:00+13:00".into()))
+        );
     }
 
     #[test]

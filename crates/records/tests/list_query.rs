@@ -536,6 +536,88 @@ async fn relative_dates_use_the_time_zone() {
 }
 
 #[tokio::test]
+async fn between_dates_on_a_date_time_column_use_the_zone_and_include_the_last_day() {
+    let w = World::new().await;
+    let on_to_day = w
+        .insert(Item {
+            ordered_at: Some("2026-12-05T23:30:00+13:00".into()),
+            ..Item::named("On the to day")
+        })
+        .await;
+    w.insert(Item {
+        ordered_at: Some("2026-12-06T00:00:00+13:00".into()),
+        ..Item::named("At the exclusive boundary")
+    })
+    .await;
+    w.insert(Item {
+        ordered_at: Some("2026-12-06T00:30:00+13:00".into()),
+        ..Item::named("After the to day")
+    })
+    .await;
+    let filters = [Filter {
+        column: w.ordered_at,
+        condition: Condition::Between {
+            from: Some("2026-12-05".into()),
+            to: Some("2026-12-05".into()),
+        },
+    }];
+    let auckland = TimeZone::get("Pacific/Auckland").unwrap();
+
+    let result = w
+        .query(&filters, &[], &[], 0, 25, &auckland, now())
+        .await
+        .unwrap();
+    assert_eq!(ids(&result.items), vec![on_to_day]);
+}
+
+#[tokio::test]
+async fn malformed_between_is_does_not_fit() {
+    let w = World::new().await;
+    let malformed_from = [Filter {
+        column: w.ordered_at,
+        condition: Condition::Between {
+            from: Some("tomorrow".into()),
+            to: None,
+        },
+    }];
+
+    assert!(matches!(
+        w.query(
+            &malformed_from,
+            &[],
+            &[],
+            0,
+            25,
+            &TimeZone::UTC,
+            now()
+        )
+            .await,
+        Err(QueryError::DoesNotFit(column)) if column == w.ordered_at
+    ));
+
+    let malformed_to = [Filter {
+        column: w.order_date,
+        condition: Condition::Between {
+            from: None,
+            to: Some("tomorrow".into()),
+        },
+    }];
+    assert!(matches!(
+        w.query(
+            &malformed_to,
+            &[],
+            &[],
+            0,
+            25,
+            &TimeZone::UTC,
+            now()
+        )
+        .await,
+        Err(QueryError::DoesNotFit(column)) if column == w.order_date
+    ));
+}
+
+#[tokio::test]
 async fn multi_column_sort_with_nulls_last() {
     let w = World::new().await;
     let a_early = w
