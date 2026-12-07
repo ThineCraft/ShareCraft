@@ -207,6 +207,7 @@ async fn save_item_locked(
             version: current_version.ok_or(AccessError::NotFound)?,
         });
     }
+    refuse_taken_entry_ids(state, list, id, &resolved.root, &checked.item).await?;
     let map = state.db().list_map(list).await?;
     let author = tree::author_of(actor);
     let at = tree::now_text();
@@ -297,11 +298,15 @@ async fn save_item_locked(
                 reason: "That value is already used.".into(),
             })
         }
-        Err(WriteRefused::Invalid { column, constraint }) => {
+        Err(WriteRefused::Invalid {
+            column,
+            physical,
+            constraint,
+        }) => {
             take_back(state, list, &author, &revision, previous, id).await;
             crate::blobs::release(state.db(), reservation).await;
             Err(ListError::InvalidValue {
-                column: refused_column(&map, column, constraint.as_deref()),
+                column: refused_column(&map, column, physical.as_deref(), constraint.as_deref()),
                 reason: "The database refused that value.".into(),
             })
         }
@@ -383,7 +388,7 @@ pub async fn patch_item(
                 reason: "This column is read-only.".into(),
             });
         }
-        current.values.insert(key, value);
+        current.values.insert(field.column.id.to_string(), value);
     }
     save_item_locked(
         state,
@@ -950,11 +955,15 @@ async fn commit_bin(
                 reason: "That value is already used.".into(),
             })
         }
-        Err(WriteRefused::Invalid { column, constraint }) => {
+        Err(WriteRefused::Invalid {
+            column,
+            physical,
+            constraint,
+        }) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
             let map = state.db().list_map(list).await?;
             Err(ListError::InvalidValue {
-                column: refused_column(&map, column, constraint.as_deref()),
+                column: refused_column(&map, column, physical.as_deref(), constraint.as_deref()),
                 reason: "The database refused that value.".into(),
             })
         }
@@ -1344,12 +1353,93 @@ fn item_bytes(item: &ItemRecord) -> Result<usize, ListError> {
     Ok(bytes.len())
 }
 
+async fn refuse_taken_entry_ids(
+    state: &AppState,
+    list: Uuid,
+    item: Uuid,
+    root: &ResolvedGroup,
+    checked: &ItemRecord,
+) -> Result<(), ListError> {
+    let mut incoming = HashMap::<Uuid, HashSet<Uuid>>::new();
+    collect_entry_ids(&root.groups, &checked.groups, &mut incoming);
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    let store = Arc::clone(state.checkpointer());
+    let records = tokio::task::spawn_blocking(move || store.read_items(list))
+        .await
+        .map_err(|error| revisions::CheckpointError::Git(revisions::GitError::new(error)))??;
+    for record in records.iter().filter(|record| record.id != item) {
+        let mut existing = HashMap::<Uuid, HashSet<Uuid>>::new();
+        collect_entry_ids(&root.groups, &record.groups, &mut existing);
+        if let Some(group) = incoming.iter().find_map(|(group, ids)| {
+            existing
+                .get(group)
+                .is_some_and(|other| !ids.is_disjoint(other))
+                .then_some(*group)
+        }) {
+            return Err(ListError::InvalidValue {
+                column: group,
+                reason: "entry_id_taken".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn collect_entry_ids(
+    definitions: &[ResolvedGroup],
+    groups: &serde_json::Map<String, Value>,
+    found: &mut HashMap<Uuid, HashSet<Uuid>>,
+) {
+    for definition in definitions {
+        let Some(entries) = groups
+            .get(&definition.id.to_string())
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for entry in entries {
+            if let Some(id) = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+            {
+                found.entry(definition.id).or_default().insert(id);
+            }
+            if let Some(nested) = entry.get("groups").and_then(Value::as_object) {
+                collect_entry_ids(&definition.groups, nested, found);
+            }
+        }
+    }
+}
+
 fn unique_column(map: &records::ListMap, constraint: Option<&str>) -> Uuid {
     constraint_column(map, constraint)
 }
 
-fn refused_column(map: &records::ListMap, column: Option<Uuid>, constraint: Option<&str>) -> Uuid {
-    column.unwrap_or_else(|| constraint_column(map, constraint))
+fn refused_column(
+    map: &records::ListMap,
+    column: Option<Uuid>,
+    physical: Option<&str>,
+    constraint: Option<&str>,
+) -> Uuid {
+    column.unwrap_or_else(|| {
+        physical_column(map, physical).unwrap_or_else(|| constraint_column(map, constraint))
+    })
+}
+
+fn physical_column(map: &records::ListMap, physical: Option<&str>) -> Option<Uuid> {
+    let number = physical?
+        .strip_suffix("_shown")
+        .unwrap_or(physical?)
+        .strip_prefix("c_")?
+        .parse::<i32>()
+        .ok()?;
+    map.columns
+        .values()
+        .find(|column| column.column_no == number)
+        .map(|column| column.column)
 }
 
 fn constraint_column(map: &records::ListMap, constraint: Option<&str>) -> Uuid {
@@ -1575,7 +1665,7 @@ mod tests {
     }
 
     #[test]
-    fn database_constraint_names_the_mapped_column() {
+    fn every_refusal_names_its_column() {
         let list = Uuid::new_v4();
         let item_column = Uuid::new_v4();
         let group = Uuid::new_v4();
@@ -1625,18 +1715,28 @@ mod tests {
         };
 
         assert_eq!(
-            refused_column(&map, None, Some("lt_7_c_2_check")),
+            refused_column(&map, None, None, Some("lt_7_c_2_check")),
             item_column
         );
         assert_eq!(
-            refused_column(&map, None, Some("lt_7_g_2_c_3_check")),
+            refused_column(&map, None, None, Some("lt_7_g_2_c_3_check")),
             group_column
         );
         assert_eq!(
-            refused_column(&map, Some(item_column), Some("lt_7_g_2_c_3_check")),
+            refused_column(
+                &map,
+                Some(item_column),
+                Some("c_3"),
+                Some("lt_7_g_2_c_3_check")
+            ),
             item_column
         );
-        assert_eq!(refused_column(&map, None, Some("lt_7_pkey")), Uuid::nil());
+        assert_eq!(refused_column(&map, None, Some("c_2"), None), item_column);
+        assert_eq!(refused_column(&map, None, Some("c_3"), None), group_column);
+        assert_eq!(
+            refused_column(&map, None, None, Some("lt_7_pkey")),
+            Uuid::nil()
+        );
     }
 
     #[test]

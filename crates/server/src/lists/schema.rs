@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use collab_core::ids::NodeId;
-use records::{AccessError, NewEvent, NodeKind, Perms, User};
+use records::{AccessError, NewEvent, NodeKind, Perms, User, validate_node_name};
 use revisions::{
     Author, CheckpointError, ColumnKind, ColumnRecord, FieldUse, GroupDef, Level, RevisionId,
     SchemaChange, Stamp, TypeChange, TypeRecord,
@@ -528,14 +528,111 @@ fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
     record
         .validate()
         .map_err(CheckpointError::InvalidSchemaChange)
-        .map_err(ListError::from)
+        .map_err(ListError::from)?;
+    if validate_node_name(&record.name) != Ok(record.name.as_str()) {
+        return invalid_schema(format!("invalid column name {:?}", record.name));
+    }
+    match &record.kind {
+        ColumnKind::Choice { choices, .. } => {
+            let mut seen = HashSet::new();
+            if choices.iter().any(|choice| {
+                let value = choice.value.trim();
+                value.is_empty() || value.contains('|') || !seen.insert(value)
+            }) {
+                return invalid_schema(format!("invalid choices for column {}", record.id));
+            }
+        }
+        ColumnKind::Number { decimals, min, max } => {
+            if decimals.is_some_and(|decimals| decimals > 10) {
+                return invalid_schema(format!("invalid decimals for column {}", record.id));
+            }
+            if min
+                .as_ref()
+                .zip(max.as_ref())
+                .is_some_and(|(min, max)| compare_decimal_text(min.as_str(), max.as_str()).is_gt())
+            {
+                return invalid_schema(format!("minimum exceeds maximum for column {}", record.id));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn validate_type(record: &TypeRecord) -> Result<(), ListError> {
     record
         .validate()
         .map_err(CheckpointError::InvalidSchemaChange)
-        .map_err(ListError::from)
+        .map_err(ListError::from)?;
+    for group in &record.groups {
+        validate_group_names(group)?;
+    }
+    for change in &record.changes {
+        if let TypeChange::AddGroup { group, .. } = change {
+            validate_group_names(group)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_group_names(group: &GroupDef) -> Result<(), ListError> {
+    if validate_node_name(&group.name) != Ok(group.name.as_str()) {
+        return invalid_schema(format!("invalid group name {:?}", group.name));
+    }
+    for child in &group.groups {
+        validate_group_names(child)?;
+    }
+    Ok(())
+}
+
+fn invalid_schema<T>(reason: String) -> Result<T, ListError> {
+    Err(CheckpointError::InvalidSchemaChange(reason).into())
+}
+
+fn compare_decimal_text(left: &str, right: &str) -> std::cmp::Ordering {
+    let left = comparable_decimal_parts(left);
+    let right = comparable_decimal_parts(right);
+    match (left.0, right.0) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => {
+            let width = left.2.len().max(right.2.len());
+            let magnitude = left
+                .1
+                .len()
+                .cmp(&right.1.len())
+                .then_with(|| left.1.cmp(right.1))
+                .then_with(|| {
+                    left.2
+                        .bytes()
+                        .chain(std::iter::repeat(b'0'))
+                        .take(width)
+                        .cmp(right.2.bytes().chain(std::iter::repeat(b'0')).take(width))
+                });
+            if left.0 {
+                magnitude.reverse()
+            } else {
+                magnitude
+            }
+        }
+    }
+}
+
+fn comparable_decimal_parts(value: &str) -> (bool, &str, &str) {
+    let (negative, unsigned) = if let Some(rest) = value.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, value.strip_prefix('+').unwrap_or(value))
+    };
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let whole = whole.trim_start_matches('0');
+    let fraction = fraction.trim_end_matches('0');
+    let zero = whole.is_empty() && fraction.is_empty();
+    (
+        negative && !zero,
+        if whole.is_empty() { "0" } else { whole },
+        fraction,
+    )
 }
 
 fn validate_parent_level(

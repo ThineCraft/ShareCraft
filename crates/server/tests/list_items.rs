@@ -542,12 +542,13 @@ async fn restore_from_a_stale_version_is_409() {
 }
 
 #[tokio::test]
-async fn version_of_taken_back_save_is_404() {
+async fn entry_id_refusal_creates_no_version() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
     let first = w.add("first").await;
     let second = w.add("second").await;
     let item = Uuid::parse_str(second["item"]["id"].as_str().unwrap()).unwrap();
+    let before = w.server.store().list_tip(w.list).unwrap();
     let mut refused = w.item("refused");
     refused["version"] = second["version"].clone();
     refused["groups"][w.lines.to_string()][0]["id"] =
@@ -561,30 +562,11 @@ async fn version_of_taken_back_save_is_404() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    let raw = w
-        .server
-        .store()
-        .item_history(w.list, item, None, 10)
-        .unwrap();
-    let refused_version = raw
-        .iter()
-        .find(|version| version.message == format!("list: change {item}"))
-        .expect("refused save")
-        .revision
-        .to_string();
+    assert_eq!(body["error"], "invalid_value");
+    assert_eq!(body["column"], w.lines.to_string());
+    assert_eq!(body["reason"], "entry_id_taken");
+    assert_eq!(w.server.store().list_tip(w.list).unwrap(), before);
 
-    let (status, body) = call(
-        &w.server,
-        &w.root,
-        Method::GET,
-        &format!(
-            "/api/lists/{}/items/{item}/versions/{refused_version}",
-            w.list
-        ),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     let (status, history) = call(
         &w.server,
         &w.root,
@@ -790,6 +772,31 @@ async fn patch_changes_one_field_and_keeps_groups() {
     assert_eq!(status, StatusCode::OK, "{changed}");
     assert_eq!(changed["item"]["values"][w.title.to_string()], "After");
     assert_eq!(changed["item"]["groups"], saved["item"]["groups"]);
+}
+
+#[tokio::test]
+async fn patch_accepts_uppercase_column_id() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before").await;
+    let id = saved["item"]["id"].as_str().unwrap();
+    let uppercase = w.title.to_string().to_uppercase();
+
+    let (status, changed) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (uppercase.clone()): "After" },
+            "version": saved["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["item"]["values"][w.title.to_string()], "After");
+    assert!(changed["item"]["values"].get(&uppercase).is_none());
 }
 
 #[tokio::test]
@@ -1023,8 +1030,8 @@ async fn bad_values_are_refused_before_git() {
     let w = World::new().await;
     let tip = w.server.store().list_tip(w.list).unwrap();
     let mut body = w.item("bad");
-    body["groups"][w.lines.to_string()][0]["values"][w.quantity.to_string()] = json!(9);
-    let (status, _) = call(
+    body["groups"][w.lines.to_string()][0]["values"][w.quantity.to_string()] = json!(9.5);
+    let (status, body) = call(
         &w.server,
         &w.root,
         Method::POST,
@@ -1032,12 +1039,14 @@ async fn bad_values_are_refused_before_git() {
         Some(body),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_value");
+    assert_eq!(body["column"], w.quantity.to_string());
     assert_eq!(w.server.store().list_tip(w.list).unwrap(), tip);
 }
 
 #[tokio::test]
-async fn refused_write_is_taken_back() {
+async fn entry_id_of_another_item_is_422() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
     let first = w.add("first").await;
@@ -1058,11 +1067,9 @@ async fn refused_write_is_taken_back() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "invalid_value");
     assert_eq!(body["column"], w.lines.to_string());
+    assert_eq!(body["reason"], "entry_id_taken");
     let after = w.server.store().list_tip(w.list).unwrap();
-    assert_ne!(
-        after, before,
-        "the refusal is recorded by a take-back commit"
-    );
+    assert_eq!(after, before, "the refusal happens before Git");
     let after = after.unwrap();
     let (synced_tip, unavailable): (Option<String>, bool) =
         sqlx::query_as("select synced_tip, unavailable from lists where id = $1")

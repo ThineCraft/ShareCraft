@@ -560,6 +560,137 @@ async fn invalid_column_record_is_422_before_git() {
 }
 
 #[tokio::test]
+async fn choice_rules_are_checked() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    for choices in [
+        json!([{ "value": "  ", "colour": null }]),
+        json!([
+            { "value": "Draft", "colour": null },
+            { "value": " Draft ", "colour": null }
+        ]),
+        json!([{ "value": "Draft|Sent", "colour": null }]),
+    ] {
+        let id = Uuid::new_v4();
+        let (status, body) = call(
+            &server,
+            &root,
+            Method::POST,
+            "/api/columns",
+            Some(json!({
+                "id": id,
+                "name": "Status",
+                "description": "",
+                "group": "General",
+                "kind": { "kind": "choice", "choices": choices, "multiple": false }
+            })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "invalid_structure");
+        assert!(
+            server
+                .store()
+                .read_schema()
+                .unwrap()
+                .0
+                .iter()
+                .all(|record| record.id != id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn min_above_max_is_refused() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let id = Uuid::new_v4();
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": id,
+            "name": "Quantity",
+            "description": "",
+            "group": "General",
+            "kind": { "kind": "number", "decimals": 2, "min": "10", "max": "5" }
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_structure");
+    assert!(
+        server
+            .store()
+            .read_schema()
+            .unwrap()
+            .0
+            .iter()
+            .all(|record| record.id != id)
+    );
+}
+
+#[tokio::test]
+async fn definition_names_and_decimal_limit_are_checked() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    for (name, kind) in [
+        (
+            "Bad\u{202e}name",
+            json!({ "kind": "text", "multiline": false, "max_length": 255 }),
+        ),
+        (
+            "Too precise",
+            json!({ "kind": "number", "decimals": 11, "min": null, "max": null }),
+        ),
+    ] {
+        let (status, body) = call(
+            &server,
+            &root,
+            Method::POST,
+            "/api/columns",
+            Some(json!({
+                "id": Uuid::new_v4(),
+                "name": name,
+                "description": "",
+                "group": "General",
+                "kind": kind
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "invalid_structure");
+    }
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(base_type(
+            Uuid::new_v4(),
+            "Order",
+            Vec::new(),
+            vec![json!({
+                "id": Uuid::new_v4(),
+                "name": "Bad\u{202e}group",
+                "repeating": false,
+                "fields": [],
+                "groups": []
+            })],
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_structure");
+}
+
+#[tokio::test]
 async fn repeating_group_change_is_refused_for_now() {
     let server = spawn_server().await;
     let root = server.admin("Root").await;

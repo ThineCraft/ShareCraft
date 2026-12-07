@@ -465,6 +465,8 @@ pub enum WriteRefused {
     Invalid {
         /// The logical field or group, when it was known at the refusal site.
         column: Option<Uuid>,
+        /// The generated PostgreSQL column, when PostgreSQL named it.
+        physical: Option<String>,
         /// PostgreSQL's constraint name, when the database supplied one.
         constraint: Option<String>,
     },
@@ -1570,6 +1572,7 @@ impl Db {
                 {
                     return Err(WriteRefused::Invalid {
                         column: Some(group.group),
+                        physical: None,
                         constraint: None,
                     });
                 }
@@ -2285,18 +2288,29 @@ fn classify(
 
 fn classify_error(error: sqlx::Error) -> WriteRefused {
     if let sqlx::Error::Database(database) = &error
-        && let Some(refusal) = classified_refusal(database.code().as_deref(), database.constraint())
+        && let Some(refusal) = classified_refusal(
+            database.code().as_deref(),
+            database
+                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .and_then(sqlx::postgres::PgDatabaseError::column),
+            database.constraint(),
+        )
     {
         return refusal;
     }
     failed(error)
 }
 
-fn classified_refusal(code: Option<&str>, constraint: Option<&str>) -> Option<WriteRefused> {
+fn classified_refusal(
+    code: Option<&str>,
+    physical: Option<&str>,
+    constraint: Option<&str>,
+) -> Option<WriteRefused> {
     match code {
         Some(UNIQUE_VIOLATION) => Some(WriteRefused::Unique(constraint.map(str::to_owned))),
         Some(code) if code.starts_with("22") => Some(WriteRefused::Invalid {
             column: None,
+            physical: physical.map(str::to_owned),
             constraint: constraint.map(str::to_owned),
         }),
         Some(UNDEFINED_COLUMN) => Some(WriteRefused::StructurePending),
@@ -2628,18 +2642,19 @@ mod tests {
     #[test]
     fn data_and_missing_structure_sqlstates_are_refusals() {
         assert!(matches!(
-            classified_refusal(Some("22008"), Some("lt_7_c_2_check")),
+            classified_refusal(Some("22008"), Some("c_2"), Some("lt_7_c_2_check")),
             Some(super::WriteRefused::Invalid {
                 column: None,
+                physical: Some(ref physical),
                 constraint: Some(ref constraint),
-            }) if constraint == "lt_7_c_2_check"
+            }) if physical == "c_2" && constraint == "lt_7_c_2_check"
         ));
         assert!(matches!(
-            classified_refusal(Some("42703"), None),
+            classified_refusal(Some("42703"), None, None),
             Some(super::WriteRefused::StructurePending)
         ));
         assert!(matches!(
-            classified_refusal(Some("42P01"), None),
+            classified_refusal(Some("42P01"), None, None),
             Some(super::WriteRefused::MissingTable)
         ));
     }

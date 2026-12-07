@@ -1,5 +1,6 @@
 //! Validation and PostgreSQL row conversion for list item values.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -570,14 +571,8 @@ fn check_value(
         }
         ColumnKind::Number { decimals, min, max } => {
             let text = decimal_text(value, column)?;
-            let parts = DecimalParts::parse(text)
+            let parts = DecimalParts::parse(&text)
                 .ok_or_else(|| invalid_error(column, "Enter a decimal number."))?;
-            if parts.whole.len() > 15 {
-                return invalid(
-                    column,
-                    "Enter no more than 15 digits before the decimal point.",
-                );
-            }
             if decimals.is_some_and(|places| parts.fraction.len() > usize::from(places)) {
                 return invalid(
                     column,
@@ -587,10 +582,10 @@ fn check_value(
                     ),
                 );
             }
-            if decimals.is_none() && parts.fraction.len() > 15 {
+            if decimals.is_none() && parts.fraction.len() > 10 {
                 return invalid(
                     column,
-                    "Enter no more than 15 digits after the decimal point.",
+                    "Enter no more than 10 digits after the decimal point.",
                 );
             }
             if min
@@ -621,7 +616,7 @@ fn check_value(
         }
         ColumnKind::Currency { decimals, .. } => {
             let text = decimal_text(value, column)?;
-            let parts = DecimalParts::parse(text)
+            let parts = DecimalParts::parse(&text)
                 .ok_or_else(|| invalid_error(column, "Enter a decimal amount."))?;
             if parts.fraction.len() > usize::from(*decimals) || *decimals > 4 {
                 return invalid(column, format!("Use at most {decimals} decimal places."));
@@ -744,10 +739,38 @@ fn check_value(
     }
 }
 
-fn decimal_text(value: &Value, column: Uuid) -> Result<&str, ListError> {
-    value
-        .as_str()
-        .ok_or_else(|| invalid_error(column, "Enter the number as a decimal string."))
+fn decimal_text(value: &Value, column: Uuid) -> Result<Cow<'_, str>, ListError> {
+    match value {
+        Value::String(text) => Ok(Cow::Borrowed(text)),
+        Value::Number(number) => Ok(Cow::Owned(plain_json_number(number))),
+        _ => Err(invalid_error(column, "Enter a decimal number.")),
+    }
+}
+
+fn plain_json_number(number: &serde_json::Number) -> String {
+    let text = number.to_string();
+    let Some(marker) = text.find(['e', 'E']) else {
+        return text;
+    };
+    let exponent = text[marker + 1..].parse::<i32>().unwrap_or_default();
+    let mantissa = &text[..marker];
+    let (sign, unsigned) = mantissa
+        .strip_prefix('-')
+        .map_or(("", mantissa), |unsigned| ("-", unsigned));
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{whole}{fraction}");
+    let point = i32::try_from(whole.len()).unwrap_or(i32::MAX) + exponent;
+    if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+    } else if usize::try_from(point).is_ok_and(|point| point < digits.len()) {
+        let point = usize::try_from(point).unwrap_or_default();
+        format!("{sign}{}.{}", &digits[..point], &digits[point..])
+    } else {
+        let zeros = usize::try_from(point)
+            .unwrap_or(digits.len())
+            .saturating_sub(digits.len());
+        format!("{sign}{digits}{}", "0".repeat(zeros))
+    }
 }
 
 fn checked_person(
@@ -1282,7 +1305,117 @@ mod tests {
     }
 
     #[test]
-    fn number_json_number_is_refused() {
+    fn json_number_is_accepted() {
+        let column = id(11);
+        let resolved = resolved(
+            vec![field(
+                11,
+                ColumnKind::Number {
+                    decimals: None,
+                    min: None,
+                    max: None,
+                },
+            )],
+            Vec::new(),
+        );
+
+        let item = checked(
+            &resolved,
+            input(json!({ (column.to_string()): 12.5 }), json!({})),
+        );
+
+        assert_eq!(item.values[&column.to_string()], "12.5");
+    }
+
+    #[test]
+    fn json_number_with_exponent_is_accepted() {
+        let column = id(11);
+        let resolved = resolved(
+            vec![field(
+                11,
+                ColumnKind::Number {
+                    decimals: None,
+                    min: None,
+                    max: None,
+                },
+            )],
+            Vec::new(),
+        );
+        let value = serde_json::from_str::<Value>("1e20").expect("JSON number");
+
+        let item = checked(
+            &resolved,
+            input(json!({ (column.to_string()): value }), json!({})),
+        );
+
+        assert_eq!(item.values[&column.to_string()], "100000000000000000000");
+    }
+
+    #[test]
+    fn decimal_string_is_accepted() {
+        let column = id(11);
+        let resolved = resolved(
+            vec![field(
+                11,
+                ColumnKind::Number {
+                    decimals: Some(4),
+                    min: None,
+                    max: None,
+                },
+            )],
+            Vec::new(),
+        );
+
+        let item = checked(
+            &resolved,
+            input(
+                json!({ (column.to_string()): "12345678901234.5678" }),
+                json!({}),
+            ),
+        );
+
+        assert_eq!(item.values[&column.to_string()], "12345678901234.5678");
+    }
+
+    #[test]
+    fn minus_zero_is_stored_as_zero() {
+        let number = id(11);
+        let money = id(12);
+        let resolved = resolved(
+            vec![
+                field(
+                    11,
+                    ColumnKind::Number {
+                        decimals: None,
+                        min: None,
+                        max: None,
+                    },
+                ),
+                field(
+                    12,
+                    ColumnKind::Currency {
+                        code: "USD".into(),
+                        decimals: 2,
+                    },
+                ),
+            ],
+            Vec::new(),
+        );
+
+        let item = checked(
+            &resolved,
+            input(
+                json!({ (number.to_string()): -0.0, (money.to_string()): "-0" }),
+                json!({}),
+            ),
+        );
+
+        assert_eq!(item.values[&number.to_string()], "0");
+        assert_eq!(item.values[&money.to_string()], "0.00");
+    }
+
+    #[test]
+    fn eleven_places_without_decimals_is_refused() {
         let column = id(11);
         let resolved = resolved(
             vec![field(
@@ -1298,51 +1431,29 @@ mod tests {
 
         invalid(
             &resolved,
-            input(json!({ (column.to_string()): 12.5 }), json!({})),
+            input(json!({ (column.to_string()): "0.12345678901" }), json!({})),
             column,
         );
     }
 
     #[test]
-    fn number_digit_bounds_are_enforced() {
-        let fixed = id(11);
+    fn unbounded_number_fraction_limit_is_enforced() {
         let free = id(12);
         let resolved = resolved(
-            vec![
-                field(
-                    11,
-                    ColumnKind::Number {
-                        decimals: Some(2),
-                        min: None,
-                        max: None,
-                    },
-                ),
-                field(
-                    12,
-                    ColumnKind::Number {
-                        decimals: None,
-                        min: None,
-                        max: None,
-                    },
-                ),
-            ],
+            vec![field(
+                12,
+                ColumnKind::Number {
+                    decimals: None,
+                    min: None,
+                    max: None,
+                },
+            )],
             Vec::new(),
         );
 
         invalid(
             &resolved,
-            input(
-                json!({ (fixed.to_string()): "1000000000000000.00" }),
-                json!({}),
-            ),
-            fixed,
-        );
-        invalid(
-            &resolved,
-            input(
-                json!({ (fixed.to_string()): "1.00", (free.to_string()): "0.1234567890123456" }),
-                json!({}),
-            ),
+            input(json!({ (free.to_string()): "0.12345678901" }), json!({})),
             free,
         );
     }
