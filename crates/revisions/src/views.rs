@@ -296,6 +296,16 @@ mod tests {
     #[test]
     fn check_shape_refuses_over_limits() {
         let base = view();
+        assert!(view().check_shape().is_ok());
+
+        let mut five_sorts = base.clone();
+        five_sorts.sort = (0..5)
+            .map(|number| SortKey {
+                column: id(100 + number),
+                descending: false,
+            })
+            .collect();
+        assert!(five_sorts.check_shape().is_ok());
 
         let mut six_sorts = base.clone();
         six_sorts.sort = (0..6)
@@ -322,17 +332,60 @@ mod tests {
         }];
         assert!(too_many_ticked.check_shape().is_err());
 
+        let mut max_ticked = base.clone();
+        max_ticked.filters = vec![Filter {
+            column: id(10),
+            condition: Condition::AnyOf {
+                values: (0..200).map(|number| number.to_string()).collect(),
+            },
+        }];
+        assert!(max_ticked.check_shape().is_ok());
+
+        let mut max_ticked_ids = base.clone();
+        max_ticked_ids.filters = vec![Filter {
+            column: id(10),
+            condition: Condition::AnyOfIds {
+                ids: (0..200).map(|number| id(1_000 + number)).collect(),
+            },
+        }];
+        assert!(max_ticked_ids.check_shape().is_ok());
+
+        let mut too_many_ticked_ids = base.clone();
+        too_many_ticked_ids.filters = vec![Filter {
+            column: id(10),
+            condition: Condition::AnyOfIds {
+                ids: (0..201).map(|number| id(1_000 + number)).collect(),
+            },
+        }];
+        assert!(too_many_ticked_ids.check_shape().is_err());
+
+        let mut max_pins = base.clone();
+        max_pins.pinned = (0..50).map(|number| id(200 + number)).collect();
+        assert!(max_pins.check_shape().is_ok());
+
         let mut too_many_pins = base.clone();
         too_many_pins.pinned = (0..51).map(|number| id(200 + number)).collect();
         assert!(too_many_pins.check_shape().is_err());
+
+        let mut max_page_size = base.clone();
+        max_page_size.page_size = 200;
+        assert!(max_page_size.check_shape().is_ok());
 
         let mut bad_page_size = base.clone();
         bad_page_size.page_size = 30;
         assert!(bad_page_size.check_shape().is_err());
 
+        let mut minimum_width = base.clone();
+        minimum_width.columns[0].width = Some(60);
+        assert!(minimum_width.check_shape().is_ok());
+
         let mut too_narrow = base.clone();
         too_narrow.columns[0].width = Some(59);
         assert!(too_narrow.check_shape().is_err());
+
+        let mut maximum_width = base.clone();
+        maximum_width.columns[0].width = Some(800);
+        assert!(maximum_width.check_shape().is_ok());
 
         let mut too_wide = base;
         too_wide.columns[0].width = Some(900);
