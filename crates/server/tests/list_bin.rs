@@ -322,11 +322,35 @@ async fn bin_pages_with_before() {
     assert_eq!(first["more"], true);
     let before = first["entries"][1]["item"].as_str().unwrap();
 
-    let (status, second) = call(
+    let (status, compatible) = call(
         &w.server,
         &w.root,
         Method::GET,
         &format!("/api/lists/{}/bin?stage=1&limit=2&before={before}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{compatible}");
+    assert_eq!(compatible["entries"].as_array().unwrap().len(), 1);
+
+    let cursor = first["next"].as_str().unwrap();
+    let restored = Uuid::parse_str(before).unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{restored}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    deleted.retain(|item| item != before);
+
+    let (status, second) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/bin?stage=1&limit=2&before={cursor}", w.list),
         None,
     )
     .await;
@@ -338,6 +362,7 @@ async fn bin_pages_with_before() {
         .as_array()
         .unwrap()
         .iter()
+        .take(1)
         .chain(second["entries"].as_array().unwrap())
         .map(|entry| entry["item"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();

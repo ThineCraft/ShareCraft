@@ -46,8 +46,7 @@ async fn resolved_list(
     if node.kind != NodeKind::List {
         return Err(AccessError::NotFound.into());
     }
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    let resolved = schema::resolved(state, row.content_type).await?;
+    let (_, resolved) = schema::guard_list(state, list).await?;
     Ok((access, resolved))
 }
 
@@ -134,15 +133,10 @@ pub async fn lookup(
         return Err(AccessError::NotFound.into());
     }
     tree::require(&target_access, Perms::VIEW)?;
-    let target_row = state
-        .db()
-        .list(target)
-        .await?
-        .ok_or(AccessError::NotFound)?;
+    let (target_row, target_type) = schema::guard_list(state, target).await?;
     if target_row.unavailable {
         return Err(ListError::Unavailable);
     }
-    let target_type = schema::resolved(state, target_row.content_type).await?;
     if !target_type
         .field(shown)
         .is_some_and(|(field, _)| matches!(field.column.kind, ColumnKind::Text { .. }))

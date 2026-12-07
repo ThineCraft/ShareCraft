@@ -79,6 +79,9 @@ pub enum ListError {
     /// The requested list's type chain contains a definition that failed reconciliation.
     #[error("the list's content type is broken")]
     TypeBroken,
+    /// A list-route cursor or other transport-level setting is invalid.
+    #[error("the list request is invalid")]
+    InvalidRequest,
     /// The list's generated tables changed while this item was being saved; retry later.
     #[error("the list structure is pending")]
     StructurePending,

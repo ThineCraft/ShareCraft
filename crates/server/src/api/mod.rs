@@ -1246,6 +1246,7 @@ impl From<crate::lists::ListError> for ApiError {
             },
             ListError::TypeChanged => ApiError::TypeChanged,
             ListError::TypeBroken => ApiError::TypeBroken,
+            ListError::InvalidRequest => ApiError::InvalidRequest,
             ListError::StructurePending => ApiError::StructurePending,
             ListError::TooLarge => ApiError::TooLarge,
             ListError::Unavailable => ApiError::Unavailable,

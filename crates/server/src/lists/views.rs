@@ -236,8 +236,7 @@ async fn list_context(
         return Err(AccessError::NotFound.into());
     }
     tree::require(&access, needed)?;
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    let resolved = schema::resolved(state, row.content_type).await?;
+    let (row, resolved) = schema::guard_list(state, list).await?;
     Ok((node, access, row, resolved))
 }
 

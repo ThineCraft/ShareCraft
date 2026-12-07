@@ -66,7 +66,7 @@ pub(crate) struct DeleteItemQuery {
 #[derive(Deserialize)]
 pub(crate) struct BinQuery {
     stage: u8,
-    before: Option<Uuid>,
+    before: Option<String>,
     #[serde(default = "default_bin_limit")]
     limit: usize,
 }
@@ -652,23 +652,15 @@ async fn list_out(
     if node.kind != NodeKind::List {
         return Err(ApiError::NotFound);
     }
-    let list = state
-        .db()
-        .list(id.0)
+    let (list, resolved) = crate::lists::schema::guard_list_with_schema(state, id.0, schema)
         .await
-        .map_err(|error| ApiError::unavailable(&error))?
-        .ok_or(ApiError::NotFound)?;
+        .map_err(ApiError::from)?;
     let content_type = state
         .db()
         .content_type(list.content_type)
         .await
         .map_err(|error| ApiError::unavailable(&error))?
         .ok_or(ApiError::Unavailable)?;
-    let resolved = match schema {
-        Some(schema) => schema.resolve(list.content_type),
-        None => crate::lists::schema::resolved(state, list.content_type).await,
-    }
-    .map_err(ApiError::from)?;
     Ok(json!({
         "id": node.id.0,
         "name": node.name,

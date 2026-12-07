@@ -52,6 +52,8 @@ pub struct BinPage {
     pub entries: Vec<BinEntry>,
     /// Whether another entry follows this page.
     pub more: bool,
+    /// Opaque keyset cursor for the following page, when one exists.
+    pub next: Option<String>,
 }
 
 /// One deleted item shown in a list's recycle bin.
@@ -182,7 +184,7 @@ async fn save_item_locked(
         Perms::ADD
     };
     tree::require(&access, needs)?;
-    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let (list_row, resolved) = schema::guard_list(state, list).await?;
     if list_row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
     }
@@ -195,7 +197,6 @@ async fn save_item_locked(
     if item.is_some() && previous.is_none() {
         return Err(AccessError::NotFound.into());
     }
-    let resolved = schema::resolved(state, list_row.content_type).await?;
     let people = state
         .db()
         .users()
@@ -362,7 +363,7 @@ pub async fn patch_item(
     let _guard = locks::one(list).await;
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::EDIT)?;
-    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let (_, resolved) = schema::guard_list(state, list).await?;
     let current_version = state
         .db()
         .item_version(list, item)
@@ -375,7 +376,6 @@ pub async fn patch_item(
         .await?
         .filter(live_item)
         .ok_or(AccessError::NotFound)?;
-    let resolved = schema::resolved(state, list_row.content_type).await?;
     for (key, value) in values {
         let column = Uuid::parse_str(&key).unwrap_or_default();
         let Some((field, group)) = resolved.field(column) else {
@@ -421,6 +421,7 @@ pub async fn item(
 ) -> Result<(ItemRecord, String), ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
+    schema::guard_list(state, list).await?;
     let version = state
         .db()
         .item_version(list, item)
@@ -449,6 +450,7 @@ pub async fn history(
 ) -> Result<HistoryPage, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
+    schema::guard_list(state, list).await?;
     read_git_item(state, list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
@@ -511,6 +513,7 @@ pub async fn version(
 ) -> Result<ItemRecord, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
+    schema::guard_list(state, list).await?;
     read_git_item(state, list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
@@ -534,6 +537,7 @@ pub async fn restore(
 ) -> Result<SavedItem, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::EDIT)?;
+    schema::guard_list(state, list).await?;
     let current = read_current_item(state, list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
@@ -602,7 +606,7 @@ pub async fn bin(
     actor: &User,
     list: Uuid,
     stage: u8,
-    before: Option<Uuid>,
+    before: Option<String>,
     limit: usize,
 ) -> Result<BinPage, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
@@ -612,30 +616,27 @@ pub async fn bin(
     } else if stage != 1 {
         return Err(AccessError::WrongPlace.into());
     }
-    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let (list_row, resolved) = schema::guard_list(state, list).await?;
     if list_row.unavailable {
         return Err(ListError::Unavailable);
     }
-    let resolved = schema::resolved(state, list_row.content_type).await?;
     let title = title_column(&resolved);
-    let rows = state.db().list_bin(list, i16::from(stage)).await?;
-    let start = before.map_or(0, |before| {
-        rows.iter()
-            .position(|row| row.item == before)
-            .map_or(rows.len(), |position| position + 1)
-    });
-    let mut entries = Vec::with_capacity(limit.saturating_add(1));
-    for rows in rows.get(start..).unwrap_or_default().chunks(100) {
+    let before = resolve_bin_cursor(state, list, stage, before.as_deref()).await?;
+    let wanted = i64::try_from(limit.saturating_add(1)).map_err(git_error)?;
+    let mut rows = state
+        .db()
+        .list_bin_page(list, i16::from(stage), before, wanted)
+        .await?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = if more {
+        rows.last().map(encode_bin_cursor)
+    } else {
+        None
+    };
+    let mut entries = Vec::with_capacity(rows.len());
+    for rows in rows.chunks(100) {
         for (row, record) in read_bin_batch(state, list, rows.to_vec()).await? {
-            if state
-                .db()
-                .any_item_version(list, row.item)
-                .await?
-                .as_deref()
-                != Some(row.version.as_str())
-            {
-                continue;
-            }
             let deleted_at = row.deleted_at.format(&Rfc3339).map_err(git_error)?;
             let stage = u8::try_from(row.stage).map_err(git_error)?;
             let entry = match record {
@@ -660,19 +661,52 @@ pub async fn bin(
                 }
             };
             entries.push(entry);
-            if entries.len() > limit {
-                entries.pop();
-                return Ok(BinPage {
-                    entries,
-                    more: true,
-                });
-            }
         }
     }
     Ok(BinPage {
         entries,
-        more: false,
+        more,
+        next,
     })
+}
+
+async fn resolve_bin_cursor(
+    state: &AppState,
+    list: Uuid,
+    stage: u8,
+    before: Option<&str>,
+) -> Result<Option<(OffsetDateTime, Uuid)>, ListError> {
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    if let Some(cursor) = decode_bin_cursor(before) {
+        return Ok(Some(cursor));
+    }
+    let item = Uuid::parse_str(before).map_err(|_| ListError::InvalidRequest)?;
+    let row = state
+        .db()
+        .list_bin_item(list, item)
+        .await?
+        .filter(|row| row.stage == i16::from(stage))
+        .ok_or(ListError::InvalidRequest)?;
+    Ok(Some((row.deleted_at, row.item)))
+}
+
+fn encode_bin_cursor(row: &records::ListBinRow) -> String {
+    format!(
+        "1.{}.{}",
+        row.deleted_at.unix_timestamp_nanos(),
+        row.item.simple()
+    )
+}
+
+fn decode_bin_cursor(cursor: &str) -> Option<(OffsetDateTime, Uuid)> {
+    let cursor = cursor.strip_prefix("1.")?;
+    let (timestamp, item) = cursor.split_once('.')?;
+    let timestamp = timestamp.parse().ok()?;
+    let deleted_at = OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok()?;
+    let item = Uuid::parse_str(item).ok()?;
+    Some((deleted_at, item))
 }
 
 async fn read_bin_batch(
@@ -876,7 +910,7 @@ async fn require_bin_access(
 ) -> Result<(), ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, needs)?;
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let (row, _) = schema::guard_list(state, list).await?;
     if row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
     }
@@ -1215,8 +1249,7 @@ pub async fn readable_lists(
     actor: &User,
     list: Uuid,
 ) -> Result<Vec<Uuid>, ListError> {
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    let resolved = schema::resolved(state, row.content_type).await?;
+    let (_, resolved) = schema::guard_list(state, list).await?;
     let mut candidates = HashSet::new();
     lookup_lists(&resolved.root, &mut candidates);
     let mut readable = Vec::new();
@@ -1242,11 +1275,10 @@ pub async fn page(
 ) -> Result<ItemPage, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let (row, _) = schema::guard_list(state, list).await?;
     if row.unavailable {
         return Err(ListError::Unavailable);
     }
-    schema::resolved(state, row.content_type).await?;
     let map = state.db().list_map(list).await?;
     let items = state
         .db()
@@ -1292,8 +1324,7 @@ async fn upgrade_for_display(
     list: Uuid,
     mut record: ItemRecord,
 ) -> Result<ItemRecord, ListError> {
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    let resolved = schema::resolved(state, row.content_type).await?;
+    let (_, resolved) = schema::guard_list(state, list).await?;
     record.content_type = TypeRef {
         id: resolved.id,
         version: resolved.version,
@@ -1735,11 +1766,27 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        accepted_versions, changed_fields, changed_from, collect_lookups,
-        entry_ids_not_in_previous, purge_selection_matches, purge_stage_allowed,
+        accepted_versions, changed_fields, changed_from, collect_lookups, decode_bin_cursor,
+        encode_bin_cursor, entry_ids_not_in_previous, purge_selection_matches, purge_stage_allowed,
         read_accepted_item_at, refused_column, restore_input,
     };
     use crate::lists::{ResolvedField, ResolvedGroup};
+
+    #[test]
+    fn bin_cursor_round_trips_its_keyset() {
+        let row = records::ListBinRow {
+            item: Uuid::new_v4(),
+            version: "version".into(),
+            deleted_at: time::OffsetDateTime::from_unix_timestamp_nanos(1_234_567_890_123)
+                .expect("timestamp"),
+            stage: 1,
+        };
+
+        assert_eq!(
+            decode_bin_cursor(&encode_bin_cursor(&row)),
+            Some((row.deleted_at, row.item))
+        );
+    }
 
     #[test]
     fn timed_purge_requires_the_selected_version_and_deletion() {

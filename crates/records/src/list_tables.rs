@@ -901,8 +901,14 @@ impl Db {
         .map_err(DbError::from)
     }
 
-    /// Lists one stage of a list's bin, newest deletion first.
-    pub async fn list_bin(&self, list: Uuid, stage: i16) -> Result<Vec<ListBinRow>, DbError> {
+    /// Lists one keyset page of a list's bin, newest deletion first.
+    pub async fn list_bin_page(
+        &self,
+        list: Uuid,
+        stage: i16,
+        before: Option<(OffsetDateTime, Uuid)>,
+        limit: i64,
+    ) -> Result<Vec<ListBinRow>, DbError> {
         if !matches!(stage, 1 | 2) {
             return Err(DbError::new("unknown list bin stage"));
         }
@@ -914,15 +920,21 @@ impl Db {
         if !safe_table(&table) {
             return Err(DbError::new("unsafe generated item table identifier"));
         }
+        let query = format!(
+            "select id, version, deleted_at, coalesce(bin_stage, 1::smallint) from {table} \
+             where deleted_at is not null and coalesce(bin_stage, 1) = $1 \
+             and ($2::timestamptz is null or (deleted_at, id) < ($2, $3)) \
+             order by deleted_at desc, id desc limit $4"
+        );
+        let (deleted_at, item) = before.unzip();
         let rows: Vec<(Uuid, String, OffsetDateTime, i16)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "select id, version, deleted_at, coalesce(bin_stage, 1::smallint) from {table} \
-                 where deleted_at is not null and coalesce(bin_stage, 1) = $1 \
-                 order by deleted_at desc, id desc"
-            )))
-            .bind(stage)
-            .fetch_all(self.pool())
-            .await?;
+            sqlx::query_as(sqlx::AssertSqlSafe(query))
+                .bind(stage)
+                .bind(deleted_at)
+                .bind(item)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?;
         Ok(rows
             .into_iter()
             .map(|(item, version, deleted_at, stage)| ListBinRow {

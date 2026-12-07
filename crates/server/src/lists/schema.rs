@@ -467,6 +467,35 @@ pub async fn resolved(state: &AppState, type_id: Uuid) -> Result<ResolvedType, L
         .map_err(serving_structure_error)
 }
 
+/// Loads one list row and applies the serving-time broken-definition check shared by list routes.
+///
+/// # Errors
+/// Returns `NotFound` for an unknown list, or the same schema errors as [`resolved`].
+pub async fn guard_list(
+    state: &AppState,
+    list: Uuid,
+) -> Result<(records::ListRow, ResolvedType), ListError> {
+    guard_list_with_schema(state, list, None).await
+}
+
+/// Applies [`guard_list`] using an already-read schema snapshot when a caller is serving several
+/// lists together.
+///
+/// # Errors
+/// Returns `NotFound` for an unknown list, or the same schema errors as [`resolved`].
+pub async fn guard_list_with_schema(
+    state: &AppState,
+    list: Uuid,
+    schema: Option<&SchemaSnapshot>,
+) -> Result<(records::ListRow, ResolvedType), ListError> {
+    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let resolved = match schema {
+        Some(schema) => schema.resolve(row.content_type),
+        None => resolved(state, row.content_type).await,
+    }?;
+    Ok((row, resolved))
+}
+
 fn serving_structure_error(error: StructureError) -> ListError {
     match error {
         StructureError::BrokenDefinition(_) => ListError::TypeBroken,

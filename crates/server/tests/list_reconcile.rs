@@ -513,6 +513,60 @@ async fn broken_type_fails_only_its_lists() {
     let w = World::new().await;
     let saved = w.add("Broken record").await;
     let item = saved["item"]["id"].as_str().unwrap();
+    let item_version = saved["version"].as_str().unwrap();
+    let stage_one = w.add("Stage one").await;
+    let stage_one_id = stage_one["item"]["id"].as_str().unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::DELETE,
+        &format!(
+            "/api/lists/{}/items/{stage_one_id}?version={}",
+            w.list,
+            stage_one["version"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let stage_two = w.add("Stage two").await;
+    let stage_two_id = stage_two["item"]["id"].as_str().unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::DELETE,
+        &format!(
+            "/api/lists/{}/items/{stage_two_id}?version={}",
+            w.list,
+            stage_two["version"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{stage_two_id}/second-stage", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let healthy_column = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": healthy_column, "name": "Healthy title", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let healthy_type = Uuid::new_v4();
     let (status, body) = call(
         &w.server,
@@ -521,13 +575,38 @@ async fn broken_type_fails_only_its_lists() {
         "/api/types",
         Some(json!({
             "id": healthy_type, "name": "Healthy record", "description": "", "parent": null,
-            "fields": [field(w.title, false)], "changes": [], "groups": []
+            "fields": [field(healthy_column, false)], "changes": [], "groups": []
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let healthy =
         World::create_list(&w.server, &w.root, w.site, healthy_type, "Healthy records").await;
+    let child_type = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": child_type, "name": "Child record", "description": "",
+            "parent": w.content_type, "fields": [], "groups": [],
+            "changes": [{
+                "change": "add_group",
+                "under": null,
+                "group": {
+                    "id": Uuid::new_v4(),
+                    "name": "Child details",
+                    "repeating": false,
+                    "fields": [],
+                    "groups": []
+                }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let child = World::create_list(&w.server, &w.root, w.site, child_type, "Child records").await;
     sqlx::query("update schema_sync set broken_types = array[$1]::uuid[] where only_row")
         .bind(w.content_type)
         .execute(w.db.db.test_pool())
@@ -535,6 +614,7 @@ async fn broken_type_fails_only_its_lists() {
         .unwrap();
 
     let routes = [
+        (Method::GET, format!("/api/lists/{}", w.list), None),
         (Method::GET, format!("/api/lists/{}/items", w.list), None),
         (
             Method::POST,
@@ -562,12 +642,54 @@ async fn broken_type_fails_only_its_lists() {
             format!("/api/lists/{}/lookup/{}?q=", w.list, w.title),
             None,
         ),
+        (
+            Method::GET,
+            format!("/api/lists/{}/items/{item}/history", w.list),
+            None,
+        ),
+        (
+            Method::DELETE,
+            format!("/api/lists/{}/items/{item}?version={item_version}", w.list),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/lists/{}/bin/{stage_one_id}/restore", w.list),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/lists/{}/bin/{stage_one_id}/second-stage", w.list),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/lists/{}/bin/{stage_two_id}/purge", w.list),
+            None,
+        ),
     ];
     for (method, path, body) in routes {
         let (status, broken) = call(&w.server, &w.root, method, &path, body).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {broken}");
         assert_eq!(broken["error"], "type_broken", "{path}: {broken}");
     }
+    let (status, page) = w.page(healthy).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let (status, ancestor) = w.page(child).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ancestor}");
+    assert_eq!(ancestor["error"], "type_broken");
+
+    sqlx::query(
+        "update schema_sync set broken_types = '{}'::uuid[], broken_columns = array[$1]::uuid[] \
+         where only_row",
+    )
+    .bind(w.title)
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
+    let (status, broken_column) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{broken_column}");
+    assert_eq!(broken_column["error"], "type_broken");
     let (status, page) = w.page(healthy).await;
     assert_eq!(status, StatusCode::OK, "{page}");
 }
@@ -656,6 +778,16 @@ async fn missing_table_marks_unavailable_but_a_race_does_not() {
             .unwrap()
             .unavailable
     );
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop trigger {trigger} on {racing_item_table}"
+    )))
+    .execute(w.db.db.test_pool())
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop function {function}()")))
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
