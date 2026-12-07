@@ -18,7 +18,7 @@ import {
 import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { editable, finishEdit, primarySortAria, startEdit } from './grid-model.js';
 import { drop, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
-import { conflictReloadOptions, hydrateResolved, visibleRootFields } from './list-page-model.js';
+import { conflictReloadOptions, createBinPager, hydrateResolved, visibleRootFields } from './list-page-model.js';
 import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
 import {
   columnCanSort,
@@ -53,6 +53,7 @@ let queryState = null;
 const expandedItems = new Map();
 const expandedRows = new Set();
 let draggedCardId = null;
+let binPager = null;
 
 await boot();
 
@@ -102,6 +103,7 @@ function wirePage() {
   $('item-history').addEventListener('click', openHistory);
   $('close-history').addEventListener('click', () => showPanel('item-panel'));
   $('more-history').addEventListener('click', () => loadHistory(false));
+  $('more-bin').addEventListener('click', () => loadBin(false));
   $('close-bin').addEventListener('click', closeBin);
   $('reload-item').addEventListener('click', reloadItem);
   addEventListener('beforeunload', (event) => {
@@ -518,8 +520,9 @@ async function setPresentation(mode, columnId = null) {
       order: current.kanban?.column === chosen.column.id ? current.kanban.order ?? [] : [],
     } : null,
   };
-  await viewBar.update(next, { reload: false });
-  if (queryState) {
+  const reload = current.mode !== mode;
+  await viewBar.update(next, { reload });
+  if (!reload && queryState) {
     queryState.view = next;
     redrawQuery({ kind: 'mode', id: mode });
   }
@@ -603,7 +606,7 @@ function kanbanCard(row, boardLanes, field, fields) {
   open.addEventListener('click', () => openItem(item.id, open));
   const values = details.map(({ field: visible }) => h('p', { class: 'meta' },
     h('strong', {}, `${visible.column.name}: `),
-    formatValue(visible.column, item.values?.[visible.column.id], regionalSettings().language, regionalSettings().timeZone) || 'â€”'));
+    formatValue(visible.column, item.values?.[visible.column.id], regionalSettings().language, regionalSettings().timeZone) || '\u2014'));
   const move = h('details', { class: 'list-card-move' }, h('summary', {}, 'Move to'),
     h('div', { class: 'toolbar' }, ...boardLanes
       .filter((lane) => lane.value !== (item.values?.[field.column.id] ?? null))
@@ -1242,17 +1245,22 @@ async function openBin(trigger) {
   await loadBin();
 }
 
-async function loadBin() {
+async function loadBin(reset = true) {
   showMessage($('bin-error'), '');
-  const answers = await Promise.all([
-    api('GET', `/lists/${seg(listId)}/bin?stage=1`),
-    ...(listInfo.can.manage ? [api('GET', `/lists/${seg(listId)}/bin?stage=2`)] : []),
-  ]);
-  const failed = answers.find((answer) => !answer.ok);
-  if (failed) return showMessage($('bin-error'), messageFor(failed.error));
-  const entries = answers.flatMap((answer) => answer.data.entries ?? []);
-  $('bin-list').replaceChildren(...entries.map(binRow));
-  $('bin-empty').hidden = entries.length !== 0;
+  const first = reset || !binPager;
+  if (first) {
+    binPager = createBinPager(listInfo.can.manage ? [1, 2] : [1], (stage, before) => {
+      const cursor = before ? `&before=${seg(before)}` : '';
+      return api('GET', `/lists/${seg(listId)}/bin?stage=${stage}${cursor}`);
+    });
+  }
+  $('more-bin').disabled = true;
+  const result = await (first ? binPager.reset() : binPager.more());
+  $('more-bin').disabled = false;
+  if (!result.ok) return showMessage($('bin-error'), messageFor(result.error));
+  $('bin-list').replaceChildren(...result.entries.map(binRow));
+  $('bin-empty').hidden = result.entries.length !== 0;
+  $('more-bin').hidden = !result.more;
 }
 
 function binRow(entry) {

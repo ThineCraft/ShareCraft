@@ -303,6 +303,58 @@ async fn status_and_relative_date_sorted_by_supplier_then_date() {
 }
 
 #[tokio::test]
+async fn query_rows_carry_version() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let created = w.add("Open", "Before", "2026-01-01").await;
+    let item = created["item"]["id"].as_str().unwrap();
+    let path = format!("/api/lists/{}/items/{item}", w.list);
+    let (query_status, query) = w
+        .query(json!({ "offset": 0, "limit": 25, "tz": "UTC" }))
+        .await;
+    assert_eq!(query_status, StatusCode::OK, "{query}");
+    let row = query["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == item)
+        .unwrap();
+    let query_version = row["version"].clone();
+
+    let (get_status, current) = call(&w.server, &w.root, Method::GET, &path, None).await;
+    assert_eq!(get_status, StatusCode::OK, "{current}");
+    assert_eq!(query_version, current["version"]);
+
+    let (save_status, saved) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &path,
+        Some(json!({
+            "values": { (w.supplier.to_string()): "Current" },
+            "version": current["version"]
+        })),
+    )
+    .await;
+    assert_eq!(save_status, StatusCode::OK, "{saved}");
+
+    let (stale_status, stale) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &path,
+        Some(json!({
+            "values": { (w.supplier.to_string()): "Stale" },
+            "version": query_version
+        })),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"], "item_changed");
+    assert_eq!(stale["version"], saved["version"]);
+}
+
+#[tokio::test]
 async fn shared_view_needs_manage_site() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;

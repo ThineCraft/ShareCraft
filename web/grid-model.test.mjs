@@ -13,6 +13,11 @@ test('lookups and people are not editable in the grid', () => {
   assert.equal(editable(field({ kind: 'person', multiple: false })), false);
 });
 
+test('multiline text is not editable in the grid', () => {
+  assert.equal(editable(field({ kind: 'text', multiline: true, max_length: 2000 })), false);
+  assert.equal(editable(field({ kind: 'text', multiline: false, max_length: 255 })), true);
+});
+
 test('finishEdit refuses 2026-02-30', () => {
   const date = field({ kind: 'date', time: false });
   const edit = startEdit({ item: { id: 'item-1', values: { 'date-column': '2026-02-28' } }, version: 'v1' }, date);

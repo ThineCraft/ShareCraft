@@ -54,6 +54,28 @@ export function queryBody(state, offset, timeZone) {
   return toQuery(state.view, offset, timeZone, state.saved);
 }
 
+/** Loads one table page or every Kanban row in the query route's largest windows. */
+export async function loadQueryPages(request, state, offset, timeZone) {
+  const kanban = state.view.mode === 'kanban';
+  const limit = kanban ? 200 : state.view.page_size;
+  let nextOffset = kanban ? 0 : offset;
+  let first = null;
+  const items = [];
+  while (true) {
+    const result = await request({ ...queryBody(state, nextOffset, timeZone), limit });
+    if (!result.ok) return result;
+    const data = result.data ?? {};
+    first ??= data;
+    const page = Array.isArray(data.items) ? data.items : [];
+    items.push(...page);
+    const total = Number(data.total) || 0;
+    if (!kanban || items.length >= total || page.length === 0) {
+      return { ...result, data: { ...first, items, total } };
+    }
+    nextOffset += page.length;
+  }
+}
+
 /** Mirrors the server's item-level multi-value sorting restriction. */
 export function columnCanSort(column) {
   const kind = column?.kind?.kind ?? column?.kind;
@@ -330,10 +352,12 @@ export function createListViews({
     const requestedSaved = copy(saved);
     const requestedOffset = offset;
     return latestQuery.run(async () => {
-      const result = await api('POST', `/lists/${seg(listId)}/query`, queryBody({
-        view: requestedView,
-        saved: requestedSaved,
-      }, requestedOffset, timeZone));
+      const result = await loadQueryPages(
+        (body) => api('POST', `/lists/${seg(listId)}/query`, body),
+        { view: requestedView, saved: requestedSaved },
+        requestedOffset,
+        timeZone,
+      );
       if (!result.ok) return { result };
       const queryTotal = Number(result.data?.total) || 0;
       const reconciled = await reconcilePins(result.data, requestedView, requestedSaved, requestedOffset);

@@ -10,6 +10,7 @@ export function editable(field) {
   const column = field?.column;
   const kind = kindName(column);
   if (!column || field.uses?.hidden || field.uses?.read_only || !EDITABLE_KINDS.has(kind)) return false;
+  if (kind === 'text' && column.kind?.multiline) return false;
   return kind !== 'choice' || !column.kind?.multiple;
 }
 

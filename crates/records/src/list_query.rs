@@ -469,6 +469,18 @@ fn push_order(
     Ok(())
 }
 
+fn query_item(list: Uuid, map: &ListMap, row: Value) -> Result<Value, QueryError> {
+    let version = row
+        .get("version")
+        .cloned()
+        .ok_or_else(|| DbError::new("generated item row had no version"))?;
+    let mut item = page_item(list, map, row)?;
+    item.as_object_mut()
+        .ok_or_else(|| DbError::new("query item was not an object"))?
+        .insert("version".to_owned(), version);
+    Ok(item)
+}
+
 impl Db {
     /// Executes one view as filtered count, pinned rows, and one stable page.
     pub async fn query_items(
@@ -543,12 +555,12 @@ impl Db {
         let items = serde_json::from_value::<Vec<Value>>(items)
             .map_err(DbError::new)?
             .into_iter()
-            .map(|row| page_item(map.list, map, row).map_err(QueryError::from))
+            .map(|row| query_item(map.list, map, row))
             .collect::<Result<Vec<_>, _>>()?;
         let pinned = serde_json::from_value::<Vec<Value>>(pinned)
             .map_err(DbError::new)?
             .into_iter()
-            .map(|row| page_item(map.list, map, row).map_err(QueryError::from))
+            .map(|row| query_item(map.list, map, row))
             .collect::<Result<Vec<_>, _>>()?;
         let total = u64::try_from(total).map_err(DbError::new)?;
 

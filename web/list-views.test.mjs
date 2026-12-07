@@ -8,6 +8,7 @@ import {
   focusControl,
   hasNextPage,
   initialViewId,
+  loadQueryPages,
   normaliseViewsAnswer,
   pagerRange,
   queryBody,
@@ -101,6 +102,34 @@ test('queryBody sends changed sort', () => {
     limit: 50,
     tz: 'UTC',
   });
+});
+
+test('kanban queries the full result set in 200-row windows', async () => {
+  const calls = [];
+  const rows = Array.from({ length: 225 }, (_, index) => ({ id: `item-${index + 1}` }));
+  const request = async (body) => {
+    calls.push(body);
+    return {
+      ok: true,
+      data: {
+        items: rows.slice(body.offset, body.offset + body.limit),
+        pinned: body.offset === 0 ? [{ id: 'pinned' }] : [],
+        total: rows.length,
+        dropped: 0,
+      },
+    };
+  };
+  const view = savedView({ mode: 'kanban', kanban: { column: 'status', order: [] }, page_size: 25 });
+
+  const result = await loadQueryPages(request, { view, saved: structuredClone(view) }, 0, 'UTC');
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls.map(({ offset, limit }) => ({ offset, limit })), [
+    { offset: 0, limit: 200 },
+    { offset: 200, limit: 200 },
+  ]);
+  assert.equal(result.data.items.length, 225);
+  assert.deepEqual(result.data.pinned, [{ id: 'pinned' }]);
 });
 
 test('a stale query answer is not drawn', async () => {
