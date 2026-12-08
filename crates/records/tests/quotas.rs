@@ -12,6 +12,8 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use collab_core::ids::{DocId, NodeId, UserId};
 use common::{delete, document_in, new_id, put, site, user};
 use records::test_support::TestDb;
@@ -245,7 +247,7 @@ async fn usage_rebuild_counts_live_and_binned_versions() {
 
     db.flag_usage_rebuild().await.unwrap();
     assert!(db.usage_rebuild_flagged().await.unwrap());
-    db.rebuild_usage(true).await.unwrap();
+    db.rebuild_usage(true, &HashMap::new()).await.unwrap();
     assert!(!db.usage_rebuild_flagged().await.unwrap());
     assert_eq!(db.site_usage(site).await.unwrap().used, 4330);
 
@@ -290,7 +292,7 @@ async fn usage_rebuild_counts_live_and_binned_versions() {
     assert_eq!(db.site_usage(site).await.unwrap().used, 300);
     assert_eq!(db.site_usage(other).await.unwrap().used, 30);
 
-    db.rebuild_usage(true).await.unwrap();
+    db.rebuild_usage(true, &HashMap::new()).await.unwrap();
     assert_eq!(db.site_usage(site).await.unwrap().used, 300);
     assert_eq!(db.site_usage(other).await.unwrap().used, 30);
 
@@ -363,7 +365,7 @@ async fn connected_library_versions_are_exempt_until_disconnect() {
     assert_eq!(db.site_usage(site).await.unwrap().used, 7);
 
     db.flag_usage_rebuild().await.unwrap();
-    db.rebuild_usage(true).await.unwrap();
+    db.rebuild_usage(true, &HashMap::new()).await.unwrap();
     assert_eq!(db.site_usage(site).await.unwrap().used, 7);
 
     let old = db.node(purged.into()).await.unwrap().unwrap();
@@ -416,7 +418,7 @@ async fn sizes_missing_are_filled() {
         .await
         .unwrap();
     assert!(db.revision_sizes_missing().await.unwrap().is_empty());
-    db.rebuild_usage(true).await.unwrap();
+    db.rebuild_usage(true, &HashMap::new()).await.unwrap();
     assert_eq!(db.site_usage(site).await.unwrap().used, 77);
 }
 
@@ -430,7 +432,7 @@ async fn purge_with_unknown_sizes_flags_a_rebuild() {
     let (site, library) = site_with_library(&test, root.id).await;
     let doc = document_in(&test, root.id, library, site, "old.txt").await;
     db.append_revision(None, &record(doc, 1, 0)).await.unwrap();
-    db.rebuild_usage(true).await.unwrap();
+    db.rebuild_usage(true, &HashMap::new()).await.unwrap();
     sqlx::query("update revisions set size = null")
         .execute(db.test_pool())
         .await

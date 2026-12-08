@@ -7,6 +7,7 @@ pub mod schema;
 pub mod search;
 pub mod structure;
 pub mod tables;
+pub mod usage;
 pub mod values;
 pub mod views;
 pub mod worker;

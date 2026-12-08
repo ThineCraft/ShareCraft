@@ -9,6 +9,7 @@
 
 mod common;
 
+use collab_core::ids::NodeId;
 use common::{Site, TestServer, TestUser, spawn_server};
 use reqwest::{Method, StatusCode};
 use revisions::{Author, ListChange};
@@ -63,6 +64,7 @@ async fn grant(server: &Site, root: &TestUser, node: Uuid, user: &TestUser, role
 struct World {
     server: TestServer,
     root: TestUser,
+    site: Uuid,
     list: Uuid,
     content_type: Uuid,
     title: Uuid,
@@ -165,6 +167,7 @@ impl World {
         Self {
             server,
             root,
+            site,
             list,
             content_type,
             title,
@@ -1610,4 +1613,50 @@ async fn one_line_matches_both_conditions() {
     .await
     .unwrap();
     assert!(exists);
+}
+
+#[tokio::test]
+async fn rebuilt_usage_matches_reserved_bytes() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let mut saved = w.add("First version").await;
+    for title in ["Second version is longer", "Third"] {
+        let mut update = json!({
+            "version": saved["version"],
+            "values": saved["item"]["values"],
+            "groups": saved["item"]["groups"]
+        });
+        update["values"][w.title.to_string()] = json!(title);
+        let (status, changed) = call(
+            &w.server,
+            &w.root,
+            Method::PUT,
+            &format!(
+                "/api/lists/{}/items/{}",
+                w.list,
+                saved["item"]["id"].as_str().unwrap()
+            ),
+            Some(update),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        saved = changed;
+    }
+    w.add("Another item").await;
+
+    let db = w.server.records_db();
+    let reserved = db.site_usage(NodeId(w.site)).await.unwrap().used;
+    assert!(reserved > 0);
+    sqlx::query("update site_usage set used = 0 where site_id = $1")
+        .bind(w.site)
+        .execute(db.test_pool())
+        .await
+        .unwrap();
+    let list_bytes = server::lists::usage::list_bytes(w.server.state().await)
+        .await
+        .unwrap();
+    db.rebuild_usage(true, &list_bytes).await.unwrap();
+    let rebuilt = db.site_usage(NodeId(w.site)).await.unwrap().used;
+
+    assert_eq!(rebuilt, reserved);
 }

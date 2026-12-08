@@ -16,7 +16,7 @@
 //! of the recorded revisions ([`Db::rebuild_usage`], when a flag asks for it), `reserved` from
 //! the open upload sessions at each start ([`Db::reset_reservations`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use collab_core::ids::{DocId, NodeId, UserId};
 use serde_json::json;
@@ -670,12 +670,16 @@ impl Db {
         Ok(())
     }
 
-    /// Sets every site's usage to the sum of the recorded sizes of every version of every
-    /// ordinary item in it that is not purged (live or in its bins), in one transaction;
-    /// descendants of connected libraries are exempt and a version whose size is not known
-    /// counts nothing. With `complete` (every size was known), the flags asking for this are
-    /// cleared.
-    pub async fn rebuild_usage(&self, complete: bool) -> Result<(), DbError> {
+    /// Sets every site's usage to its ordinary document-version bytes plus the supplied bytes
+    /// of every saved list-item version, in one transaction. Purged ordinary items and
+    /// descendants of connected libraries are exempt, and an ordinary version whose size is
+    /// not known counts nothing. With `complete` (every size was known), the flags asking for
+    /// this are cleared.
+    pub async fn rebuild_usage(
+        &self,
+        complete: bool,
+        list_bytes: &HashMap<Uuid, i64>,
+    ) -> Result<(), DbError> {
         let mut tx = self.pool().begin().await?;
         sqlx::query(
             "insert into site_usage (site_id) select id from nodes \
@@ -701,6 +705,13 @@ impl Db {
                   where n.site_id = u.site_id and n.purged_at is null), 0)"
         };
         sqlx::query(sql).execute(&mut *tx).await?;
+        for (site, bytes) in list_bytes {
+            sqlx::query("update site_usage set used = used + $2 where site_id = $1")
+                .bind(site)
+                .bind(bytes)
+                .execute(&mut *tx)
+                .await?;
+        }
         if complete {
             sqlx::query("delete from usage_flags where name in ($1, $2)")
                 .bind(USAGE_UPGRADE)

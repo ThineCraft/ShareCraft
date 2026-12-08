@@ -589,7 +589,17 @@ pub async fn reconcile_usage(state: &AppState) -> UsageReport {
             Err(e) => report.failed.push((doc, e.to_string())),
         }
     }
-    match db.rebuild_usage(report.failed.is_empty()).await {
+    let list_bytes = match crate::lists::usage::list_bytes(state).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("sharecraft-server: cannot read list-item usage from Git: {e}");
+            return report;
+        }
+    };
+    match db
+        .rebuild_usage(report.failed.is_empty(), &list_bytes)
+        .await
+    {
         Ok(()) => report.rebuilt = true,
         Err(e) => eprintln!("sharecraft-server: cannot rebuild the sites' usage: {e}"),
     }
