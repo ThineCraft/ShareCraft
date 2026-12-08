@@ -12,7 +12,7 @@ use revisions::{
 use serde_json::json;
 use uuid::Uuid;
 
-use super::structure::resolve_for_serving;
+use super::structure::{resolve_for_save, resolve_for_serving};
 use super::{ListError, ResolvedType, StructureError, resolve};
 use crate::AppState;
 use crate::tree::{self, author_of, now_text};
@@ -261,11 +261,11 @@ pub async fn create_type(
         created: stamp(&author),
         changed: None,
     };
-    normalize_type_changes(&mut record, &types, &columns)?;
+    normalize_type_changes(&mut record, &[], &types, &columns)?;
     validate_type(&record)?;
     validate_parent_level(&record, &types)?;
     types.insert(record.id, record.clone());
-    resolve(record.id, &types, &columns)?;
+    resolve_for_save(record.id, &types, &columns)?;
     let expected_tip = schema_tip(state).await?;
     let revision = write_types(
         state,
@@ -349,7 +349,7 @@ pub async fn change_type(
     if let Some(changes) = edit.changes {
         record.changes = changes;
     }
-    normalize_type_changes(&mut record, &types, &columns)?;
+    normalize_type_changes(&mut record, &before.changes, &types, &columns)?;
     record.version = record
         .version
         .checked_add(1)
@@ -359,7 +359,7 @@ pub async fn change_type(
     validate_type(&record)?;
     validate_parent_level(&record, &types)?;
     types.insert(record.id, record.clone());
-    let changed_resolved = resolve(record.id, &types, &columns)?;
+    let changed_resolved = resolve_for_save(record.id, &types, &columns)?;
     if repeating_changed(&before_resolved.root, &changed_resolved.root) {
         return Err(ListError::KindChange);
     }
@@ -646,8 +646,11 @@ fn validate_type(record: &TypeRecord) -> Result<(), ListError> {
     Ok(())
 }
 
+/// Normalises a type record about to be saved. `previous` holds the changes the stored record
+/// already had (empty when creating).
 fn normalize_type_changes(
     record: &mut TypeRecord,
+    previous: &[TypeChange],
     types: &HashMap<Uuid, TypeRecord>,
     columns: &HashMap<Uuid, ColumnRecord>,
 ) -> Result<(), ListError> {
@@ -656,24 +659,72 @@ fn normalize_type_changes(
     };
     let inherited = resolve(parent, types, columns)?;
     let mut uses = HashMap::new();
-    collect_field_uses(&inherited.root, &mut uses);
+    collect_field_uses(&inherited.root, None, &mut uses);
+    drop_stale_change_uses(&mut record.changes, previous, &uses);
     collapse_remove_then_add(&mut record.changes, &uses);
     Ok(())
 }
 
-fn collect_field_uses(group: &super::ResolvedGroup, uses: &mut HashMap<Uuid, FieldUse>) {
+/// Drops a `ChangeUse` the stored record already held, unchanged, whose column the parent no
+/// longer has and the record does not add itself. A new or altered one is left for
+/// [`resolve_for_save`] to refuse.
+fn drop_stale_change_uses(
+    changes: &mut Vec<TypeChange>,
+    previous: &[TypeChange],
+    inherited: &HashMap<Uuid, InheritedUse>,
+) {
+    let mut added = HashSet::new();
+    for change in changes.iter() {
+        match change {
+            TypeChange::AddField { field, .. } => {
+                added.insert(field.column);
+            }
+            TypeChange::AddGroup { group, .. } => group_columns(group, &mut added),
+            TypeChange::Remove { .. } | TypeChange::ChangeUse { .. } => {}
+        }
+    }
+    changes.retain(|change| match change {
+        TypeChange::ChangeUse { column, .. } => {
+            inherited.contains_key(column) || added.contains(column) || !previous.contains(change)
+        }
+        _ => true,
+    });
+}
+
+fn group_columns(group: &GroupDef, columns: &mut HashSet<Uuid>) {
+    columns.extend(group.fields.iter().map(|field| field.column));
+    for child in &group.groups {
+        group_columns(child, columns);
+    }
+}
+
+/// An inherited field's use and the group directly containing it (`None` for the item itself,
+/// matching how an `AddField` names the item).
+type InheritedUse = (FieldUse, Option<Uuid>);
+
+fn collect_field_uses(
+    group: &super::ResolvedGroup,
+    container: Option<Uuid>,
+    uses: &mut HashMap<Uuid, InheritedUse>,
+) {
     uses.extend(
         group
             .fields
             .iter()
-            .map(|field| (field.column.id, field.uses.clone())),
+            .map(|field| (field.column.id, (field.uses.clone(), container))),
     );
     for child in &group.groups {
-        collect_field_uses(child, uses);
+        collect_field_uses(child, Some(child.id), uses);
     }
 }
 
-fn collapse_remove_then_add(changes: &mut Vec<TypeChange>, inherited: &HashMap<Uuid, FieldUse>) {
+/// Turns a `Remove` of an inherited field followed by an `AddField` of it into the same container
+/// into one `ChangeUse`, or nothing when the use is unchanged. An `AddField` under a different
+/// group is a move and is kept as written.
+fn collapse_remove_then_add(
+    changes: &mut Vec<TypeChange>,
+    inherited: &HashMap<Uuid, InheritedUse>,
+) {
     let mut removed = HashMap::new();
     let mut normalized = Vec::with_capacity(changes.len());
     for change in std::mem::take(changes) {
@@ -683,11 +734,15 @@ fn collapse_remove_then_add(changes: &mut Vec<TypeChange>, inherited: &HashMap<U
                 normalized.push(Some(TypeChange::Remove { id }));
             }
             TypeChange::AddField { under, field } => {
-                if let Some(index) = removed.remove(&field.column)
+                let same_container = inherited
+                    .get(&field.column)
+                    .is_some_and(|(_, container)| *container == under);
+                if same_container
+                    && let Some(index) = removed.remove(&field.column)
                     && let Some(removed_change) = normalized.get_mut(index)
                 {
                     *removed_change = None;
-                    if inherited.get(&field.column) != Some(&field) {
+                    if inherited.get(&field.column).map(|(uses, _)| uses) != Some(&field) {
                         normalized.push(Some(TypeChange::ChangeUse {
                             column: field.column,
                             field,
@@ -1113,10 +1168,10 @@ mod tests {
     }
 
     #[test]
-    fn remove_then_add_is_one_change() {
+    fn collapse_turns_remove_then_add_in_place_into_one_change() {
         let column = Uuid::new_v4();
         let inherited_use = field(column, false);
-        let inherited = HashMap::from([(column, inherited_use.clone())]);
+        let inherited = HashMap::from([(column, (inherited_use.clone(), None))]);
         let changed_use = field(column, true);
         let mut changed = vec![
             TypeChange::Remove { id: column },
@@ -1147,5 +1202,80 @@ mod tests {
         collapse_remove_then_add(&mut unchanged, &inherited);
 
         assert!(unchanged.is_empty());
+    }
+
+    #[test]
+    fn only_unchanged_stored_change_uses_of_absent_columns_are_dropped() {
+        let kept = Uuid::new_v4();
+        let dropped = Uuid::new_v4();
+        let added = Uuid::new_v4();
+        let inherited = HashMap::from([(kept, (field(kept, false), None))]);
+        let stale = TypeChange::ChangeUse {
+            column: dropped,
+            field: field(dropped, true),
+        };
+        let on_kept = TypeChange::ChangeUse {
+            column: kept,
+            field: field(kept, true),
+        };
+        let own = vec![
+            TypeChange::AddField {
+                under: None,
+                field: field(added, false),
+            },
+            TypeChange::ChangeUse {
+                column: added,
+                field: field(added, true),
+            },
+        ];
+        let previous = [vec![stale.clone(), on_kept.clone()], own.clone()].concat();
+        let mut changes = previous.clone();
+
+        super::drop_stale_change_uses(&mut changes, &previous, &inherited);
+
+        assert_eq!(changes, [vec![on_kept], own].concat());
+
+        let altered = TypeChange::ChangeUse {
+            column: dropped,
+            field: field(dropped, false),
+        };
+        let mut changes = vec![altered.clone()];
+
+        super::drop_stale_change_uses(&mut changes, &previous, &inherited);
+
+        assert_eq!(changes, vec![altered]);
+    }
+
+    #[test]
+    fn collapse_keeps_a_move_to_another_group() {
+        let column = Uuid::new_v4();
+        let from = Uuid::new_v4();
+        let to = Uuid::new_v4();
+        let inherited = HashMap::from([(column, (field(column, false), Some(from)))]);
+        let moved = vec![
+            TypeChange::Remove { id: column },
+            TypeChange::AddField {
+                under: Some(to),
+                field: field(column, false),
+            },
+        ];
+        let mut changes = moved.clone();
+
+        collapse_remove_then_add(&mut changes, &inherited);
+
+        assert_eq!(changes, moved);
+
+        let to_item = vec![
+            TypeChange::Remove { id: column },
+            TypeChange::AddField {
+                under: None,
+                field: field(column, true),
+            },
+        ];
+        let mut changes = to_item.clone();
+
+        collapse_remove_then_add(&mut changes, &inherited);
+
+        assert_eq!(changes, to_item);
     }
 }

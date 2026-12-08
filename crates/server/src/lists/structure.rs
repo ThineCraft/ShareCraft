@@ -155,6 +155,32 @@ pub fn resolve(
     types: &HashMap<Uuid, TypeRecord>,
     columns: &HashMap<Uuid, ColumnRecord>,
 ) -> Result<ResolvedType, StructureError> {
+    resolve_with(type_id, types, columns, false)
+}
+
+/// Resolves one content type that is about to be saved, as [`resolve`] does, but refuses a
+/// `ChangeUse` in the saved type's own changes that names a field the type does not have at that
+/// point.
+///
+/// Ancestors' changes stay tolerant: a change naming something its parent no longer has is
+/// skipped, so a parent may drop a field a descendant customises.
+///
+/// # Errors
+/// Returns [`StructureError::UnknownColumn`] for such a change, or any error of [`resolve`].
+pub fn resolve_for_save(
+    type_id: Uuid,
+    types: &HashMap<Uuid, TypeRecord>,
+    columns: &HashMap<Uuid, ColumnRecord>,
+) -> Result<ResolvedType, StructureError> {
+    resolve_with(type_id, types, columns, true)
+}
+
+fn resolve_with(
+    type_id: Uuid,
+    types: &HashMap<Uuid, TypeRecord>,
+    columns: &HashMap<Uuid, ColumnRecord>,
+    saving: bool,
+) -> Result<ResolvedType, StructureError> {
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     let mut next = Some(type_id);
@@ -186,6 +212,7 @@ pub fn resolve(
     };
     for record in records.iter().rev().skip(1) {
         let (inherited_columns, inherited_groups) = structure_ids(&root);
+        let strict = saving && record.id == type_id;
         for change in &record.changes {
             apply(
                 change,
@@ -194,6 +221,7 @@ pub fn resolve(
                 &inherited_columns,
                 &inherited_groups,
                 &type_ids,
+                strict,
             )?;
         }
         root.id = record.id;
@@ -256,15 +284,18 @@ fn apply(
     inherited_columns: &HashSet<Uuid>,
     inherited_groups: &HashSet<Uuid>,
     type_ids: &HashSet<Uuid>,
+    strict: bool,
 ) -> Result<(), StructureError> {
     match change {
         TypeChange::AddField { under, field } => {
+            // An inherited field is not added again, unless this record removed it first: a
+            // `Remove` followed by an `AddField` is a move.
+            if inherited_columns.contains(&field.column) && field_in(root, field.column).is_some() {
+                return Ok(());
+            }
             let Some(container) = containing_group_mut(root, *under, type_ids) else {
                 return Ok(());
             };
-            if inherited_columns.contains(&field.column) {
-                return Ok(());
-            }
             container.fields.push(resolved_field(field, columns)?);
         }
         TypeChange::AddGroup { under, group } => {
@@ -279,11 +310,13 @@ fn apply(
         TypeChange::Remove { id } => {
             remove(root, *id);
         }
-        TypeChange::ChangeUse { column, field } => {
-            let existing =
-                field_in_mut(root, *column).ok_or(StructureError::UnknownColumn(*column))?;
-            *existing = resolved_field(field, columns)?;
-        }
+        TypeChange::ChangeUse { column, field } => match field_in_mut(root, *column) {
+            Some(existing) => *existing = resolved_field(field, columns)?,
+            // A change naming a field the type does not have is refused only when saving the
+            // type that holds it; at resolve time it is skipped (a parent may have dropped it).
+            None if strict => return Err(StructureError::UnknownColumn(*column)),
+            None => {}
+        },
     }
     Ok(())
 }
@@ -717,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn change_use_of_absent_column_is_refused() {
+    fn saving_a_change_use_of_absent_column_is_refused() {
         let parent_id = id(33);
         let child_id = id(34);
         let title = id(35);
@@ -741,9 +774,137 @@ mod tests {
         );
 
         assert_eq!(
-            resolve(child_id, &types, &columns),
+            resolve_for_save(child_id, &types, &columns),
             Err(StructureError::UnknownColumn(absent))
         );
+        assert!(resolve(child_id, &types, &columns).is_ok());
+    }
+
+    #[test]
+    fn saving_a_change_use_of_a_field_added_earlier_passes() {
+        let parent_id = id(37);
+        let child_id = id(38);
+        let added = id(39);
+        let parent = base_type(parent_id, Level::Org, Vec::new(), Vec::new());
+        let mut hidden = field(added);
+        hidden.hidden = true;
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![
+                TypeChange::AddField {
+                    under: None,
+                    field: field(added),
+                },
+                TypeChange::ChangeUse {
+                    column: added,
+                    field: hidden,
+                },
+            ],
+        );
+        let (types, columns) = maps([parent, child], [column(added, Level::Org, "Added")]);
+
+        let resolved = resolve_for_save(child_id, &types, &columns).unwrap();
+
+        assert!(resolved.field(added).unwrap().0.uses.hidden);
+    }
+
+    #[test]
+    fn remove_then_add_moves_an_inherited_field() {
+        let parent_id = id(53);
+        let child_id = id(54);
+        let title = id(55);
+        let details = id(56);
+        let parent = base_type(
+            parent_id,
+            Level::Org,
+            vec![field(title)],
+            vec![group(details, "Details", Vec::new(), Vec::new())],
+        );
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![
+                TypeChange::Remove { id: title },
+                TypeChange::AddField {
+                    under: Some(details),
+                    field: field(title),
+                },
+            ],
+        );
+        let (types, columns) = maps([parent, child], [column(title, Level::Org, "Title")]);
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+
+        assert_eq!(resolved.field(title).unwrap().1.id, details);
+        assert!(resolved.root.fields.is_empty());
+    }
+
+    #[test]
+    fn inherited_field_is_not_added_twice() {
+        let parent_id = id(57);
+        let child_id = id(58);
+        let title = id(59);
+        let details = id(60);
+        let parent = base_type(
+            parent_id,
+            Level::Org,
+            vec![field(title)],
+            vec![group(details, "Details", Vec::new(), Vec::new())],
+        );
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![TypeChange::AddField {
+                under: Some(details),
+                field: field(title),
+            }],
+        );
+        let (types, columns) = maps([parent, child], [column(title, Level::Org, "Title")]);
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+
+        assert_eq!(resolved.field(title).unwrap().1.id, child_id);
+    }
+
+    #[test]
+    fn parent_dropping_a_customised_field_leaves_the_child_resolvable() {
+        let grandchild_id = id(43);
+        let parent_id = id(44);
+        let child_id = id(45);
+        let kept = id(46);
+        let dropped = id(47);
+        let mut hidden = field(dropped);
+        hidden.hidden = true;
+        // The parent (being saved) drops `dropped`; its child customises it and its grandchild
+        // is checked strictly only for its own save, never for its parent's.
+        let parent = base_type(parent_id, Level::Org, vec![field(kept)], Vec::new());
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![TypeChange::ChangeUse {
+                column: dropped,
+                field: hidden,
+            }],
+        );
+        let grandchild = derived_type(grandchild_id, Level::Org, child_id, Vec::new());
+        let (types, columns) = maps(
+            [parent, child, grandchild],
+            [
+                column(kept, Level::Org, "Kept"),
+                column(dropped, Level::Org, "Dropped"),
+            ],
+        );
+
+        assert!(resolve_for_save(parent_id, &types, &columns).is_ok());
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+        assert!(resolved.field(dropped).is_none());
+        assert!(resolved.field(kept).is_some());
+        assert!(resolve_for_save(grandchild_id, &types, &columns).is_ok());
     }
 
     #[test]
@@ -771,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_of_missing_target_is_skipped() {
+    fn change_on_missing_target_is_skipped() {
         let parent_id = id(50);
         let child_id = id(51);
         let missing = id(52);
@@ -780,7 +941,13 @@ mod tests {
             child_id,
             Level::Org,
             parent_id,
-            vec![TypeChange::Remove { id: missing }],
+            vec![
+                TypeChange::Remove { id: missing },
+                TypeChange::ChangeUse {
+                    column: missing,
+                    field: field(missing),
+                },
+            ],
         );
         let (types, columns) = maps([parent, child], [column(missing, Level::Org, "Missing")]);
 
@@ -1009,10 +1176,16 @@ mod tests {
             child_id,
             Level::Org,
             parent_id,
-            vec![TypeChange::ChangeUse {
-                column: kept,
-                field: child_use,
-            }],
+            vec![
+                TypeChange::ChangeUse {
+                    column: kept,
+                    field: child_use,
+                },
+                TypeChange::ChangeUse {
+                    column: removed,
+                    field: field(removed),
+                },
+            ],
         );
         let (types, columns) = maps(
             [grandparent, parent, child],

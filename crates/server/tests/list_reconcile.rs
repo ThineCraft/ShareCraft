@@ -724,6 +724,131 @@ async fn definition_in_use_gone_from_git_is_broken() {
     assert_eq!(body["error"], "type_broken");
 }
 
+fn read_type_record(data_dir: &std::path::Path, content_type: Uuid) -> revisions::TypeRecord {
+    let store = revisions::RevisionStore::open(&server::library_path(data_dir)).unwrap();
+    store
+        .read_schema()
+        .unwrap()
+        .1
+        .into_iter()
+        .find(|record| record.id == content_type)
+        .unwrap()
+}
+
+fn put_type_record(data_dir: &std::path::Path, record: revisions::TypeRecord) {
+    let store = revisions::RevisionStore::open(&server::library_path(data_dir)).unwrap();
+    let tip = store.schema_tip().unwrap().unwrap();
+    store
+        .write_schema(&SchemaChange {
+            author: &Author {
+                id: "test".into(),
+                name: "Test".into(),
+            },
+            message: "test: restore content type",
+            expected_tip: Some(&tip),
+            columns: &[],
+            types: &[record],
+            removed_columns: &[],
+            removed_types: &[],
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn broken_mark_clears_when_the_file_comes_back() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    w.add("kept").await;
+    w.server.stop();
+    let record = read_type_record(w.data_dir.path(), w.content_type);
+    remove_type_record(w.data_dir.path(), w.content_type);
+    w.start_and_wait().await;
+    let (_, broken_types) = w
+        .server
+        .records_db()
+        .schema_reconcile_failures()
+        .await
+        .unwrap();
+    assert!(broken_types.contains(&w.content_type));
+    w.server.stop();
+
+    put_type_record(w.data_dir.path(), record);
+    w.start_and_wait().await;
+
+    let (_, broken_types) = w
+        .server
+        .records_db()
+        .schema_reconcile_failures()
+        .await
+        .unwrap();
+    assert!(!broken_types.contains(&w.content_type));
+    let (status, body) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("kept"), "{body}");
+}
+
+#[tokio::test]
+async fn broken_definition_no_longer_used_is_pruned_at_an_unchanged_tip() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    w.server.stop();
+    remove_type_record(w.data_dir.path(), w.content_type);
+    w.start_and_wait().await;
+    let (_, broken_types) = w
+        .server
+        .records_db()
+        .schema_reconcile_failures()
+        .await
+        .unwrap();
+    assert!(broken_types.contains(&w.content_type));
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::DELETE,
+        &format!("/api/nodes/{}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    for _ in 0..2 {
+        let (status, body) = call(
+            &w.server,
+            &w.root,
+            Method::DELETE,
+            &format!("/api/bin/{}", w.list),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let list_exists: bool = sqlx::query_scalar("select exists (select 1 from lists where id = $1)")
+        .bind(w.list)
+        .fetch_one(w.db.db.test_pool())
+        .await
+        .unwrap();
+    assert!(!list_exists);
+    w.server.stop();
+
+    // The schema tip has not moved since the last start-up.
+    w.start_and_wait().await;
+
+    assert_eq!(
+        w.server
+            .records_db()
+            .content_type(w.content_type)
+            .await
+            .unwrap(),
+        None
+    );
+    let (_, broken_types) = w
+        .server
+        .records_db()
+        .schema_reconcile_failures()
+        .await
+        .unwrap();
+    assert!(!broken_types.contains(&w.content_type));
+}
+
 #[tokio::test]
 async fn dropped_tables_are_rebuilt_from_git() {
     let _exclusive = DATABASE_WIDE.write().await;

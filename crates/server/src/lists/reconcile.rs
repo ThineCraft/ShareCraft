@@ -318,9 +318,20 @@ async fn reconcile_definitions(
             }
         }
     } else {
+        // At an unchanged tip, keep only the failures still in Git (a definition that would not
+        // mirror). One already gone from Git is judged again below, so it is pruned once no list
+        // uses it (say, after the list that kept it was purged).
         let (broken_columns, broken_types) = state.db().schema_reconcile_failures().await?;
-        result.broken_columns.extend(broken_columns);
-        result.broken_types.extend(broken_types);
+        result.broken_columns.extend(
+            broken_columns
+                .into_iter()
+                .filter(|id| current_columns.contains(id)),
+        );
+        result.broken_types.extend(
+            broken_types
+                .into_iter()
+                .filter(|id| current_types.contains(id)),
+        );
     }
     current_columns.extend(result.broken_columns.iter().copied());
     current_types.extend(result.broken_types.iter().copied());
