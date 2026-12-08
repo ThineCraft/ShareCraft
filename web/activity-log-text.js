@@ -8,6 +8,7 @@ export const ACTIVITY_FILTERS = Object.freeze([
   { key: 'people', label: 'People and groups', kinds: ['user.', 'group.'] },
   { key: 'access', label: 'Sharing and access', kinds: ['access.', 'link.', 'request.', 'inheritance.'] },
   { key: 'content', label: 'Files and folders', kinds: ['node.', 'document.', 'upload.', 'content.'] },
+  { key: 'lists', label: 'Lists', kinds: ['list.'] },
   { key: 'sites', label: 'Sites', kinds: ['site.', 'hub.', 'navigation.', 'template.', 'quota.', 'library.', 'tree.'] },
   { key: 'settings', label: 'Settings and brand', kinds: ['setting.', 'brand.', 'role.', 'graph_setup_client.'] },
   { key: 'storage', label: 'Connected storage', kinds: ['source.', 'sharepoint.'] },
@@ -112,6 +113,8 @@ export function eventSentence(event) {
       return `${actor} restored ${itemTitle(detail)} of ${node || 'a list'} from the recycle bin`;
     case 'list.item.purged':
       return `${actor} deleted an item of ${node || 'a list'} for good`;
+    case 'list.views.changed':
+      return `${actor} changed the shared views of ${node || 'a list'} (${detail.views ?? 0} ${detail.views === 1 ? 'view' : 'views'})`;
     case 'upload.completed':
       return `${actor} uploaded ${node || 'a file'}`;
     case 'content.released':

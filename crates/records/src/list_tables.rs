@@ -1701,6 +1701,23 @@ impl Db {
             .collect()
     }
 
+    /// Names the accounts referenced by one page of reconstructed list items.
+    pub async fn list_item_account_names(
+        &self,
+        ids: &[UserId],
+    ) -> Result<HashMap<UserId, String>, DbError> {
+        let ids = ids.iter().map(|id| id.0).collect::<Vec<_>>();
+        let rows: Vec<(Uuid, String)> =
+            sqlx::query_as("select id, name from users where id = any($1)")
+                .bind(&ids)
+                .fetch_all(self.pool())
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name)| (UserId(id), name))
+            .collect())
+    }
+
     /// Counts live items in a list's generated item table.
     pub async fn item_count(&self, map: &ListMap) -> Result<u64, DbError> {
         let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(

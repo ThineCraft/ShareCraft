@@ -13,8 +13,9 @@ use collab_core::ids::NodeId;
 use common::{Site, TestServer, TestUser, spawn_server};
 use records::{NewSource, SourceKind, SourceMode};
 use reqwest::{Method, StatusCode};
-use revisions::{Author, ListChange};
-use serde_json::{Value, json};
+use revisions::{Author, ItemRecord, ListChange, Stamp, TypeRef};
+use serde_json::{Map, Value, json};
+use server::lists::items::changed_fields;
 use uuid::Uuid;
 
 static DATABASE_WIDE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -572,6 +573,113 @@ async fn history_shows_each_save_with_its_person() {
 }
 
 #[tokio::test]
+async fn history_ignores_column_settings_changes() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before").await;
+    let item = saved["item"]["id"].as_str().unwrap();
+    let (status, changed) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/columns/{}", w.title),
+        Some(json!({ "name": "Order title" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+
+    let (status, history) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}/history", w.list),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(
+        history["versions"].as_array().unwrap().len(),
+        1,
+        "{history}"
+    );
+    assert_eq!(history["versions"][0]["version"], saved["version"]);
+}
+
+#[test]
+fn missing_equals_null_in_groups() {
+    let list = Uuid::new_v4();
+    let item = Uuid::new_v4();
+    let content_type = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let nested = Uuid::new_v4();
+    let column = Uuid::new_v4();
+    let entry = Uuid::new_v4();
+    let nested_entry = Uuid::new_v4();
+    let author = Author {
+        id: Uuid::new_v4().to_string(),
+        name: "Ann".into(),
+    };
+    let record = |groups: Map<String, Value>| ItemRecord {
+        schema: 1,
+        id: item,
+        list,
+        content_type: TypeRef {
+            id: content_type,
+            version: 1,
+        },
+        values: Map::new(),
+        groups,
+        created: Stamp {
+            at: "2026-12-07T12:00:00Z".into(),
+            by: author.clone(),
+        },
+        modified: None,
+        deleted: None,
+        bin_stage: None,
+        purged: None,
+    };
+    let old = record(
+        json!({
+            (group.to_string()): [{
+                "id": entry,
+                "values": {},
+                "groups": {
+                    (nested.to_string()): [{
+                        "id": nested_entry,
+                        "values": {},
+                        "groups": {}
+                    }]
+                }
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let new = record(
+        json!({
+            (group.to_string()): [{
+                "id": entry,
+                "values": { (column.to_string()): null },
+                "groups": {
+                    (nested.to_string()): [{
+                        "id": nested_entry,
+                        "values": { (Uuid::new_v4().to_string()): null },
+                        "groups": { (Uuid::new_v4().to_string()): null }
+                    }]
+                }
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+
+    assert!(changed_fields(&old, &new).is_empty());
+}
+
+#[tokio::test]
 async fn restore_makes_a_new_version() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
@@ -613,6 +721,167 @@ async fn restore_makes_a_new_version() {
     assert_eq!(status, StatusCode::OK, "{history}");
     assert_eq!(history["versions"].as_array().unwrap().len(), 3);
     assert_eq!(history["versions"][0]["version"], restored["version"]);
+}
+
+#[tokio::test]
+async fn restore_brings_back_read_only_entry_values() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Before").await;
+    let item = first["item"]["id"].as_str().unwrap();
+    let mut read_only_serial = field(w.serial);
+    read_only_serial["read_only"] = json!(true);
+    let (status, changed_type) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [read_only_serial], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed_type}");
+    let (status, without_entries) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": first["version"],
+            "values": first["item"]["values"],
+            "groups": { (w.lines.to_string()): [] }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{without_entries}");
+
+    let (status, restored) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items/{item}/restore", w.list),
+        Some(json!({
+            "from": first["version"],
+            "version": without_entries["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    let serials = restored["item"]["groups"][w.lines.to_string()][0]["groups"]
+        [w.serials.to_string()]
+    .as_array()
+    .unwrap();
+    assert_eq!(serials[0]["values"][w.serial.to_string()], "A");
+    assert_eq!(serials[1]["values"][w.serial.to_string()], "B");
+}
+
+#[tokio::test]
+async fn no_op_restore_is_unchanged() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Already current").await;
+    let item = first["item"]["id"].as_str().unwrap();
+
+    let (status, restored) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items/{item}/restore", w.list),
+        Some(json!({ "from": first["version"], "version": first["version"] })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["unchanged"], true);
+    assert_eq!(restored["version"], first["version"]);
+    let (status, history) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}/history", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(
+        history["versions"].as_array().unwrap().len(),
+        1,
+        "{history}"
+    );
+}
+
+#[tokio::test]
+async fn page_names_who_saved() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let ann = w.server.user("Ann").await;
+    let bob = w.server.user("Bob").await;
+    grant(&w.server, &w.root, w.list, &ann, "editor").await;
+    grant(&w.server, &w.root, w.list, &bob, "editor").await;
+    let (status, first) = call(
+        &w.server,
+        &ann,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(w.item("Named savers")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let item = first["item"]["id"].as_str().unwrap();
+    let (status, second) = call(
+        &w.server,
+        &bob,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": first["version"],
+            "values": { (w.title.to_string()): "Saved by Bob" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+
+    let (status, page) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"][0]["created"]["by"]["name"], "Ann");
+    assert_eq!(page["items"][0]["modified"]["by"]["name"], "Bob");
+
+    let (status, query) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/query", w.list),
+        Some(json!({
+            "view": null,
+            "filters": [],
+            "sort": [],
+            "offset": 0,
+            "limit": 25,
+            "tz": "UTC"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{query}");
+    assert_eq!(query["items"][0]["created"]["by"]["name"], "Ann");
+    assert_eq!(query["items"][0]["modified"]["by"]["name"], "Bob");
 }
 
 #[tokio::test]

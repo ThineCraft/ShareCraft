@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
+import { addButtonName, addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 
 const textColumn = (id, name) => ({
   schema: 1,
@@ -132,6 +132,19 @@ test('formModel makes fields and nested entries ready to draw', () => {
   assert.equal(model.fields[0].value, 'PO-1042');
   assert.equal(model.groups[0].entries[0].fields[0].value, 'Chair');
   assert.equal(model.groups[0].entries[0].groups[0].entries[0].parentEntryId, 'line-1');
+});
+
+test('add buttons have distinct names', () => {
+  const model = formModel(resolved, item);
+  const lines = model.groups[0];
+
+  assert.deepEqual(
+    lines.entries.map((entry, index) => addButtonName(entry.groups[0].name, lines.name, index)),
+    [
+      'Add Serial numbers to line 1',
+      'Add Serial numbers to line 2',
+    ],
+  );
 });
 
 test('formModel creates the one entry a missing non-repeating group needs', () => {

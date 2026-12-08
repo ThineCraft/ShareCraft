@@ -1,10 +1,12 @@
 //! HTTP routes for list nodes and their resolved content types.
 
+use std::collections::{HashMap, HashSet};
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use collab_core::ids::NodeId;
+use collab_core::ids::{NodeId, UserId};
 use records::{Access, NodeKind, Perms, User};
 use revisions::ViewRecord;
 use serde::Deserialize;
@@ -177,10 +179,15 @@ pub(crate) async fn query(
     Path(id): Path<Uuid>,
     JsonBody(input): JsonBody<crate::lists::views::QueryInput>,
 ) -> Result<Json<crate::lists::views::QueryAnswer>, ApiError> {
-    crate::lists::views::run_query(&state, &signed.session.user, id, input)
+    let mut answer = crate::lists::views::run_query(&state, &signed.session.user, id, input)
         .await
-        .map(Json)
-        .map_err(ApiError::from)
+        .map_err(ApiError::from)?;
+    let names = item_saver_names(&state, answer.items.iter().chain(answer.pinned.iter())).await?;
+    name_item_savers(
+        answer.items.iter_mut().chain(answer.pinned.iter_mut()),
+        &names,
+    );
+    Ok(Json(answer))
 }
 
 /// `GET /api/lists/{id}/views`: reads shared and caller-owned personal views.
@@ -456,7 +463,7 @@ pub(crate) async fn items(
     if !(1..=200).contains(&paging.limit) {
         return Err(ApiError::InvalidRequest);
     }
-    crate::lists::items::page(
+    let mut page = crate::lists::items::page(
         &state,
         &signed.session.user,
         id,
@@ -464,8 +471,59 @@ pub(crate) async fn items(
         paging.limit,
     )
     .await
-    .map(Json)
-    .map_err(ApiError::from)
+    .map_err(ApiError::from)?;
+    let names = item_saver_names(&state, page.items.iter()).await?;
+    name_item_savers(page.items.iter_mut(), &names);
+    Ok(Json(page))
+}
+
+async fn item_saver_names<'a>(
+    state: &AppState,
+    read: impl Iterator<Item = &'a Value>,
+) -> Result<HashMap<UserId, String>, ApiError> {
+    let ids = read
+        .flat_map(|item| [stamp_user(item, "created"), stamp_user(item, "modified")])
+        .flatten()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    state
+        .db()
+        .list_item_account_names(&ids)
+        .await
+        .map_err(|error| ApiError::unavailable(&error))
+}
+
+fn name_item_savers<'a>(
+    write: impl Iterator<Item = &'a mut Value>,
+    names: &HashMap<UserId, String>,
+) {
+    for item in write {
+        name_stamp(item, "created", names);
+        name_stamp(item, "modified", names);
+    }
+}
+
+fn stamp_user(item: &Value, stamp: &str) -> Option<UserId> {
+    item.get(stamp)?
+        .get("by")?
+        .get("id")?
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .map(UserId)
+}
+
+fn name_stamp(item: &mut Value, stamp: &str, names: &HashMap<UserId, String>) {
+    let Some(id) = stamp_user(item, stamp) else {
+        return;
+    };
+    let Some(name) = names.get(&id) else {
+        return;
+    };
+    let Some(stamp) = item.get_mut(stamp).and_then(Value::as_object_mut) else {
+        return;
+    };
+    stamp.insert("by".into(), super::admin::party(Some((id, name.clone()))));
 }
 
 /// `GET /api/lists/{id}/items/{item}/history`: reads accepted saves newest first.
@@ -507,7 +565,7 @@ pub(crate) async fn restore_item(
     signed: Signed,
     Path((id, item)): Path<(Uuid, Uuid)>,
     JsonBody(input): JsonBody<RestoreItem>,
-) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+) -> Result<Json<crate::lists::items::RestoredItem>, ApiError> {
     let from = input.from.parse().map_err(|_| ApiError::InvalidRequest)?;
     let actor = signed.session.user;
     to_completion(async move {

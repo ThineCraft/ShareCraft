@@ -15,7 +15,7 @@ import {
   showMessage,
   siteChrome,
 } from './common.js';
-import { addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
+import { addButtonName, addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { editable, finishEdit, primarySortAria, startEdit } from './grid-model.js';
 import { drop, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
 import { conflictReloadOptions, createBinPager, hydrateResolved, visibleRootFields } from './list-page-model.js';
@@ -47,6 +47,7 @@ let editorDirty = false;
 let fieldReaders = [];
 let controlNumber = 0;
 let historyBefore = null;
+let historyLoadGeneration = 0;
 let returnFocus = null;
 let conflictItem = null;
 let queryState = null;
@@ -68,6 +69,7 @@ async function boot() {
   const answer = await api('GET', `/lists/${seg(listId)}`);
   if (!answer.ok) return fail(answer.status === 404 ? MISSING : messageFor(answer.error));
   listInfo = answer.data;
+  if (listInfo.structure_pending) showMessage($('status'), 'Updating structure');
   await siteChrome(listInfo.site, { currentId: listId, footer: true });
   const columnAnswer = await api('GET', `/columns?site=${seg(listInfo.site)}`);
   if (!columnAnswer.ok) return fail(messageFor(columnAnswer.error));
@@ -106,6 +108,11 @@ function wirePage() {
   $('more-bin').addEventListener('click', () => loadBin(false));
   $('close-bin').addEventListener('click', closeBin);
   $('reload-item').addEventListener('click', reloadItem);
+  addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || $('item-panel').hidden || event.defaultPrevented) return;
+    event.preventDefault();
+    closeItem();
+  });
   addEventListener('beforeunload', (event) => {
     if (!editorDirty) return;
     event.preventDefault();
@@ -310,6 +317,8 @@ function itemRows(row, fields, pinned) {
       type: 'button',
       class: 'list-item-open',
       'data-item-id': item.id,
+      'data-focus-kind': 'item',
+      'data-focus-id': item.id,
       'aria-label': `Open ${text || 'item'}`,
     }, text || 'Untitled item');
     button.addEventListener('click', () => openItem(item.id, button));
@@ -602,7 +611,13 @@ function kanbanCard(row, boardLanes, field, fields) {
     if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
   });
   article.addEventListener('dragend', () => { draggedCardId = null; });
-  const open = h('button', { type: 'button', class: 'plain list-kanban-open', 'data-item-id': item.id }, title);
+  const open = h('button', {
+    type: 'button',
+    class: 'plain list-kanban-open',
+    'data-item-id': item.id,
+    'data-focus-kind': 'item',
+    'data-focus-id': item.id,
+  }, title);
   open.addEventListener('click', () => openItem(item.id, open));
   const values = details.map(({ field: visible }) => h('p', { class: 'meta' },
     h('strong', {}, `${visible.column.name}: `),
@@ -728,7 +743,7 @@ function renderGroup(group, depth) {
       class: 'plain small',
       'data-group-add': group.id,
       'data-group-parent-key': group.parentEntryKey ?? '',
-    }, `Add ${group.name}`);
+    }, addButtonName(group.name));
     add.addEventListener('click', () => addGroupEntry(group, null));
     legend.append(' ', add);
   }
@@ -753,20 +768,20 @@ function renderEntry(group, entry, index, depth) {
     const nestedSection = renderGroup(nested, depth + 1);
     if (nested.repeating) {
       const add = nestedSection.querySelector('[data-group-add]');
-      add.replaceWith(nestedAddButton(nested, entry));
+      add.replaceWith(nestedAddButton(nested, entry, group.name, index));
     }
     article.append(nestedSection);
   }
   return article;
 }
 
-function nestedAddButton(group, parentEntry) {
+function nestedAddButton(group, parentEntry, parentGroupName, parentIndex) {
   const button = h('button', {
     type: 'button',
     class: 'plain small',
     'data-group-add': group.id,
     'data-group-parent-key': parentEntry.key,
-  }, `Add ${group.name}`);
+  }, addButtonName(group.name, parentGroupName, parentIndex));
   button.addEventListener('click', () => addGroupEntry(group, parentEntry.key));
   return button;
 }
@@ -991,7 +1006,10 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
     search.now(input.value.trim());
   });
   input.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') hideOptions();
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      hideOptions();
+    }
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       listbox.querySelector('button')?.focus();
@@ -1004,6 +1022,7 @@ function searchControl(field, id, errorId, find, placeholder, shownKey, multiple
       event.preventDefault();
       options[Math.max(0, Math.min(options.length - 1, at + (event.key === 'ArrowDown' ? 1 : -1)))]?.focus();
     } else if (event.key === 'Escape') {
+      event.stopPropagation();
       hideOptions();
       input.focus();
     }
@@ -1085,6 +1104,10 @@ async function saveItem(event) {
   editorModel = formModel(resolved, { ...result.data.item, version: editorVersion });
   editorDirty = false;
   drawItemForm();
+  if (!$('history-panel').hidden) {
+    historyBefore = null;
+    await loadHistory(true);
+  }
   await loadItems({ focus: editorItemId });
   showMessage($('status'), 'The item was saved.');
 }
@@ -1157,7 +1180,10 @@ async function closeItem() {
   if (!(await confirmDiscardChanges())) return;
   editorDirty = false;
   showPanel(null);
-  returnFocus?.isConnected && returnFocus.focus();
+  const kind = returnFocus?.dataset?.focusKind;
+  const id = returnFocus?.dataset?.focusId;
+  if (kind && id) focusControl(document, kind, id, returnFocus?.isConnected ? returnFocus : null);
+  else returnFocus?.isConnected && returnFocus.focus();
 }
 
 async function confirmDiscardChanges() {
@@ -1174,9 +1200,11 @@ async function openHistory() {
 }
 
 async function loadHistory(replace) {
+  const generation = ++historyLoadGeneration;
   showMessage($('history-error'), '');
   const before = historyBefore ? `&before=${seg(historyBefore)}` : '';
   const result = await api('GET', `/lists/${seg(listId)}/items/${seg(editorItemId)}/history?limit=50${before}`);
+  if (generation !== historyLoadGeneration) return;
   if (!result.ok) return showMessage($('history-error'), messageFor(result.error));
   const versions = result.data.versions ?? [];
   const rows = versions.map(historyRow);
@@ -1234,7 +1262,12 @@ async function restoreVersion(from, button) {
   drawItemForm();
   showPanel('item-panel');
   await loadItems({ focus: editorItemId });
-  showMessage($('status'), 'That version was restored as a new version.');
+  showMessage(
+    $('status'),
+    result.data.unchanged
+      ? 'Already the same as this version'
+      : 'That version was restored as a new version.',
+  );
 }
 
 async function openBin(trigger) {

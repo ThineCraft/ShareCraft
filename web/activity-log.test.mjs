@@ -13,6 +13,22 @@ test('filters: unique keys, Everything first, prefixes end with a dot', () => {
   assert.equal(filterOf('sign_in').label, 'Sign-ins');
 });
 
+test('Lists filter uses the list. prefix', () => {
+  const lists = filterOf('lists');
+
+  assert.equal(lists.label, 'Lists');
+  assert.deepEqual(lists.kinds, ['list.']);
+  assert.equal(
+    eventSentence({
+      kind: 'list.views.changed',
+      actor: ann,
+      node: { name: 'Purchase orders' },
+      detail: { views: 2 },
+    }),
+    'Ann changed the shared views of “Purchase orders” (2 views)',
+  );
+});
+
 test('eventSentence: list items in and out of the recycle bin', () => {
   const list = { name: 'Purchase orders' };
   assert.equal(eventSentence({ kind: 'list.item.deleted', actor: ann, node: list, detail: { title: 'PO-1042' } }), 'Ann put “PO-1042” of “Purchase orders” in the recycle bin');

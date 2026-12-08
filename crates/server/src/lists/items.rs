@@ -36,6 +36,16 @@ pub struct SavedItem {
     pub version: String,
 }
 
+/// The result of restoring one historical item version.
+#[derive(Clone, Debug, Serialize)]
+pub struct RestoredItem {
+    /// The restored item and its current version.
+    #[serde(flatten)]
+    pub saved: SavedItem,
+    /// No new version was needed because the item already matched the requested version.
+    pub unchanged: bool,
+}
+
 /// One PostgreSQL-backed page of live items.
 #[derive(Clone, Debug, Serialize)]
 pub struct ItemPage {
@@ -146,10 +156,34 @@ fn changed_ids(
     for key in old.keys().chain(new.keys()) {
         let old = old.get(key);
         let new = new.get(key);
-        let equivalent = old == new || (old.is_none_or(&empty) && new.is_none_or(&empty));
+        let equivalent =
+            stored_values_equal(old, new) || (old.is_none_or(&empty) && new.is_none_or(&empty));
         if !equivalent && let Ok(id) = Uuid::parse_str(key) {
             changed.insert(id);
         }
+    }
+}
+
+fn stored_values_equal(old: Option<&Value>, new: Option<&Value>) -> bool {
+    match (old, new) {
+        (None, None) => true,
+        (None, Some(value)) | (Some(value), None) => {
+            value.is_null()
+                || value.as_array().is_some_and(Vec::is_empty)
+                || value.as_object().is_some_and(serde_json::Map::is_empty)
+        }
+        (Some(Value::Array(old)), Some(Value::Array(new))) => {
+            old.len() == new.len()
+                && old
+                    .iter()
+                    .zip(new)
+                    .all(|(old, new)| stored_values_equal(Some(old), Some(new)))
+        }
+        (Some(Value::Object(old)), Some(Value::Object(new))) => old
+            .keys()
+            .chain(new.keys())
+            .all(|key| stored_values_equal(old.get(key), new.get(key))),
+        (Some(old), Some(new)) => old == new,
     }
 }
 
@@ -166,7 +200,7 @@ pub async fn save_item(
     base_version: Option<String>,
 ) -> Result<SavedItem, ListError> {
     let _guard = locks::one(list).await;
-    save_item_locked(state, actor, list, item, input, base_version).await
+    save_item_locked(state, actor, list, item, input, base_version, None).await
 }
 
 async fn save_item_locked(
@@ -176,6 +210,7 @@ async fn save_item_locked(
     item: Option<Uuid>,
     input: ItemInput,
     base_version: Option<String>,
+    restore_source: Option<&ItemRecord>,
 ) -> Result<SavedItem, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     let needs = if item.is_some() {
@@ -197,6 +232,10 @@ async fn save_item_locked(
     if item.is_some() && previous.is_none() {
         return Err(AccessError::NotFound.into());
     }
+    let validation_previous = previous.as_ref().and_then(|current| {
+        restore_source.map(|source| restore_validation_previous(current, source, &resolved))
+    });
+    let previous_for_check = validation_previous.as_ref().or(previous.as_ref());
     let people = state
         .db()
         .users()
@@ -205,8 +244,11 @@ async fn save_item_locked(
         .filter(|user| !user.disabled)
         .map(|user| (user.id.0, user.name))
         .collect::<HashMap<_, _>>();
-    let targets = lookup_targets(state, actor, &resolved, &input, previous.as_ref()).await?;
-    let checked = check_item(&resolved, &input, previous.as_ref(), &people, &targets)?;
+    let targets = lookup_targets(state, actor, &resolved, &input, previous_for_check).await?;
+    let mut checked = check_item(&resolved, &input, previous_for_check, &people, &targets)?;
+    checked.changed = previous.as_ref().is_none_or(|before| {
+        before.values != checked.item.values || before.groups != checked.item.groups
+    });
     if item.is_some() && !checked.changed {
         return Ok(SavedItem {
             item: previous.ok_or(AccessError::NotFound)?,
@@ -408,6 +450,7 @@ pub async fn patch_item(
             groups: current.groups,
         },
         Some(base_version),
+        None,
     )
     .await
 }
@@ -534,7 +577,7 @@ pub async fn restore(
     item: Uuid,
     from: RevisionId,
     current_version: String,
-) -> Result<SavedItem, ListError> {
+) -> Result<RestoredItem, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::EDIT)?;
     schema::guard_list(state, list).await?;
@@ -545,7 +588,23 @@ pub async fn restore(
         .await?
         .ok_or(AccessError::NotFound)?;
     let input = restore_input(&old, &current);
-    save_item(state, actor, list, Some(item), input, Some(current_version)).await
+    let saved = {
+        let _guard = locks::one(list).await;
+        save_item_locked(
+            state,
+            actor,
+            list,
+            Some(item),
+            input,
+            Some(current_version.clone()),
+            Some(&old),
+        )
+        .await?
+    };
+    Ok(RestoredItem {
+        unchanged: saved.version == current_version,
+        saved,
+    })
 }
 
 /// Deletes one live item from `base_version` into stage 1 of its list's bin.
@@ -1181,6 +1240,93 @@ fn restore_input(old: &ItemRecord, current: &ItemRecord) -> ItemInput {
     let mut groups = old.groups.clone();
     merge_missing_group_fields(&mut groups, &current.groups);
     ItemInput { values, groups }
+}
+
+fn restore_validation_previous(
+    current: &ItemRecord,
+    source: &ItemRecord,
+    resolved: &ResolvedType,
+) -> ItemRecord {
+    let mut previous = current.clone();
+    merge_restore_validation_groups(&resolved.root.groups, &mut previous.groups, &source.groups);
+    previous
+}
+
+fn merge_restore_validation_groups(
+    definitions: &[ResolvedGroup],
+    target: &mut serde_json::Map<String, Value>,
+    source: &serde_json::Map<String, Value>,
+) {
+    for definition in definitions {
+        let key = definition.id.to_string();
+        let Some(source_entries) = source.get(&key).and_then(Value::as_array) else {
+            continue;
+        };
+        let target_entries = target
+            .entry(key)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Some(target_entries) = target_entries.as_array_mut() else {
+            continue;
+        };
+        for source_entry in source_entries {
+            let source_id = source_entry.get("id");
+            if let Some(target_entry) = target_entries
+                .iter_mut()
+                .find(|entry| entry.get("id") == source_id)
+            {
+                merge_restore_validation_entry(definition, target_entry, source_entry);
+            } else {
+                target_entries.push(restore_validation_entry(definition, source_entry));
+            }
+        }
+    }
+}
+
+fn merge_restore_validation_entry(definition: &ResolvedGroup, target: &mut Value, source: &Value) {
+    let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) else {
+        return;
+    };
+    let target_groups = target
+        .entry("groups")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(target_groups) = target_groups.as_object_mut() else {
+        return;
+    };
+    let source_groups = source
+        .get("groups")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    merge_restore_validation_groups(&definition.groups, target_groups, &source_groups);
+}
+
+fn restore_validation_entry(definition: &ResolvedGroup, source: &Value) -> Value {
+    let source = source.as_object();
+    let source_values = source
+        .and_then(|entry| entry.get("values"))
+        .and_then(Value::as_object);
+    let mut values = serde_json::Map::new();
+    for field in &definition.fields {
+        if !field.uses.read_only {
+            continue;
+        }
+        let key = field.column.id.to_string();
+        if let Some(value) = source_values.and_then(|source| source.get(&key)) {
+            values.insert(key, value.clone());
+        }
+    }
+    let source_groups = source
+        .and_then(|entry| entry.get("groups"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut groups = serde_json::Map::new();
+    merge_restore_validation_groups(&definition.groups, &mut groups, &source_groups);
+    json!({
+        "id": source.and_then(|entry| entry.get("id")).cloned().unwrap_or(Value::Null),
+        "values": values,
+        "groups": groups,
+    })
 }
 
 fn copy_missing(
