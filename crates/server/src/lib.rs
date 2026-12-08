@@ -380,6 +380,21 @@ impl AppState {
         self.shared.lists_cache.stats()
     }
 
+    /// Reads one generated map through the production cache, for integration tests.
+    #[doc(hidden)]
+    pub async fn list_map_for_tests(
+        &self,
+        list: Uuid,
+    ) -> Result<Arc<records::ListMap>, lists::ListError> {
+        self.shared.lists_cache.map(&self.shared.db, list).await
+    }
+
+    /// Reports whether one list has map and view cache entries, for integration tests.
+    #[doc(hidden)]
+    pub async fn list_cache_entries_for_tests(&self, list: Uuid) -> (bool, bool) {
+        self.shared.lists_cache.entries_for_tests(list).await
+    }
+
     /// The editors installed when the server started.
     #[must_use]
     pub fn editors(&self) -> &Editors {
@@ -974,7 +989,7 @@ pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Res
     require_loopback(state.deployment(), listener.local_addr()?)?;
     let _sweeper = links::start_sweeper(state.clone());
     let _live_sweeper = live_room::start_sweeper(state.clone());
-    let _lists_worker = lists::worker::spawn(state.clone());
+    let _lists_worker = lists::worker::AbortOnDrop::new(lists::worker::spawn(state.clone()));
     let _scanner = scan::start_worker(state.clone());
     // `prepare` has put syncs cut short by an earlier process back to `connecting` already.
     let _syncer = source_sync::start_worker(state.clone());

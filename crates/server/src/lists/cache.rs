@@ -102,7 +102,10 @@ impl ListsCache {
         }
         let map = Arc::new(db.list_map(list).await?);
         self.map_reads.fetch_add(1, Ordering::Relaxed);
-        cached.0.insert(list, (generation, Arc::clone(&map)));
+        let generation_after = db.list_structure_generation(list).await?;
+        if generation_after == generation && !map.structure_pending {
+            cached.0.insert(list, (generation, Arc::clone(&map)));
+        }
         Ok(map)
     }
 
@@ -135,6 +138,19 @@ impl ListsCache {
     /// Drops a list record after a successful shared-view write.
     pub async fn invalidate_views(&self, list: Uuid) {
         self.views.lock().await.0.remove(&list);
+    }
+
+    /// Drops every cache entry owned by one list after its purge commits.
+    pub async fn invalidate_list(&self, list: Uuid) {
+        self.maps.lock().await.0.remove(&list);
+        self.views.lock().await.0.remove(&list);
+    }
+
+    /// Reports whether one list has map and view entries, for integration tests.
+    pub async fn entries_for_tests(&self, list: Uuid) -> (bool, bool) {
+        let map = self.maps.lock().await.0.contains_key(&list);
+        let views = self.views.lock().await.0.contains_key(&list);
+        (map, views)
     }
 
     /// Returns fill counters for integration tests and diagnostics.

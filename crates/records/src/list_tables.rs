@@ -2036,10 +2036,10 @@ impl Db {
 
     /// Runs one list structure operation while holding its session advisory lock.
     ///
-    /// Every call first advances the list's structure generation. Returns `None` after marking
-    /// the list pending when another structure operation already holds the lock. The dedicated
-    /// connection is closed if the future is cancelled, which also releases PostgreSQL's session
-    /// lock.
+    /// Every acquired run advances the list's structure generation before and after the future.
+    /// Returns `None` after marking the list pending when another structure operation already
+    /// holds the lock. The dedicated connection is closed if the future is cancelled, which also
+    /// releases PostgreSQL's session lock.
     ///
     /// The lock is keyed by the list's identifier, not its table number: advisory locks are
     /// shared by the whole database, while table numbers come from a per-schema sequence, so
@@ -2074,6 +2074,12 @@ impl Db {
         }
 
         let result = run(generation).await;
+        sqlx::query(
+            "update lists set structure_generation = structure_generation + 1 where id = $1",
+        )
+        .bind(list)
+        .execute(&mut connection)
+        .await?;
         let unlocked: bool = sqlx::query_scalar(LIST_STRUCTURE_UNLOCK)
             .bind(list)
             .fetch_one(&mut connection)

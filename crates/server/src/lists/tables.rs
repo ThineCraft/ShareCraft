@@ -435,6 +435,9 @@ pub async fn apply_structure_for_repair(
 ) -> Result<(bool, Option<ListMap>, bool, Option<i64>), ListError> {
     let db = state.db();
     if let Some(finished) = db.retry_list_purge(list).await? {
+        if finished {
+            state.lists_cache().invalidate_list(list).await;
+        }
         return Ok((finished, None, false, None));
     }
     db.list(list).await?.ok_or(ListError::Unavailable)?;

@@ -317,11 +317,14 @@ async fn saves_do_not_wait_for_a_refill() {
         .await
         .unwrap();
     let state = w.server.app_state().await;
+    let history = server::lists::reconcile::pause_next_history_read_for_tests(w.list);
     let repairing = tokio::spawn({
         let state = state.clone();
         async move { server::lists::reconcile::repair_list(&state, w.list).await }
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(TIMEOUT, history.reached())
+        .await
+        .expect("the refill enters its history read");
 
     let saved = tokio::time::timeout(Duration::from_secs(1), w.add("Saved during refill"))
         .await
@@ -330,11 +333,174 @@ async fn saves_do_not_wait_for_a_refill() {
         saved["item"]["values"][w.title.to_string()],
         "Saved during refill"
     );
+    history.release();
     tokio::time::timeout(Duration::from_secs(30), repairing)
         .await
         .expect("refill completes")
         .expect("refill task joins")
         .expect("refill succeeds");
+}
+
+#[tokio::test]
+async fn a_map_read_during_structure_work_is_not_served_after_it() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let state = w.server.app_state().await;
+    let before = state.list_map_for_tests(w.list).await.unwrap();
+    let original = before.columns[&w.title].column_no;
+    let replacement = original + 1_000;
+    let list = w.list;
+    let title = w.title;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (change_tx, change_rx) = tokio::sync::oneshot::channel();
+    let db = w.server.records_db().clone();
+    let run = tokio::spawn({
+        async move {
+            let pass_db = db.clone();
+            db.with_list_structure_lock(list, move |_| async move {
+                started_tx.send(()).unwrap();
+                change_rx.await.unwrap();
+                sqlx::query(
+                    "update list_column_map set physical = $1 where list_id = $2 and column_id = $3",
+                )
+                .bind(format!("c_{replacement}"))
+                .bind(list)
+                .bind(title)
+                .execute(pass_db.test_pool())
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    });
+    tokio::time::timeout(TIMEOUT, started_rx)
+        .await
+        .expect("the structure run starts")
+        .unwrap();
+
+    let during = state.list_map_for_tests(w.list).await.unwrap();
+    assert_eq!(during.columns[&w.title].column_no, original);
+    change_tx.send(()).unwrap();
+    run.await.unwrap();
+
+    let after = state.list_map_for_tests(w.list).await.unwrap();
+    assert_eq!(after.columns[&w.title].column_no, replacement);
+}
+
+#[tokio::test]
+async fn repair_rechecks_list_metadata_when_the_tip_moves() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let moved_type = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": moved_type, "name": "Moved record", "description": "", "parent": null,
+            "fields": [field(w.title, false)], "changes": [], "groups": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    sqlx::query("update lists set refill_generation = structure_generation where id = $1")
+        .bind(w.list)
+        .execute(w.server.records_db().test_pool())
+        .await
+        .unwrap();
+    let store = revisions::RevisionStore::open(&server::library_path(w.data_dir.path())).unwrap();
+    let old_tip = store.list_tip(w.list).unwrap().unwrap();
+    let mut record = store.read_list_record(w.list).unwrap().unwrap();
+    record.content_type = moved_type;
+    let history = server::lists::reconcile::pause_next_history_read_for_tests(w.list);
+    let state = w.server.app_state().await;
+    let list = w.list;
+    let repairing =
+        tokio::spawn(async move { server::lists::reconcile::repair_list(&state, list).await });
+    tokio::time::timeout(TIMEOUT, history.reached())
+        .await
+        .expect("the repair enters its history read");
+
+    store
+        .write_list(&ListChange {
+            author: &Author {
+                id: w.root.id.0.to_string(),
+                name: "Root".into(),
+            },
+            message: "list: change metadata during repair",
+            list: w.list,
+            expected_tip: Some(&old_tip),
+            list_record: Some(&record),
+            items: &[],
+            remove: &[],
+        })
+        .unwrap();
+    let new_tip = store.list_tip(w.list).unwrap().unwrap();
+    history.release();
+    repairing.await.unwrap().unwrap();
+
+    let row = w.server.records_db().list(w.list).await.unwrap().unwrap();
+    let new_tip = new_tip.to_string();
+    assert_eq!(row.content_type, moved_type);
+    assert_eq!(row.synced_tip.as_deref(), Some(new_tip.as_str()));
+}
+
+#[tokio::test]
+async fn purging_a_list_drops_its_cache_entries() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let state = w.server.app_state().await;
+    assert_eq!(w.page(w.list).await.0, StatusCode::OK);
+    assert_eq!(
+        call(
+            &w.server,
+            &w.root,
+            Method::GET,
+            &format!("/api/lists/{}/views", w.list),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        state.list_cache_entries_for_tests(w.list).await,
+        (true, true)
+    );
+
+    assert_eq!(
+        call(
+            &w.server,
+            &w.root,
+            Method::DELETE,
+            &format!("/api/nodes/{}", w.list),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            call(
+                &w.server,
+                &w.root,
+                Method::DELETE,
+                &format!("/api/bin/{}", w.list),
+                None,
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    assert_eq!(
+        state.list_cache_entries_for_tests(w.list).await,
+        (false, false)
+    );
 }
 
 #[tokio::test]
@@ -1248,7 +1414,7 @@ async fn dropping_only_a_group_table_rebuilds_it() {
 }
 
 #[tokio::test]
-async fn missing_item_table_save_is_taken_back_and_sweep_repairs_the_list() {
+async fn missing_item_table_save_is_taken_back_and_worker_repairs_the_list() {
     let _exclusive = DATABASE_WIDE.write().await;
     let w = World::new().await;
     let saved = w.add_with_line("survives").await;
