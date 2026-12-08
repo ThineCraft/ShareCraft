@@ -897,3 +897,57 @@ async fn query_fit_errors_are_422_with_column() {
         assert_eq!(body["column"], column.to_string());
     }
 }
+
+#[tokio::test]
+async fn saved_date_range_bounds_are_checked() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    for (from, to) in [
+        (json!("tomorrow"), json!(null)),
+        (json!(null), json!("2026-12-05T10:30:00")),
+        (json!("2026-12-01"), json!("")),
+    ] {
+        let id = Uuid::new_v4();
+        let mut bad = view(id, "Bad range", &[w.order_date]);
+        bad["filters"] = json!([{
+            "column": w.order_date,
+            "condition": { "op": "between", "from": from, "to": to }
+        }]);
+        for (method, path, body) in [
+            (
+                Method::PUT,
+                format!("/api/lists/{}/views/shared/{id}", w.list),
+                json!({ "view": bad.clone(), "views_version": 0 }),
+            ),
+            (
+                Method::PUT,
+                format!("/api/lists/{}/views/personal/{id}", w.list),
+                json!({ "view": bad.clone() }),
+            ),
+            (
+                Method::POST,
+                format!("/api/lists/{}/query", w.list),
+                json!({ "filters": bad["filters"].clone(), "tz": "UTC" }),
+            ),
+        ] {
+            let (status, answer) = call(&w.server, &w.root, method, &path, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {answer}");
+            assert_eq!(answer["error"], "invalid_view", "{path}: {answer}");
+            assert_eq!(
+                answer["column"],
+                w.order_date.to_string(),
+                "{path}: {answer}"
+            );
+        }
+    }
+
+    let id = Uuid::new_v4();
+    let mut good = view(id, "Good range", &[w.order_date]);
+    good["filters"] = json!([{
+        "column": w.order_date,
+        "condition": { "op": "between", "from": "2026-12-01", "to": "2026-12-31T23:00:00+13:00" }
+    }]);
+    w.save_shared(good, 0).await;
+    let (status, result) = w.query(json!({ "view": id, "tz": "UTC" })).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+}

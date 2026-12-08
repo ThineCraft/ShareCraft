@@ -261,23 +261,51 @@ async fn editor_finds_people_without_admin() {
 }
 
 #[tokio::test]
-async fn viewer_cannot_search_people() {
+async fn viewer_searches_only_people_in_the_list() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
     let viewer = w.server.user("Viewer").await;
+    let named = w.server.user("Alice Named").await;
+    let member = w.server.user("Alice Member").await;
+    let stranger = w.server.user("Stranger").await;
     grant(&w.server, &w.root, w.source, &viewer, "viewer").await;
-
+    grant(&w.server, &w.root, w.source, &member, "editor").await;
     let (status, body) = call(
         &w.server,
-        &viewer,
-        Method::GET,
-        &format!("/api/lists/{}/people?q=&column={}", w.source, w.person),
-        None,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.source),
+        Some(json!({
+            "values": { (w.person.to_string()): { "id": named.id.0 } },
+            "groups": {}
+        })),
     )
     .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let search = format!("/api/lists/{}/people?q=alice&column={}", w.source, w.person);
 
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"], "forbidden");
+    let (status, body) = call(&w.server, &viewer, Method::GET, &search, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["people"],
+        json!([{ "id": named.id.0, "name": "Alice Named" }]),
+        "a viewer finds only people already named in the column"
+    );
+
+    let (status, body) = call(&w.server, &member, Method::GET, &search, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["people"],
+        json!([
+            { "id": member.id.0, "name": "Alice Member" },
+            { "id": named.id.0, "name": "Alice Named" }
+        ]),
+        "an editor keeps the full people search"
+    );
+
+    let (status, body) = call(&w.server, &stranger, Method::GET, &search, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "not_found");
 }
 
 #[tokio::test]

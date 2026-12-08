@@ -2154,3 +2154,214 @@ async fn connecting_and_disconnecting_a_library_keeps_list_bytes() {
     db.disconnect_source(library).await.unwrap();
     assert_eq!(db.site_usage(NodeId(w.site)).await.unwrap().used, before);
 }
+
+struct SingleGroups {
+    list: Uuid,
+    details: Uuid,
+    lines: Uuid,
+    packaging: Uuid,
+}
+
+/// A second list whose type has a root-level single group and a single group nested in a
+/// repeating one.
+async fn install_single_groups(w: &World) -> SingleGroups {
+    let content_type = Uuid::new_v4();
+    let details = Uuid::new_v4();
+    let lines = Uuid::new_v4();
+    let packaging = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": content_type, "name": "Visit", "description": "", "parent": null,
+            "fields": [field(w.title)], "changes": [],
+            "groups": [
+                {
+                    "id": details, "name": "Details", "repeating": false,
+                    "fields": [field(w.product)], "groups": []
+                },
+                {
+                    "id": lines, "name": "Lines", "repeating": true,
+                    "fields": [field(w.quantity)],
+                    "groups": [{
+                        "id": packaging, "name": "Packaging", "repeating": false,
+                        "fields": [field(w.serial)], "groups": []
+                    }]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/sites/{}/lists", w.site),
+        Some(json!({ "name": "Visits", "type": content_type, "description": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    SingleGroups {
+        list: Uuid::parse_str(body["id"].as_str().unwrap()).unwrap(),
+        details,
+        lines,
+        packaging,
+    }
+}
+
+#[tokio::test]
+async fn an_item_whose_type_has_single_groups_is_created_and_updated() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let s = install_single_groups(&w).await;
+    let (status, created) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", s.list),
+        Some(json!({
+            "values": { (w.title.to_string()): "Visit 1" },
+            "groups": {
+                (s.details.to_string()): [
+                    { "values": { (w.product.to_string()): "Desk" }, "groups": {} }
+                ],
+                (s.lines.to_string()): [{
+                    "values": { (w.quantity.to_string()): "2" },
+                    "groups": { (s.packaging.to_string()): [
+                        { "values": { (w.serial.to_string()): "Box" }, "groups": {} }
+                    ] }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let item = created["item"]["id"].as_str().unwrap();
+    let details = &created["item"]["groups"][s.details.to_string()];
+    assert_eq!(details[0]["values"][w.product.to_string()], "Desk");
+    let line = &created["item"]["groups"][s.lines.to_string()][0];
+    assert_eq!(
+        line["groups"][s.packaging.to_string()][0]["values"][w.serial.to_string()],
+        "Box"
+    );
+
+    let mut groups = created["item"]["groups"].clone();
+    groups[s.details.to_string()][0]["values"][w.product.to_string()] = json!("Chair");
+    groups[s.lines.to_string()]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "values": { (w.quantity.to_string()): "3" },
+            "groups": { (s.packaging.to_string()): [
+                { "values": { (w.serial.to_string()): "Crate" }, "groups": {} }
+            ] }
+        }));
+    let (status, updated) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", s.list),
+        Some(json!({
+            "version": created["version"],
+            "values": created["item"]["values"],
+            "groups": groups
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(
+        updated["item"]["groups"][s.details.to_string()][0]["id"],
+        created["item"]["groups"][s.details.to_string()][0]["id"],
+        "a single group keeps its entry id"
+    );
+    assert_eq!(
+        updated["item"]["groups"][s.lines.to_string()]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (status, second) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", s.list),
+        Some(json!({ "values": { (w.title.to_string()): "Visit 2" }, "groups": {} })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a second item gets its own single-group entries: {second}"
+    );
+}
+
+#[tokio::test]
+async fn first_save_after_a_single_group_is_added_to_the_type() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before details").await;
+    let item = saved["item"]["id"].as_str().unwrap();
+    let note = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": note, "name": "Note", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let details = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title)],
+            "groups": [
+                {
+                    "id": w.lines, "name": "Lines", "repeating": true,
+                    "fields": [field(w.product), field(w.quantity)],
+                    "groups": [{
+                        "id": w.serials, "name": "Serial numbers", "repeating": true,
+                        "fields": [field(w.serial)], "groups": []
+                    }]
+                },
+                {
+                    "id": details, "name": "Details", "repeating": false,
+                    "fields": [field(note)], "groups": []
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, updated) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": saved["version"],
+            "values": { (w.title.to_string()): "After details" },
+            "groups": saved["item"]["groups"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(
+        updated["item"]["groups"][details.to_string()][0]["id"].is_string(),
+        "{updated}"
+    );
+}

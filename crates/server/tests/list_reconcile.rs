@@ -1334,6 +1334,40 @@ async fn missing_type_is_retried_without_reading_list_items() {
 }
 
 #[tokio::test]
+async fn query_refuses_a_list_marked_unavailable() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    w.add("Stale").await;
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/query", w.list),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sqlx::query("update lists set unavailable = true where id = $1")
+        .bind(w.list)
+        .execute(w.db.db.test_pool())
+        .await
+        .unwrap();
+
+    for (method, path, body) in [
+        (Method::GET, format!("/api/lists/{}/items", w.list), None),
+        (
+            Method::POST,
+            format!("/api/lists/{}/query", w.list),
+            Some(json!({})),
+        ),
+    ] {
+        let (status, refused) = call(&w.server, &w.root, method, &path, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {refused}");
+        assert_eq!(refused["error"], "unavailable", "{path}: {refused}");
+    }
+}
+
+#[tokio::test]
 async fn unchanged_broken_schema_tip_skips_definition_work_and_full_compare() {
     let _exclusive = DATABASE_WIDE.write().await;
     let mut w = World::new().await;

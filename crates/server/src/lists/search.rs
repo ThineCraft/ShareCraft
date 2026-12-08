@@ -1,5 +1,7 @@
 //! People and lookup-target searches used by list forms and view filters.
 
+use std::collections::HashSet;
+
 use collab_core::ids::NodeId;
 use records::{AccessError, ItemQuery, NodeKind, Perms, QueryError, User};
 use revisions::{ColumnKind, Condition, Filter};
@@ -41,17 +43,18 @@ async fn resolved_list(
     state: &AppState,
     actor: &User,
     list: Uuid,
-) -> Result<(records::Access, super::ResolvedType), ListError> {
+) -> Result<(records::Access, bool, super::ResolvedType), ListError> {
     let (node, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     if node.kind != NodeKind::List {
         return Err(AccessError::NotFound.into());
     }
-    let (_, resolved) = schema::guard_list(state, list).await?;
-    Ok((access, resolved))
+    let (row, resolved) = schema::guard_list(state, list).await?;
+    Ok((access, row.unavailable, resolved))
 }
 
 /// Searches active accounts for one person field. Adding or editing items is sufficient; site
-/// administration is deliberately not required.
+/// administration is deliberately not required. Someone who can only view the list searches
+/// only the people already named in that column of its live items, for the view bar's filters.
 pub async fn people(
     state: &AppState,
     actor: &User,
@@ -59,9 +62,10 @@ pub async fn people(
     column: Uuid,
     text: &str,
 ) -> Result<PeopleAnswer, ListError> {
-    let (access, resolved) = resolved_list(state, actor, list).await?;
-    if !(access.can_add() || access.can_edit()) {
-        return Err(access.refusal().into());
+    let (access, unavailable, resolved) = resolved_list(state, actor, list).await?;
+    let everyone = access.can_add() || access.can_edit();
+    if !everyone {
+        tree::require(&access, Perms::VIEW)?;
     }
     if !resolved
         .field(column)
@@ -73,12 +77,26 @@ pub async fn people(
         });
     }
 
+    let named = if everyone {
+        None
+    } else {
+        if unavailable {
+            return Err(ListError::Unavailable);
+        }
+        Some(named_people(state, list, column).await?)
+    };
+
     let needle = text.to_lowercase();
     let mut people = state
         .db()
         .users()
         .await?
         .into_iter()
+        .filter(|person| {
+            named
+                .as_ref()
+                .is_none_or(|named| named.contains(&person.id.0))
+        })
         .filter(|person| !person.disabled && person.name.to_lowercase().contains(&needle))
         .map(|person| PersonMatch {
             id: person.id.0,
@@ -93,6 +111,26 @@ pub async fn people(
     });
     people.truncate(usize::try_from(SEARCH_LIMIT).unwrap_or(100));
     Ok(PeopleAnswer { people })
+}
+
+/// The people named in one person column of the list's live items.
+async fn named_people(
+    state: &AppState,
+    list: Uuid,
+    column: Uuid,
+) -> Result<HashSet<Uuid>, ListError> {
+    let map = state.lists_cache().map(state.db(), list).await?;
+    match state.db().column_person_ids(&map, column).await {
+        Ok(ids) => Ok(ids.into_iter().collect()),
+        Err(QueryError::Db(error)) => Err(ListError::Db(error)),
+        Err(QueryError::UnknownColumn(_)) => Err(ListError::StructurePending),
+        Err(QueryError::NotSortable(_) | QueryError::DoesNotFit(_)) => {
+            Err(ListError::InvalidValue {
+                column,
+                reason: "Choose a person field.".into(),
+            })
+        }
+    }
 }
 
 fn query_error(error: QueryError, column: Uuid) -> ListError {
@@ -115,7 +153,7 @@ pub async fn lookup(
     column: Uuid,
     text: &str,
 ) -> Result<LookupAnswer, ListError> {
-    let (source_access, resolved) = resolved_list(state, actor, source).await?;
+    let (source_access, _, resolved) = resolved_list(state, actor, source).await?;
     tree::require(&source_access, Perms::VIEW)?;
     let (target, shown) = resolved
         .field(column)

@@ -119,10 +119,22 @@ fn sortable(resolved: &ResolvedType, column: Uuid) -> bool {
     })
 }
 
+/// Whether a date range's given bounds can be queried; other conditions have no text bounds.
+fn bounds_parse(condition: &Condition) -> bool {
+    match condition {
+        Condition::Between { from, to } => [from, to]
+            .into_iter()
+            .flatten()
+            .all(|bound| records::check_between(bound)),
+        _ => true,
+    }
+}
+
 fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
-    resolved
-        .field(filter.column)
-        .is_some_and(|(field, _)| condition_fits(&field.column.kind, &filter.condition))
+    bounds_parse(&filter.condition)
+        && resolved
+            .field(filter.column)
+            .is_some_and(|(field, _)| condition_fits(&field.column.kind, &filter.condition))
 }
 
 fn kanban_fits(resolved: &ResolvedType, view: &ViewRecord) -> bool {
@@ -488,6 +500,10 @@ pub async fn run_query(
     q: QueryInput,
 ) -> Result<QueryAnswer, ListError> {
     let (node, _, row, resolved) = list_context(state, actor, list, Perms::VIEW).await?;
+    // The mirror may be stale until its repair ends, as `GET /items` answers.
+    if row.unavailable {
+        return Err(ListError::Unavailable);
+    }
     let offset = q.offset.unwrap_or(0);
     if offset < 0 {
         return Err(invalid_view(None));

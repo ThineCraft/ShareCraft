@@ -1645,6 +1645,11 @@ async fn refuse_taken_entry_ids(
         return Ok(());
     }
     for (group, ids) in incoming {
+        // A repeating group whose table is not built yet holds no other item's entries;
+        // `finish` or the mirror write then answers `structure_pending`.
+        if !group_has_table(map, group) {
+            continue;
+        }
         let ids = ids.into_iter().collect::<Vec<_>>();
         if state
             .db()
@@ -1673,6 +1678,15 @@ fn entry_ids_not_in_previous(
     incoming
 }
 
+fn group_has_table(map: &records::ListMap, group: Uuid) -> bool {
+    map.groups
+        .get(&group)
+        .is_some_and(|mapping| mapping.repeating && mapping.group_no.is_some())
+}
+
+/// Collects the entry ids of repeating groups, which have their own mirror tables.
+/// A single group's entry lives in its parent's row, so its id is never checked, but the
+/// repeating groups nested inside it are.
 fn collect_entry_ids(
     definitions: &[ResolvedGroup],
     groups: &serde_json::Map<String, Value>,
@@ -1686,10 +1700,11 @@ fn collect_entry_ids(
             continue;
         };
         for entry in entries {
-            if let Some(id) = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| Uuid::parse_str(id).ok())
+            if definition.repeating
+                && let Some(id) = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok())
             {
                 found.entry(definition.id).or_default().insert(id);
             }
@@ -1912,9 +1927,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        accepted_versions, changed_fields, changed_from, collect_lookups, decode_bin_cursor,
-        encode_bin_cursor, entry_ids_not_in_previous, purge_selection_matches, purge_stage_allowed,
-        read_accepted_item_at, refused_column, restore_input,
+        accepted_versions, changed_fields, changed_from, collect_entry_ids, collect_lookups,
+        decode_bin_cursor, encode_bin_cursor, entry_ids_not_in_previous, group_has_table,
+        purge_selection_matches, purge_stage_allowed, read_accepted_item_at, refused_column,
+        restore_input,
     };
     use crate::lists::{ResolvedField, ResolvedGroup};
 
@@ -1986,6 +2002,104 @@ mod tests {
                 (serials, HashSet::from([kept])),
             ])
         );
+    }
+
+    fn group(repeating: bool, groups: Vec<ResolvedGroup>) -> ResolvedGroup {
+        ResolvedGroup {
+            id: Uuid::new_v4(),
+            name: "Group".into(),
+            repeating,
+            fields: Vec::new(),
+            groups,
+        }
+    }
+
+    #[test]
+    fn only_repeating_groups_give_entry_ids_to_check() {
+        let inner_single = group(false, Vec::new());
+        let inner_repeating = group(true, Vec::new());
+        let lines = group(true, vec![inner_single.clone(), inner_repeating.clone()]);
+        let details_repeating = group(true, Vec::new());
+        let details = group(false, vec![details_repeating.clone()]);
+        let [
+            line,
+            inner_single_entry,
+            inner_line,
+            details_entry,
+            detail_line,
+        ] = std::array::from_fn(|_| Uuid::new_v4());
+        let groups = json!({
+            lines.id.to_string(): [{
+                "id": line.to_string(),
+                "values": {},
+                "groups": {
+                    inner_single.id.to_string(): [
+                        {"id": inner_single_entry.to_string(), "values": {}, "groups": {}}
+                    ],
+                    inner_repeating.id.to_string(): [
+                        {"id": inner_line.to_string(), "values": {}, "groups": {}}
+                    ]
+                }
+            }],
+            details.id.to_string(): [{
+                "id": details_entry.to_string(),
+                "values": {},
+                "groups": {
+                    details_repeating.id.to_string(): [
+                        {"id": detail_line.to_string(), "values": {}, "groups": {}}
+                    ]
+                }
+            }]
+        });
+        let mut found = HashMap::new();
+
+        collect_entry_ids(
+            &[lines.clone(), details],
+            groups.as_object().expect("groups"),
+            &mut found,
+        );
+
+        assert_eq!(
+            found,
+            HashMap::from([
+                (lines.id, HashSet::from([line])),
+                (inner_repeating.id, HashSet::from([inner_line])),
+                (details_repeating.id, HashSet::from([detail_line])),
+            ])
+        );
+    }
+
+    #[test]
+    fn only_groups_with_a_table_are_checked_in_the_mirror() {
+        let list = Uuid::new_v4();
+        let [built, unbuilt, single, unmapped] = std::array::from_fn(|_| Uuid::new_v4());
+        let mapping = |group, repeating, group_no| GroupMap {
+            group,
+            parent_group: None,
+            repeating,
+            group_no,
+            item_indexed: true,
+            parent_indexed: false,
+        };
+        let map = ListMap {
+            list,
+            table_no: 7,
+            next_column: 2,
+            next_group: 3,
+            structure_pending: false,
+            item_exists: true,
+            columns: HashMap::new(),
+            groups: HashMap::from([
+                (built, mapping(built, true, Some(2))),
+                (unbuilt, mapping(unbuilt, true, None)),
+                (single, mapping(single, false, None)),
+            ]),
+        };
+
+        assert!(group_has_table(&map, built));
+        assert!(!group_has_table(&map, unbuilt));
+        assert!(!group_has_table(&map, single));
+        assert!(!group_has_table(&map, unmapped));
     }
 
     #[test]

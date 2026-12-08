@@ -299,12 +299,14 @@ fn apply(
             container.fields.push(resolved_field(field, columns)?);
         }
         TypeChange::AddGroup { under, group } => {
+            // Like `AddField`: a group collides only with inherited fields and groups the type
+            // still holds, so a `Remove` earlier in this record frees them (a move).
+            if group_collides_with(group, root, inherited_columns, inherited_groups) {
+                return Ok(());
+            }
             let Some(container) = containing_group_mut(root, *under, type_ids) else {
                 return Ok(());
             };
-            if group_collides_with(group, inherited_columns, inherited_groups) {
-                return Ok(());
-            }
             container.groups.push(resolved_group(group, columns)?);
         }
         TypeChange::Remove { id } => {
@@ -358,16 +360,21 @@ fn collect_structure_ids(
     }
 }
 
-fn group_collides_with(group: &GroupDef, columns: &HashSet<Uuid>, groups: &HashSet<Uuid>) -> bool {
-    groups.contains(&group.id)
+fn group_collides_with(
+    group: &GroupDef,
+    root: &ResolvedGroup,
+    columns: &HashSet<Uuid>,
+    groups: &HashSet<Uuid>,
+) -> bool {
+    (groups.contains(&group.id) && group_in(root, group.id).is_some())
         || group
             .fields
             .iter()
-            .any(|field| columns.contains(&field.column))
+            .any(|field| columns.contains(&field.column) && field_in(root, field.column).is_some())
         || group
             .groups
             .iter()
-            .any(|child| group_collides_with(child, columns, groups))
+            .any(|child| group_collides_with(child, root, columns, groups))
 }
 
 fn remove(group: &mut ResolvedGroup, id: Uuid) -> bool {
@@ -840,6 +847,73 @@ mod tests {
 
         assert_eq!(resolved.field(title).unwrap().1.id, details);
         assert!(resolved.root.fields.is_empty());
+    }
+
+    #[test]
+    fn remove_then_add_group_moves_an_inherited_field() {
+        let parent_id = id(140);
+        let child_id = id(141);
+        let notes = id(142);
+        let follow_up = id(143);
+        let due = id(144);
+        let owner = id(145);
+        let parent = base_type(parent_id, Level::Org, vec![field(notes)], Vec::new());
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![
+                TypeChange::Remove { id: notes },
+                TypeChange::AddGroup {
+                    under: None,
+                    group: group(
+                        follow_up,
+                        "Follow-up",
+                        vec![field(notes), field(due), field(owner)],
+                        Vec::new(),
+                    ),
+                },
+            ],
+        );
+        let (types, columns) = maps(
+            [parent, child],
+            [
+                column(notes, Level::Org, "Notes"),
+                column(due, Level::Org, "Due"),
+                column(owner, Level::Org, "Owner"),
+            ],
+        );
+
+        let resolved = resolve_for_save(child_id, &types, &columns).unwrap();
+
+        assert_eq!(resolved.field(notes).unwrap().1.id, follow_up);
+        assert_eq!(resolved.field(due).unwrap().1.id, follow_up);
+        assert_eq!(resolved.field(owner).unwrap().1.id, follow_up);
+        assert!(resolved.root.fields.is_empty());
+    }
+
+    #[test]
+    fn group_holding_a_present_inherited_field_is_still_skipped() {
+        let parent_id = id(146);
+        let child_id = id(147);
+        let notes = id(148);
+        let follow_up = id(149);
+        let parent = base_type(parent_id, Level::Org, vec![field(notes)], Vec::new());
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![TypeChange::AddGroup {
+                under: None,
+                group: group(follow_up, "Follow-up", vec![field(notes)], Vec::new()),
+            }],
+        );
+        let (types, columns) = maps([parent, child], [column(notes, Level::Org, "Notes")]);
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+
+        assert_eq!(resolved.field(notes).unwrap().1.id, child_id);
+        assert!(resolved.group(follow_up).is_none());
     }
 
     #[test]

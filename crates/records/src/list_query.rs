@@ -195,10 +195,24 @@ fn normalize_between_bound(
             let timestamp = date.to_zoned(zone.clone()).ok()?.timestamp().to_string();
             Some((if upper { " < " } else { " >= " }, timestamp))
         }
-        (BetweenColumn::DateTime, BetweenValue::Timestamp(_)) => {
-            Some((if upper { " <= " } else { " >= " }, value.to_owned()))
+        (BetweenColumn::DateTime, BetweenValue::Timestamp(timestamp)) => {
+            // Bound as plain RFC 3339: PostgreSQL refuses jiff's bracketed zone annotations.
+            Some((if upper { " <= " } else { " >= " }, timestamp.to_string()))
         }
     }
+}
+
+/// Whether `value` can bound a date-range filter: a calendar date or an RFC 3339 instant, usable
+/// as either end on a date or a date-and-time column.
+#[must_use]
+pub fn check_between(value: &str) -> bool {
+    [BetweenColumn::Date, BetweenColumn::DateTime]
+        .into_iter()
+        .all(|column| {
+            [false, true].into_iter().all(|upper| {
+                normalize_between_bound(value, upper, column, &TimeZone::UTC).is_some()
+            })
+        })
 }
 
 fn push_condition(
@@ -570,6 +584,69 @@ impl Db {
             pinned,
         })
     }
+
+    /// Lists the distinct person identifiers stored in one person column of live items.
+    ///
+    /// A column in a repeating group whose table is not built yet holds no values.
+    ///
+    /// # Errors
+    /// Returns `UnknownColumn` when the column has no mapping, `DoesNotFit` when it does not
+    /// store person identifiers, or a database error.
+    pub async fn column_person_ids(
+        &self,
+        map: &ListMap,
+        column: Uuid,
+    ) -> Result<Vec<Uuid>, QueryError> {
+        let Some(sql) = person_ids_sql(map, column)? else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_all(self.pool())
+            .await
+            .map_err(DbError::from)?;
+        Ok(ids)
+    }
+}
+
+/// Builds the statement behind [`Db::column_person_ids`], or `None` when the column's group
+/// table does not exist yet.
+fn person_ids_sql(map: &ListMap, column: Uuid) -> Result<Option<String>, QueryError> {
+    let mapping = map
+        .columns
+        .get(&column)
+        .ok_or(QueryError::UnknownColumn(column))?;
+    let physical = generated_column(mapping, false)?;
+    let items = item_table(map.table_no);
+    if !safe_table(&items) {
+        return Err(DbError::new("unsafe generated item table identifier").into());
+    }
+    let (from, alias) = match mapping.group {
+        None => (format!("{items} item_row"), "item_row"),
+        Some(group) => {
+            let Some(group_no) = map.groups.get(&group).and_then(|group| group.group_no) else {
+                return Ok(None);
+            };
+            let table = group_table(map.table_no, group_no);
+            if !safe_table(&table) {
+                return Err(DbError::new("unsafe generated group table identifier").into());
+            }
+            (
+                format!(
+                    "{table} group_row join {items} item_row on item_row.id = group_row.item_id"
+                ),
+                "group_row",
+            )
+        }
+    };
+    let values = match mapping.pg_type.as_str() {
+        "uuid" => format!("array[{alias}.{physical}]"),
+        "uuid[]" => format!("{alias}.{physical}"),
+        _ => return Err(QueryError::DoesNotFit(column)),
+    };
+    Ok(Some(format!(
+        "select distinct person from {from} cross join lateral unnest({values}) as person \
+         where item_row.deleted_at is null and person is not null"
+    )))
 }
 
 #[cfg(test)]
@@ -626,6 +703,91 @@ mod tests {
         );
     }
 
+    fn person_map() -> (crate::ListMap, [uuid::Uuid; 4]) {
+        use std::collections::HashMap;
+
+        use crate::{ColumnMap, GroupMap, ListMap};
+        let [single, multiple, grouped, unbuilt] = std::array::from_fn(|_| uuid::Uuid::new_v4());
+        let [built_group, unbuilt_group] = std::array::from_fn(|_| uuid::Uuid::new_v4());
+        let column = |column, group, column_no, pg_type: &str| ColumnMap {
+            column,
+            group,
+            column_no,
+            pg_type: pg_type.into(),
+            indexed: false,
+            unique: false,
+        };
+        let group = |group, group_no| GroupMap {
+            group,
+            parent_group: None,
+            repeating: true,
+            group_no,
+            item_indexed: true,
+            parent_indexed: false,
+        };
+        let map = ListMap {
+            list: uuid::Uuid::new_v4(),
+            table_no: 7,
+            next_column: 6,
+            next_group: 3,
+            structure_pending: false,
+            item_exists: true,
+            columns: HashMap::from([
+                (single, column(single, None, 2, "uuid")),
+                (multiple, column(multiple, None, 3, "uuid[]")),
+                (grouped, column(grouped, Some(built_group), 4, "uuid")),
+                (unbuilt, column(unbuilt, Some(unbuilt_group), 5, "uuid")),
+            ]),
+            groups: HashMap::from([
+                (built_group, group(built_group, Some(2))),
+                (unbuilt_group, group(unbuilt_group, None)),
+            ]),
+        };
+        (map, [single, multiple, grouped, unbuilt])
+    }
+
+    #[test]
+    fn person_ids_read_live_items_and_their_group_rows() {
+        let (map, [single, multiple, grouped, unbuilt]) = person_map();
+
+        assert_eq!(
+            super::person_ids_sql(&map, single)
+                .expect("single")
+                .as_deref(),
+            Some(
+                "select distinct person from lt_7 item_row cross join lateral \
+                 unnest(array[item_row.c_2]) as person \
+                 where item_row.deleted_at is null and person is not null"
+            )
+        );
+        assert_eq!(
+            super::person_ids_sql(&map, multiple)
+                .expect("multiple")
+                .as_deref(),
+            Some(
+                "select distinct person from lt_7 item_row cross join lateral \
+                 unnest(item_row.c_3) as person \
+                 where item_row.deleted_at is null and person is not null"
+            )
+        );
+        assert_eq!(
+            super::person_ids_sql(&map, grouped)
+                .expect("grouped")
+                .as_deref(),
+            Some(
+                "select distinct person from lt_7_g_2 group_row join lt_7 item_row \
+                 on item_row.id = group_row.item_id cross join lateral \
+                 unnest(array[group_row.c_4]) as person \
+                 where item_row.deleted_at is null and person is not null"
+            )
+        );
+        assert_eq!(super::person_ids_sql(&map, unbuilt).expect("unbuilt"), None);
+        assert!(matches!(
+            super::person_ids_sql(&map, uuid::Uuid::new_v4()),
+            Err(super::QueryError::UnknownColumn(_))
+        ));
+    }
+
     #[test]
     fn escapes_like_wildcards() {
         assert_eq!(escape_like(r"50%_off\today"), r"50\%\_off\\today");
@@ -667,7 +829,27 @@ mod tests {
                 BetweenColumn::DateTime,
                 &auckland
             ),
-            Some((" <= ", "2026-12-05T23:30:00+13:00".into()))
+            Some((" <= ", "2026-12-05T10:30:00Z".into()))
+        );
+    }
+
+    #[test]
+    fn between_bounds_are_checked_and_bound_without_annotations() {
+        assert!(super::check_between("2026-12-05"));
+        assert!(super::check_between("2026-12-05T23:30:00+13:00"));
+        assert!(!super::check_between("tomorrow"));
+        assert!(!super::check_between("2026-12-05T10:30:00"));
+        assert!(!super::check_between(""));
+        // jiff accepts a bracketed annotation, which PostgreSQL would refuse if bound as given.
+        assert!(super::check_between("2026-12-01T00:00:00Z[UTC]"));
+        assert_eq!(
+            normalize_between_bound(
+                "2026-12-01T00:00:00Z[UTC]",
+                false,
+                BetweenColumn::DateTime,
+                &TimeZone::UTC
+            ),
+            Some((" >= ", "2026-12-01T00:00:00Z".into()))
         );
     }
 
