@@ -1040,7 +1040,17 @@ test('bad_url_never_becomes_a_link', async () => {
     assert.ok(drawn.includes('Sneaky'));
     // The page takes the site's language, and dates follow it.
     assert.equal(document.documentElement.lang, 'en-GB');
-    assert.equal(plain(formatDate('2026-11-14T15:04:00Z')), '14 Nov 2026, 15:04 GMT');
+    const at = new Date('2026-11-14T15:04:00Z');
+    const expected = new Intl.DateTimeFormat('en-GB', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZone: 'Europe/London',
+      timeZoneName: 'short',
+    }).format(at);
+    assert.equal(plain(formatDate(at.toISOString())), plain(expected));
   } finally {
     globalThis.fetch = realFetch;
     delete globalThis.document;

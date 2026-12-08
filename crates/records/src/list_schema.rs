@@ -211,6 +211,79 @@ impl Db {
         upsert_type_on(&mut *self.pool().acquire().await?, record).await
     }
 
+    /// Removes mirrored definitions absent from Git unless a live list still depends on them.
+    ///
+    /// The returned column and type identifiers are absent from Git but retained because at least
+    /// one list uses them. Callers record those identifiers as broken schema definitions.
+    pub async fn prune_schema_definitions(
+        &self,
+        current_columns: &[Uuid],
+        current_types: &[Uuid],
+    ) -> Result<(Vec<Uuid>, Vec<Uuid>), DbError> {
+        let mut transaction = self.pool().begin().await?;
+        let broken_types: Vec<Uuid> = sqlx::query_scalar(
+            "with recursive used_types(id) as ( \
+                 select content_type from lists union \
+                 select definitions.parent from content_types definitions \
+                 join used_types used on definitions.id = used.id \
+                 where definitions.parent is not null \
+             ) \
+             select definitions.id from content_types definitions \
+             join used_types used on used.id = definitions.id \
+             where not (definitions.id = any($1::uuid[])) \
+             order by definitions.id",
+        )
+        .bind(current_types)
+        .fetch_all(&mut *transaction)
+        .await?;
+        let broken_columns: Vec<Uuid> = sqlx::query_scalar(
+            "with recursive used_types(id) as ( \
+                 select content_type from lists union \
+                 select definitions.parent from content_types definitions \
+                 join used_types used on definitions.id = used.id \
+                 where definitions.parent is not null \
+             ) \
+             select definitions.id from list_columns_def definitions \
+             where not (definitions.id = any($1::uuid[])) and ( \
+                 exists (select 1 from list_column_map map \
+                         where map.column_id = definitions.id) or \
+                 exists (select 1 from used_types used \
+                         join content_types types on types.id = used.id \
+                         where types.record::text like \
+                               '%' || definitions.id::text || '%') \
+             ) \
+             order by definitions.id",
+        )
+        .bind(current_columns)
+        .fetch_all(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "delete from content_types definitions \
+             where not (definitions.id = any($1::uuid[])) \
+               and not (definitions.id = any($2::uuid[])) \
+               and not exists ( \
+                   select 1 from content_types child \
+                   where child.parent = definitions.id \
+                     and child.id = any($1::uuid[]) \
+               )",
+        )
+        .bind(current_types)
+        .bind(&broken_types)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "delete from list_columns_def definitions \
+             where not (definitions.id = any($1::uuid[])) \
+               and not (definitions.id = any($2::uuid[]))",
+        )
+        .bind(current_columns)
+        .bind(&broken_columns)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok((broken_columns, broken_types))
+    }
+
     /// Re-judges and mirrors one authoritative schema change with its event and synced Git tip
     /// in one transaction.
     ///
@@ -732,6 +805,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reupsert_keeps_one_row() {
+        let test = TestDb::create().await;
+        let mut column = column(Uuid::new_v4(), Level::Org, "Supplier");
+        let mut content_type = content_type(Uuid::new_v4(), column.id);
+        test.db.upsert_column(&column).await.expect("upsert column");
+        test.db
+            .upsert_type(&content_type)
+            .await
+            .expect("upsert type");
+        column.name = "Vendor".into();
+        content_type.name = "Revised purchase order".into();
+        content_type.version = 2;
+
+        test.db
+            .upsert_column(&column)
+            .await
+            .expect("re-upsert column");
+        test.db
+            .upsert_type(&content_type)
+            .await
+            .expect("re-upsert type");
+
+        let columns: i64 =
+            sqlx::query_scalar("select count(*) from list_columns_def where id = $1")
+                .bind(column.id)
+                .fetch_one(test.db.test_pool())
+                .await
+                .expect("count columns");
+        let types: i64 = sqlx::query_scalar("select count(*) from content_types where id = $1")
+            .bind(content_type.id)
+            .fetch_one(test.db.test_pool())
+            .await
+            .expect("count types");
+        assert_eq!(columns, 1);
+        assert_eq!(types, 1);
+        assert_eq!(
+            test.db
+                .column(column.id)
+                .await
+                .expect("read column")
+                .expect("column exists")
+                .record
+                .name,
+            "Vendor"
+        );
+        assert_eq!(
+            test.db
+                .content_type(content_type.id)
+                .await
+                .expect("read type")
+                .expect("type exists")
+                .record
+                .name,
+            "Revised purchase order"
+        );
+    }
+
+    #[tokio::test]
     async fn schema_change_keeps_out_of_step_tip_null_until_reconcile() {
         let test = TestDb::create().await;
         let actor = UserId(Uuid::new_v4());
@@ -983,6 +1114,39 @@ mod tests {
         let organisation = test.db.columns(None).await.expect("list org columns");
         assert_eq!(organisation.len(), 1);
         assert_eq!(organisation[0].record.id, org.id);
+    }
+
+    #[tokio::test]
+    async fn site_types_are_not_seen_by_other_sites() {
+        let test = TestDb::create().await;
+        let site_a = Uuid::new_v4();
+        let site_b = Uuid::new_v4();
+        insert_site(&test, site_a, "Alpha").await;
+        insert_site(&test, site_b, "Beta").await;
+        let column = column(Uuid::new_v4(), Level::Org, "Supplier");
+        test.db.upsert_column(&column).await.expect("upsert column");
+        let mut organisation = content_type(Uuid::new_v4(), column.id);
+        organisation.name = "Organisation record".into();
+        let mut own = content_type(Uuid::new_v4(), column.id);
+        own.level = Level::Site(site_a);
+        own.name = "Alpha record".into();
+        let mut other = content_type(Uuid::new_v4(), column.id);
+        other.level = Level::Site(site_b);
+        other.name = "Beta record".into();
+        for record in [&organisation, &own, &other] {
+            test.db.upsert_type(record).await.expect("upsert type");
+        }
+
+        let visible = test.db.types(Some(site_a)).await.expect("list site types");
+        let ids = visible
+            .into_iter()
+            .map(|row| row.record.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![own.id, organisation.id]);
+
+        let organisation_only = test.db.types(None).await.expect("list org types");
+        assert_eq!(organisation_only.len(), 1);
+        assert_eq!(organisation_only[0].record.id, organisation.id);
     }
 
     #[tokio::test]

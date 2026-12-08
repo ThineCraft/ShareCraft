@@ -247,7 +247,7 @@ pub async fn create_type(
         return Err(ListError::Unavailable);
     }
     let author = author_of(actor);
-    let record = TypeRecord {
+    let mut record = TypeRecord {
         schema: 1,
         id: new.id,
         level,
@@ -261,6 +261,7 @@ pub async fn create_type(
         created: stamp(&author),
         changed: None,
     };
+    normalize_type_changes(&mut record, &types, &columns)?;
     validate_type(&record)?;
     validate_parent_level(&record, &types)?;
     types.insert(record.id, record.clone());
@@ -348,6 +349,7 @@ pub async fn change_type(
     if let Some(changes) = edit.changes {
         record.changes = changes;
     }
+    normalize_type_changes(&mut record, &types, &columns)?;
     record.version = record
         .version
         .checked_add(1)
@@ -642,6 +644,63 @@ fn validate_type(record: &TypeRecord) -> Result<(), ListError> {
         .validate()
         .map_err(|reason| invalid_schema_error(record.id, reason))?;
     Ok(())
+}
+
+fn normalize_type_changes(
+    record: &mut TypeRecord,
+    types: &HashMap<Uuid, TypeRecord>,
+    columns: &HashMap<Uuid, ColumnRecord>,
+) -> Result<(), ListError> {
+    let Some(parent) = record.parent else {
+        return Ok(());
+    };
+    let inherited = resolve(parent, types, columns)?;
+    let mut uses = HashMap::new();
+    collect_field_uses(&inherited.root, &mut uses);
+    collapse_remove_then_add(&mut record.changes, &uses);
+    Ok(())
+}
+
+fn collect_field_uses(group: &super::ResolvedGroup, uses: &mut HashMap<Uuid, FieldUse>) {
+    uses.extend(
+        group
+            .fields
+            .iter()
+            .map(|field| (field.column.id, field.uses.clone())),
+    );
+    for child in &group.groups {
+        collect_field_uses(child, uses);
+    }
+}
+
+fn collapse_remove_then_add(changes: &mut Vec<TypeChange>, inherited: &HashMap<Uuid, FieldUse>) {
+    let mut removed = HashMap::new();
+    let mut normalized = Vec::with_capacity(changes.len());
+    for change in std::mem::take(changes) {
+        match change {
+            TypeChange::Remove { id } if inherited.contains_key(&id) => {
+                removed.insert(id, normalized.len());
+                normalized.push(Some(TypeChange::Remove { id }));
+            }
+            TypeChange::AddField { under, field } => {
+                if let Some(index) = removed.remove(&field.column)
+                    && let Some(removed_change) = normalized.get_mut(index)
+                {
+                    *removed_change = None;
+                    if inherited.get(&field.column) != Some(&field) {
+                        normalized.push(Some(TypeChange::ChangeUse {
+                            column: field.column,
+                            field,
+                        }));
+                    }
+                } else {
+                    normalized.push(Some(TypeChange::AddField { under, field }));
+                }
+            }
+            other => normalized.push(Some(other)),
+        }
+    }
+    changes.extend(normalized.into_iter().flatten());
 }
 
 fn validate_group_names(group: &GroupDef) -> Result<(), ListError> {
@@ -1026,14 +1085,67 @@ async fn mark_schema_out_of_step(state: &AppState) {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
-    use records::{AccessError, DbError};
+    use std::collections::HashMap;
 
-    use super::take_back_after_apply_failure;
+    use records::{AccessError, DbError};
+    use revisions::{FieldUse, TypeChange};
+    use uuid::Uuid;
+
+    use super::{collapse_remove_then_add, take_back_after_apply_failure};
+
+    fn field(column: Uuid, hidden: bool) -> FieldUse {
+        FieldUse {
+            column,
+            required: false,
+            hidden,
+            default: None,
+            read_only: false,
+            indexed: false,
+            unique: false,
+        }
+    }
 
     #[test]
     fn commit_outcome_unknown_does_not_take_back_git() {
         let error = AccessError::CommitOutcomeUnknown(DbError::new("commit outcome unknown"));
 
         assert!(!take_back_after_apply_failure(&error));
+    }
+
+    #[test]
+    fn remove_then_add_is_one_change() {
+        let column = Uuid::new_v4();
+        let inherited_use = field(column, false);
+        let inherited = HashMap::from([(column, inherited_use.clone())]);
+        let changed_use = field(column, true);
+        let mut changed = vec![
+            TypeChange::Remove { id: column },
+            TypeChange::AddField {
+                under: None,
+                field: changed_use.clone(),
+            },
+        ];
+
+        collapse_remove_then_add(&mut changed, &inherited);
+
+        assert_eq!(
+            changed,
+            vec![TypeChange::ChangeUse {
+                column,
+                field: changed_use
+            }]
+        );
+
+        let mut unchanged = vec![
+            TypeChange::Remove { id: column },
+            TypeChange::AddField {
+                under: None,
+                field: inherited_use,
+            },
+        ];
+
+        collapse_remove_then_add(&mut unchanged, &inherited);
+
+        assert!(unchanged.is_empty());
     }
 }

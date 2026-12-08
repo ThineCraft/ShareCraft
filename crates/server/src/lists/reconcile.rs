@@ -277,18 +277,22 @@ async fn reconcile_definitions(
         changed: synced.as_deref() != Some(tip_text.as_str()),
         ..DefinitionResult::default()
     };
-    if synced.as_deref() == Some(tip_text.as_str()) {
-        let (broken_columns, broken_types) = state.db().schema_reconcile_failures().await?;
-        result.broken_columns.extend(broken_columns);
-        result.broken_types.extend(broken_types);
-        return Ok(result);
-    }
-    {
-        let store = Arc::clone(state.checkpointer());
-        let snapshot = tokio::task::spawn_blocking(move || store.read_schema_for_reconcile())
-            .await
-            .map_err(join_error)??;
-        record_schema_read_failures(&mut result, &snapshot);
+    let store = Arc::clone(state.checkpointer());
+    let snapshot = tokio::task::spawn_blocking(move || store.read_schema_for_reconcile())
+        .await
+        .map_err(join_error)??;
+    let mut current_columns = snapshot
+        .columns
+        .iter()
+        .map(|column| column.id)
+        .collect::<HashSet<_>>();
+    let mut current_types = snapshot
+        .types
+        .iter()
+        .map(|content_type| content_type.id)
+        .collect::<HashSet<_>>();
+    record_schema_read_failures(&mut result, &snapshot);
+    if result.changed {
         for column in snapshot.columns {
             match state.db().upsert_column(&column).await {
                 Ok(()) => result.rewritten = result.rewritten.saturating_add(1),
@@ -313,7 +317,23 @@ async fn reconcile_definitions(
                 }
             }
         }
+    } else {
+        let (broken_columns, broken_types) = state.db().schema_reconcile_failures().await?;
+        result.broken_columns.extend(broken_columns);
+        result.broken_types.extend(broken_types);
     }
+    current_columns.extend(result.broken_columns.iter().copied());
+    current_types.extend(result.broken_types.iter().copied());
+    let mut current_columns = current_columns.into_iter().collect::<Vec<_>>();
+    let mut current_types = current_types.into_iter().collect::<Vec<_>>();
+    current_columns.sort_unstable();
+    current_types.sort_unstable();
+    let (missing_columns, missing_types) = state
+        .db()
+        .prune_schema_definitions(&current_columns, &current_types)
+        .await?;
+    result.broken_columns.extend(missing_columns);
+    result.broken_types.extend(missing_types);
     let broken_columns = result.broken_columns.iter().copied().collect::<Vec<_>>();
     let broken_types = result.broken_types.iter().copied().collect::<Vec<_>>();
     state

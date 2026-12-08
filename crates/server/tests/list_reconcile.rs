@@ -641,6 +641,89 @@ fn corrupt_type_record(data_dir: &std::path::Path, content_type: Uuid) {
     .unwrap();
 }
 
+fn remove_type_record(data_dir: &std::path::Path, content_type: Uuid) {
+    let store = revisions::RevisionStore::open(&server::library_path(data_dir)).unwrap();
+    let tip = store.schema_tip().unwrap().unwrap();
+    store
+        .write_schema(&SchemaChange {
+            author: &Author {
+                id: "test".into(),
+                name: "Test".into(),
+            },
+            message: "test: remove content type",
+            expected_tip: Some(&tip),
+            columns: &[],
+            types: &[],
+            removed_columns: &[],
+            removed_types: &[content_type],
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn definition_gone_from_git_is_pruned() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    let unused = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": unused, "name": "Unused record", "description": "", "parent": null,
+            "fields": [field(w.title, false)], "changes": [], "groups": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    w.server.stop();
+    remove_type_record(w.data_dir.path(), unused);
+
+    w.start_and_wait().await;
+
+    assert_eq!(
+        w.server.records_db().content_type(unused).await.unwrap(),
+        None
+    );
+    let (_, broken_types) = w
+        .server
+        .records_db()
+        .schema_reconcile_failures()
+        .await
+        .unwrap();
+    assert!(!broken_types.contains(&unused));
+}
+
+#[tokio::test]
+async fn definition_in_use_gone_from_git_is_broken() {
+    let _shared = DATABASE_WIDE.read().await;
+    let mut w = World::new().await;
+    w.server.stop();
+    remove_type_record(w.data_dir.path(), w.content_type);
+
+    w.start_and_wait().await;
+
+    assert!(
+        w.server
+            .records_db()
+            .content_type(w.content_type)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let (_, broken_types) = w
+        .server
+        .records_db()
+        .schema_reconcile_failures()
+        .await
+        .unwrap();
+    assert!(broken_types.contains(&w.content_type));
+    let (status, body) = w.page(w.list).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "type_broken");
+}
+
 #[tokio::test]
 async fn dropped_tables_are_rebuilt_from_git() {
     let _exclusive = DATABASE_WIDE.write().await;

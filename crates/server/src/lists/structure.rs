@@ -280,9 +280,9 @@ fn apply(
             remove(root, *id);
         }
         TypeChange::ChangeUse { column, field } => {
-            if let Some(existing) = field_in_mut(root, *column) {
-                *existing = resolved_field(field, columns)?;
-            }
+            let existing =
+                field_in_mut(root, *column).ok_or(StructureError::UnknownColumn(*column))?;
+            *existing = resolved_field(field, columns)?;
         }
     }
     Ok(())
@@ -412,7 +412,7 @@ fn validate_group(
     if depth > MAX_GROUP_DEPTH {
         return Err(StructureError::TooDeep);
     }
-    if depth != 0 && !group_ids.insert(group.id) {
+    if !group_ids.insert(group.id) {
         return Err(StructureError::DuplicateGroup(group.id));
     }
     for field in &group.fields {
@@ -717,6 +717,36 @@ mod tests {
     }
 
     #[test]
+    fn change_use_of_absent_column_is_refused() {
+        let parent_id = id(33);
+        let child_id = id(34);
+        let title = id(35);
+        let absent = id(36);
+        let parent = base_type(parent_id, Level::Org, vec![field(title)], Vec::new());
+        let child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![TypeChange::ChangeUse {
+                column: absent,
+                field: field(absent),
+            }],
+        );
+        let (types, columns) = maps(
+            [parent, child],
+            [
+                column(title, Level::Org, "Title"),
+                column(absent, Level::Org, "Absent"),
+            ],
+        );
+
+        assert_eq!(
+            resolve(child_id, &types, &columns),
+            Err(StructureError::UnknownColumn(absent))
+        );
+    }
+
+    #[test]
     fn child_removal_survives_parent_change() {
         let parent_id = id(40);
         let child_id = id(41);
@@ -741,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn change_on_missing_target_is_skipped() {
+    fn remove_of_missing_target_is_skipped() {
         let parent_id = id(50);
         let child_id = id(51);
         let missing = id(52);
@@ -750,13 +780,7 @@ mod tests {
             child_id,
             Level::Org,
             parent_id,
-            vec![
-                TypeChange::Remove { id: missing },
-                TypeChange::ChangeUse {
-                    column: missing,
-                    field: field(missing),
-                },
-            ],
+            vec![TypeChange::Remove { id: missing }],
         );
         let (types, columns) = maps([parent, child], [column(missing, Level::Org, "Missing")]);
 
@@ -834,6 +858,23 @@ mod tests {
         assert_eq!(
             resolve(type_id, &types, &columns),
             Err(StructureError::DuplicateColumn(duplicate))
+        );
+    }
+
+    #[test]
+    fn root_id_reused_as_group_is_refused() {
+        let type_id = id(82);
+        let root = base_type(
+            type_id,
+            Level::Org,
+            Vec::new(),
+            vec![group(type_id, "Duplicate root", Vec::new(), Vec::new())],
+        );
+        let (types, columns) = maps([root], []);
+
+        assert_eq!(
+            resolve(type_id, &types, &columns),
+            Err(StructureError::DuplicateGroup(type_id))
         );
     }
 
@@ -968,16 +1009,10 @@ mod tests {
             child_id,
             Level::Org,
             parent_id,
-            vec![
-                TypeChange::ChangeUse {
-                    column: kept,
-                    field: child_use,
-                },
-                TypeChange::ChangeUse {
-                    column: removed,
-                    field: field(removed),
-                },
-            ],
+            vec![TypeChange::ChangeUse {
+                column: kept,
+                field: child_use,
+            }],
         );
         let (types, columns) = maps(
             [grandparent, parent, child],
