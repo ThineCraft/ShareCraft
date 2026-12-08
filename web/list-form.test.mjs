@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addButtonName, addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
+import { addButtonName, addEntry, entryLabel, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 
 const textColumn = (id, name) => ({
   schema: 1,
@@ -141,10 +141,11 @@ test('add buttons have distinct names', () => {
   assert.deepEqual(
     lines.entries.map((entry, index) => addButtonName(entry.groups[0].name, lines.name, index)),
     [
-      'Add Serial numbers to line 1',
-      'Add Serial numbers to line 2',
+      'Add Serial numbers to Lines 1',
+      'Add Serial numbers to Lines 2',
     ],
   );
+  assert.equal(entryLabel('Series', 1), 'Series 2');
 });
 
 test('formModel creates the one entry a missing non-repeating group needs', () => {

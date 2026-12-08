@@ -15,10 +15,17 @@ import {
   showMessage,
   siteChrome,
 } from './common.js';
-import { addButtonName, addEntry, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
+import { addButtonName, addEntry, entryLabel, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { editable, finishEdit, primarySortAria, startEdit } from './grid-model.js';
 import { drop, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
-import { conflictReloadOptions, createBinPager, hydrateResolved, visibleRootFields } from './list-page-model.js';
+import {
+  conflictReloadOptions,
+  createBinPager,
+  createStructureWatcher,
+  hydrateResolved,
+  shouldCloseItemOnEscape,
+  visibleRootFields,
+} from './list-page-model.js';
 import { dateTimeInput, dateTimeValue, formatValue, parseInput } from './list-values.js';
 import {
   columnCanSort,
@@ -55,6 +62,7 @@ const expandedItems = new Map();
 const expandedRows = new Set();
 let draggedCardId = null;
 let binPager = null;
+let structureWatcher = null;
 
 await boot();
 
@@ -69,7 +77,16 @@ async function boot() {
   const answer = await api('GET', `/lists/${seg(listId)}`);
   if (!answer.ok) return fail(answer.status === 404 ? MISSING : messageFor(answer.error));
   listInfo = answer.data;
-  if (listInfo.structure_pending) showMessage($('status'), 'Updating structure');
+  structureWatcher = createStructureWatcher(async () => {
+    const current = await api('GET', `/lists/${seg(listId)}`);
+    if (current.ok) listInfo.structure_pending = Boolean(current.data.structure_pending);
+    return { ok: current.ok, pending: current.data?.structure_pending };
+  }, (pending) => {
+    const notice = $('structure-status');
+    notice.textContent = pending ? 'Updating structure' : '';
+    notice.hidden = !pending;
+  });
+  structureWatcher.apply(listInfo.structure_pending);
   await siteChrome(listInfo.site, { currentId: listId, footer: true });
   const columnAnswer = await api('GET', `/columns?site=${seg(listInfo.site)}`);
   if (!columnAnswer.ok) return fail(messageFor(columnAnswer.error));
@@ -109,7 +126,10 @@ function wirePage() {
   $('close-bin').addEventListener('click', closeBin);
   $('reload-item').addEventListener('click', reloadItem);
   addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' || $('item-panel').hidden || event.defaultPrevented) return;
+    if (!shouldCloseItemOnEscape(event, {
+      panelHidden: $('item-panel').hidden,
+      dialogOpen: Boolean(document.querySelector('dialog[open]')),
+    })) return;
     event.preventDefault();
     closeItem();
   });
@@ -756,10 +776,11 @@ function renderGroup(group, depth) {
 function renderEntry(group, entry, index, depth) {
   const article = h('section', { class: 'list-entry', 'data-entry-key': entry.key });
   if (group.repeating) {
-    const actions = h('div', { class: 'entry-actions' }, h('strong', {}, `${group.name} ${index + 1}`));
-    const up = entryButton('Up', `Move ${group.name} ${index + 1} up`, entry, 'up', index === 0, () => moveGroupEntry(entry.key, -1, 'up'));
-    const down = entryButton('Down', `Move ${group.name} ${index + 1} down`, entry, 'down', index === group.entries.length - 1, () => moveGroupEntry(entry.key, 1, 'down'));
-    const remove = entryButton('Remove', `Remove ${group.name} ${index + 1}`, entry, 'remove', false, () => removeGroupEntry(group, entry, index));
+    const label = entryLabel(group.name, index);
+    const actions = h('div', { class: 'entry-actions' }, h('strong', {}, label));
+    const up = entryButton('Up', `Move ${label} up`, entry, 'up', index === 0, () => moveGroupEntry(entry.key, -1, 'up'));
+    const down = entryButton('Down', `Move ${label} down`, entry, 'down', index === group.entries.length - 1, () => moveGroupEntry(entry.key, 1, 'down'));
+    const remove = entryButton('Remove', `Remove ${label}`, entry, 'remove', false, () => removeGroupEntry(group, entry, index));
     actions.append(h('span', { class: 'spacer' }), up, down, remove);
     article.append(actions);
   }
@@ -1104,6 +1125,7 @@ async function saveItem(event) {
   editorModel = formModel(resolved, { ...result.data.item, version: editorVersion });
   editorDirty = false;
   drawItemForm();
+  await structureWatcher?.refresh();
   if (!$('history-panel').hidden) {
     historyBefore = null;
     await loadHistory(true);

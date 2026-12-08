@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { formModel } from './list-form.js';
-import { conflictReloadOptions, createBinPager, hydrateResolved, visibleRootFields } from './list-page-model.js';
+import {
+  conflictReloadOptions,
+  createBinPager,
+  createStructureWatcher,
+  hydrateResolved,
+  shouldCloseItemOnEscape,
+  visibleRootFields,
+} from './list-page-model.js';
 
 const column = (id, name) => ({
   schema: 1,
@@ -68,6 +75,49 @@ test('legacy id-only fields still hydrate from the column map', () => {
 
 test('conflict reload does not ask to discard the same changes twice', () => {
   assert.deepEqual(conflictReloadOptions(), { discard: false });
+});
+
+test('Escape in a dialog does not close the item panel', () => {
+  const escape = (insideDialog = false) => ({
+    key: 'Escape',
+    defaultPrevented: false,
+    target: { closest: (selector) => insideDialog && selector === 'dialog' ? {} : null },
+  });
+
+  assert.equal(shouldCloseItemOnEscape(escape(true), { panelHidden: false, dialogOpen: true }), false);
+  assert.equal(shouldCloseItemOnEscape(escape(), { panelHidden: false, dialogOpen: true }), false);
+  assert.equal(shouldCloseItemOnEscape(escape(), { panelHidden: false, dialogOpen: false }), true);
+});
+
+test('structure watcher waits ten seconds and clears a finished notice', async () => {
+  const shown = [];
+  const timers = new Map();
+  let nextTimer = 0;
+  let pending = false;
+  const watcher = createStructureWatcher(
+    async () => ({ ok: true, pending }),
+    (value) => shown.push(value),
+    {
+      setTimer(run, delay) {
+        const id = ++nextTimer;
+        timers.set(id, { run, delay });
+        return id;
+      },
+      clearTimer(id) {
+        timers.delete(id);
+      },
+    },
+  );
+
+  watcher.apply(true);
+  const [scheduledId, scheduled] = [...timers.entries()][0];
+  assert.equal(scheduled.delay, 10_000);
+  assert.deepEqual(shown, [true]);
+
+  timers.delete(scheduledId);
+  await scheduled.run();
+  assert.deepEqual(shown, [true, false]);
+  assert.equal(timers.size, 0);
 });
 
 test('list bin show more sends next as before and appends entries', async () => {

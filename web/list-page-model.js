@@ -26,6 +26,57 @@ export function conflictReloadOptions() {
   return { discard: false };
 }
 
+/** Whether a page-level Escape should close the item panel rather than an open dialog. */
+export function shouldCloseItemOnEscape(event, { panelHidden, dialogOpen }) {
+  return event.key === 'Escape'
+    && !panelHidden
+    && !event.defaultPrevented
+    && !event.target?.closest?.('dialog')
+    && !dialogOpen;
+}
+
+/** Keeps a quiet structure notice current without polling more often than every ten seconds. */
+export function createStructureWatcher(load, show, {
+  setTimer = globalThis.setTimeout,
+  clearTimer = globalThis.clearTimeout,
+} = {}) {
+  let pending = false;
+  let timer = null;
+
+  const cancel = () => {
+    if (timer === null) return;
+    clearTimer(timer);
+    timer = null;
+  };
+  const schedule = () => {
+    cancel();
+    if (!pending) return;
+    timer = setTimer(async () => {
+      timer = null;
+      await refresh();
+    }, 10_000);
+  };
+  const apply = (value) => {
+    pending = Boolean(value);
+    show(pending);
+    schedule();
+  };
+  const refresh = async () => {
+    cancel();
+    try {
+      const result = await load();
+      if (result?.ok) apply(result.pending);
+      else schedule();
+      return result;
+    } catch {
+      schedule();
+      return { ok: false };
+    }
+  };
+
+  return { apply, refresh };
+}
+
 /** Keeps independent list-bin cursors per stage and appends each following page. */
 export function createBinPager(stages, request) {
   let pages = new Map();

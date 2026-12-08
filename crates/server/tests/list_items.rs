@@ -11,9 +11,9 @@ mod common;
 
 use collab_core::ids::NodeId;
 use common::{Site, TestServer, TestUser, spawn_server};
-use records::{NewSource, SourceKind, SourceMode};
+use records::{NewEvent, NewSource, SourceKind, SourceMode};
 use reqwest::{Method, StatusCode};
-use revisions::{Author, ItemRecord, ListChange, Stamp, TypeRef};
+use revisions::{Author, ColumnKind, ItemRecord, ListChange, SchemaChange, Stamp, TypeRef};
 use serde_json::{Map, Value, json};
 use server::lists::items::changed_fields;
 use uuid::Uuid;
@@ -576,17 +576,94 @@ async fn history_shows_each_save_with_its_person() {
 async fn history_ignores_column_settings_changes() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
-    let saved = w.add("Before").await;
-    let item = saved["item"]["id"].as_str().unwrap();
-    let (status, changed) = call(
+    let amount = install_amount(&w).await;
+    let mut input = w.item("Before");
+    input["values"][amount.to_string()] = json!("10");
+    let (status, saved) = call(
         &w.server,
         &w.root,
-        Method::PATCH,
-        &format!("/api/columns/{}", w.title),
-        Some(json!({ "name": "Order title" })),
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(input),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(saved["item"]["values"][amount.to_string()], "10.00");
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+
+    let mut column = w
+        .server
+        .records_db()
+        .columns(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.record.id == amount)
+        .unwrap()
+        .record;
+    column.kind = ColumnKind::Currency {
+        code: "USD".into(),
+        decimals: 4,
+    };
+    let author = Author {
+        id: w.root.id.0.to_string(),
+        name: "Root".into(),
+    };
+    column.changed = Some(Stamp {
+        at: "2026-12-07T12:00:00Z".into(),
+        by: author.clone(),
+    });
+    let store = w.server.store();
+    let schema_tip = store.schema_tip().unwrap();
+    let schema_revision = store
+        .write_schema(&SchemaChange {
+            author: &author,
+            message: "Change column Amount",
+            expected_tip: schema_tip.as_ref(),
+            columns: std::slice::from_ref(&column),
+            types: &[],
+            removed_columns: &[],
+            removed_types: &[],
+        })
+        .unwrap();
+    w.server
+        .records_db()
+        .apply_schema_change(
+            std::slice::from_ref(&column),
+            &[],
+            w.root.id,
+            &column.level,
+            NewEvent {
+                kind: "column.changed",
+                actor: Some(w.root.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": amount }),
+            },
+            &schema_revision.to_string(),
+        )
+        .await
+        .unwrap();
+
+    let mut changed: ItemRecord = serde_json::from_value(saved["item"].clone()).unwrap();
+    changed.values.insert(w.title.to_string(), json!("After"));
+    changed.modified = Some(Stamp {
+        at: "2026-12-07T12:01:00Z".into(),
+        by: author.clone(),
+    });
+    let list_tip = store.list_tip(w.list).unwrap().unwrap();
+    let changed_revision = store
+        .write_list(&ListChange {
+            author: &author,
+            message: &format!("list: change {item}"),
+            list: w.list,
+            expected_tip: Some(&list_tip),
+            list_record: None,
+            items: &[changed],
+            remove: &[],
+        })
+        .unwrap();
 
     let (status, history) = call(
         &w.server,
@@ -600,10 +677,15 @@ async fn history_ignores_column_settings_changes() {
     assert_eq!(status, StatusCode::OK, "{history}");
     assert_eq!(
         history["versions"].as_array().unwrap().len(),
-        1,
+        2,
         "{history}"
     );
-    assert_eq!(history["versions"][0]["version"], saved["version"]);
+    assert_eq!(
+        history["versions"][0]["version"],
+        changed_revision.to_string()
+    );
+    assert_eq!(history["versions"][0]["changed"], json!([w.title]));
+    assert_eq!(history["versions"][1]["version"], saved["version"]);
 }
 
 #[test]

@@ -6,22 +6,14 @@ const clone = (value) => {
   return value;
 };
 
-const entryName = (name) => {
-  const singular = name.endsWith('ies')
-    ? `${name.slice(0, -3)}y`
-    : /(ches|shes|xes|zes|ses)$/i.test(name)
-      ? name.slice(0, -2)
-      : name.endsWith('s') && !/(ss|us|is)$/i.test(name)
-        ? name.slice(0, -1)
-        : name;
-  return singular.charAt(0).toLowerCase() + singular.slice(1);
-};
+/** Names one group entry without changing the group's chosen display name. */
+export const entryLabel = (name, index) => `${name} ${index + 1}`;
 
 /** Names an Add button, including the parent entry when the group is nested. */
 export function addButtonName(groupName, parentGroupName = null, parentIndex = null) {
   const where = parentGroupName === null || parentIndex === null
     ? ''
-    : ` to ${entryName(parentGroupName)} ${parentIndex + 1}`;
+    : ` to ${entryLabel(parentGroupName, parentIndex)}`;
   return `Add ${groupName}${where}`;
 }
 
