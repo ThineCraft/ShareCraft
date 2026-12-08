@@ -152,6 +152,7 @@ struct Shared {
     /// The turns for making thumbnails.
     thumbnailer: previews::Thumbnailer,
     db: Db,
+    lists_cache: lists::cache::ListsCache,
     editors: Editors,
     events: EventSink,
     /// Failed sign-ins per email.
@@ -253,6 +254,7 @@ impl AppState {
                 events: EventSink::start(db.clone(), library_events.clone()),
                 editors: Editors::load(&editors_dir),
                 db,
+                lists_cache: lists::cache::ListsCache::default(),
                 throttle: Throttle::default(),
                 address_throttle: Throttle::new(MAX_ADDRESS_FAILURES),
                 link_throttle: Throttle::new(MAX_LINK_MISSES),
@@ -365,6 +367,17 @@ impl AppState {
     #[must_use]
     pub fn db(&self) -> &Db {
         &self.shared.db
+    }
+
+    pub(crate) fn lists_cache(&self) -> &lists::cache::ListsCache {
+        &self.shared.lists_cache
+    }
+
+    /// Cache-fill counters used by list integration tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn list_cache_stats_for_tests(&self) -> lists::cache::ListsCacheStats {
+        self.shared.lists_cache.stats()
     }
 
     /// The editors installed when the server started.
@@ -961,6 +974,7 @@ pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Res
     require_loopback(state.deployment(), listener.local_addr()?)?;
     let _sweeper = links::start_sweeper(state.clone());
     let _live_sweeper = live_room::start_sweeper(state.clone());
+    let _lists_worker = lists::worker::spawn(state.clone());
     let _scanner = scan::start_worker(state.clone());
     // `prepare` has put syncs cut short by an earlier process back to `connecting` already.
     let _syncer = source_sync::start_worker(state.clone());

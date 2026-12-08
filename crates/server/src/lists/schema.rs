@@ -432,7 +432,15 @@ impl SchemaSnapshot {
     /// # Errors
     /// Returns the Git read failure.
     pub async fn read(state: &AppState) -> Result<Self, ListError> {
-        let (columns, types, broken_columns, broken_types) = read_schema_for_serving(state).await?;
+        Self::read_from(state.db(), Arc::clone(state.checkpointer())).await
+    }
+
+    pub(super) async fn read_from(
+        db: &records::Db,
+        store: Arc<dyn crate::Checkpointer>,
+    ) -> Result<Self, ListError> {
+        let (columns, types, broken_columns, broken_types) =
+            read_schema_for_serving(db, store).await?;
         Ok(Self {
             columns,
             types,
@@ -462,9 +470,11 @@ impl SchemaSnapshot {
 /// # Errors
 /// Returns a structure or Git failure.
 pub async fn resolved(state: &AppState, type_id: Uuid) -> Result<ResolvedType, ListError> {
-    let (columns, types, broken_columns, broken_types) = read_schema_for_serving(state).await?;
-    resolve_for_serving(type_id, &types, &columns, &broken_types, &broken_columns)
-        .map_err(serving_structure_error)
+    state
+        .lists_cache()
+        .resolved(state.db(), Arc::clone(state.checkpointer()), type_id)
+        .await
+        .map(|resolved| (*resolved).clone())
 }
 
 /// Loads one list row and applies the serving-time broken-definition check shared by list routes.
@@ -785,7 +795,8 @@ async fn read_schema(
 }
 
 async fn read_schema_for_serving(
-    state: &AppState,
+    db: &records::Db,
+    store: Arc<dyn crate::Checkpointer>,
 ) -> Result<
     (
         HashMap<Uuid, ColumnRecord>,
@@ -795,11 +806,10 @@ async fn read_schema_for_serving(
     ),
     ListError,
 > {
-    let store = Arc::clone(state.checkpointer());
     let snapshot = tokio::task::spawn_blocking(move || store.read_schema_for_reconcile())
         .await
         .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))??;
-    let (broken_columns, broken_types) = state.db().schema_reconcile_failures().await?;
+    let (broken_columns, broken_types) = db.schema_reconcile_failures().await?;
     let mut broken_columns = broken_columns.into_iter().collect::<HashSet<_>>();
     let mut broken_types = broken_types.into_iter().collect::<HashSet<_>>();
     for failure in snapshot.failures {

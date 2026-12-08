@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use records::{AccessError, ListItemRepair, ListRepairState};
 use revisions::{
-    CheckpointError, ListRecord, ListRepairScope, RevisionId, SchemaDefinitionKind, SchemaSnapshot,
-    TypeRecord,
+    CheckpointError, ListRecord, ListRepairScope, ListRepairSnapshot, RevisionId,
+    SchemaDefinitionKind, SchemaSnapshot, TypeRecord,
 };
 use uuid::Uuid;
 
@@ -311,7 +311,6 @@ async fn repair_list_inner(
 ) -> Result<RepairResult, ListError> {
     let list = list_state.id;
     let mut refill_generation = list_state.refill_generation;
-    let _guard = locks::one(list).await;
     let tip = tip.ok_or(AccessError::NotFound)?;
     let tip_text = tip.to_string();
     let original_row = list_state.row.clone();
@@ -342,19 +341,6 @@ async fn repair_list_inner(
         || row.structure_pending
         || !list_state.tables_present
         || metadata_changed;
-    let (repaired_map, tables_created) = if structure_needed {
-        let (finished, map, tables_created, applied_refill) =
-            tables::apply_structure_for_repair(state, list).await?;
-        if !finished {
-            return Err(ListError::Unavailable);
-        }
-        if applied_refill > refill_generation {
-            refill_generation = applied_refill;
-        }
-        (map, tables_created)
-    } else {
-        (None, false)
-    };
     if !schema_changed
         && !structure_needed
         && !row.unavailable
@@ -369,7 +355,6 @@ async fn repair_list_inner(
             rewritten: 0,
         });
     }
-
     let synced_tip = row
         .synced_tip
         .as_deref()
@@ -383,11 +368,35 @@ async fn repair_list_inner(
         refill_generation.is_some(),
     );
     let store = Arc::clone(state.checkpointer());
-    let snapshot = tokio::task::spawn_blocking(move || {
+    let initial = tokio::task::spawn_blocking(move || {
         store.read_items_for_repair(list, synced_tip.as_ref(), force_full)
     })
     .await
     .map_err(join_error)??;
+
+    let _guard = locks::one(list).await;
+    let (repaired_map, tables_created) = if structure_needed {
+        let (finished, map, tables_created, applied_refill) =
+            tables::apply_structure_for_repair(state, list).await?;
+        if !finished {
+            return Err(ListError::Unavailable);
+        }
+        if applied_refill > refill_generation {
+            refill_generation = applied_refill;
+        }
+        (map, tables_created)
+    } else {
+        (None, false)
+    };
+    let store = Arc::clone(state.checkpointer());
+    let initial_tip = initial.tip.clone();
+    let newer = tokio::task::spawn_blocking(move || {
+        store.read_items_for_repair(list, Some(&initial_tip), false)
+    })
+    .await
+    .map_err(join_error)??;
+    let snapshot = merge_repair_snapshots(initial, newer);
+    let tip_text = snapshot.tip.to_string();
     let item_ids = snapshot
         .items
         .iter()
@@ -449,6 +458,40 @@ async fn repair_list_inner(
         compared: true,
         rewritten,
     })
+}
+
+fn merge_repair_snapshots(
+    before: ListRepairSnapshot,
+    after: ListRepairSnapshot,
+) -> ListRepairSnapshot {
+    if after.scope == ListRepairScope::Full {
+        return after;
+    }
+    let scope = before.scope;
+    let mut items = before
+        .items
+        .into_iter()
+        .map(|item| (item.item.id, item))
+        .collect::<HashMap<_, _>>();
+    let mut removed = before.removed.into_iter().collect::<HashSet<_>>();
+    for item in after.items {
+        removed.remove(&item.item.id);
+        items.insert(item.item.id, item);
+    }
+    for item in after.removed {
+        items.remove(&item);
+        removed.insert(item);
+    }
+    let mut items = items.into_values().collect::<Vec<_>>();
+    items.sort_by_key(|item| item.item.id);
+    let mut removed = removed.into_iter().collect::<Vec<_>>();
+    removed.sort_unstable();
+    ListRepairSnapshot {
+        scope,
+        items,
+        removed,
+        tip: after.tip,
+    }
 }
 
 fn force_full_item_read(

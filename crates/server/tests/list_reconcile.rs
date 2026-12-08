@@ -10,11 +10,14 @@
 mod common;
 
 use common::{Site, StoppableServer, TIMEOUT, TestUser};
-use records::{NewEvent, test_support::TestDb};
+use records::{NewEvent, item_table, test_support::TestDb};
 use reqwest::{Method, StatusCode};
 use revisions::{Author, FieldUse, ItemRecord, ListChange, SchemaChange, Stamp, TypeRef};
 use serde_json::{Map, Value, json};
+use sqlx::Executor;
+use std::time::Duration;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 static DATABASE_WIDE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -282,6 +285,144 @@ impl World {
         .await
         .unwrap()
     }
+}
+
+#[tokio::test]
+async fn saves_do_not_wait_for_a_refill() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let mut items = Vec::with_capacity(2_000);
+    for number in 0..2_000 {
+        items.push(w.direct_item(w.list, &format!("Item {number}")));
+    }
+    let store = revisions::RevisionStore::open(&server::library_path(w.data_dir.path())).unwrap();
+    let tip = store.list_tip(w.list).unwrap().unwrap();
+    store
+        .write_list(&ListChange {
+            author: &Author {
+                id: w.root.id.0.to_string(),
+                name: "Root".into(),
+            },
+            message: "list: bulk refill fixture",
+            list: w.list,
+            expected_tip: Some(&tip),
+            list_record: None,
+            items: &items,
+            remove: &[],
+        })
+        .unwrap();
+    sqlx::query("update lists set refill_generation = structure_generation where id = $1")
+        .bind(w.list)
+        .execute(w.server.records_db().test_pool())
+        .await
+        .unwrap();
+    let state = w.server.app_state().await;
+    let repairing = tokio::spawn({
+        let state = state.clone();
+        async move { server::lists::reconcile::repair_list(&state, w.list).await }
+    });
+    tokio::task::yield_now().await;
+
+    let saved = tokio::time::timeout(Duration::from_secs(1), w.add("Saved during refill"))
+        .await
+        .expect("a save must not wait for the refill's full history read");
+    assert_eq!(
+        saved["item"]["values"][w.title.to_string()],
+        "Saved during refill"
+    );
+    tokio::time::timeout(Duration::from_secs(30), repairing)
+        .await
+        .expect("refill completes")
+        .expect("refill task joins")
+        .expect("refill succeeds");
+}
+
+#[tokio::test]
+async fn link_revocation_is_not_held_up_by_structure_work() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let (status, settings) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        "/api/settings/sharing",
+        Some(json!({ "anyone_links": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    let expires = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let (status, made) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/nodes/{}/links", w.list),
+        Some(json!({
+            "kind": "anyone",
+            "role": "viewer",
+            "expires_at": expires.format(&Rfc3339).unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let token = made["url"].as_str().unwrap().rsplit('/').next().unwrap();
+    let before = reqwest::get(w.server.url(&format!("/api/l/{token}")))
+        .await
+        .unwrap();
+    assert_eq!(before.status(), StatusCode::OK);
+
+    let added = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": added, "name": "Blocked column", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let map = w.server.records_db().list_map(w.list).await.unwrap();
+    let mut held = w.server.records_db().test_pool().acquire().await.unwrap();
+    held.execute("begin").await.unwrap();
+    held.execute(sqlx::AssertSqlSafe(format!(
+        "lock table {} in access share mode",
+        item_table(map.table_no)
+    )))
+    .await
+    .unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title, false), field(added, false)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [], "groups": []
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        server::sweep_once(
+            w.server.state().await,
+            OffsetDateTime::now_utc() + time::Duration::hours(2),
+        ),
+    )
+    .await
+    .expect("link sweep must not run pending list structure work");
+    let after = reqwest::get(w.server.url(&format!("/api/l/{token}")))
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::NOT_FOUND);
+    held.execute("rollback").await.unwrap();
 }
 
 fn corrupt_type_record(data_dir: &std::path::Path, content_type: Uuid) {
@@ -1138,10 +1279,18 @@ async fn missing_item_table_save_is_taken_back_and_sweep_repairs_the_list() {
             .unavailable
     );
 
-    server::sweep_once(w.server.state().await, OffsetDateTime::now_utc()).await;
-
-    let (status, page) = w.page(w.list).await;
-    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (status, page) = w.page(w.list).await;
+            if status == StatusCode::OK {
+                break page;
+            }
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{page}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the list worker repairs the missing item table");
     assert!(
         page["items"].as_array().unwrap().iter().any(|item| {
             item["id"] == saved_id.to_string() && item["values"][w.title.to_string()] == "survives"

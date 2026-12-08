@@ -832,7 +832,9 @@ fn item_table_index_sql(table_no: i32) -> [String; 2] {
     ]
 }
 
-fn needs_column_refill(steps: &[StructureStep]) -> bool {
+/// Whether adding columns to an existing item table requires authoritative values to be refilled.
+#[must_use]
+pub fn needs_column_refill(steps: &[StructureStep]) -> bool {
     !steps
         .iter()
         .any(|step| matches!(step, StructureStep::CreateItemTable { .. }))
@@ -1837,6 +1839,15 @@ impl Db {
             columns,
             groups,
         })
+    }
+
+    /// Returns the version changed before each physical-structure run.
+    pub async fn list_structure_generation(&self, list: Uuid) -> Result<i64, DbError> {
+        sqlx::query_scalar("select structure_generation from lists where id = $1")
+            .bind(list)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| DbError::new(format!("unknown list {list}")))
     }
 
     /// Forgets mappings whose repeating-group table was dropped outside ShareCraft.

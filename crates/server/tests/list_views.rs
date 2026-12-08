@@ -261,6 +261,43 @@ impl World {
 }
 
 #[tokio::test]
+async fn views_are_read_once_per_tip() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let before = w.server.state().await.list_cache_stats_for_tests();
+
+    let (status, first) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/views", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, queried) = w.query(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{queried}");
+    let one_tip = w.server.state().await.list_cache_stats_for_tests();
+    assert_eq!(one_tip.view_reads, before.view_reads + 1);
+
+    let id = Uuid::new_v4();
+    w.save_shared(view(id, "Shared", &[w.status]), 0).await;
+    let (status, second) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/views", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let (status, queried) = w.query(json!({ "view": id })).await;
+    assert_eq!(status, StatusCode::OK, "{queried}");
+    let two_tips = w.server.state().await.list_cache_stats_for_tests();
+    assert_eq!(two_tips.view_reads, before.view_reads + 2);
+}
+
+#[tokio::test]
 async fn status_and_relative_date_sorted_by_supplier_then_date() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;

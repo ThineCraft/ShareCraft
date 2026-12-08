@@ -213,7 +213,7 @@ async fn save_item_locked(
             version: current_version.ok_or(AccessError::NotFound)?,
         });
     }
-    let map = state.db().list_map(list).await?;
+    let map = state.lists_cache().map(state.db(), list).await?;
     refuse_taken_entry_ids(
         state,
         &map,
@@ -1062,7 +1062,7 @@ async fn commit_bin(
         }
         Err(WriteRefused::Unique(constraint)) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
-            let map = state.db().list_map(list).await?;
+            let map = state.lists_cache().map(state.db(), list).await?;
             Err(ListError::InvalidValue {
                 column: unique_column(&map, constraint.as_deref()),
                 reason: "That value is already used.".into(),
@@ -1074,7 +1074,7 @@ async fn commit_bin(
             constraint,
         }) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
-            let map = state.db().list_map(list).await?;
+            let map = state.lists_cache().map(state.db(), list).await?;
             Err(ListError::InvalidValue {
                 column: refused_column(&map, column, physical.as_deref(), constraint.as_deref()),
                 reason: "The database refused that value.".into(),
@@ -1279,7 +1279,7 @@ pub async fn page(
     if row.unavailable {
         return Err(ListError::Unavailable);
     }
-    let map = state.db().list_map(list).await?;
+    let map = state.lists_cache().map(state.db(), list).await?;
     let items = state
         .db()
         .item_page(list, &map, i64::from(offset), i64::from(limit))
@@ -1635,7 +1635,7 @@ async fn lookup_targets(
             column,
             reason: "Choose an item from a readable list.".into(),
         })?;
-        let map = state.db().list_map(target_list).await?;
+        let map = state.lists_cache().map(state.db(), target_list).await?;
         let text = state
             .db()
             .lookup_shown(target_list, &map, shown, target_item)

@@ -1,5 +1,6 @@
 //! Lists and their content types.
 
+pub mod cache;
 pub mod items;
 pub mod reconcile;
 pub mod schema;
@@ -8,6 +9,7 @@ pub mod structure;
 pub mod tables;
 pub mod values;
 pub mod views;
+pub mod worker;
 
 use records::{AccessError, DbError};
 use revisions::{CheckpointError, ItemRecord, ViewRecord};

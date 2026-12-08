@@ -241,6 +241,98 @@ async fn get_item_uses_the_postgresql_version_when_git_is_ahead() {
     assert_eq!(body["item"]["values"][w.title.to_string()], "Accepted");
 }
 
+#[tokio::test]
+async fn second_save_resolves_the_type_once() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let before = w.server.state().await.list_cache_stats_for_tests();
+
+    w.add("First").await;
+    let after_first = w.server.state().await.list_cache_stats_for_tests();
+    w.add("Second").await;
+    let after_second = w.server.state().await.list_cache_stats_for_tests();
+
+    assert!(
+        after_first.schema_reads <= before.schema_reads + 1,
+        "one save may resolve the current schema once"
+    );
+    assert_eq!(
+        after_second.schema_reads, after_first.schema_reads,
+        "the second save must reuse the schema-tip cache"
+    );
+    assert_eq!(
+        after_second.map_reads, after_first.map_reads,
+        "the second save must reuse the structure-generation cache"
+    );
+}
+
+#[tokio::test]
+async fn cache_follows_a_type_change() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    w.add("Before").await;
+    let before = w.server.state().await.list_cache_stats_for_tests();
+    let added = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": added, "name": "Added", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title), field(added)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [field(w.serial)], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, saved) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(json!({
+            "values": {
+                (w.title.to_string()): "After",
+                (added.to_string()): "new schema"
+            },
+            "groups": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(saved["item"]["values"][added.to_string()], "new schema");
+    let after = w.server.state().await.list_cache_stats_for_tests();
+    assert!(
+        after.schema_reads > before.schema_reads,
+        "the changed schema tip must replace the cached resolution"
+    );
+    assert!(
+        after.map_reads > before.map_reads,
+        "the changed structure generation must replace the cached map"
+    );
+}
+
 struct LookupFixture {
     target_list: Uuid,
     target_item: Uuid,

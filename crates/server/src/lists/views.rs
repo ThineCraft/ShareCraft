@@ -244,21 +244,11 @@ async fn read_list_record(
     state: &AppState,
     list: Uuid,
 ) -> Result<(Option<RevisionId>, ListRecord), ListError> {
-    let store = Arc::clone(state.checkpointer());
-    tokio::task::spawn_blocking(move || -> Result<_, ListError> {
-        let tip = store.list_tip(list).map_err(ListError::from)?;
-        let record = store
-            .read_list_record(list)
-            .map_err(ListError::from)?
-            .ok_or(AccessError::NotFound)?;
-        Ok((tip, record))
-    })
-    .await
-    .map_err(|error| {
-        ListError::Git(revisions::CheckpointError::Git(revisions::GitError::new(
-            error,
-        )))
-    })?
+    let (tip, record) = state
+        .lists_cache()
+        .list_record(Arc::clone(state.checkpointer()), list)
+        .await?;
+    Ok((tip, (*record).clone()))
 }
 
 async fn write_list_record(
@@ -283,6 +273,7 @@ async fn write_list_record(
     })
     .await
     .map_err(|error| revisions::CheckpointError::Git(revisions::GitError::new(error)))??;
+    state.lists_cache().invalidate_views(list).await;
     Ok(())
 }
 
@@ -561,7 +552,7 @@ pub async fn run_query(
         }
     };
     let zone = records::query_time_zone(&zone_name).ok_or(ListError::InvalidTimeZone)?;
-    let map = state.db().list_map(row.id).await?;
+    let map = state.lists_cache().map(state.db(), row.id).await?;
     let result = state
         .db()
         .query_items(

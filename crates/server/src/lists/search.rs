@@ -154,7 +154,7 @@ pub async fn lookup(
         },
     };
     let zone = records::query_time_zone("UTC").ok_or(ListError::Unavailable)?;
-    let map = state.db().list_map(target).await?;
+    let map = state.lists_cache().map(state.db(), target).await?;
     let result = state
         .db()
         .query_items(
