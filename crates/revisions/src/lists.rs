@@ -617,6 +617,75 @@ impl RevisionStore {
         self.read_items_for_repair_with_visit(list, synced_tip, force_full, || {})
     }
 
+    /// The bytes of every accepted ordinary item save in `list`, from Git blob headers.
+    ///
+    /// The list history is walked once, newest to oldest. Bin changes count nothing, and a
+    /// take-back and the save immediately before it are both skipped.
+    ///
+    /// # Errors
+    /// Returns a Git error when the list history or a saved item blob cannot be read.
+    pub fn list_usage_bytes(&self, list: Uuid) -> Result<u64, CheckpointError> {
+        self.list_usage_bytes_with_visit(list, || {})
+    }
+
+    fn list_usage_bytes_with_visit(
+        &self,
+        list: Uuid,
+        mut visit: impl FnMut(),
+    ) -> Result<u64, CheckpointError> {
+        let repo = self.repo()?;
+        let Some(mut current) = ref_target(&repo, &list_ref(list))? else {
+            return Err(CheckpointError::Git(GitError::new("list has no tip")));
+        };
+        let mut bytes = 0_u64;
+        let mut skip_next = HashMap::<Uuid, bool>::new();
+        loop {
+            visit();
+            let commit = repo.find_commit(current)?;
+            let parent = commit
+                .parent_ids()
+                .next()
+                .map(gix::Id::detach)
+                .map(|parent| repo.find_commit(parent))
+                .transpose()?;
+            let changed = changed_item_ids(&repo, &commit, parent.as_ref(), list)?;
+            if !changed.is_empty() {
+                let version = item_version(&commit)?;
+                for item in changed {
+                    if !accepted_item_change(&version, item, skip_next.entry(item).or_insert(false))
+                        || (version.message != format!("list: add {item}")
+                            && version.message != format!("list: change {item}"))
+                    {
+                        continue;
+                    }
+                    let path = item_path(list, item);
+                    let blob =
+                        blob_id(&commit, &path)?.ok_or_else(|| CheckpointError::Corrupt {
+                            revision: version.revision.clone(),
+                            reason: format!("saved list item {item} is missing"),
+                        })?;
+                    let header = repo.find_header(blob)?;
+                    if header.kind() != gix::objs::Kind::Blob {
+                        return Err(CheckpointError::Corrupt {
+                            revision: version.revision.clone(),
+                            reason: format!("saved list item {item} is not a blob"),
+                        });
+                    }
+                    bytes = bytes.checked_add(header.size()).ok_or_else(|| {
+                        CheckpointError::Git(GitError::new(
+                            "list-item usage exceeds the supported byte count",
+                        ))
+                    })?;
+                }
+            }
+            let Some(parent) = parent else {
+                break;
+            };
+            current = parent.id().detach();
+        }
+        Ok(bytes)
+    }
+
     fn read_items_for_repair_with_visit(
         &self,
         list: Uuid,
@@ -1126,6 +1195,91 @@ mod tests {
         for item in snapshot.items {
             assert_eq!(expected.get(&item.item.id), Some(&item.version.revision));
         }
+    }
+
+    #[test]
+    fn usage_bytes_walk_history_once_and_use_blob_sizes() {
+        let (_dir, store) = store();
+        let list = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        save(
+            &store,
+            list,
+            &author("ann"),
+            "Create list",
+            Some(&list_record(list)),
+            &[],
+        );
+        let first = item(list, id, 1);
+        let raw_first = serde_json::to_vec(&first).unwrap();
+        let repo = store.repo().unwrap();
+        let reference = list_ref(list);
+        let parent = ref_tip(&repo, &reference).unwrap().unwrap();
+        commit_on_ref(
+            &repo,
+            Some(&parent),
+            &author("ann"),
+            &format!("list: add {id}"),
+            &reference,
+            |editor| {
+                let blob = repo.write_blob(&raw_first)?.detach();
+                editor.upsert(item_path(list, id), EntryKind::Blob, blob)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let accepted = item(list, id, 22);
+        save(
+            &store,
+            list,
+            &author("bob"),
+            &format!("list: change {id}"),
+            None,
+            std::slice::from_ref(&accepted),
+        );
+        save(
+            &store,
+            list,
+            &author("cam"),
+            &format!("list: change {id}"),
+            None,
+            &[item(list, id, 333)],
+        );
+        save(
+            &store,
+            list,
+            &author("cam"),
+            &format!("list: take back {id}"),
+            None,
+            std::slice::from_ref(&accepted),
+        );
+        let mut deleted = accepted.clone();
+        deleted.bin_stage = Some(1);
+        save(
+            &store,
+            list,
+            &author("dan"),
+            &format!("list: delete {id}"),
+            None,
+            &[deleted],
+        );
+        save(
+            &store,
+            list,
+            &author("dan"),
+            &format!("list: restore {id}"),
+            None,
+            std::slice::from_ref(&accepted),
+        );
+        let accepted_bytes = serde_json::to_vec_pretty(&accepted).unwrap().len() + 1;
+        let mut visited = 0;
+
+        let bytes = store
+            .list_usage_bytes_with_visit(list, || visited += 1)
+            .unwrap();
+
+        assert_eq!(visited, 7, "each list commit must be visited exactly once");
+        assert_eq!(bytes, raw_first.len() as u64 + accepted_bytes as u64);
     }
 
     #[test]

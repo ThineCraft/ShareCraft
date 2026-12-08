@@ -547,9 +547,10 @@ impl fmt::Display for UsageReport {
 /// Drops the reservations of saves, uploads and copies that a stop interrupted (see
 /// [`Db::reset_reservations`]), then rebuilds every site's usage when a flag asks for it: the
 /// sizes of versions recorded before sizes were kept are read from Git (inline old versions
-/// included), then each site's usage is set to the sum of the sizes of every version of every
-/// item in it that is not purged. A rebuild with a document that could not be read counts what
-/// it knows and keeps the flags, so the next start tries again. Failures are logged.
+/// included), then each site's usage is set to the sum of every ordinary document version and
+/// every accepted list-item save in it. A rebuild with a document or list history that could
+/// not be read counts what it knows and keeps the flags, so the next start tries again. Failures
+/// are logged.
 pub async fn reconcile_usage(state: &AppState) -> UsageReport {
     let db = state.db();
     let mut report = UsageReport::default();
@@ -589,15 +590,21 @@ pub async fn reconcile_usage(state: &AppState) -> UsageReport {
             Err(e) => report.failed.push((doc, e.to_string())),
         }
     }
-    let list_bytes = match crate::lists::usage::list_bytes(state).await {
-        Ok(bytes) => bytes,
+    let list_usage = match crate::lists::usage::list_bytes(state).await {
+        Ok(usage) => usage,
         Err(e) => {
             eprintln!("sharecraft-server: cannot read list-item usage from Git: {e}");
             return report;
         }
     };
+    for (list, error) in &list_usage.failed {
+        eprintln!("sharecraft-server: cannot read list {list} usage from Git: {error}");
+    }
     match db
-        .rebuild_usage(report.failed.is_empty(), &list_bytes)
+        .rebuild_usage(
+            report.failed.is_empty() && list_usage.failed.is_empty(),
+            &list_usage.bytes,
+        )
         .await
     {
         Ok(()) => report.rebuilt = true,

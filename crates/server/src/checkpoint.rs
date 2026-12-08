@@ -217,6 +217,15 @@ pub trait Checkpointer: Send + Sync + 'static {
         Err(CheckpointError::Unsupported)
     }
 
+    /// Bytes of every accepted ordinary item save in `list`.
+    ///
+    /// # Errors
+    /// Whatever the store reports for unreadable list history; `Unsupported` unless the
+    /// implementation supports list usage rebuilds.
+    fn list_usage_bytes(&self, _list: Uuid) -> Result<u64, CheckpointError> {
+        Err(CheckpointError::Unsupported)
+    }
+
     /// Revisions that changed one item, newest first.
     ///
     /// # Errors
@@ -440,6 +449,10 @@ impl Checkpointer for RevisionStore {
         force_full: bool,
     ) -> Result<ListRepairSnapshot, CheckpointError> {
         RevisionStore::read_items_for_repair(self, list, synced_tip, force_full)
+    }
+
+    fn list_usage_bytes(&self, list: Uuid) -> Result<u64, CheckpointError> {
+        RevisionStore::list_usage_bytes(self, list)
     }
 
     fn item_history(

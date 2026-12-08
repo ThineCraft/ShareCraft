@@ -1,9 +1,10 @@
 //! Site quotas: how many bytes each site holds and may hold.
 //!
-//! A site's usage (`used`) is the sum of the sizes of every version of every ordinary item in it,
-//! live and in its bins, inline old versions included; connected libraries are exempt until they
-//! are disconnected, a purged item's versions are given back, and a file moved to another site
-//! takes its versions' sizes there. A save, upload or copy first
+//! A site's usage (`used`) is the sum of every ordinary document version and every accepted
+//! list-item save in it. Document versions count live and in the bins, inline old versions
+//! included; connected libraries are exempt until they are disconnected, a purged document's
+//! versions are given back, and a file moved to another site takes its versions' sizes there. A
+//! save, upload or copy first
 //! reserves its bytes ([`Db::reserve_bytes`]) with the site's row locked `FOR UPDATE`, refused
 //! (`QuotaError::Exceeded`) when the site would go over its quota; once its commit is in, the
 //! reservation becomes usage, and a failure releases it. An open upload session holds its
@@ -329,29 +330,58 @@ async fn versions_size(conn: &mut PgConnection, ids: &[Uuid]) -> Result<i64, sql
     .await
 }
 
-/// Recomputes one site's counted usage after a library is connected or disconnected. The
-/// caller's transaction makes the source change and this total visible together.
-pub(crate) async fn recompute_site_usage(
+async fn ordinary_document_usage(
     conn: &mut PgConnection,
     site: NodeId,
-) -> Result<(), sqlx::Error> {
-    lock_usage(conn, &[site]).await?;
-    sqlx::query(
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
         "with recursive source_nodes(id) as ( \
              select s.library_id from library_sources s \
              join nodes l on l.id = s.library_id where l.site_id = $1 \
              union \
              select n.id from nodes n join source_nodes s on n.parent_id = s.id \
          ) \
-         update site_usage u set used = coalesce( \
-             (select sum(r.size) from revisions r join nodes n on n.id = r.document_id \
-              where n.site_id = $1 and n.purged_at is null \
-                and not exists (select 1 from source_nodes s where s.id = n.id)), 0) \
-         where u.site_id = $1",
+         select coalesce(sum(r.size), 0)::bigint \
+         from revisions r join nodes n on n.id = r.document_id \
+         where n.site_id = $1 and n.purged_at is null \
+           and not exists (select 1 from source_nodes s where s.id = n.id)",
     )
     .bind(site.0)
-    .execute(conn)
-    .await?;
+    .fetch_one(conn)
+    .await
+}
+
+/// Locks `site`'s usage before a source change and returns the bytes that are not ordinary
+/// document versions. Those are list-item bytes, which the source change must preserve.
+pub(crate) async fn usage_outside_documents(
+    conn: &mut PgConnection,
+    site: NodeId,
+) -> Result<i64, sqlx::Error> {
+    lock_usage(conn, &[site]).await?;
+    let used: i64 = sqlx::query_scalar("select used from site_usage where site_id = $1")
+        .bind(site.0)
+        .fetch_one(&mut *conn)
+        .await?;
+    let documents = ordinary_document_usage(&mut *conn, site).await?;
+    Ok(used.saturating_sub(documents).max(0))
+}
+
+/// Recomputes one site's ordinary document usage after a library is connected or disconnected,
+/// keeping `outside_documents` (its list-item bytes). The caller reads that value before the
+/// source change; its transaction makes the source change and this total visible together.
+pub(crate) async fn recompute_site_usage(
+    conn: &mut PgConnection,
+    site: NodeId,
+    outside_documents: i64,
+) -> Result<(), sqlx::Error> {
+    lock_usage(conn, &[site]).await?;
+    let documents = ordinary_document_usage(&mut *conn, site).await?;
+    sqlx::query("update site_usage set used = $2 + $3 where site_id = $1")
+        .bind(site.0)
+        .bind(documents)
+        .bind(outside_documents)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 

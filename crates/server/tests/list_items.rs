@@ -11,6 +11,7 @@ mod common;
 
 use collab_core::ids::NodeId;
 use common::{Site, TestServer, TestUser, spawn_server};
+use records::{NewSource, SourceKind, SourceMode};
 use reqwest::{Method, StatusCode};
 use revisions::{Author, ListChange};
 use serde_json::{Value, json};
@@ -1618,7 +1619,7 @@ async fn one_line_matches_both_conditions() {
 #[tokio::test]
 async fn rebuilt_usage_matches_reserved_bytes() {
     let _exclusive = DATABASE_WIDE.write().await;
-    let w = World::new().await;
+    let w = World::with_unique_title(true).await;
     let mut saved = w.add("First version").await;
     for title in ["Second version is longer", "Third"] {
         let mut update = json!({
@@ -1642,7 +1643,42 @@ async fn rebuilt_usage_matches_reserved_bytes() {
         assert_eq!(status, StatusCode::OK, "{changed}");
         saved = changed;
     }
-    w.add("Another item").await;
+    let another = w.add("Taken").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    let mut refused = w.item("Taken");
+    refused["version"] = saved["version"].clone();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(refused),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let another_id = Uuid::parse_str(another["item"]["id"].as_str().unwrap()).unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::DELETE,
+        &format!(
+            "/api/lists/{}/items/{another_id}?version={}",
+            w.list,
+            another["version"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, restored) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{another_id}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
 
     let db = w.server.records_db();
     let reserved = db.site_usage(NodeId(w.site)).await.unwrap().used;
@@ -1652,11 +1688,118 @@ async fn rebuilt_usage_matches_reserved_bytes() {
         .execute(db.test_pool())
         .await
         .unwrap();
-    let list_bytes = server::lists::usage::list_bytes(w.server.state().await)
-        .await
-        .unwrap();
-    db.rebuild_usage(true, &list_bytes).await.unwrap();
+    db.flag_usage_rebuild().await.unwrap();
+    let report = server::reconcile_usage(w.server.state().await).await;
+    assert!(report.rebuilt, "{report}");
     let rebuilt = db.site_usage(NodeId(w.site)).await.unwrap().used;
 
     assert_eq!(rebuilt, reserved);
+    assert!(!db.usage_rebuild_flagged().await.unwrap());
+}
+
+#[tokio::test]
+async fn unreadable_list_keeps_rebuild_flagged_and_other_sites_are_rebuilt() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    w.add("Unreadable").await;
+    let (status, site) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/sites",
+        Some(json!({ "name": "Other team" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let other_site = Uuid::parse_str(site["id"].as_str().unwrap()).unwrap();
+    let (status, list) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/sites/{other_site}/lists"),
+        Some(json!({
+            "name": "Other orders", "type": w.content_type, "description": ""
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{list}");
+    let other_list = Uuid::parse_str(list["id"].as_str().unwrap()).unwrap();
+    let (status, saved) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{other_list}/items"),
+        Some(w.item("Still counted")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    let db = w.server.records_db();
+    let other_reserved = db.site_usage(NodeId(other_site)).await.unwrap().used;
+    assert!(other_reserved > 0);
+
+    let repo = gix::open(w.server.library()).unwrap();
+    let blob = repo.write_blob(b"not a commit").unwrap().detach();
+    let list_ref = revisions::list_ref(w.list);
+    repo.reference(
+        list_ref.as_str(),
+        blob,
+        gix::refs::transaction::PreviousValue::Any,
+        "test unreadable list history",
+    )
+    .unwrap();
+    sqlx::query("update site_usage set used = 0 where site_id = any($1)")
+        .bind([w.site, other_site])
+        .execute(db.test_pool())
+        .await
+        .unwrap();
+    db.flag_usage_rebuild().await.unwrap();
+
+    let report = server::reconcile_usage(w.server.state().await).await;
+
+    assert!(report.rebuilt, "{report}");
+    assert_eq!(
+        db.site_usage(NodeId(other_site)).await.unwrap().used,
+        other_reserved
+    );
+    assert!(db.usage_rebuild_flagged().await.unwrap());
+}
+
+#[tokio::test]
+async fn connecting_and_disconnecting_a_library_keeps_list_bytes() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    w.add("Counted list item").await;
+    let db = w.server.records_db();
+    let before = db.site_usage(NodeId(w.site)).await.unwrap().used;
+    assert!(before > 0);
+    let (status, library) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/sites/{}/libraries", w.site),
+        Some(json!({ "name": "Mirror" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{library}");
+    let library = NodeId(Uuid::parse_str(library["id"].as_str().unwrap()).unwrap());
+
+    db.connect_source(&NewSource {
+        library,
+        kind: SourceKind::Github,
+        owner: "octo".into(),
+        repo: "docs".into(),
+        branch: "main".into(),
+        folder: String::new(),
+        location: None,
+        mode: SourceMode::ReadOnly,
+        token: None,
+        poll_seconds: 300,
+        connected_by: w.root.id,
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.site_usage(NodeId(w.site)).await.unwrap().used, before);
+
+    db.disconnect_source(library).await.unwrap();
+    assert_eq!(db.site_usage(NodeId(w.site)).await.unwrap().used, before);
 }
