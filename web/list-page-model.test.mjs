@@ -5,10 +5,19 @@ import {
   conflictReloadOptions,
   createBinPager,
   createStructureWatcher,
+  expandedNeedsFetch,
   hydrateResolved,
   shouldCloseItemOnEscape,
   visibleRootFields,
 } from './list-page-model.js';
+
+test('an expanded row refetches when its cached groups are older than the row', () => {
+  assert.equal(expandedNeedsFetch(false, null, 'v1'), true);
+  assert.equal(expandedNeedsFetch(true, 'v1', 'v1'), false);
+  assert.equal(expandedNeedsFetch(true, 'v1', 'v2'), true);
+  // A row without a version (a pin fetched by itself) keeps the cache.
+  assert.equal(expandedNeedsFetch(true, 'v1', null), false);
+});
 
 const column = (id, name) => ({
   schema: 1,

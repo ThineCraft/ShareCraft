@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  adoptViewConflict,
+  adoptViewsConflict,
   canDeleteView,
   columnCanSort,
   createLatestRequest,
+  failedResult,
   focusControl,
   hasNextPage,
   initialViewId,
@@ -13,7 +16,84 @@ import {
   pagerRange,
   queryBody,
   reconcilePinRows,
+  viewErrorMessage,
 } from './list-views.js';
+
+const tree = {
+  root: {
+    id: 'type',
+    fields: [{ column: { id: 'title', name: 'Title', kind: { kind: 'text' } }, uses: { hidden: false } }],
+    groups: [{
+      id: 'lines',
+      name: 'Lines',
+      repeating: true,
+      fields: [{ column: { id: 'product', name: 'Product', kind: { kind: 'text' } }, uses: { hidden: true } }],
+      groups: [],
+    }],
+  },
+};
+
+test('a saved group-field filter is not resent as an override', () => {
+  const saved = {
+    id: 'shared-1', name: 'Orders', parent: null, columns: [{ column: 'title', width: null }],
+    filters: [{ column: 'product', condition: { op: 'contains', text: 'bolt' } }],
+    sort: [], page_size: 50, mode: 'table', kanban: null, pinned: [],
+  };
+  assert.deepEqual(queryBody({ view: structuredClone(saved), saved, resolved: tree }, 0, 'UTC'), {
+    view: 'shared-1',
+    offset: 0,
+    limit: 50,
+    tz: 'UTC',
+  });
+});
+
+test('view refusals get list-page sentences', () => {
+  assert.match(viewErrorMessage({ error: 'views_changed', data: {} }, tree), /Someone else changed the shared views/);
+  assert.match(viewErrorMessage({ error: 'view_changed', data: { version: 4 } }, tree), /another tab/);
+  assert.match(viewErrorMessage({ error: 'invalid_view', data: { column: 'product' } }, tree), /for Product cannot be used/);
+  assert.match(viewErrorMessage({ error: 'invalid_view', data: { column: 'gone' } }, tree), /no longer in this list/);
+  assert.match(viewErrorMessage({ error: 'invalid_view', data: {} }, tree, { saving: true }), /view name/);
+  assert.match(viewErrorMessage({ error: 'invalid_view', data: {} }, tree), /filters or sort/);
+  assert.match(viewErrorMessage({ error: 'type_broken', data: {} }, tree), /content type cannot be read/);
+  assert.match(viewErrorMessage({ error: 'structure_pending', data: {} }, tree), /being updated/);
+  assert.equal(viewErrorMessage({ error: 'invalid_value', data: { reason: 'A value is required.' } }, tree), 'A value is required.');
+  assert.match(viewErrorMessage({ error: 'not_found', data: {} }, tree, { savedView: true }), /no longer exists/);
+  assert.equal(viewErrorMessage({ error: 'something_new', data: {} }, tree), 'Something went wrong. Try again.');
+});
+
+test('a views_changed answer replaces the shared views and keeps personal ones', () => {
+  const views = normaliseViewsAnswer({
+    shared: [savedView()],
+    personal: [{ view: savedView({ id: 'mine', name: 'Mine', parent: 'shared-1' }), version: 2 }],
+    default_view: 'shared-1',
+    views_version: 3,
+    can_manage: true,
+  });
+  const next = adoptViewsConflict(views, {
+    error: 'views_changed',
+    shared: [savedView({ id: 'shared-2', name: 'New' })],
+    default_view: null,
+    views_version: 5,
+  });
+  assert.deepEqual(next.shared.map((view) => view.id), ['shared-2']);
+  assert.equal(next.default_view, null);
+  assert.equal(next.views_version, 5);
+  assert.equal(next.can_manage, true);
+  assert.equal(next.personal[0].view.parent, null, 'a parent deleted meanwhile is dropped');
+  assert.equal(views.views_version, 3, 'the input is not changed');
+});
+
+test('a view_changed answer adopts the stored personal version', () => {
+  const views = { shared: [], personal: [{ view: savedView({ id: 'mine' }), version: 2 }], views_version: 1 };
+  assert.equal(adoptViewConflict(views, 'mine', 7).personal[0].version, 7);
+  assert.equal(views.personal[0].version, 2);
+});
+
+test('a refused query draws no rows rather than the previous ones', () => {
+  const result = failedResult(savedView());
+  assert.deepEqual([result.items, result.pinned, result.total, result.hasNext, result.failed], [[], [], 0, false, true]);
+  assert.equal(result.view.id, 'shared-1');
+});
 
 const savedView = (changes = {}) => ({
   id: 'shared-1',

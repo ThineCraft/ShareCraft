@@ -7,6 +7,7 @@ import {
   defaultView,
   filterChips,
   fitToType,
+  harvestLabels,
   moveColumn,
   resetToParent,
   setFilter,
@@ -174,12 +175,105 @@ test('fitToType drops a removed column and counts it', () => {
 
   assert.deepEqual(fitToType(original, resolved), {
     view: view({
-      columns: [{ column: 'title', width: null }],
+      columns: [{ column: 'title', width: null }, { column: 'secret', width: null }],
       filters: [],
       sort: [{ column: 'status', descending: true }],
     }),
     dropped: 3,
   });
+});
+
+test('fitToType keeps hidden and repeating-group filters like the server', () => {
+  const saved = view({
+    columns: [{ column: 'title', width: null }, { column: 'quantity', width: null }],
+    filters: [
+      { column: 'quantity', condition: { op: 'range', min: '2', max: null } },
+      { column: 'secret', condition: { op: 'contains', text: 'x' } },
+    ],
+    sort: [{ column: 'secret', descending: false }],
+  });
+
+  const fitted = fitToType(saved, resolved);
+  assert.equal(fitted.dropped, 0);
+  assert.deepEqual(fitted.view, saved);
+  // The loaded view equals the saved one, so nothing is resent as an override.
+  assert.deepEqual(toQuery(fitted.view, 0, 'UTC', saved, resolved), {
+    view: 'view-1',
+    offset: 0,
+    limit: 50,
+    tz: 'UTC',
+  });
+});
+
+test('fitToType refuses group sort keys and multi-value sorts, as the server does', () => {
+  const tree = structuredClone(resolved);
+  tree.root.fields.push(field('tags', 'Tags', { kind: 'choice', multiple: true, choices: [] }));
+  const fitted = fitToType(view({
+    sort: [
+      { column: 'quantity', descending: false },
+      { column: 'tags', descending: false },
+      { column: 'order-date', descending: true },
+    ],
+  }), tree);
+  assert.deepEqual(fitted.view.sort, [{ column: 'order-date', descending: true }]);
+  assert.equal(fitted.dropped, 2);
+});
+
+test('fitToType falls back to the table when the Kanban field no longer fits', () => {
+  const kanban = view({ mode: 'kanban', kanban: { column: 'status', order: [] } });
+  assert.deepEqual(fitToType(kanban, resolved).view, kanban);
+
+  const gone = view({ mode: 'kanban', kanban: { column: 'removed', order: [] } });
+  const fitted = fitToType(gone, resolved);
+  assert.equal(fitted.view.mode, 'table');
+  assert.equal(fitted.view.kanban, null);
+  assert.equal(fitted.dropped, 0);
+
+  const notChoice = fitToType(view({ mode: 'kanban', kanban: { column: 'title', order: [] } }), resolved);
+  assert.equal(notChoice.view.mode, 'table');
+});
+
+test('toQuery with the type compares with the saved view as fitted', () => {
+  const saved = view({
+    filters: [
+      { column: 'removed', condition: { op: 'contains', text: 'old' } },
+      { column: 'status', condition: { op: 'any_of', values: ['Sent'] } },
+    ],
+  });
+  const loaded = fitToType(saved, resolved).view;
+  assert.deepEqual(toQuery(loaded, 0, 'UTC', saved, resolved), {
+    view: 'view-1',
+    offset: 0,
+    limit: 50,
+    tz: 'UTC',
+  });
+  // Without the type the stale filter would make it look changed.
+  assert.ok('filters' in toQuery(loaded, 0, 'UTC', saved));
+});
+
+test('filterChips names people and lookup items from loaded rows', () => {
+  const tree = structuredClone(resolved);
+  tree.root.fields.push(field('approver', 'Approved by', { kind: 'person', multiple: true }));
+  tree.root.groups[0].fields.push(field('product', 'Product', { kind: 'lookup', list: 'p', shown: 's' }));
+  const labels = harvestLabels([
+    { id: 'i1', version: 'v', values: { approver: [{ id: 'u1', name: 'Ann <i>' }] } },
+    { item: { id: 'i2', values: { approver: null }, groups: { lines: [{ values: { product: { id: 'p1', shown: 'Widget' } } }] } } },
+  ]);
+  assert.deepEqual([...labels], [['u1', 'Ann <i>'], ['p1', 'Widget']]);
+
+  const filtered = view({
+    filters: [
+      { column: 'approver', condition: { op: 'any_of_ids', ids: ['u1', 'u2'] } },
+      { column: 'product', condition: { op: 'any_of_ids', ids: ['p1'] } },
+      { column: 'quantity', condition: { op: 'range', min: '1', max: null } },
+    ],
+  });
+  assert.deepEqual(filterChips(filtered, tree, 'en-US', labels), [
+    { columnId: 'approver', text: 'Approved by: Ann <i> and 1 more' },
+    { columnId: 'product', text: 'Product: Widget' },
+    { columnId: 'quantity', text: 'Quantity: At least 1' },
+  ]);
+  assert.deepEqual(filterChips(filtered, tree, 'en-US').map(({ text }) => text)[0], 'Approved by: 2 selected');
 });
 
 test('setFilter replaces and removes one column', () => {

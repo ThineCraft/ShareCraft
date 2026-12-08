@@ -11,6 +11,8 @@ export function editable(field) {
   const kind = kindName(column);
   if (!column || field.uses?.hidden || field.uses?.read_only || !EDITABLE_KINDS.has(kind)) return false;
   if (kind === 'text' && column.kind?.multiline) return false;
+  // A date and time is edited in the form, in the viewer's own time zone, not as raw UTC text.
+  if (kind === 'date' && column.kind?.time) return false;
   return kind !== 'choice' || !column.kind?.multiple;
 }
 

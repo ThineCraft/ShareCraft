@@ -15,6 +15,7 @@ import {
   defaultView,
   filterChips,
   fitToType,
+  harvestLabels,
   moveColumn,
   resetToParent,
   setFilter,
@@ -49,9 +50,83 @@ export function initialViewId(answer, remembered) {
   return null;
 }
 
-/** Builds one query while retaining the loaded saved view as the comparison baseline. */
+/** Builds one query while retaining the loaded saved view (as the server fits it) as the comparison baseline. */
 export function queryBody(state, offset, timeZone) {
-  return toQuery(state.view, offset, timeZone, state.saved);
+  return toQuery(state.view, offset, timeZone, state.saved, state.resolved ?? null);
+}
+
+const fieldName = (resolved, columnId) => {
+  const walk = (group) => {
+    for (const field of group?.fields ?? []) {
+      if (field.column?.id === columnId) return field.column.name;
+    }
+    for (const child of group?.groups ?? []) {
+      const found = walk(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(resolved?.root);
+};
+
+/**
+ * The sentence for a refused list or view request. `saving` says a view was being saved (a
+ * refusal without a column is then about its name or shape rather than the query);
+ * `savedView` says the request named a saved view, so a 404 means the view is gone.
+ */
+export function viewErrorMessage(result, resolved, { saving = false, savedView = false } = {}) {
+  const data = result?.data ?? {};
+  switch (result?.error) {
+    case 'views_changed':
+      return 'Someone else changed the shared views. Your change was not saved; check it and save again.';
+    case 'view_changed':
+      return 'This view was changed in another tab or window. Your change was not saved; save again to replace it.';
+    case 'invalid_view': {
+      if (data.column) {
+        const name = fieldName(resolved, data.column);
+        return name
+          ? `The view’s setting for ${name} cannot be used. Change or remove it and try again.`
+          : 'One of the view’s fields is no longer in this list. Change the view and try again.';
+      }
+      return saving
+        ? 'That view name or one of its settings cannot be used. Choose a different name and check the filters.'
+        : 'This view’s filters or sort cannot be used. Change them and try again.';
+    }
+    case 'invalid_value':
+      return typeof data.reason === 'string' && data.reason ? data.reason : 'Check this value and try again.';
+    case 'type_broken':
+      return 'This list’s content type cannot be read, so the list cannot be used until an administrator repairs the type.';
+    case 'structure_pending':
+      return 'This list’s structure is being updated. Try again in a moment.';
+    case 'not_found':
+      return saving || savedView
+        ? 'This view no longer exists. Choose another view.'
+        : messageFor(result.error);
+    default:
+      return messageFor(result?.error);
+  }
+}
+
+/**
+ * The views after a `409 views_changed`: the answer's shared views, default and version replace
+ * the stale ones, while this person's own views are kept.
+ */
+export function adoptViewsConflict(views, data) {
+  return normaliseViewsAnswer({
+    ...copy(views),
+    shared: Array.isArray(data?.shared) ? data.shared : views?.shared ?? [],
+    default_view: data?.default_view ?? null,
+    views_version: data?.views_version ?? views?.views_version,
+  });
+}
+
+/** The views after a `409 view_changed` on one personal view: its stored version is adopted. */
+export function adoptViewConflict(views, viewId, version) {
+  const next = copy(views);
+  for (const entry of next.personal ?? []) {
+    if (entry.view.id === viewId) entry.version = version;
+  }
+  return next;
 }
 
 /** Loads one table page or every Kanban row in the query route's largest windows. */
@@ -131,6 +206,22 @@ export function reconcilePinRows(data, currentPinned, savedPinned, queryOffset, 
     offset: queryOffset + (queryOffset > 0 ? restored.length : 0),
     dropped: Number(data?.dropped) || 0,
     missing: [...wanted].filter((id) => !known.has(id)),
+  };
+}
+
+/** The results drawn after a refused query: no rows, no pages, marked as failed. */
+export function failedResult(view, focus = null) {
+  return {
+    items: [],
+    pinned: [],
+    total: 0,
+    serverTotal: 0,
+    offset: 0,
+    dropped: 0,
+    hasNext: false,
+    failed: true,
+    view: copy(view),
+    focus,
   };
 }
 
@@ -221,8 +312,40 @@ export function createListViews({
     return !sameView(view, baseline());
   }
 
-  function showError(result) {
-    showMessage($('error'), messageFor(result.error));
+  function showError(result, options = {}) {
+    showMessage($('error'), viewErrorMessage(result, resolved, options));
+  }
+
+  /**
+   * Shows why a view save, default change or delete was refused. After a conflict the answer's
+   * current shared views (or this view's stored version) are adopted and the bar is redrawn, so
+   * the next attempt can succeed without a reload; the working view is kept.
+   */
+  function refuseSave(result) {
+    if (result.status === 409 && result.error === 'views_changed' && views) {
+      views = adoptViewsConflict(views, result.data);
+      if (selectedKind === 'shared') {
+        const current = views.shared.find((entry) => entry.id === view.id);
+        if (current) saved = copy(current);
+        else {
+          // The shared view was deleted meanwhile: keep the working settings as an unsaved view.
+          view = { ...view, id: null, parent: null };
+          saved = null;
+          selectedKind = null;
+          selectedVersion = null;
+          rememberView(null);
+        }
+      }
+      if (selectedKind === 'personal' && view.parent && !views.shared.some((entry) => entry.id === view.parent)) {
+        view = { ...view, parent: null };
+      }
+    } else if (result.status === 409 && result.error === 'view_changed' && views && selectedKind === 'personal') {
+      const version = result.data?.version ?? null;
+      views = adoptViewConflict(views, view.id, version);
+      selectedVersion = version;
+    }
+    drawBar();
+    showError(result, { saving: true });
   }
 
   function drawMenus() {
@@ -289,7 +412,7 @@ export function createListViews({
       : `${dropped} filters no longer apply`;
     const parent = selectedKind === 'personal' ? selectedEntry(view.parent) : null;
     $('reset-view').hidden = !parent || parent.kind !== 'shared';
-    const chips = filterChips(view, resolved, locale);
+    const chips = filterChips(view, resolved, locale, pickerLabels);
     $('view-filters').replaceChildren(...chips.map((chip, index) => {
       const remove = h('button', {
         type: 'button',
@@ -354,7 +477,7 @@ export function createListViews({
     return latestQuery.run(async () => {
       const result = await loadQueryPages(
         (body) => api('POST', `/lists/${seg(listId)}/query`, body),
-        { view: requestedView, saved: requestedSaved },
+        { view: requestedView, saved: requestedSaved, resolved },
         requestedOffset,
         timeZone,
       );
@@ -364,9 +487,16 @@ export function createListViews({
       return { result, queryTotal, reconciled };
     }, async ({ result, queryTotal, reconciled }) => {
       if (!result.ok) {
-        showError(result);
+        // Never leave the previous rows under the new chips: show no rows and say why.
+        total = 0;
+        offset = 0;
+        lastResult = failedResult(view, focus);
+        drawBar();
+        onResults(lastResult);
+        showError(result, { savedView: Boolean(requestedView.id) });
         return false;
       }
+      harvestLabels([...reconciled.items, ...reconciled.pinned], pickerLabels);
       const items = Array.isArray(result.data?.items) ? result.data.items : [];
       if (items.length === 0 && queryTotal > 0 && requestedOffset >= queryTotal) {
         offset = Math.floor((queryTotal - 1) / requestedView.page_size) * requestedView.page_size;
@@ -456,7 +586,7 @@ export function createListViews({
       view: next,
       version: overwrite ? selectedVersion : null,
     });
-    if (!result.ok) return showError(result);
+    if (!result.ok) return refuseSave(result);
     const entry = { view: result.data.view, version: result.data.version };
     const at = views.personal.findIndex(({ view: current }) => current.id === entry.view.id);
     if (at === -1) views.personal.push(entry);
@@ -481,24 +611,32 @@ export function createListViews({
       view: next,
       views_version: views.views_version,
     });
-    if (!result.ok) return showError(result);
+    if (!result.ok) return refuseSave(result);
     views.views_version = result.data.views_version;
     const at = views.shared.findIndex((entry) => entry.id === id);
     if (at === -1) views.shared.push(result.data.view);
     else views.shared[at] = result.data.view;
+    let defaultRefusal = null;
     if (makeDefault) {
       const changedDefault = await api('PUT', `/lists/${seg(listId)}/default-view`, {
         view: id,
         views_version: views.views_version,
       });
-      if (!changedDefault.ok) return showError(changedDefault);
-      views.views_version = changedDefault.data.views_version;
-      views.default_view = id;
+      if (changedDefault.ok) {
+        views.views_version = changedDefault.data.views_version;
+        views.default_view = id;
+      } else defaultRefusal = changedDefault;
     }
+    // The shared view is saved either way: show it, then say if the default was refused.
     loadEntry({ kind: 'shared', view: result.data.view, version: null });
     rememberView(view.id);
     drawBar();
     await query();
+    if (defaultRefusal) {
+      refuseSave(defaultRefusal);
+      showMessage($('status'), 'The shared view was saved, but it was not made the list default.');
+      return;
+    }
     showMessage($('status'), makeDefault ? 'The list default view was saved.' : 'The shared view was saved.');
   }
 
@@ -514,7 +652,7 @@ export function createListViews({
       ? `/lists/${seg(listId)}/views/shared/${seg(view.id)}?views_version=${seg(views.views_version)}`
       : `/lists/${seg(listId)}/views/personal/${seg(view.id)}`;
     const result = await api('DELETE', path);
-    if (!result.ok) return showError(result);
+    if (!result.ok) return refuseSave(result);
     const refreshed = await api('GET', `/lists/${seg(listId)}/views`);
     if (!refreshed.ok) return showError(refreshed);
     views = normaliseViewsAnswer(refreshed.data);
@@ -708,7 +846,8 @@ export function createListViews({
       matches = found.slice(0, 100);
       for (const entry of matches) pickerLabels.set(entry.id, labelOf(entry));
       const byId = new Map(matches.map((entry) => [entry.id, entry]));
-      const selected = [...ids].map((id) => byId.get(id) ?? { id, name: pickerLabels.get(id) ?? id });
+      const unnamed = kind === 'person' ? 'A person not shown on this page' : 'An item not shown on this page';
+      const selected = [...ids].map((id) => byId.get(id) ?? { id, name: pickerLabels.get(id) ?? unnamed });
       const rest = matches.filter((entry) => !ids.has(entry.id));
       list.replaceChildren(...[...selected, ...rest].map((entry) => {
         const check = h('input', {

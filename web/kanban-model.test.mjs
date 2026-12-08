@@ -1,7 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { drop, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
+import { drop, dropRefusal, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
+
+test('a refused drop says the server reason and names its field', () => {
+  const names = (id) => (id === 'approver' ? 'Approved by' : null);
+  assert.equal(
+    dropRefusal({ error: 'invalid_value', data: { column: 'approver', reason: 'A value is required.' } }, names),
+    'The card was not moved. Approved by: A value is required.',
+  );
+  assert.equal(
+    dropRefusal({ error: 'invalid_value', data: { column: 'gone', reason: 'A value is required.' } }, names),
+    'The card was not moved. A value is required.',
+  );
+  assert.equal(dropRefusal({ error: 'invalid_value', data: {} }), 'The card was not moved. Check this item’s values.');
+  assert.equal(dropRefusal({ error: 'unavailable', data: {} }), null);
+});
 
 const statusField = {
   column: {

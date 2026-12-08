@@ -18,6 +18,11 @@ test('multiline text is not editable in the grid', () => {
   assert.equal(editable(field({ kind: 'text', multiline: false, max_length: 255 })), true);
 });
 
+test('date-time fields open the form instead of a raw UTC grid input', () => {
+  assert.equal(editable(field({ kind: 'date', time: true })), false);
+  assert.equal(editable(field({ kind: 'date', time: false })), true);
+});
+
 test('finishEdit refuses 2026-02-30', () => {
   const date = field({ kind: 'date', time: false });
   const edit = startEdit({ item: { id: 'item-1', values: { 'date-column': '2026-02-28' } }, version: 'v1' }, date);

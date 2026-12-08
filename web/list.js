@@ -17,11 +17,12 @@ import {
 } from './common.js';
 import { addButtonName, addEntry, entryLabel, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { editable, finishEdit, primarySortAria, startEdit } from './grid-model.js';
-import { drop, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
+import { drop, dropRefusal, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
 import {
   conflictReloadOptions,
   createBinPager,
   createStructureWatcher,
+  expandedNeedsFetch,
   hydrateResolved,
   shouldCloseItemOnEscape,
   visibleRootFields,
@@ -33,6 +34,7 @@ import {
   focusControl,
   hasNextPage,
   pagerRange,
+  viewErrorMessage,
 } from './list-views.js';
 import { createPickerSearch } from './picker-search.js';
 
@@ -59,6 +61,7 @@ let returnFocus = null;
 let conflictItem = null;
 let queryState = null;
 const expandedItems = new Map();
+const expandedVersions = new Map();
 const expandedRows = new Set();
 let draggedCardId = null;
 let binPager = null;
@@ -75,7 +78,7 @@ async function boot() {
   const here = await showCrumbs($('crumbs'), listId, { linkLast: false });
   if (!here) return fail(MISSING);
   const answer = await api('GET', `/lists/${seg(listId)}`);
-  if (!answer.ok) return fail(answer.status === 404 ? MISSING : messageFor(answer.error));
+  if (!answer.ok) return fail(answer.status === 404 ? MISSING : viewErrorMessage(answer, null));
   listInfo = answer.data;
   structureWatcher = createStructureWatcher(async () => {
     const current = await api('GET', `/lists/${seg(listId)}`);
@@ -153,8 +156,9 @@ function itemRecord(row) {
   return row?.item && typeof row.item === 'object' ? row.item : row;
 }
 
-function drawQuery({ items, pinned, total, offset, view, serverTotal = total, hasNext = hasNextPage(offset, view.page_size, serverTotal), focus }) {
-  queryState = { items, pinned, total, serverTotal, hasNext, offset, view, focus: null };
+function drawQuery({ items, pinned, total, offset, view, serverTotal = total, hasNext = hasNextPage(offset, view.page_size, serverTotal), focus, failed = false }) {
+  queryState = { items, pinned, total, serverTotal, hasNext, offset, view, focus: null, failed };
+  $('items-empty').textContent = failed ? 'The items could not be shown for this view.' : 'No items have been added yet.';
   const fields = view.columns.flatMap((entry) => {
     const field = visibleFields.find((candidate) => candidate.column.id === entry.column);
     return field ? [{ field, setting: entry }] : [];
@@ -360,7 +364,7 @@ async function ensureCurrentRow(row) {
   const item = itemRecord(row);
   const result = await api('GET', `/lists/${seg(listId)}/items/${seg(item.id)}`);
   if (!result.ok) {
-    showMessage($('error'), messageFor(result.error));
+    showMessage($('error'), viewErrorMessage(result, resolved));
     return null;
   }
   replaceQueryRow(result.data);
@@ -371,7 +375,20 @@ function replaceQueryRow(answer) {
   if (!queryState || !answer?.item) return;
   queryState.items = replaceItem(queryState.items, answer);
   queryState.pinned = replaceItem(queryState.pinned, answer);
-  if (expandedItems.has(answer.item.id)) expandedItems.set(answer.item.id, answer.item);
+  if (expandedItems.has(answer.item.id)) {
+    expandedItems.set(answer.item.id, answer.item);
+    expandedVersions.set(answer.item.id, answer.version ?? null);
+  }
+}
+
+/** Keeps an expanded row's groups in step with an item the form saved, restored or reloaded. */
+function refreshExpanded(answer) {
+  if (!answer?.item?.id) return;
+  if (queryState) replaceQueryRow(answer);
+  else if (expandedItems.has(answer.item.id)) {
+    expandedItems.set(answer.item.id, answer.item);
+    expandedVersions.set(answer.item.id, answer.version ?? null);
+  }
 }
 
 function redrawQuery(focus = null) {
@@ -447,7 +464,7 @@ async function beginGridEdit(cell, row, field) {
         input.focus();
         return;
       }
-      showMessage($('error'), messageFor(result.error));
+      showMessage($('error'), viewErrorMessage(result, resolved));
       input.focus();
       return;
     }
@@ -469,11 +486,12 @@ async function toggleExpanded(row, button) {
     return;
   }
   button.disabled = true;
-  if (!expandedItems.has(item.id)) {
+  if (expandedNeedsFetch(expandedItems.has(item.id), expandedVersions.get(item.id), rowVersion(row))) {
     const result = await api('GET', `/lists/${seg(listId)}/items/${seg(item.id)}`);
     button.disabled = false;
-    if (!result.ok) return showMessage($('error'), messageFor(result.error));
+    if (!result.ok) return showMessage($('error'), viewErrorMessage(result, resolved));
     expandedItems.set(item.id, result.data.item);
+    expandedVersions.set(item.id, result.data.version ?? null);
     replaceQueryRow(result.data);
   }
   expandedRows.add(item.id);
@@ -676,7 +694,9 @@ async function moveCard(row, field, laneValue) {
       showMessage($('status'), `${savedByName(result.data) || 'Someone'} saved this item meanwhile. The card was returned to its current lane.`);
       return;
     }
-    showMessage($('error'), messageFor(result.error));
+    // A refused drop says the server's reason (a required value, say), not a generic sentence.
+    showMessage($('error'), dropRefusal(result, (id) => columns.get(id)?.name)
+      ?? viewErrorMessage(result, resolved));
     focusControl(document, 'card', item.id);
     return;
   }
@@ -719,7 +739,7 @@ async function openItem(id, trigger, { discard = true } = {}) {
   returnFocus = trigger ?? returnFocus;
   showMessage($('item-error'), '');
   const result = await api('GET', `/lists/${seg(listId)}/items/${seg(id)}`);
-  if (!result.ok) return showMessage($('error'), messageFor(result.error));
+  if (!result.ok) return showMessage($('error'), viewErrorMessage(result, resolved));
   editorItemId = id;
   editorVersion = result.data.version;
   editorModel = formModel(resolved, { ...result.data.item, version: result.data.version });
@@ -1117,13 +1137,14 @@ async function saveItem(event) {
   if (!result.ok) {
     if (result.status === 409 && result.error === 'item_changed') return showConflict(result.data);
     if (result.error === 'invalid_value' && result.data?.column) showColumnError(result.data.column, result.data.reason);
-    else showMessage($('item-error'), messageFor(result.error));
+    else showMessage($('item-error'), viewErrorMessage(result, resolved));
     return;
   }
   editorItemId = result.data.item.id;
   editorVersion = result.data.version;
   editorModel = formModel(resolved, { ...result.data.item, version: editorVersion });
   editorDirty = false;
+  refreshExpanded(result.data);
   drawItemForm();
   await structureWatcher?.refresh();
   if (!$('history-panel').hidden) {
@@ -1173,6 +1194,8 @@ async function reloadItem() {
     conflictItem = null;
     editorVersion = current.version;
     editorModel = formModel(resolved, { ...current.item, version: current.version });
+    refreshExpanded(current);
+    redrawQuery();
     drawItemForm();
     showPanel('item-panel');
     return;
@@ -1187,7 +1210,7 @@ async function deleteItem() {
   const result = await api('DELETE', `/lists/${seg(listId)}/items/${seg(id)}?version=${seg(editorVersion)}`);
   if (!result.ok) {
     if (result.status === 409 && result.error === 'item_changed') return showConflict(result.data);
-    return showMessage($('item-error'), messageFor(result.error));
+    return showMessage($('item-error'), viewErrorMessage(result, resolved));
   }
   editorDirty = false;
   editorItemId = null;
@@ -1227,7 +1250,7 @@ async function loadHistory(replace) {
   const before = historyBefore ? `&before=${seg(historyBefore)}` : '';
   const result = await api('GET', `/lists/${seg(listId)}/items/${seg(editorItemId)}/history?limit=50${before}`);
   if (generation !== historyLoadGeneration) return;
-  if (!result.ok) return showMessage($('history-error'), messageFor(result.error));
+  if (!result.ok) return showMessage($('history-error'), viewErrorMessage(result, resolved));
   const versions = result.data.versions ?? [];
   const rows = versions.map(historyRow);
   if (replace) $('history-list').replaceChildren(...rows);
@@ -1276,11 +1299,12 @@ async function restoreVersion(from, button) {
       showPanel('item-panel');
       return showConflict(result.data);
     }
-    return showMessage($('history-error'), messageFor(result.error));
+    return showMessage($('history-error'), viewErrorMessage(result, resolved));
   }
   editorVersion = result.data.version;
   editorModel = formModel(resolved, { ...result.data.item, version: editorVersion });
   editorDirty = false;
+  refreshExpanded(result.data);
   drawItemForm();
   showPanel('item-panel');
   await loadItems({ focus: editorItemId });
@@ -1312,7 +1336,7 @@ async function loadBin(reset = true) {
   $('more-bin').disabled = true;
   const result = await (first ? binPager.reset() : binPager.more());
   $('more-bin').disabled = false;
-  if (!result.ok) return showMessage($('bin-error'), messageFor(result.error));
+  if (!result.ok) return showMessage($('bin-error'), viewErrorMessage(result, resolved));
   $('bin-list').replaceChildren(...result.entries.map(binRow));
   $('bin-empty').hidden = result.entries.length !== 0;
   $('more-bin').hidden = !result.more;
@@ -1346,7 +1370,7 @@ async function restoreFromBin(itemId, button) {
   button.disabled = true;
   const result = await api('POST', `/lists/${seg(listId)}/bin/${seg(itemId)}/restore`);
   button.disabled = false;
-  if (!result.ok) return showMessage($('bin-error'), messageFor(result.error));
+  if (!result.ok) return showMessage($('bin-error'), viewErrorMessage(result, resolved));
   await Promise.all([loadBin(), loadItems()]);
   showMessage($('status'), 'The item was restored.');
 }
@@ -1355,7 +1379,7 @@ async function moveToSecondStage(entry, button) {
   button.disabled = true;
   const result = await api('POST', `/lists/${seg(listId)}/bin/${seg(entry.item)}/second-stage`);
   button.disabled = false;
-  if (!result.ok) return showMessage($('bin-error'), messageFor(result.error));
+  if (!result.ok) return showMessage($('bin-error'), viewErrorMessage(result, resolved));
   await loadBin();
   showMessage($('status'), 'The item was moved to the second recycle-bin stage.');
 }
@@ -1365,7 +1389,7 @@ async function purgeFromBin(entry, button) {
   button.disabled = true;
   const result = await api('POST', `/lists/${seg(listId)}/bin/${seg(entry.item)}/purge`);
   button.disabled = false;
-  if (!result.ok) return showMessage($('bin-error'), messageFor(result.error));
+  if (!result.ok) return showMessage($('bin-error'), viewErrorMessage(result, resolved));
   await loadBin();
   showMessage($('status'), 'The item was purged.');
 }

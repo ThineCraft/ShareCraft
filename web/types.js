@@ -19,7 +19,14 @@ import {
 import { dateTimeInput, dateTimeValue } from './list-values.js';
 import { setupMenu } from './menu.js';
 import { createPickerSearch } from './picker-search.js';
-import { addLocationLabel, currencyCodeProblem, movedFocusAction, typeSavedMessage } from './types-ui.js';
+import {
+  addLocationLabel,
+  currencyCodeProblem,
+  lookupDefaultMatches,
+  lookupDefaultQuery,
+  movedFocusAction,
+  typeSavedMessage,
+} from './types-ui.js';
 import {
   addField,
   addGroup,
@@ -865,19 +872,46 @@ function defaultSearchControl(columnId, kind, value) {
       return h('li', {}, h('span', { class: 'grow' }, entry[shownKey]), remove);
     }));
   }
+  let searchNote = '';
   async function find(query) {
-    const source = sourceListForColumn(columnId);
-    if (!source) return [];
-    if (kind.kind === 'person') {
-      const answer = await api('GET', `/lists/${seg(source.id)}/people?q=${seg(query)}&column=${seg(columnId)}`);
-      return answer.ok ? answer.data.people : [];
+    searchNote = '';
+    if (kind.kind === 'lookup') {
+      // The target list's own query route: works before any list uses this column.
+      const answer = await api('POST', `/lists/${seg(kind.list)}/query`, lookupDefaultQuery(kind, query));
+      if (!answer.ok) {
+        searchNote = answer.status === 404 || answer.status === 403
+          ? 'You cannot search the list this lookup points to.'
+          : messageFor(answer.error);
+        return [];
+      }
+      return lookupDefaultMatches(answer.data, kind);
     }
-    const answer = await api('GET', `/lists/${seg(source.id)}/lookup/${seg(columnId)}?q=${seg(query)}`);
-    return answer.ok ? answer.data.items.map((entry) => ({ ...entry, list: kind.list })) : [];
+    // There is no people search outside a list yet: borrow a list that uses this column.
+    const source = sourceListForColumn(columnId);
+    if (!source) {
+      searchNote = lookupLists === null
+        ? 'Loading…'
+        : 'Add this type to a list before choosing a default person.';
+      return [];
+    }
+    const answer = await api('GET', `/lists/${seg(source.id)}/people?q=${seg(query)}&column=${seg(columnId)}`);
+    if (!answer.ok) {
+      searchNote = answer.status === 403
+        ? 'You cannot search people in the lists that use this column.'
+        : messageFor(answer.error);
+      return [];
+    }
+    return answer.data.people;
   }
   function drawOptions(options) {
     const chosen = new Set(selected.map((entry) => entry.id));
     const available = options.filter((entry) => !chosen.has(entry.id));
+    if (searchNote) {
+      listbox.replaceChildren(h('li', { class: 'combo-empty', role: 'presentation' }, searchNote));
+      listbox.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+      return;
+    }
     listbox.replaceChildren(...available.map((entry) => {
       const button = h('button', { type: 'button', role: 'option' }, entry[shownKey]);
       button.addEventListener('click', () => {
@@ -960,9 +994,8 @@ async function saveType(event) {
   const structure = derived
     ? { fields: [], groups: [], changes: diffFromParent(editorParentTree, editorState) }
     : { fields: editorState.fields, groups: editorState.groups, changes: [] };
-  if (derived && structure.changes.length === 0) {
-    return showMessage($('type-message'), 'Make at least one change to the parent before saving a derived content type.');
-  }
+  // A derived type may match its parent exactly: the server accepts no changes, and drops a
+  // stored change that went stale when its parent column left.
   let result;
   let id;
   if (editorRecord) {

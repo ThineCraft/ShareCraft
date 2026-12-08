@@ -51,6 +51,19 @@ export function drop(item, field, laneValue) {
   };
 }
 
+/**
+ * The sentence for a drop the server refused with `invalid_value`, naming the field through
+ * `nameOf(columnId)` when it can; null for any other refusal.
+ */
+export function dropRefusal(result, nameOf = () => null) {
+  if (result?.error !== 'invalid_value') return null;
+  const reason = typeof result.data?.reason === 'string' && result.data.reason
+    ? result.data.reason
+    : 'Check this item’s values.';
+  const name = result.data?.column ? nameOf(result.data.column) : null;
+  return `The card was not moved. ${name ? `${name}: ` : ''}${reason}`;
+}
+
 /** Replaces one query row with the current item/version carried by a save or 409 answer. */
 export function replaceItem(items, answer) {
   if (!answer?.item?.id) return copy(items ?? []);
