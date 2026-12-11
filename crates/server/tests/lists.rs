@@ -762,7 +762,7 @@ async fn created_list_has_tables_and_maps_while_its_indexes_wait() {
     let state = server.app_state().await;
     let mut pending = true;
     for _ in 0..5 {
-        server::sweep_once(&state, time::OffsetDateTime::now_utc()).await;
+        server::lists::tables::retry_pending(&state).await;
         pending = sqlx::query_scalar("select structure_pending from lists where id = $1")
             .bind(list)
             .fetch_one(server.records_db().test_pool())
@@ -772,7 +772,7 @@ async fn created_list_has_tables_and_maps_while_its_indexes_wait() {
             break;
         }
     }
-    assert!(!pending, "the pending sweep did not finish the indexes");
+    assert!(!pending, "the list worker did not finish the indexes");
     let indexes: Vec<String> = sqlx::query_scalar(
         "select indexname::text from pg_indexes \
          where schemaname = current_schema() and tablename = any($1) order by indexname",
@@ -862,23 +862,23 @@ async fn list_row_exists(server: &Site, list: Uuid) -> bool {
         .unwrap()
 }
 
-/// Runs the periodic sweep until the list's row is gone, at most five times.
-async fn sweep_until_list_gone(server: &Site, list: Uuid) {
+/// Runs the list worker's retry until the list's row is gone, at most five times.
+async fn retry_until_list_gone(server: &Site, list: Uuid) {
     let state = server.app_state().await;
     for _ in 0..5 {
         if !list_row_exists(server, list).await {
             return;
         }
-        server::sweep_once(&state, time::OffsetDateTime::now_utc()).await;
+        server::lists::tables::retry_pending(&state).await;
     }
     assert!(
         !list_row_exists(server, list).await,
-        "the sweep did not finish purging list {list}"
+        "the list worker did not finish purging list {list}"
     );
 }
 
 /// A purge that waits for a table lock leaves the list pending; a type change landing then must
-/// not give the purged list tables or clear its pending flag, and the sweep still purges it.
+/// not give the purged list tables or clear its pending flag, and the list worker still purges it.
 #[tokio::test]
 async fn type_change_during_pending_purge_still_purges() {
     let _alone = DATABASE_WIDE.write().await;
@@ -949,7 +949,7 @@ async fn type_change_during_pending_purge_still_purges() {
 
     sqlx::query("rollback").execute(&mut *held).await.unwrap();
     drop(held);
-    sweep_until_list_gone(&server, list).await;
+    retry_until_list_gone(&server, list).await;
     assert!(!relation_exists(&server, &table).await);
 }
 
@@ -1099,7 +1099,7 @@ async fn site_purge_drops_its_lists_tables() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    sweep_until_list_gone(&server, list).await;
+    retry_until_list_gone(&server, list).await;
 
     assert!(!relation_exists(&server, &table).await);
     assert!(!relation_exists(&server, &group_table).await);
