@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FlexTable and BasicEdit for ShareCraft lists: design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+.scroll{overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.82em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>FlexTable and BasicEdit for ShareCraft lists: design</h1>
+<p class="sub">Design, 11 December 2026, from <code>main</code> at <code>2b682ea</code>, branch <code>lists-flextable</code>. It extends the <a href="2026-12-03-lists-design.html">lists design</a> (D191 to D224) with decisions D225 to D243. Decisions marked &ldquo;Owner&rdquo; are the owner&rsquo;s, from the conversation of 11 December 2026. The rest are Claude&rsquo;s calls, which the owner can change. Nothing is built yet.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> The list page is rebuilt to look and work like the owner&rsquo;s KBlazor FlexTable: sort and filter buttons under each heading, views that save themselves, a column editor you drag, and table, chips and kanban modes. Items open in a side panel that works like SharePoint&rsquo;s and builds its form from the list&rsquo;s fields as KBlazor&rsquo;s BasicEdit does. The rules for views, filters and forms are written once in Rust. The server uses them natively, and the browser runs the same code as WebAssembly. JavaScript draws the page and passes clicks and keys to the Rust code.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> If ShareCraft were written in C#, the owner would use FlexTable and BasicEdit wholesale. It is written in Rust, so it needs its own version. The current page took ideas from FlexTable but not its way of working. The Up and Down buttons for ordering columns are what bothered the owner.</p>
+<ul class="band">
+<li><b>Goal:</b> someone who knows FlexTable can use a ShareCraft list without learning anything new.</li>
+<li><b>Goal:</b> a person&rsquo;s view is as they left it when they come back, without pressing Save.</li>
+<li><b>Goal:</b> items are added and edited in a side panel, with the table still in sight on a wide screen.</li>
+<li><b>Goal:</b> each view, filter and form rule exists in one place, in Rust.</li>
+<li><b>Non-goal:</b> a general table component for other Craft apps. This one is specific to ShareCraft lists.</li>
+<li><b>Non-goal:</b> showing other people&rsquo;s item changes as they happen, and merging two people&rsquo;s edits field by field. Both stay in plan 4 of the lists work (D198, D199, D206). This design must not make them harder.</li>
+<li><b>Non-goal:</b> changing a column&rsquo;s kind (plan 3), and building filters on repeating-group fields in the page. Stored group filters are still kept and shown.</li>
+<li><b>Anti-goal:</b> one person&rsquo;s sorting or filtering changing what other people see.</li>
+<li><b>Anti-goal:</b> a second set of buttons, menus or colours that doesn&rsquo;t follow ShareCraft&rsquo;s themes.</li>
+</ul>
+
+<h2>2. Constraints</h2>
+<ul class="band">
+<li>The database tables, item files in Git and permissions of the lists design stay as they are. No database migration is needed: personal views are stored as JSON.</li>
+<li>Filtering, sorting and paging stay on the server, in SQL. Lists can hold hundreds of thousands of items.</li>
+<li>Pages work at 375 px wide, in light and dark mode, in every ShareCraft theme, and by keyboard alone.</li>
+<li>Browser WebAssembly is built by <code>cargo xtask web</code> with <code>wasm-bindgen</code> 0.2.130. The content security policy already allows it.</li>
+<li>Cloudflare may keep page scripts for up to four hours after an upgrade, so a browser can briefly hold a new script beside an old one (section 9).</li>
+<li>KBlazor&rsquo;s behaviour is the model. Its code is not copied.</li>
+</ul>
+
+<h2>3. Approaches considered</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>For</th><th>Against</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td><b>A.</b> Rust rules shared by server and browser (as WebAssembly), JavaScript drawing</td><td>One copy of the rules. The document editor already works this way. Keeps ShareCraft&rsquo;s controls, themes and phone layout.</td><td>The drawing code is JavaScript.</td><td><b>Chosen</b> by the owner</td></tr>
+<tr><td><b>B.</b> The whole table and panel in Rust in the browser</td><td>Closest to a component of its own.</td><td>Needs a Rust screen framework, a larger download and a second copy of controls ShareCraft has.</td><td>Not chosen</td></tr>
+<tr><td><b>C.</b> Extend the present JavaScript</td><td>Least work now.</td><td>Keeps two copies of the rules, one in Rust and one in JavaScript. Not what the owner asked for.</td><td>Not offered</td></tr>
+</tbody></table></div>
+
+<h2>4. Decisions</h2>
+<div class="scroll"><table>
+<thead><tr><th>No.</th><th>Decision</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>D225</td><td>The list page takes FlexTable and BasicEdit as a whole, not only the missing pieces.</td><td>Owner</td></tr>
+<tr><td>D226</td><td>Items are added and edited in a side panel that works like SharePoint&rsquo;s.</td><td>Owner</td></tr>
+<tr><td>D227</td><td>Logic in Rust, drawing in JavaScript.</td><td>Owner</td></tr>
+<tr><td>D228</td><td>The Rust logic runs in the browser as WebAssembly.</td><td>Owner</td></tr>
+<tr><td>D229</td><td>Columns are reordered by dragging. The Up and Down buttons go. A focused drag handle also moves with the arrow keys, so a keyboard is enough.</td><td>Owner (dragging); Claude&rsquo;s call (keyboard)</td></tr>
+<tr><td>D230</td><td>Every change to a view saves itself. Changing a shared view, or All items, saves to the person&rsquo;s own copy and never to the shared view.</td><td>Claude&rsquo;s call, from FlexTable</td></tr>
+<tr><td>D231</td><td>This applies to site managers too. They publish a change with &ldquo;Update for everyone&rdquo;. FlexTable writes an administrator&rsquo;s changes straight to the shared view; here that would reorder everyone&rsquo;s list on a stray click and make a Git commit each time.</td><td>Claude&rsquo;s call, differs from FlexTable</td></tr>
+<tr><td>D232</td><td>A person has at most one automatic copy of each shared view. Opening the shared view opens their copy, marked with *, until they reset it.</td><td>Claude&rsquo;s call, from FlexTable</td></tr>
+<tr><td>D233</td><td>Dates can be filtered by Last or Next, a number from 1 to 999, and weeks, months or years, with FlexTable&rsquo;s meaning. The eight present periods stay. The picker shows the dates a choice gives.</td><td>Claude&rsquo;s call, from FlexTable</td></tr>
+<tr><td>D234</td><td>A number filter may have one end only, and 0 is a real limit. FlexTable treats 0 as no filter.</td><td>Claude&rsquo;s call; already so (D213)</td></tr>
+<tr><td>D235</td><td>The sort button goes descending, ascending, off, as FlexTable&rsquo;s does. It leaves other columns&rsquo; sorts alone. Numbers show the priority, at most five.</td><td>Claude&rsquo;s call, from FlexTable</td></tr>
+<tr><td>D236</td><td>Chips is a third view mode. Each view chooses the field shown on a chip and the choice field that colours it.</td><td>Claude&rsquo;s call, from FlexTable</td></tr>
+<tr><td>D237</td><td>A single click on a row opens the panel. A double click on an editable cell edits it in place.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D238</td><td>Save closes the panel, as in SharePoint, and highlights the row. Closing with unsaved changes asks first.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D239</td><td>The panel edits an item&rsquo;s groups (order lines, their serial numbers) at any depth, as today. BasicEdit has no groups.</td><td>Claude&rsquo;s call; needed by D191</td></tr>
+<tr><td>D240</td><td>Required fields and field limits are checked as the person types and again on Save. The server still checks everything.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D241</td><td>Numbers, currencies, dates and time zones are formatted by the browser, not in Rust. The browser already carries the language and time-zone data, which would otherwise swell the download.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D242</td><td>The lists code is its own WebAssembly file, so a list page doesn&rsquo;t download the document editor, or the reverse.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D243</td><td>No JavaScript fallback. If the WebAssembly can&rsquo;t load, the page says so and offers to reload.</td><td>Claude&rsquo;s call</td></tr>
+</tbody></table></div>
+
+<h2>5. The list page</h2>
+<pre>
+[ Open orders * v ]  [ Edit view ]  | Table | Chips | Kanban |      Saved
+  Status: Open  x      Order date: Last 3 months  x                 Clear all
+
+ Total items: 1,204     Page  &lt; 1 [2] 3 ... 25 &gt;                [ New item ]
++----+---+--------------+-----------+--------------+-----------+-----------+
+|    |   | Supplier     | Status    | Order date   | Amount    |           |
+|    |   | sort  filter | sort FILT | 1v  FILTER   | sort filt |           |
++----+---+--------------+-----------+--------------+-----------+-----------+
+|  1 | &gt; | Acme         | (Open)    | 3 Dec 2026   | EUR 1,200 | E  H  P  D |
+|  2 | v | Borden       | (Open)    | 1 Dec 2026   | EUR   310 | E  H  P  D |
+|    |   Lines:  Chair  x 8   |  Desk  x 2                                  |
++----+---+--------------+-----------+--------------+-----------+-----------+
+E = edit, H = history, P = pin, D = delete: icons with tooltips
+</pre>
+<div class="scroll"><table>
+<thead><tr><th>FlexTable has</th><th>ShareCraft today</th><th>This design</th></tr></thead>
+<tbody>
+<tr><td>Sort and filter icons in a second heading row</td><td>Text buttons beside the name</td><td>Icons under the name, coloured when active, with the sort priority (D235)</td></tr>
+<tr><td>Clear sort and filter</td><td>One chip at a time</td><td>&ldquo;Clear all&rdquo; clears filters and sorts. The chips stay</td></tr>
+<tr><td>Row number opens the item</td><td>First column is a link</td><td>Number, row click and Edit icon all open it. Numbers continue across pages</td></tr>
+<tr><td>Row commands with tooltips</td><td>Pin only</td><td>Edit, History, Pin, Delete, each shown only to people allowed to use it</td></tr>
+<tr><td>Details row with a chevron; several open at once</td><td>Expand button</td><td>Chevron, shown when the type has repeating groups. Closes on sort, filter or page change</td></tr>
+<tr><td>Drag a heading&rsquo;s edge to resize; double-click to fit</td><td>A Resize button</td><td>Drag the edge; double-click to fit. The edge can take focus and moves 10 px with the arrow keys. Widths stay 60 to 800 px</td></tr>
+<tr><td>Coloured templates for values</td><td>Plain text</td><td>Choice values show as badges in their choice&rsquo;s colour</td></tr>
+<tr><td>Page numbers and a total</td><td>Previous and Next</td><td>Numbered pages, the total, and page sizes of 25, 50, 100 and 200</td></tr>
+<tr><td>Editing one field in the grid</td><td>Double-click, Enter or F2</td><td>Kept. Leaving the cell saves; Escape cancels</td></tr>
+<tr><td>Chips view, with a compact sort and filter bar</td><td>None</td><td>Added (D236). Chips and kanban show a bar with one button per column that opens sort and filter</td></tr>
+<tr><td>Kanban from a field and fixed columns</td><td>Any single-choice field; drag to change it</td><td>Kept. Read-only fields may be used as lanes, but their cards can&rsquo;t be dragged</td></tr>
+<tr><td>Print view</td><td>None</td><td>Printing the page leaves out the toolbars, icons and panel, and prints the rows on screen</td></tr>
+<tr><td>Pinned items (stored, not shown)</td><td>Working</td><td>Kept</td></tr>
+</tbody></table></div>
+
+<h2>6. Filters</h2>
+<p>The filter icon opens a dialog titled &ldquo;Filter for: <i>column</i>&rdquo; with Clear, Cancel and OK. OK applies the filter. On a phone the dialog is a bottom sheet, like ShareCraft&rsquo;s others.</p>
+<div class="scroll"><table>
+<thead><tr><th>Field kind</th><th>Filter</th></tr></thead>
+<tbody>
+<tr><td>Text</td><td>Contains, ignoring case, with a button that empties the box</td></tr>
+<tr><td>Number, currency</td><td>Greater than or equal to; less than or equal to. Either may be empty (D234)</td></tr>
+<tr><td>Date, with or without time</td><td>On or after; on or before; or a relative date (below)</td></tr>
+<tr><td>Yes/no</td><td>Any, Yes, No</td></tr>
+<tr><td>Choice</td><td>A checkbox per value with its badge, and Select all, which shows a dash when only some are ticked</td></tr>
+<tr><td>Person, lookup</td><td>Name search with ticked entries pinned on top, up to 100 matches below, and &ldquo;Select all (visible)&rdquo;. At most 200 ticked; at the limit the dialog says so</td></tr>
+</tbody></table></div>
+<p>An empty search result and a failed search show different messages.</p>
+<h3>Relative dates</h3>
+<p>Days run from midnight in the person&rsquo;s time zone, and weeks start on Monday, as they do in ShareCraft now. KBlazor&rsquo;s start on Sunday. Examples for Friday 11 December 2026:</p>
+<div class="scroll"><table>
+<thead><tr><th>Choice</th><th>Meaning</th><th>Dates shown</th></tr></thead>
+<tbody>
+<tr><td>Last month (present)</td><td>The calendar month before this one</td><td>1 Nov to 30 Nov 2026</td></tr>
+<tr><td>Last 1 month</td><td>From the start of the month one month back, to today</td><td>1 Nov to 11 Dec 2026</td></tr>
+<tr><td>Last 3 months</td><td>From the start of the month three months back, to today</td><td>1 Sep to 11 Dec 2026</td></tr>
+<tr><td>Next 2 weeks</td><td>From today to the end of the week two weeks ahead</td><td>11 Dec to 27 Dec 2026</td></tr>
+<tr><td>Next 1 year</td><td>From today to the end of next year</td><td>11 Dec 2026 to 31 Dec 2027</td></tr>
+</tbody></table></div>
+<p>The stored form is a new condition: <code>{"op":"relative_count","direction":"last","count":3,"unit":"month"}</code>. The direction is <code>last</code> or <code>next</code> and the unit <code>week</code>, <code>month</code> or <code>year</code>. The present <code>relative</code> condition doesn&rsquo;t change, so stored views still read. Dates past the calendar&rsquo;s limits stop at the limit.</p>
+
+<h2>7. Views</h2>
+<h3>What saves itself</h3>
+<p>Filters, sorts, columns, widths, mode, page size, pins, and the chip and kanban settings. The page number, open rows and search text don&rsquo;t save.</p>
+<ol class="band">
+<li>The change shows at once, and a save follows 800 ms after the last change. Leaving the page sends a waiting save immediately.</li>
+<li>If the open view is the person&rsquo;s own, it is updated.</li>
+<li>If it is a shared view or All items, the first change creates the person&rsquo;s copy, with the same name and the shared view as its parent. Later changes update that copy.</li>
+<li>Opening a view changes nothing and saves nothing.</li>
+<li>Saves for one view go one at a time. Changes made during a save go together in the next one.</li>
+<li>If another tab saved the same view first, the page takes that version number and sends its own settings again: the last change wins.</li>
+<li>If a save fails, the toolbar shows &ldquo;Not saved&rdquo; with Retry, and the person can keep working.</li>
+</ol>
+<p>A copy needs a name no other view of that person has on the list. If the name is taken by a view they made themselves, the copy gets &ldquo; (mine)&rdquo; and then a number. A view record gains <code>auto: bool</code>, false when absent, which tells an automatic copy from a view the person made on purpose.</p>
+<p>The server allows one automatic copy per person for each shared view, and one for All items. If two tabs create one at the same moment, the second is told the first&rsquo;s identifier and version and saves to that. Automatic copies don&rsquo;t count towards the limit of 50 personal views on a list.</p>
+<h3>The view menu</h3>
+<ul class="band">
+<li><b>Choosing a view.</b> Shared views first, then the person&rsquo;s own. A shared view they have changed shows * and opens their copy. The last view opened is remembered in that browser, as now. Otherwise the list&rsquo;s default opens.</li>
+<li><b>New view.</b> Copies the open view, names it and opens the editor.</li>
+<li><b>Reset to shared view.</b> Deletes the automatic copy and shows the shared view. On All items it returns to every field in type order. A view the person made on purpose from a shared one is set back to its parent&rsquo;s settings and kept.</li>
+<li><b>For site managers.</b> &ldquo;Update for everyone&rdquo; writes the person&rsquo;s copy to its shared view, then deletes the copy. &ldquo;Save as shared view&rdquo; and &ldquo;Make default&rdquo; stay. If the shared view changed meanwhile, nothing is overwritten: the page says so and loads the new one.</li>
+<li><b>Deleting.</b> A person can delete their own views, a manager shared ones. If a shared view is deleted, people&rsquo;s copies of it stay as ordinary personal views, and lose the <code>auto</code> mark.</li>
+</ul>
+<h3>The view editor</h3>
+<pre>
++-- Edit view ----------------------------+
+| Name  [ Open orders                   ] |
+|                                         |
+|  ::  Supplier                     [on ] |
+|  ::  Order date                   [on ] |
+|  ::  Status                       [on ] |
+|  ::  Notes                        [off] |
+|                                         |
+| Delete view            Cancel    Save   |
++-----------------------------------------+
+</pre>
+<p>Shown columns come first, in order, then the hidden ones. Drag the handle by mouse or touch, or focus it and use the arrow keys; each move is announced to screen readers. A switch shows or hides a column. Hidden fields of the type and repeating-group fields are not listed, but any already in the view are kept in place. Save applies and stores the change under the rules above. Renaming is possible only for a view the person owns; for a shared view it is part of &ldquo;Update for everyone&rdquo;. In chips mode the editor also has the chip&rsquo;s field and colour; in kanban mode, the lane field and lane order.</p>
+
+<h2>8. The side panel</h2>
+<pre>
+  table, still visible and scrollable  | Purchase order          [ ] X  |
+                                       | PO-2001                        |
+  1  Acme      Open    3 Dec 2026      | [ Save ]  Cancel   History ... |
+  2  Borden    Open    1 Dec 2026      | ------------------------------ |
+  3  Clark     Closed  28 Nov 2026     | Supplier *                     |
+                                       | [ Acme                     v ] |
+                                       | Status                         |
+                                       | [ (Open)                   v ] |
+                                       | Order date                     |
+                                       | [ 3 Dec 2026               # ] |
+                                       | Order number            locked |
+                                       | PO-2001                        |
+                                       | Lines                  + Add   |
+                                       | :: Chair   8   EUR 90     x    |
+</pre>
+<ul class="band">
+<li><b>Opening.</b> The panel slides in from the right over the page edge, 440 px wide, without moving the table. A button widens it to 880 px, which puts fields in two columns (BasicEdit&rsquo;s <code>Columns</code>). At 700 px or narrower it fills the screen. It doesn&rsquo;t slide when the person prefers reduced motion.</li>
+<li><b>Switching.</b> Clicking another row loads that item in the open panel. If there are unsaved changes, it asks first. The open item&rsquo;s row stays highlighted.</li>
+<li><b>Clicks.</b> A row click waits 250 ms so that a double click can edit the cell instead. Selecting text, or clicking a button or link in the row, doesn&rsquo;t open the panel.</li>
+<li><b>The form.</b> It is built from the list&rsquo;s fields in type order. Hidden fields are left out. Read-only ones show their value with a lock. Required ones have a mark.</li>
+<li><b>New item.</b> The same panel, with the type&rsquo;s defaults filled in.</li>
+<li><b>Save and Cancel</b> stay at the top while the form scrolls. Ctrl+S saves and Escape cancels. Save goes to the first field with a problem, if there is one. After a save the panel closes, and the row is highlighted if it is on the page. If the item no longer matches the filters, a message says it was saved but isn&rsquo;t in this view.</li>
+<li><b>Permissions.</b> Without edit permission the same panel shows values only, with no Save.</li>
+<li><b>Someone saved first.</b> As today: a notice names them, and Reload takes their version. The typed values stay until then. Merging by field comes with plan 4.</li>
+<li><b>History and the recycle bin</b> open in the same panel and keep their present features.</li>
+</ul>
+<div class="scroll"><table>
+<thead><tr><th>Field kind</th><th>Control</th></tr></thead>
+<tbody>
+<tr><td>Text</td><td>Text box. Multi-line text gets a box that grows, and a button that opens it large (BasicEdit&rsquo;s memo dialog)</td></tr>
+<tr><td>Number, currency</td><td>Text box with a number keypad on phones. The currency code is shown beside it</td></tr>
+<tr><td>Date</td><td>The browser&rsquo;s date picker, with time where the field has it</td></tr>
+<tr><td>Yes/no</td><td>Switch</td></tr>
+<tr><td>Choice</td><td>Drop-down with coloured values; checkboxes when several are allowed</td></tr>
+<tr><td>Person, lookup</td><td>Search box with matches as you type, and the chosen names shown with a remove button</td></tr>
+<tr><td>Repeating group</td><td>One block per entry: add, remove, and drag or arrow keys to reorder. Nested groups sit inside their entry. At most 1,000 entries per group, as now</td></tr>
+</tbody></table></div>
+
+<h2>9. How it is built</h2>
+<div class="scroll"><table>
+<thead><tr><th>Part</th><th>Holds</th></tr></thead>
+<tbody>
+<tr><td><code>crates/list-core</code> (new)</td><td>The shared rules, with no Git, database or browser code. It takes over the view types, <code>ColumnKind</code>, <code>Decimal</code>, <code>FieldUse</code> and <code>ResolvedType</code>; which conditions fit which kinds; <code>fit_view</code> and the checks on a view; relative-date ranges from a given &ldquo;today&rdquo;; value checking; and the form model</td></tr>
+<tr><td><code>crates/list-client</code> (new)</td><td>The page&rsquo;s state and behaviour, built to WebAssembly: the open view, when to save and to which copy, paging, the panel and its unsaved changes</td></tr>
+<tr><td><code>crates/revisions</code>, <code>records</code>, <code>server</code></td><td>Use <code>list-core</code> in place of their own copies. <code>revisions</code> re-exports the moved types, so other code and stored files don&rsquo;t change</td></tr>
+<tr><td><code>web/</code></td><td>Drawing, focus, dragging, formatting (D241) and requests. <code>view-model.js</code>, <code>list-form.js</code> and the rule parts of <code>list-values.js</code>, <code>list-views.js</code> and <code>list-page-model.js</code> go</td></tr>
+</tbody></table></div>
+<p><b>Between Rust and JavaScript.</b> JavaScript sends an event, such as &ldquo;filter set&rdquo;, &ldquo;row clicked&rdquo; or &ldquo;answer received&rdquo;. Rust answers with what to draw and what to do next: send this request, start this timer, ask this question. Rust never touches the page, the network or the clock, so all behaviour can be tested with ordinary Rust tests. Typed text stays in the control until it is sent as an event, and redrawing never takes the focus or the cursor from a field being typed in.</p>
+<p><b>Late answers.</b> Each request carries a number, and an answer that is no longer wanted is ignored. An old page of results can&rsquo;t replace a newer one.</p>
+<p><b>After an upgrade.</b> The script and the WebAssembly each carry a protocol number. If they differ, the page fetches both again past the browser&rsquo;s cache and reloads once. If they still differ, it asks the person to reload later.</p>
+<p><b>Other code.</b> The content-types page uses only the date conversions in <code>list-values.js</code>, which stay in JavaScript (D241). In-place editing and kanban (<code>grid-model.js</code>) use the value checks, and move to the Rust ones.</p>
+<p><b>Server changes.</b> The new date condition in queries, the chips mode and <code>chips</code> settings (<code>{"label": column, "colour": column or null}</code>), the <code>auto</code> mark, and a larger limit for view requests, because today&rsquo;s 16 KiB is less than the largest allowed view. The routes stay the same. Deleting a copy and updating the shared view are two requests; if the second fails, the copy is still there and nothing is lost.</p>
+<p><b>Going back.</b> Once someone stores a view with chips or a counted date, an older ShareCraft can&rsquo;t read that list&rsquo;s views. Returning to an older version needs a backup, as with earlier upgrades.</p>
+<p><b>Size.</b> Target for the lists WebAssembly: at most 500 KB before compression. The document editor&rsquo;s is 312 KB.</p>
+
+<h2>10. How it is checked</h2>
+<ol class="band">
+<li>Filter, sort, resize and drag columns on a shared view as an ordinary member. Reload: everything is as left, marked *. A second person sees the shared view unchanged.</li>
+<li>Do the same as a site manager: the shared view is unchanged until &ldquo;Update for everyone&rdquo;.</li>
+<li>Change a view in two tabs: no error, and the last change is the one kept.</li>
+<li>Stop the server, change a view, start it, press Retry: the change is saved.</li>
+<li>Every row of the relative-dates table gives the dates shown, in time zones on both sides of UTC, across a year end and in a leap year. The dates the page shows and the rows the server returns agree.</li>
+<li>A number filter of 0 to 0 finds only zeros; a filter with one end works both ways.</li>
+<li>Select all shows a dash for a partial choice, and stops at 200 people.</li>
+<li>Reorder columns by mouse, by touch and by keyboard.</li>
+<li>Add and edit a purchase order with lines and serial numbers in the panel. A missing required field stops Save and takes the focus.</li>
+<li>Two people edit one item: the second is told, and their typing stays until they choose Reload.</li>
+<li>A person who can only view gets a read-only panel, and their own views still save.</li>
+<li>Table, chips, kanban and the panel work at 375 px, in dark mode, in each theme, and by keyboard alone.</li>
+<li>Views stored before the upgrade open unchanged.</li>
+<li>A 100,000-item list filters and pages no slower than it does now.</li>
+</ol>
+
+<h2>11. Left to the builder</h2>
+<ul class="band">
+<li>The exact events and answers between Rust and JavaScript, and how files in <code>web/</code> are split.</li>
+<li>Which icons are used, from the set ShareCraft already has, and spacing within the theme.</li>
+<li>The order of work. The shared crate comes first, with no change people can see.</li>
+<li>How the drag code handles scrolling near an edge.</li>
+<li>Wording of messages, following the present style.</li>
+</ul>
+</main>
+</body>
+</html>
