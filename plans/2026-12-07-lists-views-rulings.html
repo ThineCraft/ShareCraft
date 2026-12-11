@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lists views: rulings and carry-over</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Lists views: rulings and carry-over</h1>
+<p class="sub">Plan 2 of 4, <a href="2026-12-06-lists-views-plan.html">lists views plan</a>, branch lists-views from main d4de041. 7&ndash;8 December 2026.</p>
+
+<div class="note"><p>These are the decisions made while the plan ran, where the plan, the design or a review left a choice open. Each one gives what was decided, why, and what it costs if it turns out wrong. The second table lists what was found and left for later.</p></div>
+
+<h2 id="rulings">Rulings</h2>
+<div class="scroll"><table>
+<thead><tr><th>Area</th><th>Ruling</th><th>Why</th><th>Cost if wrong</th></tr></thead>
+<tbody>
+<tr><td>Views</td><td><code>ViewRecord::check_shape</code> checks only shape and limits. View names are checked by <code>records::validate_node_name</code> when a personal or shared view is saved.</td><td>The revisions crate cannot depend on records.</td><td>Moving one check.</td></tr>
+<tr><td>Running the plan</td><td>Tasks ran in the order 1, 2, 3, 4, 8, 9, 6, 7, 10, 11, 12, 13, 14, 15, with Task 5 beside Task 1.</td><td>Task 6's popovers need Task 8's search routes, and Task 7's grid uses Task 9's input parsing.</td><td>None; the tasks themselves are unchanged.</td></tr>
+<tr><td>Running the plan</td><td>Two implementers ran at once only when neither ran cargo on files the other was editing.</td><td>A shared build folder would compile half-done code.</td><td>Some idle time.</td></tr>
+<tr><td>Access</td><td>A person with no access to a list gets 404 <code>not_found</code>, not 403.</td><td>Plan 1's rule: a list's existence isn't revealed. It matches <code>GET /items</code>.</td><td>One status code.</td></tr>
+<tr><td>Views</td><td>An unsaved unpin is handled by the page. Rows the server pinned are put back only on page 0, and the query has no pinned override.</td><td>It keeps Task 3's server shape.</td><td>Totals are off by the unpinned count until the view is saved.</td></tr>
+<tr><td>Structure</td><td>Every list route, reads and writes alike, uses one broken-type guard. A list with a broken type answers 503 <code>type_broken</code> everywhere.</td><td>Nothing should half-work.</td><td>Deleting and restoring are blocked until the type is repaired.</td></tr>
+<tr><td>Bin</td><td>The list bin pages with an opaque keyset cursor: <code>{entries, more, next}</code>.</td><td>Stable under concurrent moves.</td><td>A shape change in one route.</td></tr>
+<tr><td>Grid</td><td>The version gap is fixed on the server. Query rows carry <code>version</code>, and the page uses it.</td><td>No compare on the page side.</td><td>One more field per row.</td></tr>
+<tr><td>Tests</td><td>The test harness's start-up tail keeps only lifecycle and error lines.</td><td>The server runs in-process, and capturing all its output would mix concurrent tests.</td><td>A timeout shows less context.</td></tr>
+<tr><td>Running the plan</td><td>Browser checks run as one batch after the final fix wave.</td><td>Building the preview server would share the build folder with the implementers' runs.</td><td>Page defects show up later.</td></tr>
+<tr><td>Usage</td><td><code>recompute_site_usage</code> keeps list bytes.</td><td>Connecting or disconnecting a library wiped them.</td><td>One column or one subtraction.</td></tr>
+<tr><td>Types</td><td>A <code>ChangeUse</code> naming a column the parent lacks is refused only when saving the type that holds it. Resolving stays tolerant and skips it.</td><td>Plan 1 allowed it. A parent may drop a field a child customises.</td><td>A stale child change is skipped quietly on read.</td></tr>
+<tr><td>Types</td><td>On save, a stale <code>ChangeUse</code> the type already held, unchanged, is dropped without an error. A new or altered one is refused with 422.</td><td>Otherwise one parent edit would block every save of the child.</td><td>A stale customisation disappears without notice.</td></tr>
+<tr><td>Types</td><td>A derived type may have no changes of its own.</td><td>Collapsing a remove-then-add, and dropping stale changes, can both leave none.</td><td>A type identical to its parent is allowed.</td></tr>
+<tr><td>Types</td><td>A remove followed by an add of the same field collapses only when the add keeps the field's group. Otherwise it is a move.</td><td>A move into another group was being lost.</td><td>Already-stored records of that shape now resolve as a move.</td></tr>
+<tr><td>Search</td><td>Someone with only view access searching people for a filter gets matches limited to people already named in that list. Add and edit keep the full search.</td><td>A filter can only match values already in the list, and viewers shouldn't be able to list every site member.</td><td>A viewer can't filter on someone not yet in the list, though no rows would match anyway.</td></tr>
+<tr><td>Running the plan</td><td>The single final fix wave was split by file area: one fixer for <code>crates/</code>, one for <code>web/</code> and the documents.</td><td>11 Important findings across disjoint files.</td><td>The documents might describe a server fix a little differently from how it landed. The re-review checks this.</td></tr>
+</tbody>
+</table></div>
+
+<h2 id="carry">Carry-over</h2>
+<p>These were found by the final reviews and left for later, because each one is minor or needs a choice that belongs to a later plan. The final review files rate every deferred item.</p>
+<div class="scroll"><table>
+<thead><tr><th>Area</th><th>Left open</th><th>Effect today</th></tr></thead>
+<tbody>
+<tr><td>Types page</td><td>Person defaults still search through a list that already uses the column. There is no people search outside a list.</td><td>For a type no list uses, the page says to add it to a list first.</td></tr>
+<tr><td>Views</td><td>The page can't build repeating-group filters; it only keeps and shows saved ones.</td><td>Group filters can be made only through the API.</td></tr>
+<tr><td>Views</td><td>The page doesn't drop a stored filter with a bad date bound, though the server does.</td><td>Only a view saved that way through the API is affected: it shows a chip that isn't applied.</td></tr>
+<tr><td>Views</td><td>The Columns dialog doesn't show a view's hidden or group columns.</td><td>Up and Down can seem to do nothing next to them.</td></tr>
+<tr><td>Kanban</td><td>The lane picker leaves out read-only fields.</td><td>Those fields can't be used as lanes.</td></tr>
+<tr><td>Search</td><td>The filter popover shows &ldquo;No matches.&rdquo; for every error.</td><td>A 503 looks the same as an empty result.</td></tr>
+<tr><td>Search</td><td>The viewer person search reads every live item in the list, and it leaves out disabled accounts.</td><td>Fine at today's sizes. Viewers can't filter by people who have left.</td></tr>
+<tr><td>Structure</td><td>A saved view filtering on a column added moments ago fails while structure work is pending.</td><td>It works once the structure run ends.</td></tr>
+<tr><td>Limits</td><td>The 16 KiB request limit is smaller than the largest view the plan allows.</td><td>Very large views can't be saved.</td></tr>
+<tr><td>Views</td><td>A failure after a shared-view change is already in Git is still reported as a failure.</td><td>A retry finds the change already made.</td></tr>
+<tr><td>Views</td><td>Fields in a single group can't be sorted on or used for Kanban, though the query could support it.</td><td>Only root fields can be used.</td></tr>
+<tr><td>Usage</td><td>Purging a list doesn't free its bytes, lists with no database row are skipped silently, and a list with no Git ref fails on every start.</td><td>A site's usage can read high.</td></tr>
+<tr><td>Views</td><td>One stored personal view that no longer reads back breaks that person's views.</td><td>That person's views fail until it is removed.</td></tr>
+<tr><td>Performance</td><td>The site's list of lists reads the whole schema from Git each time, bypassing the cache.</td><td>Slower as types grow.</td></tr>
+</tbody>
+</table></div>
+
+<h2 id="checks">Checks</h2>
+<div class="scroll"><table>
+<thead><tr><th>Check</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Database and unit tests</td><td>All pass: server lib 575, list_items 41, list_views 18, list_reconcile 32, list_types 21, list_search 5, plus the records and revisions suites.</td></tr>
+<tr><td>Node tests</td><td>1,007 of 1,007 pass. <code>editor-host.test.mjs</code> was left out because it hangs on this machine.</td></tr>
+<tr><td>Clippy and fmt</td><td>Clean across the workspace with <code>-D warnings</code>.</td></tr>
+<tr><td>Browser, 8 December</td><td>Passed: signing in, the list page, expanding nested groups, creating and editing an item, filtering, saving a shared view and seeing it after a reload, Kanban's &ldquo;no single-choice field&rdquo; note, and History with Restore. The banding of every table in BUILDING and in this document was checked too.</td></tr>
+<tr><td>Not checked in a browser</td><td>Kanban lanes and drops (the test list has no choice field), a viewer's person filter, two-tab view conflicts, and saving a derived type on the types page. The database and node tests cover these.</td></tr>
+</tbody>
+</table></div>
+</main>
+</body>
+</html>

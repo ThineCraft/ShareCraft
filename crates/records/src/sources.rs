@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::events::{NewEvent, record};
 use crate::graph_sources::NewGraphState;
 use crate::libraries::ensure_library_row;
-use crate::quotas::recompute_site_usage;
+use crate::quotas::{recompute_site_usage, usage_outside_documents};
 use crate::s3_endpoints::{clean_prefix, prefixes_overlap, s3_location, valid_bucket};
 use crate::{AccessError, Db, DbError, Editor, SharePath};
 
@@ -1183,6 +1183,7 @@ impl Db {
         if occupied {
             return Err(AccessError::LibraryNotEmpty);
         }
+        let outside_documents = usage_outside_documents(&mut tx, site).await?;
         let (owner, repo, branch, folder) = match s.kind {
             SourceKind::Github => (
                 s.owner.as_str(),
@@ -1265,7 +1266,7 @@ impl Db {
                 other => refused(other),
             })?;
         }
-        recompute_site_usage(&mut tx, site).await?;
+        recompute_site_usage(&mut tx, site, outside_documents).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2720,6 +2721,8 @@ async fn disconnect_in(
     if pending > 0 {
         return Err(AccessError::WritesPending);
     }
+    let site = NodeId(site);
+    let outside_documents = usage_outside_documents(conn, site).await?;
     // What the library holds is forgotten with the connection; the objects stay in the bucket.
     sqlx::query("delete from source_held where library_id = $1")
         .bind(library.0)
@@ -2733,7 +2736,7 @@ async fn disconnect_in(
         .bind(library.0)
         .execute(&mut *conn)
         .await?;
-    recompute_site_usage(conn, NodeId(site)).await?;
+    recompute_site_usage(conn, site, outside_documents).await?;
     Ok([token, webhook]
         .into_iter()
         .flatten()

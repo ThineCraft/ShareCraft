@@ -5,7 +5,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use collab_core::ids::NodeId;
-use records::{Applied, ColumnMap, GroupMap, ListMap, NewEvent, StructureStep, pg_type};
+use records::{
+    Applied, ColumnMap, GroupMap, ListMap, NewEvent, StructureStep, needs_column_refill, pg_type,
+};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -433,6 +435,9 @@ pub async fn apply_structure_for_repair(
 ) -> Result<(bool, Option<ListMap>, bool, Option<i64>), ListError> {
     let db = state.db();
     if let Some(finished) = db.retry_list_purge(list).await? {
+        if finished {
+            state.lists_cache().invalidate_list(list).await;
+        }
         return Ok((finished, None, false, None));
     }
     db.list(list).await?.ok_or(ListError::Unavailable)?;
@@ -491,15 +496,6 @@ pub async fn apply_structure_for_repair(
         })
         .await?;
     result.unwrap_or(Ok((false, None, false, None)))
-}
-
-fn needs_column_refill(steps: &[StructureStep]) -> bool {
-    !steps
-        .iter()
-        .any(|step| matches!(step, StructureStep::CreateItemTable { .. }))
-        && steps
-            .iter()
-            .any(|step| matches!(step, StructureStep::AddColumn { .. }))
 }
 
 fn map_after_steps(mut map: ListMap, steps: &[StructureStep]) -> ListMap {

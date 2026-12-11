@@ -1,11 +1,14 @@
 //! HTTP routes for list nodes and their resolved content types.
 
+use std::collections::{HashMap, HashSet};
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use collab_core::ids::NodeId;
+use collab_core::ids::{NodeId, UserId};
 use records::{Access, NodeKind, Perms, User};
+use revisions::ViewRecord;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -38,6 +41,14 @@ pub(crate) struct UpdateItem {
     version: String,
 }
 
+/// The body of a one-field item update, including its optimistic base version.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PatchItem {
+    values: serde_json::Map<String, Value>,
+    version: String,
+}
+
 /// Paging parameters for a list's live items.
 #[derive(Deserialize)]
 pub(crate) struct ItemPaging {
@@ -57,6 +68,9 @@ pub(crate) struct DeleteItemQuery {
 #[derive(Deserialize)]
 pub(crate) struct BinQuery {
     stage: u8,
+    before: Option<String>,
+    #[serde(default = "default_bin_limit")]
+    limit: usize,
 }
 
 /// Paging parameters for one item's accepted saves.
@@ -75,12 +89,203 @@ pub(crate) struct RestoreItem {
     version: String,
 }
 
+/// Optimistic body for a shared-view save.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SharedViewInput {
+    view: ViewRecord,
+    views_version: u32,
+}
+
+/// Optimistic version supplied by a shared-view delete.
+#[derive(Deserialize)]
+pub(crate) struct SharedViewVersion {
+    views_version: u32,
+}
+
+/// Body for changing the default shared view.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DefaultViewInput {
+    view: Option<Uuid>,
+    views_version: u32,
+}
+
+/// Body for a personal-view create or optimistic update.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersonalViewInput {
+    view: ViewRecord,
+    version: Option<i32>,
+}
+
+/// Query text and person column for a list's people picker.
+#[derive(Deserialize)]
+pub(crate) struct PeopleSearch {
+    #[serde(default)]
+    q: String,
+    column: Uuid,
+}
+
+/// Query text for a lookup picker.
+#[derive(Deserialize)]
+pub(crate) struct LookupSearch {
+    #[serde(default)]
+    q: String,
+}
+
 fn default_item_limit() -> u32 {
     50
 }
 
 fn default_history_limit() -> usize {
     50
+}
+
+fn default_bin_limit() -> usize {
+    50
+}
+
+/// `GET /api/lists/{id}/people?q=&column=`: searches active accounts for a person field.
+pub(crate) async fn people(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    Query(input): Query<PeopleSearch>,
+) -> Result<Json<crate::lists::search::PeopleAnswer>, ApiError> {
+    crate::lists::search::people(&state, &signed.session.user, id, input.column, &input.q)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `GET /api/lists/{id}/lookup/{column}?q=`: searches one lookup field's target list.
+pub(crate) async fn lookup(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, column)): Path<(Uuid, Uuid)>,
+    Query(input): Query<LookupSearch>,
+) -> Result<Json<crate::lists::search::LookupAnswer>, ApiError> {
+    crate::lists::search::lookup(&state, &signed.session.user, id, column, &input.q)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `POST /api/lists/{id}/query`: executes a saved or ad-hoc filtered list view.
+pub(crate) async fn query(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    JsonBody(input): JsonBody<crate::lists::views::QueryInput>,
+) -> Result<Json<crate::lists::views::QueryAnswer>, ApiError> {
+    let mut answer = crate::lists::views::run_query(&state, &signed.session.user, id, input)
+        .await
+        .map_err(ApiError::from)?;
+    let names = item_saver_names(&state, answer.items.iter().chain(answer.pinned.iter())).await?;
+    name_item_savers(
+        answer.items.iter_mut().chain(answer.pinned.iter_mut()),
+        &names,
+    );
+    Ok(Json(answer))
+}
+
+/// `GET /api/lists/{id}/views`: reads shared and caller-owned personal views.
+pub(crate) async fn views(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+) -> Result<Json<crate::lists::views::ViewsAnswer>, ApiError> {
+    crate::lists::views::views(&state, &signed.session.user, id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `PUT /api/lists/{id}/views/shared/{view}`: creates or replaces one shared view.
+pub(crate) async fn save_shared_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, view)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<SharedViewInput>,
+) -> Result<Json<crate::lists::views::SharedViewAnswer>, ApiError> {
+    crate::lists::views::save_shared_view(
+        &state,
+        &signed.session.user,
+        id,
+        view,
+        input.view,
+        input.views_version,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// `DELETE /api/lists/{id}/views/shared/{view}`: removes one shared view.
+pub(crate) async fn delete_shared_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, view)): Path<(Uuid, Uuid)>,
+    Query(input): Query<SharedViewVersion>,
+) -> Result<StatusCode, ApiError> {
+    crate::lists::views::delete_shared_view(
+        &state,
+        &signed.session.user,
+        id,
+        view,
+        input.views_version,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/lists/{id}/default-view`: sets or clears the default shared view.
+pub(crate) async fn set_default_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    JsonBody(input): JsonBody<DefaultViewInput>,
+) -> Result<Json<Value>, ApiError> {
+    let views_version = crate::lists::views::set_default_view(
+        &state,
+        &signed.session.user,
+        id,
+        input.view,
+        input.views_version,
+    )
+    .await?;
+    Ok(Json(json!({ "views_version": views_version })))
+}
+
+/// `PUT /api/lists/{id}/views/personal/{view}`: creates or updates a personal view.
+pub(crate) async fn save_personal_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, view)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<PersonalViewInput>,
+) -> Result<Json<crate::lists::views::PersonalViewAnswer>, ApiError> {
+    crate::lists::views::save_personal_view(
+        &state,
+        &signed.session.user,
+        id,
+        view,
+        input.view,
+        input.version,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// `DELETE /api/lists/{id}/views/personal/{view}`: removes a personal view.
+pub(crate) async fn delete_personal_view(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, view)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    crate::lists::views::delete_personal_view(&state, &signed.session.user, id, view).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/lists/{id}/items`: creates one checked item.
@@ -127,6 +332,23 @@ pub(crate) async fn update_item(
     .map(Json)
 }
 
+/// `PATCH /api/lists/{id}/items/{item}`: changes item-level values from its supplied version.
+pub(crate) async fn patch_item(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, item)): Path<(Uuid, Uuid)>,
+    JsonBody(input): JsonBody<PatchItem>,
+) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::items::patch_item(&state, &actor, id, item, input.values, input.version)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await
+    .map(Json)
+}
+
 /// `DELETE /api/lists/{id}/items/{item}?version=...`: moves one live item to stage 1.
 pub(crate) async fn delete_item(
     State(state): State<AppState>,
@@ -144,17 +366,27 @@ pub(crate) async fn delete_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/lists/{id}/bin?stage=1|2`: lists one stage of the list's recycle bin.
+/// `GET /api/lists/{id}/bin?stage=1|2&before=&limit=`: lists one page of the list's recycle bin.
 pub(crate) async fn bin(
     State(state): State<AppState>,
     signed: Signed,
     Path(id): Path<Uuid>,
     Query(query): Query<BinQuery>,
 ) -> Result<Json<crate::lists::items::BinPage>, ApiError> {
-    crate::lists::items::bin(&state, &signed.session.user, id, query.stage)
-        .await
-        .map(Json)
-        .map_err(ApiError::from)
+    if !(1..=200).contains(&query.limit) {
+        return Err(ApiError::InvalidRequest);
+    }
+    crate::lists::items::bin(
+        &state,
+        &signed.session.user,
+        id,
+        query.stage,
+        query.before,
+        query.limit,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
 }
 
 /// `POST /api/lists/{id}/bin/{item}/restore`: restores one deleted item.
@@ -231,7 +463,7 @@ pub(crate) async fn items(
     if !(1..=200).contains(&paging.limit) {
         return Err(ApiError::InvalidRequest);
     }
-    crate::lists::items::page(
+    let mut page = crate::lists::items::page(
         &state,
         &signed.session.user,
         id,
@@ -239,8 +471,59 @@ pub(crate) async fn items(
         paging.limit,
     )
     .await
-    .map(Json)
-    .map_err(ApiError::from)
+    .map_err(ApiError::from)?;
+    let names = item_saver_names(&state, page.items.iter()).await?;
+    name_item_savers(page.items.iter_mut(), &names);
+    Ok(Json(page))
+}
+
+async fn item_saver_names<'a>(
+    state: &AppState,
+    read: impl Iterator<Item = &'a Value>,
+) -> Result<HashMap<UserId, String>, ApiError> {
+    let ids = read
+        .flat_map(|item| [stamp_user(item, "created"), stamp_user(item, "modified")])
+        .flatten()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    state
+        .db()
+        .list_item_account_names(&ids)
+        .await
+        .map_err(|error| ApiError::unavailable(&error))
+}
+
+fn name_item_savers<'a>(
+    write: impl Iterator<Item = &'a mut Value>,
+    names: &HashMap<UserId, String>,
+) {
+    for item in write {
+        name_stamp(item, "created", names);
+        name_stamp(item, "modified", names);
+    }
+}
+
+fn stamp_user(item: &Value, stamp: &str) -> Option<UserId> {
+    item.get(stamp)?
+        .get("by")?
+        .get("id")?
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .map(UserId)
+}
+
+fn name_stamp(item: &mut Value, stamp: &str, names: &HashMap<UserId, String>) {
+    let Some(id) = stamp_user(item, stamp) else {
+        return;
+    };
+    let Some(name) = names.get(&id) else {
+        return;
+    };
+    let Some(stamp) = item.get_mut(stamp).and_then(Value::as_object_mut) else {
+        return;
+    };
+    stamp.insert("by".into(), super::admin::party(Some((id, name.clone()))));
 }
 
 /// `GET /api/lists/{id}/items/{item}/history`: reads accepted saves newest first.
@@ -282,7 +565,7 @@ pub(crate) async fn restore_item(
     signed: Signed,
     Path((id, item)): Path<(Uuid, Uuid)>,
     JsonBody(input): JsonBody<RestoreItem>,
-) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
+) -> Result<Json<crate::lists::items::RestoredItem>, ApiError> {
     let from = input.from.parse().map_err(|_| ApiError::InvalidRequest)?;
     let actor = signed.session.user;
     to_completion(async move {
@@ -427,23 +710,15 @@ async fn list_out(
     if node.kind != NodeKind::List {
         return Err(ApiError::NotFound);
     }
-    let list = state
-        .db()
-        .list(id.0)
+    let (list, resolved) = crate::lists::schema::guard_list_with_schema(state, id.0, schema)
         .await
-        .map_err(|error| ApiError::unavailable(&error))?
-        .ok_or(ApiError::NotFound)?;
+        .map_err(ApiError::from)?;
     let content_type = state
         .db()
         .content_type(list.content_type)
         .await
         .map_err(|error| ApiError::unavailable(&error))?
         .ok_or(ApiError::Unavailable)?;
-    let resolved = match schema {
-        Some(schema) => schema.resolve(list.content_type),
-        None => crate::lists::schema::resolved(state, list.content_type).await,
-    }
-    .map_err(ApiError::from)?;
     Ok(json!({
         "id": node.id.0,
         "name": node.name,

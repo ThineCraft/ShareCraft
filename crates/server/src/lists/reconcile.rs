@@ -2,13 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use records::{AccessError, ListItemRepair, ListRepairState};
 use revisions::{
-    CheckpointError, ListRecord, ListRepairScope, RevisionId, SchemaDefinitionKind, SchemaSnapshot,
-    TypeRecord,
+    CheckpointError, ListRecord, ListRepairScope, ListRepairSnapshot, RevisionId,
+    SchemaDefinitionKind, SchemaSnapshot, TypeRecord,
 };
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::values::rows_for_record;
@@ -41,6 +42,77 @@ impl fmt::Display for ListsReport {
             self.rewritten,
             self.failed.len()
         )
+    }
+}
+
+#[derive(Clone)]
+struct HistoryReadGate {
+    reached: Arc<Notify>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// A one-use barrier that holds a repair inside its first blocking Git history read.
+#[doc(hidden)]
+pub struct HistoryReadPause(HistoryReadGate);
+
+impl HistoryReadPause {
+    /// Waits until the repair has entered its blocking history-read task.
+    pub async fn reached(&self) {
+        self.0.reached.notified().await;
+    }
+
+    /// Lets the held history read continue.
+    pub fn release(&self) {
+        let (released, wake) = &*self.0.release;
+        *released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.notify_all();
+    }
+}
+
+impl Drop for HistoryReadPause {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn history_read_gates() -> &'static Mutex<HashMap<Uuid, HistoryReadGate>> {
+    static GATES: OnceLock<Mutex<HashMap<Uuid, HistoryReadGate>>> = OnceLock::new();
+    GATES.get_or_init(Mutex::default)
+}
+
+/// Pauses the next initial repair history read for `list`, for integration tests.
+#[doc(hidden)]
+pub fn pause_next_history_read_for_tests(list: Uuid) -> HistoryReadPause {
+    let gate = HistoryReadGate {
+        reached: Arc::new(Notify::new()),
+        release: Arc::new((Mutex::new(false), Condvar::new())),
+    };
+    history_read_gates()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(list, gate.clone());
+    HistoryReadPause(gate)
+}
+
+fn pause_history_read_for_tests(list: Uuid) {
+    let gate = history_read_gates()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&list);
+    let Some(gate) = gate else {
+        return;
+    };
+    gate.reached.notify_one();
+    let (released, wake) = &*gate.release;
+    let mut released = released
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !*released {
+        released = wake
+            .wait(released)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 }
 
@@ -205,18 +277,22 @@ async fn reconcile_definitions(
         changed: synced.as_deref() != Some(tip_text.as_str()),
         ..DefinitionResult::default()
     };
-    if synced.as_deref() == Some(tip_text.as_str()) {
-        let (broken_columns, broken_types) = state.db().schema_reconcile_failures().await?;
-        result.broken_columns.extend(broken_columns);
-        result.broken_types.extend(broken_types);
-        return Ok(result);
-    }
-    {
-        let store = Arc::clone(state.checkpointer());
-        let snapshot = tokio::task::spawn_blocking(move || store.read_schema_for_reconcile())
-            .await
-            .map_err(join_error)??;
-        record_schema_read_failures(&mut result, &snapshot);
+    let store = Arc::clone(state.checkpointer());
+    let snapshot = tokio::task::spawn_blocking(move || store.read_schema_for_reconcile())
+        .await
+        .map_err(join_error)??;
+    let mut current_columns = snapshot
+        .columns
+        .iter()
+        .map(|column| column.id)
+        .collect::<HashSet<_>>();
+    let mut current_types = snapshot
+        .types
+        .iter()
+        .map(|content_type| content_type.id)
+        .collect::<HashSet<_>>();
+    record_schema_read_failures(&mut result, &snapshot);
+    if result.changed {
         for column in snapshot.columns {
             match state.db().upsert_column(&column).await {
                 Ok(()) => result.rewritten = result.rewritten.saturating_add(1),
@@ -241,7 +317,34 @@ async fn reconcile_definitions(
                 }
             }
         }
+    } else {
+        // At an unchanged tip, keep only the failures still in Git (a definition that would not
+        // mirror). One already gone from Git is judged again below, so it is pruned once no list
+        // uses it (say, after the list that kept it was purged).
+        let (broken_columns, broken_types) = state.db().schema_reconcile_failures().await?;
+        result.broken_columns.extend(
+            broken_columns
+                .into_iter()
+                .filter(|id| current_columns.contains(id)),
+        );
+        result.broken_types.extend(
+            broken_types
+                .into_iter()
+                .filter(|id| current_types.contains(id)),
+        );
     }
+    current_columns.extend(result.broken_columns.iter().copied());
+    current_types.extend(result.broken_types.iter().copied());
+    let mut current_columns = current_columns.into_iter().collect::<Vec<_>>();
+    let mut current_types = current_types.into_iter().collect::<Vec<_>>();
+    current_columns.sort_unstable();
+    current_types.sort_unstable();
+    let (missing_columns, missing_types) = state
+        .db()
+        .prune_schema_definitions(&current_columns, &current_types)
+        .await?;
+    result.broken_columns.extend(missing_columns);
+    result.broken_types.extend(missing_types);
     let broken_columns = result.broken_columns.iter().copied().collect::<Vec<_>>();
     let broken_types = result.broken_types.iter().copied().collect::<Vec<_>>();
     state
@@ -311,32 +414,110 @@ async fn repair_list_inner(
 ) -> Result<RepairResult, ListError> {
     let list = list_state.id;
     let mut refill_generation = list_state.refill_generation;
-    let _guard = locks::one(list).await;
     let tip = tip.ok_or(AccessError::NotFound)?;
     let tip_text = tip.to_string();
     let original_row = list_state.row.clone();
-    let mut row = list_state.row;
+    let row = list_state.row;
     let metadata_may_have_changed = row
         .as_ref()
         .is_none_or(|row| row.synced_tip.as_deref() != Some(tip_text.as_str()));
-    let mut metadata_changed = false;
-    if metadata_may_have_changed {
-        let store = Arc::clone(state.checkpointer());
-        let record = tokio::task::spawn_blocking(move || store.read_list_record(list))
-            .await
-            .map_err(join_error)??
-            .ok_or(AccessError::NotFound)?;
-        metadata_changed = row
-            .as_ref()
-            .is_none_or(|row| !list_record_matches(row, &record));
-        if metadata_changed {
-            row = Some(state.db().insert_list(&record).await?);
-        }
-    }
-    let row = row.ok_or(AccessError::NotFound)?;
+    let mut record = if metadata_may_have_changed {
+        Some(read_list_record(state, list).await?)
+    } else {
+        None
+    };
+    let metadata_changed = record.as_ref().is_some_and(|record| {
+        row.as_ref()
+            .is_none_or(|row| !list_record_matches(row, record))
+    });
+    let (site, content_type) = repair_metadata(row.as_ref(), record.as_ref())?;
     // Resolve before any Git item read. A missing or corrupt type is a cheap database failure,
     // rather than a reason to walk an arbitrarily long list history on every retry.
-    let resolved = resolved_for_repair(state, &row, broken_types, broken_columns).await?;
+    let mut resolved =
+        resolved_for_repair(state, site, content_type, broken_types, broken_columns).await?;
+    let structure_needed = schema_changed
+        || original_row.is_none()
+        || row.as_ref().is_some_and(|row| row.structure_pending)
+        || !list_state.tables_present
+        || metadata_changed;
+    if !schema_changed
+        && !structure_needed
+        && row.as_ref().is_some_and(|row| !row.unavailable)
+        && refill_generation.is_none()
+        && list_state.tables_present
+        && row.as_ref().and_then(|row| row.synced_tip.as_deref()) == Some(tip_text.as_str())
+    {
+        state.db().finish_list_repair(list, &tip_text).await?;
+        tables::list_repair_succeeded(list);
+        return Ok(RepairResult {
+            compared: false,
+            rewritten: 0,
+        });
+    }
+    let synced_tip = row
+        .as_ref()
+        .and_then(|row| row.synced_tip.as_deref())
+        .and_then(|tip| tip.parse::<RevisionId>().ok());
+    let force_full = force_full_item_read(
+        schema_changed,
+        original_row.is_none(),
+        list_state.tables_present,
+        row.as_ref().is_some_and(|row| row.structure_pending),
+        metadata_changed,
+        refill_generation.is_some(),
+    );
+    let store = Arc::clone(state.checkpointer());
+    let initial = tokio::task::spawn_blocking(move || {
+        pause_history_read_for_tests(list);
+        store.read_items_for_repair(list, synced_tip.as_ref(), force_full)
+    })
+    .await
+    .map_err(join_error)??;
+
+    let _guard = locks::one(list).await;
+    let store = Arc::clone(state.checkpointer());
+    let initial_tip = initial.tip.clone();
+    let newer = tokio::task::spawn_blocking(move || {
+        store.read_items_for_repair(list, Some(&initial_tip), false)
+    })
+    .await
+    .map_err(join_error)??;
+    let mut snapshot = merge_repair_snapshots(initial, newer);
+    if snapshot.tip != tip {
+        let current = read_list_record(state, list).await?;
+        let metadata_moved = record.as_ref().map_or_else(
+            || {
+                row.as_ref()
+                    .is_none_or(|row| !list_record_matches(row, &current))
+            },
+            |before| !list_record_metadata_matches(before, &current),
+        );
+        if metadata_moved {
+            let store = Arc::clone(state.checkpointer());
+            snapshot =
+                tokio::task::spawn_blocking(move || store.read_items_for_repair(list, None, true))
+                    .await
+                    .map_err(join_error)??;
+            resolved = resolved_for_repair(
+                state,
+                current.site,
+                current.content_type,
+                broken_types,
+                broken_columns,
+            )
+            .await?;
+        }
+        record = Some(current);
+    }
+    let metadata_changed = record.as_ref().is_some_and(|record| {
+        row.as_ref()
+            .is_none_or(|row| !list_record_matches(row, record))
+    });
+    let row = match (metadata_changed, record.as_ref(), row) {
+        (true, Some(record), _) => state.db().insert_list(record).await?,
+        (_, _, Some(row)) => row,
+        _ => return Err(AccessError::NotFound.into()),
+    };
     let structure_needed = schema_changed
         || original_row.is_none()
         || row.structure_pending
@@ -355,39 +536,7 @@ async fn repair_list_inner(
     } else {
         (None, false)
     };
-    if !schema_changed
-        && !structure_needed
-        && !row.unavailable
-        && refill_generation.is_none()
-        && list_state.tables_present
-        && row.synced_tip.as_deref() == Some(tip_text.as_str())
-    {
-        state.db().finish_list_repair(list, &tip_text).await?;
-        tables::list_repair_succeeded(list);
-        return Ok(RepairResult {
-            compared: false,
-            rewritten: 0,
-        });
-    }
-
-    let synced_tip = row
-        .synced_tip
-        .as_deref()
-        .and_then(|tip| tip.parse::<RevisionId>().ok());
-    let force_full = force_full_item_read(
-        schema_changed,
-        original_row.is_none(),
-        list_state.tables_present,
-        row.structure_pending,
-        metadata_changed,
-        refill_generation.is_some(),
-    );
-    let store = Arc::clone(state.checkpointer());
-    let snapshot = tokio::task::spawn_blocking(move || {
-        store.read_items_for_repair(list, synced_tip.as_ref(), force_full)
-    })
-    .await
-    .map_err(join_error)??;
+    let tip_text = snapshot.tip.to_string();
     let item_ids = snapshot
         .items
         .iter()
@@ -451,6 +600,40 @@ async fn repair_list_inner(
     })
 }
 
+fn merge_repair_snapshots(
+    before: ListRepairSnapshot,
+    after: ListRepairSnapshot,
+) -> ListRepairSnapshot {
+    if after.scope == ListRepairScope::Full {
+        return after;
+    }
+    let scope = before.scope;
+    let mut items = before
+        .items
+        .into_iter()
+        .map(|item| (item.item.id, item))
+        .collect::<HashMap<_, _>>();
+    let mut removed = before.removed.into_iter().collect::<HashSet<_>>();
+    for item in after.items {
+        removed.remove(&item.item.id);
+        items.insert(item.item.id, item);
+    }
+    for item in after.removed {
+        items.remove(&item);
+        removed.insert(item);
+    }
+    let mut items = items.into_values().collect::<Vec<_>>();
+    items.sort_by_key(|item| item.item.id);
+    let mut removed = removed.into_iter().collect::<Vec<_>>();
+    removed.sort_unstable();
+    ListRepairSnapshot {
+        scope,
+        items,
+        removed,
+        tip: after.tip,
+    }
+}
+
 fn force_full_item_read(
     schema_changed: bool,
     original_row_missing: bool,
@@ -483,29 +666,55 @@ fn list_record_matches(row: &records::ListRow, record: &ListRecord) -> bool {
         && row.database == record.database
 }
 
+fn list_record_metadata_matches(before: &ListRecord, after: &ListRecord) -> bool {
+    before.id == after.id
+        && before.site == after.site
+        && before.content_type == after.content_type
+        && before.database == after.database
+}
+
+fn repair_metadata(
+    row: Option<&records::ListRow>,
+    record: Option<&ListRecord>,
+) -> Result<(Uuid, Uuid), ListError> {
+    record
+        .map(|record| (record.site, record.content_type))
+        .or_else(|| row.map(|row| (row.site, row.content_type)))
+        .ok_or_else(|| AccessError::NotFound.into())
+}
+
+async fn read_list_record(state: &AppState, list: Uuid) -> Result<ListRecord, ListError> {
+    let store = Arc::clone(state.checkpointer());
+    tokio::task::spawn_blocking(move || store.read_list_record(list))
+        .await
+        .map_err(join_error)??
+        .ok_or_else(|| AccessError::NotFound.into())
+}
+
 async fn resolved_for_repair(
     state: &AppState,
-    row: &records::ListRow,
+    site: Uuid,
+    content_type: Uuid,
     broken_types: &HashSet<Uuid>,
     broken_columns: &HashSet<Uuid>,
 ) -> Result<super::ResolvedType, ListError> {
     let mut types = state
         .db()
-        .types(Some(row.site))
+        .types(Some(site))
         .await?
         .into_iter()
         .map(|row| (row.record.id, row.record))
         .collect::<HashMap<_, _>>();
     let mut columns = state
         .db()
-        .columns(Some(row.site))
+        .columns(Some(site))
         .await?
         .into_iter()
         .map(|row| (row.record.id, row.record))
         .collect::<HashMap<_, _>>();
     types.retain(|id, _| !broken_types.contains(id));
     columns.retain(|id, _| !broken_columns.contains(id));
-    resolve(row.content_type, &types, &columns).map_err(ListError::from)
+    resolve(content_type, &types, &columns).map_err(ListError::from)
 }
 
 fn join_error(error: tokio::task::JoinError) -> ListError {

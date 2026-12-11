@@ -80,8 +80,31 @@ test('parseInput validates configured scalar kinds', () => {
   assert.deepEqual(parseInput(column({ kind: 'text', multiline: false, max_length: 5 }), 'Chair'), { ok: true, value: 'Chair' });
   assert.equal(parseInput(column({ kind: 'text', multiline: false, max_length: 4 }), 'Chair').ok, false);
   assert.deepEqual(parseInput(column({ kind: 'number', decimals: 2, min: '1', max: '10' }), '3.25'), { ok: true, value: '3.25' });
-  assert.deepEqual(parseInput(column({ kind: 'currency', code: 'USD', decimals: 2 }), '001.20'), { ok: true, value: '001.20' });
+  assert.deepEqual(parseInput(column({ kind: 'currency', code: 'USD', decimals: 2 }), '001.20'), { ok: true, value: '1.20' });
   assert.equal(parseInput(column({ kind: 'currency', code: 'USD', decimals: 2 }), '1.234').ok, false);
   assert.deepEqual(parseInput(column({ kind: 'yes_no', default: false }), 'yes'), { ok: true, value: true });
   assert.deepEqual(parseInput(column({ kind: 'date', time: false }), ''), { ok: true, value: null });
+});
+
+test('parseInput keeps 9007199254740993 exact', () => {
+  const number = column({ kind: 'number', decimals: null, min: '9007199254740993', max: null });
+
+  assert.deepEqual(parseInput(number, '9007199254740993'), { ok: true, value: '9007199254740993' });
+  assert.deepEqual(
+    parseInput(number, '9007199254740992'),
+    { ok: false, reason: 'Enter 9007199254740993 or more.' },
+  );
+});
+
+test('parseInput turns +5 and 007 into 5 and 7', () => {
+  const number = column({ kind: 'number', decimals: null, min: null, max: null });
+
+  assert.deepEqual(parseInput(number, '+5'), { ok: true, value: '5' });
+  assert.deepEqual(parseInput(number, '007'), { ok: true, value: '7' });
+});
+
+test('emoji count as one character', () => {
+  const text = column({ kind: 'text', multiline: false, max_length: 1 });
+
+  assert.deepEqual(parseInput(text, '🪑'), { ok: true, value: '🪑' });
 });

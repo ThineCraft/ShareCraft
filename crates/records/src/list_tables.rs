@@ -465,6 +465,8 @@ pub enum WriteRefused {
     Invalid {
         /// The logical field or group, when it was known at the refusal site.
         column: Option<Uuid>,
+        /// The generated PostgreSQL column, when PostgreSQL named it.
+        physical: Option<String>,
         /// PostgreSQL's constraint name, when the database supplied one.
         constraint: Option<String>,
     },
@@ -830,7 +832,9 @@ fn item_table_index_sql(table_no: i32) -> [String; 2] {
     ]
 }
 
-fn needs_column_refill(steps: &[StructureStep]) -> bool {
+/// Whether adding columns to an existing item table requires authoritative values to be refilled.
+#[must_use]
+pub fn needs_column_refill(steps: &[StructureStep]) -> bool {
     !steps
         .iter()
         .any(|step| matches!(step, StructureStep::CreateItemTable { .. }))
@@ -899,8 +903,14 @@ impl Db {
         .map_err(DbError::from)
     }
 
-    /// Lists one stage of a list's bin, newest deletion first.
-    pub async fn list_bin(&self, list: Uuid, stage: i16) -> Result<Vec<ListBinRow>, DbError> {
+    /// Lists one keyset page of a list's bin, newest deletion first.
+    pub async fn list_bin_page(
+        &self,
+        list: Uuid,
+        stage: i16,
+        before: Option<(OffsetDateTime, Uuid)>,
+        limit: i64,
+    ) -> Result<Vec<ListBinRow>, DbError> {
         if !matches!(stage, 1 | 2) {
             return Err(DbError::new("unknown list bin stage"));
         }
@@ -912,15 +922,21 @@ impl Db {
         if !safe_table(&table) {
             return Err(DbError::new("unsafe generated item table identifier"));
         }
+        let query = format!(
+            "select id, version, deleted_at, coalesce(bin_stage, 1::smallint) from {table} \
+             where deleted_at is not null and coalesce(bin_stage, 1) = $1 \
+             and ($2::timestamptz is null or (deleted_at, id) < ($2, $3)) \
+             order by deleted_at desc, id desc limit $4"
+        );
+        let (deleted_at, item) = before.unzip();
         let rows: Vec<(Uuid, String, OffsetDateTime, i16)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "select id, version, deleted_at, coalesce(bin_stage, 1::smallint) from {table} \
-                 where deleted_at is not null and coalesce(bin_stage, 1) = $1 \
-                 order by deleted_at desc, id desc"
-            )))
-            .bind(stage)
-            .fetch_all(self.pool())
-            .await?;
+            sqlx::query_as(sqlx::AssertSqlSafe(query))
+                .bind(stage)
+                .bind(deleted_at)
+                .bind(item)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?;
         Ok(rows
             .into_iter()
             .map(|(item, version, deleted_at, stage)| ListBinRow {
@@ -1415,6 +1431,37 @@ impl Db {
         Ok(value.flatten())
     }
 
+    /// Whether another item owns one of the supplied entry identifiers in a repeating group.
+    pub async fn group_entry_ids_taken(
+        &self,
+        map: &ListMap,
+        group: Uuid,
+        item: Uuid,
+        entry_ids: &[Uuid],
+    ) -> Result<bool, DbError> {
+        if entry_ids.is_empty() {
+            return Ok(false);
+        }
+        let group_no = map
+            .groups
+            .get(&group)
+            .filter(|mapping| mapping.repeating)
+            .and_then(|mapping| mapping.group_no)
+            .ok_or_else(|| DbError::new("missing physical group mapping"))?;
+        let table = group_table(map.table_no, group_no);
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated group table identifier"));
+        }
+        let taken: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select exists(select 1 from {table} where id = any($1) and item_id <> $2)"
+        )))
+        .bind(entry_ids)
+        .bind(item)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(taken)
+    }
+
     /// Re-judges and mirrors one authoritative item commit in one transaction.
     #[allow(clippy::too_many_arguments)]
     pub async fn write_item(
@@ -1570,6 +1617,7 @@ impl Db {
                 {
                     return Err(WriteRefused::Invalid {
                         column: Some(group.group),
+                        physical: None,
                         constraint: None,
                     });
                 }
@@ -1590,21 +1638,7 @@ impl Db {
         Ok(())
     }
 
-    /// Returns one page of live item JSON reconstructed from generated item columns.
-    pub async fn item_page(
-        &self,
-        list: Uuid,
-        map: &ListMap,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<Value>, DbError> {
-        if map.list != list {
-            return Err(DbError::new("item page map belongs to another list"));
-        }
-        let table = item_table(map.table_no);
-        if !safe_table(&table) {
-            return Err(DbError::new("unsafe generated item table identifier"));
-        }
+    pub(crate) async fn item_json_overlay(&self, map: &ListMap) -> Result<String, DbError> {
         let numeric = map
             .columns
             .values()
@@ -1635,7 +1669,25 @@ impl Db {
         if scales.len() != numeric.len() {
             return Err(DbError::new("numeric list column definition is missing"));
         }
-        let numeric_json = numeric_json_overlay(&numeric, &scales)?;
+        numeric_json_overlay(&numeric, &scales)
+    }
+
+    /// Returns one page of live item JSON reconstructed from generated item columns.
+    pub async fn item_page(
+        &self,
+        list: Uuid,
+        map: &ListMap,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<Value>, DbError> {
+        if map.list != list {
+            return Err(DbError::new("item page map belongs to another list"));
+        }
+        let table = item_table(map.table_no);
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated item table identifier"));
+        }
+        let numeric_json = self.item_json_overlay(map).await?;
         let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "select to_jsonb(item_row) || {numeric_json} from {table} item_row where deleted_at is null \
              order by modified_at desc, id desc offset $1 limit $2",
@@ -1647,6 +1699,23 @@ impl Db {
         rows.into_iter()
             .map(|row| page_item(list, map, row))
             .collect()
+    }
+
+    /// Names the accounts referenced by one page of reconstructed list items.
+    pub async fn list_item_account_names(
+        &self,
+        ids: &[UserId],
+    ) -> Result<HashMap<UserId, String>, DbError> {
+        let ids = ids.iter().map(|id| id.0).collect::<Vec<_>>();
+        let rows: Vec<(Uuid, String)> =
+            sqlx::query_as("select id, name from users where id = any($1)")
+                .bind(&ids)
+                .fetch_all(self.pool())
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name)| (UserId(id), name))
+            .collect())
     }
 
     /// Counts live items in a list's generated item table.
@@ -1787,6 +1856,15 @@ impl Db {
             columns,
             groups,
         })
+    }
+
+    /// Returns the version changed before each physical-structure run.
+    pub async fn list_structure_generation(&self, list: Uuid) -> Result<i64, DbError> {
+        sqlx::query_scalar("select structure_generation from lists where id = $1")
+            .bind(list)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| DbError::new(format!("unknown list {list}")))
     }
 
     /// Forgets mappings whose repeating-group table was dropped outside ShareCraft.
@@ -1975,10 +2053,10 @@ impl Db {
 
     /// Runs one list structure operation while holding its session advisory lock.
     ///
-    /// Every call first advances the list's structure generation. Returns `None` after marking
-    /// the list pending when another structure operation already holds the lock. The dedicated
-    /// connection is closed if the future is cancelled, which also releases PostgreSQL's session
-    /// lock.
+    /// Every acquired run advances the list's structure generation before and after the future.
+    /// Returns `None` after marking the list pending when another structure operation already
+    /// holds the lock. The dedicated connection is closed if the future is cancelled, which also
+    /// releases PostgreSQL's session lock.
     ///
     /// The lock is keyed by the list's identifier, not its table number: advisory locks are
     /// shared by the whole database, while table numbers come from a per-schema sequence, so
@@ -2013,6 +2091,12 @@ impl Db {
         }
 
         let result = run(generation).await;
+        sqlx::query(
+            "update lists set structure_generation = structure_generation + 1 where id = $1",
+        )
+        .bind(list)
+        .execute(&mut connection)
+        .await?;
         let unlocked: bool = sqlx::query_scalar(LIST_STRUCTURE_UNLOCK)
             .bind(list)
             .fetch_one(&mut connection)
@@ -2281,18 +2365,29 @@ fn classify(
 
 fn classify_error(error: sqlx::Error) -> WriteRefused {
     if let sqlx::Error::Database(database) = &error
-        && let Some(refusal) = classified_refusal(database.code().as_deref(), database.constraint())
+        && let Some(refusal) = classified_refusal(
+            database.code().as_deref(),
+            database
+                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .and_then(sqlx::postgres::PgDatabaseError::column),
+            database.constraint(),
+        )
     {
         return refusal;
     }
     failed(error)
 }
 
-fn classified_refusal(code: Option<&str>, constraint: Option<&str>) -> Option<WriteRefused> {
+fn classified_refusal(
+    code: Option<&str>,
+    physical: Option<&str>,
+    constraint: Option<&str>,
+) -> Option<WriteRefused> {
     match code {
         Some(UNIQUE_VIOLATION) => Some(WriteRefused::Unique(constraint.map(str::to_owned))),
         Some(code) if code.starts_with("22") => Some(WriteRefused::Invalid {
             column: None,
+            physical: physical.map(str::to_owned),
             constraint: constraint.map(str::to_owned),
         }),
         Some(UNDEFINED_COLUMN) => Some(WriteRefused::StructurePending),
@@ -2301,14 +2396,14 @@ fn classified_refusal(code: Option<&str>, constraint: Option<&str>) -> Option<Wr
     }
 }
 
-fn safe_column(value: &str) -> bool {
+pub(crate) fn safe_column(value: &str) -> bool {
     let value = value.strip_suffix("_shown").unwrap_or(value);
     value.strip_prefix("c_").is_some_and(|number| {
         !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
     })
 }
 
-fn safe_table(value: &str) -> bool {
+pub(crate) fn safe_table(value: &str) -> bool {
     let Some(value) = value.strip_prefix("lt_") else {
         return false;
     };
@@ -2383,7 +2478,7 @@ fn set_value(
     Ok(())
 }
 
-fn page_item(list: Uuid, map: &ListMap, row: Value) -> Result<Value, DbError> {
+pub(crate) fn page_item(list: Uuid, map: &ListMap, row: Value) -> Result<Value, DbError> {
     let object = row
         .as_object()
         .ok_or_else(|| DbError::new("generated item row was not an object"))?;
@@ -2624,18 +2719,19 @@ mod tests {
     #[test]
     fn data_and_missing_structure_sqlstates_are_refusals() {
         assert!(matches!(
-            classified_refusal(Some("22008"), Some("lt_7_c_2_check")),
+            classified_refusal(Some("22008"), Some("c_2"), Some("lt_7_c_2_check")),
             Some(super::WriteRefused::Invalid {
                 column: None,
+                physical: Some(ref physical),
                 constraint: Some(ref constraint),
-            }) if constraint == "lt_7_c_2_check"
+            }) if physical == "c_2" && constraint == "lt_7_c_2_check"
         ));
         assert!(matches!(
-            classified_refusal(Some("42703"), None),
+            classified_refusal(Some("42703"), None, None),
             Some(super::WriteRefused::StructurePending)
         ));
         assert!(matches!(
-            classified_refusal(Some("42P01"), None),
+            classified_refusal(Some("42P01"), None, None),
             Some(super::WriteRefused::MissingTable)
         ));
     }

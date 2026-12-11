@@ -560,6 +560,143 @@ async fn invalid_column_record_is_422_before_git() {
 }
 
 #[tokio::test]
+async fn choice_rules_are_checked() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    for choices in [
+        json!([{ "value": "  ", "colour": null }]),
+        json!([
+            { "value": "Draft", "colour": null },
+            { "value": " Draft ", "colour": null }
+        ]),
+        json!([{ "value": "Draft|Sent", "colour": null }]),
+    ] {
+        let id = Uuid::new_v4();
+        let (status, body) = call(
+            &server,
+            &root,
+            Method::POST,
+            "/api/columns",
+            Some(json!({
+                "id": id,
+                "name": "Status",
+                "description": "",
+                "group": "General",
+                "kind": { "kind": "choice", "choices": choices, "multiple": false }
+            })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "invalid_structure");
+        assert_eq!(body["column"], id.to_string());
+        assert!(
+            server
+                .store()
+                .read_schema()
+                .unwrap()
+                .0
+                .iter()
+                .all(|record| record.id != id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn min_above_max_is_refused() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let id = Uuid::new_v4();
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": id,
+            "name": "Quantity",
+            "description": "",
+            "group": "General",
+            "kind": { "kind": "number", "decimals": 2, "min": "10", "max": "5" }
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_structure");
+    assert_eq!(body["column"], id.to_string());
+    assert!(
+        server
+            .store()
+            .read_schema()
+            .unwrap()
+            .0
+            .iter()
+            .all(|record| record.id != id)
+    );
+}
+
+#[tokio::test]
+async fn definition_names_and_decimal_limit_are_checked() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    for (name, kind) in [
+        (
+            "Bad\u{202e}name",
+            json!({ "kind": "text", "multiline": false, "max_length": 255 }),
+        ),
+        (
+            "Too precise",
+            json!({ "kind": "number", "decimals": 11, "min": null, "max": null }),
+        ),
+    ] {
+        let id = Uuid::new_v4();
+        let (status, body) = call(
+            &server,
+            &root,
+            Method::POST,
+            "/api/columns",
+            Some(json!({
+                "id": id,
+                "name": name,
+                "description": "",
+                "group": "General",
+                "kind": kind
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "invalid_structure");
+        assert_eq!(body["column"], id.to_string());
+    }
+
+    let group_id = Uuid::new_v4();
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(base_type(
+            Uuid::new_v4(),
+            "Order",
+            Vec::new(),
+            vec![json!({
+                "id": group_id,
+                "name": "Bad\u{202e}group",
+                "repeating": false,
+                "fields": [],
+                "groups": []
+            })],
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_structure");
+    assert_eq!(body["column"], group_id.to_string());
+}
+
+#[tokio::test]
 async fn repeating_group_change_is_refused_for_now() {
     let server = spawn_server().await;
     let root = server.admin("Root").await;
@@ -748,5 +885,417 @@ async fn events_name_ids_only() {
     assert_eq!(
         events(&server, "content_type.changed").await,
         vec![json!({ "id": content_type, "version": 2 })]
+    );
+}
+
+fn stored_type(server: &common::TestServer, id: Uuid) -> revisions::TypeRecord {
+    server
+        .store()
+        .read_schema()
+        .unwrap()
+        .1
+        .into_iter()
+        .find(|record| record.id == id)
+        .unwrap()
+}
+
+fn hidden_field(column: Uuid) -> Value {
+    let mut use_ = field(column);
+    use_["hidden"] = json!(true);
+    use_
+}
+
+fn derived(id: Uuid, name: &str, parent: Uuid, changes: Vec<Value>) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "description": "",
+        "parent": parent,
+        "fields": [],
+        "groups": [],
+        "changes": changes,
+    })
+}
+
+#[tokio::test]
+async fn change_use_of_absent_column_is_refused() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let title = Uuid::new_v4();
+    let absent = Uuid::new_v4();
+    new_column(&server, &root, None, title, "Title", text_kind()).await;
+    new_column(&server, &root, None, absent, "Absent", text_kind()).await;
+    let parent = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        base_type(parent, "Order", vec![field(title)], Vec::new()),
+    )
+    .await;
+    let child = Uuid::new_v4();
+    let change_absent = json!({
+        "change": "change_use",
+        "column": absent,
+        "field": hidden_field(absent),
+    });
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(derived(
+            child,
+            "Order (child)",
+            parent,
+            vec![change_absent.clone()],
+        )),
+    )
+    .await;
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure")),
+        "{body}"
+    );
+    assert!(
+        server
+            .store()
+            .read_schema()
+            .unwrap()
+            .1
+            .iter()
+            .all(|record| record.id != child)
+    );
+
+    new_type(
+        &server,
+        &root,
+        None,
+        derived(child, "Order (child)", parent, Vec::new()),
+    )
+    .await;
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{child}"),
+        Some(json!({ "version": 1, "changes": [change_absent] })),
+    )
+    .await;
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure")),
+        "{body}"
+    );
+    let stored = stored_type(&server, child);
+    assert_eq!(stored.version, 1);
+    assert!(stored.changes.is_empty());
+}
+
+#[tokio::test]
+async fn parent_may_drop_a_field_a_child_customises() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let title = Uuid::new_v4();
+    let notes = Uuid::new_v4();
+    new_column(&server, &root, None, title, "Title", text_kind()).await;
+    new_column(&server, &root, None, notes, "Notes", text_kind()).await;
+    let parent = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        base_type(
+            parent,
+            "Order",
+            vec![field(title), field(notes)],
+            Vec::new(),
+        ),
+    )
+    .await;
+    let child = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        derived(
+            child,
+            "Order (child)",
+            parent,
+            vec![json!({
+                "change": "change_use",
+                "column": notes,
+                "field": hidden_field(notes),
+            })],
+        ),
+    )
+    .await;
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{parent}"),
+        Some(json!({ "version": 1, "fields": [field(title)] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, shown) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/types/{child}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    let fields = shown["resolved"]["root"]["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 1, "{shown}");
+    assert_eq!(fields[0]["column"]["id"], title.to_string());
+}
+
+#[tokio::test]
+async fn remove_then_add_is_one_change() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let title = Uuid::new_v4();
+    new_column(&server, &root, None, title, "Title", text_kind()).await;
+    let parent = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        base_type(parent, "Order", vec![field(title)], Vec::new()),
+    )
+    .await;
+    let child = Uuid::new_v4();
+
+    new_type(
+        &server,
+        &root,
+        None,
+        derived(
+            child,
+            "Order (child)",
+            parent,
+            vec![
+                json!({ "change": "remove", "id": title }),
+                json!({ "change": "add_field", "under": null, "field": hidden_field(title) }),
+            ],
+        ),
+    )
+    .await;
+
+    let stored = stored_type(&server, child);
+    let hidden: revisions::FieldUse = serde_json::from_value(hidden_field(title)).unwrap();
+    assert_eq!(
+        stored.changes,
+        vec![revisions::TypeChange::ChangeUse {
+            column: title,
+            field: hidden,
+        }]
+    );
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{child}"),
+        Some(json!({
+            "version": 1,
+            "changes": [
+                { "change": "remove", "id": title },
+                { "change": "add_field", "under": null, "field": field(title) },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stored = stored_type(&server, child);
+    assert_eq!(stored.version, 2);
+    assert!(stored.changes.is_empty(), "{:?}", stored.changes);
+    let (status, shown) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/types/{child}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(
+        shown["resolved"]["root"]["fields"][0]["uses"]["hidden"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn remove_then_add_under_another_group_is_kept_as_a_move() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let title = Uuid::new_v4();
+    new_column(&server, &root, None, title, "Title", text_kind()).await;
+    let parent = Uuid::new_v4();
+    let details = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        base_type(
+            parent,
+            "Order",
+            vec![field(title)],
+            vec![json!({
+                "id": details,
+                "name": "Details",
+                "repeating": false,
+                "fields": [],
+                "groups": [],
+            })],
+        ),
+    )
+    .await;
+    let child = Uuid::new_v4();
+
+    new_type(
+        &server,
+        &root,
+        None,
+        derived(
+            child,
+            "Order (child)",
+            parent,
+            vec![
+                json!({ "change": "remove", "id": title }),
+                json!({ "change": "add_field", "under": details, "field": field(title) }),
+            ],
+        ),
+    )
+    .await;
+
+    let stored = stored_type(&server, child);
+    let title_use: revisions::FieldUse = serde_json::from_value(field(title)).unwrap();
+    assert_eq!(
+        stored.changes,
+        vec![
+            revisions::TypeChange::Remove { id: title },
+            revisions::TypeChange::AddField {
+                under: Some(details),
+                field: title_use,
+            },
+        ]
+    );
+    let (status, shown) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/types/{child}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert!(
+        shown["resolved"]["root"]["fields"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{shown}"
+    );
+    assert_eq!(
+        shown["resolved"]["root"]["groups"][0]["fields"][0]["column"]["id"],
+        title.to_string()
+    );
+}
+
+#[tokio::test]
+async fn stale_change_is_dropped_when_the_child_is_saved() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let title = Uuid::new_v4();
+    let notes = Uuid::new_v4();
+    new_column(&server, &root, None, title, "Title", text_kind()).await;
+    new_column(&server, &root, None, notes, "Notes", text_kind()).await;
+    let parent = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        base_type(
+            parent,
+            "Order",
+            vec![field(title), field(notes)],
+            Vec::new(),
+        ),
+    )
+    .await;
+    let child = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        derived(
+            child,
+            "Order (child)",
+            parent,
+            vec![
+                json!({ "change": "change_use", "column": title, "field": hidden_field(title) }),
+                json!({ "change": "change_use", "column": notes, "field": hidden_field(notes) }),
+            ],
+        ),
+    )
+    .await;
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{parent}"),
+        Some(json!({ "version": 1, "fields": [field(title)] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{child}"),
+        Some(json!({ "version": 1, "name": "Order (renamed)" })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = stored_type(&server, child);
+    let title_hidden: revisions::FieldUse = serde_json::from_value(hidden_field(title)).unwrap();
+    assert_eq!(stored.name, "Order (renamed)");
+    assert_eq!(stored.version, 2);
+    assert_eq!(
+        stored.changes,
+        vec![revisions::TypeChange::ChangeUse {
+            column: title,
+            field: title_hidden,
+        }]
+    );
+
+    // Sending the stale change again with altered settings is a new change, and is refused.
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{child}"),
+        Some(json!({
+            "version": 2,
+            "changes": [{ "change": "change_use", "column": notes, "field": field(notes) }],
+        })),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure")),
+        "{body}"
     );
 }

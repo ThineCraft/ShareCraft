@@ -6,7 +6,8 @@ use std::sync::Arc;
 use collab_core::ids::NodeId;
 use records::{AccessError, ListBinAction, NewEvent, Perms, QuotaError, User, WriteRefused};
 use revisions::{
-    Author, ColumnKind, ItemRecord, ItemVersion, ListChange, RevisionId, Stamp, TypeRef,
+    Author, CheckpointError, ColumnKind, ItemRecord, ItemVersion, ListChange, RevisionId, Stamp,
+    TypeRef,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -35,6 +36,16 @@ pub struct SavedItem {
     pub version: String,
 }
 
+/// The result of restoring one historical item version.
+#[derive(Clone, Debug, Serialize)]
+pub struct RestoredItem {
+    /// The restored item and its current version.
+    #[serde(flatten)]
+    pub saved: SavedItem,
+    /// No new version was needed because the item already matched the requested version.
+    pub unchanged: bool,
+}
+
 /// One PostgreSQL-backed page of live items.
 #[derive(Clone, Debug, Serialize)]
 pub struct ItemPage {
@@ -49,6 +60,10 @@ pub struct ItemPage {
 pub struct BinPage {
     /// Deleted items, newest first.
     pub entries: Vec<BinEntry>,
+    /// Whether another entry follows this page.
+    pub more: bool,
+    /// Opaque keyset cursor for the following page, when one exists.
+    pub next: Option<String>,
 }
 
 /// One deleted item shown in a list's recycle bin.
@@ -64,6 +79,8 @@ pub struct BinEntry {
     pub deleted_by: Author,
     /// Recycle-bin stage, 1 or 2.
     pub stage: u8,
+    /// The authoritative item file could not be read consistently.
+    pub damaged: bool,
 }
 
 /// One accepted item save shown in History.
@@ -139,10 +156,34 @@ fn changed_ids(
     for key in old.keys().chain(new.keys()) {
         let old = old.get(key);
         let new = new.get(key);
-        let equivalent = old == new || (old.is_none_or(&empty) && new.is_none_or(&empty));
+        let equivalent =
+            stored_values_equal(old, new) || (old.is_none_or(&empty) && new.is_none_or(&empty));
         if !equivalent && let Ok(id) = Uuid::parse_str(key) {
             changed.insert(id);
         }
+    }
+}
+
+fn stored_values_equal(old: Option<&Value>, new: Option<&Value>) -> bool {
+    match (old, new) {
+        (None, None) => true,
+        (None, Some(value)) | (Some(value), None) => {
+            value.is_null()
+                || value.as_array().is_some_and(Vec::is_empty)
+                || value.as_object().is_some_and(serde_json::Map::is_empty)
+        }
+        (Some(Value::Array(old)), Some(Value::Array(new))) => {
+            old.len() == new.len()
+                && old
+                    .iter()
+                    .zip(new)
+                    .all(|(old, new)| stored_values_equal(Some(old), Some(new)))
+        }
+        (Some(Value::Object(old)), Some(Value::Object(new))) => old
+            .keys()
+            .chain(new.keys())
+            .all(|key| stored_values_equal(old.get(key), new.get(key))),
+        (Some(old), Some(new)) => old == new,
     }
 }
 
@@ -159,6 +200,18 @@ pub async fn save_item(
     base_version: Option<String>,
 ) -> Result<SavedItem, ListError> {
     let _guard = locks::one(list).await;
+    save_item_locked(state, actor, list, item, input, base_version, None).await
+}
+
+async fn save_item_locked(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Option<Uuid>,
+    input: ItemInput,
+    base_version: Option<String>,
+    restore_source: Option<&ItemRecord>,
+) -> Result<SavedItem, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     let needs = if item.is_some() {
         Perms::EDIT
@@ -166,7 +219,7 @@ pub async fn save_item(
         Perms::ADD
     };
     tree::require(&access, needs)?;
-    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let (list_row, resolved) = schema::guard_list(state, list).await?;
     if list_row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
     }
@@ -179,7 +232,10 @@ pub async fn save_item(
     if item.is_some() && previous.is_none() {
         return Err(AccessError::NotFound.into());
     }
-    let resolved = schema::resolved(state, list_row.content_type).await?;
+    let validation_previous = previous.as_ref().and_then(|current| {
+        restore_source.map(|source| restore_validation_previous(current, source, &resolved))
+    });
+    let previous_for_check = validation_previous.as_ref().or(previous.as_ref());
     let people = state
         .db()
         .users()
@@ -188,15 +244,27 @@ pub async fn save_item(
         .filter(|user| !user.disabled)
         .map(|user| (user.id.0, user.name))
         .collect::<HashMap<_, _>>();
-    let targets = lookup_targets(state, actor, &resolved, &input, previous.as_ref()).await?;
-    let checked = check_item(&resolved, &input, previous.as_ref(), &people, &targets)?;
+    let targets = lookup_targets(state, actor, &resolved, &input, previous_for_check).await?;
+    let mut checked = check_item(&resolved, &input, previous_for_check, &people, &targets)?;
+    checked.changed = previous.as_ref().is_none_or(|before| {
+        before.values != checked.item.values || before.groups != checked.item.groups
+    });
     if item.is_some() && !checked.changed {
         return Ok(SavedItem {
             item: previous.ok_or(AccessError::NotFound)?,
             version: current_version.ok_or(AccessError::NotFound)?,
         });
     }
-    let map = state.db().list_map(list).await?;
+    let map = state.lists_cache().map(state.db(), list).await?;
+    refuse_taken_entry_ids(
+        state,
+        &map,
+        id,
+        &resolved.root,
+        &checked.item,
+        previous.as_ref(),
+    )
+    .await?;
     let author = tree::author_of(actor);
     let at = tree::now_text();
     let (record, rows) = checked.finish(&resolved, &map, id, list, &author, &at, item.is_none())?;
@@ -286,11 +354,15 @@ pub async fn save_item(
                 reason: "That value is already used.".into(),
             })
         }
-        Err(WriteRefused::Invalid { column, constraint }) => {
+        Err(WriteRefused::Invalid {
+            column,
+            physical,
+            constraint,
+        }) => {
             take_back(state, list, &author, &revision, previous, id).await;
             crate::blobs::release(state.db(), reservation).await;
             Err(ListError::InvalidValue {
-                column: refused_column(&map, column, constraint.as_deref()),
+                column: refused_column(&map, column, physical.as_deref(), constraint.as_deref()),
                 reason: "The database refused that value.".into(),
             })
         }
@@ -302,12 +374,7 @@ pub async fn save_item(
         Err(WriteRefused::MissingTable) => {
             take_back(state, list, &author, &revision, previous, id).await;
             crate::blobs::release(state.db(), reservation).await;
-            if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
-                eprintln!(
-                    "sharecraft-server: list {list} could not be marked unavailable: {mark_error}"
-                );
-            }
-            Err(ListError::Unavailable)
+            Err(missing_table_error(state, list).await)
         }
         Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
             crate::blobs::commit(state.db(), reservation).await;
@@ -323,6 +390,71 @@ pub async fn save_item(
     }
 }
 
+/// Changes item-level values while preserving every other value and group.
+///
+/// # Errors
+/// Returns access, validation, conflict, quota, Git, or mirror errors described by [`ListError`].
+pub async fn patch_item(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    item: Uuid,
+    values: serde_json::Map<String, Value>,
+    base_version: String,
+) -> Result<SavedItem, ListError> {
+    let _guard = locks::one(list).await;
+    let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
+    tree::require(&access, Perms::EDIT)?;
+    let (_, resolved) = schema::guard_list(state, list).await?;
+    let current_version = state
+        .db()
+        .item_version(list, item)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    if current_version != base_version {
+        return changed(state, list, item).await;
+    }
+    let mut current = read_git_item_at(state, list, item, &current_version)
+        .await?
+        .filter(live_item)
+        .ok_or(AccessError::NotFound)?;
+    for (key, value) in values {
+        let column = Uuid::parse_str(&key).unwrap_or_default();
+        let Some((field, group)) = resolved.field(column) else {
+            return Err(ListError::InvalidValue {
+                column,
+                reason: "That column is not in this content type.".into(),
+            });
+        };
+        if group.id != resolved.root.id {
+            return Err(ListError::InvalidValue {
+                column,
+                reason: "Group fields cannot be changed here.".into(),
+            });
+        }
+        if field.uses.read_only {
+            return Err(ListError::InvalidValue {
+                column,
+                reason: "This column is read-only.".into(),
+            });
+        }
+        current.values.insert(field.column.id.to_string(), value);
+    }
+    save_item_locked(
+        state,
+        actor,
+        list,
+        Some(item),
+        ItemInput {
+            values: current.values,
+            groups: current.groups,
+        },
+        Some(base_version),
+        None,
+    )
+    .await
+}
+
 /// Reads one visible item from Git and its mirrored version.
 pub async fn item(
     state: &AppState,
@@ -332,6 +464,7 @@ pub async fn item(
 ) -> Result<(ItemRecord, String), ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
+    schema::guard_list(state, list).await?;
     let version = state
         .db()
         .item_version(list, item)
@@ -360,6 +493,7 @@ pub async fn history(
 ) -> Result<HistoryPage, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
+    schema::guard_list(state, list).await?;
     read_git_item(state, list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
@@ -422,6 +556,7 @@ pub async fn version(
 ) -> Result<ItemRecord, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
+    schema::guard_list(state, list).await?;
     read_git_item(state, list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
@@ -442,9 +577,10 @@ pub async fn restore(
     item: Uuid,
     from: RevisionId,
     current_version: String,
-) -> Result<SavedItem, ListError> {
+) -> Result<RestoredItem, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::EDIT)?;
+    schema::guard_list(state, list).await?;
     let current = read_current_item(state, list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
@@ -452,7 +588,23 @@ pub async fn restore(
         .await?
         .ok_or(AccessError::NotFound)?;
     let input = restore_input(&old, &current);
-    save_item(state, actor, list, Some(item), input, Some(current_version)).await
+    let saved = {
+        let _guard = locks::one(list).await;
+        save_item_locked(
+            state,
+            actor,
+            list,
+            Some(item),
+            input,
+            Some(current_version.clone()),
+            Some(&old),
+        )
+        .await?
+    };
+    Ok(RestoredItem {
+        unchanged: saved.version == current_version,
+        saved,
+    })
 }
 
 /// Deletes one live item from `base_version` into stage 1 of its list's bin.
@@ -513,6 +665,8 @@ pub async fn bin(
     actor: &User,
     list: Uuid,
     stage: u8,
+    before: Option<String>,
+    limit: usize,
 ) -> Result<BinPage, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
@@ -521,40 +675,139 @@ pub async fn bin(
     } else if stage != 1 {
         return Err(AccessError::WrongPlace.into());
     }
-    let list_row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let (list_row, resolved) = schema::guard_list(state, list).await?;
     if list_row.unavailable {
         return Err(ListError::Unavailable);
     }
-    let resolved = schema::resolved(state, list_row.content_type).await?;
     let title = title_column(&resolved);
-    let rows = state.db().list_bin(list, i16::from(stage)).await?;
+    let before = resolve_bin_cursor(state, list, stage, before.as_deref()).await?;
+    let wanted = i64::try_from(limit.saturating_add(1)).map_err(git_error)?;
+    let mut rows = state
+        .db()
+        .list_bin_page(list, i16::from(stage), before, wanted)
+        .await?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = if more {
+        rows.last().map(encode_bin_cursor)
+    } else {
+        None
+    };
     let mut entries = Vec::with_capacity(rows.len());
-    for row in rows {
-        let record = read_git_item_at(state, list, row.item, &row.version).await?;
-        if state
-            .db()
-            .any_item_version(list, row.item)
-            .await?
-            .as_deref()
-            != Some(row.version.as_str())
-        {
-            continue;
+    for rows in rows.chunks(100) {
+        for (row, record) in read_bin_batch(state, list, rows.to_vec()).await? {
+            let deleted_at = row.deleted_at.format(&Rfc3339).map_err(git_error)?;
+            let stage = u8::try_from(row.stage).map_err(git_error)?;
+            let entry = match record {
+                Ok(Some(record)) if record.deleted.is_some() && record.purged.is_none() => {
+                    let deleted = record.deleted.as_ref().ok_or(ListError::Unavailable)?;
+                    BinEntry {
+                        item: row.item,
+                        title: item_title(&record, title.as_deref()),
+                        deleted_at,
+                        deleted_by: deleted.by.clone(),
+                        stage,
+                        damaged: false,
+                    }
+                }
+                Ok(_) => damaged_bin_entry(row.item, deleted_at, stage),
+                Err(error) => {
+                    eprintln!(
+                        "sharecraft-server: list {list} bin item {} could not be read: {error}",
+                        row.item
+                    );
+                    damaged_bin_entry(row.item, deleted_at, stage)
+                }
+            };
+            entries.push(entry);
         }
-        let record = record
-            .filter(|record| record.deleted.is_some() && record.purged.is_none())
-            .ok_or(ListError::Unavailable)?;
-        let deleted = record.deleted.as_ref().ok_or(ListError::Unavailable)?;
-        let deleted_at = row.deleted_at.format(&Rfc3339).map_err(git_error)?;
-        let title = item_title(&record, title.as_deref());
-        entries.push(BinEntry {
-            item: row.item,
-            title,
-            deleted_at,
-            deleted_by: deleted.by.clone(),
-            stage: u8::try_from(row.stage).map_err(git_error)?,
-        });
     }
-    Ok(BinPage { entries })
+    Ok(BinPage {
+        entries,
+        more,
+        next,
+    })
+}
+
+async fn resolve_bin_cursor(
+    state: &AppState,
+    list: Uuid,
+    stage: u8,
+    before: Option<&str>,
+) -> Result<Option<(OffsetDateTime, Uuid)>, ListError> {
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    if let Some(cursor) = decode_bin_cursor(before) {
+        return Ok(Some(cursor));
+    }
+    let item = Uuid::parse_str(before).map_err(|_| ListError::InvalidRequest)?;
+    let row = state
+        .db()
+        .list_bin_item(list, item)
+        .await?
+        .filter(|row| row.stage == i16::from(stage))
+        .ok_or(ListError::InvalidRequest)?;
+    Ok(Some((row.deleted_at, row.item)))
+}
+
+fn encode_bin_cursor(row: &records::ListBinRow) -> String {
+    format!(
+        "1.{}.{}",
+        row.deleted_at.unix_timestamp_nanos(),
+        row.item.simple()
+    )
+}
+
+fn decode_bin_cursor(cursor: &str) -> Option<(OffsetDateTime, Uuid)> {
+    let cursor = cursor.strip_prefix("1.")?;
+    let (timestamp, item) = cursor.split_once('.')?;
+    let timestamp = timestamp.parse().ok()?;
+    let deleted_at = OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok()?;
+    let item = Uuid::parse_str(item).ok()?;
+    Some((deleted_at, item))
+}
+
+async fn read_bin_batch(
+    state: &AppState,
+    list: Uuid,
+    rows: Vec<records::ListBinRow>,
+) -> Result<
+    Vec<(
+        records::ListBinRow,
+        Result<Option<ItemRecord>, CheckpointError>,
+    )>,
+    ListError,
+> {
+    let store = Arc::clone(state.checkpointer());
+    tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .map(|row| {
+                let record = row
+                    .version
+                    .parse::<RevisionId>()
+                    .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))
+                    .and_then(|version| store.read_item_at(list, row.item, &version));
+                (row, record)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)).into())
+}
+
+fn damaged_bin_entry(item: Uuid, deleted_at: String, stage: u8) -> BinEntry {
+    BinEntry {
+        item,
+        title: String::new(),
+        deleted_at,
+        deleted_by: Author {
+            id: String::new(),
+            name: String::new(),
+        },
+        stage,
+        damaged: true,
+    }
 }
 
 /// Restores one deleted item from either bin stage.
@@ -716,7 +969,7 @@ async fn require_bin_access(
 ) -> Result<(), ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, needs)?;
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let (row, _) = schema::guard_list(state, list).await?;
     if row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
     }
@@ -868,17 +1121,21 @@ async fn commit_bin(
         }
         Err(WriteRefused::Unique(constraint)) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
-            let map = state.db().list_map(list).await?;
+            let map = state.lists_cache().map(state.db(), list).await?;
             Err(ListError::InvalidValue {
                 column: unique_column(&map, constraint.as_deref()),
                 reason: "That value is already used.".into(),
             })
         }
-        Err(WriteRefused::Invalid { column, constraint }) => {
+        Err(WriteRefused::Invalid {
+            column,
+            physical,
+            constraint,
+        }) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
-            let map = state.db().list_map(list).await?;
+            let map = state.lists_cache().map(state.db(), list).await?;
             Err(ListError::InvalidValue {
-                column: refused_column(&map, column, constraint.as_deref()),
+                column: refused_column(&map, column, physical.as_deref(), constraint.as_deref()),
                 reason: "The database refused that value.".into(),
             })
         }
@@ -888,12 +1145,7 @@ async fn commit_bin(
         }
         Err(WriteRefused::MissingTable) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
-            if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
-                eprintln!(
-                    "sharecraft-server: list {list} could not be marked unavailable: {mark_error}"
-                );
-            }
-            Err(ListError::Unavailable)
+            Err(missing_table_error(state, list).await)
         }
         Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
             if let Err(mark_error) = state.db().mark_list_unavailable(list).await {
@@ -904,6 +1156,27 @@ async fn commit_bin(
             repair_after_allowed_failure(state, list);
             eprintln!("sharecraft-server: list {list} bin mirror failed after Git commit: {error}");
             Err(ListError::Unavailable)
+        }
+    }
+}
+
+async fn missing_table_error(state: &AppState, list: Uuid) -> ListError {
+    match state.db().list_repair_state(list).await {
+        Ok(Some(repair)) if !repair.tables_present => {
+            if let Err(error) = state.db().mark_list_unavailable(list).await {
+                eprintln!(
+                    "sharecraft-server: list {list} could not be marked unavailable: {error}"
+                );
+            }
+            ListError::Unavailable
+        }
+        Ok(_) => ListError::StructurePending,
+        Err(error) => {
+            eprintln!(
+                "sharecraft-server: list {list} table presence could not be checked after 42P01: \
+                 {error}"
+            );
+            ListError::StructurePending
         }
     }
 }
@@ -967,6 +1240,93 @@ fn restore_input(old: &ItemRecord, current: &ItemRecord) -> ItemInput {
     let mut groups = old.groups.clone();
     merge_missing_group_fields(&mut groups, &current.groups);
     ItemInput { values, groups }
+}
+
+fn restore_validation_previous(
+    current: &ItemRecord,
+    source: &ItemRecord,
+    resolved: &ResolvedType,
+) -> ItemRecord {
+    let mut previous = current.clone();
+    merge_restore_validation_groups(&resolved.root.groups, &mut previous.groups, &source.groups);
+    previous
+}
+
+fn merge_restore_validation_groups(
+    definitions: &[ResolvedGroup],
+    target: &mut serde_json::Map<String, Value>,
+    source: &serde_json::Map<String, Value>,
+) {
+    for definition in definitions {
+        let key = definition.id.to_string();
+        let Some(source_entries) = source.get(&key).and_then(Value::as_array) else {
+            continue;
+        };
+        let target_entries = target
+            .entry(key)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Some(target_entries) = target_entries.as_array_mut() else {
+            continue;
+        };
+        for source_entry in source_entries {
+            let source_id = source_entry.get("id");
+            if let Some(target_entry) = target_entries
+                .iter_mut()
+                .find(|entry| entry.get("id") == source_id)
+            {
+                merge_restore_validation_entry(definition, target_entry, source_entry);
+            } else {
+                target_entries.push(restore_validation_entry(definition, source_entry));
+            }
+        }
+    }
+}
+
+fn merge_restore_validation_entry(definition: &ResolvedGroup, target: &mut Value, source: &Value) {
+    let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) else {
+        return;
+    };
+    let target_groups = target
+        .entry("groups")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(target_groups) = target_groups.as_object_mut() else {
+        return;
+    };
+    let source_groups = source
+        .get("groups")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    merge_restore_validation_groups(&definition.groups, target_groups, &source_groups);
+}
+
+fn restore_validation_entry(definition: &ResolvedGroup, source: &Value) -> Value {
+    let source = source.as_object();
+    let source_values = source
+        .and_then(|entry| entry.get("values"))
+        .and_then(Value::as_object);
+    let mut values = serde_json::Map::new();
+    for field in &definition.fields {
+        if !field.uses.read_only {
+            continue;
+        }
+        let key = field.column.id.to_string();
+        if let Some(value) = source_values.and_then(|source| source.get(&key)) {
+            values.insert(key, value.clone());
+        }
+    }
+    let source_groups = source
+        .and_then(|entry| entry.get("groups"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut groups = serde_json::Map::new();
+    merge_restore_validation_groups(&definition.groups, &mut groups, &source_groups);
+    json!({
+        "id": source.and_then(|entry| entry.get("id")).cloned().unwrap_or(Value::Null),
+        "values": values,
+        "groups": groups,
+    })
 }
 
 fn copy_missing(
@@ -1035,8 +1395,7 @@ pub async fn readable_lists(
     actor: &User,
     list: Uuid,
 ) -> Result<Vec<Uuid>, ListError> {
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    let resolved = schema::resolved(state, row.content_type).await?;
+    let (_, resolved) = schema::guard_list(state, list).await?;
     let mut candidates = HashSet::new();
     lookup_lists(&resolved.root, &mut candidates);
     let mut readable = Vec::new();
@@ -1062,11 +1421,11 @@ pub async fn page(
 ) -> Result<ItemPage, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::VIEW)?;
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let (row, _) = schema::guard_list(state, list).await?;
     if row.unavailable {
         return Err(ListError::Unavailable);
     }
-    let map = state.db().list_map(list).await?;
+    let map = state.lists_cache().map(state.db(), list).await?;
     let items = state
         .db()
         .item_page(list, &map, i64::from(offset), i64::from(limit))
@@ -1076,10 +1435,20 @@ pub async fn page(
 }
 
 async fn changed<T>(state: &AppState, list: Uuid, item: Uuid) -> Result<T, ListError> {
-    let current = read_current_item(state, list, item)
+    let version = state
+        .db()
+        .item_version(list, item)
         .await?
         .ok_or(AccessError::NotFound)?;
-    Err(ListError::ItemChanged(Box::new(current)))
+    let current = read_git_item_at(state, list, item, &version)
+        .await?
+        .filter(live_item)
+        .ok_or(AccessError::NotFound)?;
+    let current = upgrade_for_display(state, list, current).await?;
+    Err(ListError::ItemChanged {
+        item: Box::new(current),
+        version,
+    })
 }
 
 async fn read_current_item(
@@ -1101,8 +1470,7 @@ async fn upgrade_for_display(
     list: Uuid,
     mut record: ItemRecord,
 ) -> Result<ItemRecord, ListError> {
-    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
-    let resolved = schema::resolved(state, row.content_type).await?;
+    let (_, resolved) = schema::guard_list(state, list).await?;
     record.content_type = TypeRef {
         id: resolved.id,
         version: resolved.version,
@@ -1258,12 +1626,121 @@ fn item_bytes(item: &ItemRecord) -> Result<usize, ListError> {
     Ok(bytes.len())
 }
 
+async fn refuse_taken_entry_ids(
+    state: &AppState,
+    map: &records::ListMap,
+    item: Uuid,
+    root: &ResolvedGroup,
+    checked: &ItemRecord,
+    previous: Option<&ItemRecord>,
+) -> Result<(), ListError> {
+    let mut incoming = HashMap::<Uuid, HashSet<Uuid>>::new();
+    collect_entry_ids(&root.groups, &checked.groups, &mut incoming);
+    let mut previous_ids = HashMap::<Uuid, HashSet<Uuid>>::new();
+    if let Some(previous) = previous {
+        collect_entry_ids(&root.groups, &previous.groups, &mut previous_ids);
+    }
+    let incoming = entry_ids_not_in_previous(incoming, &previous_ids);
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    for (group, ids) in incoming {
+        // A repeating group whose table is not built yet holds no other item's entries;
+        // `finish` or the mirror write then answers `structure_pending`.
+        if !group_has_table(map, group) {
+            continue;
+        }
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        if state
+            .db()
+            .group_entry_ids_taken(map, group, item, &ids)
+            .await?
+        {
+            return Err(ListError::InvalidValue {
+                column: group,
+                reason: "entry_id_taken".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn entry_ids_not_in_previous(
+    mut incoming: HashMap<Uuid, HashSet<Uuid>>,
+    previous: &HashMap<Uuid, HashSet<Uuid>>,
+) -> HashMap<Uuid, HashSet<Uuid>> {
+    incoming.retain(|group, ids| {
+        if let Some(previous) = previous.get(group) {
+            ids.retain(|id| !previous.contains(id));
+        }
+        !ids.is_empty()
+    });
+    incoming
+}
+
+fn group_has_table(map: &records::ListMap, group: Uuid) -> bool {
+    map.groups
+        .get(&group)
+        .is_some_and(|mapping| mapping.repeating && mapping.group_no.is_some())
+}
+
+/// Collects the entry ids of repeating groups, which have their own mirror tables.
+/// A single group's entry lives in its parent's row, so its id is never checked, but the
+/// repeating groups nested inside it are.
+fn collect_entry_ids(
+    definitions: &[ResolvedGroup],
+    groups: &serde_json::Map<String, Value>,
+    found: &mut HashMap<Uuid, HashSet<Uuid>>,
+) {
+    for definition in definitions {
+        let Some(entries) = groups
+            .get(&definition.id.to_string())
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for entry in entries {
+            if definition.repeating
+                && let Some(id) = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok())
+            {
+                found.entry(definition.id).or_default().insert(id);
+            }
+            if let Some(nested) = entry.get("groups").and_then(Value::as_object) {
+                collect_entry_ids(&definition.groups, nested, found);
+            }
+        }
+    }
+}
+
 fn unique_column(map: &records::ListMap, constraint: Option<&str>) -> Uuid {
     constraint_column(map, constraint)
 }
 
-fn refused_column(map: &records::ListMap, column: Option<Uuid>, constraint: Option<&str>) -> Uuid {
-    column.unwrap_or_else(|| constraint_column(map, constraint))
+fn refused_column(
+    map: &records::ListMap,
+    column: Option<Uuid>,
+    physical: Option<&str>,
+    constraint: Option<&str>,
+) -> Uuid {
+    column.unwrap_or_else(|| {
+        physical_column(map, physical).unwrap_or_else(|| constraint_column(map, constraint))
+    })
+}
+
+fn physical_column(map: &records::ListMap, physical: Option<&str>) -> Option<Uuid> {
+    let number = physical?
+        .strip_suffix("_shown")
+        .unwrap_or(physical?)
+        .strip_prefix("c_")?
+        .parse::<i32>()
+        .ok()?;
+    map.columns
+        .values()
+        .find(|column| column.column_no == number)
+        .map(|column| column.column)
 }
 
 fn constraint_column(map: &records::ListMap, constraint: Option<&str>) -> Uuid {
@@ -1319,7 +1796,7 @@ async fn lookup_targets(
             column,
             reason: "Choose an item from a readable list.".into(),
         })?;
-        let map = state.db().list_map(target_list).await?;
+        let map = state.lists_cache().map(state.db(), target_list).await?;
         let text = state
             .db()
             .lookup_shown(target_list, &map, shown, target_item)
@@ -1440,7 +1917,7 @@ fn repair_after_allowed_failure(state: &AppState, list: Uuid) {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use records::{ColumnMap, GroupMap, ListMap};
     use revisions::{
@@ -1450,10 +1927,28 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        accepted_versions, changed_fields, changed_from, collect_lookups, purge_selection_matches,
-        purge_stage_allowed, read_accepted_item_at, refused_column, restore_input,
+        accepted_versions, changed_fields, changed_from, collect_entry_ids, collect_lookups,
+        decode_bin_cursor, encode_bin_cursor, entry_ids_not_in_previous, group_has_table,
+        purge_selection_matches, purge_stage_allowed, read_accepted_item_at, refused_column,
+        restore_input,
     };
     use crate::lists::{ResolvedField, ResolvedGroup};
+
+    #[test]
+    fn bin_cursor_round_trips_its_keyset() {
+        let row = records::ListBinRow {
+            item: Uuid::new_v4(),
+            version: "version".into(),
+            deleted_at: time::OffsetDateTime::from_unix_timestamp_nanos(1_234_567_890_123)
+                .expect("timestamp"),
+            stage: 1,
+        };
+
+        assert_eq!(
+            decode_bin_cursor(&encode_bin_cursor(&row)),
+            Some((row.deleted_at, row.item))
+        );
+    }
 
     #[test]
     fn timed_purge_requires_the_selected_version_and_deletion() {
@@ -1489,7 +1984,126 @@ mod tests {
     }
 
     #[test]
-    fn database_constraint_names_the_mapped_column() {
+    fn only_new_entry_ids_need_a_mirror_check() {
+        let lines = Uuid::new_v4();
+        let serials = Uuid::new_v4();
+        let kept = Uuid::new_v4();
+        let added = Uuid::new_v4();
+        let previous = HashMap::from([(lines, HashSet::from([kept]))]);
+        let incoming = HashMap::from([
+            (lines, HashSet::from([kept, added])),
+            (serials, HashSet::from([kept])),
+        ]);
+
+        assert_eq!(
+            entry_ids_not_in_previous(incoming, &previous),
+            HashMap::from([
+                (lines, HashSet::from([added])),
+                (serials, HashSet::from([kept])),
+            ])
+        );
+    }
+
+    fn group(repeating: bool, groups: Vec<ResolvedGroup>) -> ResolvedGroup {
+        ResolvedGroup {
+            id: Uuid::new_v4(),
+            name: "Group".into(),
+            repeating,
+            fields: Vec::new(),
+            groups,
+        }
+    }
+
+    #[test]
+    fn only_repeating_groups_give_entry_ids_to_check() {
+        let inner_single = group(false, Vec::new());
+        let inner_repeating = group(true, Vec::new());
+        let lines = group(true, vec![inner_single.clone(), inner_repeating.clone()]);
+        let details_repeating = group(true, Vec::new());
+        let details = group(false, vec![details_repeating.clone()]);
+        let [
+            line,
+            inner_single_entry,
+            inner_line,
+            details_entry,
+            detail_line,
+        ] = std::array::from_fn(|_| Uuid::new_v4());
+        let groups = json!({
+            lines.id.to_string(): [{
+                "id": line.to_string(),
+                "values": {},
+                "groups": {
+                    inner_single.id.to_string(): [
+                        {"id": inner_single_entry.to_string(), "values": {}, "groups": {}}
+                    ],
+                    inner_repeating.id.to_string(): [
+                        {"id": inner_line.to_string(), "values": {}, "groups": {}}
+                    ]
+                }
+            }],
+            details.id.to_string(): [{
+                "id": details_entry.to_string(),
+                "values": {},
+                "groups": {
+                    details_repeating.id.to_string(): [
+                        {"id": detail_line.to_string(), "values": {}, "groups": {}}
+                    ]
+                }
+            }]
+        });
+        let mut found = HashMap::new();
+
+        collect_entry_ids(
+            &[lines.clone(), details],
+            groups.as_object().expect("groups"),
+            &mut found,
+        );
+
+        assert_eq!(
+            found,
+            HashMap::from([
+                (lines.id, HashSet::from([line])),
+                (inner_repeating.id, HashSet::from([inner_line])),
+                (details_repeating.id, HashSet::from([detail_line])),
+            ])
+        );
+    }
+
+    #[test]
+    fn only_groups_with_a_table_are_checked_in_the_mirror() {
+        let list = Uuid::new_v4();
+        let [built, unbuilt, single, unmapped] = std::array::from_fn(|_| Uuid::new_v4());
+        let mapping = |group, repeating, group_no| GroupMap {
+            group,
+            parent_group: None,
+            repeating,
+            group_no,
+            item_indexed: true,
+            parent_indexed: false,
+        };
+        let map = ListMap {
+            list,
+            table_no: 7,
+            next_column: 2,
+            next_group: 3,
+            structure_pending: false,
+            item_exists: true,
+            columns: HashMap::new(),
+            groups: HashMap::from([
+                (built, mapping(built, true, Some(2))),
+                (unbuilt, mapping(unbuilt, true, None)),
+                (single, mapping(single, false, None)),
+            ]),
+        };
+
+        assert!(group_has_table(&map, built));
+        assert!(!group_has_table(&map, unbuilt));
+        assert!(!group_has_table(&map, single));
+        assert!(!group_has_table(&map, unmapped));
+    }
+
+    #[test]
+    fn every_refusal_names_its_column() {
         let list = Uuid::new_v4();
         let item_column = Uuid::new_v4();
         let group = Uuid::new_v4();
@@ -1539,18 +2153,28 @@ mod tests {
         };
 
         assert_eq!(
-            refused_column(&map, None, Some("lt_7_c_2_check")),
+            refused_column(&map, None, None, Some("lt_7_c_2_check")),
             item_column
         );
         assert_eq!(
-            refused_column(&map, None, Some("lt_7_g_2_c_3_check")),
+            refused_column(&map, None, None, Some("lt_7_g_2_c_3_check")),
             group_column
         );
         assert_eq!(
-            refused_column(&map, Some(item_column), Some("lt_7_g_2_c_3_check")),
+            refused_column(
+                &map,
+                Some(item_column),
+                Some("c_3"),
+                Some("lt_7_g_2_c_3_check")
+            ),
             item_column
         );
-        assert_eq!(refused_column(&map, None, Some("lt_7_pkey")), Uuid::nil());
+        assert_eq!(refused_column(&map, None, Some("c_2"), None), item_column);
+        assert_eq!(refused_column(&map, None, Some("c_3"), None), group_column);
+        assert_eq!(
+            refused_column(&map, None, None, Some("lt_7_pkey")),
+            Uuid::nil()
+        );
     }
 
     #[test]

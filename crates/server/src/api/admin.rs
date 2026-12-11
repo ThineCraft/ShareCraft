@@ -336,8 +336,8 @@ fn kind_prefixes(text: Option<&str>) -> Option<Vec<String>> {
     (prefixes.len() <= MAX_KIND_PREFIXES && prefixes.iter().all(fits)).then_some(prefixes)
 }
 
-/// `{id, name}` of an account named in an event.
-fn party(party: Option<(UserId, String)>) -> Value {
+/// `{id, name}` of an account named in an API answer.
+pub(crate) fn party(party: Option<(UserId, String)>) -> Value {
     party.map_or(
         Value::Null,
         |(id, name)| json!({ "id": id.0.to_string(), "name": name }),

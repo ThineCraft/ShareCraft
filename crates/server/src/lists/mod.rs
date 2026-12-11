@@ -1,14 +1,19 @@
 //! Lists and their content types.
 
+pub mod cache;
 pub mod items;
 pub mod reconcile;
 pub mod schema;
+pub mod search;
 pub mod structure;
 pub mod tables;
+pub mod usage;
 pub mod values;
+pub mod views;
+pub mod worker;
 
 use records::{AccessError, DbError};
-use revisions::{CheckpointError, ItemRecord};
+use revisions::{CheckpointError, ItemRecord, ViewRecord};
 use uuid::Uuid;
 
 pub(crate) mod locks {
@@ -34,7 +39,9 @@ pub(crate) mod locks {
 }
 
 #[allow(unused_imports)]
-pub use structure::{ResolvedField, ResolvedGroup, ResolvedType, StructureError, resolve};
+pub use structure::{
+    ResolvedField, ResolvedGroup, ResolvedType, StructureError, resolve, resolve_for_serving,
+};
 
 /// Why a list, column, content-type, or item operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +52,14 @@ pub enum ListError {
     /// A content type does not resolve to a valid structure.
     #[error("structure: {0}")]
     Structure(#[from] StructureError),
+    /// A submitted column or group definition is invalid.
+    #[error("invalid structure for field {field}: {reason}")]
+    InvalidStructure {
+        /// The column or group whose definition is invalid.
+        field: Uuid,
+        /// Why the definition is invalid.
+        reason: String,
+    },
     /// An item value is not allowed by its column.
     #[error("invalid value for column {column}: {reason}")]
     InvalidValue {
@@ -53,12 +68,23 @@ pub enum ListError {
         /// Why the value is invalid.
         reason: String,
     },
-    /// The item changed after the caller read it.
+    /// The item changed after the caller read it; carries the accepted item and version.
     #[error("the item changed")]
-    ItemChanged(Box<ItemRecord>),
+    ItemChanged {
+        /// The current accepted item.
+        item: Box<ItemRecord>,
+        /// The current accepted version.
+        version: String,
+    },
     /// The content type changed after the caller read it.
     #[error("the content type changed")]
     TypeChanged,
+    /// The requested list's type chain contains a definition that failed reconciliation.
+    #[error("the list's content type is broken")]
+    TypeBroken,
+    /// A list-route cursor or other transport-level setting is invalid.
+    #[error("the list request is invalid")]
+    InvalidRequest,
     /// The list's generated tables changed while this item was being saved; retry later.
     #[error("the list structure is pending")]
     StructurePending,
@@ -71,6 +97,31 @@ pub enum ListError {
     /// This column-kind change is deferred to the conversion plan.
     #[error("changing this column kind is not available yet")]
     KindChange,
+    /// A view's shape, column, condition, sort key, or paging is invalid.
+    #[error("invalid view")]
+    InvalidView {
+        /// The column responsible, when one is known.
+        column: Option<Uuid>,
+    },
+    /// The requested time zone is not in the bundled time-zone database.
+    #[error("invalid time zone")]
+    InvalidTimeZone,
+    /// Shared view settings changed after the caller read them.
+    #[error("the shared views changed")]
+    ViewsChanged {
+        /// Current shared views.
+        shared: Vec<ViewRecord>,
+        /// Current default shared view.
+        default_view: Option<Uuid>,
+        /// Current optimistic version.
+        views_version: u32,
+    },
+    /// A personal view changed after the caller read it.
+    #[error("the personal view changed")]
+    ViewChanged(i32),
+    /// Another personal view has the same name.
+    #[error("a personal view already has that name")]
+    ViewNameTaken,
     /// Git could not read or store the authoritative record.
     #[error("Git: {0}")]
     Git(#[from] CheckpointError),

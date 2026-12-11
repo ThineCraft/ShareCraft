@@ -15,6 +15,7 @@
   <span class="spacer"></span>
  </nav>
  <nav id="crumbs" class="crumbs" aria-label="Breadcrumb"></nav>
+ <p id="structure-status" role="status" aria-live="polite" class="meta" hidden></p>
  <p id="status" role="status" aria-live="polite" class="meta"></p>
  <div class="list-head">
   <div>
@@ -27,6 +28,32 @@
   </div>
  </div>
  <p id="error" role="alert" class="msg"></p>
+
+ <section class="list-view-bar" aria-label="List view">
+  <div class="toolbar">
+   <span class="menu-wrap">
+    <button type="button" id="view-picker" class="plain">All items</button>
+    <ul id="view-menu" class="menu"></ul>
+   </span>
+   <span id="view-changed" class="mark" hidden>Changed</span>
+   <button type="button" id="columns-button" class="plain">Columns</button>
+   <span class="menu-wrap">
+    <button type="button" id="save-view" class="plain">Save view</button>
+    <ul id="save-view-menu" class="menu"></ul>
+   </span>
+   <button type="button" id="reset-view" class="plain" hidden>Reset to shared view</button>
+   <span class="list-mode" role="group" aria-label="View mode">
+    <button type="button" id="table-mode" class="plain" aria-pressed="true">Table</button>
+    <button type="button" id="kanban-mode" class="plain" aria-pressed="false">Kanban</button>
+   </span>
+   <label id="kanban-field-label" class="field list-kanban-picker" hidden>
+    <span>Lane field</span>
+    <select id="kanban-field"></select>
+   </label>
+  </div>
+  <div id="view-filters" class="toolbar" aria-label="Active filters"></div>
+  <p id="view-dropped" class="note" role="status" hidden></p>
+ </section>
 
  <div class="list-workspace">
   <main id="table-panel" class="list-table-panel" aria-labelledby="items-heading">
@@ -43,6 +70,12 @@
     <span id="page-status" class="meta" aria-live="polite"></span>
     <button type="button" id="next-page" class="plain">Next</button>
    </nav>
+  </main>
+
+  <main id="kanban-panel" class="list-kanban-panel" aria-labelledby="kanban-heading" hidden>
+   <h2 id="kanban-heading" class="visually-hidden">Kanban board</h2>
+   <div id="kanban-board" class="list-kanban-board"></div>
+   <p id="kanban-empty" class="meta" hidden>No single-choice field is available for Kanban lanes.</p>
   </main>
 
   <aside id="item-panel" class="list-side-panel" aria-labelledby="item-panel-title" hidden>
@@ -87,6 +120,7 @@
    <p id="bin-error" role="alert" class="msg"></p>
    <ul id="bin-list" class="list list-bin"></ul>
    <p id="bin-empty" class="meta" hidden>The recycle bin is empty.</p>
+   <button type="button" id="more-bin" class="plain" hidden>Show more</button>
   </aside>
  </div>
 </div>

@@ -430,9 +430,8 @@ impl TypeRecord {
             Some(_) if !self.fields.is_empty() || !self.groups.is_empty() => {
                 return Some("a derived type has base fields or groups".into());
             }
-            Some(_) if self.changes.is_empty() => {
-                return Some("a derived type has no changes".into());
-            }
+            // A derived type with no changes is its parent under another name; saving can leave
+            // one, when a remove-then-add collapses to nothing or a stale change is dropped.
             _ => {}
         }
         let mut fields = self.fields.len();
@@ -1132,6 +1131,14 @@ mod tests {
                 other => panic!("expected InvalidSchemaChange({expected:?}), got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn derived_type_without_changes_is_valid() {
+        let mut derived = base_type(Uuid::new_v4(), Vec::new(), Vec::new());
+        derived.parent = Some(Uuid::new_v4());
+
+        assert_eq!(derived.validate(), Ok(()));
     }
 
     #[test]

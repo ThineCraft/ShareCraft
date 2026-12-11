@@ -1,7 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { formModel } from './list-form.js';
-import { conflictReloadOptions, hydrateResolved, visibleRootFields } from './list-page-model.js';
+import {
+  conflictReloadOptions,
+  createBinPager,
+  createStructureWatcher,
+  expandedNeedsFetch,
+  hydrateResolved,
+  shouldCloseItemOnEscape,
+  visibleRootFields,
+} from './list-page-model.js';
+
+test('an expanded row refetches when its cached groups are older than the row', () => {
+  assert.equal(expandedNeedsFetch(false, null, 'v1'), true);
+  assert.equal(expandedNeedsFetch(true, 'v1', 'v1'), false);
+  assert.equal(expandedNeedsFetch(true, 'v1', 'v2'), true);
+  // A row without a version (a pin fetched by itself) keeps the cache.
+  assert.equal(expandedNeedsFetch(true, 'v1', null), false);
+});
 
 const column = (id, name) => ({
   schema: 1,
@@ -68,4 +84,73 @@ test('legacy id-only fields still hydrate from the column map', () => {
 
 test('conflict reload does not ask to discard the same changes twice', () => {
   assert.deepEqual(conflictReloadOptions(), { discard: false });
+});
+
+test('Escape in a dialog does not close the item panel', () => {
+  const escape = (insideDialog = false) => ({
+    key: 'Escape',
+    defaultPrevented: false,
+    target: { closest: (selector) => insideDialog && selector === 'dialog' ? {} : null },
+  });
+
+  assert.equal(shouldCloseItemOnEscape(escape(true), { panelHidden: false, dialogOpen: true }), false);
+  assert.equal(shouldCloseItemOnEscape(escape(), { panelHidden: false, dialogOpen: true }), false);
+  assert.equal(shouldCloseItemOnEscape(escape(), { panelHidden: false, dialogOpen: false }), true);
+});
+
+test('structure watcher waits ten seconds and clears a finished notice', async () => {
+  const shown = [];
+  const timers = new Map();
+  let nextTimer = 0;
+  let pending = false;
+  const watcher = createStructureWatcher(
+    async () => ({ ok: true, pending }),
+    (value) => shown.push(value),
+    {
+      setTimer(run, delay) {
+        const id = ++nextTimer;
+        timers.set(id, { run, delay });
+        return id;
+      },
+      clearTimer(id) {
+        timers.delete(id);
+      },
+    },
+  );
+
+  watcher.apply(true);
+  const [scheduledId, scheduled] = [...timers.entries()][0];
+  assert.equal(scheduled.delay, 10_000);
+  assert.deepEqual(shown, [true]);
+
+  timers.delete(scheduledId);
+  await scheduled.run();
+  assert.deepEqual(shown, [true, false]);
+  assert.equal(timers.size, 0);
+});
+
+test('list bin show more sends next as before and appends entries', async () => {
+  const calls = [];
+  const replies = new Map([
+    ['1:first', { entries: [{ item: 'newest', stage: 1 }], more: true, next: 'cursor-1' }],
+    ['2:first', { entries: [{ item: 'old-stage', stage: 2 }], more: false, next: null }],
+    ['1:cursor-1', { entries: [{ item: 'older', stage: 1 }], more: false, next: null }],
+  ]);
+  const pager = createBinPager([1, 2], async (stage, before) => {
+    calls.push({ stage, before });
+    return { ok: true, data: replies.get(`${stage}:${before ?? 'first'}`) };
+  });
+
+  const first = await pager.reset();
+  const second = await pager.more();
+
+  assert.deepEqual(first.entries.map(({ item }) => item), ['newest', 'old-stage']);
+  assert.equal(first.more, true);
+  assert.deepEqual(second.entries.map(({ item }) => item), ['newest', 'older', 'old-stage']);
+  assert.equal(second.more, false);
+  assert.deepEqual(calls, [
+    { stage: 1, before: null },
+    { stage: 2, before: null },
+    { stage: 1, before: 'cursor-1' },
+  ]);
 });

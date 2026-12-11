@@ -21,8 +21,10 @@ mod groups;
 mod insights;
 mod libraries;
 mod links;
+mod list_query;
 mod list_schema;
 mod list_tables;
+mod list_views;
 mod live;
 mod navigation;
 pub mod policies;
@@ -86,11 +88,16 @@ pub use libraries::{
     is_extension, validate_library_fields, validate_library_settings,
 };
 pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
+pub use list_query::{
+    ItemQuery, QueryError, QueryResult, check_between, query_now, query_time_zone, relative_bounds,
+};
 pub use list_schema::{ColumnRow, ListRepairState, ListRow, TypeRow};
 pub use list_tables::{
     Applied, ColumnMap, DueListItem, GroupMap, GroupRow, ListBinAction, ListBinRow, ListItemRepair,
-    ListMap, RowSet, SqlValue, StructureStep, WriteRefused, group_table, item_table, pg_type,
+    ListMap, RowSet, SqlValue, StructureStep, WriteRefused, group_table, item_table,
+    needs_column_refill, pg_type,
 };
+pub use list_views::ViewWriteError;
 pub use live::{
     GoneReason, LIVE_CANCEL_BYTES, LIVE_KEEP_DAYS, LiveBehind, LiveCheckpointRow,
     LiveCheckpointWriter, LiveDisputeMark, LiveEntryRow, LiveLoaded, LiveLocal, LiveParticipantRow,

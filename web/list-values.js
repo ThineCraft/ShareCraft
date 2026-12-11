@@ -171,21 +171,50 @@ export function formatValue(column, value, locale, timeZone) {
   }
 }
 
+const decimalParts = (text) => {
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?$/.exec(text);
+  if (!match || (!match[2] && !match[3])) return null;
+  const whole = match[2].replace(/^0+/, '') || '0';
+  const fraction = (match[3] ?? '').replace(/0+$/, '');
+  const zero = whole === '0' && fraction === '';
+  return { negative: match[1] === '-' && !zero, whole, fraction };
+};
+
+const canonicalDecimal = (parts, decimals) => {
+  const fraction = Number.isInteger(decimals)
+    ? parts.fraction.padEnd(decimals, '0')
+    : parts.fraction;
+  const unsigned = fraction ? `${parts.whole}.${fraction}` : parts.whole;
+  return parts.negative ? `-${unsigned}` : unsigned;
+};
+
+const compareDecimals = (left, right) => {
+  if (left.negative !== right.negative) return left.negative ? -1 : 1;
+  const width = Math.max(left.fraction.length, right.fraction.length);
+  const magnitude = left.whole.length - right.whole.length
+    || left.whole.localeCompare(right.whole)
+    || left.fraction.padEnd(width, '0').localeCompare(right.fraction.padEnd(width, '0'));
+  return left.negative ? -magnitude : magnitude;
+};
+
 const numberValue = (text, kind) => {
   if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) return { ok: false, reason: 'Enter a number.' };
-  const fraction = text.split('.')[1] ?? '';
-  if (Number.isInteger(kind.decimals) && fraction.length > kind.decimals) {
+  const parts = decimalParts(text);
+  if (!parts) return { ok: false, reason: 'Enter a number.' };
+  if (Number.isInteger(kind.decimals) && parts.fraction.length > kind.decimals) {
     return { ok: false, reason: `Use at most ${kind.decimals} decimal places.` };
   }
-  const value = Number(text);
-  if (!Number.isFinite(value)) return { ok: false, reason: 'Enter a finite number.' };
-  if (kind.min !== null && kind.min !== undefined && value < Number(kind.min)) return { ok: false, reason: `Enter ${kind.min} or more.` };
-  if (kind.max !== null && kind.max !== undefined && value > Number(kind.max)) return { ok: false, reason: `Enter ${kind.max} or less.` };
-  if (kind.kind === 'currency') {
-    const integerDigits = text.replace(/^[+-]/, '').split('.')[0].replace(/^0+/, '').length || 1;
-    if (integerDigits > 15) return { ok: false, reason: 'Enter no more than 15 digits before the decimal point.' };
+  if (!Number.isInteger(kind.decimals) && parts.fraction.length > 10) {
+    return { ok: false, reason: 'Enter no more than 10 digits after the decimal point.' };
   }
-  return { ok: true, value: text };
+  const min = kind.min === null || kind.min === undefined ? null : decimalParts(String(kind.min));
+  const max = kind.max === null || kind.max === undefined ? null : decimalParts(String(kind.max));
+  if (min && compareDecimals(parts, min) < 0) return { ok: false, reason: `Enter ${kind.min} or more.` };
+  if (max && compareDecimals(parts, max) > 0) return { ok: false, reason: `Enter ${kind.max} or less.` };
+  if (kind.kind === 'currency') {
+    if (parts.whole.length > 15) return { ok: false, reason: 'Enter no more than 15 digits before the decimal point.' };
+  }
+  return { ok: true, value: canonicalDecimal(parts, kind.decimals) };
 };
 
 const selectedValues = (kind, input) => {
@@ -207,7 +236,7 @@ export function parseInput(column, input) {
 
   switch (kind.kind) {
     case 'text':
-      return text.length <= kind.max_length
+      return [...text].length <= kind.max_length
         ? { ok: true, value: text }
         : { ok: false, reason: `Use ${kind.max_length} characters or fewer.` };
     case 'number':

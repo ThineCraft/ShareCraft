@@ -1778,6 +1778,11 @@ async fn commit(
     let purges_live_logs = rows
         .iter()
         .any(|row| row.kind == NodeKind::Document && row.purged_at.is_some());
+    let purged_lists = rows
+        .iter()
+        .filter(|row| row.kind == NodeKind::List && row.purged_at.is_some())
+        .map(|row| row.id.0)
+        .collect::<Vec<_>>();
     let undo = Undo {
         records: plan.undo.clone(),
         sites: plan.undo_sites.clone(),
@@ -1850,7 +1855,12 @@ async fn commit(
         })
         .await;
     match applied {
-        Ok(done) => Ok(done),
+        Ok(done) => {
+            for list in purged_lists {
+                state.lists_cache().invalidate_list(list).await;
+            }
+            Ok(done)
+        }
         Err(AccessError::CommitOutcomeUnknown(error)) => {
             eprintln!(
                 "sharecraft-server: tree change to node {} may or may not be in the database: \
@@ -2375,6 +2385,9 @@ pub async fn create_list(
             at: now_text(),
             by: author,
         },
+        views: Vec::new(),
+        default_view: None,
+        views_version: 0,
     });
     let committed_node = plan
         .records

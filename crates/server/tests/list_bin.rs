@@ -295,6 +295,139 @@ async fn delete_restore_purge_round_trip() {
 }
 
 #[tokio::test]
+async fn bin_pages_with_before() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let mut deleted = Vec::new();
+    for title in ["First", "Second", "Third"] {
+        let saved = w.add(title).await;
+        let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            w.delete(item, saved["version"].as_str().unwrap()).await.0,
+            StatusCode::NO_CONTENT
+        );
+        deleted.push(item.to_string());
+    }
+
+    let (status, first) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/bin?stage=1&limit=2", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(first["more"], true);
+    let before = first["entries"][1]["item"].as_str().unwrap();
+
+    let (status, compatible) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/bin?stage=1&limit=2&before={before}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{compatible}");
+    assert_eq!(compatible["entries"].as_array().unwrap().len(), 1);
+
+    let cursor = first["next"].as_str().unwrap();
+    let restored = Uuid::parse_str(before).unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{restored}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    deleted.retain(|item| item != before);
+
+    let (status, second) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/bin?stage=1&limit=2&before={cursor}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(second["more"], false);
+
+    let mut seen = first["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(1)
+        .chain(second["entries"].as_array().unwrap())
+        .map(|entry| entry["item"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    seen.sort();
+    deleted.sort();
+    assert_eq!(seen, deleted);
+}
+
+#[tokio::test]
+async fn bin_survives_one_damaged_record() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let damaged = w.add("Damaged").await;
+    let damaged_id = Uuid::parse_str(damaged["item"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        w.delete(damaged_id, damaged["version"].as_str().unwrap())
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let healthy = w.add("Healthy").await;
+    let healthy_id = Uuid::parse_str(healthy["item"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        w.delete(healthy_id, healthy["version"].as_str().unwrap())
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let list = w.server.records_db().list(w.list).await.unwrap().unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "update {} set version = $2 where id = $1",
+        records::item_table(list.table_no)
+    )))
+    .bind(damaged_id)
+    .bind("0000000000000000000000000000000000000000")
+    .execute(w.server.records_db().test_pool())
+    .await
+    .unwrap();
+
+    let (status, bin) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/bin?stage=1", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bin}");
+    let entries = bin["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let damaged = entries
+        .iter()
+        .find(|entry| entry["item"] == damaged_id.to_string())
+        .unwrap();
+    assert_eq!(damaged["title"], "");
+    assert_eq!(damaged["damaged"], true);
+    let healthy = entries
+        .iter()
+        .find(|entry| entry["item"] == healthy_id.to_string())
+        .unwrap();
+    assert_eq!(healthy["title"], "Healthy");
+    assert_eq!(healthy["damaged"], false);
+}
+
+#[tokio::test]
 async fn deleted_items_leave_pages() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;

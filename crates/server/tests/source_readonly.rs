@@ -148,6 +148,30 @@ const ROUTES: &[(&str, Decision)] = &[
         Allowed("makes a list, not a library file"),
     ),
     ("GET /api/lists/{id}", Read),
+    ("GET /api/lists/{id}/people", Read),
+    ("GET /api/lists/{id}/lookup/{column}", Read),
+    ("POST /api/lists/{id}/query", Allowed("reads items")),
+    ("GET /api/lists/{id}/views", Read),
+    (
+        "PUT /api/lists/{id}/views/shared/{view}",
+        Allowed("changes list view settings, not a library's files"),
+    ),
+    (
+        "DELETE /api/lists/{id}/views/shared/{view}",
+        Allowed("changes list view settings, not a library's files"),
+    ),
+    (
+        "PUT /api/lists/{id}/default-view",
+        Allowed("changes list view settings, not a library's files"),
+    ),
+    (
+        "PUT /api/lists/{id}/views/personal/{view}",
+        Allowed("changes personal list settings, not a library's files"),
+    ),
+    (
+        "DELETE /api/lists/{id}/views/personal/{view}",
+        Allowed("changes personal list settings, not a library's files"),
+    ),
     ("GET /api/lists/{id}/items", Read),
     (
         "POST /api/lists/{id}/items",
@@ -157,6 +181,10 @@ const ROUTES: &[(&str, Decision)] = &[
     (
         "PUT /api/lists/{id}/items/{item}",
         Allowed("changes list data, not a library's files"),
+    ),
+    (
+        "PATCH /api/lists/{id}/items/{item}",
+        Allowed("changes one list value, not a library's files"),
     ),
     (
         "DELETE /api/lists/{id}/items/{item}",
@@ -790,7 +818,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 215, "the number of registered routes changed");
+    assert_eq!(routes.len(), 225, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

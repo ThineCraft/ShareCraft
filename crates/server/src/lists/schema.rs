@@ -4,15 +4,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use collab_core::ids::NodeId;
-use records::{AccessError, NewEvent, NodeKind, Perms, User};
+use records::{AccessError, NewEvent, NodeKind, Perms, User, validate_node_name};
 use revisions::{
     Author, CheckpointError, ColumnKind, ColumnRecord, FieldUse, GroupDef, Level, RevisionId,
-    SchemaChange, Stamp, TypeChange, TypeRecord,
+    SchemaChange, SchemaDefinitionKind, Stamp, TypeChange, TypeRecord,
 };
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{ListError, ResolvedType, resolve};
+use super::structure::{resolve_for_save, resolve_for_serving};
+use super::{ListError, ResolvedType, StructureError, resolve};
 use crate::AppState;
 use crate::tree::{self, author_of, now_text};
 
@@ -246,7 +247,7 @@ pub async fn create_type(
         return Err(ListError::Unavailable);
     }
     let author = author_of(actor);
-    let record = TypeRecord {
+    let mut record = TypeRecord {
         schema: 1,
         id: new.id,
         level,
@@ -260,10 +261,11 @@ pub async fn create_type(
         created: stamp(&author),
         changed: None,
     };
+    normalize_type_changes(&mut record, &[], &types, &columns)?;
     validate_type(&record)?;
     validate_parent_level(&record, &types)?;
     types.insert(record.id, record.clone());
-    resolve(record.id, &types, &columns)?;
+    resolve_for_save(record.id, &types, &columns)?;
     let expected_tip = schema_tip(state).await?;
     let revision = write_types(
         state,
@@ -347,6 +349,7 @@ pub async fn change_type(
     if let Some(changes) = edit.changes {
         record.changes = changes;
     }
+    normalize_type_changes(&mut record, &before.changes, &types, &columns)?;
     record.version = record
         .version
         .checked_add(1)
@@ -356,7 +359,7 @@ pub async fn change_type(
     validate_type(&record)?;
     validate_parent_level(&record, &types)?;
     types.insert(record.id, record.clone());
-    let changed_resolved = resolve(record.id, &types, &columns)?;
+    let changed_resolved = resolve_for_save(record.id, &types, &columns)?;
     if repeating_changed(&before_resolved.root, &changed_resolved.root) {
         return Err(ListError::KindChange);
     }
@@ -421,6 +424,8 @@ pub async fn change_type(
 pub struct SchemaSnapshot {
     columns: HashMap<Uuid, ColumnRecord>,
     types: HashMap<Uuid, TypeRecord>,
+    broken_columns: HashSet<Uuid>,
+    broken_types: HashSet<Uuid>,
 }
 
 impl SchemaSnapshot {
@@ -429,8 +434,21 @@ impl SchemaSnapshot {
     /// # Errors
     /// Returns the Git read failure.
     pub async fn read(state: &AppState) -> Result<Self, ListError> {
-        let (columns, types) = read_schema(state).await?;
-        Ok(Self { columns, types })
+        Self::read_from(state.db(), Arc::clone(state.checkpointer())).await
+    }
+
+    pub(super) async fn read_from(
+        db: &records::Db,
+        store: Arc<dyn crate::Checkpointer>,
+    ) -> Result<Self, ListError> {
+        let (columns, types, broken_columns, broken_types) =
+            read_schema_for_serving(db, store).await?;
+        Ok(Self {
+            columns,
+            types,
+            broken_columns,
+            broken_types,
+        })
     }
 
     /// Resolves one content type from this snapshot.
@@ -438,7 +456,14 @@ impl SchemaSnapshot {
     /// # Errors
     /// Returns the structure failure.
     pub fn resolve(&self, type_id: Uuid) -> Result<ResolvedType, ListError> {
-        resolve(type_id, &self.types, &self.columns).map_err(ListError::from)
+        resolve_for_serving(
+            type_id,
+            &self.types,
+            &self.columns,
+            &self.broken_types,
+            &self.broken_columns,
+        )
+        .map_err(serving_structure_error)
     }
 }
 
@@ -447,8 +472,47 @@ impl SchemaSnapshot {
 /// # Errors
 /// Returns a structure or Git failure.
 pub async fn resolved(state: &AppState, type_id: Uuid) -> Result<ResolvedType, ListError> {
-    let (columns, types) = read_schema(state).await?;
-    resolve(type_id, &types, &columns).map_err(ListError::from)
+    state
+        .lists_cache()
+        .resolved(state.db(), Arc::clone(state.checkpointer()), type_id)
+        .await
+        .map(|resolved| (*resolved).clone())
+}
+
+/// Loads one list row and applies the serving-time broken-definition check shared by list routes.
+///
+/// # Errors
+/// Returns `NotFound` for an unknown list, or the same schema errors as [`resolved`].
+pub async fn guard_list(
+    state: &AppState,
+    list: Uuid,
+) -> Result<(records::ListRow, ResolvedType), ListError> {
+    guard_list_with_schema(state, list, None).await
+}
+
+/// Applies [`guard_list`] using an already-read schema snapshot when a caller is serving several
+/// lists together.
+///
+/// # Errors
+/// Returns `NotFound` for an unknown list, or the same schema errors as [`resolved`].
+pub async fn guard_list_with_schema(
+    state: &AppState,
+    list: Uuid,
+    schema: Option<&SchemaSnapshot>,
+) -> Result<(records::ListRow, ResolvedType), ListError> {
+    let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    let resolved = match schema {
+        Some(schema) => schema.resolve(row.content_type),
+        None => resolved(state, row.content_type).await,
+    }?;
+    Ok((row, resolved))
+}
+
+fn serving_structure_error(error: StructureError) -> ListError {
+    match error {
+        StructureError::BrokenDefinition(_) => ListError::TypeBroken,
+        error => ListError::Structure(error),
+    }
 }
 
 /// Reads one current content-type record from the authoritative schema ref.
@@ -527,15 +591,235 @@ fn allowed_kind_edit(before: &ColumnKind, after: &ColumnKind) -> bool {
 fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
     record
         .validate()
-        .map_err(CheckpointError::InvalidSchemaChange)
-        .map_err(ListError::from)
+        .map_err(|reason| invalid_schema_error(record.id, reason))?;
+    if validate_node_name(&record.name) != Ok(record.name.as_str()) {
+        return invalid_schema(record.id, format!("invalid column name {:?}", record.name));
+    }
+    match &record.kind {
+        ColumnKind::Choice { choices, .. } => {
+            let mut seen = HashSet::new();
+            if choices.iter().any(|choice| {
+                let value = choice.value.trim();
+                value.is_empty() || value.contains('|') || !seen.insert(value)
+            }) {
+                return invalid_schema(
+                    record.id,
+                    format!("invalid choices for column {}", record.id),
+                );
+            }
+        }
+        ColumnKind::Number { decimals, min, max } => {
+            if decimals.is_some_and(|decimals| decimals > 10) {
+                return invalid_schema(
+                    record.id,
+                    format!("invalid decimals for column {}", record.id),
+                );
+            }
+            if min
+                .as_ref()
+                .zip(max.as_ref())
+                .is_some_and(|(min, max)| compare_decimal_text(min.as_str(), max.as_str()).is_gt())
+            {
+                return invalid_schema(
+                    record.id,
+                    format!("minimum exceeds maximum for column {}", record.id),
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn validate_type(record: &TypeRecord) -> Result<(), ListError> {
+    for group in &record.groups {
+        validate_group_names(group)?;
+    }
+    for change in &record.changes {
+        if let TypeChange::AddGroup { group, .. } = change {
+            validate_group_names(group)?;
+        }
+    }
     record
         .validate()
-        .map_err(CheckpointError::InvalidSchemaChange)
-        .map_err(ListError::from)
+        .map_err(|reason| invalid_schema_error(record.id, reason))?;
+    Ok(())
+}
+
+/// Normalises a type record about to be saved. `previous` holds the changes the stored record
+/// already had (empty when creating).
+fn normalize_type_changes(
+    record: &mut TypeRecord,
+    previous: &[TypeChange],
+    types: &HashMap<Uuid, TypeRecord>,
+    columns: &HashMap<Uuid, ColumnRecord>,
+) -> Result<(), ListError> {
+    let Some(parent) = record.parent else {
+        return Ok(());
+    };
+    let inherited = resolve(parent, types, columns)?;
+    let mut uses = HashMap::new();
+    collect_field_uses(&inherited.root, None, &mut uses);
+    drop_stale_change_uses(&mut record.changes, previous, &uses);
+    collapse_remove_then_add(&mut record.changes, &uses);
+    Ok(())
+}
+
+/// Drops a `ChangeUse` the stored record already held, unchanged, whose column the parent no
+/// longer has and the record does not add itself. A new or altered one is left for
+/// [`resolve_for_save`] to refuse.
+fn drop_stale_change_uses(
+    changes: &mut Vec<TypeChange>,
+    previous: &[TypeChange],
+    inherited: &HashMap<Uuid, InheritedUse>,
+) {
+    let mut added = HashSet::new();
+    for change in changes.iter() {
+        match change {
+            TypeChange::AddField { field, .. } => {
+                added.insert(field.column);
+            }
+            TypeChange::AddGroup { group, .. } => group_columns(group, &mut added),
+            TypeChange::Remove { .. } | TypeChange::ChangeUse { .. } => {}
+        }
+    }
+    changes.retain(|change| match change {
+        TypeChange::ChangeUse { column, .. } => {
+            inherited.contains_key(column) || added.contains(column) || !previous.contains(change)
+        }
+        _ => true,
+    });
+}
+
+fn group_columns(group: &GroupDef, columns: &mut HashSet<Uuid>) {
+    columns.extend(group.fields.iter().map(|field| field.column));
+    for child in &group.groups {
+        group_columns(child, columns);
+    }
+}
+
+/// An inherited field's use and the group directly containing it (`None` for the item itself,
+/// matching how an `AddField` names the item).
+type InheritedUse = (FieldUse, Option<Uuid>);
+
+fn collect_field_uses(
+    group: &super::ResolvedGroup,
+    container: Option<Uuid>,
+    uses: &mut HashMap<Uuid, InheritedUse>,
+) {
+    uses.extend(
+        group
+            .fields
+            .iter()
+            .map(|field| (field.column.id, (field.uses.clone(), container))),
+    );
+    for child in &group.groups {
+        collect_field_uses(child, Some(child.id), uses);
+    }
+}
+
+/// Turns a `Remove` of an inherited field followed by an `AddField` of it into the same container
+/// into one `ChangeUse`, or nothing when the use is unchanged. An `AddField` under a different
+/// group is a move and is kept as written.
+fn collapse_remove_then_add(
+    changes: &mut Vec<TypeChange>,
+    inherited: &HashMap<Uuid, InheritedUse>,
+) {
+    let mut removed = HashMap::new();
+    let mut normalized = Vec::with_capacity(changes.len());
+    for change in std::mem::take(changes) {
+        match change {
+            TypeChange::Remove { id } if inherited.contains_key(&id) => {
+                removed.insert(id, normalized.len());
+                normalized.push(Some(TypeChange::Remove { id }));
+            }
+            TypeChange::AddField { under, field } => {
+                let same_container = inherited
+                    .get(&field.column)
+                    .is_some_and(|(_, container)| *container == under);
+                if same_container
+                    && let Some(index) = removed.remove(&field.column)
+                    && let Some(removed_change) = normalized.get_mut(index)
+                {
+                    *removed_change = None;
+                    if inherited.get(&field.column).map(|(uses, _)| uses) != Some(&field) {
+                        normalized.push(Some(TypeChange::ChangeUse {
+                            column: field.column,
+                            field,
+                        }));
+                    }
+                } else {
+                    normalized.push(Some(TypeChange::AddField { under, field }));
+                }
+            }
+            other => normalized.push(Some(other)),
+        }
+    }
+    changes.extend(normalized.into_iter().flatten());
+}
+
+fn validate_group_names(group: &GroupDef) -> Result<(), ListError> {
+    if validate_node_name(&group.name) != Ok(group.name.as_str()) {
+        return invalid_schema(group.id, format!("invalid group name {:?}", group.name));
+    }
+    for child in &group.groups {
+        validate_group_names(child)?;
+    }
+    Ok(())
+}
+
+fn invalid_schema<T>(field: Uuid, reason: String) -> Result<T, ListError> {
+    Err(invalid_schema_error(field, reason))
+}
+
+fn invalid_schema_error(field: Uuid, reason: String) -> ListError {
+    ListError::InvalidStructure { field, reason }
+}
+
+fn compare_decimal_text(left: &str, right: &str) -> std::cmp::Ordering {
+    let left = comparable_decimal_parts(left);
+    let right = comparable_decimal_parts(right);
+    match (left.0, right.0) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => {
+            let width = left.2.len().max(right.2.len());
+            let magnitude = left
+                .1
+                .len()
+                .cmp(&right.1.len())
+                .then_with(|| left.1.cmp(right.1))
+                .then_with(|| {
+                    left.2
+                        .bytes()
+                        .chain(std::iter::repeat(b'0'))
+                        .take(width)
+                        .cmp(right.2.bytes().chain(std::iter::repeat(b'0')).take(width))
+                });
+            if left.0 {
+                magnitude.reverse()
+            } else {
+                magnitude
+            }
+        }
+    }
+}
+
+fn comparable_decimal_parts(value: &str) -> (bool, &str, &str) {
+    let (negative, unsigned) = if let Some(rest) = value.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, value.strip_prefix('+').unwrap_or(value))
+    };
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let whole = whole.trim_start_matches('0');
+    let fraction = fraction.trim_end_matches('0');
+    let zero = whole.is_empty() && fraction.is_empty();
+    (
+        negative && !zero,
+        if whole.is_empty() { "0" } else { whole },
+        fraction,
+    )
 }
 
 fn validate_parent_level(
@@ -621,6 +905,53 @@ async fn read_schema(
             .into_iter()
             .map(|record| (record.id, record))
             .collect(),
+    ))
+}
+
+async fn read_schema_for_serving(
+    db: &records::Db,
+    store: Arc<dyn crate::Checkpointer>,
+) -> Result<
+    (
+        HashMap<Uuid, ColumnRecord>,
+        HashMap<Uuid, TypeRecord>,
+        HashSet<Uuid>,
+        HashSet<Uuid>,
+    ),
+    ListError,
+> {
+    let snapshot = tokio::task::spawn_blocking(move || store.read_schema_for_reconcile())
+        .await
+        .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))??;
+    let (broken_columns, broken_types) = db.schema_reconcile_failures().await?;
+    let mut broken_columns = broken_columns.into_iter().collect::<HashSet<_>>();
+    let mut broken_types = broken_types.into_iter().collect::<HashSet<_>>();
+    for failure in snapshot.failures {
+        let Some(id) = failure.id else {
+            continue;
+        };
+        match failure.kind {
+            SchemaDefinitionKind::Column => {
+                broken_columns.insert(id);
+            }
+            SchemaDefinitionKind::Type => {
+                broken_types.insert(id);
+            }
+        }
+    }
+    Ok((
+        snapshot
+            .columns
+            .into_iter()
+            .map(|record| (record.id, record))
+            .collect(),
+        snapshot
+            .types
+            .into_iter()
+            .map(|record| (record.id, record))
+            .collect(),
+        broken_columns,
+        broken_types,
     ))
 }
 
@@ -809,14 +1140,142 @@ async fn mark_schema_out_of_step(state: &AppState) {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
-    use records::{AccessError, DbError};
+    use std::collections::HashMap;
 
-    use super::take_back_after_apply_failure;
+    use records::{AccessError, DbError};
+    use revisions::{FieldUse, TypeChange};
+    use uuid::Uuid;
+
+    use super::{collapse_remove_then_add, take_back_after_apply_failure};
+
+    fn field(column: Uuid, hidden: bool) -> FieldUse {
+        FieldUse {
+            column,
+            required: false,
+            hidden,
+            default: None,
+            read_only: false,
+            indexed: false,
+            unique: false,
+        }
+    }
 
     #[test]
     fn commit_outcome_unknown_does_not_take_back_git() {
         let error = AccessError::CommitOutcomeUnknown(DbError::new("commit outcome unknown"));
 
         assert!(!take_back_after_apply_failure(&error));
+    }
+
+    #[test]
+    fn collapse_turns_remove_then_add_in_place_into_one_change() {
+        let column = Uuid::new_v4();
+        let inherited_use = field(column, false);
+        let inherited = HashMap::from([(column, (inherited_use.clone(), None))]);
+        let changed_use = field(column, true);
+        let mut changed = vec![
+            TypeChange::Remove { id: column },
+            TypeChange::AddField {
+                under: None,
+                field: changed_use.clone(),
+            },
+        ];
+
+        collapse_remove_then_add(&mut changed, &inherited);
+
+        assert_eq!(
+            changed,
+            vec![TypeChange::ChangeUse {
+                column,
+                field: changed_use
+            }]
+        );
+
+        let mut unchanged = vec![
+            TypeChange::Remove { id: column },
+            TypeChange::AddField {
+                under: None,
+                field: inherited_use,
+            },
+        ];
+
+        collapse_remove_then_add(&mut unchanged, &inherited);
+
+        assert!(unchanged.is_empty());
+    }
+
+    #[test]
+    fn only_unchanged_stored_change_uses_of_absent_columns_are_dropped() {
+        let kept = Uuid::new_v4();
+        let dropped = Uuid::new_v4();
+        let added = Uuid::new_v4();
+        let inherited = HashMap::from([(kept, (field(kept, false), None))]);
+        let stale = TypeChange::ChangeUse {
+            column: dropped,
+            field: field(dropped, true),
+        };
+        let on_kept = TypeChange::ChangeUse {
+            column: kept,
+            field: field(kept, true),
+        };
+        let own = vec![
+            TypeChange::AddField {
+                under: None,
+                field: field(added, false),
+            },
+            TypeChange::ChangeUse {
+                column: added,
+                field: field(added, true),
+            },
+        ];
+        let previous = [vec![stale.clone(), on_kept.clone()], own.clone()].concat();
+        let mut changes = previous.clone();
+
+        super::drop_stale_change_uses(&mut changes, &previous, &inherited);
+
+        assert_eq!(changes, [vec![on_kept], own].concat());
+
+        let altered = TypeChange::ChangeUse {
+            column: dropped,
+            field: field(dropped, false),
+        };
+        let mut changes = vec![altered.clone()];
+
+        super::drop_stale_change_uses(&mut changes, &previous, &inherited);
+
+        assert_eq!(changes, vec![altered]);
+    }
+
+    #[test]
+    fn collapse_keeps_a_move_to_another_group() {
+        let column = Uuid::new_v4();
+        let from = Uuid::new_v4();
+        let to = Uuid::new_v4();
+        let inherited = HashMap::from([(column, (field(column, false), Some(from)))]);
+        let moved = vec![
+            TypeChange::Remove { id: column },
+            TypeChange::AddField {
+                under: Some(to),
+                field: field(column, false),
+            },
+        ];
+        let mut changes = moved.clone();
+
+        collapse_remove_then_add(&mut changes, &inherited);
+
+        assert_eq!(changes, moved);
+
+        let to_item = vec![
+            TypeChange::Remove { id: column },
+            TypeChange::AddField {
+                under: None,
+                field: field(column, true),
+            },
+        ];
+        let mut changes = to_item.clone();
+
+        collapse_remove_then_add(&mut changes, &inherited);
+
+        assert_eq!(changes, to_item);
     }
 }

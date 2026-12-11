@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lists views plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+ol.steps{list-style:none;padding-left:0}
+ol.steps>li{padding:4px 8px 4px 2em;text-indent:-1.4em}
+ol.steps>li::before{content:"\2610\00a0\00a0"}
+ol.steps>li:nth-child(even){background:var(--band);border-radius:4px}
+ol.steps pre{text-indent:0}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.85em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Lists views: implementation plan</h1>
+<p class="sub">Plan 2 of 4 for the first slice of lists, 6 December 2026, branch <code>lists-views</code>, from <code>main</code> at <code>d4de041</code>.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry out this plan task by task. Each step is a checkbox (&#9744;) to tick in the ledger.</p>
+</div>
+
+<p><b>Goal:</b> FlexTable-style views of a list (typed filters, relative dates, multi-column sort, personal and shared views, reset to parent, pinned items, kanban by a choice column, editing one field in the grid, rows that expand to show their groups, group filters where one entry meets every condition), and the plan-1 findings carried to this plan.</p>
+<p><b>Architecture:</b> a view is a <code>ViewRecord</code>. Shared views live in the list&rsquo;s <code>list.json</code> on its own ref (D216); personal views live in a PostgreSQL table. The <code>records</code> crate turns a view into one SQL query on the list&rsquo;s table, with <code>EXISTS</code> on group tables, bound parameters only, and names only from <code>ListMap</code>. Relative dates are worked out there with <code>jiff</code>. The server adds a query route, view routes and a one-field <code>PATCH</code> that grid edits and kanban drags share. Plain JavaScript models in <code>web/</code> hold the view, the grid and the kanban logic, with node tests; <code>list.js</code> draws them.</p>
+<p><b>Tech stack:</b> Rust (gix, sqlx on PostgreSQL 18, axum, jiff), plain JavaScript modules tested with <code>node --test</code>.</p>
+<p><b>Spec:</b> <a href="2026-12-03-lists-design.html">plans/2026-12-03-lists-design.html</a>, sections 8, 10, 11 and 14 (checks 6, 7 and 10), with <a href="2026-12-03-lists-foundation-plan.html">plan 1</a> for the interfaces it built and <a href="2026-12-04-lists-foundation-rulings.html">plan 1&rsquo;s rulings</a>, whose &ldquo;Carried to plans 2 and 3&rdquo; table, rows marked 2, is Part B of this plan.</p>
+
+<h2>What this plan covers</h2>
+<div class="scroll"><table>
+<thead><tr><th>Part</th><th>Tasks</th><th>Covers</th></tr></thead>
+<tbody>
+<tr><td>A. Views</td><td>1&ndash;7</td><td>View records, the query, the view and query routes, one-field saves, the view model, the page&rsquo;s view bar, grid editing, expandable rows and kanban. Acceptance checks 6 and 7, and 10 for the new parts of the page.</td></tr>
+<tr><td>B. Carried from plan 1</td><td>8&ndash;14</td><td>Every row marked 2 in the rulings&rsquo; carry-over table, grouped by the files they touch.</td></tr>
+<tr><td>C. Documentation</td><td>15</td><td>BUILDING and scope.</td></tr>
+</tbody></table></div>
+
+<h2>Rulings made in writing this plan</h2>
+<p>The design leaves these open. Each is a call, with what it costs if wrong; the owner may overturn any before Task 1 starts.</p>
+<div class="scroll"><table>
+<thead><tr><th>Area</th><th>Ruling</th><th>Cost if wrong</th></tr></thead>
+<tbody>
+<tr><td>Time zone</td><td>No account has a time zone, so &ldquo;the viewer&rsquo;s time zone&rdquo; (D213) is the <code>tz</code> the page sends: <code>regionalSettings().timeZone</code>, which is the site&rsquo;s. A query without <code>tz</code> uses the site&rsquo;s time zone.</td><td>A per-account zone later adds one field; the query shape stays.</td></tr>
+<tr><td>Weeks</td><td>Weeks start on Monday. &ldquo;This week&rdquo; runs from Monday 00:00 to the next Monday 00:00 in the zone.</td><td>A setting later.</td></tr>
+<tr><td>Shared views</td><td>Shared views are read from <code>list.json</code> (one blob, cached by list tip) and are not mirrored into PostgreSQL. A change carries <code>views_version</code>, a counter in <code>list.json</code>, and commits under the list&rsquo;s lock.</td><td>A mirror table if lists ever hold hundreds of shared views.</td></tr>
+<tr><td>Reset to parent</td><td>A personal view made from a shared view keeps <code>parent</code>; Reset copies the parent&rsquo;s current settings into it, keeping its id and name. It is done by the page through the normal personal-view save.</td><td>None.</td></tr>
+<tr><td>Default view</td><td><code>list.json</code> holds <code>default_view</code> (shared, set by managers). The page also remembers the last view each person used on that list in <code>localStorage</code>; nothing is stored on the server for that.</td><td>A server setting if people want it on every device.</td></tr>
+<tr><td>Pinned items</td><td>Pinned items belong to the view, are shown above the page whether or not they meet the filter, and are left out of the paged rows. A deleted pinned item is skipped.</td><td>Pins that obey the filter instead: a one-line change in the query.</td></tr>
+<tr><td>Group filters</td><td>Every condition on fields of one repeating group goes into one <code>EXISTS</code> on that group&rsquo;s table, so one entry meets them all (check 7). Conditions on a nested group (Serial numbers under Lines) are their own <code>EXISTS</code>, matched by <code>item_id</code>; &ldquo;on the same line as&rdquo; across levels is later.</td><td>A nested join later; no stored shape changes.</td></tr>
+<tr><td>Sorting</td><td>Sort keys are item-level fields only, at most 5. Multi-value columns (several choices or people) and group fields cannot be sorted: <code>422 invalid_view</code>. Empty values go last in both directions. Ties end with <code>modified_at desc, id desc</code>, so paging never repeats or skips a row.</td><td>Sorting by the first value of a multi-value column later.</td></tr>
+<tr><td>Grid editing</td><td>In-place editing covers item-level text, number, currency, date, yes/no and single-choice fields that are not read-only. People, lookups and multi-choice open the form. Grid edits and kanban drags both send <code>PATCH</code> with the row&rsquo;s version.</td><td>More kinds later in the same cell model.</td></tr>
+<tr><td>Kanban</td><td>Kanban groups by a single-choice column. Lanes follow the view&rsquo;s <code>kanban.order</code>, then remaining choices in the column&rsquo;s order, then &ldquo;No value&rdquo;. Each lane shows its first 50 cards with &ldquo;Show more&rdquo;.</td><td>Paging per lane later.</td></tr>
+<tr><td>Events</td><td>A shared-view change records <code>list.views.changed</code> (list id and number of shared views). Personal views record nothing.</td><td>One event kind to rename.</td></tr>
+<tr><td>Numbers in the page</td><td>The page sends number and currency values as decimal strings, and the server accepts a decimal string or a JSON number for them; <code>-0</code> is stored as <code>0</code>; <code>+5</code> and <code>007</code> typed in the page become <code>5</code> and <code>7</code>. A number column with no decimals set takes at most 10 places.</td><td>A different place limit is one constant.</td></tr>
+</tbody></table></div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Everything in plan 1&rsquo;s global constraints still binds: Git is the authority (D195); each list commits to <code>refs/sharecraft/lists/&lt;list_id&gt;</code>; generated database names only (D203); values are always bound parameters; no query joins a list&rsquo;s tables to anything but its own group tables and the mapping tables (section 12); events name identifiers and counts, never item values; permissions per D222 with no new permission.</li>
+<li>Views follow design section 10 exactly: a view is a name, a parent view, the visible columns in order with their widths, a filter and sort direction per column with a sort priority, the page size, the mode (table or kanban), the kanban&rsquo;s group column and column order, and pinned items.</li>
+<li>Relative dates are exactly: Today, Yesterday, This week, Last week, This month, Last month, This year, Last year (D213), as <code>today</code>, <code>yesterday</code>, <code>this_week</code>, <code>last_week</code>, <code>this_month</code>, <code>last_month</code>, <code>this_year</code>, <code>last_year</code>.</li>
+<li>Filters are structured settings per column, never comma-separated text; a number range can be exactly 0 (D213).</li>
+<li>Text contains is case-insensitive; <code>%</code>, <code>_</code> and <code>\</code> in the typed text match themselves.</li>
+<li>Person and lookup filters: a ticked list with a name search, the ticked ones pinned at the top and at most 100 matches below. A lookup or person sorts and filters by its stored shown text (D220), never by joining another list.</li>
+<li>Limits (this plan&rsquo;s calls): at most 50 shared views per list and 50 personal views per person per list; at most 5 sort keys; one filter per column; at most 200 ticked values per filter; at most 50 pinned items; page size 25, 50, 100 or 200; column width 60 to 800 pixels; view names follow <code>validate_node_name</code>.</li>
+<li>Next migration is <code>0046</code>. Every new route is added to <code>ROUTES</code> in <code>crates/server/tests/source_readonly.rs</code> and the count in <code>a_route_list_guard</code> (215 today) is raised by one per method and path.</li>
+<li>Pages work at 375 px, in dark mode and by keyboard. Plain JavaScript modules, no build step, no new dependency in any crate or page.</li>
+<li>Commits end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Work stays on <code>lists-views</code>; no push, merge or install without the owner&rsquo;s yes.</li>
+<li>Shell: PowerShell only. Every helper is told: never call Bash or Monitor for anything. Never print or edit <code>.env</code>, database URLs or passwords.</li>
+<li>Build output: <code>$env:CARGO_TARGET_DIR = 'J:\cargo-target\sharecraft-lists'</code>. Locally run only the targeted tests each step names; database tests run alone or with <code>--test-threads 2</code> when the machine is loaded. The full run is GitHub&rsquo;s <code>check.yml</code>.</li>
+</ul>
+
+<h2>Review focus</h2>
+<p>Inputs the design implies but no acceptance check names, most likely to bite first. Each has its test in the owning task.</p>
+<ol class="band">
+<li><b>A saved view naming a column the type no longer has, or a choice value since removed.</b> Expected: the view opens; conditions and sort keys on missing columns are dropped and the page says &ldquo;1 filter no longer applies&rdquo;; a removed choice value simply matches nothing. Test: <code>view_survives_a_removed_column</code> (Task 3).</li>
+<li><b>Filter text holding <code>%</code>, <code>_</code>, quotes, <code>'; drop table lists; --</code> or emoji.</b> Expected: matched literally, no SQL error. Tests: <code>text_contains_escapes_wildcards</code>, <code>hostile_filter_text_is_data</code> (Task 2).</li>
+<li><b>Relative dates at the edges</b>: &ldquo;Last month&rdquo; in January, &ldquo;This week&rdquo; on a Sunday, the day clocks change, and an item whose date-time is a different day in the viewer&rsquo;s zone than in UTC. Expected: bounds in the viewer&rsquo;s zone. Tests: <code>relative_bounds_edges</code> (unit) and <code>relative_dates_use_the_time_zone</code> (Task 2).</li>
+<li><b>A grid edit or kanban drop on an item someone else saved meanwhile.</b> Expected: <code>409 item_changed</code> with the current item and version; nothing overwritten; the row shows the other value. Tests: <code>patch_from_stale_version_is_409_with_version</code> (Task 4), <code>a stale drop reloads the card</code> (Task 7).</li>
+<li><b>Paging through a sort with many empty values and ties.</b> Expected: every row exactly once across pages. Test: <code>paging_with_ties_is_stable</code> (Task 2).</li>
+</ol>
+
+<h2>File structure</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>crates/revisions/src/views.rs</code> (new)</td><td><code>ViewRecord</code>, <code>Filter</code>, <code>Condition</code>, <code>RelativePeriod</code>, <code>SortKey</code>, <code>ViewMode</code>, <code>Kanban</code>; checks of shape and limits.</td></tr>
+<tr><td><code>crates/revisions/src/lists.rs</code></td><td><code>ListRecord</code> gains <code>views</code>, <code>default_view</code>, <code>views_version</code>.</td></tr>
+<tr><td><code>crates/records/migrations/0046_list_views.sql</code> (new)</td><td><code>list_personal_views</code>.</td></tr>
+<tr><td><code>crates/records/src/list_views.rs</code> (new)</td><td>Personal views in PostgreSQL.</td></tr>
+<tr><td><code>crates/records/src/list_query.rs</code> (new)</td><td>A view to SQL; relative-date bounds; the query and count.</td></tr>
+<tr><td><code>crates/server/src/lists/views.rs</code> (new)</td><td>Reading, checking and saving views; running a query for a person.</td></tr>
+<tr><td><code>crates/server/src/lists/items.rs</code></td><td><code>patch_item</code>; numbers as strings; entry ids taken by other items.</td></tr>
+<tr><td><code>crates/server/src/lists/search.rs</code> (new)</td><td>People and lookup search for the form and filters.</td></tr>
+<tr><td><code>crates/server/src/lists/cache.rs</code> (new)</td><td>Resolved types by schema tip; list maps by structure generation.</td></tr>
+<tr><td><code>crates/server/src/lists/worker.rs</code> (new)</td><td>Structure work in its own task, off the link sweep.</td></tr>
+<tr><td><code>crates/server/src/lists/usage.rs</code> (new)</td><td>List-item bytes for the usage rebuild.</td></tr>
+<tr><td><code>crates/server/src/api/lists.rs</code></td><td>The new routes.</td></tr>
+<tr><td><code>web/view-model.js</code>, <code>web/grid-model.js</code>, <code>web/kanban-model.js</code> (new, with <code>.test.mjs</code>)</td><td>Pure models of a view, an in-place edit and kanban lanes.</td></tr>
+<tr><td><code>web/list-views.js</code> (new)</td><td>The view bar: view picker, filter popovers, column chooser, save and reset.</td></tr>
+<tr><td><code>web/list.js</code>, <code>web/list.html</code>, <code>web/list-form.js</code>, <code>web/list-values.js</code></td><td>Query-driven table, grid edits, expanding rows, kanban; plan-1 page findings.</td></tr>
+<tr><td><code>web/types.js</code></td><td>Lookup target picker and per-kind default editors.</td></tr>
+<tr><td><code>web/activity-log-text.js</code>, <code>crates/server/src/api/admin.rs</code></td><td>A Lists filter in Activity.</td></tr>
+<tr><td><code>BUILDING.html</code>, <code>scope.html</code></td><td>Views in the Lists section; scope progress.</td></tr>
+</tbody></table></div>
+
+<h2>Part A: Views</h2>
+
+<h3>Task 1: View records</h3>
+<p><b>Files:</b> create <code>crates/revisions/src/views.rs</code>, <code>crates/records/migrations/0046_list_views.sql</code>, <code>crates/records/src/list_views.rs</code>; modify <code>crates/revisions/src/lists.rs</code>; tests in <code>views.rs</code>, <code>lists.rs</code> (unit) and <code>crates/records/tests/list_views.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>// revisions/src/views.rs
+pub struct ViewRecord { pub id: Uuid, pub name: String, pub parent: Option&lt;Uuid&gt;,
+    pub columns: Vec&lt;ViewColumn&gt;, pub filters: Vec&lt;Filter&gt;, pub sort: Vec&lt;SortKey&gt;,
+    pub page_size: u16, pub mode: ViewMode, pub kanban: Option&lt;Kanban&gt;, pub pinned: Vec&lt;Uuid&gt; }
+pub struct ViewColumn { pub column: Uuid, pub width: Option&lt;u16&gt; }
+pub struct Filter { pub column: Uuid, pub condition: Condition }
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Condition { Contains { text: String },                       // text
+    Range { min: Option&lt;Decimal&gt;, max: Option&lt;Decimal&gt; },            // number, currency
+    Between { from: Option&lt;String&gt;, to: Option&lt;String&gt; },             // date: YYYY-MM-DD or RFC 3339, either open
+    Relative { period: RelativePeriod },                             // date
+    Is { value: bool },                                              // yes/no
+    AnyOf { values: Vec&lt;String&gt; },                                   // choice
+    AnyOfIds { ids: Vec&lt;Uuid&gt; } }                                   // person, lookup
+#[serde(rename_all = "snake_case")]
+pub enum RelativePeriod { Today, Yesterday, ThisWeek, LastWeek, ThisMonth, LastMonth, ThisYear, LastYear }
+pub struct SortKey { pub column: Uuid, pub descending: bool }        // order in the Vec is the priority
+#[serde(rename_all = "snake_case")] pub enum ViewMode { Table, Kanban }
+pub struct Kanban { pub column: Uuid, pub order: Vec&lt;String&gt; }
+impl ViewRecord { pub fn check_shape(&amp;self) -&gt; Result&lt;(), ViewShapeError&gt; }   // limits of the global constraints
+// ListRecord, all three #[serde(default)], the first two skipped when empty so old list.json bytes do not change
+pub views: Vec&lt;ViewRecord&gt;, pub default_view: Option&lt;Uuid&gt;, pub views_version: u32,
+// records/src/list_views.rs
+impl Db { pub async fn personal_views(&amp;self, list: Uuid, owner: UserId) -&gt; Result&lt;Vec&lt;(ViewRecord, i32)&gt;, DbError&gt;;
+          pub async fn save_personal_view(&amp;self, list: Uuid, owner: UserId, view: &amp;ViewRecord, version: Option&lt;i32&gt;) -&gt; Result&lt;i32, ViewWriteError&gt;;
+          pub async fn delete_personal_view(&amp;self, list: Uuid, owner: UserId, view: Uuid) -&gt; Result&lt;bool, DbError&gt;; }
+// ViewWriteError::{Changed(i32), NameTaken, TooMany, Db(DbError)}</code></pre>
+<p>Migration: <code>list_personal_views(id uuid primary key, list_id uuid not null references lists(id) on delete cascade, owner uuid not null references users(id) on delete cascade, name text not null, body jsonb not null, version int not null default 1, updated_at timestamptz not null default now(), unique (list_id, owner, name))</code>. <code>body</code> is the <code>ViewRecord</code> JSON.</p>
+<ol class="steps">
+<li>Write failing unit tests: <code>list_record_without_views_reads_and_writes_as_before</code> (plan 1&rsquo;s <code>list.json</code> bytes parse and serialise to the same bytes); <code>view_round_trips</code>; <code>condition_json_shapes</code> (exact JSON for each variant, e.g. <code>{"op":"range","min":"0","max":"0"}</code> and <code>{"op":"relative","period":"last_month"}</code>); <code>check_shape_refuses_over_limits</code> (6 sort keys, two filters on one column, 201 ticked values, 51 pins, page size 30, width 900, a bad name).</li>
+<li>Write failing database tests in <code>crates/records/tests/list_views.rs</code>: <code>personal_views_are_per_owner</code>; <code>stale_personal_version_is_changed</code>; <code>fifty_first_personal_view_is_too_many</code>; <code>personal_views_go_with_the_list</code> (deleting the <code>lists</code> row removes them).</li>
+<li>Run <code>cargo test -p revisions views</code> and <code>cargo xtask test -p records --test list_views</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run both; expect pass; clippy clean.</li>
+<li>Commit: <code>Lists: view records</code>.</li>
+</ol>
+
+<h3>Task 2: A view as one query</h3>
+<p><b>Files:</b> create <code>crates/records/src/list_query.rs</code>; tests in it (unit) and <code>crates/records/tests/list_query.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>pub struct ItemQuery&lt;'a&gt; { pub filters: &amp;'a [Filter], pub sort: &amp;'a [SortKey], pub pinned: &amp;'a [Uuid],
+    pub offset: i64, pub limit: i64, pub zone: &amp;'a jiff::tz::TimeZone, pub now: jiff::Timestamp }
+pub struct QueryResult { pub items: Vec&lt;Value&gt;, pub total: u64, pub pinned: Vec&lt;Value&gt; }   // rows in item_page's shape
+pub enum QueryError { NotSortable(Uuid), DoesNotFit(Uuid), UnknownColumn(Uuid), Db(DbError) }
+impl Db { pub async fn query_items(&amp;self, map: &amp;ListMap, q: &amp;ItemQuery&lt;'_&gt;) -&gt; Result&lt;QueryResult, QueryError&gt;; }
+pub fn relative_bounds(period: RelativePeriod, zone: &amp;TimeZone, now: Timestamp) -&gt; (jiff::civil::Date, jiff::civil::Date);
+    // [start, end) as dates in the zone; a date-time column compares against their instants at 00:00 in the zone</code></pre>
+<p>SQL shape: <code>select ... from lt_N item_row where deleted_at is null and &lt;item conditions&gt; and exists (select 1 from lt_N_g_M g where g.item_id = item_row.id and &lt;that group's conditions&gt;) ... order by &lt;keys&gt; nulls last, modified_at desc, id desc offset $a limit $b</code>, plus <code>count(*)</code> with the same where. Per kind: contains is <code>ilike '%' || $n || '%' escape '\'</code> with <code>\</code>, <code>%</code>, <code>_</code> escaped in Rust; ranges are <code>&gt;=</code> and <code>&lt;=</code> with either open; one choice is <code>= any($n)</code>, several is <code>&amp;&amp; $n</code>; person and lookup compare the id column the same way; sorting a person or lookup uses <code>c_&lt;n&gt;_shown</code>. A condition that does not fit the column&rsquo;s kind is <code>DoesNotFit</code>. Pinned rows are read by id (<code>id = any($p)</code>, not deleted) and the paged rows add <code>id &lt;&gt; all($p)</code>. Rows use <code>item_page</code>&rsquo;s builder so the page reads one shape. Column names come only through <code>ListMap</code> and <code>safe_column</code>.</p>
+<ol class="steps">
+<li>Write failing unit tests: <code>relative_bounds_edges</code> (Last month on 2027-01-15 is 2026-12-01..2027-01-01; This week on Sunday 2026-12-06 is 2026-11-30..2026-12-07; Today in Australia/Sydney on 2026-10-04, a 23-hour day, is that date..the next; This year on 2028-02-29); <code>escapes_like_wildcards</code>.</li>
+<li>Write failing database tests, on a list of the design&rsquo;s Purchase order type made with plan 1&rsquo;s helpers: <code>one_line_matches_both_conditions</code> (design check 7 through <code>query_items</code>: Product is Chair and Quantity over 8 finds only the order where one line has both); <code>text_contains_escapes_wildcards</code> (&ldquo;50%&rdquo; finds &ldquo;50% off&rdquo;, not &ldquo;500 off&rdquo;); <code>hostile_filter_text_is_data</code>; <code>range_can_be_exactly_zero</code>; <code>open_ended_ranges</code>; <code>relative_dates_use_the_time_zone</code> (an order dated 2026-12-05T10:00Z with now 2026-12-05T12:00Z is Today in UTC and Yesterday in Pacific/Auckland); <code>multi_column_sort_with_nulls_last</code> (Supplier then Order date); <code>lookup_sorts_by_shown_text</code>; <code>sort_on_group_or_multi_value_is_refused</code>; <code>pinned_items_come_first_and_leave_the_page</code>; <code>total_counts_the_filter</code>; <code>paging_with_ties_is_stable</code> (120 items, 100 with no Supplier, pages of 25 sorted by Supplier: 120 distinct ids).</li>
+<li>Run <code>cargo test -p records list_query</code> and <code>cargo xtask test -p records --test list_query</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run both; expect pass; clippy clean.</li>
+<li>Commit: <code>Lists: a view as one query</code>.</li>
+</ol>
+
+<h3>Task 3: View and query routes</h3>
+<p><b>Files:</b> create <code>crates/server/src/lists/views.rs</code>; modify <code>crates/server/src/api/lists.rs</code>, <code>api/mod.rs</code> (routes, <code>invalid_view</code>, <code>views_changed</code>), <code>crates/server/tests/source_readonly.rs</code>; test <code>crates/server/tests/list_views.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>POST   /api/lists/{id}/query   {view?, filters?, sort?, offset?, limit?, tz?}   (view)  -&gt; {items, total, pinned, dropped}
+GET    /api/lists/{id}/views                                                   (view)  -&gt; {shared, personal: [{view, version}], default_view, views_version, can_manage}
+PUT    /api/lists/{id}/views/shared/{view}     {view, views_version}   (manage_site)   -&gt; 200 {view, views_version}
+DELETE /api/lists/{id}/views/shared/{view}?views_version=              (manage_site)   -&gt; 204
+PUT    /api/lists/{id}/default-view            {view: id|null, views_version} (manage_site) -&gt; 200 {views_version}
+PUT    /api/lists/{id}/views/personal/{view}   {view, version?}        (view)          -&gt; 200 {view, version}
+DELETE /api/lists/{id}/views/personal/{view}                           (view)          -&gt; 204
+pub async fn run_query(state, actor, list, q: QueryInput) -&gt; Result&lt;QueryAnswer, ListError&gt;;
+pub fn fit_view(view: &amp;ViewRecord, resolved: &amp;ResolvedType) -&gt; (ViewRecord, usize);   // drops what no longer applies; count dropped</code></pre>
+<p>A query names a <code>view</code> (shared or the caller&rsquo;s personal) or gives <code>filters</code> and <code>sort</code>, which win over the view&rsquo;s when both are given; <code>pinned</code> and the default limit come from the view. <code>tz</code> is checked with <code>validate_time_zone</code> (<code>422 invalid_time_zone</code>); absent, the site&rsquo;s zone. Every view passes through <code>fit_view</code> against the list&rsquo;s resolved type first; <code>dropped</code> tells the page how many conditions and keys no longer apply. Columns a request names that are not in the type, and conditions that do not fit, answer <code>422 invalid_view</code> with <code>column</code>. A shared-view change takes the list lock, reads <code>list.json</code>, compares <code>views_version</code> (<code>409 views_changed</code> with the current views), checks shape and fit, raises <code>views_version</code>, commits <code>list.json</code> on the list ref with message <code>list: views</code>, and records <code>list.views.changed</code>. Deleting a shared view clears <code>default_view</code> if it was that view; personal views whose parent it was keep their settings and lose the parent. Add the 7 routes to <code>ROUTES</code> (the query as <code>Allowed("reads items")</code>) and raise the guard count to 222.</p>
+<ol class="steps">
+<li>Write failing tests: <code>status_and_relative_date_sorted_by_supplier_then_date</code> (design check 6, server half: saved shared, then queried by view id); <code>shared_view_needs_manage_site</code>; <code>shared_view_is_versioned_in_git</code> (the list ref moves; <code>list.json</code> holds the view; item History is untouched); <code>stale_views_version_is_409</code>; <code>personal_views_are_private</code>; <code>view_survives_a_removed_column</code> (review focus 1: remove Supplier from the type; the saved view answers with <code>dropped</code> 2); <code>deleting_the_default_view_clears_it</code>; <code>viewer_without_view_gets_403</code>; <code>invalid_time_zone_is_422</code>; <code>filter_on_unknown_column_is_422</code>; <code>views_survive_start_up_repair</code> (stop, drop the list&rsquo;s tables, start: the same query answers the same).</li>
+<li>Run <code>cargo xtask test -p server --test list_views</code> and <code>--test source_readonly</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run both; expect pass; clippy clean.</li>
+<li>Commit: <code>Lists: view and query routes</code>.</li>
+</ol>
+
+<h3>Task 4: Changing one field</h3>
+<p><b>Files:</b> modify <code>crates/server/src/lists/items.rs</code>, <code>api/lists.rs</code>, <code>api/mod.rs</code> (the <code>item_changed</code> answer), <code>source_readonly.rs</code>; tests in <code>list_items.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>PATCH /api/lists/{id}/items/{item}   {values: {&lt;column id&gt;: value}, version}   (edit)  -&gt; 200 {item, version}
+pub async fn patch_item(state, actor, list, item, values: Map&lt;String, Value&gt;, base_version: String) -&gt; Result&lt;SavedItem, ListError&gt;;
+409 {"error": "item_changed", "item": &lt;ItemRecord&gt;, "version": "&lt;current&gt;"}   // version added to every item_changed answer</code></pre>
+<p><code>patch_item</code> reads the current item from Git under the list lock, compares versions, sets the named item-level values, and saves through <code>save_item</code>&rsquo;s path, so groups and every other value are kept. A column that is a group field, not in the type, or read-only answers <code>422 invalid_value</code> with <code>column</code>. Body is <code>deny_unknown_fields</code>. Route count 223.</p>
+<ol class="steps">
+<li>Write failing tests: <code>patch_changes_one_field_and_keeps_groups</code>; <code>patch_on_group_column_is_422</code>; <code>patch_read_only_column_is_422</code>; <code>patch_from_stale_version_is_409_with_version</code> (review focus 4); <code>patch_makes_one_version_in_history</code>; <code>item_changed_carries_version</code> (a stale PUT).</li>
+<li>Run <code>cargo xtask test -p server --test list_items patch</code>; expect failure.</li>
+<li>Implement; update <code>list.js</code>&rsquo;s conflict path to use the answer&rsquo;s <code>version</code> instead of a second GET.</li>
+<li>Run; expect pass; clippy clean.</li>
+<li>Commit: <code>Lists: changing one field</code>.</li>
+</ol>
+
+<h3>Task 5: The view model</h3>
+<p><b>Files:</b> create <code>web/view-model.js</code>, <code>web/view-model.test.mjs</code>.</p>
+<p><b>Interfaces produced</b> (pure; never mutate input; views are the JSON of Task 1):</p>
+<pre><code>export const RELATIVE_PERIODS                         // [{id: 'today', label: 'Today'}, ...] in the order of the global constraints
+export function defaultView(resolved)                  // visible item-level fields in type order, newest first, page size 50, table
+export function conditionsFor(column)                  // the ops a column's kind allows, e.g. ['contains'] or ['between', 'relative']
+export function setFilter(view, columnId, condition)   // null removes it
+export function cycleSort(view, columnId, additive)    // none -&gt; ascending -&gt; descending -&gt; none; additive keeps other keys (shift+click)
+export function moveColumn(view, columnId, delta)
+export function toggleColumn(view, columnId)
+export function setWidth(view, columnId, px)           // clamped to 60..800
+export function togglePin(view, itemId)                // at most 50
+export function resetToParent(personal, parent)        // parent's settings, personal's id, name and parent
+export function toQuery(view, offset, tz)              // body for POST /query
+export function filterChips(view, resolved, locale)    // [{columnId, text}] e.g. "Status: Approved, Sent", "Order date: Last month"</code></pre>
+<ol class="steps">
+<li>Write failing tests: <code>cycleSort goes ascending, descending, off</code>; <code>shift adds a second key and keeps priority</code>; <code>sixth sort key is refused</code>; <code>range of exactly zero is kept</code>; <code>setWidth clamps</code>; <code>resetToParent keeps id, name and parent</code>; <code>conditionsFor matches each kind</code>; <code>filterChips names relative periods</code>; <code>functions never mutate their input</code>.</li>
+<li>Run <code>node --test web/view-model.test.mjs</code>; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass.</li>
+<li>Commit: <code>Lists: view model</code>.</li>
+</ol>
+
+<h3>Task 6: The view bar</h3>
+<p><b>Files:</b> create <code>web/list-views.js</code>; modify <code>web/list.js</code>, <code>web/list.html</code>.</p>
+<p>The table loads through <code>POST /query</code> instead of <code>GET /items</code>. Above it, a bar: the view picker (shared views, then &ldquo;My views&rdquo;), filter chips with a remove button each, &ldquo;Columns&rdquo; (a dialog with each field&rsquo;s tick, Up and Down, and width), &ldquo;Save view&rdquo; (as a new personal view, over the current personal view, or, with <code>can_manage</code>, as shared or as the list&rsquo;s default), and &ldquo;Reset to shared view&rdquo; on a personal view with a parent. A header click cycles its sort; Shift+click or Shift+Enter adds a key; the header shows the priority number. Each header has a filter button opening a popover by kind: a text box; two number boxes; From and To dates or a relative period; Yes/No/Any; ticks for choices; for people and lookups a search box (Task 8&rsquo;s routes), ticked names at the top and at most 100 matches below. A pin button on each row, pinned rows above the page. Unsaved changes show &ldquo;Changed&rdquo; beside the view name; leaving with unsaved changes asks nothing (changes are kept until the page closes). <code>dropped</code> above zero shows &ldquo;1 filter no longer applies&rdquo;. Resizing a column uses a drag handle and, by keyboard, the Columns dialog; double-clicking the handle, or &ldquo;Fit&rdquo; in the dialog, sizes the column to the widest value on the page and its header, within 60 to 800 pixels. Every control has a name a screen reader reads; popovers close on Escape and return focus.</p>
+<ol class="steps">
+<li>Build the bar on <code>view-model.js</code>, reusing <code>menu.js</code>, <code>common.js</code> (<code>confirmDialog</code>, <code>showMessage</code>) and <code>sheet.js</code> for popovers at 375 px.</li>
+<li>Run <code>node --test web/*.test.mjs</code>; expect pass.</li>
+<li>In the browser pane (preview server built into <code>J:\cargo-target\sharecraft-lists</code>), carry out design check 6&rsquo;s view half by keyboard: filter Status and Order date Last month, sort Supplier then Order date, save personal, save shared, change the personal one, reset it to the shared one. Repeat at 375 px and in dark mode; screenshot the bar and an open filter popover.</li>
+<li>Commit: <code>Lists: the view bar</code>.</li>
+</ol>
+
+<h3>Task 7: Grid editing, expanding rows and kanban</h3>
+<p><b>Files:</b> create <code>web/grid-model.js</code>, <code>web/kanban-model.js</code> and their <code>.test.mjs</code>; modify <code>web/list.js</code>, <code>web/list.html</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre><code>// grid-model.js
+export function editable(field)                     // per the Grid editing ruling
+export function startEdit(row, field)                // {itemId, columnId, version, text}
+export function finishEdit(edit, text)               // {ok, patch: {values, version}} or {ok: false, reason} via list-values.parseInput
+// kanban-model.js
+export function kanbanColumns(resolved)              // single-choice item-level fields
+export function lanes(view, field, items)            // [{value|null, label, colour, items}] in the Kanban ruling's order
+export function drop(item, field, laneValue)         // {values: {[column]: value|null}, version}; null when the lane is the card's own</code></pre>
+<p>Grid: Enter or F2 on a cell starts an edit, Enter saves (<code>PATCH</code>), Escape cancels; a refusal keeps the text and shows the reason under the cell; a 409 replaces the row with the answer&rsquo;s item and says who saved it. Expanding: a disclosure button on rows whose type has repeating groups loads the item (<code>GET</code>) and shows each group as a nested table, read-only, at any depth. Kanban: a Table/Kanban switch (saved in the view), a lane picker from <code>kanbanColumns</code>, cards with the first text field and up to three more visible fields; drag and drop by pointer, and by keyboard with a &ldquo;Move to&rdquo; menu on each card. A drop sends <code>PATCH</code>; a 409 puts the card back in its lane from the answer and says so.</p>
+<ol class="steps">
+<li>Write failing tests: <code>lookups and people are not editable in the grid</code>; <code>finishEdit refuses 2026-02-30</code>; <code>lanes follow view order then choices then No value</code>; <code>drop on its own lane does nothing</code>; <code>a stale drop reloads the card</code> (review focus 4: the model applies a 409 answer&rsquo;s item to the lanes).</li>
+<li>Run <code>node --test web/grid-model.test.mjs web/kanban-model.test.mjs</code>; expect failure.</li>
+<li>Implement the models, then the page.</li>
+<li>Run; expect pass. In the browser pane: design check 6&rsquo;s kanban half (Kanban by Status; drag a card by pointer and move another by keyboard; each makes a version in History); edit an Amount in the grid; expand an order to see its lines and serials; check 7 through a view filtering Lines. At 375 px and in dark mode; screenshot the kanban and an expanded row.</li>
+<li>Commit: <code>Lists: grid editing, expanding rows and kanban</code>.</li>
+</ol>
+
+<h2>Part B: Carried from plan 1</h2>
+<p>Each row marked 2 in the rulings&rsquo; carry-over table is named by its words there.</p>
+
+<h3>Task 8: Searching people and lookup targets</h3>
+<p>Carries: &ldquo;People search for non-admin editors, and lookup search past 200&rdquo;; &ldquo;Lookup ids typed as free text; object defaults shown as JSON&rdquo;.</p>
+<p><b>Files:</b> create <code>crates/server/src/lists/search.rs</code>; modify <code>api/lists.rs</code>, <code>source_readonly.rs</code>, <code>web/list.js</code>, <code>web/types.js</code>; test <code>crates/server/tests/list_search.rs</code>.</p>
+<pre><code>GET /api/lists/{id}/people?q=&amp;column=    (add or edit on the list)  -&gt; {people: [{id, name}]}   at most 100, active accounts, by name
+GET /api/lists/{id}/lookup/{column}?q=   (view on the target list)  -&gt; {items: [{id, shown}]}  at most 100, not deleted, shown text contains q</code></pre>
+<p>Lookup search runs on the target list&rsquo;s own table and its shown column through its <code>ListMap</code> (no join). The form and the filter popovers use both. In <code>types.js</code>, a lookup column&rsquo;s target is chosen from a picker of lists the person can view, and its shown column from that list&rsquo;s text fields; a field&rsquo;s default is edited with the same control as the form uses for its kind. Route count 225.</p>
+<ol class="steps">
+<li>Write failing tests: <code>editor_finds_people_without_admin</code>; <code>viewer_cannot_search_people</code>; <code>lookup_search_finds_past_two_hundred</code> (250 items, the 240th found by name); <code>lookup_search_needs_view_on_target</code>; <code>search_text_is_data</code>.</li>
+<li>Run <code>cargo xtask test -p server --test list_search</code>; expect failure.</li>
+<li>Implement; then the page and types-page changes.</li>
+<li>Run; expect pass. In the browser pane as a site editor who is not an administrator: pick &ldquo;Approved by&rdquo; on an order (design check 4&rsquo;s blocked half); pick a Product past the 200th.</li>
+<li>Commit: <code>Lists: people and lookup search</code>.</li>
+</ol>
+
+<h3>Task 9: Values: checks and answers</h3>
+<p>Carries: &ldquo;Choice values validated on the server &hellip;&rdquo;; &ldquo;Class-22 refusals usually name no column; a duplicate id answers 503 rather than 409&rdquo;; &ldquo;Number() precision over 9e15 and UTF-16 versus character counts in the page&rdquo;.</p>
+<p><b>Files:</b> modify <code>crates/server/src/lists/schema.rs</code>, <code>values.rs</code>, <code>items.rs</code>, <code>web/list-values.js</code>; tests in <code>values.rs</code>, <code>list_types.rs</code>, <code>list_items.rs</code>, <code>web/list-values.test.mjs</code>.</p>
+<p>Column changes refuse: an empty choice, a choice repeated after trimming, a choice containing <code>|</code>, a column or group name failing <code>validate_node_name</code>, min above max, and decimals above 10 (<code>422 invalid_structure</code> naming the field). Item values: number and currency accept a JSON number or a decimal string; <code>-0</code> is stored as <code>0</code>; a number with no decimals set takes at most 10 places; every bound PostgreSQL would refuse is checked in <code>check_item</code> first, so a value never reaches PostgreSQL to fail there, and any class-22 error that still does is answered <code>422 invalid_value</code> with the column found from the error&rsquo;s column through <code>ListMap</code>. A group entry id already used by another item answers <code>422 invalid_value</code> (<code>entry_id_taken</code>, naming the group) before Git. The page sends numbers as decimal strings, never through <code>Number()</code>, and counts text length in code points as the server does.</p>
+<ol class="steps">
+<li>Write failing tests: <code>choice_rules_are_checked</code>; <code>min_above_max_is_refused</code>; <code>decimal_string_is_accepted</code> (<code>"12345678901234.5678"</code> round-trips exactly); <code>minus_zero_is_stored_as_zero</code>; <code>eleven_places_without_decimals_is_refused</code>; <code>entry_id_of_another_item_is_422</code>; <code>every_refusal_names_its_column</code>; in node, <code>parseInput keeps 9007199254740993 exact</code>, <code>parseInput turns +5 and 007 into 5 and 7</code>, <code>emoji count as one character</code>.</li>
+<li>Run the named tests; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass; clippy clean.</li>
+<li>Commit: <code>Lists: value checks and answers</code>.</li>
+</ol>
+
+<h3>Task 10: Serving when something is broken</h3>
+<p>Carries: &ldquo;Serving reads the schema tolerantly &hellip;&rdquo;; &ldquo;The list bin pages, reads in batches, and survives one inconsistent record&rdquo;; &ldquo;42P01 always marks the list unavailable; the test harness&rsquo;s start-up wait has no time limit&rdquo;.</p>
+<p><b>Files:</b> modify <code>crates/server/src/lists/structure.rs</code>, <code>items.rs</code>, <code>api/lists.rs</code>, <code>crates/server/tests/common/mod.rs</code>; tests in <code>list_reconcile.rs</code>, <code>list_bin.rs</code>.</p>
+<p>Resolving a type consults <code>schema_sync.broken_columns</code> and <code>broken_types</code>; only lists whose type chain touches a broken record answer <code>503 type_broken</code>, the rest serve. <code>GET /bin</code> gains <code>before</code> and <code>limit</code> (1..=200, default 50) and answers <code>{entries, more}</code>; it reads item files from Git in batches of 100; an entry whose file cannot be read is listed with <code>damaged: true</code> and an empty title instead of failing the page. A 42P01 marks the list unavailable only when <code>to_regclass</code> confirms its table is missing; otherwise it answers <code>503 structure_pending</code>. The harness&rsquo;s start-up wait gives up after 60 seconds with the server&rsquo;s last log lines.</p>
+<ol class="steps">
+<li>Write failing tests: <code>broken_type_fails_only_its_lists</code>; <code>bin_pages_with_before</code>; <code>bin_survives_one_damaged_record</code>; <code>missing_table_marks_unavailable_but_a_race_does_not</code>.</li>
+<li>Run the named tests; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass; clippy clean.</li>
+<li>Commit: <code>Lists: serving around broken records</code>.</li>
+</ol>
+
+<h3>Task 11: Structure work off the sweep, and the cache</h3>
+<p>Carries: &ldquo;A refill holds the list lock for a full history read &hellip; <code>needs_column_refill</code> exists twice&rdquo;; &ldquo;Sweep work &hellip; runs inline and can stall link revocation, bin purges and uploads&rdquo;; &ldquo;Per-save cost: cache the schema and the column map by schema tip&rdquo;.</p>
+<p><b>Files:</b> create <code>crates/server/src/lists/worker.rs</code>, <code>lists/cache.rs</code>; modify <code>links.rs</code> (no longer calls <code>retry_pending</code>), <code>lists/tables.rs</code>, <code>lists/reconcile.rs</code>, <code>lib.rs</code> (spawn the worker), <code>records/src/list_tables.rs</code>; tests in <code>list_reconcile.rs</code>, <code>list_items.rs</code>.</p>
+<pre><code>pub fn spawn(state: AppState) -&gt; JoinHandle&lt;()&gt;;                 // worker.rs: every 5 s, retry_pending, then refills
+pub struct ListsCache;  impl ListsCache {
+    pub async fn resolved(&amp;self, db, store, type_id: Uuid) -&gt; Result&lt;Arc&lt;ResolvedType&gt;, ListError&gt;;  // keyed by schema tip
+    pub async fn map(&amp;self, db, list: Uuid) -&gt; Result&lt;Arc&lt;ListMap&gt;, ListError&gt;; }                   // keyed by (list, structure_generation)</code></pre>
+<p>A refill reads the item history without the list lock, then takes the lock, reads only commits newer than the tip it read, and writes. <code>needs_column_refill</code> lives only in <code>records</code>; the server calls it.</p>
+<ol class="steps">
+<li>Write failing tests: <code>link_revocation_is_not_held_up_by_structure_work</code> (hold a lock on a list table from another connection so its step keeps timing out; a revoked link stops working within one sweep); <code>saves_do_not_wait_for_a_refill</code> (a 2,000-item list refilling; a save answers within 1 s); <code>second_save_resolves_the_type_once</code> (cache counters); <code>cache_follows_a_type_change</code>.</li>
+<li>Run the named tests; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass; clippy clean.</li>
+<li>Commit: <code>Lists: structure work in its own task, and a cache</code>.</li>
+</ol>
+
+<h3>Task 12: Usage counts list items</h3>
+<p>Carries: &ldquo;Usage rebuild counts list-item bytes&rdquo;.</p>
+<p><b>Files:</b> create <code>crates/server/src/lists/usage.rs</code>; modify <code>crates/records/src/quotas.rs</code> and its caller; test in <code>list_items.rs</code>.</p>
+<pre><code>pub async fn list_bytes(state: &amp;AppState) -&gt; Result&lt;HashMap&lt;Uuid, i64&gt;, ListError&gt;;   // site id -&gt; bytes of every item version in Git
+impl Db { pub async fn rebuild_usage(&amp;self, complete: bool, list_bytes: &amp;HashMap&lt;Uuid, i64&gt;) -&gt; Result&lt;..., DbError&gt;; }</code></pre>
+<p>The bytes are the sizes of every item blob each commit on a list&rsquo;s ref added or changed, which is what each save reserved (plan 1&rsquo;s quota ruling).</p>
+<ol class="steps">
+<li>Write the failing test <code>rebuilt_usage_matches_reserved_bytes</code> (three saves of one item and one of another; the rebuild gives the same site usage as the reservations did).</li>
+<li>Run it; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass.</li>
+<li>Commit: <code>Lists: usage rebuild counts list items</code>.</li>
+</ol>
+
+<h3>Task 13: History, Activity and the page</h3>
+<p>Carries: the History row; &ldquo;Activity filters have no <code>list.</code> prefix&rdquo;; the Page row.</p>
+<p><b>Files:</b> modify <code>crates/server/src/lists/items.rs</code>, <code>api/lists.rs</code>, <code>api/admin.rs</code>, <code>records/src/list_tables.rs</code>, <code>web/activity-log-text.js</code>, <code>web/list.js</code>, <code>web/list-form.js</code>; tests in <code>list_items.rs</code>, <code>web/activity-log.test.mjs</code>, <code>web/list-form.test.mjs</code>.</p>
+<ul class="band">
+<li>History compares stored values, not values upgraded through a later column change, so a column-settings change shows no item change; a missing value equals <code>null</code> at every depth.</li>
+<li>Restore brings back read-only values of group entries that the current version no longer has; a restore that changes nothing answers <code>200</code> with <code>unchanged: true</code>, and the page says &ldquo;Already the same as this version&rdquo;.</li>
+<li>Activity gets a &ldquo;Lists&rdquo; filter with prefix <code>list.</code>, and sentences for <code>list.views.changed</code>.</li>
+<li>Pages and queries fill <code>created.by.name</code> and <code>modified.by.name</code> by reading the accounts named on that page in one query (no join with the list&rsquo;s table).</li>
+<li><code>GET /api/lists/{id}</code> carries <code>structure_pending</code>; the page shows a quiet &ldquo;Updating structure&rdquo; notice while it is true (design section 9).</li>
+<li>Each &ldquo;Add&rdquo; button&rsquo;s name says where it adds (&ldquo;Add Serial numbers to line 2&rdquo;); History opened while a save runs reloads when it ends; Escape closes the item panel and returns focus to the row.</li>
+</ul>
+<ol class="steps">
+<li>Write failing tests: <code>history_ignores_column_settings_changes</code>; <code>missing_equals_null_in_groups</code>; <code>restore_brings_back_read_only_entry_values</code>; <code>no_op_restore_is_unchanged</code>; <code>page_names_who_saved</code>; in node, <code>Lists filter uses the list. prefix</code> and <code>add buttons have distinct names</code>.</li>
+<li>Run the named tests; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass. In the browser pane: History during a save, Escape on the panel, the &ldquo;by&rdquo; names, Activity&rsquo;s Lists filter.</li>
+<li>Commit: <code>Lists: History, Activity and page fixes</code>.</li>
+</ol>
+
+<h3>Task 14: Clean-ups</h3>
+<p>Carries: the Clean-ups row.</p>
+<p><b>Files:</b> modify <code>crates/server/src/lists/schema.rs</code>, <code>structure.rs</code>, <code>reconcile.rs</code>, <code>records/src/list_schema.rs</code>, the test that hard-codes a time string; tests beside each.</p>
+<ul class="band">
+<li><code>ChangeUse</code> refuses a column the type does not have.</li>
+<li><code>DuplicateGroup</code> checks include the root id.</li>
+<li>A type record that removes and adds the same field is stored as one <code>ChangeUse</code> (or nothing if the use is equal).</li>
+<li>Staging&rsquo;s <code>allow(dead_code)</code> goes; anything still unused is removed.</li>
+<li>Start-up repair removes definition rows whose file has gone from Git when no list uses them, and marks them broken when one does.</li>
+<li>Tests added for re-upserting a definition and for <code>types()</code> visibility by level.</li>
+<li>The time-string test builds its expectation with <code>Intl.DateTimeFormat</code> instead of a fixed string.</li>
+</ul>
+<ol class="steps">
+<li>Write failing tests: <code>change_use_of_absent_column_is_refused</code>; <code>root_id_reused_as_group_is_refused</code>; <code>remove_then_add_is_one_change</code>; <code>definition_gone_from_git_is_pruned</code>; <code>definition_in_use_gone_from_git_is_broken</code>; <code>reupsert_keeps_one_row</code>; <code>site_types_are_not_seen_by_other_sites</code>.</li>
+<li>Run the named tests; expect failure.</li>
+<li>Implement.</li>
+<li>Run; expect pass; clippy clean with no <code>allow(dead_code)</code> in lists code.</li>
+<li>Commit: <code>Lists: clean-ups from plan 1</code>.</li>
+</ol>
+
+<h2>Part C: Documentation</h2>
+
+<h3>Task 15: BUILDING and scope</h3>
+<p><b>Files:</b> modify <code>BUILDING.html</code> (the Lists section: views, the query, the new routes and events, the worker and the cache; banded tables as the rest) and <code>scope.html</code> (SC-03 progress: views built).</p>
+<ol class="steps">
+<li>Write the changes.</li>
+<li>Open both in the browser pane; check the new tables band and nothing else moved.</li>
+<li>Commit: <code>Lists: BUILDING and scope for views</code>.</li>
+</ol>
+
+<h2>After the last task</h2>
+<ul class="band">
+<li>Run locally: <code>cargo clippy --workspace --all-targets -- -D warnings</code>, <code>node --test web/*.test.mjs</code>, and the new and changed test files.</li>
+<li>In the browser pane, design checks 6 and 7 end to end, and check 10 for the view bar, grid, kanban and expanding rows.</li>
+<li>Record rulings made while building in <code>plans/&lt;date&gt;-lists-views-rulings.html</code>, with the carry-over to plans 3 and 4.</li>
+<li>The full test run is GitHub&rsquo;s <code>check.yml</code>, which needs a push: ask the owner first. Plans 3 and 4 are written after this plan is merged.</li>
+</ul>
+</main>
+</body>
+</html>

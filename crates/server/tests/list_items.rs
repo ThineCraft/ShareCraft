@@ -9,10 +9,13 @@
 
 mod common;
 
+use collab_core::ids::NodeId;
 use common::{Site, TestServer, TestUser, spawn_server};
+use records::{NewEvent, NewSource, SourceKind, SourceMode};
 use reqwest::{Method, StatusCode};
-use revisions::{Author, ListChange};
-use serde_json::{Value, json};
+use revisions::{Author, ColumnKind, ItemRecord, ListChange, SchemaChange, Stamp, TypeRef};
+use serde_json::{Map, Value, json};
+use server::lists::items::changed_fields;
 use uuid::Uuid;
 
 static DATABASE_WIDE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -22,6 +25,12 @@ fn field(column: Uuid) -> Value {
         "column": column, "required": false, "hidden": false, "default": null,
         "read_only": false, "indexed": false, "unique": false
     })
+}
+
+fn field_with_unique(column: Uuid, unique: bool) -> Value {
+    let mut field = field(column);
+    field["unique"] = json!(unique);
+    field
 }
 
 async fn call(
@@ -57,6 +66,7 @@ async fn grant(server: &Site, root: &TestUser, node: Uuid, user: &TestUser, role
 struct World {
     server: TestServer,
     root: TestUser,
+    site: Uuid,
     list: Uuid,
     content_type: Uuid,
     title: Uuid,
@@ -69,6 +79,10 @@ struct World {
 
 impl World {
     async fn new() -> Self {
+        Self::with_unique_title(false).await
+    }
+
+    async fn with_unique_title(unique: bool) -> Self {
         let server = spawn_server().await;
         let root = server.admin("Root").await;
         let (status, site) = call(
@@ -129,7 +143,7 @@ impl World {
             "/api/types",
             Some(json!({
                 "id": content_type, "name": "Purchase order", "description": "",
-                "parent": null, "fields": [field(title)], "changes": [],
+                "parent": null, "fields": [field_with_unique(title, unique)], "changes": [],
                 "groups": [{
                     "id": lines, "name": "Lines", "repeating": true,
                     "fields": [field(product), field(quantity)],
@@ -155,6 +169,7 @@ impl World {
         Self {
             server,
             root,
+            site,
             list,
             content_type,
             title,
@@ -229,6 +244,98 @@ async fn get_item_uses_the_postgresql_version_when_git_is_ahead() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["version"], saved["version"]);
     assert_eq!(body["item"]["values"][w.title.to_string()], "Accepted");
+}
+
+#[tokio::test]
+async fn second_save_resolves_the_type_once() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let before = w.server.state().await.list_cache_stats_for_tests();
+
+    w.add("First").await;
+    let after_first = w.server.state().await.list_cache_stats_for_tests();
+    w.add("Second").await;
+    let after_second = w.server.state().await.list_cache_stats_for_tests();
+
+    assert!(
+        after_first.schema_reads <= before.schema_reads + 1,
+        "one save may resolve the current schema once"
+    );
+    assert_eq!(
+        after_second.schema_reads, after_first.schema_reads,
+        "the second save must reuse the schema-tip cache"
+    );
+    assert_eq!(
+        after_second.map_reads, after_first.map_reads,
+        "the second save must reuse the structure-generation cache"
+    );
+}
+
+#[tokio::test]
+async fn cache_follows_a_type_change() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    w.add("Before").await;
+    let before = w.server.state().await.list_cache_stats_for_tests();
+    let added = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": added, "name": "Added", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title), field(added)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [field(w.serial)], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, saved) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(json!({
+            "values": {
+                (w.title.to_string()): "After",
+                (added.to_string()): "new schema"
+            },
+            "groups": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(saved["item"]["values"][added.to_string()], "new schema");
+    let after = w.server.state().await.list_cache_stats_for_tests();
+    assert!(
+        after.schema_reads > before.schema_reads,
+        "the changed schema tip must replace the cached resolution"
+    );
+    assert!(
+        after.map_reads > before.map_reads,
+        "the changed structure generation must replace the cached map"
+    );
 }
 
 struct LookupFixture {
@@ -466,6 +573,195 @@ async fn history_shows_each_save_with_its_person() {
 }
 
 #[tokio::test]
+async fn history_ignores_column_settings_changes() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let amount = install_amount(&w).await;
+    let mut input = w.item("Before");
+    input["values"][amount.to_string()] = json!("10");
+    let (status, saved) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(saved["item"]["values"][amount.to_string()], "10.00");
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+
+    let mut column = w
+        .server
+        .records_db()
+        .columns(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.record.id == amount)
+        .unwrap()
+        .record;
+    column.kind = ColumnKind::Currency {
+        code: "USD".into(),
+        decimals: 4,
+    };
+    let author = Author {
+        id: w.root.id.0.to_string(),
+        name: "Root".into(),
+    };
+    column.changed = Some(Stamp {
+        at: "2026-12-07T12:00:00Z".into(),
+        by: author.clone(),
+    });
+    let store = w.server.store();
+    let schema_tip = store.schema_tip().unwrap();
+    let schema_revision = store
+        .write_schema(&SchemaChange {
+            author: &author,
+            message: "Change column Amount",
+            expected_tip: schema_tip.as_ref(),
+            columns: std::slice::from_ref(&column),
+            types: &[],
+            removed_columns: &[],
+            removed_types: &[],
+        })
+        .unwrap();
+    w.server
+        .records_db()
+        .apply_schema_change(
+            std::slice::from_ref(&column),
+            &[],
+            w.root.id,
+            &column.level,
+            NewEvent {
+                kind: "column.changed",
+                actor: Some(w.root.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": amount }),
+            },
+            &schema_revision.to_string(),
+        )
+        .await
+        .unwrap();
+
+    let mut changed: ItemRecord = serde_json::from_value(saved["item"].clone()).unwrap();
+    changed.values.insert(w.title.to_string(), json!("After"));
+    changed.modified = Some(Stamp {
+        at: "2026-12-07T12:01:00Z".into(),
+        by: author.clone(),
+    });
+    let list_tip = store.list_tip(w.list).unwrap().unwrap();
+    let changed_revision = store
+        .write_list(&ListChange {
+            author: &author,
+            message: &format!("list: change {item}"),
+            list: w.list,
+            expected_tip: Some(&list_tip),
+            list_record: None,
+            items: &[changed],
+            remove: &[],
+        })
+        .unwrap();
+
+    let (status, history) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}/history", w.list),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(
+        history["versions"].as_array().unwrap().len(),
+        2,
+        "{history}"
+    );
+    assert_eq!(
+        history["versions"][0]["version"],
+        changed_revision.to_string()
+    );
+    assert_eq!(history["versions"][0]["changed"], json!([w.title]));
+    assert_eq!(history["versions"][1]["version"], saved["version"]);
+}
+
+#[test]
+fn missing_equals_null_in_groups() {
+    let list = Uuid::new_v4();
+    let item = Uuid::new_v4();
+    let content_type = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let nested = Uuid::new_v4();
+    let column = Uuid::new_v4();
+    let entry = Uuid::new_v4();
+    let nested_entry = Uuid::new_v4();
+    let author = Author {
+        id: Uuid::new_v4().to_string(),
+        name: "Ann".into(),
+    };
+    let record = |groups: Map<String, Value>| ItemRecord {
+        schema: 1,
+        id: item,
+        list,
+        content_type: TypeRef {
+            id: content_type,
+            version: 1,
+        },
+        values: Map::new(),
+        groups,
+        created: Stamp {
+            at: "2026-12-07T12:00:00Z".into(),
+            by: author.clone(),
+        },
+        modified: None,
+        deleted: None,
+        bin_stage: None,
+        purged: None,
+    };
+    let old = record(
+        json!({
+            (group.to_string()): [{
+                "id": entry,
+                "values": {},
+                "groups": {
+                    (nested.to_string()): [{
+                        "id": nested_entry,
+                        "values": {},
+                        "groups": {}
+                    }]
+                }
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let new = record(
+        json!({
+            (group.to_string()): [{
+                "id": entry,
+                "values": { (column.to_string()): null },
+                "groups": {
+                    (nested.to_string()): [{
+                        "id": nested_entry,
+                        "values": { (Uuid::new_v4().to_string()): null },
+                        "groups": { (Uuid::new_v4().to_string()): null }
+                    }]
+                }
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+
+    assert!(changed_fields(&old, &new).is_empty());
+}
+
+#[tokio::test]
 async fn restore_makes_a_new_version() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
@@ -510,6 +806,167 @@ async fn restore_makes_a_new_version() {
 }
 
 #[tokio::test]
+async fn restore_brings_back_read_only_entry_values() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Before").await;
+    let item = first["item"]["id"].as_str().unwrap();
+    let mut read_only_serial = field(w.serial);
+    read_only_serial["read_only"] = json!(true);
+    let (status, changed_type) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title)],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [read_only_serial], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed_type}");
+    let (status, without_entries) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": first["version"],
+            "values": first["item"]["values"],
+            "groups": { (w.lines.to_string()): [] }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{without_entries}");
+
+    let (status, restored) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items/{item}/restore", w.list),
+        Some(json!({
+            "from": first["version"],
+            "version": without_entries["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    let serials = restored["item"]["groups"][w.lines.to_string()][0]["groups"]
+        [w.serials.to_string()]
+    .as_array()
+    .unwrap();
+    assert_eq!(serials[0]["values"][w.serial.to_string()], "A");
+    assert_eq!(serials[1]["values"][w.serial.to_string()], "B");
+}
+
+#[tokio::test]
+async fn no_op_restore_is_unchanged() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Already current").await;
+    let item = first["item"]["id"].as_str().unwrap();
+
+    let (status, restored) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items/{item}/restore", w.list),
+        Some(json!({ "from": first["version"], "version": first["version"] })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["unchanged"], true);
+    assert_eq!(restored["version"], first["version"]);
+    let (status, history) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}/history", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(
+        history["versions"].as_array().unwrap().len(),
+        1,
+        "{history}"
+    );
+}
+
+#[tokio::test]
+async fn page_names_who_saved() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let ann = w.server.user("Ann").await;
+    let bob = w.server.user("Bob").await;
+    grant(&w.server, &w.root, w.list, &ann, "editor").await;
+    grant(&w.server, &w.root, w.list, &bob, "editor").await;
+    let (status, first) = call(
+        &w.server,
+        &ann,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(w.item("Named savers")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let item = first["item"]["id"].as_str().unwrap();
+    let (status, second) = call(
+        &w.server,
+        &bob,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": first["version"],
+            "values": { (w.title.to_string()): "Saved by Bob" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+
+    let (status, page) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"][0]["created"]["by"]["name"], "Ann");
+    assert_eq!(page["items"][0]["modified"]["by"]["name"], "Bob");
+
+    let (status, query) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/query", w.list),
+        Some(json!({
+            "view": null,
+            "filters": [],
+            "sort": [],
+            "offset": 0,
+            "limit": 25,
+            "tz": "UTC"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{query}");
+    assert_eq!(query["items"][0]["created"]["by"]["name"], "Ann");
+    assert_eq!(query["items"][0]["modified"]["by"]["name"], "Bob");
+}
+
+#[tokio::test]
 async fn restore_from_a_stale_version_is_409() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
@@ -544,14 +1001,12 @@ async fn restore_from_a_stale_version_is_409() {
 #[tokio::test]
 async fn version_of_taken_back_save_is_404() {
     let _shared = DATABASE_WIDE.read().await;
-    let w = World::new().await;
-    let first = w.add("first").await;
-    let second = w.add("second").await;
-    let item = Uuid::parse_str(second["item"]["id"].as_str().unwrap()).unwrap();
-    let mut refused = w.item("refused");
-    refused["version"] = second["version"].clone();
-    refused["groups"][w.lines.to_string()][0]["id"] =
-        first["item"]["groups"][w.lines.to_string()][0]["id"].clone();
+    let w = World::with_unique_title(true).await;
+    let first = w.add("free").await;
+    w.add("taken").await;
+    let item = Uuid::parse_str(first["item"]["id"].as_str().unwrap()).unwrap();
+    let mut refused = w.item("taken");
+    refused["version"] = first["version"].clone();
     let (status, body) = call(
         &w.server,
         &w.root,
@@ -585,6 +1040,7 @@ async fn version_of_taken_back_save_is_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
     let (status, history) = call(
         &w.server,
         &w.root,
@@ -595,7 +1051,7 @@ async fn version_of_taken_back_save_is_404() {
     .await;
     assert_eq!(status, StatusCode::OK, "{history}");
     assert_eq!(history["versions"].as_array().unwrap().len(), 1);
-    assert_eq!(history["versions"][0]["version"], second["version"]);
+    assert_eq!(history["versions"][0]["version"], first["version"]);
 }
 
 #[tokio::test]
@@ -769,7 +1225,199 @@ async fn nested_entries_keep_ids_through_reorder() {
 }
 
 #[tokio::test]
-async fn stale_version_is_409_with_current_item() {
+async fn patch_changes_one_field_and_keeps_groups() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before").await;
+    let id = saved["item"]["id"].as_str().unwrap();
+
+    let (status, changed) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (w.title.to_string()): "After" },
+            "version": saved["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["item"]["values"][w.title.to_string()], "After");
+    assert_eq!(changed["item"]["groups"], saved["item"]["groups"]);
+}
+
+#[tokio::test]
+async fn patch_accepts_uppercase_column_id() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before").await;
+    let id = saved["item"]["id"].as_str().unwrap();
+    let uppercase = w.title.to_string().to_uppercase();
+
+    let (status, changed) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (uppercase.clone()): "After" },
+            "version": saved["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["item"]["values"][w.title.to_string()], "After");
+    assert!(changed["item"]["values"].get(&uppercase).is_none());
+}
+
+#[tokio::test]
+async fn patch_on_group_column_is_422() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before").await;
+    let id = saved["item"]["id"].as_str().unwrap();
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (w.product.to_string()): "Table" },
+            "version": saved["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_value");
+    assert_eq!(body["column"], w.product.to_string());
+}
+
+#[tokio::test]
+async fn patch_read_only_column_is_422() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before").await;
+    let id = saved["item"]["id"].as_str().unwrap();
+    let mut read_only_title = field(w.title);
+    read_only_title["read_only"] = json!(true);
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [read_only_title],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [field(w.product), field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [field(w.serial)], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (w.title.to_string()): "After" },
+            "version": saved["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_value");
+    assert_eq!(body["column"], w.title.to_string());
+}
+
+#[tokio::test]
+async fn patch_from_stale_version_is_409_with_version() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Before").await;
+    let id = first["item"]["id"].as_str().unwrap();
+    let path = format!("/api/lists/{}/items/{id}", w.list);
+    let (status, current) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &path,
+        Some(json!({
+            "values": { (w.title.to_string()): "Current" },
+            "version": first["version"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &path,
+        Some(json!({
+            "values": { (w.title.to_string()): "Stale" },
+            "version": first["version"]
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "item_changed");
+    assert_eq!(body["item"]["values"][w.title.to_string()], "Current");
+    assert_eq!(body["version"], current["version"]);
+}
+
+#[tokio::test]
+async fn patch_makes_one_version_in_history() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let first = w.add("Before").await;
+    let id = first["item"]["id"].as_str().unwrap();
+    let (status, changed) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{id}", w.list),
+        Some(json!({
+            "values": { (w.title.to_string()): "After" },
+            "version": first["version"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+
+    let (status, history) = call(
+        &w.server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{id}/history", w.list),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "{history}");
+    assert_eq!(versions[0]["version"], changed["version"]);
+    assert_eq!(versions[1]["version"], first["version"]);
+}
+
+#[tokio::test]
+async fn item_changed_carries_version() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
     let first = w.add("one").await;
@@ -801,6 +1449,7 @@ async fn stale_version_is_409_with_current_item() {
         body["item"]["values"][w.title.to_string()],
         current["item"]["values"][w.title.to_string()]
     );
+    assert_eq!(body["version"], current["version"]);
 }
 
 #[tokio::test]
@@ -855,8 +1504,8 @@ async fn bad_values_are_refused_before_git() {
     let w = World::new().await;
     let tip = w.server.store().list_tip(w.list).unwrap();
     let mut body = w.item("bad");
-    body["groups"][w.lines.to_string()][0]["values"][w.quantity.to_string()] = json!(9);
-    let (status, _) = call(
+    body["groups"][w.lines.to_string()][0]["values"][w.quantity.to_string()] = json!(9.5);
+    let (status, body) = call(
         &w.server,
         &w.root,
         Method::POST,
@@ -864,12 +1513,14 @@ async fn bad_values_are_refused_before_git() {
         Some(body),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_value");
+    assert_eq!(body["column"], w.quantity.to_string());
     assert_eq!(w.server.store().list_tip(w.list).unwrap(), tip);
 }
 
 #[tokio::test]
-async fn refused_write_is_taken_back() {
+async fn entry_id_of_another_item_is_422() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;
     let first = w.add("first").await;
@@ -890,11 +1541,9 @@ async fn refused_write_is_taken_back() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "invalid_value");
     assert_eq!(body["column"], w.lines.to_string());
+    assert_eq!(body["reason"], "entry_id_taken");
     let after = w.server.store().list_tip(w.list).unwrap();
-    assert_ne!(
-        after, before,
-        "the refusal is recorded by a take-back commit"
-    );
+    assert_eq!(after, before, "the refusal happens before Git");
     let after = after.unwrap();
     let (synced_tip, unavailable): (Option<String>, bool) =
         sqlx::query_as("select synced_tip, unavailable from lists where id = $1")
@@ -1316,4 +1965,403 @@ async fn one_line_matches_both_conditions() {
     .await
     .unwrap();
     assert!(exists);
+}
+
+#[tokio::test]
+async fn rebuilt_usage_matches_reserved_bytes() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::with_unique_title(true).await;
+    let mut saved = w.add("First version").await;
+    for title in ["Second version is longer", "Third"] {
+        let mut update = json!({
+            "version": saved["version"],
+            "values": saved["item"]["values"],
+            "groups": saved["item"]["groups"]
+        });
+        update["values"][w.title.to_string()] = json!(title);
+        let (status, changed) = call(
+            &w.server,
+            &w.root,
+            Method::PUT,
+            &format!(
+                "/api/lists/{}/items/{}",
+                w.list,
+                saved["item"]["id"].as_str().unwrap()
+            ),
+            Some(update),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        saved = changed;
+    }
+    let another = w.add("Taken").await;
+    let item = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    let mut refused = w.item("Taken");
+    refused["version"] = saved["version"].clone();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(refused),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let another_id = Uuid::parse_str(another["item"]["id"].as_str().unwrap()).unwrap();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::DELETE,
+        &format!(
+            "/api/lists/{}/items/{another_id}?version={}",
+            w.list,
+            another["version"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, restored) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{another_id}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+
+    let db = w.server.records_db();
+    let reserved = db.site_usage(NodeId(w.site)).await.unwrap().used;
+    assert!(reserved > 0);
+    sqlx::query("update site_usage set used = 0 where site_id = $1")
+        .bind(w.site)
+        .execute(db.test_pool())
+        .await
+        .unwrap();
+    db.flag_usage_rebuild().await.unwrap();
+    let report = server::reconcile_usage(w.server.state().await).await;
+    assert!(report.rebuilt, "{report}");
+    let rebuilt = db.site_usage(NodeId(w.site)).await.unwrap().used;
+
+    assert_eq!(rebuilt, reserved);
+    assert!(!db.usage_rebuild_flagged().await.unwrap());
+}
+
+#[tokio::test]
+async fn unreadable_list_keeps_rebuild_flagged_and_other_sites_are_rebuilt() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    w.add("Unreadable").await;
+    let (status, site) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/sites",
+        Some(json!({ "name": "Other team" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let other_site = Uuid::parse_str(site["id"].as_str().unwrap()).unwrap();
+    let (status, list) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/sites/{other_site}/lists"),
+        Some(json!({
+            "name": "Other orders", "type": w.content_type, "description": ""
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{list}");
+    let other_list = Uuid::parse_str(list["id"].as_str().unwrap()).unwrap();
+    let (status, saved) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{other_list}/items"),
+        Some(w.item("Still counted")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    let db = w.server.records_db();
+    let other_reserved = db.site_usage(NodeId(other_site)).await.unwrap().used;
+    assert!(other_reserved > 0);
+
+    let repo = gix::open(w.server.library()).unwrap();
+    let blob = repo.write_blob(b"not a commit").unwrap().detach();
+    let list_ref = revisions::list_ref(w.list);
+    repo.reference(
+        list_ref.as_str(),
+        blob,
+        gix::refs::transaction::PreviousValue::Any,
+        "test unreadable list history",
+    )
+    .unwrap();
+    sqlx::query("update site_usage set used = 0 where site_id = any($1)")
+        .bind([w.site, other_site])
+        .execute(db.test_pool())
+        .await
+        .unwrap();
+    db.flag_usage_rebuild().await.unwrap();
+
+    let report = server::reconcile_usage(w.server.state().await).await;
+
+    assert!(report.rebuilt, "{report}");
+    assert_eq!(
+        db.site_usage(NodeId(other_site)).await.unwrap().used,
+        other_reserved
+    );
+    assert!(db.usage_rebuild_flagged().await.unwrap());
+}
+
+#[tokio::test]
+async fn connecting_and_disconnecting_a_library_keeps_list_bytes() {
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    w.add("Counted list item").await;
+    let db = w.server.records_db();
+    let before = db.site_usage(NodeId(w.site)).await.unwrap().used;
+    assert!(before > 0);
+    let (status, library) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/sites/{}/libraries", w.site),
+        Some(json!({ "name": "Mirror" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{library}");
+    let library = NodeId(Uuid::parse_str(library["id"].as_str().unwrap()).unwrap());
+
+    db.connect_source(&NewSource {
+        library,
+        kind: SourceKind::Github,
+        owner: "octo".into(),
+        repo: "docs".into(),
+        branch: "main".into(),
+        folder: String::new(),
+        location: None,
+        mode: SourceMode::ReadOnly,
+        token: None,
+        poll_seconds: 300,
+        connected_by: w.root.id,
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.site_usage(NodeId(w.site)).await.unwrap().used, before);
+
+    db.disconnect_source(library).await.unwrap();
+    assert_eq!(db.site_usage(NodeId(w.site)).await.unwrap().used, before);
+}
+
+struct SingleGroups {
+    list: Uuid,
+    details: Uuid,
+    lines: Uuid,
+    packaging: Uuid,
+}
+
+/// A second list whose type has a root-level single group and a single group nested in a
+/// repeating one.
+async fn install_single_groups(w: &World) -> SingleGroups {
+    let content_type = Uuid::new_v4();
+    let details = Uuid::new_v4();
+    let lines = Uuid::new_v4();
+    let packaging = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": content_type, "name": "Visit", "description": "", "parent": null,
+            "fields": [field(w.title)], "changes": [],
+            "groups": [
+                {
+                    "id": details, "name": "Details", "repeating": false,
+                    "fields": [field(w.product)], "groups": []
+                },
+                {
+                    "id": lines, "name": "Lines", "repeating": true,
+                    "fields": [field(w.quantity)],
+                    "groups": [{
+                        "id": packaging, "name": "Packaging", "repeating": false,
+                        "fields": [field(w.serial)], "groups": []
+                    }]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/sites/{}/lists", w.site),
+        Some(json!({ "name": "Visits", "type": content_type, "description": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    SingleGroups {
+        list: Uuid::parse_str(body["id"].as_str().unwrap()).unwrap(),
+        details,
+        lines,
+        packaging,
+    }
+}
+
+#[tokio::test]
+async fn an_item_whose_type_has_single_groups_is_created_and_updated() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let s = install_single_groups(&w).await;
+    let (status, created) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", s.list),
+        Some(json!({
+            "values": { (w.title.to_string()): "Visit 1" },
+            "groups": {
+                (s.details.to_string()): [
+                    { "values": { (w.product.to_string()): "Desk" }, "groups": {} }
+                ],
+                (s.lines.to_string()): [{
+                    "values": { (w.quantity.to_string()): "2" },
+                    "groups": { (s.packaging.to_string()): [
+                        { "values": { (w.serial.to_string()): "Box" }, "groups": {} }
+                    ] }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let item = created["item"]["id"].as_str().unwrap();
+    let details = &created["item"]["groups"][s.details.to_string()];
+    assert_eq!(details[0]["values"][w.product.to_string()], "Desk");
+    let line = &created["item"]["groups"][s.lines.to_string()][0];
+    assert_eq!(
+        line["groups"][s.packaging.to_string()][0]["values"][w.serial.to_string()],
+        "Box"
+    );
+
+    let mut groups = created["item"]["groups"].clone();
+    groups[s.details.to_string()][0]["values"][w.product.to_string()] = json!("Chair");
+    groups[s.lines.to_string()]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "values": { (w.quantity.to_string()): "3" },
+            "groups": { (s.packaging.to_string()): [
+                { "values": { (w.serial.to_string()): "Crate" }, "groups": {} }
+            ] }
+        }));
+    let (status, updated) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", s.list),
+        Some(json!({
+            "version": created["version"],
+            "values": created["item"]["values"],
+            "groups": groups
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(
+        updated["item"]["groups"][s.details.to_string()][0]["id"],
+        created["item"]["groups"][s.details.to_string()][0]["id"],
+        "a single group keeps its entry id"
+    );
+    assert_eq!(
+        updated["item"]["groups"][s.lines.to_string()]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (status, second) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", s.list),
+        Some(json!({ "values": { (w.title.to_string()): "Visit 2" }, "groups": {} })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a second item gets its own single-group entries: {second}"
+    );
+}
+
+#[tokio::test]
+async fn first_save_after_a_single_group_is_added_to_the_type() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Before details").await;
+    let item = saved["item"]["id"].as_str().unwrap();
+    let note = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": note, "name": "Note", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let details = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.title)],
+            "groups": [
+                {
+                    "id": w.lines, "name": "Lines", "repeating": true,
+                    "fields": [field(w.product), field(w.quantity)],
+                    "groups": [{
+                        "id": w.serials, "name": "Serial numbers", "repeating": true,
+                        "fields": [field(w.serial)], "groups": []
+                    }]
+                },
+                {
+                    "id": details, "name": "Details", "repeating": false,
+                    "fields": [field(note)], "groups": []
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, updated) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": saved["version"],
+            "values": { (w.title.to_string()): "After details" },
+            "groups": saved["item"]["groups"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(
+        updated["item"]["groups"][details.to_string()][0]["id"].is_string(),
+        "{updated}"
+    );
 }
