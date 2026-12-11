@@ -120,9 +120,9 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 <tr><td>Drag a heading&rsquo;s edge to resize; double-click to fit</td><td>A Resize button</td><td>Drag the edge; double-click to fit. The edge can take focus and moves 10 px with the arrow keys. Widths stay 60 to 800 px</td></tr>
 <tr><td>Coloured templates for values</td><td>Plain text</td><td>Choice values show as badges in their choice&rsquo;s colour</td></tr>
 <tr><td>Page numbers and a total</td><td>Previous and Next</td><td>Numbered pages, the total, and page sizes of 25, 50, 100 and 200</td></tr>
-<tr><td>Editing one field in the grid</td><td>Double-click, Enter or F2</td><td>Kept. Leaving the cell saves; Escape cancels</td></tr>
-<tr><td>Chips view, with a compact sort and filter bar</td><td>None</td><td>Added (D236). Chips and kanban show a bar with one button per column that opens sort and filter</td></tr>
-<tr><td>Kanban from a field and fixed columns</td><td>Any single-choice field; drag to change it</td><td>Kept. Read-only fields may be used as lanes, but their cards can&rsquo;t be dragged</td></tr>
+<tr><td>Editing one field in the grid</td><td>Double-click, Enter or F2</td><td>Kept, and leaving the cell now saves too; today only Enter does. Escape cancels. If the value is refused, the cell stays open with the reason</td></tr>
+<tr><td>Chips view, with a compact sort and filter bar</td><td>None</td><td>Added (D236). Chips show one page at a time with the same pager as the table; kanban still loads every match. Chips and kanban show a bar with one button per column that opens sort and filter</td></tr>
+<tr><td>Kanban from a field and fixed columns</td><td>Any single-choice field people can edit; drag to change it</td><td>Kept. Read-only fields may now be used as lanes too, but their cards can&rsquo;t be dragged</td></tr>
 <tr><td>Print view</td><td>None</td><td>Printing the page leaves out the toolbars, icons and panel, and prints the rows on screen</td></tr>
 <tr><td>Pinned items (stored, not shown)</td><td>Working</td><td>Kept</td></tr>
 </tbody></table></div>
@@ -157,7 +157,7 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 <h3>What saves itself</h3>
 <p>Filters, sorts, columns, widths, mode, page size, pins, and the chip and kanban settings. The page number, open rows and search text don&rsquo;t save.</p>
 <ol class="band">
-<li>The change shows at once, and a save follows 800 ms after the last change. Leaving the page sends a waiting save immediately.</li>
+<li>The change shows at once, and a save follows 800 ms after the last change. Leaving the page sends a waiting save immediately. Two cases can lose the last change: a view too large for the browser to send while closing (about 64 KB), and a first save still under way. If a change is still unsaved, the browser&rsquo;s own &ldquo;Leave site?&rdquo; question appears.</li>
 <li>If the open view is the person&rsquo;s own, it is updated.</li>
 <li>If it is a shared view or All items, the first change creates the person&rsquo;s copy, with the same name and the shared view as its parent. Later changes update that copy.</li>
 <li>Opening a view changes nothing and saves nothing.</li>
@@ -172,7 +172,7 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 <li><b>Choosing a view.</b> Shared views first, then the person&rsquo;s own. A shared view they have changed shows * and opens their copy. The last view opened is remembered in that browser, as now. Otherwise the list&rsquo;s default opens.</li>
 <li><b>New view.</b> Copies the open view, names it and opens the editor.</li>
 <li><b>Reset to shared view.</b> Deletes the automatic copy and shows the shared view. On All items it returns to every field in type order. A view the person made on purpose from a shared one is set back to its parent&rsquo;s settings and kept.</li>
-<li><b>For site managers.</b> &ldquo;Update for everyone&rdquo; writes the person&rsquo;s copy to its shared view, then deletes the copy. &ldquo;Save as shared view&rdquo; and &ldquo;Make default&rdquo; stay. If the shared view changed meanwhile, nothing is overwritten: the page says so and loads the new one.</li>
+<li><b>For site managers.</b> &ldquo;Update for everyone&rdquo; writes the person&rsquo;s copy to its shared view, then deletes the copy. &ldquo;Save as shared view&rdquo; and &ldquo;Make default&rdquo; stay. Publishing asks for the view&rsquo;s name, filled in with the shared view&rsquo;s present name, so a copy&rsquo;s &ldquo; (mine)&rdquo; is never published. Each automatic copy records a fingerprint of the shared view it was made from (<code>base</code>). If that shared view has changed since, nothing is overwritten: the page says so, keeps the copy, and the manager chooses to publish theirs anyway or reset to the new one. Changes to other shared views don&rsquo;t matter. A copy with no fingerprint is treated as changed.</li>
 <li><b>Deleting.</b> A person can delete their own views, a manager shared ones. If a shared view is deleted, people&rsquo;s copies of it stay as ordinary personal views, and lose the <code>auto</code> mark.</li>
 </ul>
 <h3>The view editor</h3>
@@ -188,7 +188,7 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 | Delete view            Cancel    Save   |
 +-----------------------------------------+
 </pre>
-<p>Shown columns come first, in order, then the hidden ones. Drag the handle by mouse or touch, or focus it and use the arrow keys; each move is announced to screen readers. A switch shows or hides a column. Hidden fields of the type and repeating-group fields are not listed, but any already in the view are kept in place. Save applies and stores the change under the rules above. Renaming is possible only for a view the person owns; for a shared view it is part of &ldquo;Update for everyone&rdquo;. In chips mode the editor also has the chip&rsquo;s field and colour; in kanban mode, the lane field and lane order.</p>
+<p>Shown columns come first, in order, then the hidden ones. Drag the handle by mouse or touch, or focus it and use the arrow keys; each move is announced to screen readers. A switch shows or hides a column. It lists the item&rsquo;s own fields, as the table does today. Hidden fields and fields inside groups, repeating or single, are not listed, but any already in the view are kept in place. Save applies and stores the change under the rules above. Renaming is possible only for a view the person owns; for a shared view it is part of &ldquo;Update for everyone&rdquo;. In chips mode the editor also has the chip&rsquo;s field and colour; in kanban mode, the lane field and lane order.</p>
 
 <h2>8. The side panel</h2>
 <pre>
@@ -227,7 +227,7 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 <tr><td>Yes/no</td><td>Switch</td></tr>
 <tr><td>Choice</td><td>Drop-down with coloured values; checkboxes when several are allowed</td></tr>
 <tr><td>Person, lookup</td><td>Search box with matches as you type, and the chosen names shown with a remove button</td></tr>
-<tr><td>Repeating group</td><td>One block per entry: add, remove, and drag or arrow keys to reorder. Nested groups sit inside their entry. At most 1,000 entries per group, as now</td></tr>
+<tr><td>Repeating group</td><td>One block per entry: add, remove, and drag or arrow keys to reorder. Nested groups sit inside their entry. At most 1,000 entries of one group in an item, counted across all its parents, which is the server&rsquo;s rule. The page allows 1,000 under each parent today</td></tr>
 </tbody></table></div>
 
 <h2>9. How it is built</h2>
@@ -242,9 +242,9 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 <p><b>Between Rust and JavaScript.</b> JavaScript sends an event, such as &ldquo;filter set&rdquo;, &ldquo;row clicked&rdquo; or &ldquo;answer received&rdquo;. Rust answers with what to draw and what to do next: send this request, start this timer, ask this question. Rust never touches the page, the network or the clock, so all behaviour can be tested with ordinary Rust tests. Typed text stays in the control until it is sent as an event, and redrawing never takes the focus or the cursor from a field being typed in.</p>
 <p><b>Late answers.</b> Each request carries a number, and an answer that is no longer wanted is ignored. An old page of results can&rsquo;t replace a newer one.</p>
 <p><b>After an upgrade.</b> The script and the WebAssembly each carry a protocol number. If they differ, the page fetches both again past the browser&rsquo;s cache and reloads once. If they still differ, it asks the person to reload later.</p>
-<p><b>Other code.</b> The content-types page uses only the date conversions in <code>list-values.js</code>, which stay in JavaScript (D241). In-place editing and kanban (<code>grid-model.js</code>) use the value checks, and move to the Rust ones.</p>
-<p><b>Server changes.</b> The new date condition in queries, the chips mode and <code>chips</code> settings (<code>{"label": column, "colour": column or null}</code>), the <code>auto</code> mark, and a larger limit for view requests, because today&rsquo;s 16 KiB is less than the largest allowed view. The routes stay the same. Deleting a copy and updating the shared view are two requests; if the second fails, the copy is still there and nothing is lost.</p>
-<p><b>Going back.</b> Once someone stores a view with chips or a counted date, an older ShareCraft can&rsquo;t read that list&rsquo;s views. Returning to an older version needs a backup, as with earlier upgrades.</p>
+<p><b>Other code.</b> The content-types page uses only the date conversions in <code>list-values.js</code>, which stay in JavaScript (D241). In-place editing (<code>grid-model.js</code>) uses the value checks and moves to the Rust ones. The lane rules in <code>kanban-model.js</code> move to Rust as well.</p>
+<p><b>Server changes.</b> The new date condition in queries, the chips mode and <code>chips</code> settings (<code>{"label": column, "colour": column or null}</code>), the <code>auto</code> mark, the <code>base</code> fingerprint, and a larger size limit for saving views and for queries, which carry the same filters. Today&rsquo;s 16 KiB is less than the largest allowed view. The routes stay the same. Deleting a copy and updating the shared view are two requests; if the second fails, the copy is still there and nothing is lost.</p>
+<p><b>Going back.</b> Once someone stores a view with chips or a counted date, an older ShareCraft can&rsquo;t read what was stored. For a shared view that stops the whole list: its items don&rsquo;t show for anyone. For a personal view it stops that person&rsquo;s views. Returning to an older version needs a backup, as with earlier upgrades.</p>
 <p><b>Size.</b> Target for the lists WebAssembly: at most 500 KB before compression. The document editor&rsquo;s is 312 KB.</p>
 
 <h2>10. How it is checked</h2>
