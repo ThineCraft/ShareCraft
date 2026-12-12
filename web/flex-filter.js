@@ -4,6 +4,7 @@
 
 import { choiceBadge } from './choice-badge.js';
 import { h } from './common.js';
+import { isEnter, labelled, reasonLine, textBox } from './dialog-fields.js';
 import { dialogShell, openDialog } from './flex-dialog.js';
 import { keyed } from './keyed.js';
 import { formatValue } from './list-values.js';
@@ -90,58 +91,12 @@ export function conditionText(condition, column, locale, labels) {
 
 // Fields.
 
-// An Enter meant for the dialog: the one that opened it may still be held down, and one can be for an
-// input method.
-const isEnter = (event) => event.key === 'Enter' && !event.repeat && !event.isComposing;
-
 // The inputs in which Enter is not OK: in the search box it searches.
 const NOT_OK = ['checkbox', 'search'];
 
-let lastId = 0;
-
-// A line for the reason `control` was refused. It keeps its place while empty, so that nothing moves.
-function reasonLine(control) {
-  lastId += 1;
-  const line = h('p', { id: `filter-reason-${lastId}`, class: 'filter-reason', role: 'alert' });
-  return {
-    line,
-    say(reason) {
-      line.textContent = reason ?? '';
-      if (reason) {
-        control.setAttribute('aria-invalid', 'true');
-        control.setAttribute('aria-describedby', line.id);
-      } else {
-        control.removeAttribute('aria-invalid');
-        control.removeAttribute('aria-describedby');
-      }
-    },
-  };
-}
-
-// A control with its label and its reason. `alone()` is the draft with this field only, which tells
-// whose reason it is when Rust refuses the whole. `before` and `after` stand beside the control.
-function field(label, control, alone, { before = null, after = null } = {}) {
-  const { line, say } = reasonLine(control);
-  control.id = `${line.id}-control`;
-  return {
-    element: h('div', { class: 'filter-field' },
-      h('label', { for: control.id }, label),
-      h('div', { class: 'filter-line' }, before, control, after),
-      line),
-    control,
-    alone,
-    say,
-    focus: () => control.focus(),
-    // A date typed in part reads as empty. This text is refused, where empty would mean no limit.
-    read: () => (control.validity?.badInput ? 'unfinished' : control.value),
-  };
-}
-
-function textBox(attributes, value) {
-  const input = h('input', { type: 'text', autocomplete: 'off', ...attributes });
-  input.value = value ?? '';
-  return input;
-}
+// A labelled control. `alone()` is the draft with this field only, which tells whose reason it is when
+// Rust refuses the whole.
+const field = (label, control, alone, beside) => ({ ...labelled(label, control, beside), alone });
 
 function choose(options, value, label = null) {
   const select = h('select', { 'aria-label': label }, ...options.map(([id, text]) => h('option', { value: id }, text)));

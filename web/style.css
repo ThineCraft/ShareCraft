@@ -2746,6 +2746,45 @@ table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
 .cell-reason{display:block;padding:var(--space-1);background:var(--paper);color:var(--stop-ink);font-size:var(--text-sm)}
 .choice-badge{display:inline-flex;align-items:center;gap:var(--space-1);max-width:100%;margin:0 var(--space-1) var(--space-1) 0;padding:0 var(--space-2);border:1px solid var(--line);border-radius:var(--radius-pill);color:var(--text);font-size:var(--text-sm);line-height:20px}
 .choice-mark{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none;forced-color-adjust:none}
+/* the view bar (flex-views.js). The room for the save state and its Retry is always kept, so the bar
+   looks the same whatever it says. */
+.view-bar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3);margin-bottom:var(--space-3)}
+.view-bar>.menu-wrap{min-width:0;max-width:100%}
+.view-picker{min-width:0;max-width:100%}
+.view-picker .view-title{max-width:40ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.view-picker .icon{width:18px;height:18px;flex:none}
+.view-menu{max-height:min(70vh,560px);overflow-y:auto}
+.view-menu .view-title{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.view-menu [role=menuitemradio]{gap:var(--space-2)}
+.view-save{display:flex;align-items:center;gap:var(--space-2);min-height:var(--control-sm);margin-left:auto;color:var(--muted);font-size:var(--text-sm)}
+.view-save-text{min-width:9ch}
+.unseen{visibility:hidden}
+.view-note>.note,.view-note .row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3)}
+/* the view editor (view-dialogs.js) */
+.view-name{font-weight:600}
+.view-columns{margin:0;user-select:none}
+.view-columns .view-column{flex-wrap:nowrap;gap:var(--space-2);padding:0 var(--space-2);background:var(--paper)}
+/* the band is see-through, and a dragged row lies over others */
+.view-columns .view-column:nth-child(even){background:linear-gradient(var(--band),var(--band)),var(--paper)}
+.view-columns .check{flex:1;min-width:0;min-height:var(--control)}
+.view-columns .check>input{flex:none}
+.view-columns .check>span{min-width:0}
+.view-editor-buttons>.danger{margin-right:auto}
+dialog button[aria-disabled=true]{opacity:.7;cursor:progress}
+/* items put in order by dragging (drag-order.js): the others make room, and the dragged one lies on top */
+.drag-handle{flex:none;min-width:var(--control);min-height:var(--control);padding:0;border-color:transparent;background:transparent;color:var(--muted);cursor:grab;touch-action:none}
+.drag-handle:hover{background:var(--soft);border-color:var(--line);color:var(--text);box-shadow:none}
+.drag-handle .icon{width:18px;height:18px}
+.reordering,.reordering .drag-handle{cursor:grabbing}
+.reordering>:not(.dragged){transition:transform var(--dur-fast) var(--ease)}
+.reordering>.dragged{position:relative;z-index:1;box-shadow:var(--shadow-2)}
+@media (pointer:coarse){.drag-handle{min-width:var(--control-touch);min-height:var(--control-touch)}}
+@media (max-width:700px){
+ .view-bar>.menu-wrap{flex:1}
+ .view-picker{width:100%;justify-content:space-between}
+ .view-save{flex-basis:100%;margin-left:0}
+}
+@media (forced-colors:active){.reordering>.dragged{outline:2px solid Highlight;outline-offset:-2px}}
 /* the filters of the open view (filter-strip.js) */
 .filter-strip{display:flex;align-items:flex-start;gap:var(--space-3);margin-bottom:var(--space-3)}
 .filter-strip>button{flex:none;margin-left:auto}
@@ -2754,14 +2793,15 @@ table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
 .filter-chip-open:is(*,:hover){display:block;min-width:0;max-width:40ch;min-height:var(--control-sm);padding:0 0 0 var(--space-3);border:0;border-radius:var(--radius-pill);background:transparent;box-shadow:none;color:var(--text);font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .filter-chip-open:hover{text-decoration:underline}
 .filter-chip .chip-remove{flex:none}
-/* the filter dialogs (flex-filter.js). The lines for a reason, the days and the search's state keep
-   their height while empty, and the matches theirs, so that nothing moves. */
-.filter-field>label{display:block;margin-bottom:var(--space-1);color:var(--muted);font-size:var(--text-sm)}
-.filter-line{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
-.filter-line>input{flex:1;width:auto;min-width:80px}
+/* the fields of the list pages' dialogs (dialog-fields.js), and the filter dialogs (flex-filter.js).
+   The lines for a reason, the days and the search's state keep their height while empty, and the
+   matches theirs, so that nothing moves. */
+.dialog-field>label{display:block;margin-bottom:var(--space-1);color:var(--muted);font-size:var(--text-sm)}
+.dialog-line{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
+.dialog-line>input{flex:1;width:auto;min-width:80px}
 .filter-mode{display:flex;align-items:center;gap:var(--space-2);margin-bottom:var(--space-3)}
-:is(.filter-reason,.filter-days,.filter-status){min-height:calc(var(--leading-tight) * 1em);margin:var(--space-1) 0 var(--space-2);font-size:var(--text-sm);line-height:var(--leading-tight)}
-.filter-reason{color:var(--stop-ink)}
+:is(.dialog-reason,.filter-days,.filter-status){min-height:calc(var(--leading-tight) * 1em);margin:var(--space-1) 0 var(--space-2);font-size:var(--text-sm);line-height:var(--leading-tight)}
+.dialog-reason{color:var(--stop-ink)}
 .filter-all{min-height:var(--control-sm);padding:0 var(--space-2)}
 .filter-list{margin:0}
 .filter-list li{padding:0 var(--space-2)}

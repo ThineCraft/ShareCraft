@@ -8,7 +8,7 @@
 // `{ row, column, name, changed, refused }`, or `null` when none is open or it is being saved, and
 // `leave()` is the event that finishes it, or `null`. `hooks` holds the parts that show things:
 // `ask(question)` resolves to whether the person agreed, `say(text)`, `focus(target)`,
-// `highlight(row)`, and `remember(view)` when a later task needs it. A missing hook does nothing.
+// `highlight(row)`, and `remember(view)`. A missing hook does nothing.
 
 // Events that come by themselves. What is half typed in a cell is not finished for them.
 const BACKGROUND = new Set(['started', 'answered', 'save_timer', 'confirmed', 'leaving']);
@@ -19,9 +19,18 @@ const READS = new Set(['load_views', 'run_query', 'get_row']);
 
 const sameCell = (one, other) => one.row === other?.row && one.column === other?.column;
 
+/** Whether an effect tells the person something. */
+export const speaks = ({ effect }) => effect === 'say' || effect === 'ask';
+
 /**
- * Returns `{ send(event), busy() }`. `send` queues an event; `busy()` says whether leaving the page
- * would lose something: a save is out, or a cell has text that is not saved.
+ * Returns `{ send(event), attempt(event, judge), busy() }`. `send` queues an event; `busy()` says
+ * whether leaving the page would lose something: a save is out, or a cell has text that is not saved.
+ *
+ * `attempt` sends an event for a dialog that stays open until it is known how that went. From then on
+ * `judge(event, { effects }, own)` is called for every event that was handled, once the screen is
+ * drawn; `own` says that it is the attempt's. It returns `undefined` to wait, or whether the attempt
+ * went well. The promise resolves to `{ ok, reason, question }`. When the attempt was refused, what
+ * that update says and asks is in `reason` and `question`, for the dialog to show in place of the page.
  */
 export function createPort({
   client,
@@ -38,11 +47,21 @@ export function createPort({
   let saves = 0;
   let saveTimer = null;
 
+  // The attempts whose outcome is not known yet: `{ judge, resolve }`.
+  let attempts = [];
+
   const stamp = (event) => ({ ...event, new_id: newId() });
 
   function send(event) {
-    queue.push(stamp(event));
+    queue.push({ event: stamp(event) });
     drain();
+  }
+
+  function attempt(event, judge) {
+    return new Promise((resolve) => {
+      queue.push({ event: stamp(event), attempted: { judge, resolve } });
+      drain();
+    });
   }
 
   // Handles what is queued, one event after another. Nothing here is awaited, so an event that
@@ -52,10 +71,11 @@ export function createPort({
     running = true;
     try {
       while (queue.length > 0) {
-        const event = queue.shift();
+        const { event, attempted } = queue.shift();
         const leaving = leavesCell(event) ? cell.leave() : null;
         if (leaving) apply(stamp(leaving));
-        apply(event);
+        if (attempted) attempts.push(attempted);
+        apply(event, attempted);
       }
     } finally {
       running = false;
@@ -69,16 +89,34 @@ export function createPort({
     return event.event !== 'start_cell' || !sameCell(event, cell.state());
   }
 
-  function apply(event) {
+  function apply(event, attempted = null) {
     const open = ENDS_CELL.has(event.event) ? null : cell.state();
     const update = JSON.parse(client.handle(JSON.stringify(event)));
     if (update.screen) draw(update.screen);
-    for (const effect of update.effects ?? []) run(effect);
+    for (const effect of judged(event, update.effects ?? [], attempted)) run(effect);
     // The cell went with its row or column, and what was typed in it with the cell. Rust doesn't
     // know of text it wasn't given; of a value it refused it speaks itself.
     if (open?.changed && !open.refused && !sameCell(open, cell.state())) {
       hooks.say?.(`${open.name} was not saved.`);
     }
+  }
+
+  // Settles the attempts that this update decides. Returns the effects left for the page.
+  function judged(event, effects, attempted) {
+    let left = effects;
+    attempts = attempts.filter((each) => {
+      const ok = each.judge(event, { effects }, each === attempted);
+      if (ok === undefined) return true;
+      const told = ok ? [] : effects.filter(speaks);
+      left = left.filter((effect) => !told.includes(effect));
+      each.resolve({
+        ok,
+        reason: told.find(({ effect }) => effect === 'say')?.text ?? null,
+        question: told.find(({ effect }) => effect === 'ask')?.question ?? null,
+      });
+      return false;
+    });
+    return left;
   }
 
   function run(effect) {
@@ -142,6 +180,7 @@ export function createPort({
 
   return {
     send,
+    attempt,
     busy: () => saves > 0 || Boolean(cell.state()?.changed),
   };
 }

@@ -5,7 +5,7 @@ import { h } from './common.js';
 import { createLabels } from './filter-labels.js';
 import { conditionText, openFilter } from './flex-filter.js';
 import { childFor, keyed } from './keyed.js';
-import { viewKey } from './same-view.js';
+import { followView } from './same-view.js';
 
 /**
  * Draws the strip in `root`. `columns` maps the identifiers of all the list's columns to the columns.
@@ -24,6 +24,8 @@ export function create({ root, send, columns, source, wasm, locale, today, hooks
 
   // The open view as of the last drawing.
   let view = { columns: [], filters: [], sort: [] };
+  const follow = followView();
+  let opened = 0;
   const labels = createLabels({ source, changed: drawChips });
 
   clearAll.addEventListener('click', () => send({ event: 'clear_all' }));
@@ -75,7 +77,7 @@ export function create({ root, send, columns, source, wasm, locale, today, hooks
 
   async function open(id, opener) {
     const column = columns.get(id);
-    const openedFor = viewKey(view);
+    const openedFor = opened;
     const result = await openFilter({
       column,
       condition: view.filters.find((filter) => filter.column === id)?.condition ?? null,
@@ -87,7 +89,7 @@ export function create({ root, send, columns, source, wasm, locale, today, hooks
     });
     if (result !== undefined) {
       // The view may have changed meanwhile, or another may have opened.
-      if (viewKey(view) !== openedFor) {
+      if (opened !== openedFor) {
         hooks.say(`Another view is open now, so the filter on ${column.name} was not changed.`);
       } else if ([...view.columns, ...view.filters].some((each) => each.column === id)) {
         send({ event: 'set_filter', column: id, condition: result });
@@ -104,6 +106,7 @@ export function create({ root, send, columns, source, wasm, locale, today, hooks
   return {
     draw({ views, rows }) {
       view = views.current;
+      opened = follow(view);
       labels.learn([...rows.rows, ...rows.pinned]);
       // The rows on their way may bring the names.
       if (rows.state !== 'loading') view.filters.forEach(findNames);

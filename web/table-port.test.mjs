@@ -237,6 +237,63 @@ test('an ask answered yes sends the question as confirmed, and no sends nothing'
   assert.deepEqual(client.seen.filter((event) => event.event === 'confirmed').map((event) => event.question), ['delete_row']);
 });
 
+// A client that answers `publish` with a request, and that request's answer with what `later` gives.
+const tryingClient = (later, atOnce = []) => fakeClient((event) => ({
+  screen: {},
+  effects: event.event === 'publish'
+    ? [...atOnce, { effect: 'send', number: 4, request: { request: 'save_shared_view' }, keepalive: false }]
+    : later,
+}));
+// A judge that waits for the answer, and agrees when it is a success.
+const byAnswer = (event) => (event.event === 'answered' ? event.status === 200 : undefined);
+
+test('an attempt is refused with what is said and asked, which then is not shown elsewhere', async () => {
+  const shown = [];
+  const order = [];
+  const source = fakeSource();
+  const { attempt } = port({
+    source,
+    client: tryingClient([{ effect: 'say', text: 'The name is taken.' }, { effect: 'ask', question: 'publish_over' }]),
+    draw: () => order.push('draw'),
+    hooks: { say: (text) => shown.push(text), ask: async (question) => shown.push(question) },
+  });
+  let result = null;
+  attempt({ event: 'publish', name: 'X' }, (event) => {
+    order.push(`judge ${event.event}`);
+    return byAnswer(event);
+  }).then((given) => {
+    result = given;
+  });
+  await flush();
+  assert.equal(result, null);
+  source.requests[0].resolve({ status: 409, body: {} });
+  await flush();
+  assert.deepEqual(result, { ok: false, reason: 'The name is taken.', question: 'publish_over' });
+  assert.deepEqual(shown, []);
+  assert.deepEqual(order, ['draw', 'judge publish', 'draw', 'judge answered']);
+});
+
+test('what is said with a success, or while an attempt still waits, is shown as ever', async () => {
+  const shown = [];
+  const source = fakeSource();
+  const { attempt, send } = port({
+    source,
+    client: tryingClient([{ effect: 'say', text: 'Shared.' }], [{ effect: 'say', text: 'First.' }]),
+    hooks: { say: (text) => shown.push(text) },
+  });
+  const judged = [];
+  const attempted = attempt({ event: 'publish', name: 'X' }, (event, update, own) => {
+    judged.push([event.event, update.effects.length, own]);
+    return byAnswer(event);
+  });
+  assert.deepEqual(shown, ['First.']);
+  source.requests[0].resolve({ status: 200, body: {} });
+  assert.deepEqual(await attempted, { ok: true, reason: null, question: null });
+  assert.deepEqual(shown, ['First.', 'Shared.']);
+  send({ event: 'refresh' });
+  assert.deepEqual(judged, [['publish', 2, true], ['answered', 1, false]]);
+});
+
 test('save timer effects start, restart and stop the timer, which sends save_timer', () => {
   const client = fakeClient((event) => {
     if (event.event === 'start') return { screen: null, effects: [{ effect: 'start_save_timer', ms: 800 }] };

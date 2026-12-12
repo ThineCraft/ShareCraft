@@ -13,6 +13,8 @@ const PATHS = {
   history: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2',
   pin: 'M9 3h6l-1 6 4 4H6l4-4zM12 13v8',
   delete: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
+  open: 'M6 9l6 6 6-6',
+  drag: 'M5 8h14M5 12h14M5 16h14',
 };
 
 /** An icon named `name`, one of the names above. */

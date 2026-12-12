@@ -1,14 +1,15 @@
 // The list page on the Rust table client. Reachable only by its address until it replaces list.html.
 // This module loads the list and the WebAssembly, creates the parts that draw and send, and starts
-// the client. The parts that come later (the view bar, cards, lanes, the item panel) hook in here.
+// the client. The parts that come later (cards, lanes, the item panel) hook in here.
 
 import { api, confirmDialog, messageFor, queryId, regionalSettings, requireMe, seg, setupTopbar, showCrumbs, siteChrome } from './common.js';
-import { hydrateResolved } from './list-page-model.js';
+import { hydrateResolved, visibleRootFields } from './list-page-model.js';
 import { formatValue } from './list-values.js';
 import { listSource, packageRefetch } from './list-source.js';
 import { create as createStrip } from './filter-strip.js';
 import { create as createPager } from './flex-pager.js';
 import { create as createTable } from './flex-table.js';
+import { create as createViewBar, shouldWarn } from './flex-views.js';
 import { createPort } from './table-port.js';
 import { loadTable } from './table-wasm.js';
 import { showToast } from './toast.js';
@@ -17,7 +18,10 @@ import { collectColumns } from './view-model.js';
 const $ = (id) => document.getElementById(id);
 const MISSING = 'This list does not exist, or you do not have access to it.';
 
-// The questions Rust asks, and the words for each. A question not listed here is not asked.
+// An identifier, as Rust reads it. Anything else in this browser's storage is not passed on.
+const AN_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+// The questions Rust asks, and the words for each. The others are about views, for the view bar.
 const QUESTIONS = {
   discard: { text: 'Your changes have not been saved. Discard them?', label: 'Discard changes' },
   delete_row: { text: 'Delete this item? It moves to the recycle bin.', label: 'Delete item' },
@@ -84,6 +88,13 @@ async function boot() {
   const send = (event) => port.send(event);
   // A toast lies over the page, so nothing moves, and is read aloud once. Several in a row show as one.
   const say = (text) => showToast(text, { replace: true });
+  const bar = createViewBar({
+    root: $('views-root'),
+    send,
+    attempt: (event, judge) => port.attempt(event, judge),
+    fields: visibleRootFields(config.resolved).map(({ column }) => ({ id: column.id, name: column.name })),
+    hooks: { say },
+  });
   const strip = createStrip({
     root: $('filters-root'),
     send,
@@ -98,10 +109,14 @@ async function boot() {
   const table = createTable({
     root: $('table-root'), send, format, groups: config.resolved.root.groups, hooks: { filter: strip.open },
   });
+  const remembered = rememberedView(listId);
+  let shown = null;
   const port = createPort({
     client,
     source,
     draw: (screen) => {
+      shown = screen;
+      bar.draw(screen);
       strip.draw(screen);
       pager.draw(screen);
       table.draw(screen);
@@ -110,23 +125,50 @@ async function boot() {
     hooks: {
       ask: async (question) => {
         const asked = QUESTIONS[question];
-        return asked ? confirmDialog(asked.text, asked.label) : false;
+        return asked ? confirmDialog(asked.text, asked.label) : bar.ask(question);
       },
       say,
-      focus: (target) => table.focus(target),
+      focus: (target) => (target === 'views' ? bar.focus() : table.focus(target)),
       highlight: (row) => table.highlight(row),
+      remember: remembered.set,
     },
   });
 
   addEventListener('beforeunload', (event) => {
-    if (!port.busy()) return;
+    if (!shouldWarn(shown, port.busy())) return;
     event.preventDefault();
     event.returnValue = '';
   });
+  // A page that is left is not always hidden first. Nothing is sent twice.
+  addEventListener('pagehide', () => send({ event: 'leaving' }));
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') port.send({ event: 'leaving' });
+    if (document.visibilityState === 'hidden') send({ event: 'leaving' });
   });
-  port.send({ event: 'started', remembered: null });
+  send({ event: 'started', remembered: remembered.get() });
+}
+
+// The view this browser showed last on a list, under the name the present list page uses. Without
+// storage, the list's default view opens.
+function rememberedView(listId) {
+  const key = `sharecraft:list:${listId}:view`;
+  return {
+    get() {
+      try {
+        const id = localStorage.getItem(key);
+        return AN_ID.test(id) ? id : null;
+      } catch {
+        return null;
+      }
+    },
+    set(id) {
+      try {
+        if (id) localStorage.setItem(key, id);
+        else localStorage.removeItem(key);
+      } catch {
+        // Only a convenience.
+      }
+    },
+  };
 }
 
 function fail(text, { reload = false } = {}) {

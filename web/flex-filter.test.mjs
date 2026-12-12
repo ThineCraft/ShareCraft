@@ -84,7 +84,7 @@ function open(of, condition = null, { people = () => ({ status: 200, body: { peo
       input.fire('input');
       input.fire('change');
     },
-    reasons: () => dialog.querySelectorAll('.filter-reason').map((line) => line.textContent),
+    reasons: () => dialog.querySelectorAll('.dialog-reason').map((line) => line.textContent),
     answer: () => shown.answer,
     listed: () => dialog.querySelectorAll('li').map((li) => `${li.querySelector('input').checked ? '+' : '-'}${li.textContent}`),
   };

@@ -4,7 +4,7 @@
 // Nothing is laid out, so widths are given by the test. This file holds no tests of its own; its
 // name keeps it out of the package.
 
-const COMPOUND = /^([a-z0-9]+)?((?:\.[\w-]+|\[[\w-]+(?:=[^\]]*)?\])*)$/i;
+const COMPOUND = /^([a-z0-9]+)?((?:\.[\w-]+|:not\([^)]*\)|\[[\w-]+(?:=[^\]]*)?\])*)$/i;
 
 function matches(element, selector) {
   return selector.split(',').some((part) => {
@@ -12,7 +12,8 @@ function matches(element, selector) {
     if (!found) throw new Error(`the stand-in cannot read the selector ${part}`);
     const [, tag, rest] = found;
     if (tag && element.tagName !== tag.toUpperCase()) return false;
-    return (rest.match(/\.[\w-]+|\[[^\]]*\]/g) ?? []).every((piece) => {
+    return (rest.match(/\.[\w-]+|:not\([^)]*\)|\[[^\]]*\]/g) ?? []).every((piece) => {
+      if (piece.startsWith(':not(')) return !matches(element, piece.slice(5, -1));
       if (piece.startsWith('.')) return element.classList.contains(piece.slice(1));
       const [name, value] = piece.slice(1, -1).split('=');
       return element.hasAttribute(name)
@@ -116,6 +117,15 @@ class Element extends Node {
     else this.removeAttribute('hidden');
   }
 
+  get disabled() {
+    return this.hasAttribute('disabled');
+  }
+
+  set disabled(on) {
+    if (on) this.setAttribute('disabled', '');
+    else this.removeAttribute('disabled');
+  }
+
   get title() {
     return this.getAttribute('title') ?? '';
   }
@@ -169,6 +179,10 @@ class Element extends Node {
     this.append(...nodes);
   }
 
+  matches(selector) {
+    return matches(this, selector);
+  }
+
   closest(selector) {
     for (let at = this; at; at = at.parentElement) if (matches(at, selector)) return at;
     return null;
@@ -197,17 +211,28 @@ class Element extends Node {
     return { width: 0 };
   }
 
-  addEventListener(type, listener) {
-    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  addEventListener(type, listener, options = {}) {
+    const { capture = options === true, once = false } = options;
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), { listener, capture, once }]);
   }
 
-  /** Sends an event from this element up to the document. Returns the event. */
+  removeEventListener(type, listener, options = {}) {
+    const { capture = options === true } = options;
+    this.listeners.set(type, (this.listeners.get(type) ?? [])
+      .filter((each) => each.listener !== listener || each.capture !== capture));
+  }
+
+  /** Sends an event from the document down to this element and up again. Returns the event. */
   fire(type, fields = {}) {
     const event = {
       type,
       target: this,
       button: 0,
       defaultPrevented: false,
+      stopped: false,
+      stopPropagation() {
+        this.stopped = true;
+      },
       preventDefault() {
         this.defaultPrevented = true;
       },
@@ -216,8 +241,16 @@ class Element extends Node {
     const path = [];
     for (let at = this; at; at = at.parentElement) path.push(at);
     path.push(globalThis.document);
-    for (const at of type === 'blur' ? [this] : path) {
-      for (const listener of at.listeners.get(type) ?? []) listener(event);
+    const steps = type === 'blur'
+      ? [[this, true], [this, false]]
+      : [...path.toReversed().map((at) => [at, true]), ...path.map((at) => [at, false])];
+    for (const [at, capture] of steps) {
+      if (event.stopped) break;
+      for (const each of at.listeners.get(type) ?? []) {
+        if (each.capture !== capture) continue;
+        if (each.once) at.removeEventListener(type, each.listener, capture);
+        each.listener(event);
+      }
     }
     return event;
   }
@@ -225,6 +258,7 @@ class Element extends Node {
   get focusable() {
     return this.isConnected
       && !this.closest('[hidden]')
+      && !this.disabled
       && (['BUTTON', 'INPUT', 'SELECT'].includes(this.tagName) || this.hasAttribute('tabindex'));
   }
 
@@ -294,6 +328,7 @@ export function standInPage() {
     createElement: (tag) => new Element(tag),
     createElementNS: (_, tag) => new Element(tag),
     addEventListener: body.addEventListener,
+    removeEventListener: body.removeEventListener,
   };
   globalThis.document = page;
   return page;

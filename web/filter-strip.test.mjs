@@ -141,6 +141,18 @@ test('when the chip that opened the dialog is gone the focus goes to the strip, 
   assert.equal(document.activeElement, one.rows);
 });
 
+test('a filter still counts when the shared view was deleted meanwhile and the copy became the person’s own', async () => {
+  const { strip, icon, view, draw, finish, dialog, sent } = setup();
+  Object.assign(view, { id: 'copy', parent: 'shared', auto: true });
+  draw();
+  strip.open('name', icon);
+  dialog().querySelector('input').value = 'x';
+  Object.assign(view, { parent: null, auto: false });
+  draw();
+  await finish('OK');
+  assert.deepEqual(sent, [{ event: 'set_filter', column: 'name', condition: { op: 'contains', text: 'x' } }]);
+});
+
 test('the filter icon has the focus again, whatever was chosen', async () => {
   for (const button of ['OK', 'Cancel', 'Clear']) {
     const { strip, icon, finish, dialog, sent } = setup();
