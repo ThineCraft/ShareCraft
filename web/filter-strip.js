@@ -5,6 +5,7 @@ import { h } from './common.js';
 import { createLabels } from './filter-labels.js';
 import { conditionText, openFilter } from './flex-filter.js';
 import { childFor, keyed } from './keyed.js';
+import { viewKey } from './same-view.js';
 
 /**
  * Draws the strip in `root`. `columns` maps the identifiers of all the list's columns to the columns.
@@ -64,29 +65,31 @@ export function create({ root, send, columns, source, wasm, locale, today, hooks
     else hooks.rows();
   }
 
-  // The names a chip needs that are not known. With three or more ticked it shows one name.
+  // The names a chip needs that are not known. With three or more ticked it shows one name. Any of
+  // them may be gone, so all are looked for until one is known.
   function findNames({ column, condition }) {
     if (condition.op !== 'any_of_ids') return;
     const { ids } = condition;
-    if (ids.length <= 2) labels.find(columns.get(column), ids);
-    else if (!ids.some((id) => labels.get(id))) labels.find(columns.get(column), ids.slice(0, 1));
+    if (ids.length <= 2 || !ids.some((id) => labels.get(id))) labels.find(columns.get(column), ids);
   }
 
   async function open(id, opener) {
     const column = columns.get(id);
+    const openedFor = viewKey(view);
     const result = await openFilter({
       column,
       condition: view.filters.find((filter) => filter.column === id)?.condition ?? null,
       today: today(),
       labels,
-      source,
       opener,
       wasm,
       locale,
     });
     if (result !== undefined) {
-      // Another view may have opened meanwhile.
-      if ([...view.columns, ...view.filters].some((each) => each.column === id)) {
+      // The view may have changed meanwhile, or another may have opened.
+      if (viewKey(view) !== openedFor) {
+        hooks.say(`Another view is open now, so the filter on ${column.name} was not changed.`);
+      } else if ([...view.columns, ...view.filters].some((each) => each.column === id)) {
         send({ event: 'set_filter', column: id, condition: result });
       } else {
         hooks.say(`${column.name} is no longer in this view, so its filter was not changed.`);

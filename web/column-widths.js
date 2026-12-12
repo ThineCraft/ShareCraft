@@ -43,14 +43,14 @@ export function widthDrag(start, x) {
 /**
  * How wide the content of each column is on one line, by the column's key. It is measured on an
  * unseen copy of the table, so it does not depend on the widths now, and nothing on screen moves.
- * The open cell counts with its stored text, not with its editor.
+ * The open cell counts with what it shows when closed, which cell-editor.js keeps after its editor.
  */
 export function contentWidths(table) {
   const copy = table.cloneNode(true);
   copy.classList.add('measuring');
   for (const editor of copy.querySelectorAll('.cell-editor')) {
-    const td = editor.parentElement;
-    td.textContent = td.dataset.editing;
+    editor.nextElementSibling.hidden = false;
+    editor.remove();
   }
   for (const extra of copy.querySelectorAll('colgroup, .details-row')) extra.remove();
   const box = h('div', { class: 'table-measure', 'aria-hidden': 'true', inert: true }, copy);

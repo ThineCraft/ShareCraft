@@ -11,15 +11,13 @@ import { h } from './common.js';
 import { readOnlyGroup } from './item-groups.js';
 import { childFor, keyed } from './keyed.js';
 import { rowClick } from './row-click.js';
+import { viewKey } from './same-view.js';
 import { icon } from './table-icons.js';
 
 /** What the empty table says: that there are no items, or that none match the filters. */
 export function emptyMessage(filtered) {
   return filtered ? 'No items match the filters.' : 'There are no items.';
 }
-
-// The identifier of the view All items. The person's copy of it names no original.
-const ALL_ITEMS = '00000000-0000-0000-0000-000000000000';
 
 // The buttons of a row's last column: the icon, and the label before the item's title. Pin and Unpin
 // are one button, so that it keeps the focus when the one becomes the other.
@@ -345,10 +343,8 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
       const place = focusedPlace();
       const rowsBefore = shown.rows.map((row) => row.id);
       const pinned = new Set(rows.pinned.map((row) => row.id));
-      const { id, parent, auto } = views.current;
       shown = {
-        // The first change to a shared view makes the person's copy, which is the same view to them.
-        view: auto ? parent ?? ALL_ITEMS : id,
+        view: viewKey(views.current),
         rows: [...rows.pinned, ...rows.rows.filter((row) => !pinned.has(row.id))],
         columns: rows.columns,
         details: rows.details,

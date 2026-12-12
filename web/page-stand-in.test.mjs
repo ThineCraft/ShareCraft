@@ -136,6 +136,11 @@ class Element extends Node {
     return this.children[0] ?? null;
   }
 
+  get nextElementSibling() {
+    const { children } = this.parentElement;
+    return children[children.indexOf(this) + 1] ?? null;
+  }
+
   get textContent() {
     return this.childNodes.map((node) => node.textContent).join('');
   }

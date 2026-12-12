@@ -61,7 +61,7 @@ function open(of, condition = null, { people = () => ({ status: 200, body: { peo
   };
   const shown = { answer: 'open' };
   openFilter({
-    column: of, condition, today: '2026-12-11', labels: createLabels({ source: given }), source: given, opener, wasm, locale: 'en-GB',
+    column: of, condition, today: '2026-12-11', labels: createLabels({ source: given }), opener, wasm, locale: 'en-GB',
   }).then((answer) => {
     shown.answer = answer;
   });
@@ -115,6 +115,13 @@ test('each condition has a short text', () => {
   assert.equal(text({ op: 'is', value: false }), 'No');
   assert.equal(text({ op: 'any_of', values: ['Open', 'Closed'] }), 'Open, Closed');
   assert.equal(text({ op: 'any_of', values: ['Open', 'Closed', 'Sent'] }), 'Open and 2 more');
+});
+
+test('money is written as in the cells, with its currency and decimals', () => {
+  const money = column('currency', { code: 'EUR', decimals: 2 });
+  const text = (min, max) => conditionText({ op: 'range', min, max }, money, 'en-GB', new Map()).replaceAll(' ', ' ');
+  assert.equal(text('2000', '2500.5'), 'EUR 2,000.00–EUR 2,500.50');
+  assert.equal(text('0', null), 'At least EUR 0.00');
 });
 
 test('a chip names people it knows, and never shows an identifier', () => {
@@ -300,6 +307,34 @@ test('a search that fails and one without a match say different things', async (
   assert.equal(status(), 'No matches.');
 });
 
+test('Enter in the search box searches at once, also again after a failure, and leaves the dialog open', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let works = false;
+  const { dialog, inputs, type, searches, listed, answer } = open(PERSON, null, {
+    people: () => (works ? { status: 200, body: { people: PEOPLE } } : { status: 503, body: null }),
+  });
+  const status = () => dialog.querySelector('.filter-status').textContent;
+  const enter = (fields = {}) => inputs()[0].fire('keydown', { key: 'Enter', ...fields });
+  await settle();
+  type(inputs()[0], 'a');
+  enter({ repeat: true });
+  enter({ isComposing: true });
+  assert.deepEqual(searches, ['']);
+  enter();
+  assert.deepEqual(searches, ['', 'a']);
+  await settle();
+  assert.equal(status(), 'The search didn’t work. Try again.');
+  works = true;
+  enter();
+  assert.equal(status(), 'Searching…');
+  await settle();
+  t.mock.timers.tick(200);
+  assert.deepEqual(searches, ['', 'a', 'a'], 'the wait after typing ends with Enter');
+  assert.equal(status(), '');
+  assert.deepEqual(listed(), ['-Ann', '-Bo', '-Cy']);
+  assert.equal(answer(), 'open');
+});
+
 test('typing waits, and only the newest search’s answer counts', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const waiting = new Map();
@@ -367,19 +402,23 @@ test('ticking stops at 200 and says so', async () => {
   assert.equal(answer().ids.length, 199);
 });
 
-test('a ticked person who can’t be found stays ticked, and no identifier is shown', async () => {
-  let reply;
-  const { listed, press, answer } = open(PERSON, { op: 'any_of_ids', ids: ['gone', 'p2'] }, {
-    people: () => new Promise((resolve) => {
-      reply = () => resolve({ status: 200, body: { people: PEOPLE } });
-    }),
-  });
-  assert.deepEqual(listed(), ['+…', '+…']);
-  const searchReply = reply;
-  searchReply();
+test('with 200 ticked and more on show, Select all unticks them', async () => {
+  const ids = Array.from({ length: 200 }, (_, index) => `t${index}`);
+  const { inputs, tick, listed, reasons } = open(PERSON, { op: 'any_of_ids', ids });
   await settle();
-  assert.equal(listed()[1], '+Bo');
-  assert.ok(!listed().join().includes('gone'));
+  assert.equal(listed().length, 203);
+  tick(inputs()[1], true);
+  assert.ok(listed().every((entry) => entry.startsWith('-')));
+  assert.equal(inputs()[1].indeterminate, false);
+  assert.deepEqual(reasons(), ['']);
+});
+
+test('a ticked person who can’t be found stays ticked, and no identifier is shown', async () => {
+  const { listed, press, answer, searches } = open(PERSON, { op: 'any_of_ids', ids: ['gone', 'p2'] });
+  assert.deepEqual(listed(), ['+…', '+…']);
+  await settle();
+  assert.deepEqual(listed(), ['+Unknown person', '+Bo', '-Ann', '-Cy']);
+  assert.deepEqual(searches, [''], 'one search gives the matches and the names');
   await press('OK');
   assert.deepEqual(answer(), { op: 'any_of_ids', ids: ['gone', 'p2'] });
 });
@@ -396,6 +435,17 @@ test('a ticked item beyond the first matches is named from its own list', async 
   await settle();
   assert.deepEqual(asked, [['other', ['i9', 'i8']]]);
   assert.deepEqual(listed(), ['+Washer', '+Unknown item', '-Bolt']);
+});
+
+test('a failed request leaves items unnamed, while a list that is gone has none', async () => {
+  for (const [status, text] of [[503, '+…'], [404, '+Unknown item']]) {
+    const { listed } = open(LOOKUP, { op: 'any_of_ids', ids: ['i9'] }, {
+      lookup: async () => ({ status, body: null }),
+      items: async () => ({ status, body: null }),
+    });
+    await settle();
+    assert.deepEqual(listed(), [text]);
+  }
 });
 
 test('the dialog gives the focus back to what opened it', async () => {

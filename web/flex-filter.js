@@ -4,9 +4,9 @@
 
 import { choiceBadge } from './choice-badge.js';
 import { h } from './common.js';
-import { searchNames } from './filter-labels.js';
 import { dialogShell, openDialog } from './flex-dialog.js';
 import { keyed } from './keyed.js';
+import { formatValue } from './list-values.js';
 import { createPickerSearch } from './picker-search.js';
 import { RELATIVE_PERIODS } from './view-model.js';
 
@@ -34,11 +34,6 @@ function daysText(first, last, locale) {
   return `${write(first, first.slice(0, 4) === last.slice(0, 4) ? undefined : 'numeric')} to ${end}`;
 }
 
-function endsText(first, last, words, both) {
-  if (first !== null && last !== null) return both(first, last);
-  return first !== null ? `${words[0]} ${both(first, first)}` : `${words[1]} ${both(last, last)}`;
-}
-
 const listText = (names) => (names.length > 2 ? `${names[0]} and ${names.length - 1} more` : names.join(', '));
 
 const nameText = (id, kind, labels) => {
@@ -55,7 +50,10 @@ export function conditionText(condition, column, locale, labels) {
     case 'contains':
       return condition.text;
     case 'range': {
-      const write = (value) => new Intl.NumberFormat(locale, { maximumFractionDigits: 20 }).format(value);
+      // Money as in the cells. A number with all its decimals.
+      const write = (value) => (column.kind.kind === 'currency'
+        ? formatValue(column, value, locale)
+        : new Intl.NumberFormat(locale, { maximumFractionDigits: 20 }).format(value));
       const { min, max } = condition;
       if (min !== null && max !== null) return `${write(min)}–${write(max)}`;
       return min !== null ? `At least ${write(min)}` : `At most ${write(max)}`;
@@ -87,6 +85,13 @@ export function conditionText(condition, column, locale, labels) {
 }
 
 // Fields.
+
+// An Enter meant for the dialog: the one that opened it may still be held down, and one can be for an
+// input method.
+const isEnter = (event) => event.key === 'Enter' && !event.repeat && !event.isComposing;
+
+// The inputs in which Enter is not OK: in the search box it searches.
+const NOT_OK = ['checkbox', 'search'];
 
 let lastId = 0;
 
@@ -176,7 +181,8 @@ function tickList({ name, allText, ticked, content, className = '', most = Infin
     say(full ? `You can choose at most ${most}.` : null);
     draw();
   }
-  all.addEventListener('change', () => change(shown, all.checked));
+  // With no room for more ticks, the box can only take them away.
+  all.addEventListener('change', () => change(shown, all.checked && ticked.size < most));
   list.addEventListener('change', ({ target }) => change([target.closest('li').dataset.key], target.checked));
 
   return {
@@ -188,7 +194,7 @@ function tickList({ name, allText, ticked, content, className = '', most = Infin
   };
 }
 
-// The editors. Each is made from `{ column, condition, days, labels, source }` and has:
+// The editors. Each is made from `{ column, condition, days, labels }` and has:
 // `element`; `draft()`, what is entered, as Rust reads it; `fields()`, those in use, to show reasons
 // at; `focus()`, where typing starts; and `stop()`, if it waits for anything.
 
@@ -269,11 +275,11 @@ function choiceEditor({ column, condition }) {
 
 // People or items, found by name. What is ticked stands on top of the matches after each search; until
 // the next one every entry keeps its place.
-function pickEditor({ column, condition, labels, source }) {
+function pickEditor({ column, condition, labels }) {
   const ticked = new Set(condition?.ids);
   const draft = () => ({ kind: 'any_of_ids', ids: [...ticked] });
   const input = h('input', { type: 'search', autocomplete: 'off', 'aria-label': `Search ${column.name}`, placeholder: 'Search by name' });
-  const status = h('p', { class: 'meta filter-status', role: 'status' }, 'Searching…');
+  const status = h('p', { class: 'meta filter-status', role: 'status' });
   const ticks = tickList({
     name: column.name,
     allText: 'Select all (visible)',
@@ -285,10 +291,12 @@ function pickEditor({ column, condition, labels, source }) {
   });
 
   const search = createPickerSearch({
-    find: (text) => searchNames(source, column, text),
+    find(text) {
+      status.textContent = 'Searching…';
+      return labels.search(column, text);
+    },
     draw(found) {
       const matches = found ?? [];
-      for (const { id, name } of matches) labels.set(id, name);
       if (found) status.textContent = matches.length > 0 ? '' : 'No matches.';
       else status.textContent = 'The search didn’t work. Try again.';
       const focused = ticks.element.contains(document.activeElement);
@@ -298,9 +306,12 @@ function pickEditor({ column, condition, labels, source }) {
     },
   });
   input.addEventListener('input', () => search.debounce(input.value.trim()));
+  input.addEventListener('keydown', (event) => {
+    if (isEnter(event)) search.now(input.value.trim());
+  });
 
   ticks.draw([...ticked]);
-  labels.find(column, [...ticked]).then(() => ticks.draw());
+  labels.find(column, [...ticked], true).then(() => ticks.draw());
   search.now('');
   return {
     element: h('div', {}, input, status, ticks.element),
@@ -326,10 +337,11 @@ const EDITORS = {
  * Asks for the filter of `column`, starting from `condition`, the stored one or `null`. Resolves to
  * the new condition, to `null` to clear it, or to `undefined` when nothing is to change.
  *
- * `today` is the viewer's day, written YYYY-MM-DD. `labels` is from filter-labels.js and `source` from
- * list-source.js. `opener` is the button that opens the dialog. `wasm` is the WebAssembly package.
+ * `today` is the viewer's day, written YYYY-MM-DD. `labels` is from filter-labels.js and also
+ * searches for people and items. `opener` is the button that opens the dialog. `wasm` is the
+ * WebAssembly package.
  */
-export function openFilter({ column, condition, today, labels, source, opener, wasm, locale }) {
+export function openFilter({ column, condition, today, labels, opener, wasm, locale }) {
   const ask = (draft) => JSON.parse(wasm.filter_condition(JSON.stringify(column.kind), JSON.stringify(draft)));
   // The days a relative date stands for now; empty for anything else.
   const days = (draft) => {
@@ -337,7 +349,7 @@ export function openFilter({ column, condition, today, labels, source, opener, w
     const found = entered && JSON.parse(wasm.relative_days(JSON.stringify(entered), today));
     return found ? daysText(found.first, found.last, locale) : '';
   };
-  const editor = EDITORS[column.kind.kind]({ column, condition, days, labels, source });
+  const editor = EDITORS[column.kind.kind]({ column, condition, days, labels });
   const before = JSON.stringify(editor.draft());
 
   const clear = h('button', { type: 'button', class: 'plain' }, 'Clear');
@@ -373,9 +385,8 @@ export function openFilter({ column, condition, today, labels, source, opener, w
     refused = [];
   });
   dialog.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' || event.target.tagName !== 'INPUT' || event.target.getAttribute('type') === 'checkbox') return;
-    // The Enter that opened the dialog may still be held down, and one can be for an input method.
-    if (event.repeat || event.isComposing) return;
+    const { target } = event;
+    if (!isEnter(event) || target.tagName !== 'INPUT' || NOT_OK.includes(target.getAttribute('type'))) return;
     event.preventDefault();
     finish();
   });

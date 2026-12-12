@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCellEditor } from './cell-editor.js';
+import { choiceBadge } from './choice-badge.js';
 import { h } from './common.js';
 import { WIDTH_LIMITS, contentWidths, createColumnWidths, widthAfterKey, widthDrag } from './column-widths.js';
 import { standInPage } from './page-stand-in.test.mjs';
@@ -65,14 +66,15 @@ test('each column is drawn at its stored width, or at that of its content up to 
   assert.equal(name.getAttribute('aria-label'), 'Resize name');
 });
 
-test('an open cell is measured with its stored text, without its editor and reason', () => {
+test('an open cell is measured as it is drawn when closed, without its editor and reason', () => {
   const { body } = standInPage();
-  const td = h('td', {}, 'Stored');
+  const kind = { kind: 'choice', multiple: false, choices: [{ value: 'Stored', colour: null }] };
+  const td = h('td', {}, choiceBadge(kind, 'Stored'));
   const table = h('table', {}, h('thead', {}, h('tr', {}, h('th', { 'data-key': 'name' }, 'Name'))), h('tbody', {}, h('tr', {}, td)));
   body.append(table);
   createCellEditor({ send: () => {} }).show(
     { row: 'a', column: 'name', value: 'Stored', reason: 'A long sentence.', saving: false },
-    () => ({ td, column: { id: 'name', name: 'Name', kind: { kind: 'text' } } }),
+    () => ({ td, column: { id: 'name', name: 'Name', kind } }),
   );
   let copy = null;
   body.append = (box) => {
@@ -82,7 +84,9 @@ test('an open cell is measured with its stored text, without its editor and reas
   contentWidths(table);
   assert.equal(copy.querySelector('td').textContent, 'Stored');
   assert.equal(copy.querySelector('.cell-editor'), null);
-  assert.equal(td.querySelector('input').value, 'Stored', 'the cell itself stays open');
+  assert.equal(copy.querySelector('.choice-badge')?.closest('[hidden]'), null, 'the badge is there to be measured');
+  assert.equal(td.querySelector('select').closest('[hidden]'), null, 'the cell itself stays open');
+  assert.notEqual(td.querySelector('.choice-badge')?.closest('[hidden]'), null, 'and shows no badge beside its editor');
 });
 
 test('the content is measured again only when it changed or a column is new', () => {

@@ -7,56 +7,75 @@ import { harvestLabels } from './view-model.js';
 const ITEMS_AT_ONCE = 50;
 
 /**
- * Searches the people or items a person or lookup column can hold. Resolves to `[{ id, name }]`, or
- * to `null` when the search failed. `source` is `listSource` from list-source.js.
- */
-export async function searchNames(source, column, text) {
-  const person = column.kind.kind === 'person';
-  const { status, body } = await (person ? source.people(column.id, text) : source.lookup(column.id, text));
-  if (status !== 200) return null;
-  return person ? body.people : body.items.map(({ id, shown }) => ({ id, name: shown }));
-}
-
-// The names of `ids`, as far as they can be found. People can only be searched by name, so for them
-// it is whoever an empty search gives.
-async function namesOf(source, column, ids) {
-  if (column.kind.kind === 'person') return (await searchNames(source, column, '')) ?? [];
-  const { list, shown } = column.kind;
-  const parts = [];
-  for (let at = 0; at < ids.length; at += ITEMS_AT_ONCE) {
-    parts.push(source.items(list, ids.slice(at, at + ITEMS_AT_ONCE)));
-  }
-  return (await Promise.all(parts))
-    .flatMap(({ status, body }) => (status === 200 ? body.pinned : []))
-    .flatMap(({ id, values }) => (values[shown] ? [{ id, name: values[shown] }] : []));
-}
-
-/**
- * The names known on this page. `changed()` is called when `find` has found out more.
+ * The names known on this page, and the search for more. `source` is `listSource` from list-source.js.
+ * `changed()` is called when `find` has its answers.
  *
- * - `get(id)`: the name, `null` when it could not be found, or `undefined` when it is not known yet.
- * - `set(id, name)` and `learn(rows)`: names that came with a search or with rows.
- * - `find(column, ids)`: looks for the names of `ids` that are not known, each once. Resolves when
+ * - `get(id)`: the name, `null` when there is none to be found, or `undefined` when it is not known.
+ * - `learn(rows)`: takes the names that came with rows.
+ * - `search(column, text)`: the people or items a person or lookup column can hold. Resolves to
+ *   `[{ id, name }]`, or to `null` when the search failed. The same search is sent once at a time.
+ * - `find(column, ids, again)`: looks for the names of `ids` that are not known, each once. After a
+ *   failure a name stays unknown, and only with `again` it is looked for once more. Resolves when
  *   there is an answer for all of them.
  */
 export function createLabels({ source, changed = () => {} }) {
   const names = new Map();
-  // The search for each identifier that was looked for.
+  // The searches under way, by column and text.
+  const running = new Map();
+  // The request for each identifier that was looked for, and those whose request failed.
   const asked = new Map();
+  const failed = new Set();
+
+  async function request(column, text) {
+    const person = column.kind.kind === 'person';
+    const { status, body } = await (person ? source.people(column.id, text) : source.lookup(column.id, text));
+    if (status !== 200) return null;
+    const found = person ? body.people : body.items.map(({ id, shown }) => ({ id, name: shown }));
+    for (const { id, name } of found) names.set(id, name);
+    return found;
+  }
+
+  function search(column, text) {
+    const key = JSON.stringify([column.id, text]);
+    if (!running.has(key)) running.set(key, request(column, text).finally(() => running.delete(key)));
+    return running.get(key);
+  }
+
+  // Asks for items of a lookup's list by their identifiers. Resolves to whether there was an answer.
+  async function nameItems({ kind: { list, shown } }, ids) {
+    const { status, body } = await source.items(list, ids);
+    // The list is gone, or not for this person to see: its items have no names here.
+    if (status === 404) return true;
+    if (status !== 200) return false;
+    for (const { id, values } of body.pinned) if (values[shown]) names.set(id, values[shown]);
+    return true;
+  }
+
+  async function ask(column, ids) {
+    // People can only be searched by name, so for them it is whoever an empty search gives.
+    const answered = column.kind.kind === 'person' ? await search(column, '') !== null : await nameItems(column, ids);
+    for (const id of ids) {
+      if (names.has(id)) continue;
+      if (answered) names.set(id, null);
+      else failed.add(id);
+    }
+    changed();
+  }
 
   return {
     get: (id) => names.get(id),
-    set: (id, name) => names.set(id, name),
     learn: (rows) => harvestLabels(rows, names),
-    find(column, ids) {
-      const missing = ids.filter((id) => !names.has(id) && !asked.has(id));
-      if (missing.length > 0) {
-        const search = namesOf(source, column, missing).then((found) => {
-          for (const { id, name } of found) names.set(id, name);
-          for (const id of missing) if (!names.has(id)) names.set(id, null);
-          changed();
-        });
-        for (const id of missing) asked.set(id, search);
+    search,
+    find(column, ids, again = false) {
+      const missing = ids.filter((id) => !names.has(id) && (!asked.has(id) || (again && failed.has(id))));
+      const size = column.kind.kind === 'person' ? missing.length : ITEMS_AT_ONCE;
+      for (let at = 0; at < missing.length; at += size) {
+        const part = missing.slice(at, at + size);
+        const answer = ask(column, part);
+        for (const id of part) {
+          failed.delete(id);
+          asked.set(id, answer);
+        }
       }
       return Promise.all(ids.map((id) => asked.get(id)));
     },

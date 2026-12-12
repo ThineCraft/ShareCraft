@@ -7,12 +7,13 @@ import { standInPage } from './page-stand-in.test.mjs';
 const COLUMNS = new Map([
   ['name', 'text'], ['city', 'text'], ['amount', 'number'], ['owner', 'person'],
 ].map(([id, kind]) => [id, { id, name: id[0].toUpperCase() + id.slice(1), kind: { kind } }]));
+COLUMNS.set('part', { id: 'part', name: 'Part', kind: { kind: 'lookup', list: 'parts', shown: 'title' } });
 const contains = (column, text) => ({ column, condition: { op: 'contains', text } });
 const people = (...ids) => ({ column: 'owner', condition: { op: 'any_of_ids', ids } });
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 // The strip with a filter icon and a table beside it. `set_filter` and `clear_all` do what Rust does.
-function setup(filters = [], { sort = [], found = [] } = {}) {
+function setup(filters = [], { sort = [], found = [], source = {} } = {}) {
   const { body } = standInPage();
   const root = h('div');
   const icon = h('button', {}, 'Filter');
@@ -21,7 +22,7 @@ function setup(filters = [], { sort = [], found = [] } = {}) {
   const sent = [];
   const said = [];
   const asked = [];
-  const view = { columns: [{ column: 'name', width: null }, { column: 'city', width: null }], filters, sort };
+  const view = { id: 'shared', parent: null, auto: false, columns: [{ column: 'name', width: null }, { column: 'city', width: null }], filters, sort };
   const draw = (more = {}) => strip.draw({
     views: { state: 'ready', current: view },
     rows: { state: 'ready', rows: [], pinned: [], ...more },
@@ -45,6 +46,7 @@ function setup(filters = [], { sort = [], found = [] } = {}) {
         asked.push([column, text]);
         return { status: 200, body: { people: found } };
       },
+      ...source,
     },
     wasm: {
       filter_condition: (_, draft) => {
@@ -174,6 +176,77 @@ test('a result for a column that has gone changes nothing and says so', async ()
   await finish('OK');
   assert.deepEqual(sent, []);
   assert.deepEqual(said, ['Name is no longer in this view, so its filter was not changed.']);
+});
+
+test('a result never goes to another view, even one with the same column', async () => {
+  for (const button of ['OK', 'Clear']) {
+    const { strip, icon, finish, dialog, draw, view, sent, said } = setup([contains('name', 'a')]);
+    strip.open('name', icon);
+    dialog().querySelector('input').value = 'x';
+    view.id = 'other';
+    draw();
+    await finish(button);
+    assert.deepEqual(sent, [], button);
+    assert.deepEqual(said, ['Another view is open now, so the filter on Name was not changed.'], button);
+  }
+});
+
+test('the person’s own copy of the view is the same view', async () => {
+  const copies = [
+    [{ id: 'shared' }, { id: 'copy', auto: true, parent: 'shared' }],
+    [{ id: '00000000-0000-0000-0000-000000000000' }, { id: 'copy', auto: true, parent: null }],
+  ];
+  for (const [original, copy] of copies) {
+    const { strip, icon, finish, dialog, draw, view, sent, said } = setup();
+    Object.assign(view, original);
+    draw();
+    strip.open('name', icon);
+    dialog().querySelector('input').value = 'x';
+    Object.assign(view, copy);
+    draw();
+    await finish('OK');
+    assert.deepEqual(sent, [{ event: 'set_filter', column: 'name', condition: { op: 'contains', text: 'x' } }]);
+    assert.deepEqual(said, []);
+  }
+});
+
+test('after a failed search a name stays unknown, and the next dialog asks again', async () => {
+  let asked = 0;
+  let answer = { status: 0, body: null };
+  const { draw, texts, opens, finish } = setup([people('p1')], {
+    source: {
+      people: async () => {
+        asked += 1;
+        return answer;
+      },
+    },
+  });
+  await settle();
+  draw();
+  draw();
+  await settle();
+  assert.equal(asked, 1, 'a redraw does not ask again');
+  assert.deepEqual(texts(), ['Owner: …']);
+  answer = { status: 200, body: { people: [{ id: 'p1', name: 'Ann' }] } };
+  opens(0).press();
+  await settle();
+  assert.equal(asked, 2);
+  assert.deepEqual(texts(), ['Owner: Ann']);
+  await finish('Cancel');
+});
+
+test('with many ticked the chip names one that still exists', async () => {
+  const ids = Array.from({ length: 60 }, (_, index) => `i${index}`);
+  const { texts } = setup([{ column: 'part', condition: { op: 'any_of_ids', ids } }], {
+    source: {
+      items: async (_, some) => ({
+        status: 200,
+        body: { pinned: some.includes('i55') ? [{ id: 'i55', values: { title: 'Bolt' } }] : [] },
+      }),
+    },
+  });
+  await settle();
+  assert.deepEqual(texts(), ['Part: Bolt and 59 more']);
 });
 
 test('a name that is not known is looked for once the rows are there, and only once', async () => {

@@ -98,7 +98,7 @@ export function createCellEditor({ send, setTimer = globalThis.setTimeout }) {
     const reason = h('span', { id: REASON_ID, class: 'cell-reason', role: 'alert', hidden: true });
     const box = h('div', { class: 'cell-editor' }, element, reason);
     const started = {
-      row: cell.row, column: cell.column, name: column.name, td, box, element, read, reason,
+      row: cell.row, column: cell.column, name: column.name, td, element, read, reason,
       first: read(), given: null, saving: false, refused: false,
     };
     open = started;
@@ -129,9 +129,10 @@ export function createCellEditor({ send, setTimer = globalThis.setTimeout }) {
       if (pressed) left = true;
       else send(finish('leave'));
     });
-    // column-widths.js measures the cell by this text while the editor is in its place.
-    td.dataset.editing = td.textContent;
-    td.replaceChildren(box);
+    td.dataset.editing = '';
+    // What the cell showed stays in it unseen: column-widths.js measures that instead of the editor.
+    started.stored = h('span', { hidden: true }, ...td.childNodes);
+    td.replaceChildren(box, started.stored);
     element.focus();
     element.select?.();
   }
@@ -139,9 +140,9 @@ export function createCellEditor({ send, setTimer = globalThis.setTimeout }) {
   return {
     closeUnless(cell) {
       if (!open || (cell && cell.row === open.row && cell.column === open.column)) return;
-      const { td, box } = open;
+      const { td, stored } = open;
       open = null;
-      box.remove();
+      td.replaceChildren(...stored.childNodes);
       delete td.dataset.editing;
     },
     show(cell, place) {
