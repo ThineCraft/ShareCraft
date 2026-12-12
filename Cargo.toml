@@ -69,3 +69,12 @@ opt-level = 3
 
 [profile.dev.package.image-webp]
 opt-level = 3
+
+# The list page's WebAssembly (`cargo xtask web`) must stay under 500,000 bytes, so it is built
+# for size, with the names removed afterwards by wasm-bindgen.
+[profile.page]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

@@ -40,6 +40,7 @@ mod package;
 mod tls_proxy;
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -54,11 +55,35 @@ const WASM_CRATES: [&str; 7] = [
     "table-core",
     "web-client",
 ];
-/// The WebAssembly packages `web` builds: the crate, its file stem and the most its WebAssembly
-/// may weigh, in bytes, before compression.
-const WEB_PACKAGES: [(&str, &str, Option<u64>); 2] = [
-    ("web-client", "web_client", None),
-    ("table-client", "table_client", Some(500_000)),
+/// A WebAssembly package `web` builds into `web/pkg`.
+struct WebPackage {
+    /// The crate.
+    krate: &'static str,
+    /// The file stem cargo and wasm-bindgen give its output.
+    stem: &'static str,
+    /// The cargo profile it is built with; a profile's output is in a folder of its name.
+    profile: &'static str,
+    /// Whether wasm-bindgen removes the names and producers sections.
+    slim: bool,
+    /// The most its WebAssembly may weigh, in bytes, before compression.
+    limit: Option<u64>,
+}
+
+const WEB_PACKAGES: [WebPackage; 2] = [
+    WebPackage {
+        krate: "web-client",
+        stem: "web_client",
+        profile: "release",
+        slim: false,
+        limit: None,
+    },
+    WebPackage {
+        krate: "table-client",
+        stem: "table_client",
+        profile: "page",
+        slim: true,
+        limit: Some(500_000),
+    },
 ];
 
 type Result<T> = std::result::Result<T, String>;
@@ -108,23 +133,45 @@ fn web() -> Result<()> {
     require_wasm_bindgen(version)?;
 
     let out_dir = root.join("web").join("pkg");
-    for (krate, stem, limit) in WEB_PACKAGES {
-        run(cargo(&root).args(["build", "-p", krate, "--target", WASM_TARGET, "--release"]))?;
+    for package in WEB_PACKAGES {
+        let WebPackage {
+            krate,
+            stem,
+            profile,
+            slim,
+            limit,
+        } = package;
+        run(cargo(&root).args([
+            "build",
+            "-p",
+            krate,
+            "--target",
+            WASM_TARGET,
+            "--profile",
+            profile,
+        ]))?;
         let wasm = target_dir(&root)?
             .join(WASM_TARGET)
-            .join("release")
+            .join(profile)
             .join(format!("{stem}.wasm"));
-        run(Command::new("wasm-bindgen")
+        let mut bindgen = Command::new("wasm-bindgen");
+        bindgen
             .arg("--target")
             .arg("web")
             .arg("--out-dir")
-            .arg(&out_dir)
-            .arg(&wasm))?;
+            .arg(&out_dir);
+        if slim {
+            bindgen
+                .arg("--remove-name-section")
+                .arg("--remove-producers-section");
+        }
+        run(bindgen.arg(&wasm))?;
         let bytes = out_dir.join(format!("{stem}_bg.wasm"));
         let size = std::fs::metadata(&bytes)
             .map_err(|e| format!("cannot read {}: {e}", bytes.display()))?
             .len();
-        println!("xtask: {stem}_bg.wasm is {size} bytes");
+        let gzipped = gzip_len(&bytes)?;
+        println!("xtask: {stem}_bg.wasm is {size} bytes, {gzipped} bytes gzipped");
         if let Some(limit) = limit
             && size > limit
         {
@@ -135,6 +182,19 @@ fn web() -> Result<()> {
     }
     println!("xtask: wrote {}", out_dir.display());
     Ok(())
+}
+
+/// The length of the file at `path` once gzipped at the best compression.
+fn gzip_len(path: &Path) -> Result<usize> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(&bytes)
+        .map_err(|e| format!("cannot compress {}: {e}", path.display()))?;
+    let packed = encoder
+        .finish()
+        .map_err(|e| format!("cannot compress {}: {e}", path.display()))?;
+    Ok(packed.len())
 }
 
 /// Runs `cargo test` with `args`, after loading `.env` so database tests find their URL.
