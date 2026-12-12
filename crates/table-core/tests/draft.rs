@@ -233,6 +233,29 @@ fn contains_text_and_yes_no_and_choices() {
 }
 
 #[test]
+fn contains_text_is_limited_to_1000_characters() {
+    let text = ColumnKind::Text {
+        multiline: false,
+        max_length: 255,
+    };
+    let longest = "é".repeat(1000);
+    assert_eq!(
+        condition(
+            &text,
+            &Draft::Contains {
+                text: longest.clone()
+            }
+        ),
+        Ok(Some(Condition::Contains { text: longest }))
+    );
+    let too_long = "é".repeat(1001);
+    assert_eq!(
+        condition(&text, &Draft::Contains { text: too_long }),
+        Err("Use at most 1,000 characters.".to_owned())
+    );
+}
+
+#[test]
 fn a_draft_that_does_not_suit_the_column_is_refused() {
     let text = ColumnKind::Text {
         multiline: false,

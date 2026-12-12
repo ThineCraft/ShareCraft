@@ -1,6 +1,6 @@
 //! Project tasks, run as `cargo xtask <task>`:
 //!
-//! - `web` builds the browser client for WebAssembly and writes the page's package to `web/pkg`;
+//! - `web` builds the browser clients for WebAssembly and writes their packages to `web/pkg`;
 //! - `check` loads `.env`, then runs the licence check, formatting, lints, tests, the
 //!   WebAssembly builds, the page script tests (with Node) and the check of installed editors;
 //! - `licences`, `wasm` and `pages` run those parts of `check` on their own, so CI can run them
@@ -45,13 +45,20 @@ use std::process::{Command, ExitCode};
 
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 /// Crates that must keep compiling for the browser.
-const WASM_CRATES: [&str; 6] = [
+const WASM_CRATES: [&str; 7] = [
     "collab-core",
     "collab-live",
     "collab-text",
     "protocol",
+    "table-client",
     "table-core",
     "web-client",
+];
+/// The WebAssembly packages `web` builds: the crate, its file stem and the most its WebAssembly
+/// may weigh, in bytes, before compression.
+const WEB_PACKAGES: [(&str, &str, Option<u64>); 2] = [
+    ("web-client", "web_client", None),
+    ("table-client", "table_client", Some(500_000)),
 ];
 
 type Result<T> = std::result::Result<T, String>;
@@ -90,7 +97,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Builds `web-client` in release mode and generates its JavaScript bindings in `web/pkg`.
+/// Builds `web-client` and `table-client` in release mode, in turn, and generates their JavaScript
+/// bindings in `web/pkg`. Prints each WebAssembly size; fails when one is over its limit.
 fn web() -> Result<()> {
     let root = workspace_root()?;
     let lock = std::fs::read_to_string(root.join("Cargo.lock"))
@@ -99,25 +107,32 @@ fn web() -> Result<()> {
         locked_version(&lock, "wasm-bindgen").ok_or("Cargo.lock does not list wasm-bindgen")?;
     require_wasm_bindgen(version)?;
 
-    run(cargo(&root).args([
-        "build",
-        "-p",
-        "web-client",
-        "--target",
-        WASM_TARGET,
-        "--release",
-    ]))?;
-    let wasm = target_dir(&root)?
-        .join(WASM_TARGET)
-        .join("release")
-        .join("web_client.wasm");
     let out_dir = root.join("web").join("pkg");
-    run(Command::new("wasm-bindgen")
-        .arg("--target")
-        .arg("web")
-        .arg("--out-dir")
-        .arg(&out_dir)
-        .arg(&wasm))?;
+    for (krate, stem, limit) in WEB_PACKAGES {
+        run(cargo(&root).args(["build", "-p", krate, "--target", WASM_TARGET, "--release"]))?;
+        let wasm = target_dir(&root)?
+            .join(WASM_TARGET)
+            .join("release")
+            .join(format!("{stem}.wasm"));
+        run(Command::new("wasm-bindgen")
+            .arg("--target")
+            .arg("web")
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg(&wasm))?;
+        let bytes = out_dir.join(format!("{stem}_bg.wasm"));
+        let size = std::fs::metadata(&bytes)
+            .map_err(|e| format!("cannot read {}: {e}", bytes.display()))?
+            .len();
+        println!("xtask: {stem}_bg.wasm is {size} bytes");
+        if let Some(limit) = limit
+            && size > limit
+        {
+            return Err(format!(
+                "{stem}_bg.wasm is {size} bytes, over the limit of {limit} bytes"
+            ));
+        }
+    }
     println!("xtask: wrote {}", out_dir.display());
     Ok(())
 }

@@ -15,7 +15,7 @@ const MIN_COLUMN_WIDTH: u16 = 60;
 const MAX_COLUMN_WIDTH: u16 = 800;
 const PAGE_SIZES: [u16; 4] = [25, 50, 100, 200];
 /// The longest text a contains filter may hold, in characters.
-const MAX_CONTAINS_CHARS: usize = 1000;
+pub(crate) const MAX_CONTAINS_CHARS: usize = 1000;
 /// The most lanes a kanban order may list: as many as a choice field may have choices.
 pub(crate) const MAX_LANES: usize = 200;
 /// The largest count a relative-count date filter may hold.

@@ -673,6 +673,7 @@ mod tests {
         for kept in [
             "web/index.html",
             "web/pkg/web_client_bg.wasm",
+            "web/pkg/table_client_bg.wasm",
             "editors/gridcraft/index.html.br",
             "scripts/install.ps1",
             "Install ShareCraft.cmd",
@@ -764,6 +765,8 @@ mod tests {
             "web/.env",
             "web/pkg/web_client.js",
             "web/pkg/web_client_bg.wasm",
+            "web/pkg/table_client.js",
+            "web/pkg/table_client_bg.wasm",
             "web/pkg/.gitignore",
             "editors/gridcraft/index.html",
             "editors/gridcraft/index.html.br",
@@ -864,6 +867,8 @@ mod tests {
                 "scripts/start.ps1",
                 "web/common.js",
                 "web/index.html",
+                "web/pkg/table_client.js",
+                "web/pkg/table_client_bg.wasm",
                 "web/pkg/web_client.js",
                 "web/pkg/web_client_bg.wasm",
             ]

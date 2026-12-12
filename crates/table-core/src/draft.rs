@@ -3,17 +3,20 @@
 use std::cmp::Ordering;
 
 use jiff::civil::Date;
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::fields::{ColumnKind, Decimal};
 use crate::fit::{BoundValue, bound_parses, parse_bound};
 use crate::values::{DecimalParts, compare_decimal};
 use crate::views::{
-    Condition, Direction, MAX_RELATIVE_COUNT, MAX_TICKED_VALUES, RelativePeriod, Unit,
+    Condition, Direction, MAX_CONTAINS_CHARS, MAX_RELATIVE_COUNT, MAX_TICKED_VALUES,
+    RelativePeriod, Unit,
 };
 
 /// What a filter dialog holds for one column. Text is kept as typed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Draft {
     /// Text to find, for a text column.
     Contains {
@@ -70,6 +73,7 @@ const NOT_A_DATE: &str = "Enter a date, such as 2026-12-05.";
 const FIRST_AFTER_SECOND: &str = "The first value must not be more than the second.";
 const COUNT_OUT_OF_RANGE: &str = "Enter a number from 1 to 999.";
 const TOO_MANY_TICKED: &str = "Choose at most 200.";
+const TOO_LONG_TEXT: &str = "Use at most 1,000 characters.";
 const DOES_NOT_SUIT: &str = "This filter does not suit this column.";
 
 /// The condition a filter dialog's draft stands for, `None` when it is empty.
@@ -80,6 +84,9 @@ const DOES_NOT_SUIT: &str = "This filter does not suit this column.";
 pub fn condition(kind: &ColumnKind, draft: &Draft) -> Result<Option<Condition>, String> {
     match (kind, draft) {
         (ColumnKind::Text { .. }, Draft::Contains { text }) => {
+            if text.chars().count() > MAX_CONTAINS_CHARS {
+                return Err(TOO_LONG_TEXT.into());
+            }
             Ok((!text.is_empty()).then(|| Condition::Contains { text: text.clone() }))
         }
         (ColumnKind::Number { .. } | ColumnKind::Currency { .. }, Draft::Range { min, max }) => {
