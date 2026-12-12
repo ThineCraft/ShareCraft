@@ -11,7 +11,7 @@ use crate::rows::{ITEM_GONE, Item, RowSession};
 use crate::table::Session;
 use crate::views::Turn;
 
-const NO_ANSWER: &str = "The server didn’t answer. The item may have been saved: check the list \
+pub(super) const NO_ANSWER: &str = "The server didn’t answer. The item may have been saved: check the list \
                          before you save again.";
 const TYPED_SINCE: &str =
     "The item was saved, but not what you typed after that. Save again to keep it.";

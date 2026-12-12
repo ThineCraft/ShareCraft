@@ -1349,6 +1349,20 @@ fn a_lost_answer_for_a_new_item_warns() {
     }
 }
 
+#[test]
+fn a_lost_answer_is_kept_when_the_fields_change() {
+    let mut page = Page::adding();
+    let save = page.saving();
+    page.answer(&save, 0, Value::Null);
+    let warning = "The server didn’t answer. The item may have been saved: check the list before you save again.";
+    assert_eq!(page.panel["message"], warning);
+    page.reloaded(vec![item(1)], 1);
+    let patch = page.patch_title("Cell");
+    let after = newer_type(saved(whole(1), TITLE, json!("Cell"), "b1", 2, "Me"));
+    page.answer(&patch, 200, item_body(after, None));
+    assert_eq!(page.panel["message"], format!("{warning} {TYPE_CHANGED}"));
+}
+
 /// A page whose save of item 1 as "Mine", with a third line, got no answer; and that item as the
 /// server stored it.
 fn lost() -> (Page, Value) {

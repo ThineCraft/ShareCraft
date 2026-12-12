@@ -23,7 +23,8 @@ pub const SINGLE_ENTRY: &str = "This group holds only one entry.";
 pub const GROUP_FULL: &str = "This group may have at most 1,000 entries in one item.";
 
 /// One item being edited. Entries read from the server are keyed by their identifier, and those
-/// added here by `new:N`, also once they are saved. Changes are made through the methods below, and `check` says which field is wrong.
+/// added here by `new:N`, also once they are saved. Changes are made through the methods below,
+/// and `check` says which field is wrong.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FormModel {
     /// The item's identifier, or `None` for an item not yet saved.

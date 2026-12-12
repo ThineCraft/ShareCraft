@@ -21,7 +21,7 @@ use crate::protocol::{Config, Effect, Event, Question, Request};
 use crate::rows::{ITEM_GONE, Item, News, RowSession};
 use crate::table::Session;
 use crate::views::Turn;
-use saves::Save;
+use saves::{NO_ANSWER, Save};
 use stored::{not_stored, same};
 
 mod edit;
@@ -123,10 +123,13 @@ impl Panel {
         }
     }
 
-    /// Notes why the item can't be saved any more. An older message matters less.
+    /// Notes why the item can't be saved any more. An older message matters less, except the
+    /// warning that a save may have gone through: without it the person could enter the item twice.
     fn block(&mut self, reason: String) {
+        if self.message.as_deref() != Some(NO_ANSWER) {
+            self.message = None;
+        }
         self.blocked = Some(reason);
-        self.message = None;
     }
 
     /// Notes that the list's fields changed, unless another reason is shown already.
