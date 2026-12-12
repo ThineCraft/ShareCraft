@@ -29,7 +29,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <body>
 <main>
 <h1>FlexTable and BasicEdit for ShareCraft lists: design</h1>
-<p class="sub">Design, 11 December 2026, from <code>main</code> at <code>2b682ea</code>, branch <code>lists-flextable</code>. It extends the <a href="2026-12-03-lists-design.html">lists design</a> (D191 to D224) with decisions D225 to D244. Decisions marked &ldquo;Owner&rdquo; are the owner&rsquo;s, from the conversation of 11 December 2026. The rest are Claude&rsquo;s calls, which the owner can change. Nothing is built yet.</p>
+<p class="sub">Design, 11 December 2026, from <code>main</code> at <code>2b682ea</code>, branch <code>lists-flextable</code>. It extends the <a href="2026-12-03-lists-design.html">lists design</a> (D191 to D224) with decisions D225 to D245. Decisions marked &ldquo;Owner&rdquo; are the owner&rsquo;s, from the conversation of 11 December 2026. The rest are Claude&rsquo;s calls, which the owner can change. The owner approved the design on 11 December 2026 and added D245. Nothing is built yet.</p>
 
 <div class="note">
 <p><b>In one paragraph.</b> The list page is rebuilt to look and work like the owner&rsquo;s KBlazor FlexTable: sort and filter buttons under each heading, views that save themselves, a column editor you drag, and table, chips and kanban modes. Items open in a side panel that works like SharePoint&rsquo;s and builds its form from the list&rsquo;s fields as KBlazor&rsquo;s BasicEdit does. The rules for views, filters and forms are written once in Rust. The server uses them natively, and the browser runs the same code as WebAssembly. JavaScript draws the page and passes clicks and keys to the Rust code.</p>
@@ -42,7 +42,8 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <li><b>Goal:</b> a person&rsquo;s view is as they left it when they come back, without pressing Save.</li>
 <li><b>Goal:</b> items are added and edited in a side panel, with the table still in sight on a wide screen.</li>
 <li><b>Goal:</b> each view, filter and form rule exists in one place, in Rust.</li>
-<li><b>Non-goal:</b> a general table component for other Craft apps. This one is specific to ShareCraft lists.</li>
+<li><b>Non-goal:</b> a general table component for other Craft apps. This one is specific to ShareCraft.</li>
+<li><b>Non-goal:</b> content types on documents. Libraries have none today (SC-06 and SC-26 in the scope ask for them). This work builds the table so that libraries can use it later (D245).</li>
 <li><b>Non-goal:</b> showing other people&rsquo;s item changes as they happen, and merging two people&rsquo;s edits field by field. Both stay in plan 4 of the lists work (D198, D199, D206). This design must not make them harder.</li>
 <li><b>Non-goal:</b> changing a column&rsquo;s kind (plan 3), and building filters on repeating-group fields in the page. Stored group filters are still kept and shown.</li>
 <li><b>Anti-goal:</b> one person&rsquo;s sorting or filtering changing what other people see.</li>
@@ -92,6 +93,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <tr><td>D242</td><td>The lists code is its own WebAssembly file, so a list page doesn&rsquo;t download the document editor, or the reverse.</td><td>Claude&rsquo;s call</td></tr>
 <tr><td>D243</td><td>No JavaScript fallback. If the WebAssembly can&rsquo;t load, the page says so and offers to reload.</td><td>Claude&rsquo;s call</td></tr>
 <tr><td>D244</td><td>When a shared view changes, people with their own copy of it are told, and choose between the new one and theirs. Nothing is merged, and nothing changes until they choose.</td><td>Owner</td></tr>
+<tr><td>D245</td><td>Documents can have content types too, and document libraries will then use the same table, filters, views and side panel. The table and panel are therefore built apart from lists: they work on fields and rows, and only one small file knows the list addresses. Giving documents content types is a project of its own, with its own design, after this one.</td><td>Owner (documents use the table); Claude&rsquo;s call (the order)</td></tr>
 </tbody></table></div>
 
 <h2>5. The list page</h2>
@@ -242,12 +244,13 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 <div class="scroll"><table>
 <thead><tr><th>Part</th><th>Holds</th></tr></thead>
 <tbody>
-<tr><td><code>crates/list-core</code> (new)</td><td>The shared rules, with no Git, database or browser code. It takes over the view types, <code>ColumnKind</code>, <code>Decimal</code>, <code>FieldUse</code> and <code>ResolvedType</code>; which conditions fit which kinds; <code>fit_view</code> and the checks on a view; relative-date ranges from a given &ldquo;today&rdquo;; value checking; and the form model</td></tr>
-<tr><td><code>crates/list-client</code> (new)</td><td>The page&rsquo;s state and behaviour, built to WebAssembly: the open view, when to save and to which copy, paging, the panel and its unsaved changes</td></tr>
-<tr><td><code>crates/revisions</code>, <code>records</code>, <code>server</code></td><td>Use <code>list-core</code> in place of their own copies. <code>revisions</code> re-exports the moved types, so other code and stored files don&rsquo;t change</td></tr>
+<tr><td><code>crates/table-core</code> (new)</td><td>The shared rules, with no Git, database or browser code. It takes over the view types, <code>ColumnKind</code>, <code>Decimal</code>, <code>FieldUse</code> and <code>ResolvedType</code>; which conditions fit which kinds; <code>fit_view</code> and the checks on a view; relative-date ranges from a given &ldquo;today&rdquo;; value checking; and the form model</td></tr>
+<tr><td><code>crates/table-client</code> (new)</td><td>The page&rsquo;s state and behaviour, built to WebAssembly: the open view, when to save and to which copy, paging, the panel and its unsaved changes</td></tr>
+<tr><td><code>crates/revisions</code>, <code>records</code>, <code>server</code></td><td>Use <code>table-core</code> in place of their own copies. <code>revisions</code> re-exports the moved types, so other code and stored files don&rsquo;t change</td></tr>
 <tr><td><code>web/</code></td><td>Drawing, focus, dragging, formatting (D241) and requests. <code>view-model.js</code>, <code>list-form.js</code> and the rule parts of <code>list-values.js</code>, <code>list-views.js</code> and <code>list-page-model.js</code> go</td></tr>
 </tbody></table></div>
 <p><b>Between Rust and JavaScript.</b> JavaScript sends an event, such as &ldquo;filter set&rdquo;, &ldquo;row clicked&rdquo; or &ldquo;answer received&rdquo;. Rust answers with what to draw and what to do next: send this request, start this timer, ask this question. Rust never touches the page, the network or the clock, so all behaviour can be tested with ordinary Rust tests. Typed text stays in the control until it is sent as an event, and redrawing never takes the focus or the cursor from a field being typed in.</p>
+<p><b>Libraries later (D245).</b> Neither new crate knows about lists or web addresses. The Rust code asks for things by name, such as &ldquo;run this query&rdquo; or &ldquo;save this item&rdquo;, and <code>web/list-source.js</code> turns each into a list request. A library would bring its own such file.</p>
 <p><b>Late answers.</b> Each request carries a number, and an answer that is no longer wanted is ignored. An old page of results can&rsquo;t replace a newer one.</p>
 <p><b>After an upgrade.</b> The script and the WebAssembly each carry a protocol number. If they differ, the page fetches both again past the browser&rsquo;s cache and reloads once. If they still differ, it asks the person to reload later.</p>
 <p><b>Other code.</b> The content-types page uses only the date conversions in <code>list-values.js</code>, which stay in JavaScript (D241). In-place editing (<code>grid-model.js</code>) uses the value checks and moves to the Rust ones. The lane rules in <code>kanban-model.js</code> move to Rust as well.</p>
