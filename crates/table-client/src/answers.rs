@@ -73,7 +73,7 @@ pub(crate) fn refusal(status: u16, error: &str, body: &Value, resolved: &Resolve
             "That is not a known time zone. Use one like UTC or Europe/London."
         }
         (_, "invalid_request") => "That change is not allowed.",
-        (_, "too_large") => "That is too large to save.",
+        (_, "too_large") => "That is too large.",
         _ => "The server could not do that. Try again.",
     };
     text.to_owned()

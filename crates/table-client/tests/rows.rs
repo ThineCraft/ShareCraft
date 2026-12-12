@@ -700,11 +700,7 @@ fn a_failed_query_keeps_the_rows_until_refresh() {
             json!({ "error": "invalid_request" }),
             "That change is not allowed.",
         ),
-        (
-            413,
-            json!({ "error": "too_large" }),
-            "That is too large to save.",
-        ),
+        (413, json!({ "error": "too_large" }), "That is too large."),
         (
             200,
             json!({ "items": "nonsense" }),

@@ -348,8 +348,9 @@ impl Command {
 /// The rows as a table, as chips or in lanes.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RowsScreen {
-    /// Whether the rows match the open view. While they load, and after that failed, the rows read
-    /// before stay on screen.
+    /// Whether the rows match the open view. While they load, the rows read before stay on screen.
+    /// After that failed they stay only if they were read with the same settings; otherwise there
+    /// are none.
     pub state: LoadState,
     /// Why the rows could not be read, when that failed. Not set when it was the views that
     /// failed, since the view bar says so.
