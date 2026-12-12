@@ -93,8 +93,8 @@ struct Slot {
     /// Whether a create was sent and its outcome is unknown, so the server may hold the view
     /// although `stored` is empty. The server chose its identifier.
     unanswered: bool,
-    /// While `stored` is empty, the name under which the server may hold the view or last did.
-    last_name: Option<String>,
+    /// While `stored` is empty, the view as it was last sent to be created, if it was.
+    created: Option<Box<ViewRecord>>,
     step: Step,
     /// How many stored settings no longer fit the list and were left out.
     dropped: usize,
@@ -112,7 +112,7 @@ impl Slot {
             }),
             view,
             unanswered: false,
-            last_name: None,
+            created: None,
             step: Step::Idle,
             dropped,
         }
@@ -125,7 +125,7 @@ impl Slot {
             view,
             stored: None,
             unanswered: false,
-            last_name: None,
+            created: None,
             step: Step::Idle,
             dropped,
         }
@@ -158,6 +158,9 @@ impl Slot {
             };
             self.view.id = id;
         }
+        if version.is_none() {
+            self.created = Some(Box::new(self.view.clone()));
+        }
         let number = turn.send(Request::SaveOwnView {
             id: self.view.id,
             view: self.view.clone(),
@@ -188,18 +191,22 @@ impl Slot {
             view: Some(view),
         });
         self.unanswered = false;
-        self.last_name = None;
+        self.created = None;
         self.step = Step::Idle;
     }
 
-    /// Whether `view`, which no other slot holds, is this one as the server has it.
+    /// Whether `view`, which no other slot holds, is this one as the server has it. A view that was
+    /// sent to be created is known by its name and settings together: another tab may have made a
+    /// different view with the same name.
     fn is_held_as(&self, view: &ViewRecord) -> bool {
         if self.stored.is_some() {
             view.id == self.view.id
         } else if view.auto {
             self.view.auto && view.parent == self.view.parent
         } else {
-            self.last_name.as_ref() == Some(&view.name)
+            self.created.as_ref().is_some_and(|created| {
+                created.name == view.name && created.fingerprint() == view.fingerprint()
+            })
         }
     }
 }
@@ -718,10 +725,7 @@ impl ViewSession {
     /// change makes the person's copy.
     fn change(&mut self, event: Event, turn: &mut Turn<'_>) {
         let resolved = &turn.config.resolved;
-        let removing = self.action.as_ref().is_some_and(|action| {
-            action.holds == Some(self.open)
-                && matches!(action.work, Work::RemoveOwn { published: None })
-        });
+        let removing = self.removes(self.open);
         let Some((before, dropped)) = self.shown(resolved) else {
             return;
         };
@@ -766,6 +770,13 @@ impl ViewSession {
         self.action
             .as_ref()
             .is_some_and(|action| action.holds == Some(key))
+    }
+
+    /// Whether the person is having the view or copy `key` removed.
+    fn removes(&self, key: Key) -> bool {
+        self.action.as_ref().is_some_and(|action| {
+            action.holds == Some(key) && matches!(action.work, Work::RemoveOwn { published: None })
+        })
     }
 
     /// Sends every save that is due.
@@ -880,8 +891,7 @@ impl ViewSession {
             }
             // Deleted in another tab: the next save makes it again.
             (404, ..) if slot.stored.is_some() => {
-                let stored = slot.stored.take().and_then(|stored| stored.view);
-                slot.last_name = stored.map(|view| view.name);
+                slot.stored = None;
                 slot.step = Step::Idle;
             }
             // Sending these again can't help, so the person is told why.
@@ -889,7 +899,6 @@ impl ViewSession {
             _ => {
                 if slot.stored.is_none() && unknown_outcome(status) {
                     slot.unanswered = true;
-                    slot.last_name = Some(sent.name);
                 }
             }
         }
@@ -942,21 +951,38 @@ impl ViewSession {
         }
         slot.stored = None;
         slot.unanswered = false;
-        slot.last_name = None;
-        let Some(refused) = refused else {
-            slot.step = Step::Idle;
+        let key = slot.key;
+        let name = slot.view.name.clone();
+        if self.removes(key) {
+            // There is nothing of it to delete.
+            let namesake = own
+                .iter()
+                .any(|(view, _)| view.name == name && !others.contains(&view.id));
+            if namesake && matches!(key, Key::Own(_)) {
+                self.action = None;
+                self.slots.retain(|slot| slot.key != key);
+                turn.say(format!(
+                    "The view was deleted. Another view called “{name}” is still there. Reload \
+                     the page to see it."
+                ));
+            }
+            return;
+        }
+        let Some(slot) = self.slots.get_mut(at) else {
             return;
         };
-        // Another view has the name. If none is seen to have it, Retry sends it again.
         let taken: Vec<&str> = own.iter().map(|(view, _)| view.name.as_str()).collect();
-        if taken.contains(&refused.as_str()) {
-            slot.view.name = free_name(&refused, &taken);
+        if taken.contains(&name.as_str()) && !slot.view.auto {
+            slot.view.name = free_name(&name, &taken);
             slot.step = Step::Idle;
             turn.say(format!(
-                "You already have a view called “{refused}”, so this one is now called “{}”.",
+                "You already have a view called “{name}”, so this one is now called “{}”.",
                 slot.view.name
             ));
+        } else if refused.is_none() {
+            slot.step = Step::Idle;
         }
+        // Otherwise the refused name is not seen to be taken, and Retry sends it again.
     }
 
     /// Moves everything that belongs to the view `from` to `to`.
@@ -1143,14 +1169,15 @@ impl ViewSession {
                     turn.say("The view was deleted.");
                     return;
                 }
-                (Work::NewView { .. }, Some(view), _) => {
-                    if let Some(version) = take(&mut body, "version") {
+                (Work::NewView { view: sent }, view, _) => {
+                    if let (Some(view), Some(version)) = (view, take(&mut body, "version")) {
                         let key = Key::Own(view.id);
                         let slot = Slot::loaded(key, &view, version, &turn.config.resolved);
                         self.slots.insert(0, slot);
                         self.open_view(key, true, turn);
                         return;
                     }
+                    self.keep_unanswered(sent, turn);
                 }
                 (Work::NewShared { .. }, Some(view), Some(version)) => {
                     let key = Key::Shared(Some(view.id));
@@ -1173,14 +1200,7 @@ impl ViewSession {
         }
         match (work, error.as_str()) {
             (Work::NewView { view }, _) if unknown_outcome(status) => {
-                // It may be stored. As a view that failed to save, it is found again by Retry.
-                let key = Key::Own(view.id);
-                let mut slot = Slot::unstored(key, view, 0);
-                slot.unanswered = true;
-                slot.last_name = Some(slot.view.name.clone());
-                slot.step = Step::Failed;
-                self.slots.insert(0, slot);
-                self.open_view(key, true, turn);
+                self.keep_unanswered(view, turn);
                 turn.say(refusal(status, &error, &body, &turn.config.resolved));
             }
             (Work::Publish { sent, .. }, "shared_view_changed") => {
@@ -1205,6 +1225,22 @@ impl ViewSession {
                 turn.say(refusal(status, &error, &body, &turn.config.resolved));
             }
         }
+    }
+
+    /// Opens a new view that may or may not be stored, as one that failed to save: Retry finds it.
+    fn keep_unanswered(&mut self, view: ViewRecord, turn: &mut Turn<'_>) {
+        let key = Key::Own(view.id);
+        let created = Some(Box::new(view.clone()));
+        self.slots.insert(
+            0,
+            Slot {
+                unanswered: true,
+                created,
+                step: Step::Failed,
+                ..Slot::unstored(key, view, 0)
+            },
+        );
+        self.open_view(key, true, turn);
     }
 
     /// Adds or replaces a shared view that was just stored.
@@ -1243,7 +1279,6 @@ impl ViewSession {
                     .is_some_and(|published| slot.view.fingerprint() != *published) =>
             {
                 slot.stored = None;
-                slot.last_name = None;
                 slot.step = Step::Idle;
             }
             _ => self.slots.retain(|slot| slot.key != key),

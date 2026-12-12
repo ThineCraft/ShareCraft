@@ -1867,6 +1867,25 @@ fn lose_the_second_create() -> Page {
     page
 }
 
+/// What the server stored for the create whose answer [`lose_the_second_create`] lost.
+fn made_again() -> Value {
+    let mut view = with(own(), json!({ "id": id(201) }));
+    view["columns"][0]["width"] = json!(200);
+    view
+}
+
+/// A view another tab made under the same name, with other settings.
+fn namesake() -> Value {
+    with(made_again(), json!({ "page_size": 25 }))
+}
+
+/// None of `sent` would change or delete the other tab's view.
+fn leaves_the_namesake_alone(sent: &[Sent]) {
+    for sent in sent {
+        assert!(!sent.request.to_string().contains(&id(201).to_string()));
+    }
+}
+
 #[test]
 fn a_retry_goes_on_with_the_view_that_was_stored() {
     let mut page = lose_the_second_create();
@@ -1878,8 +1897,7 @@ fn a_retry_goes_on_with_the_view_that_was_stored() {
     page.named("retry_save");
     let find = page.only_request("load_views");
     assert_eq!(page.save(), "saving");
-    let stored = with(own(), json!({ "id": id(201) }));
-    page.answer(&find, 200, answer(vec![(copy(), 4), (stored, 1)]));
+    page.answer(&find, 200, answer(vec![(copy(), 4), (made_again(), 1)]));
     let save = page.only_request("save_own_view");
     assert_eq!(save.request["id"], json!(id(201)));
     assert_eq!(save.request["version"], 1);
@@ -1920,8 +1938,7 @@ fn deleting_a_view_whose_create_went_unanswered() {
     };
     let mut page = lose_the_second_create();
     let find = delete_it(&mut page);
-    let stored = with(own(), json!({ "id": id(201) }));
-    page.answer(&find, 200, answer(vec![(stored, 1)]));
+    page.answer(&find, 200, answer(vec![(made_again(), 1)]));
     let delete = page.only_request("delete_own_view");
     assert_eq!(delete.request["id"], json!(id(201)));
     page.answer(&delete, 204, Value::Null);
@@ -1960,15 +1977,27 @@ fn a_view_made_again_under_a_taken_name() {
         let find = page.only_request("load_views");
         (page, find)
     };
-    // Another tab made the same view again first: this one goes on with it.
+    // The view there is has the very settings that were sent: this one goes on with it.
     let (mut page, find) = refused(vec![(own(), 3)]);
-    let again = with(own(), json!({ "id": id(201) }));
-    page.answer(&find, 200, answer(vec![(again, 6)]));
-    let save = page.only_request("save_own_view");
-    assert_eq!(save.request["id"], json!(id(201)));
-    assert_eq!(save.request["version"], 6);
-    assert_eq!(save.request["view"]["columns"][0]["width"], 200);
+    page.answer(&find, 200, answer(vec![(made_again(), 6)]));
+    page.nothing_sent();
     assert!(page.said().is_empty());
+    assert_eq!(page.save(), "saved");
+    assert_eq!(page.screen["current"]["id"], json!(id(201)));
+
+    // Another tab made a different view of that name: this one is kept apart from it.
+    let (mut page, find) = refused(vec![(own(), 3)]);
+    page.answer(&find, 200, answer(vec![(namesake(), 6)]));
+    let sent = page.take();
+    leaves_the_namesake_alone(&sent);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].request["version"], Value::Null);
+    assert_eq!(sent[0].request["view"]["name"], "Mine (2)");
+    assert_eq!(sent[0].request["view"]["columns"][0]["width"], 200);
+    assert_eq!(
+        page.said(),
+        ["You already have a view called “Mine”, so this one is now called “Mine (2)”."]
+    );
 
     // A different view took the name: that one is left alone, and this one gets a free name.
     let other = with(view(202, "Other"), json!({}));
@@ -1986,6 +2015,62 @@ fn a_view_made_again_under_a_taken_name() {
         page.said(),
         ["You already have a view called “Mine”, so this one is now called “Mine (3)”."]
     );
+}
+
+#[test]
+fn a_retry_leaves_a_different_view_of_the_same_name_alone() {
+    let mut page = lose_the_second_create();
+    page.named("retry_save");
+    let find = page.only_request("load_views");
+    page.answer(&find, 200, answer(vec![(namesake(), 1)]));
+    let sent = page.take();
+    leaves_the_namesake_alone(&sent);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].request["version"], Value::Null);
+    assert_eq!(sent[0].request["view"]["name"], "Mine (2)");
+    assert_eq!(
+        page.said(),
+        ["You already have a view called “Mine”, so this one is now called “Mine (2)”."]
+    );
+    page.stored(&sent[0], 204, 1);
+    assert_eq!(page.save(), "saved");
+    assert_eq!(page.menu("own"), vec![(json!("Mine (2)"), json!(false))]);
+}
+
+#[test]
+fn a_delete_leaves_a_different_view_of_the_same_name_alone() {
+    let still_there = [
+        "The view was deleted. Another view called “Mine” is still there. Reload the page to see it.",
+    ];
+    let delete_it = |page: &mut Page| {
+        page.named("delete_view");
+        page.event(json!({ "event": "confirmed", "question": "delete_view" }));
+    };
+    let mut page = lose_the_second_create();
+    delete_it(&mut page);
+    let find = page.only_request("load_views");
+    page.effects();
+    page.answer(&find, 200, answer(vec![(namesake(), 1)]));
+    page.nothing_sent();
+    assert_eq!(page.said(), still_there);
+    assert!(page.menu("own").is_empty());
+    assert_eq!(page.save(), "saved");
+
+    // The same when the create is refused while the delete waits for it.
+    let mut page = Page::open(false, vec![(own(), 3)], Some(MINE));
+    page.width(SUPPLIER, 200);
+    page.named("save_timer");
+    let update = page.only_request("save_own_view");
+    page.answer(&update, 404, json!({ "error": "not_found" }));
+    let create = page.only_request("save_own_view");
+    delete_it(&mut page);
+    page.answer(&create, 409, json!({ "error": "name_taken" }));
+    let find = page.only_request("load_views");
+    page.effects();
+    page.answer(&find, 200, answer(vec![(namesake(), 1)]));
+    page.nothing_sent();
+    assert_eq!(page.said(), still_there);
+    assert!(page.menu("own").is_empty());
 }
 
 #[test]
@@ -2028,23 +2113,34 @@ fn a_rename_refused_after_another_tabs_change_goes_back() {
 
 #[test]
 fn a_new_view_whose_answer_was_lost_can_be_retried() {
-    let mut page = Page::open(false, vec![], Some(OPEN));
-    page.event(json!({ "event": "new_view", "name": "Late" }));
-    let create = page.only_request("save_own_view");
-    page.effects();
-    page.answer(&create, 0, Value::Null);
-    page.nothing_sent();
-    assert_eq!(page.said(), ["The server could not be reached. Try again."]);
-    assert_eq!(page.screen["title"], "Late");
-    assert_eq!(page.save(), "failed");
-    page.named("retry_save");
-    let find = page.only_request("load_views");
-    let stored = with(create.request["view"].clone(), json!({ "id": id(201) }));
-    page.answer(&find, 200, answer(vec![(stored, 1)]));
-    page.nothing_sent();
-    assert_eq!(page.save(), "saved");
-    assert_eq!(page.screen["current"]["id"], json!(id(201)));
-    assert_eq!(page.menu("own"), vec![(json!("Late"), json!(false))]);
+    let unreadable = json!({ "view": own() });
+    for (status, body, said) in [
+        (
+            0,
+            Value::Null,
+            "The server could not be reached. Try again.",
+        ),
+        (200, Value::Null, "The server could not do that. Try again."),
+        (200, unreadable, "The server could not do that. Try again."),
+    ] {
+        let mut page = Page::open(false, vec![], Some(OPEN));
+        page.event(json!({ "event": "new_view", "name": "Late" }));
+        let create = page.only_request("save_own_view");
+        page.effects();
+        page.answer(&create, status, body);
+        page.nothing_sent();
+        assert_eq!(page.said(), [said]);
+        assert_eq!(page.screen["title"], "Late");
+        assert_eq!(page.save(), "failed");
+        page.named("retry_save");
+        let find = page.only_request("load_views");
+        let stored = with(create.request["view"].clone(), json!({ "id": id(201) }));
+        page.answer(&find, 200, answer(vec![(stored, 1)]));
+        page.nothing_sent();
+        assert_eq!(page.save(), "saved");
+        assert_eq!(page.screen["current"]["id"], json!(id(201)));
+        assert_eq!(page.menu("own"), vec![(json!("Late"), json!(false))]);
+    }
 }
 
 #[test]
