@@ -26,6 +26,6 @@ pub use fit::{
 pub use form::{FormEntry, FormField, FormGroup, FormModel, MAX_GROUP_ENTRIES, Place};
 pub use values::{DecimalParts, check_plain, compare_decimal, missing, parse_typed};
 pub use views::{
-    Chips, Condition, Direction, Filter, Kanban, RelativePeriod, SortKey, Unit, ViewColumn,
-    ViewMode, ViewRecord, ViewShapeError,
+    Chips, Condition, Direction, Filter, Kanban, MAX_RELATIVE_COUNT, RelativePeriod, SortKey, Unit,
+    ViewColumn, ViewMode, ViewRecord, ViewShapeError,
 };

@@ -2,8 +2,8 @@
 //! `ShareCraft-<version>-windows/` and its zip, that installs on a machine with no compiler, no
 //! Git and no PostgreSQL.
 //!
-//! It builds `sharecraft-server` and `xtask` in release mode, builds the browser client as
-//! `cargo xtask web` does, and refuses unless every editor in `editors.toml` is installed and
+//! It builds `sharecraft-server` and `xtask` in release mode, builds both browser packages
+//! (`web-client` and `table-client`) as `cargo xtask web` does, and refuses unless every editor in `editors.toml` is installed and
 //! matches it. It then copies, under the package folder:
 //!
 //! - `bin\sharecraft-server.exe` and `bin\xtask.exe`;

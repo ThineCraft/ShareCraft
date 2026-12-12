@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use table_core::{
-    BoundValue, ColumnKind, Condition, Draft, bound_parses, condition, count_bounds, parse_bound,
-    period_bounds,
+    BoundValue, ColumnKind, Condition, Draft, MAX_RELATIVE_COUNT, bound_parses, condition,
+    count_bounds, parse_bound, period_bounds,
 };
 
 use crate::protocol::{Config, Effect, Event, Request, Update};
@@ -31,6 +31,8 @@ pub enum Session {
 /// An answer, routed to the session that sent its request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Routed {
+    /// The number the request was sent under, so the session can tell its requests apart.
+    pub number: u32,
     /// The session that asked.
     pub session: Session,
     /// The HTTP status, or 0 when the server could not be reached.
@@ -69,9 +71,14 @@ impl Table {
     /// A table for the list described by the JSON `text`.
     ///
     /// # Errors
-    /// Returns the reason when `text` is not a valid configuration.
-    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(text).map(Self::new)
+    /// Returns the reason when `text` is not a valid configuration, including a `today` that is
+    /// not a calendar date.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let config: Config = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        match parse_bound(&config.today) {
+            Some(BoundValue::Date(_)) if bound_parses(&config.today) => Ok(Self::new(config)),
+            _ => Err("today must be a calendar date, such as 2026-12-11.".to_owned()),
+        }
     }
 
     /// The list and what this person may do with it.
@@ -96,6 +103,36 @@ impl Table {
 
     /// Handles one event. An answer to a request that is not waiting changes nothing.
     pub fn handle(&mut self, event: Event) -> Update {
+        self.route(event);
+        Update {
+            screen: None,
+            effects: std::mem::take(&mut self.effects),
+        }
+    }
+
+    /// Handles one event as JSON and returns the update as JSON. An event that cannot be read,
+    /// or is not known, changes nothing. The queued requests leave only once the update has been
+    /// written out, so a failed write cannot lose them.
+    pub fn handle_text(&mut self, event: &str) -> String {
+        let Ok(event) = serde_json::from_str::<Event>(event) else {
+            return NOTHING.to_owned();
+        };
+        self.route(event);
+        let update = Update {
+            screen: None,
+            effects: self.effects.clone(),
+        };
+        match serde_json::to_string(&update) {
+            Ok(text) => {
+                self.effects.clear();
+                text
+            }
+            Err(_) => NOTHING.to_owned(),
+        }
+    }
+
+    /// Routes an answer to the session that asked for it. Any other event changes nothing yet.
+    fn route(&mut self, event: Event) {
         match event {
             Event::Answered {
                 number,
@@ -104,6 +141,7 @@ impl Table {
             } => {
                 if let Some(session) = self.waiting.remove(&number) {
                     self.routed.push(Routed {
+                        number,
                         session,
                         status,
                         body,
@@ -111,20 +149,6 @@ impl Table {
                 }
             }
         }
-        Update {
-            screen: None,
-            effects: std::mem::take(&mut self.effects),
-        }
-    }
-
-    /// Handles one event as JSON and returns the update as JSON. An event that cannot be read,
-    /// or is not known, changes nothing.
-    pub fn handle_text(&mut self, event: &str) -> String {
-        let update = match serde_json::from_str::<Event>(event) {
-            Ok(event) => self.handle(event),
-            Err(_) => Update::default(),
-        };
-        serde_json::to_string(&update).unwrap_or_else(|_| NOTHING.to_owned())
     }
 
     /// Takes the answers that have arrived since the last call, each with the session that asked.
@@ -164,7 +188,9 @@ pub fn relative_days_text(condition: &str, today: &str) -> String {
             direction,
             count,
             unit,
-        }) => Some(count_bounds(direction, count, unit, today)),
+        }) => (1..=MAX_RELATIVE_COUNT)
+            .contains(&count)
+            .then(|| count_bounds(direction, count, unit, today)),
         _ => None,
     };
     // Both bounds are days: the end is the day after the last, so it steps back one day.
@@ -252,6 +278,7 @@ mod tests {
         assert_eq!(
             table.take_routed(),
             vec![Routed {
+                number: 2,
                 session: Session::Panel,
                 status: 200,
                 body: json!({ "id": row }),
@@ -276,11 +303,13 @@ mod tests {
             table.take_routed(),
             vec![
                 Routed {
+                    number: 2,
                     session: Session::Rows,
                     status: 0,
                     body: Value::Null,
                 },
                 Routed {
+                    number: 1,
                     session: Session::Views,
                     status: 200,
                     body: json!([]),
@@ -290,8 +319,85 @@ mod tests {
     }
 
     #[test]
+    fn two_requests_from_one_session_keep_their_numbers() {
+        let mut table = table();
+        let first = table.send(
+            Session::Panel,
+            Request::GetRow {
+                id: Uuid::from_u128(4),
+            },
+            false,
+        );
+        let second = table.send(
+            Session::Panel,
+            Request::GetRow {
+                id: Uuid::from_u128(5),
+            },
+            false,
+        );
+        assert_eq!((first, second), (1, 2));
+        // Answered in reverse order: each answer still names the request it answers.
+        table.handle(answered(2, 200, json!({ "answer": "second" })));
+        table.handle(answered(1, 200, json!({ "answer": "first" })));
+        let routed = table.take_routed();
+        assert_eq!(
+            routed
+                .iter()
+                .map(|r| (r.number, r.body.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (2, json!({ "answer": "second" })),
+                (1, json!({ "answer": "first" })),
+            ]
+        );
+        assert!(routed.iter().all(|r| r.session == Session::Panel));
+    }
+
+    #[test]
+    fn an_answer_without_a_body_is_still_used() {
+        let mut table = table();
+        table.send(Session::Rows, Request::LoadViews, false);
+        table.handle_text(r#"{"event":"answered","number":1,"status":204}"#);
+        assert_eq!(
+            table.take_routed(),
+            vec![Routed {
+                number: 1,
+                session: Session::Rows,
+                status: 204,
+                body: Value::Null,
+            }]
+        );
+    }
+
+    #[test]
     fn a_bad_configuration_is_an_error() {
         assert!(Table::from_json("{}").is_err());
+    }
+
+    #[test]
+    fn a_configuration_whose_today_is_not_a_date_is_an_error() {
+        let config = |today: &str| {
+            json!({
+                "resolved": {
+                    "id": Uuid::from_u128(1),
+                    "version": 1,
+                    "chain": [],
+                    "root": {
+                        "id": Uuid::from_u128(2),
+                        "name": "Item",
+                        "repeating": false,
+                        "fields": [],
+                        "groups": []
+                    }
+                },
+                "can": { "add": true, "edit": true, "delete": false, "manage": false },
+                "today": today
+            })
+            .to_string()
+        };
+        assert!(Table::from_json(&config("2026-12-11")).is_ok());
+        assert!(Table::from_json(&config("11/12/2026")).is_err());
+        assert!(Table::from_json(&config("2026-02-30")).is_err());
     }
 
     #[test]
@@ -320,6 +426,17 @@ mod tests {
             "null"
         );
         assert_eq!(relative_days_text("nonsense", "2026-12-11"), "null");
+        // A count is from 1 to 999, as the server and the dialog require.
+        for count in [0, 1000] {
+            let condition = format!(
+                r#"{{"op":"relative_count","direction":"last","count":{count},"unit":"month"}}"#
+            );
+            assert_eq!(
+                relative_days_text(&condition, "2026-12-11"),
+                "null",
+                "{count}"
+            );
+        }
     }
 
     #[test]

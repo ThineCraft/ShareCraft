@@ -44,7 +44,8 @@ pub enum Event {
         number: u32,
         /// The HTTP status of the answer, or 0.
         status: u16,
-        /// The answer's JSON body.
+        /// The answer's JSON body; `null` when the answer has none.
+        #[serde(default)]
         body: Value,
     },
 }
@@ -102,8 +103,8 @@ pub enum Effect {
     },
     /// Cancel the save timer.
     StopSaveTimer,
-    /// Remember which view the page shows, so a change still waiting to be saved goes to that
-    /// view even after the person opens another. `None` when no view is shown.
+    /// Remember, in this browser, the last view opened on this list, so it is the one shown next
+    /// time. `None` when no view is open.
     Remember {
         /// The view's identifier, if it has one.
         view: Option<Uuid>,
@@ -222,8 +223,6 @@ pub struct QueryBody {
     pub offset: i64,
     /// Matching, unpinned rows to return.
     pub limit: i64,
-    /// The viewer's IANA time zone, for relative dates.
-    pub tz: String,
 }
 
 /// A question the page asks the person.
