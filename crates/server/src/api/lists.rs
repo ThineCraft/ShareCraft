@@ -215,10 +215,14 @@ pub(crate) async fn save_shared_view(
         Some(base) => SharedViewCheck::Base(base),
         None => SharedViewCheck::Version(input.views_version),
     };
-    crate::lists::views::save_shared_view(&state, &signed.session.user, id, view, input.view, check)
-        .await
-        .map(Json)
-        .map_err(ApiError::from)
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::views::save_shared_view(&state, &actor, id, view, input.view, check)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await
+    .map(Json)
 }
 
 /// `DELETE /api/lists/{id}/views/shared/{view}`: removes one shared view.
@@ -228,13 +232,12 @@ pub(crate) async fn delete_shared_view(
     Path((id, view)): Path<(Uuid, Uuid)>,
     Query(input): Query<SharedViewVersion>,
 ) -> Result<StatusCode, ApiError> {
-    crate::lists::views::delete_shared_view(
-        &state,
-        &signed.session.user,
-        id,
-        view,
-        input.views_version,
-    )
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::views::delete_shared_view(&state, &actor, id, view, input.views_version)
+            .await
+            .map_err(ApiError::from)
+    })
     .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -264,17 +267,14 @@ pub(crate) async fn save_personal_view(
     Path((id, view)): Path<(Uuid, Uuid)>,
     JsonBody(input): JsonBody<PersonalViewInput>,
 ) -> Result<Json<crate::lists::views::PersonalViewAnswer>, ApiError> {
-    crate::lists::views::save_personal_view(
-        &state,
-        &signed.session.user,
-        id,
-        view,
-        input.view,
-        input.version,
-    )
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::views::save_personal_view(&state, &actor, id, view, input.view, input.version)
+            .await
+            .map_err(ApiError::from)
+    })
     .await
     .map(Json)
-    .map_err(ApiError::from)
 }
 
 /// `DELETE /api/lists/{id}/views/personal/{view}`: removes a personal view.

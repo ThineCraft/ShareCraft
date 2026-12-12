@@ -14,6 +14,10 @@ const MAX_PINNED_ITEMS: usize = 50;
 const MIN_COLUMN_WIDTH: u16 = 60;
 const MAX_COLUMN_WIDTH: u16 = 800;
 const PAGE_SIZES: [u16; 4] = [25, 50, 100, 200];
+/// The longest text a contains filter may hold, in characters.
+const MAX_CONTAINS_CHARS: usize = 1000;
+/// The most lanes a kanban order may list: as many as a choice field may have choices.
+pub(crate) const MAX_LANES: usize = 200;
 /// The largest count a relative-count date filter may hold.
 pub const MAX_RELATIVE_COUNT: u16 = 999;
 
@@ -240,6 +244,14 @@ impl ViewRecord {
                 .width
                 .is_none_or(|width| (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&width))
         });
+        let columns_are_unique = all_different(self.columns.iter().map(|column| column.column));
+        let texts_fit = self
+            .filters
+            .iter()
+            .all(|filter| contains_text_fits(&filter.condition));
+        let lanes_fit = self.kanban.as_ref().is_none_or(|kanban| {
+            kanban.order.len() <= MAX_LANES && all_different(kanban.order.iter())
+        });
         let base_fits = self.base.as_deref().is_none_or(is_fingerprint);
         let valid = self.sort.len() <= MAX_SORT_KEYS
             && filters_are_unique
@@ -248,6 +260,9 @@ impl ViewRecord {
             && self.pinned.len() <= MAX_PINNED_ITEMS
             && PAGE_SIZES.contains(&self.page_size)
             && widths_fit
+            && columns_are_unique
+            && texts_fit
+            && lanes_fit
             && base_fits;
         valid.then_some(()).ok_or(ViewShapeError)
     }
@@ -266,6 +281,19 @@ impl ViewRecord {
             ..self.clone()
         };
         digest_json(&settings)
+    }
+}
+
+fn all_different<T: Eq + std::hash::Hash>(mut values: impl Iterator<Item = T>) -> bool {
+    let mut seen = HashSet::new();
+    values.all(|value| seen.insert(value))
+}
+
+/// Whether a contains filter's text is within the limit. Other conditions always are.
+pub(crate) fn contains_text_fits(condition: &Condition) -> bool {
+    match condition {
+        Condition::Contains { text } => text.chars().count() <= MAX_CONTAINS_CHARS,
+        _ => true,
     }
 }
 
@@ -516,6 +544,43 @@ mod tests {
         assert!(counted(999).check_shape().is_ok());
         assert!(counted(0).check_shape().is_err());
         assert!(counted(1000).check_shape().is_err());
+
+        let mut repeated_column = base.clone();
+        repeated_column.columns.push(ViewColumn {
+            column: repeated_column.columns[0].column,
+            width: None,
+        });
+        assert!(repeated_column.check_shape().is_err());
+
+        let containing = |length: usize| {
+            let mut view = base.clone();
+            view.filters = vec![Filter {
+                column: id(10),
+                condition: Condition::Contains {
+                    text: "é".repeat(length),
+                },
+            }];
+            view
+        };
+        assert!(containing(1000).check_shape().is_ok());
+        assert!(containing(1001).check_shape().is_err());
+
+        let lanes = |order: Vec<String>| {
+            let mut view = base.clone();
+            view.kanban = Some(Kanban {
+                column: id(6),
+                order,
+            });
+            view
+        };
+        let numbered = |count: u32| (0..count).map(|number| number.to_string()).collect();
+        assert!(lanes(numbered(200)).check_shape().is_ok());
+        assert!(lanes(numbered(201)).check_shape().is_err());
+        assert!(
+            lanes(vec!["New".into(), "New".into()])
+                .check_shape()
+                .is_err()
+        );
 
         let mut too_wide = base;
         too_wide.columns[0].width = Some(900);

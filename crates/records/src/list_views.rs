@@ -105,42 +105,31 @@ impl Db {
             .collect()
     }
 
-    /// Creates or optimistically updates one personal view; returns it as stored, with its
-    /// version.
+    /// Creates one personal view; returns it as stored, with its version.
     ///
-    /// Creating a view with `auto` set makes the owner's one automatic copy of its `parent`, or
-    /// of All items without one, under a free name. An update keeps the stored `auto` and
-    /// `parent`, whatever `view` holds. `base` is stored only on automatic copies.
+    /// A view with `auto` set becomes the owner's one automatic copy of its `parent`, or of All
+    /// items without one, under a free name. `base` is stored only on automatic copies.
     ///
     /// # Errors
     /// `CopyExists` when the owner already has that automatic copy; otherwise as each
     /// [`ViewWriteError`] says.
-    pub async fn save_personal_view(
+    pub async fn create_personal_view(
         &self,
         list: Uuid,
         owner: UserId,
         view: &ViewRecord,
-        version: Option<i32>,
     ) -> Result<(ViewRecord, i32), ViewWriteError> {
         let stored = with_clean_name(view)?;
-        match version {
-            Some(version) => {
-                self.update_personal_view(list, owner, stored, version)
-                    .await
-            }
-            None => {
-                let free_name = stored.auto;
-                self.insert_personal_view(list, owner, stored, free_name)
-                    .await
-            }
-        }
+        let free_name = stored.auto;
+        self.insert_personal_view(list, owner, stored, free_name)
+            .await
     }
 
     /// Creates an ordinary personal view from an automatic copy whose shared view no longer
     /// exists, under a free name; returns it as stored, with its version.
     ///
     /// # Errors
-    /// As [`Db::save_personal_view`] for a view the owner makes on purpose, except that a taken
+    /// As [`Db::create_personal_view`] for a view the owner makes on purpose, except that a taken
     /// name is replaced.
     pub async fn save_detached_copy(
         &self,
@@ -154,13 +143,25 @@ impl Db {
         self.insert_personal_view(list, owner, stored, true).await
     }
 
-    async fn update_personal_view(
+    /// Updates one personal view if it is still at `version`; returns it as stored, with its new
+    /// version.
+    ///
+    /// The stored `auto` and `parent` are kept, whatever `view` holds, and `base` is stored only
+    /// on automatic copies. An automatic copy whose shared view is not among `shared`, the list's
+    /// present ones, becomes an ordinary view. The limit on ordinary views applies to creating
+    /// them only.
+    ///
+    /// # Errors
+    /// `NotFound`, `Changed`, `NameTaken`, `InvalidName` or `Db`, as each [`ViewWriteError`] says.
+    pub async fn update_personal_view(
         &self,
         list: Uuid,
         owner: UserId,
-        mut stored: ViewRecord,
+        view: &ViewRecord,
         version: i32,
+        shared: &[Uuid],
     ) -> Result<(ViewRecord, i32), ViewWriteError> {
+        let mut stored = with_clean_name(view)?;
         let mut transaction = self.pool().begin().await.map_err(DbError::from)?;
         // The row stays locked, so a shared view deleted meanwhile frees this copy either before
         // it is read here or after it is written.
@@ -181,6 +182,14 @@ impl Db {
         let current: ViewRecord = serde_json::from_value(current).map_err(DbError::new)?;
         stored.auto = current.auto;
         stored.parent = current.parent;
+        if stored.auto
+            && stored
+                .parent
+                .is_some_and(|parent| !shared.contains(&parent))
+        {
+            stored.auto = false;
+            stored.parent = None;
+        }
         if !stored.auto {
             stored.base = None;
         }

@@ -480,6 +480,87 @@ fn fit_drops_a_relative_count_outside_one_to_999() {
     assert_eq!(fitted.filters[0].condition, counted(999));
 }
 
+fn contains(column: u128, text: String) -> Filter {
+    Filter {
+        column: id(column),
+        condition: Condition::Contains { text },
+    }
+}
+
+/// Once fitted, a stored view that breaks a limit must be one that can be saved.
+#[test]
+fn fit_removes_repeated_columns() {
+    let resolved = resolved(
+        vec![
+            field(1, text(), false, false),
+            field(2, text(), false, false),
+        ],
+        Vec::new(),
+    );
+    let column = |number, width| ViewColumn {
+        column: id(number),
+        width,
+    };
+    let mut stored = view();
+    stored.columns = vec![column(1, Some(100)), column(2, None), column(1, Some(200))];
+    assert_eq!(check_view(&stored, &resolved), Err(None));
+
+    let (fitted, dropped) = fit_view(&stored, &resolved);
+
+    assert_eq!(dropped, 0);
+    assert_eq!(fitted.columns, vec![column(1, Some(100)), column(2, None)]);
+    assert_eq!(check_view(&fitted, &resolved), Ok(()));
+}
+
+#[test]
+fn fit_drops_contains_text_over_the_limit() {
+    let resolved = resolved(
+        vec![
+            field(1, text(), false, false),
+            field(2, text(), false, false),
+        ],
+        Vec::new(),
+    );
+    let mut stored = view();
+    // The limit counts characters, not bytes.
+    stored.filters = vec![contains(1, "é".repeat(1000)), contains(2, "x".repeat(1001))];
+    assert_eq!(check_view(&stored, &resolved), Err(None));
+
+    let (fitted, dropped) = fit_view(&stored, &resolved);
+
+    assert_eq!(dropped, 1);
+    assert_eq!(fitted.filters, vec![contains(1, "é".repeat(1000))]);
+    assert_eq!(check_view(&fitted, &resolved), Ok(()));
+}
+
+#[test]
+fn fit_shortens_a_lane_order() {
+    let resolved = resolved(vec![field(5, single_choice(), false, false)], Vec::new());
+    let mut stored = view();
+    stored.mode = ViewMode::Kanban;
+    // The first lane comes twice, so the 200 kept are the first 200 different ones.
+    stored.kanban = Some(Kanban {
+        column: id(5),
+        order: std::iter::once(0)
+            .chain(0..250)
+            .map(|number: u32| number.to_string())
+            .collect(),
+    });
+    assert_eq!(check_view(&stored, &resolved), Err(None));
+
+    let (fitted, dropped) = fit_view(&stored, &resolved);
+
+    assert_eq!(dropped, 0);
+    assert_eq!(fitted.mode, ViewMode::Kanban);
+    assert_eq!(
+        fitted.kanban.as_ref().unwrap().order,
+        (0..200)
+            .map(|number| number.to_string())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(check_view(&fitted, &resolved), Ok(()));
+}
+
 #[test]
 fn group_filters_are_kept() {
     let group = ResolvedGroup {

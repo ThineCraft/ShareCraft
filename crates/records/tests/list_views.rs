@@ -92,11 +92,11 @@ async fn personal_views_are_per_owner() {
     let bob_view = view("My view");
 
     assert_eq!(
-        test.db.save_personal_view(list, ann, &ann_view, None).await,
+        test.db.create_personal_view(list, ann, &ann_view).await,
         Ok((ann_view.clone(), 1))
     );
     assert_eq!(
-        test.db.save_personal_view(list, bob, &bob_view, None).await,
+        test.db.create_personal_view(list, bob, &bob_view).await,
         Ok((bob_view.clone(), 1))
     );
     assert_eq!(
@@ -116,19 +116,23 @@ async fn stale_personal_version_is_changed() {
     let ann = owner(&test, "Ann").await;
     let mut saved = view("First");
     test.db
-        .save_personal_view(list, ann, &saved, None)
+        .create_personal_view(list, ann, &saved)
         .await
         .unwrap();
     saved.name = "Second".into();
     assert_eq!(
-        test.db.save_personal_view(list, ann, &saved, Some(1)).await,
+        test.db
+            .update_personal_view(list, ann, &saved, 1, &[])
+            .await,
         Ok((saved.clone(), 2))
     );
 
     let mut stale = saved.clone();
     stale.name = "Stale".into();
     assert_eq!(
-        test.db.save_personal_view(list, ann, &stale, Some(1)).await,
+        test.db
+            .update_personal_view(list, ann, &stale, 1, &[])
+            .await,
         Err(ViewWriteError::Changed(2))
     );
     assert_eq!(
@@ -146,7 +150,7 @@ async fn missing_personal_view_update_is_not_found() {
 
     assert_eq!(
         test.db
-            .save_personal_view(list, ann, &missing, Some(1))
+            .update_personal_view(list, ann, &missing, 1, &[])
             .await,
         Err(ViewWriteError::NotFound)
     );
@@ -159,14 +163,14 @@ async fn fifty_first_personal_view_is_too_many() {
     let ann = owner(&test, "Ann").await;
     for number in 0..50 {
         test.db
-            .save_personal_view(list, ann, &view(format!("View {number}")), None)
+            .create_personal_view(list, ann, &view(format!("View {number}")))
             .await
             .unwrap();
     }
 
     assert_eq!(
         test.db
-            .save_personal_view(list, ann, &view("View 50"), None)
+            .create_personal_view(list, ann, &view("View 50"))
             .await,
         Err(ViewWriteError::TooMany)
     );
@@ -178,7 +182,7 @@ async fn personal_views_go_with_the_list() {
     let list = list(&test).await;
     let ann = owner(&test, "Ann").await;
     test.db
-        .save_personal_view(list, ann, &view("Mine"), None)
+        .create_personal_view(list, ann, &view("Mine"))
         .await
         .unwrap();
 
@@ -199,7 +203,7 @@ async fn bad_personal_view_name_is_refused() {
 
     assert_eq!(
         test.db
-            .save_personal_view(list, ann, &view("bad/name"), None)
+            .create_personal_view(list, ann, &view("bad/name"))
             .await,
         Err(ViewWriteError::InvalidName)
     );
@@ -221,7 +225,7 @@ fn copy_of(parent: Option<Uuid>, name: impl Into<String>) -> ViewRecord {
 async fn create(test: &TestDb, list: Uuid, owner: UserId, view: &ViewRecord) -> ViewRecord {
     let (stored, version) = test
         .db
-        .save_personal_view(list, owner, view, None)
+        .create_personal_view(list, owner, view)
         .await
         .unwrap();
     assert_eq!(version, 1);
@@ -239,8 +243,8 @@ async fn one_copy_per_shared_view() {
     let second = copy_of(Some(parent), "Open");
 
     let (one, two) = tokio::join!(
-        test.db.save_personal_view(list, ann, &first, None),
-        test.db.save_personal_view(list, ann, &second, None),
+        test.db.create_personal_view(list, ann, &first),
+        test.db.create_personal_view(list, ann, &second),
     );
 
     let (won, lost) = if one.is_ok() { (one, two) } else { (two, one) };
@@ -277,13 +281,13 @@ async fn one_copy_of_all_items() {
     changed.page_size = 50;
     let (changed, version) = test
         .db
-        .save_personal_view(list, ann, &changed, Some(1))
+        .update_personal_view(list, ann, &changed, 1, &[])
         .await
         .unwrap();
 
     assert_eq!(
         test.db
-            .save_personal_view(list, ann, &copy_of(None, "All items"), None)
+            .create_personal_view(list, ann, &copy_of(None, "All items"))
             .await,
         Err(ViewWriteError::CopyExists {
             view: Box::new(changed),
@@ -306,7 +310,7 @@ async fn copies_do_not_count_towards_fifty() {
 
     assert_eq!(
         test.db
-            .save_personal_view(list, ann, &view("View 50"), None)
+            .create_personal_view(list, ann, &view("View 50"))
             .await,
         Err(ViewWriteError::TooMany)
     );
@@ -349,7 +353,7 @@ async fn freed_copies_count_but_are_never_removed() {
     );
     assert_eq!(
         test.db
-            .save_personal_view(list, ann, &view("One more"), None)
+            .create_personal_view(list, ann, &view("One more"))
             .await,
         Err(ViewWriteError::TooMany)
     );
@@ -395,9 +399,7 @@ async fn a_taken_name_gets_mine() {
 
     // A view made on purpose is refused as before.
     assert_eq!(
-        test.db
-            .save_personal_view(list, ann, &view("Open"), None)
-            .await,
+        test.db.create_personal_view(list, ann, &view("Open")).await,
         Err(ViewWriteError::NameTaken)
     );
 }
@@ -440,7 +442,7 @@ async fn update_keeps_auto_and_parent() {
     sent.page_size = 100;
     let (stored, version) = test
         .db
-        .save_personal_view(list, ann, &sent, Some(1))
+        .update_personal_view(list, ann, &sent, 1, &[parent])
         .await
         .unwrap();
     assert_eq!(version, 2);
@@ -458,14 +460,14 @@ async fn update_keeps_auto_and_parent() {
         ..view("Mine")
     };
     let ordinary = create(&test, list, ann, &ordinary).await;
-    assert_eq!(ordinary.base, None);
+    assert!(ordinary.base.is_none());
     let sent = ViewRecord {
         id: ordinary.id,
         ..copy_of(Some(parent), "Mine too")
     };
     let (changed, _) = test
         .db
-        .save_personal_view(list, ann, &sent, Some(1))
+        .update_personal_view(list, ann, &sent, 1, &[parent])
         .await
         .unwrap();
     assert_eq!(
@@ -477,6 +479,48 @@ async fn update_keeps_auto_and_parent() {
     );
     let views = test.db.personal_views(list, ann).await.unwrap();
     assert_eq!(views, vec![(changed, 2), (stored, 2)]);
+}
+
+#[tokio::test]
+async fn saving_an_orphaned_copy_makes_it_ordinary() {
+    let test = TestDb::create().await;
+    let list = list(&test).await;
+    let ann = owner(&test, "Ann").await;
+    for number in 0..50 {
+        create(&test, list, ann, &view(format!("View {number}"))).await;
+    }
+    let left = create(&test, list, ann, &copy_of(Some(Uuid::new_v4()), "Open")).await;
+
+    // It becomes the fifty-first ordinary view, and is saved all the same.
+    let (stored, version) = test
+        .db
+        .update_personal_view(list, ann, &left, 1, &[Uuid::new_v4()])
+        .await
+        .unwrap();
+
+    assert_eq!(version, 2);
+    assert_eq!(
+        stored,
+        ViewRecord {
+            id: left.id,
+            ..view("Open")
+        }
+    );
+    assert!(
+        test.db
+            .personal_views(list, ann)
+            .await
+            .unwrap()
+            .contains(&(stored, 2))
+    );
+    // A copy of All items has no shared view to lose.
+    let all = create(&test, list, ann, &copy_of(None, "All items")).await;
+    let (all, _) = test
+        .db
+        .update_personal_view(list, ann, &all, 1, &[])
+        .await
+        .unwrap();
+    assert!(all.auto);
 }
 
 #[tokio::test]

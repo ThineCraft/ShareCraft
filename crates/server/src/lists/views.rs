@@ -152,6 +152,20 @@ async fn read_list_record(
     Ok((tip, (*record).clone()))
 }
 
+fn view_ids(record: &ListRecord) -> Vec<Uuid> {
+    record.views.iter().map(|view| view.id).collect()
+}
+
+/// The identifiers of the list's shared views. Personal views are saved often, so this does not
+/// copy the record, which can be megabytes.
+async fn shared_view_ids(state: &AppState, list: Uuid) -> Result<Vec<Uuid>, ListError> {
+    let (_, record) = state
+        .lists_cache()
+        .list_record(Arc::clone(state.checkpointer()), list)
+        .await?;
+    Ok(view_ids(&record))
+}
+
 async fn write_list_record(
     state: &AppState,
     actor: &User,
@@ -216,18 +230,17 @@ fn unlinked(view: ViewRecord) -> ViewRecord {
     }
 }
 
-/// Whether the view is an automatic copy of a shared view the list no longer has.
-fn is_orphaned_copy(view: &ViewRecord, record: &ListRecord) -> bool {
-    view.auto
-        && view
-            .parent
-            .is_some_and(|parent| !record.views.iter().any(|shared| shared.id == parent))
+/// Whether the view is an automatic copy of a shared view the list no longer has. `shared` holds
+/// the identifiers of those it has.
+fn is_orphaned_copy(view: &ViewRecord, shared: &[Uuid]) -> bool {
+    view.auto && view.parent.is_some_and(|parent| !shared.contains(&parent))
 }
 
 /// A stored personal view as people see it. Deleting a shared view frees the copies of it in a
-/// second step; a copy that step never reached reads as the ordinary view it should have become.
-fn without_dead_link(view: ViewRecord, record: &ListRecord) -> ViewRecord {
-    if is_orphaned_copy(&view, record) {
+/// second step; a copy that step never reached reads as the ordinary view it should have become,
+/// and is stored as one when it is next saved.
+fn without_dead_link(view: ViewRecord, shared: &[Uuid]) -> ViewRecord {
+    if is_orphaned_copy(&view, shared) {
         unlinked(view)
     } else {
         view
@@ -241,10 +254,11 @@ pub async fn views(state: &AppState, actor: &User, list: Uuid) -> Result<ViewsAn
     // the record read next lacks it, it has been deleted.
     let personal = state.db().personal_views(list, actor.id).await?;
     let (_, record) = read_list_record(state, list).await?;
+    let shared = view_ids(&record);
     let personal = personal
         .into_iter()
         .map(|(view, version)| PersonalView {
-            view: without_dead_link(view, &record),
+            view: without_dead_link(view, &shared),
             version,
         })
         .collect();
@@ -292,6 +306,9 @@ impl SharedViewCheck {
 
 /// Creates or replaces one shared view on the list ref, if what `check` names is unchanged. The
 /// view is stored without the marks of an automatic copy.
+///
+/// Publishing over a base what is stored already succeeds without a write, however old the base:
+/// the caller may be repeating a publish that was stored but answered with a failure.
 pub async fn save_shared_view(
     state: &AppState,
     actor: &User,
@@ -303,6 +320,18 @@ pub async fn save_shared_view(
     let _guard = locks::one(list).await;
     let (_, _, _, resolved) = list_context(state, actor, list, Perms::MANAGE_SITE).await?;
     let (tip, mut record) = read_list_record(state, list).await?;
+    if matches!(check, SharedViewCheck::Base(_))
+        && let Some(stored) = record.views.iter().find(|stored| {
+            stored.id == id
+                && stored.name == view.name.trim()
+                && stored.fingerprint() == view.fingerprint()
+        })
+    {
+        return Ok(SharedViewAnswer {
+            view: stored.clone(),
+            views_version: record.views_version,
+        });
+    }
     check.pass(&record, id)?;
     let mut view = unlinked(view);
     view.id = id;
@@ -425,20 +454,20 @@ pub async fn save_personal_view(
         .map_err(|_| invalid_view(None))?
         .to_owned();
     check_view(&view, &resolved)?;
-    let (_, record) = read_list_record(state, list).await?;
-    let (view, version) = if version.is_none() && is_orphaned_copy(&view, &record) {
-        state.db().save_detached_copy(list, actor.id, &view).await
-    } else {
-        state
-            .db()
-            .save_personal_view(list, actor.id, &view, version)
-            .await
+    let shared = shared_view_ids(state, list).await?;
+    let db = state.db();
+    let (view, version) = match version {
+        Some(version) => {
+            db.update_personal_view(list, actor.id, &view, version, &shared)
+                .await
+        }
+        None if is_orphaned_copy(&view, &shared) => {
+            db.save_detached_copy(list, actor.id, &view).await
+        }
+        None => db.create_personal_view(list, actor.id, &view).await,
     }
     .map_err(personal_error)?;
-    Ok(PersonalViewAnswer {
-        view: without_dead_link(view, &record),
-        version,
-    })
+    Ok(PersonalViewAnswer { view, version })
 }
 
 /// Deletes one caller-owned personal view. Missing views are already absent and succeed.

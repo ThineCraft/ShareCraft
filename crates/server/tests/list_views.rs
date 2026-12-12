@@ -9,6 +9,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{Site, StoppableServer, TestServer, TestUser, spawn_server};
 use records::test_support::TestDb;
 use reqwest::{Method, StatusCode};
@@ -1176,7 +1178,9 @@ async fn published_view_has_no_copy_marks() {
     let id = Uuid::new_v4();
     let first = w.save_shared(view(id, "Open", &[w.status]), 0).await["view"].clone();
 
-    let (status, published) = w.publish(id, &copy_of(&first), &fingerprint(&first)).await;
+    let mut mine = copy_of(&first);
+    mine["page_size"] = json!(50);
+    let (status, published) = w.publish(id, &mine, &fingerprint(&first)).await;
     assert_eq!(status, StatusCode::OK, "{published}");
     // A plain save loses the marks as well.
     let plain = w
@@ -1420,7 +1424,7 @@ async fn a_copy_left_by_a_halted_delete_reads_as_an_ordinary_view() {
         serde_json::from_value(copy_of(&view(Uuid::new_v4(), "Open", &[w.status]))).unwrap();
     w.server
         .records_db()
-        .save_personal_view(w.list, w.root.id, &left, None)
+        .create_personal_view(w.list, w.root.id, &left)
         .await
         .unwrap();
     let mut expected = view(left.id, "Open", &[w.status]);
@@ -1435,6 +1439,209 @@ async fn a_copy_left_by_a_halted_delete_reads_as_an_ordinary_view() {
     let (status, saved) = w.put_personal(&w.root, &expected, Some(1)).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved, json!({ "view": expected, "version": 2 }));
+    let stored = w
+        .server
+        .records_db()
+        .personal_views(w.list, w.root.id)
+        .await
+        .unwrap();
+    assert_eq!(stored, vec![(serde_json::from_value(expected).unwrap(), 2)]);
+}
+
+impl World {
+    /// Sends a request that the test keeps the server from finishing, and goes away.
+    async fn abandon(&self, method: Method, path: &str, body: Option<Value>) {
+        let mut request = self
+            .server
+            .http(Some(&self.root))
+            .request(method, self.server.url(path))
+            .timeout(Duration::from_secs(2));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        assert!(request.send().await.unwrap_err().is_timeout());
+        // Time for the server to notice that the connection has closed.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    /// Waits until the server has recorded `count` changes of shared views.
+    async fn wait_for_view_events(&self, count: usize) {
+        let db = self.server.records_db();
+        for _ in 0..50 {
+            if db.events_of_kind("list.views.changed").await.unwrap().len() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the change of shared views was never recorded");
+    }
+
+    async fn personal(&self) -> Vec<(revisions::ViewRecord, i32)> {
+        self.server
+            .records_db()
+            .personal_views(self.list, self.root.id)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_abandoned_delete_still_frees_the_copies() {
+    // Index builds in other tests would wait for the transaction held open here.
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let id = Uuid::new_v4();
+    let shared = w.save_shared(view(id, "Open", &[w.status]), 0).await["view"].clone();
+    let (status, copy) = w.put_personal(&w.root, &copy_of(&shared), None).await;
+    assert_eq!(status, StatusCode::OK, "{copy}");
+    let db = w.server.records_db();
+    let mut blocker = db.test_pool().begin().await.unwrap();
+    sqlx::query("select id from list_personal_views where list_id = $1 for update")
+        .bind(w.list)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    w.abandon(
+        Method::DELETE,
+        &format!("/api/lists/{}/views/shared/{id}?views_version=1", w.list),
+        None,
+    )
+    .await;
+    blocker.commit().await.unwrap();
+
+    // The save was the first change. The delete records its own after freeing the copies.
+    w.wait_for_view_events(2).await;
+    let personal = w.personal().await;
+    assert!(!personal[0].0.auto);
+    assert_eq!(personal[0].0.parent, None);
+}
+
+#[tokio::test]
+async fn an_abandoned_save_keeps_the_list_locked_until_it_ends() {
+    // Index builds in other tests would wait for the transaction held open here.
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let db = w.server.records_db();
+    let mut blocker = db.test_pool().begin().await.unwrap();
+    sqlx::query("lock table events in exclusive mode")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let shared_views = || {
+        let record = w.server.store().read_list_record(w.list).unwrap().unwrap();
+        record.views.len()
+    };
+
+    // The first save is in Git, but cannot record its event yet; the second must wait for it.
+    for (name, version) in [("First", 0), ("Second", 1)] {
+        let id = Uuid::new_v4();
+        w.abandon(
+            Method::PUT,
+            &format!("/api/lists/{}/views/shared/{id}", w.list),
+            Some(json!({ "view": view(id, name, &[w.status]), "views_version": version })),
+        )
+        .await;
+        assert_eq!(shared_views(), 1, "{name}");
+    }
+
+    blocker.commit().await.unwrap();
+    w.wait_for_view_events(2).await;
+    assert_eq!(shared_views(), 2);
+}
+
+#[tokio::test]
+async fn an_abandoned_copy_is_still_made() {
+    // Index builds in other tests would wait for the transaction held open here.
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let mut copy = view(Uuid::new_v4(), "All items", &[w.status]);
+    copy["auto"] = json!(true);
+    let db = w.server.records_db();
+    let mut blocker = db.test_pool().begin().await.unwrap();
+    sqlx::query("select id from lists where id = $1 for update")
+        .bind(w.list)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    w.abandon(
+        Method::PUT,
+        &format!("/api/lists/{}/views/personal/{}", w.list, Uuid::new_v4()),
+        Some(json!({ "view": copy })),
+    )
+    .await;
+    blocker.commit().await.unwrap();
+
+    for _ in 0..50 {
+        if !w.personal().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(w.personal().await.len(), 1);
+}
+
+#[tokio::test]
+async fn publishing_what_is_already_stored_succeeds_without_a_write() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let id = Uuid::new_v4();
+    let first = w.save_shared(view(id, "Open", &[w.status]), 0).await["view"].clone();
+    let base = fingerprint(&first);
+    let mut mine = copy_of(&first);
+    mine["page_size"] = json!(50);
+    let (status, published) = w.publish(id, &mine, &base).await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    let tip = w.server.store().list_tip(w.list).unwrap();
+
+    // The same request again, as after an answer that was lost or reported a failure.
+    let (status, again) = w.publish(id, &mine, &base).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, published);
+    assert_eq!(w.server.store().list_tip(w.list).unwrap(), tip);
+
+    // Another name, or other settings, is another publish.
+    let mut renamed = mine.clone();
+    renamed["name"] = json!("Open orders");
+    let mut changed = mine;
+    changed["page_size"] = json!(100);
+    for view in [renamed, changed] {
+        let (status, body) = w.publish(id, &view, &base).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "shared_view_changed");
+    }
+}
+
+#[tokio::test]
+async fn a_view_over_the_size_limits_is_refused_but_still_opens() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    w.add("Open", "Acme", "2026-01-01").await;
+    let mut large = view(Uuid::new_v4(), "Large", &[w.supplier]);
+    large["filters"] = json!([{
+        "column": w.supplier,
+        "condition": { "op": "contains", "text": "x".repeat(1001) }
+    }]);
+    let (status, body) = w.put_personal(&w.root, &large, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_view");
+
+    // Stored before the limit: it opens without the filter, which counts as dropped.
+    w.server
+        .records_db()
+        .create_personal_view(
+            w.list,
+            w.root.id,
+            &serde_json::from_value(large.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, answer) = w.query(json!({ "view": large["id"] })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["dropped"], 1);
+    assert_eq!(answer["total"], 1);
 }
 
 #[tokio::test]

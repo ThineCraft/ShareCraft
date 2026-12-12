@@ -1,11 +1,14 @@
 //! What a saved view keeps of a resolved content type, and which conditions fit which columns.
 
+use std::collections::HashSet;
+
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use uuid::Uuid;
 
 use crate::fields::{ColumnKind, ResolvedField, ResolvedType};
 use crate::views::{
-    Chips, Condition, Filter, MAX_RELATIVE_COUNT, ViewColumn, ViewMode, ViewRecord, digest_json,
+    Chips, Condition, Filter, MAX_LANES, MAX_RELATIVE_COUNT, ViewColumn, ViewMode, ViewRecord,
+    contains_text_fits, digest_json,
 };
 
 /// Whether a condition's shape suits a column's kind.
@@ -85,8 +88,8 @@ pub fn parse_bound(value: &str) -> Option<BoundValue> {
     }
     value.parse::<Timestamp>().map(BoundValue::Timestamp).ok()
 }
-/// Whether a filter's condition fits its column, its date bounds parse, and its count is from 1
-/// to 999.
+/// Whether a filter's condition fits its column, its date bounds parse, its count is from 1 to
+/// 999, and its text is within the limit.
 fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
     let bounds_parse = match &filter.condition {
         Condition::Between { from, to } => [from, to]
@@ -101,6 +104,7 @@ fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
     };
     bounds_parse
         && count_in_range
+        && contains_text_fits(&filter.condition)
         && resolved
             .field(filter.column)
             .is_some_and(|(field, _)| condition_fits(&field.column.kind, &filter.condition))
@@ -198,13 +202,17 @@ fn fit_chips(view: &ViewRecord, resolved: &ResolvedType) -> (Option<Chips>, usiz
 /// Drops saved settings that no longer apply to a resolved content type. A chips view whose
 /// content type has no visible field becomes a table.
 ///
+/// It also brings views stored before today's limits within them: a filter with too long a text is
+/// dropped, the first of a repeated column or lane is kept, and a lane order is cut to its limit.
+///
 /// Returns the fitted view and how many filters, sort keys and chip settings were dropped.
 #[must_use]
 pub fn fit_view(view: &ViewRecord, resolved: &ResolvedType) -> (ViewRecord, usize) {
     let mut fitted = view.clone();
-    fitted
-        .columns
-        .retain(|column| resolved.field(column.column).is_some());
+    let mut seen_columns = HashSet::new();
+    fitted.columns.retain(|column| {
+        resolved.field(column.column).is_some() && seen_columns.insert(column.column)
+    });
     let filters_before = fitted.filters.len();
     fitted
         .filters
@@ -216,6 +224,11 @@ pub fn fit_view(view: &ViewRecord, resolved: &ResolvedType) -> (ViewRecord, usiz
         if fitted.mode == ViewMode::Kanban {
             fitted.mode = ViewMode::Table;
         }
+    }
+    if let Some(kanban) = &mut fitted.kanban {
+        let mut seen_lanes = HashSet::new();
+        kanban.order.retain(|lane| seen_lanes.insert(lane.clone()));
+        kanban.order.truncate(MAX_LANES);
     }
     let (chips, chips_dropped) = fit_chips(view, resolved);
     fitted.chips = chips;
