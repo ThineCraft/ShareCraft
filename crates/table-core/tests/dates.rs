@@ -1,0 +1,96 @@
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
+use jiff::civil::{Date, date};
+use table_core::{Direction, RelativePeriod, Unit, count_bounds, period_bounds};
+
+#[test]
+fn period_edges() {
+    assert_eq!(
+        period_bounds(RelativePeriod::LastMonth, date(2027, 1, 15)),
+        (date(2026, 12, 1), date(2027, 1, 1))
+    );
+    assert_eq!(
+        period_bounds(RelativePeriod::ThisWeek, date(2026, 12, 6)),
+        (date(2026, 11, 30), date(2026, 12, 7))
+    );
+    assert_eq!(
+        period_bounds(RelativePeriod::Today, date(2026, 10, 4)),
+        (date(2026, 10, 4), date(2026, 10, 5))
+    );
+    assert_eq!(
+        period_bounds(RelativePeriod::ThisYear, date(2028, 2, 29)),
+        (date(2028, 1, 1), date(2029, 1, 1))
+    );
+}
+
+#[test]
+fn period_bounds_clamp_at_the_ends_of_the_calendar() {
+    assert_eq!(
+        period_bounds(RelativePeriod::Yesterday, Date::MIN),
+        (Date::MIN, Date::MIN)
+    );
+    assert_eq!(
+        period_bounds(RelativePeriod::Today, Date::MAX),
+        (Date::MAX, Date::MAX)
+    );
+}
+
+#[test]
+fn counted_last_bounds() {
+    let today = date(2026, 12, 11);
+    assert_eq!(
+        count_bounds(Direction::Last, 1, Unit::Month, today),
+        (date(2026, 11, 1), date(2026, 12, 12))
+    );
+    assert_eq!(
+        count_bounds(Direction::Last, 3, Unit::Month, today),
+        (date(2026, 9, 1), date(2026, 12, 12))
+    );
+    assert_eq!(
+        count_bounds(Direction::Last, 2, Unit::Week, today),
+        (date(2026, 11, 23), date(2026, 12, 12))
+    );
+    assert_eq!(
+        count_bounds(Direction::Last, 1, Unit::Month, date(2028, 3, 31)),
+        (date(2028, 2, 1), date(2028, 4, 1))
+    );
+    assert_eq!(
+        count_bounds(Direction::Last, 1, Unit::Week, date(2027, 1, 4)),
+        (date(2026, 12, 28), date(2027, 1, 5))
+    );
+    // The brief names Date::MIN here, but 999 years back from year 5 is year -994, which jiff holds.
+    assert_eq!(
+        count_bounds(Direction::Last, 999, Unit::Year, date(5, 1, 1)).0,
+        date(-994, 1, 1)
+    );
+}
+
+#[test]
+fn counted_next_bounds() {
+    let today = date(2026, 12, 11);
+    assert_eq!(
+        count_bounds(Direction::Next, 2, Unit::Week, today),
+        (date(2026, 12, 11), date(2026, 12, 28))
+    );
+    assert_eq!(
+        count_bounds(Direction::Next, 1, Unit::Year, today),
+        (date(2026, 12, 11), date(2028, 1, 1))
+    );
+}
+
+#[test]
+fn counted_bounds_clamp_instead_of_failing() {
+    assert_eq!(
+        count_bounds(Direction::Next, 999, Unit::Week, Date::MAX),
+        (Date::MAX, Date::MAX)
+    );
+    assert_eq!(
+        count_bounds(Direction::Last, 999, Unit::Week, Date::MIN).0,
+        Date::MIN
+    );
+}

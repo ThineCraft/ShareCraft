@@ -2,11 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use jiff::{Span, Timestamp, civil::Date, tz::TimeZone};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use revisions::{ColumnKind, Condition, Filter, RelativePeriod, SortKey};
 use serde_json::Value;
 use sqlx::{Postgres, QueryBuilder};
-use table_core::{BoundValue as BetweenValue, condition_fits, parse_bound as parse_between_value};
+use table_core::{
+    BoundValue as BetweenValue, condition_fits, count_bounds, parse_bound as parse_between_value,
+    period_bounds,
+};
 use uuid::Uuid;
 
 use crate::list_tables::{page_item, safe_column, safe_table};
@@ -57,45 +60,32 @@ pub enum QueryError {
     Db(#[from] DbError),
 }
 
+/// The viewer's date in `zone` at the instant `now`.
+fn zone_today(zone: &TimeZone, now: Timestamp) -> Date {
+    now.to_zoned(zone.clone()).date()
+}
+
 /// Returns the half-open calendar-date bounds for a relative period in `zone`.
 #[must_use]
 pub fn relative_bounds(period: RelativePeriod, zone: &TimeZone, now: Timestamp) -> (Date, Date) {
-    let today = now.to_zoned(zone.clone()).date();
-    let tomorrow = today.tomorrow().unwrap_or(Date::MAX);
-    let yesterday = today.yesterday().unwrap_or(Date::MIN);
-    let this_week = today
-        .checked_add(Span::new().days(-i64::from(today.weekday().to_monday_zero_offset())))
-        .unwrap_or(Date::MIN);
-    let next_week = this_week
-        .checked_add(Span::new().days(7))
-        .unwrap_or(Date::MAX);
-    let last_week = this_week
-        .checked_add(Span::new().days(-7))
-        .unwrap_or(Date::MIN);
-    let this_month = today.first_of_month();
-    let next_month = this_month
-        .checked_add(Span::new().months(1))
-        .unwrap_or(Date::MAX);
-    let last_month = this_month
-        .checked_add(Span::new().months(-1))
-        .unwrap_or(Date::MIN);
-    let this_year = today.first_of_year();
-    let next_year = this_year
-        .checked_add(Span::new().years(1))
-        .unwrap_or(Date::MAX);
-    let last_year = this_year
-        .checked_add(Span::new().years(-1))
-        .unwrap_or(Date::MIN);
+    period_bounds(period, zone_today(zone, now))
+}
 
-    match period {
-        RelativePeriod::Today => (today, tomorrow),
-        RelativePeriod::Yesterday => (yesterday, today),
-        RelativePeriod::ThisWeek => (this_week, next_week),
-        RelativePeriod::LastWeek => (last_week, this_week),
-        RelativePeriod::ThisMonth => (this_month, next_month),
-        RelativePeriod::LastMonth => (last_month, this_month),
-        RelativePeriod::ThisYear => (this_year, next_year),
-        RelativePeriod::LastYear => (last_year, this_year),
+/// The half-open calendar-date bounds of either relative condition, or `None` for any other.
+fn relative_dates(condition: &Condition, zone: &TimeZone, now: Timestamp) -> Option<(Date, Date)> {
+    match condition {
+        Condition::Relative { period } => Some(relative_bounds(*period, zone, now)),
+        Condition::RelativeCount {
+            direction,
+            count,
+            unit,
+        } => Some(count_bounds(
+            *direction,
+            *count,
+            *unit,
+            zone_today(zone, now),
+        )),
+        _ => None,
     }
 }
 
@@ -226,8 +216,9 @@ fn push_condition(
                 item_query.zone,
             )?;
         }
-        ("date", Condition::Relative { period }) => {
-            let (start, end) = relative_bounds(*period, item_query.zone, item_query.now);
+        ("date", Condition::Relative { .. } | Condition::RelativeCount { .. }) => {
+            let (start, end) = relative_dates(&filter.condition, item_query.zone, item_query.now)
+                .ok_or(QueryError::DoesNotFit(filter.column))?;
             push_column(query, alias, &column);
             query
                 .push(" >= ")
@@ -236,8 +227,9 @@ fn push_condition(
             push_column(query, alias, &column);
             query.push(" < ").push_bind(end.to_string()).push("::date");
         }
-        ("timestamptz", Condition::Relative { period }) => {
-            let (start, end) = relative_bounds(*period, item_query.zone, item_query.now);
+        ("timestamptz", Condition::Relative { .. } | Condition::RelativeCount { .. }) => {
+            let (start, end) = relative_dates(&filter.condition, item_query.zone, item_query.now)
+                .ok_or(QueryError::DoesNotFit(filter.column))?;
             let start = start
                 .to_zoned(item_query.zone.clone())
                 .map_err(DbError::new)?

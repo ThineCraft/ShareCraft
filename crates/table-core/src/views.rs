@@ -8,11 +8,13 @@ use uuid::Uuid;
 use crate::fields::Decimal;
 
 const MAX_SORT_KEYS: usize = 5;
-const MAX_TICKED_VALUES: usize = 200;
+pub(crate) const MAX_TICKED_VALUES: usize = 200;
 const MAX_PINNED_ITEMS: usize = 50;
 const MIN_COLUMN_WIDTH: u16 = 60;
 const MAX_COLUMN_WIDTH: u16 = 800;
 const PAGE_SIZES: [u16; 4] = [25, 50, 100, 200];
+/// The largest count a relative-count date filter may hold.
+pub const MAX_RELATIVE_COUNT: u16 = 999;
 
 /// One saved presentation of a list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +87,15 @@ pub enum Condition {
         /// The relative period.
         period: RelativePeriod,
     },
+    /// The last or next whole number of weeks, months or years, counted from the viewer's today.
+    RelativeCount {
+        /// Whether the period looks back or ahead.
+        direction: Direction,
+        /// How many units, from 1 to 999.
+        count: u16,
+        /// The unit counted.
+        unit: Unit,
+    },
     /// A yes/no value.
     Is {
         /// The required value.
@@ -122,6 +133,28 @@ pub enum RelativePeriod {
     ThisYear,
     /// The preceding calendar year.
     LastYear,
+}
+
+/// Whether a counted date period looks back from today or ahead of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Back from today, ending with today.
+    Last,
+    /// Ahead of today, starting with today.
+    Next,
+}
+
+/// The unit a counted date period is measured in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unit {
+    /// Whole Monday-to-Sunday weeks.
+    Week,
+    /// Whole calendar months.
+    Month,
+    /// Whole calendar years.
+    Year,
 }
 
 /// One item-level sort key.
@@ -171,6 +204,10 @@ impl ViewRecord {
             Condition::AnyOfIds { ids } => ids.len() <= MAX_TICKED_VALUES,
             _ => true,
         });
+        let counts_fit = self.filters.iter().all(|filter| match &filter.condition {
+            Condition::RelativeCount { count, .. } => (1..=MAX_RELATIVE_COUNT).contains(count),
+            _ => true,
+        });
         let widths_fit = self.columns.iter().all(|column| {
             column
                 .width
@@ -179,6 +216,7 @@ impl ViewRecord {
         let valid = self.sort.len() <= MAX_SORT_KEYS
             && filters_are_unique
             && ticked_values_fit
+            && counts_fit
             && self.pinned.len() <= MAX_PINNED_ITEMS
             && PAGE_SIZES.contains(&self.page_size)
             && widths_fit;
@@ -195,8 +233,8 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        Condition, Decimal, Filter, Kanban, RelativePeriod, SortKey, ViewColumn, ViewMode,
-        ViewRecord,
+        Condition, Decimal, Direction, Filter, Kanban, RelativePeriod, SortKey, Unit, ViewColumn,
+        ViewMode, ViewRecord,
     };
 
     fn id(value: u128) -> Uuid {
@@ -269,6 +307,14 @@ mod tests {
                     period: RelativePeriod::LastMonth,
                 },
                 json!({"op": "relative", "period": "last_month"}),
+            ),
+            (
+                Condition::RelativeCount {
+                    direction: Direction::Last,
+                    count: 3,
+                    unit: Unit::Month,
+                },
+                json!({"op": "relative_count", "direction": "last", "count": 3, "unit": "month"}),
             ),
             (
                 Condition::Is { value: true },
@@ -386,6 +432,23 @@ mod tests {
         let mut maximum_width = base.clone();
         maximum_width.columns[0].width = Some(800);
         assert!(maximum_width.check_shape().is_ok());
+
+        let counted = |count: u16| {
+            let mut view = base.clone();
+            view.filters = vec![Filter {
+                column: id(10),
+                condition: Condition::RelativeCount {
+                    direction: Direction::Next,
+                    count,
+                    unit: Unit::Week,
+                },
+            }];
+            view
+        };
+        assert!(counted(1).check_shape().is_ok());
+        assert!(counted(999).check_shape().is_ok());
+        assert!(counted(0).check_shape().is_err());
+        assert!(counted(1000).check_shape().is_err());
 
         let mut too_wide = base;
         too_wide.columns[0].width = Some(900);

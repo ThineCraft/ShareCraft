@@ -18,7 +18,9 @@ pub fn condition_fits(kind: &ColumnKind, condition: &Condition) -> bool {
             )
             | (
                 ColumnKind::Date { .. },
-                Condition::Between { .. } | Condition::Relative { .. }
+                Condition::Between { .. }
+                    | Condition::Relative { .. }
+                    | Condition::RelativeCount { .. }
             )
             | (ColumnKind::YesNo { .. }, Condition::Is { .. })
             | (ColumnKind::Choice { .. }, Condition::AnyOf { .. })

@@ -8,6 +8,7 @@ use records::{GroupRow, ListMap, RowSet, SqlValue};
 use revisions::{Author, ColumnKind, Decimal, ItemRecord, Stamp, TypeRef};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use table_core::{DecimalParts, compare_decimal};
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
@@ -573,7 +574,7 @@ fn check_value(
             let text = decimal_text(value, column)?;
             let parts = DecimalParts::parse(&text)
                 .ok_or_else(|| invalid_error(column, "Enter a decimal number."))?;
-            if decimals.is_some_and(|places| parts.fraction.len() > usize::from(places)) {
+            if decimals.is_some_and(|places| parts.fraction_places() > usize::from(places)) {
                 return invalid(
                     column,
                     format!(
@@ -582,7 +583,7 @@ fn check_value(
                     ),
                 );
             }
-            if decimals.is_none() && parts.fraction.len() > 10 {
+            if decimals.is_none() && parts.fraction_places() > 10 {
                 return invalid(
                     column,
                     "Enter no more than 10 digits after the decimal point.",
@@ -618,10 +619,10 @@ fn check_value(
             let text = decimal_text(value, column)?;
             let parts = DecimalParts::parse(&text)
                 .ok_or_else(|| invalid_error(column, "Enter a decimal amount."))?;
-            if parts.fraction.len() > usize::from(*decimals) || *decimals > 4 {
+            if parts.fraction_places() > usize::from(*decimals) || *decimals > 4 {
                 return invalid(column, format!("Use at most {decimals} decimal places."));
             }
-            if parts.whole.len() > 15 {
+            if parts.whole_places() > 15 {
                 return invalid(
                     column,
                     "Enter no more than 15 digits before the decimal point.",
@@ -946,100 +947,6 @@ fn invalid_error(column: Uuid, reason: impl Into<String>) -> ListError {
         column,
         reason: reason.into(),
     }
-}
-
-struct DecimalParts {
-    negative: bool,
-    whole: String,
-    fraction: String,
-}
-
-impl DecimalParts {
-    fn parse(text: &str) -> Option<Self> {
-        let (negative, unsigned) = if let Some(rest) = text.strip_prefix('-') {
-            (true, rest)
-        } else {
-            (false, text.strip_prefix('+').unwrap_or(text))
-        };
-        let mut split = unsigned.split('.');
-        let whole = split.next().unwrap_or_default();
-        let fraction = split.next();
-        if split.next().is_some()
-            || (whole.is_empty() && fraction.is_none_or(str::is_empty))
-            || !whole.bytes().all(|byte| byte.is_ascii_digit())
-            || fraction.is_some_and(|part| !part.bytes().all(|byte| byte.is_ascii_digit()))
-        {
-            return None;
-        }
-        let fraction = fraction.unwrap_or_default();
-        let whole = whole.trim_start_matches('0');
-        let fraction = fraction.trim_end_matches('0');
-        let is_zero = whole.is_empty() && fraction.is_empty();
-        Some(Self {
-            negative: negative && !is_zero,
-            whole: if whole.is_empty() { "0" } else { whole }.to_owned(),
-            fraction: fraction.to_owned(),
-        })
-    }
-
-    fn canonical(&self, decimals: Option<usize>) -> String {
-        let mut fraction = self.fraction.clone();
-        if let Some(decimals) = decimals {
-            fraction.extend(std::iter::repeat_n(
-                '0',
-                decimals.saturating_sub(fraction.len()),
-            ));
-        }
-        let unsigned = if fraction.is_empty() {
-            self.whole.clone()
-        } else {
-            format!("{}.{fraction}", self.whole)
-        };
-        if self.negative {
-            format!("-{unsigned}")
-        } else {
-            unsigned
-        }
-    }
-}
-
-fn compare_decimal(value: &DecimalParts, bound: &Decimal) -> Ordering {
-    let Some(bound) = DecimalParts::parse(bound.as_str()) else {
-        return Ordering::Equal;
-    };
-    match (value.negative, bound.negative) {
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        _ => {
-            let magnitude = compare_magnitude(value, &bound);
-            if value.negative {
-                magnitude.reverse()
-            } else {
-                magnitude
-            }
-        }
-    }
-}
-
-fn compare_magnitude(left: &DecimalParts, right: &DecimalParts) -> Ordering {
-    left.whole
-        .len()
-        .cmp(&right.whole.len())
-        .then_with(|| left.whole.cmp(&right.whole))
-        .then_with(|| {
-            let width = left.fraction.len().max(right.fraction.len());
-            left.fraction
-                .bytes()
-                .chain(std::iter::repeat(b'0'))
-                .take(width)
-                .cmp(
-                    right
-                        .fraction
-                        .bytes()
-                        .chain(std::iter::repeat(b'0'))
-                        .take(width),
-                )
-        })
 }
 
 #[cfg(test)]
