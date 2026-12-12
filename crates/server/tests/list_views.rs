@@ -1584,6 +1584,35 @@ async fn an_abandoned_copy_is_still_made() {
 }
 
 #[tokio::test]
+async fn an_abandoned_default_view_change_still_finishes() {
+    // Index builds in other tests would wait for the transaction held open here.
+    let _exclusive = DATABASE_WIDE.write().await;
+    let w = World::new().await;
+    let id = Uuid::new_v4();
+    w.save_shared(view(id, "Open", &[w.status]), 0).await;
+    let db = w.server.records_db();
+    let mut blocker = db.test_pool().begin().await.unwrap();
+    sqlx::query("lock table events in exclusive mode")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    w.abandon(
+        Method::PUT,
+        &format!("/api/lists/{}/default-view", w.list),
+        Some(json!({ "view": id, "views_version": 1 })),
+    )
+    .await;
+    blocker.commit().await.unwrap();
+
+    // The save was the first change. The default is the second, and it is recorded after the wait.
+    w.wait_for_view_events(2).await;
+    let record = w.server.store().read_list_record(w.list).unwrap().unwrap();
+    assert_eq!(record.default_view, Some(id));
+    assert_eq!(record.views_version, 2);
+}
+
+#[tokio::test]
 async fn publishing_what_is_already_stored_succeeds_without_a_write() {
     let _shared = DATABASE_WIDE.read().await;
     let w = World::new().await;

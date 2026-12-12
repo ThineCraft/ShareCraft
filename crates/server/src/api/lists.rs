@@ -249,13 +249,12 @@ pub(crate) async fn set_default_view(
     Path(id): Path<Uuid>,
     JsonBody(input): JsonBody<DefaultViewInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let views_version = crate::lists::views::set_default_view(
-        &state,
-        &signed.session.user,
-        id,
-        input.view,
-        input.views_version,
-    )
+    let actor = signed.session.user;
+    let views_version = to_completion(async move {
+        crate::lists::views::set_default_view(&state, &actor, id, input.view, input.views_version)
+            .await
+            .map_err(ApiError::from)
+    })
     .await?;
     Ok(Json(json!({ "views_version": views_version })))
 }
