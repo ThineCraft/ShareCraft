@@ -1,16 +1,12 @@
 //! Validation and PostgreSQL row conversion for list item values.
 
-use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use records::{GroupRow, ListMap, RowSet, SqlValue};
-use revisions::{Author, ColumnKind, Decimal, ItemRecord, Stamp, TypeRef};
+use revisions::{Author, ColumnKind, ItemRecord, Stamp, TypeRef};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use table_core::{DecimalParts, compare_decimal};
-use time::format_description::well_known::Rfc3339;
-use time::{Date, OffsetDateTime, UtcOffset};
+use table_core::{check_plain, missing};
 use uuid::Uuid;
 
 use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
@@ -534,12 +530,6 @@ fn default_value(field: &ResolvedField) -> Option<Value> {
     })
 }
 
-fn missing(value: &Value) -> bool {
-    value.is_null()
-        || value.as_str().is_some_and(str::is_empty)
-        || value.as_array().is_some_and(Vec::is_empty)
-}
-
 fn check_value(
     field: &ResolvedField,
     value: &Value,
@@ -551,148 +541,6 @@ fn check_value(
     }
     let column = field.column.id;
     match &field.column.kind {
-        ColumnKind::Text {
-            multiline,
-            max_length,
-        } => {
-            let text = value
-                .as_str()
-                .ok_or_else(|| invalid_error(column, "Enter text."))?;
-            if !multiline && text.contains(['\r', '\n']) {
-                return invalid(column, "Enter one line of text.");
-            }
-            if text.contains('\0') {
-                return invalid(column, "Text cannot contain a NUL character.");
-            }
-            let length = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
-            if length > *max_length {
-                return invalid(column, format!("Use {max_length} characters or fewer."));
-            }
-            Ok(Value::String(text.to_owned()))
-        }
-        ColumnKind::Number { decimals, min, max } => {
-            let text = decimal_text(value, column)?;
-            let parts = DecimalParts::parse(&text)
-                .ok_or_else(|| invalid_error(column, "Enter a decimal number."))?;
-            if decimals.is_some_and(|places| parts.fraction_places() > usize::from(places)) {
-                return invalid(
-                    column,
-                    format!(
-                        "Use at most {} decimal places.",
-                        decimals.unwrap_or_default()
-                    ),
-                );
-            }
-            if decimals.is_none() && parts.fraction_places() > 10 {
-                return invalid(
-                    column,
-                    "Enter no more than 10 digits after the decimal point.",
-                );
-            }
-            if min
-                .as_ref()
-                .is_some_and(|bound| compare_decimal(&parts, bound) == Ordering::Less)
-            {
-                return invalid(
-                    column,
-                    format!(
-                        "Enter {min_value} or more.",
-                        min_value = min.as_ref().map_or("", Decimal::as_str)
-                    ),
-                );
-            }
-            if max
-                .as_ref()
-                .is_some_and(|bound| compare_decimal(&parts, bound) == Ordering::Greater)
-            {
-                return invalid(
-                    column,
-                    format!(
-                        "Enter {max_value} or less.",
-                        max_value = max.as_ref().map_or("", Decimal::as_str)
-                    ),
-                );
-            }
-            Ok(Value::String(parts.canonical(decimals.map(usize::from))))
-        }
-        ColumnKind::Currency { decimals, .. } => {
-            let text = decimal_text(value, column)?;
-            let parts = DecimalParts::parse(&text)
-                .ok_or_else(|| invalid_error(column, "Enter a decimal amount."))?;
-            if parts.fraction_places() > usize::from(*decimals) || *decimals > 4 {
-                return invalid(column, format!("Use at most {decimals} decimal places."));
-            }
-            if parts.whole_places() > 15 {
-                return invalid(
-                    column,
-                    "Enter no more than 15 digits before the decimal point.",
-                );
-            }
-            Ok(Value::String(parts.canonical(Some(usize::from(*decimals)))))
-        }
-        ColumnKind::Date { time: false } => {
-            let text = value
-                .as_str()
-                .ok_or_else(|| invalid_error(column, "Enter a date as YYYY-MM-DD."))?;
-            let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
-                .map_err(|error| invalid_error(column, error.to_string()))?;
-            let date = Date::parse(text, &format)
-                .map_err(|_| invalid_error(column, "Enter a real date as YYYY-MM-DD."))?;
-            if !(1..=9999).contains(&date.year()) {
-                return invalid(column, "Enter a year from 0001 through 9999.");
-            }
-            Ok(Value::String(text.to_owned()))
-        }
-        ColumnKind::Date { time: true } => {
-            let text = value.as_str().ok_or_else(|| {
-                invalid_error(column, "Enter a date and time with its time zone.")
-            })?;
-            let instant = OffsetDateTime::parse(text, &Rfc3339).map_err(|_| {
-                invalid_error(column, "Enter a real date and time with its time zone.")
-            })?;
-            let instant = instant
-                .checked_to_offset(UtcOffset::UTC)
-                .ok_or_else(|| invalid_error(column, "Enter a year from 0001 through 9999."))?
-                .replace_nanosecond(0)
-                .map_err(|error| invalid_error(column, error.to_string()))?;
-            if !(1..=9999).contains(&instant.year()) {
-                return invalid(column, "Enter a year from 0001 through 9999.");
-            }
-            let normalized = instant
-                .format(&Rfc3339)
-                .map_err(|error| invalid_error(column, error.to_string()))?;
-            Ok(Value::String(normalized))
-        }
-        ColumnKind::YesNo { .. } => value
-            .as_bool()
-            .map(Value::Bool)
-            .ok_or_else(|| invalid_error(column, "Choose yes or no.")),
-        ColumnKind::Choice { choices, multiple } => {
-            let allowed = choices
-                .iter()
-                .map(|choice| choice.value.as_str())
-                .collect::<HashSet<_>>();
-            if *multiple {
-                let selected = value
-                    .as_array()
-                    .ok_or_else(|| invalid_error(column, "Choose values from the list."))?;
-                let mut seen = HashSet::new();
-                if selected.iter().any(|choice| {
-                    choice.as_str().is_none_or(|choice| {
-                        choice.contains('\0') || !allowed.contains(choice) || !seen.insert(choice)
-                    })
-                }) {
-                    return invalid(column, "Choose values from the list.");
-                }
-                Ok(Value::Array(selected.clone()))
-            } else {
-                let selected = value
-                    .as_str()
-                    .filter(|choice| !choice.contains('\0') && allowed.contains(*choice))
-                    .ok_or_else(|| invalid_error(column, "Choose a value from the list."))?;
-                Ok(Value::String(selected.to_owned()))
-            }
-        }
         ColumnKind::Person { multiple, .. } => {
             if *multiple {
                 let selected = value
@@ -737,40 +585,7 @@ fn check_value(
                 .ok_or_else(|| invalid_error(column, "Choose a readable item."))?;
             Ok(json!({ "id": item, "list": list, "shown": shown }))
         }
-    }
-}
-
-fn decimal_text(value: &Value, column: Uuid) -> Result<Cow<'_, str>, ListError> {
-    match value {
-        Value::String(text) => Ok(Cow::Borrowed(text)),
-        Value::Number(number) => Ok(Cow::Owned(plain_json_number(number))),
-        _ => Err(invalid_error(column, "Enter a decimal number.")),
-    }
-}
-
-fn plain_json_number(number: &serde_json::Number) -> String {
-    let text = number.to_string();
-    let Some(marker) = text.find(['e', 'E']) else {
-        return text;
-    };
-    let exponent = text[marker + 1..].parse::<i32>().unwrap_or_default();
-    let mantissa = &text[..marker];
-    let (sign, unsigned) = mantissa
-        .strip_prefix('-')
-        .map_or(("", mantissa), |unsigned| ("-", unsigned));
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    let digits = format!("{whole}{fraction}");
-    let point = i32::try_from(whole.len()).unwrap_or(i32::MAX) + exponent;
-    if point <= 0 {
-        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
-    } else if usize::try_from(point).is_ok_and(|point| point < digits.len()) {
-        let point = usize::try_from(point).unwrap_or_default();
-        format!("{sign}{}.{}", &digits[..point], &digits[point..])
-    } else {
-        let zeros = usize::try_from(point)
-            .unwrap_or(digits.len())
-            .saturating_sub(digits.len());
-        format!("{sign}{digits}{}", "0".repeat(zeros))
+        kind => check_plain(kind, value).map_err(|reason| invalid_error(column, reason)),
     }
 }
 
