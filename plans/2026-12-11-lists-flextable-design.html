@@ -29,7 +29,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <body>
 <main>
 <h1>FlexTable and BasicEdit for ShareCraft lists: design</h1>
-<p class="sub">Design, 11 December 2026, from <code>main</code> at <code>2b682ea</code>, branch <code>lists-flextable</code>. It extends the <a href="2026-12-03-lists-design.html">lists design</a> (D191 to D224) with decisions D225 to D243. Decisions marked &ldquo;Owner&rdquo; are the owner&rsquo;s, from the conversation of 11 December 2026. The rest are Claude&rsquo;s calls, which the owner can change. Nothing is built yet.</p>
+<p class="sub">Design, 11 December 2026, from <code>main</code> at <code>2b682ea</code>, branch <code>lists-flextable</code>. It extends the <a href="2026-12-03-lists-design.html">lists design</a> (D191 to D224) with decisions D225 to D244. Decisions marked &ldquo;Owner&rdquo; are the owner&rsquo;s, from the conversation of 11 December 2026. The rest are Claude&rsquo;s calls, which the owner can change. Nothing is built yet.</p>
 
 <div class="note">
 <p><b>In one paragraph.</b> The list page is rebuilt to look and work like the owner&rsquo;s KBlazor FlexTable: sort and filter buttons under each heading, views that save themselves, a column editor you drag, and table, chips and kanban modes. Items open in a side panel that works like SharePoint&rsquo;s and builds its form from the list&rsquo;s fields as KBlazor&rsquo;s BasicEdit does. The rules for views, filters and forms are written once in Rust. The server uses them natively, and the browser runs the same code as WebAssembly. JavaScript draws the page and passes clicks and keys to the Rust code.</p>
@@ -91,6 +91,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <tr><td>D241</td><td>Numbers, currencies, dates and time zones are formatted by the browser, not in Rust. The browser already carries the language and time-zone data, which would otherwise swell the download.</td><td>Claude&rsquo;s call</td></tr>
 <tr><td>D242</td><td>The lists code is its own WebAssembly file, so a list page doesn&rsquo;t download the document editor, or the reverse.</td><td>Claude&rsquo;s call</td></tr>
 <tr><td>D243</td><td>No JavaScript fallback. If the WebAssembly can&rsquo;t load, the page says so and offers to reload.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D244</td><td>When a shared view changes, people with their own copy of it are told, and choose between the new one and theirs. Nothing is merged, and nothing changes until they choose.</td><td>Owner</td></tr>
 </tbody></table></div>
 
 <h2>5. The list page</h2>
@@ -175,6 +176,13 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 <li><b>For site managers.</b> &ldquo;Update for everyone&rdquo; writes the person&rsquo;s copy to its shared view, then deletes the copy. &ldquo;Save as shared view&rdquo; and &ldquo;Make default&rdquo; stay. Publishing asks for the view&rsquo;s name, filled in with the shared view&rsquo;s present name, so a copy&rsquo;s &ldquo; (mine)&rdquo; is never published. Each automatic copy records a fingerprint of the shared view it was made from (<code>base</code>). If that shared view has changed since, nothing is overwritten: the page says so, keeps the copy, and the manager chooses to publish theirs anyway or reset to the new one. Changes to other shared views don&rsquo;t matter. A copy with no fingerprint is treated as changed.</li>
 <li><b>Deleting.</b> A person can delete their own views, a manager shared ones. If a shared view is deleted, people&rsquo;s copies of it stay as ordinary personal views, and lose the <code>auto</code> mark.</li>
 </ul>
+<h3>When the shared view changes</h3>
+<p>The page compares a copy&rsquo;s <code>base</code> with the shared view each time the copy is opened. If they differ, a note above the table says &ldquo;The shared view has changed&rdquo;, with two buttons (D244):</p>
+<ul class="band">
+<li><b>Use the new one</b> does the same as &ldquo;Reset to shared view&rdquo;. The note says that the person&rsquo;s own changes to this view will be dropped.</li>
+<li><b>Keep mine</b> leaves the copy as it is and records the new fingerprint, so the note doesn&rsquo;t return until the shared view changes again. For a manager, it also counts as having seen the change, so publishing doesn&rsquo;t warn about it a second time.</li>
+</ul>
+<p>The note never blocks the table, and stays until one button is pressed. A copy of All items works the same way: its <code>base</code> covers the list&rsquo;s visible fields, and the note says &ldquo;This list&rsquo;s fields have changed&rdquo;. Views a person made on purpose don&rsquo;t show the note.</p>
 <h3>The view editor</h3>
 <pre>
 +-- Edit view ----------------------------+
@@ -251,6 +259,7 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 <ol class="band">
 <li>Filter, sort, resize and drag columns on a shared view as an ordinary member. Reload: everything is as left, marked *. A second person sees the shared view unchanged.</li>
 <li>Do the same as a site manager: the shared view is unchanged until &ldquo;Update for everyone&rdquo;.</li>
+<li>Publish a change to a shared view that a second person has their own copy of. They see the note; &ldquo;Keep mine&rdquo; leaves their view alone and the note stays away after a reload; &ldquo;Use the new one&rdquo; shows the new view.</li>
 <li>Change a view in two tabs: no error, and the last change is the one kept.</li>
 <li>Stop the server, change a view, start it, press Retry: the change is saved.</li>
 <li>Every row of the relative-dates table gives the dates shown, in time zones on both sides of UTC, across a year end and in a leap year. The dates the page shows and the rows the server returns agree.</li>
