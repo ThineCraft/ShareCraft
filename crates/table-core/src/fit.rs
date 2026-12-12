@@ -44,24 +44,36 @@ pub fn sortable(resolved: &ResolvedType, column: Uuid) -> bool {
 
 /// Whether `text` can bound a date-range filter: a calendar date or an RFC 3339 instant, usable
 /// as either end on a date or a date-and-time column.
+///
+/// A date is usable when it and the day after it both have a UTC midnight, the same two checks
+/// the date-and-time column makes on each end of a range.
 #[must_use]
 pub fn bound_parses(text: &str) -> bool {
-    [BoundColumn::Date, BoundColumn::DateTime]
-        .into_iter()
-        .all(|column| {
-            [false, true]
-                .into_iter()
-                .all(|upper| bound_fits(text, upper, column).is_some())
-        })
+    match parse_bound(text) {
+        Some(BoundValue::Timestamp(_)) => true,
+        Some(BoundValue::Date(date)) => {
+            date.to_zoned(TimeZone::UTC).is_ok()
+                && date
+                    .tomorrow()
+                    .is_ok_and(|next| next.to_zoned(TimeZone::UTC).is_ok())
+        }
+        None => false,
+    }
 }
 
+/// A date-range bound that parses: a calendar date written as it prints, or an RFC 3339 instant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BoundValue {
+pub enum BoundValue {
+    /// A calendar date, such as `2026-12-05`.
     Date(Date),
+    /// An instant with its offset, such as `2026-12-05T10:30:00Z`.
     Timestamp(Timestamp),
 }
 
-fn parse_bound(value: &str) -> Option<BoundValue> {
+/// Reads a date-range bound. A date must be written exactly as it prints, and an instant must be
+/// RFC 3339 (jiff's bracketed zone annotations are accepted too).
+#[must_use]
+pub fn parse_bound(value: &str) -> Option<BoundValue> {
     if let Ok(date) = value.parse::<Date>()
         && date.to_string() == value
     {
@@ -69,24 +81,6 @@ fn parse_bound(value: &str) -> Option<BoundValue> {
     }
     value.parse::<Timestamp>().map(BoundValue::Timestamp).ok()
 }
-
-#[derive(Clone, Copy)]
-enum BoundColumn {
-    Date,
-    DateTime,
-}
-
-/// Whether `value` can be bound at one end of a range on `column`, judged in UTC.
-fn bound_fits(value: &str, upper: bool, column: BoundColumn) -> Option<()> {
-    match (column, parse_bound(value)?) {
-        (BoundColumn::Date, _) | (BoundColumn::DateTime, BoundValue::Timestamp(_)) => Some(()),
-        (BoundColumn::DateTime, BoundValue::Date(date)) => {
-            let date = if upper { date.tomorrow().ok()? } else { date };
-            date.to_zoned(TimeZone::UTC).ok().map(|_| ())
-        }
-    }
-}
-
 /// Whether a filter's condition fits its column, and its date bounds parse.
 fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
     let bounds_parse = match &filter.condition {
@@ -198,7 +192,7 @@ pub fn default_view(resolved: &ResolvedType) -> ViewRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::condition_fits;
+    use super::{bound_parses, condition_fits};
     use crate::{ColumnKind, Condition};
 
     #[test]
@@ -220,5 +214,20 @@ mod tests {
         assert!(!condition_fits(&text, &any_of));
         assert!(condition_fits(&choice, &any_of));
         assert!(!condition_fits(&choice, &contains));
+    }
+
+    #[test]
+    fn bound_parses_accepts_only_dates_and_rfc3339() {
+        assert!(bound_parses("2026-12-05"));
+        assert!(bound_parses("2026-12-05T10:30:00Z"));
+        assert!(bound_parses("2026-12-05T23:30:00+13:00"));
+        // jiff accepts a bracketed annotation, which PostgreSQL would refuse if bound as given.
+        assert!(bound_parses("2026-12-01T00:00:00Z[UTC]"));
+        assert!(!bound_parses("tomorrow"));
+        assert!(!bound_parses("2026-12-05T10:30:00"));
+        assert!(!bound_parses(""));
+        assert!(!bound_parses("2026-02-30"));
+        // The last date has no next day, so it cannot end a date-and-time range.
+        assert!(!bound_parses("9999-12-31"));
     }
 }

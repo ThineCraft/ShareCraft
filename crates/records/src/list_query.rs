@@ -6,14 +6,11 @@ use jiff::{Span, Timestamp, civil::Date, tz::TimeZone};
 use revisions::{ColumnKind, Condition, Filter, RelativePeriod, SortKey};
 use serde_json::Value;
 use sqlx::{Postgres, QueryBuilder};
-use table_core::condition_fits;
+use table_core::{BoundValue as BetweenValue, condition_fits, parse_bound as parse_between_value};
 use uuid::Uuid;
 
 use crate::list_tables::{page_item, safe_column, safe_table};
 use crate::{ColumnMap, Db, DbError, ListMap, group_table, item_table};
-
-#[cfg(test)]
-use table_core::bound_parses as check_between;
 
 /// The variable parts of one list-view query.
 pub struct ItemQuery<'a> {
@@ -136,21 +133,6 @@ fn generated_column(mapping: &ColumnMap, shown: bool) -> Result<String, QueryErr
 
 fn push_column(query: &mut QueryBuilder<Postgres>, alias: &str, column: &str) {
     query.push(alias).push('.').push(column);
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BetweenValue {
-    Date(Date),
-    Timestamp(Timestamp),
-}
-
-fn parse_between_value(value: &str) -> Option<BetweenValue> {
-    if let Ok(date) = value.parse::<Date>()
-        && date.to_string() == value
-    {
-        return Some(BetweenValue::Date(date));
-    }
-    value.parse::<Timestamp>().map(BetweenValue::Timestamp).ok()
 }
 
 #[derive(Clone, Copy)]
@@ -804,14 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn between_bounds_are_checked_and_bound_without_annotations() {
-        assert!(super::check_between("2026-12-05"));
-        assert!(super::check_between("2026-12-05T23:30:00+13:00"));
-        assert!(!super::check_between("tomorrow"));
-        assert!(!super::check_between("2026-12-05T10:30:00"));
-        assert!(!super::check_between(""));
-        // jiff accepts a bracketed annotation, which PostgreSQL would refuse if bound as given.
-        assert!(super::check_between("2026-12-01T00:00:00Z[UTC]"));
+    fn between_bounds_bind_without_annotations() {
         assert_eq!(
             normalize_between_bound(
                 "2026-12-01T00:00:00Z[UTC]",

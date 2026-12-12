@@ -13,7 +13,10 @@ pub use fields::{
     Author, Choice, ColumnKind, ColumnRecord, Decimal, FieldUse, Level, ParseDecimalError,
     ResolvedField, ResolvedGroup, ResolvedType, Stamp, field_in, group_in, valid_name,
 };
-pub use fit::{bound_parses, check_view, condition_fits, default_view, fit_view, sortable};
+pub use fit::{
+    BoundValue, bound_parses, check_view, condition_fits, default_view, fit_view, parse_bound,
+    sortable,
+};
 pub use views::{
     Condition, Filter, Kanban, RelativePeriod, SortKey, ViewColumn, ViewMode, ViewRecord,
     ViewShapeError,

@@ -75,4 +75,3 @@ tokio = { version = "1.54.1", features = ["test-util"] }
 tokio-tungstenite = "0.30.0"
 uuid = { version = "1.29.2", features = ["v4"] }
 web-client = { path = "../web-client" }
-
