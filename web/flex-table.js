@@ -17,6 +17,9 @@ export function emptyMessage(filtered) {
   return filtered ? 'No items match the filters.' : 'There are no items.';
 }
 
+// The identifier of the view All items. The person's copy of it names no original.
+const ALL_ITEMS = '00000000-0000-0000-0000-000000000000';
+
 // The buttons of a row's last column: the icon, and the label before the item's title. Pin and Unpin
 // are one button, so that it keeps the focus when the one becomes the other.
 const ROW_BUTTONS = {
@@ -51,12 +54,12 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
   const widths = createColumnWidths({ table, cols, send, measure });
 
   // The rows on screen, with the columns and the details, as of the last drawing.
-  let shown = { rows: [], columns: [], details: [] };
+  let shown = { view: null, rows: [], columns: [], details: [], cell: null };
   let viewsFailed = false;
 
   // What each element was last drawn from, as JSON.
   const drawn = new WeakMap();
-  // Whether something changed that can make a column's content wider or narrower.
+  // Whether something was drawn that can make a column's content wider.
   let contentChanged = true;
   function isNew(element, source) {
     const text = JSON.stringify(source) ?? '';
@@ -190,8 +193,6 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
   }
 
   function drawRows(items, pinned) {
-    // A row that goes can make a column narrower.
-    isNew(body, shown.rows.map((row) => row.id));
     const details = new Map(shown.details.map((detail) => [detail.row, detail]));
     keyed(
       body,
@@ -209,7 +210,11 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
         keyed(
           tr,
           items,
-          ({ key }) => h('td', { 'aria-hidden': key === 'space' ? 'true' : null }),
+          ({ key }) => h(
+            'td',
+            { 'aria-hidden': key === 'space' ? 'true' : null },
+            key === 'commands' ? h('div', { class: 'row-buttons' }) : null,
+          ),
           (td, item) => drawCell(td, item, row, details.has(row.id)),
         );
       },
@@ -253,7 +258,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
       if (!isNew(td, [row.commands, row.title])) return;
       const known = row.commands.filter((command) => Object.hasOwn(ROW_BUTTONS, command));
       keyed(
-        td,
+        td.firstElementChild,
         known.map((command) => ({ key: command, command, ...ROW_BUTTONS[command] })),
         (item) => rowButton(item.icon, item.command, row),
         (button, item) => {
@@ -283,6 +288,20 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
       return h('span', { class: 'choice-badge' }, mark, h('span', {}, text));
     });
   }
+
+  // The columns keep their widths while a cell is open: they must not move under the typing.
+  function drawWidths() {
+    const measureNow = contentChanged && !shown.cell;
+    if (measureNow) contentChanged = false;
+    widths.draw(shown.view, shown.columns, measureNow);
+  }
+
+  // A site's font can arrive after the first drawing.
+  document.fonts.addEventListener('loadingdone', () => {
+    contentChanged = true;
+    // Before the first drawing there is nothing to measure, and a hidden table cannot be measured.
+    if (cols.children.length > 0 && !scroll.hidden) drawWidths();
+  });
 
   function drawMessage(rows, views) {
     root.setAttribute('aria-busy', String(rows.state === 'loading'));
@@ -319,7 +338,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
     const at = rowsBefore.indexOf(place.row);
     for (const row of [...rowsBefore.slice(at), ...rowsBefore.slice(0, at).reverse()]) {
       const td = childFor(childFor(body, row), place.cell);
-      (place.button ? childFor(td, place.button) : td)?.focus();
+      (place.button ? td?.querySelector(`button[data-key="${place.button}"]`) : td)?.focus();
       if (body.contains(document.activeElement)) return;
     }
     scroll.focus();
@@ -330,10 +349,14 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
       const place = focusedPlace();
       const rowsBefore = shown.rows.map((row) => row.id);
       const pinned = new Set(rows.pinned.map((row) => row.id));
+      const { id, parent, auto } = views.current;
       shown = {
+        // The first change to a shared view makes the person's copy, which is the same view to them.
+        view: auto ? parent ?? ALL_ITEMS : id,
         rows: [...rows.pinned, ...rows.rows.filter((row) => !pinned.has(row.id))],
         columns: rows.columns,
         details: rows.details,
+        cell: rows.cell,
       };
       viewsFailed = views.state === 'failed';
       scroll.hidden = Boolean(rows.lanes || rows.chips);
@@ -351,10 +374,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
         ];
         drawHeadings(items);
         drawRows(items, pinned);
-        // The columns keep their widths while a cell is open: they must not move under the typing.
-        const measureNow = contentChanged && !rows.cell;
-        if (measureNow) contentChanged = false;
-        widths.draw(rows.columns, measureNow);
+        drawWidths();
         editor.show(rows.cell, ({ row, column }) => {
           const td = childFor(childFor(body, row), column);
           if (!td) return null;

@@ -59,13 +59,17 @@ export function contentWidths(table) {
 /**
  * Keeps the widths of `table`, whose <col> elements are the children of `cols`, each with its
  * column's `data-key`. `send(event)` passes `set_width` on. Returns
- * `{ handle(id), draw(columns, contentChanged) }`: the edge to put in a column's heading, and the
- * drawing of the widths of `columns`, the screen's head cells.
+ * `{ handle(id), draw(view, columns, contentChanged) }`: the edge to put in a column's heading, and
+ * the drawing of the widths of `columns`, the screen's head cells. While `view` (its identifier) and
+ * the columns stay the same, a width that comes from the content only grows, so the columns don't
+ * shift with every page or save.
  */
 export function createColumnWidths({ table, cols, send, measure = contentWidths }) {
   const handles = new Map();
   let columns = [];
-  let content = null;
+  // The widest content of each column so far, and the view and columns it was measured for.
+  let content = new Map();
+  let measuredFor = null;
   // The edge being dragged: `{ id, pointer, at }`, where `at` is a `widthDrag`.
   let drag = null;
 
@@ -74,7 +78,6 @@ export function createColumnWidths({ table, cols, send, measure = contentWidths 
       ?? Math.min(WIDEST_BY_CONTENT, clampWidth(content.get(id)));
 
   function lay() {
-    if (!content || columns.some((cell) => !content.has(cell.column.id))) content = measure(table);
     const shown = new Map(content);
     for (const { column } of columns) shown.set(column.id, drag?.id === column.id ? drag.at.width : widthOf(column.id));
     let total = 0;
@@ -94,13 +97,6 @@ export function createColumnWidths({ table, cols, send, measure = contentWidths 
       readout.textContent = `${shown.get(column.id)} px`;
     }
   }
-
-  // Site fonts can arrive after the first drawing.
-  document.fonts?.addEventListener('loadingdone', () => {
-    if (columns.length === 0) return;
-    content = null;
-    lay();
-  });
 
   function handle(id) {
     const element = h(
@@ -170,9 +166,14 @@ export function createColumnWidths({ table, cols, send, measure = contentWidths 
 
   return {
     handle,
-    draw(shown, contentChanged) {
+    draw(view, shown, contentChanged) {
       columns = shown;
-      if (contentChanged) content = null;
+      const now = JSON.stringify([view, columns.map((cell) => cell.column.id)]);
+      if (measuredFor !== now) content = new Map();
+      if (measuredFor !== now || contentChanged) {
+        measuredFor = now;
+        for (const [key, width] of measure(table)) content.set(key, Math.max(width, content.get(key) ?? 0));
+      }
       if (drag && !columns.some((cell) => cell.column.id === drag.id)) drag = null;
       lay();
     },

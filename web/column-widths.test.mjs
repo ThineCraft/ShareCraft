@@ -46,7 +46,7 @@ function setup(natural = { number: 40, name: 130, city: 500 }) {
   const column = (id, width) => ({ column: { id, name: id }, width });
   const handles = { name: widths.handle('name'), city: widths.handle('city') };
   table.append(handles.name, handles.city);
-  const draw = (width = 200, stale = false) => widths.draw([column('name', width), column('city', null)], stale);
+  const draw = (width = 200, stale = false, view = 'v') => widths.draw(view, [column('name', width), column('city', null)], stale);
   draw();
   const drawn = () => cols.children.map((col) => col.style.width ?? null);
   return { sent, drawn, draw, widths, column, table, ...handles, natural, measured: () => measured };
@@ -70,6 +70,23 @@ test('the content is measured again only when it changed or a column is new', ()
   assert.equal(measured(), 1);
   draw(200, true);
   assert.equal(measured(), 2);
+});
+
+test('a width from the content only grows, until the view or its columns change', () => {
+  const { draw, drawn, natural, widths, column } = setup({ number: 40, name: 130, city: 150 });
+  natural.city = 100;
+  natural.number = 30;
+  draw(200, true);
+  assert.deepEqual(drawn(), ['40px', '200px', '150px', null]);
+  natural.city = 180;
+  draw(200, true);
+  assert.equal(drawn()[2], '180px');
+  natural.city = 100;
+  draw(200, false, 'w');
+  assert.deepEqual(drawn(), ['30px', '200px', '100px', null]);
+  natural.city = 90;
+  widths.draw('w', [column('city', null), column('name', 200)], false);
+  assert.equal(drawn()[2], '90px');
 });
 
 test('a plain press on a heading’s edge sends nothing', () => {
@@ -126,7 +143,7 @@ test('a second pointer does not disturb a drag', () => {
 test('a drag ends when its column goes', () => {
   const { name, city, sent, widths, column } = setup();
   name.fire('pointerdown', { pointerId: 1, clientX: 500 });
-  widths.draw([column('city', null)], false);
+  widths.draw('v', [column('city', null)], false);
   city.fire('pointerdown', { pointerId: 3, clientX: 10 });
   city.fire('pointermove', { pointerId: 3, clientX: 0 });
   city.fire('pointerup', { pointerId: 3, clientX: 0 });

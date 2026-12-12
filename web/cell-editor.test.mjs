@@ -180,6 +180,43 @@ test('a press whose click already finished the cell does not save twice', () => 
   assert.deepEqual(sent, []);
 });
 
+test('a value picked in a list that swallowed the release is saved once on leaving', () => {
+  for (const swallow of [
+    // Tab comes next, and goes on to the next control.
+    (input) => input.fire('keydown', { key: 'Tab' }),
+    // The list says that another value was picked, and the next control takes the focus by itself.
+    (input) => input.fire('change'),
+  ]) {
+    const { input, sent, button, runTimers } = setup('choice', 'Open');
+    input.pressDown();
+    input.value = '2';
+    swallow(input);
+    button.focus();
+    runTimers();
+    assert.deepEqual(sent, [finish('Closed', 'leave')]);
+  }
+});
+
+test('a tap elsewhere saves after its click, though the focus moves once the finger is up', () => {
+  const { input, sent, button, runTimers } = setup('text', 'Acme');
+  input.value = 'Acme 2';
+  button.fire('pointerdown');
+  button.fire('pointerup');
+  runTimers();
+  button.mouseDown();
+  assert.deepEqual(sent, []);
+  button.mouseUp();
+  assert.deepEqual(sent, []);
+  runTimers();
+  assert.deepEqual(sent, [finish('Acme 2', 'leave')]);
+});
+
+test('an Escape that closes the suggestions of an input method does not cancel the cell', () => {
+  const { input, sent } = setup('text', 'Acme');
+  assert.equal(input.fire('keydown', { key: 'Escape', isComposing: true }).defaultPrevented, false);
+  assert.deepEqual(sent, []);
+});
+
 test('closing takes the editor away without saving', () => {
   const { editor, sent, td } = setup('text', 'Acme');
   editor.closeUnless({ row: 'r', column: 'c' });

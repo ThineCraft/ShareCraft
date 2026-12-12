@@ -56,7 +56,7 @@ function controlFor(column, value) {
  */
 export function createCellEditor({ send, setTimer = globalThis.setTimeout }) {
   let open = null;
-  // Whether the main button or a finger is down, and whether that press took the focus out of the cell.
+  // Whether a press is going on, and whether it took the focus out of the cell.
   let pressed = false;
   let left = false;
 
@@ -74,15 +74,17 @@ export function createCellEditor({ send, setTimer = globalThis.setTimeout }) {
 
   // Finishing redraws the table and can show a reason, which moves the rows below. While the person
   // presses something that would move it away under the pointer and lose the click, so it waits.
-  document.addEventListener('pointerdown', () => {
+  // These are mouse events because a finger's press moves the focus only once the finger is up: the
+  // browser then sends mousedown, mouseup and click.
+  document.addEventListener('mousedown', () => {
     pressed = true;
-  });
-  for (const end of ['pointerup', 'pointercancel']) {
-    document.addEventListener(end, () => {
-      pressed = false;
-      // The click comes after this, and finishes the cell itself when it sends an event.
-      if (left) setTimer(finishLeft, 0);
-    });
+  }, true);
+  // The list of a select can swallow the release, so a key also ends the press, as does a choice.
+  for (const end of ['mouseup', 'pointercancel', 'keydown']) document.addEventListener(end, release, true);
+  function release() {
+    pressed = false;
+    // The click comes after this, and finishes the cell itself when it sends an event.
+    if (left) setTimer(finishLeft, 0);
   }
   function finishLeft() {
     if (!left) return;
@@ -104,7 +106,9 @@ export function createCellEditor({ send, setTimer = globalThis.setTimeout }) {
     element.addEventListener('keydown', (event) => {
       if (started.saving) {
         if (event.key !== 'Tab') event.preventDefault();
-      } else if (event.key === 'Enter' && !event.isComposing) {
+      } else if (event.isComposing) {
+        // The key is for the input method.
+      } else if (event.key === 'Enter') {
         event.preventDefault();
         // An Enter held down since the cell was opened must not close it again.
         if (!event.repeat) send(finish('enter'));
@@ -113,6 +117,8 @@ export function createCellEditor({ send, setTimer = globalThis.setTimeout }) {
         send({ event: 'cancel_cell' });
       }
     });
+    // Not for an input: its change comes during the press that takes the focus away.
+    if (element.tagName === 'SELECT') element.addEventListener('change', release);
     // A select cannot be read-only, and disabling it would take the focus away.
     element.addEventListener('mousedown', (event) => {
       if (started.saving) event.preventDefault();

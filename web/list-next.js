@@ -95,8 +95,9 @@ async function boot() {
         const asked = QUESTIONS[question];
         return asked ? confirmDialog(asked.text, asked.label) : false;
       },
-      // A toast lies over the page, so nothing moves, and is read aloud once.
-      say: (text) => showToast(text),
+      // A toast lies over the page, so nothing moves, and is read aloud once. Several saves in a row
+      // show one toast.
+      say: (text) => showToast(text, { replace: true }),
       focus: (target) => table.focus(target),
       highlight: (row) => table.highlight(row),
     },

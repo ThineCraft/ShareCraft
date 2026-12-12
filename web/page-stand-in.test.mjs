@@ -231,13 +231,24 @@ class Element extends Node {
 
   pressDown() {
     this.fire('pointerdown');
+    this.mouseDown();
+  }
+
+  pressUp() {
+    this.fire('pointerup');
+    this.mouseUp();
+  }
+
+  /** The second half of a press. After a finger's it comes once the finger is up. */
+  mouseDown() {
+    this.fire('mousedown');
     const target = this.closest('button, input, select, [tabindex]');
     if (target) target.focus();
     else globalThis.document.activeElement.blur();
   }
 
-  pressUp() {
-    this.fire('pointerup');
+  mouseUp() {
+    this.fire('mouseup');
     this.fire('click');
   }
 }
@@ -248,6 +259,7 @@ export function standInPage() {
   const page = {
     body,
     activeElement: body,
+    fonts: new Element('fonts'),
     listeners: new Map(),
     createElement: (tag) => new Element(tag),
     createElementNS: (_, tag) => new Element(tag),

@@ -38,13 +38,14 @@ function setup(first = {}, views = {}) {
   body.append(root);
   const sent = [];
   const hooked = [];
+  const natural = { name: 100 };
   const table = create({
     root,
     send: (event) => sent.push(event),
     format: { text: (column, value) => String(value ?? '') },
     groups: [LINES],
     hooks: { history: (id) => hooked.push(['history', id]), filter: (id) => hooked.push(['filter', id]) },
-    measure: () => new Map([['number', 30], ['chevron', 40], ['name', 100], ['status', 90], ['commands', 160]]),
+    measure: () => new Map([['number', 30], ['chevron', 40], ['name', natural.name], ['status', 90], ['commands', 160]]),
   });
   const draw = (rows = {}, more = {}) => table.draw({
     views: { state: 'ready', current: { filters: [] }, ...views, ...more },
@@ -57,7 +58,8 @@ function setup(first = {}, views = {}) {
   const rowOf = (id) => root.querySelector(`tr[data-row="${id}"]`);
   const button = (id, command) => rowOf(id).querySelector(`button[data-command="${command}"]`);
   const cell = (id, column = 'name') => rowOf(id).querySelector(`td[data-key="${column}"]`);
-  return { root, sent, hooked, table, draw, rowOf, button, cell };
+  const width = (key = 'name') => root.querySelector(`col[data-key="${key}"]`).style.width;
+  return { root, sent, hooked, table, draw, rowOf, button, cell, natural, width };
 }
 
 const cellEdit = (id, more = {}) => ({ row: id, column: 'name', value: `Name ${id}`, reason: null, saving: false, ...more });
@@ -178,6 +180,43 @@ test('when the next cell opens as the last one closes, the focus is in the new o
   assert.equal(document.activeElement, cell('b').querySelector('input'));
   assert.equal(cell('a').textContent, 'Name a');
   assert.deepEqual(sent, []);
+});
+
+test('a font that arrives while a cell is open changes the widths once the cell closes', () => {
+  const { draw, natural, width } = setup();
+  natural.name = 140;
+  document.fonts.fire('loadingdone');
+  assert.equal(width(), '140px');
+  draw({ cell: cellEdit('b') });
+  natural.name = 170;
+  document.fonts.fire('loadingdone');
+  assert.equal(width(), '140px');
+  draw();
+  assert.equal(width(), '170px');
+});
+
+test('widths from the content stay when the first change makes a copy of the view, and not in another view', () => {
+  const { draw, natural, width } = setup();
+  const view = (current) => draw({ rows: [row('d', 1)] }, { current: { filters: [], ...current } });
+  view({ id: 'shared' });
+  natural.name = 80;
+  view({ id: 'copy', auto: true, parent: 'shared' });
+  assert.equal(width(), '100px');
+  view({ id: 'own', parent: 'shared' });
+  assert.equal(width(), '80px');
+  const all = '00000000-0000-0000-0000-000000000000';
+  natural.name = 120;
+  view({ id: all });
+  natural.name = 70;
+  view({ id: 'copy of all', auto: true, parent: null });
+  assert.equal(width(), '120px');
+});
+
+test('the buttons of a row are in one line of their own', () => {
+  const { button } = setup();
+  const line = button('a', 'edit').parentElement;
+  assert.equal(line.getAttribute('class'), 'row-buttons');
+  assert.deepEqual(line.children.map((each) => each.dataset.command), ['edit', 'history', 'pin', 'delete']);
 });
 
 test('only the first sort key has aria-sort, and every key shows its direction and priority', () => {
