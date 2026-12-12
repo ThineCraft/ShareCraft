@@ -15,7 +15,6 @@
   <span class="spacer"></span>
  </nav>
  <nav id="crumbs" class="crumbs" aria-label="Breadcrumb"></nav>
- <p id="status" role="status" aria-live="polite" class="meta"></p>
  <div class="list-head">
   <div>
    <h1 id="title">List</h1>
@@ -25,14 +24,16 @@
  <p id="error" role="alert" class="msg"></p>
  <p><button type="button" id="reload-page" class="plain" hidden>Reload the page</button></p>
 
- <!-- The view bar (Task 11) goes here. -->
+ <!-- The filter chips (Task 11) and the view bar (Task 12) go here. -->
 
  <div class="list-workspace">
   <main id="table-part" class="list-table-panel" aria-labelledby="items-heading">
    <h2 id="items-heading" class="visually-hidden">Items</h2>
+   <div id="pager-root"></div>
    <div id="table-root"></div>
+   <!-- Chips and lanes (Task 14) draw here. -->
   </main>
-  <!-- Chips and lanes (Tasks 12 and 14) draw in this part, and the item panel (Task 13) beside it. -->
+  <!-- The item panel (Task 13) goes here. -->
  </div>
 </div>
 <script type="module" src="./list-next.js"></script>

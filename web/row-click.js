@@ -1,12 +1,15 @@
-// One click or two on a row. One click opens the item after a short wait, so a second click can
-// turn it into an edit instead. A click on a control inside the row, or one that ends a text
-// selection, does nothing.
+// One click or two on a row. One click opens the item after a short wait, so a second click on the
+// same cell can turn it into an edit instead. A click on a control inside the row, on the cell being
+// edited, or one that ends a text selection, does nothing.
 
-const CONTROLS = 'button, a, input, select, textarea, label';
+const CONTROLS = 'button, a, input, select, textarea, label, [data-editing]';
+
+const samePlace = (one, other) => one.row === other.row && one.column === other.column;
 
 /**
- * Returns the click handler for a row. `open` runs after one click, and `edit` when a second
- * click comes within `wait` milliseconds. `selected` says what text is selected now.
+ * Returns the click handler for rows, called with the event and the place that was clicked,
+ * `{ row, column }`. `open(place)` runs after one click, and `edit(place)` when a second click on
+ * that place comes within `wait` milliseconds. `selected` says what text is selected now.
  */
 export function rowClick({
   open,
@@ -16,20 +19,22 @@ export function rowClick({
   clearTimer = globalThis.clearTimeout,
   selected = () => globalThis.getSelection?.().toString() ?? '',
 }) {
-  let timer = null;
-  return (event) => {
-    if (event.button !== 0) return;
-    if (event.target?.closest?.(CONTROLS)) return;
-    if (selected() !== '') return;
-    if (timer !== null) {
-      clearTimer(timer);
-      timer = null;
-      edit();
+  let first = null;
+  return (event, place) => {
+    if (event.button !== 0 || event.target?.closest?.(CONTROLS)) return;
+    if (first && samePlace(first.place, place)) {
+      // The second press of a double click selects the word under it, so a selection means nothing.
+      clearTimer(first.timer);
+      first = null;
+      edit(place);
       return;
     }
-    timer = setTimer(() => {
-      timer = null;
-      open();
+    if (selected() !== '') return;
+    const click = { place, timer: null };
+    click.timer = setTimer(() => {
+      if (first === click) first = null;
+      open(place);
     }, wait);
+    first = click;
   };
 }

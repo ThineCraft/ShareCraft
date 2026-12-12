@@ -15,6 +15,7 @@ import {
   showMessage,
   siteChrome,
 } from './common.js';
+import { readOnlyGroup } from './item-groups.js';
 import { addButtonName, addEntry, entryLabel, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { editable, finishEdit, primarySortAria, startEdit } from './grid-model.js';
 import { drop, dropRefusal, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
@@ -499,39 +500,11 @@ async function toggleExpanded(row, button) {
 }
 
 function expandedItemRow(item, columnCount) {
-  const contents = (resolved?.root?.groups ?? []).map((group) => readOnlyGroup(group, item.groups ?? {}));
+  const { language, timeZone } = regionalSettings();
+  const text = (column, value) => formatValue(column, value, language, timeZone);
+  const contents = (resolved?.root?.groups ?? []).map((group) => readOnlyGroup(group, item.groups ?? {}, text));
   return h('tr', { class: 'list-expanded-row' },
     h('td', { colspan: columnCount }, h('div', { class: 'list-expanded-content' }, ...contents)));
-}
-
-function readOnlyGroup(group, storedGroups) {
-  const entries = Array.isArray(storedGroups?.[group.id]) ? storedGroups[group.id] : [];
-  const visible = (group.fields ?? []).filter((field) => field.column && !field.uses?.hidden);
-  const hasNested = (group.groups ?? []).length > 0;
-  const headings = visible.map((field) => h('th', { scope: 'col' }, field.column.name));
-  if (hasNested) headings.push(h('th', { scope: 'col' }, 'Groups'));
-  const rows = entries.map((entry) => {
-    const cells = visible.map((field) => h('td', {}, formatValue(
-      field.column,
-      entry.values?.[field.column.id],
-      regionalSettings().language,
-      regionalSettings().timeZone,
-    )));
-    if (hasNested) {
-      cells.push(h('td', { class: 'list-nested-groups' },
-        ...group.groups.map((nested) => readOnlyGroup(nested, entry.groups ?? {}))));
-    }
-    if (cells.length === 0) cells.push(h('td', { class: 'meta' }, 'Entry'));
-    return h('tr', {}, ...cells);
-  });
-  if (rows.length === 0) {
-    rows.push(h('tr', {}, h('td', { colspan: Math.max(1, headings.length), class: 'meta' }, `No ${group.name.toLowerCase()}.`)));
-  }
-  return h('section', { class: 'list-expanded-group' },
-    h('h3', {}, group.name),
-    h('div', { class: 'scroll' }, h('table', { class: 'banded list-nested-table' },
-      h('thead', {}, h('tr', {}, ...(headings.length ? headings : [h('th', { scope: 'col' }, group.name)]))),
-      h('tbody', {}, ...rows))));
 }
 
 function findItemButton(id) {

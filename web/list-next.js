@@ -4,11 +4,13 @@
 
 import { api, confirmDialog, messageFor, queryId, regionalSettings, requireMe, seg, setupTopbar, showCrumbs, siteChrome } from './common.js';
 import { hydrateResolved } from './list-page-model.js';
-import { dateTimeInput, formatValue } from './list-values.js';
+import { formatValue } from './list-values.js';
 import { listSource, packageRefetch } from './list-source.js';
+import { create as createPager } from './flex-pager.js';
 import { create as createTable } from './flex-table.js';
 import { createPort } from './table-port.js';
 import { loadTable } from './table-wasm.js';
+import { showToast } from './toast.js';
 
 const $ = (id) => document.getElementById(id);
 const MISSING = 'This list does not exist, or you do not have access to it.';
@@ -62,39 +64,43 @@ async function boot() {
   } catch (error) {
     return fail(error.message, { reload: true });
   }
-  const client = new wasm.TableClient(JSON.stringify(config));
+  let client;
+  try {
+    client = new wasm.TableClient(JSON.stringify(config));
+  } catch {
+    // The reason is for developers: the list's description can't be read.
+    return fail('This list could not be opened. Reload the page to try again.', { reload: true });
+  }
 
   const format = {
     text: (column, value) => formatValue(column, value, settings.language, settings.timeZone),
-    editText: (column, value) => {
-      if (value === null || value === undefined) return '';
-      return column.kind.kind === 'date' && column.kind.time
-        ? dateTimeInput(value, settings.timeZone)
-        : String(value);
-    },
     number: (count) => new Intl.NumberFormat(settings.language).format(count),
   };
   const source = listSource({ listId, timeZone: settings.timeZone, api, fetch: globalThis.fetch.bind(globalThis) });
 
-  let drawing = null;
+  // The parts send through the port, which draws them.
+  const send = (event) => port.send(event);
+  const pager = createPager({ root: $('pager-root'), send, format });
+  const table = createTable({ root: $('table-root'), send, format, groups: config.resolved.root.groups });
   const port = createPort({
     client,
     source,
-    draw: (screen) => drawing.draw(screen),
-    unfinished: () => drawing.unfinished(),
+    draw: (screen) => {
+      pager.draw(screen);
+      table.draw(screen);
+    },
+    cell: table.cell,
     hooks: {
       ask: async (question) => {
         const asked = QUESTIONS[question];
         return asked ? confirmDialog(asked.text, asked.label) : false;
       },
-      say: (text) => {
-        $('status').textContent = text;
-      },
-      focus: (target) => drawing.focus(target),
-      highlight: (row) => drawing.highlight(row),
+      // A toast lies over the page, so nothing moves, and is read aloud once.
+      say: (text) => showToast(text),
+      focus: (target) => table.focus(target),
+      highlight: (row) => table.highlight(row),
     },
   });
-  drawing = createTable({ root: $('table-root'), send: port.send, format });
 
   addEventListener('beforeunload', (event) => {
     if (!port.busy()) return;

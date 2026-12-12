@@ -5,6 +5,8 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const PATHS = {
   sort: 'M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4',
+  ascending: 'M12 20V4M6 10l6-6 6 6',
+  descending: 'M12 4v16M6 14l6 6 6-6',
   filter: 'M3 5h18l-7 8v6l-4 2v-8z',
   chevron: 'M9 6l6 6-6 6',
   edit: 'M4 20l4-1 11-11-3-3L5 16z',
@@ -13,9 +15,9 @@ const PATHS = {
   delete: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
 };
 
-/** An icon named `name` (`sort`, `filter`, `chevron`, `edit`, `history`, `pin` or `delete`). */
-export function icon(name, doc = globalThis.document) {
-  const svg = doc.createElementNS(SVG_NS, 'svg');
+/** An icon named `name`, one of the names above. */
+export function icon(name) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('focusable', 'false');
@@ -25,8 +27,8 @@ export function icon(name, doc = globalThis.document) {
   svg.setAttribute('stroke-width', '2');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
-  const path = doc.createElementNS(SVG_NS, 'path');
-  path.setAttribute('d', PATHS[name] ?? '');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', PATHS[name]);
   svg.append(path);
   return svg;
 }

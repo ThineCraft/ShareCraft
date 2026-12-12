@@ -68,6 +68,33 @@ test('every request maps to its method and address', () => {
   }
 });
 
+test('each request that stores something sends exactly what its route reads', () => {
+  const view = { id: VIEW, name: 'Open orders' };
+  const values = { [COLUMN]: 'x' };
+  const cases = [
+    [{ request: 'save_row', id: null, body: { values, groups: {} } }, { values, groups: {} }],
+    [
+      { request: 'save_row', id: ITEM, body: { values, groups: {}, version: 'v2' } },
+      { values, groups: {}, version: 'v2' },
+    ],
+    [{ request: 'patch_row', id: ITEM, body: { values, version: 'v2' } }, { values, version: 'v2' }],
+    [{ request: 'save_own_view', id: VIEW, view, version: 4 }, { view, version: 4 }],
+    [{ request: 'save_own_view', id: VIEW, view, version: null }, { view, version: null }],
+    [
+      { request: 'save_shared_view', id: VIEW, view, views_version: 3, base: 'f00d' },
+      { view, views_version: 3, base: 'f00d' },
+    ],
+    [{ request: 'set_default_view', view: VIEW, views_version: 3 }, { view: VIEW, views_version: 3 }],
+    [{ request: 'set_default_view', view: null, views_version: 3 }, { view: null, views_version: 3 }],
+    [{ request: 'delete_row', id: ITEM, version: 'v2' }, undefined],
+    [{ request: 'delete_own_view', id: VIEW }, undefined],
+    [{ request: 'delete_shared_view', id: VIEW, views_version: 3 }, undefined],
+  ];
+  for (const [request, body] of cases) {
+    assert.deepEqual(routeOf(request, LIST, 'UTC').body, body, request.request);
+  }
+});
+
 test('a query carries the viewer time zone in its body', () => {
   const route = routeOf(
     { request: 'run_query', body: { filters: [], sort: [], pinned: [], offset: 0, limit: 50 } },

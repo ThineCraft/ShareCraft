@@ -1,24 +1,252 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { WIDTH_LIMITS, emptyMessage, pageNumbers, widthAfterKey } from './flex-table.js';
-
-test('page numbers show the first, the last and the pages round the current one, with gaps as null', () => {
-  assert.deepEqual(pageNumbers(2, 25), [1, 2, 3, null, 25]);
-  assert.deepEqual(pageNumbers(1, 1), [1]);
-  assert.deepEqual(pageNumbers(13, 25), [1, null, 12, 13, 14, null, 25]);
-  assert.deepEqual(pageNumbers(25, 25), [1, null, 24, 25]);
-  assert.deepEqual(pageNumbers(1, 2), [1, 2]);
-});
+import { h } from './common.js';
+import { create, emptyMessage } from './flex-table.js';
+import { standInPage } from './page-stand-in.test.mjs';
 
 test('an empty list says there are none, or that none match the filters', () => {
   assert.equal(emptyMessage(false), 'There are no items.');
   assert.equal(emptyMessage(true), 'No items match the filters.');
 });
 
-test('the arrow keys move a column width by 10 px within its limits', () => {
-  assert.equal(widthAfterKey(100, 'ArrowRight'), 110);
-  assert.equal(widthAfterKey(100, 'ArrowLeft'), 90);
-  assert.equal(widthAfterKey(WIDTH_LIMITS.min, 'ArrowLeft'), WIDTH_LIMITS.min);
-  assert.equal(widthAfterKey(WIDTH_LIMITS.max, 'ArrowRight'), WIDTH_LIMITS.max);
-  assert.equal(widthAfterKey(100, 'ArrowUp'), null);
+const COMMANDS = ['details', 'edit', 'history', 'pin', 'delete'];
+const row = (id, number = 1, values = {}) => ({
+  id, number, version: 'v', title: `Item ${id}`, values: { name: `Name ${id}`, ...values }, commands: COMMANDS,
+});
+const pinnedRow = (id) => ({ ...row(id, null), commands: ['details', 'edit', 'history', 'unpin', 'delete'] });
+const head = (id, more = {}) => ({
+  column: { id, name: id, kind: { kind: 'text' } },
+  width: null,
+  sort: null,
+  filtered: false,
+  sortable: true,
+  editable: true,
+  ...more,
+});
+const STATUS = { id: 'status', name: 'status', kind: { kind: 'choice', multiple: false, choices: [{ value: 'Open', colour: '#0a0' }] } };
+const LINES = {
+  id: 'lines',
+  name: 'Lines',
+  repeating: true,
+  fields: [{ column: { id: 'part', name: 'Part', kind: { kind: 'text' } }, uses: { hidden: false } }],
+  groups: [],
+};
+
+function setup(first = {}, views = {}) {
+  const { body } = standInPage();
+  const root = h('div');
+  body.append(root);
+  const sent = [];
+  const hooked = [];
+  const table = create({
+    root,
+    send: (event) => sent.push(event),
+    format: { text: (column, value) => String(value ?? '') },
+    groups: [LINES],
+    hooks: { history: (id) => hooked.push(['history', id]), filter: (id) => hooked.push(['filter', id]) },
+    measure: () => new Map([['number', 30], ['chevron', 40], ['name', 100], ['status', 90], ['commands', 160]]),
+  });
+  const draw = (rows = {}, more = {}) => table.draw({
+    views: { state: 'ready', current: { filters: [] }, ...views, ...more },
+    rows: {
+      state: 'ready', message: null, columns: [head('name')], rows: [row('a', 1), row('b', 2), row('c', 3)],
+      pinned: [], details: [], cell: null, lanes: null, chips: null, ...rows,
+    },
+  });
+  draw(first);
+  const rowOf = (id) => root.querySelector(`tr[data-row="${id}"]`);
+  const button = (id, command) => rowOf(id).querySelector(`button[data-command="${command}"]`);
+  const cell = (id, column = 'name') => rowOf(id).querySelector(`td[data-key="${column}"]`);
+  return { root, sent, hooked, table, draw, rowOf, button, cell };
+}
+
+const cellEdit = (id, more = {}) => ({ row: id, column: 'name', value: `Name ${id}`, reason: null, saving: false, ...more });
+
+test('a redraw keeps every button, its focus and the cells that did not change', () => {
+  const { draw, button, cell } = setup();
+  const before = ['details', 'edit', 'history', 'pin', 'delete'].map((command) => button('b', command));
+  const text = cell('b').childNodes[0];
+  button('b', 'delete').focus();
+  draw();
+  assert.deepEqual(['details', 'edit', 'history', 'pin', 'delete'].map((command) => button('b', command)), before);
+  assert.equal(document.activeElement, before[4]);
+  assert.equal(cell('b').childNodes[0], text);
+});
+
+test('a row that moves up keeps the focus, also when pinning turns Pin into Unpin', () => {
+  const { draw, button, root } = setup();
+  const pin = button('c', 'pin');
+  pin.focus();
+  draw({ pinned: [pinnedRow('c')], rows: [row('a', 1), row('b', 2)] });
+  assert.deepEqual(root.querySelectorAll('tr[data-row]').map((tr) => tr.dataset.row), ['c', 'a', 'b']);
+  assert.equal(document.activeElement, pin);
+  assert.equal(pin.dataset.command, 'unpin');
+  assert.equal(pin.getAttribute('aria-label'), 'Unpin Item c');
+});
+
+test('after a row is deleted the focus goes to the next row’s button, else the previous, else the table', () => {
+  const { draw, button, root } = setup();
+  button('b', 'delete').focus();
+  draw({ rows: [row('a', 1), row('c', 2)] });
+  assert.equal(document.activeElement, button('c', 'delete'));
+  draw({ rows: [row('a', 1)] });
+  assert.equal(document.activeElement, button('a', 'delete'));
+  draw({ rows: [] });
+  assert.equal(document.activeElement, root.querySelector('.list-scroll'));
+});
+
+test('a redraw does not take the focus from elsewhere', () => {
+  const { draw, root } = setup();
+  draw({ rows: [] });
+  assert.equal(document.activeElement, document.body);
+  assert.equal(root.contains(document.activeElement), false);
+});
+
+test('a row that is pinned and listed is drawn once', () => {
+  const { draw, root } = setup();
+  draw({ pinned: [pinnedRow('a')] });
+  draw();
+  assert.deepEqual(root.querySelectorAll('tr[data-row]').map((tr) => tr.dataset.row), ['a', 'b', 'c']);
+});
+
+test('each button sends its event', () => {
+  const { button, sent, hooked, root } = setup({ pinned: [pinnedRow('p')] });
+  for (const command of ['open', 'details', 'edit', 'history', 'pin', 'delete']) button('a', command).press();
+  button('p', 'unpin').press();
+  root.querySelector('button[data-command="sort"]').press();
+  root.querySelector('button[data-command="filter"]').press();
+  assert.deepEqual(sent, [
+    { event: 'open_row', row: 'a' },
+    { event: 'toggle_details', row: 'a' },
+    { event: 'open_row', row: 'a' },
+    { event: 'toggle_pin', row: 'a' },
+    { event: 'delete_row', row: 'a' },
+    { event: 'toggle_pin', row: 'p' },
+    { event: 'cycle_sort', column: 'name' },
+  ]);
+  assert.deepEqual(hooked, [['history', 'a'], ['filter', 'name']]);
+});
+
+test('a pinned row has a button that opens it', () => {
+  const { button, sent } = setup({ pinned: [pinnedRow('p')] });
+  assert.equal(button('p', 'open').getAttribute('aria-label'), 'Open pinned item: Item p');
+  assert.equal(button('a', 'open').getAttribute('aria-label'), 'Open item 1: Item a');
+  button('p', 'open').press();
+  assert.deepEqual(sent, [{ event: 'open_row', row: 'p' }]);
+});
+
+test('Enter or F2 edits an editable cell of any kind, and only that', () => {
+  const { draw, cell, sent } = setup();
+  draw({ columns: [head('status', { column: STATUS }), head('name', { editable: false })] });
+  assert.equal(cell('a', 'status').getAttribute('tabindex'), '0');
+  assert.equal(cell('a').hasAttribute('tabindex'), false);
+  cell('a', 'status').fire('keydown', { key: 'Enter' });
+  cell('a', 'status').fire('keydown', { key: 'F2' });
+  cell('a', 'status').fire('keydown', { key: 'Enter', repeat: true });
+  assert.deepEqual(sent, [1, 2].map(() => ({ event: 'start_cell', row: 'a', column: 'status' })));
+});
+
+test('two clicks on an editable cell edit it, and on another they open the item', () => {
+  const { cell, sent, draw } = setup();
+  cell('a').press();
+  cell('a').press();
+  draw({ columns: [head('name', { editable: false })] });
+  cell('a').press();
+  cell('a').press();
+  assert.deepEqual(sent, [{ event: 'start_cell', row: 'a', column: 'name' }, { event: 'open_row', row: 'a' }]);
+});
+
+test('a closed cell shows its value again and takes the focus back', () => {
+  const { draw, cell } = setup();
+  draw({ cell: cellEdit('b') });
+  const input = cell('b').querySelector('input');
+  assert.equal(document.activeElement, input);
+  input.value = 'half';
+  draw({ cell: cellEdit('b'), rows: [row('c', 1), row('b', 2)] });
+  assert.equal(cell('b').querySelector('input'), input, 'another answer leaves it open');
+  assert.equal(document.activeElement, input);
+  assert.equal(input.value, 'half');
+  draw();
+  assert.equal(cell('b').textContent, 'Name b');
+  assert.equal(document.activeElement, cell('b'));
+});
+
+test('when the next cell opens as the last one closes, the focus is in the new one', () => {
+  const { draw, cell, sent } = setup();
+  draw({ cell: cellEdit('a') });
+  draw({ cell: cellEdit('b') });
+  assert.equal(document.activeElement, cell('b').querySelector('input'));
+  assert.equal(cell('a').textContent, 'Name a');
+  assert.deepEqual(sent, []);
+});
+
+test('only the first sort key has aria-sort, and every key shows its direction and priority', () => {
+  const { draw, root } = setup();
+  const sorts = () => root.querySelectorAll('button[data-command="sort"]');
+  const neutral = sorts()[0].querySelector('path').getAttribute('d');
+  const two = (descending) => draw({
+    columns: [
+      head('name', { sort: { descending, priority: 2 } }),
+      head('status', { column: STATUS, sort: { descending: !descending, priority: 1 } }),
+    ],
+  });
+  two(true);
+  const headings = root.querySelectorAll('th[data-column]');
+  assert.deepEqual(headings.map((th) => th.getAttribute('aria-sort')), [null, 'ascending']);
+  assert.deepEqual(sorts().map((button) => button.textContent), ['2', '1']);
+  assert.equal(sorts()[0].getAttribute('aria-label'), 'Sort by name, descending, priority 2');
+  const down = sorts()[0].querySelector('path').getAttribute('d');
+  two(false);
+  const up = sorts()[0].querySelector('path').getAttribute('d');
+  assert.equal(new Set([neutral, up, down]).size, 3);
+});
+
+test('an open row shows its entries, its failure, or that they are loading', () => {
+  const { draw, root, button } = setup();
+  const details = (more) => draw({ details: [{ row: 'a', state: 'ready', message: null, groups: null, ...more }] });
+  const shown = () => root.querySelector('.details-row');
+  details({ state: 'loading' });
+  assert.equal(button('a', 'details').getAttribute('aria-expanded'), 'true');
+  assert.equal(button('b', 'details').getAttribute('aria-expanded'), 'false');
+  assert.equal(shown().textContent, 'Loading…');
+  details({ groups: { lines: [{ id: 'e', values: { part: 'Chair' }, groups: {} }] } });
+  assert.match(shown().textContent, /Lines.*Part.*Chair/);
+  const section = shown().querySelector('section');
+  details({ groups: { lines: [{ id: 'e', values: { part: 'Chair' }, groups: {} }] } });
+  assert.equal(shown().querySelector('section'), section, 'unchanged details are left alone');
+  details({ state: 'failed', message: 'It could not be read.' });
+  assert.equal(shown().textContent, 'It could not be read.');
+});
+
+test('choices show as their text with the colour as a mark', () => {
+  const { draw, cell } = setup();
+  draw({ columns: [head('status', { column: STATUS })], rows: [row('a', 1, { status: 'Open' })] });
+  assert.equal(cell('a', 'status').textContent, 'Open');
+  assert.equal(cell('a', 'status').querySelector('.choice-mark').style.backgroundColor, '#0a0');
+});
+
+test('it says when it is busy, and Refresh asks for what failed', () => {
+  const { draw, root, sent } = setup();
+  draw({ state: 'loading' });
+  assert.equal(root.getAttribute('aria-busy'), 'true');
+  const refresh = root.querySelector('button[data-command="refresh"]');
+  assert.equal(refresh.hidden, true);
+  draw({ state: 'failed', message: 'No answer.' });
+  assert.equal(root.getAttribute('aria-busy'), 'false');
+  assert.equal(root.querySelector('.rows-message').textContent, 'No answer.');
+  refresh.press();
+  draw({ state: 'failed', rows: [] }, { state: 'failed' });
+  refresh.press();
+  assert.deepEqual(sent, [{ event: 'refresh' }, { event: 'retry_save' }]);
+  draw({ state: 'loading' });
+  assert.equal(document.activeElement, root.querySelector('.list-scroll'), 'the hidden button passes the focus on');
+});
+
+test('lanes and chips hide the table, which comes back whole', () => {
+  const { draw, root, cell } = setup();
+  draw({ chips: { chips: [] } });
+  assert.equal(root.querySelector('.list-scroll').hidden, true);
+  draw();
+  assert.equal(root.querySelector('.list-scroll').hidden, false);
+  assert.equal(cell('a').textContent, 'Name a');
 });

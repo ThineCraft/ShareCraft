@@ -3,13 +3,13 @@
 // the list routes. Every request gets exactly one answer, `{ status, body }`: a request that never
 // reached the server is answered with status 0 and no body, so the page never waits for it for ever.
 
+import { seg } from './common.js';
+
 /** Bodies of this many bytes or more are not sent with `keepalive`, which browsers limit. */
 export const KEEPALIVE_LIMIT = 60_000;
 
 /** The files of the list page's WebAssembly package, relative to the page. */
 export const PACKAGE_FILES = ['./pkg/table_client.js', './pkg/table_client_bg.wasm'];
-
-const seg = (value) => encodeURIComponent(value);
 
 /**
  * The method, the address under `/api` and the body of one request. `null` for a request this

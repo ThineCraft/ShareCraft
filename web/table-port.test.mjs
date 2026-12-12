@@ -29,14 +29,33 @@ function fakeSource() {
   };
 }
 
-function port({ client = fakeClient(), source = fakeSource(), cell = null, hooks = {}, draw = () => {} } = {}) {
+// The open cell as cell-editor.js gives it: `open` is its state, and `value` what was typed, which
+// is handed over once.
+function openCell({ value = 'typed', ...state } = {}) {
+  const open = { row: ROW, column: COLUMN, name: 'Amount', changed: true, refused: false, ...state };
+  let given = false;
+  const cell = {
+    open,
+    state: () => cell.open,
+    leave() {
+      if (!cell.open || given) return null;
+      given = true;
+      return { event: 'finish_cell', value, by: 'leave' };
+    },
+  };
+  return cell;
+}
+
+const NO_CELL = { state: () => null, leave: () => null };
+
+function port({ client = fakeClient(), source = fakeSource(), cell = NO_CELL, hooks = {}, draw = () => {} } = {}) {
   let next = 0;
   const timers = [];
   const built = createPort({
     client,
     source,
     draw,
-    unfinished: () => cell,
+    cell,
     newId: () => `id-${(next += 1)}`,
     setTimer: (fn, ms) => {
       timers.push({ fn, ms });
@@ -68,9 +87,8 @@ test('every event carries a new identifier of its own', () => {
   assert.equal(new Set(ids).size, ids.length);
 });
 
-test('an open cell with unfinished text is finished by leave before another event', () => {
-  const cell = { row: ROW, column: COLUMN, value: 'typed' };
-  const { send, client } = port({ cell });
+test('an open cell is finished by leave before another event of the person', () => {
+  const { send, client } = port({ cell: openCell() });
   send({ event: 'cycle_sort', column: COLUMN });
   assert.deepEqual(
     client.seen.map((event) => [event.event, event.by ?? null, event.value ?? null]),
@@ -80,8 +98,7 @@ test('an open cell with unfinished text is finished by leave before another even
 });
 
 test('the open cell is not finished again before its own finish or cancel, or the start of the same cell', () => {
-  const cell = { row: ROW, column: COLUMN, value: 'typed' };
-  const { send, client } = port({ cell });
+  const { send, client } = port({ cell: openCell() });
   send({ event: 'finish_cell', value: 'typed', by: 'enter' });
   send({ event: 'cancel_cell' });
   send({ event: 'start_cell', row: ROW, column: COLUMN });
@@ -89,10 +106,58 @@ test('the open cell is not finished again before its own finish or cancel, or th
 });
 
 test('a start of another cell finishes the open one first', () => {
-  const cell = { row: ROW, column: COLUMN, value: 'typed' };
-  const { send, client } = port({ cell });
+  const { send, client } = port({ cell: openCell() });
   send({ event: 'start_cell', row: 'row-2', column: COLUMN });
   assert.deepEqual(client.seen.map((event) => event.event), ['finish_cell', 'start_cell']);
+});
+
+test('an event the person did not cause leaves half-typed text alone', async () => {
+  const source = fakeSource();
+  const client = fakeClient((event) => ({
+    screen: null,
+    effects: event.event === 'started'
+      ? [
+        { effect: 'send', number: 1, request: { request: 'run_query' }, keepalive: false },
+        { effect: 'start_save_timer', ms: 800 },
+        { effect: 'ask', question: 'discard' },
+      ]
+      : [],
+  }));
+  const { send, timers } = port({ client, source, cell: openCell(), hooks: { ask: async () => true } });
+  send({ event: 'started', remembered: null });
+  source.requests[0].resolve({ status: 200, body: {} });
+  await flush();
+  timers[0].fn();
+  send({ event: 'leaving' });
+  assert.deepEqual(client.seen.map((event) => event.event).sort(), ['answered', 'confirmed', 'leaving', 'save_timer', 'started']);
+});
+
+// What is said when `event` makes the cell go, as a late answer does that removes its row.
+async function saidWhenGone(state, event = { event: 'answered', number: 9, status: 200, body: null }) {
+  const said = [];
+  const cell = openCell(state);
+  const { send } = port({
+    cell,
+    client: fakeClient(() => ({ screen: {}, effects: [] })),
+    draw: () => {
+      cell.open = null;
+    },
+    hooks: { say: (text) => said.push(text) },
+  });
+  send(event);
+  await flush();
+  return said;
+}
+
+test('when an answer takes away a cell with changed text, the page says it was not saved', async () => {
+  assert.deepEqual(await saidWhenGone({}), ['Amount was not saved.']);
+});
+
+test('nothing is said of a cell that lost nothing, or of which Rust already speaks', async () => {
+  assert.deepEqual(await saidWhenGone({ changed: false }), []);
+  assert.deepEqual(await saidWhenGone({ refused: true }), []);
+  assert.deepEqual(await saidWhenGone({}, { event: 'finish_cell', value: 'x', by: 'enter' }), []);
+  assert.deepEqual(await saidWhenGone({}, { event: 'cancel_cell' }), []);
 });
 
 test('nothing is finished when no cell is open', () => {
@@ -113,7 +178,7 @@ test('events are handled in order and never nested', () => {
       return JSON.stringify({ screen: null, effects: [] });
     },
   };
-  port = createPort({ client, source: fakeSource(), draw() {}, unfinished: () => null, hooks: {} });
+  port = createPort({ client, source: fakeSource(), draw() {}, cell: NO_CELL, hooks: {} });
   port.send({ event: 'first' });
   port.send({ event: 'third' });
   assert.deepEqual(log, ['start first', 'end first', 'start second', 'end second', 'start third', 'end third']);
@@ -137,19 +202,27 @@ test('a send effect is answered with its number, status and body', async () => {
   assert.equal(answered.body, null);
 });
 
-test('a request out makes the page busy until it is answered', async () => {
+test('a save that is out makes the page busy until it is answered, and a read does not', async () => {
   const source = fakeSource();
-  const client = fakeClient((event) => (event.event === 'refresh'
-    ? { screen: null, effects: [{ effect: 'send', number: 1, request: { request: 'load_views' }, keepalive: true }] }
+  const client = fakeClient((event) => (event.request
+    ? { screen: null, effects: [{ effect: 'send', number: 1, request: { request: event.request }, keepalive: true }] }
     : { screen: null, effects: [] }));
   const { send, busy } = port({ client, source });
-  assert.equal(busy(), false);
-  send({ event: 'refresh' });
+  for (const request of ['load_views', 'run_query', 'get_row']) {
+    send({ event: 'test', request });
+    assert.equal(busy(), false, request);
+  }
+  send({ event: 'test', request: 'patch_row' });
   assert.equal(busy(), true);
-  assert.equal(source.requests[0].options.keepalive, true);
-  source.requests[0].resolve({ status: 200, body: [] });
+  assert.equal(source.requests[3].options.keepalive, true);
+  source.requests[3].resolve({ status: 200, body: [] });
   await flush();
   assert.equal(busy(), false);
+});
+
+test('an open cell makes the page busy only when its text changed', () => {
+  assert.equal(port({ cell: openCell() }).busy(), true);
+  assert.equal(port({ cell: openCell({ changed: false }) }).busy(), false);
 });
 
 test('an ask answered yes sends the question as confirmed, and no sends nothing', async () => {

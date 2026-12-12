@@ -1,23 +1,33 @@
 // The page's link to the Rust client: events go in, updates come out. This is the one place that
 // sends events, so it is the one place that gives each event its identifier, and the one place
-// that finishes an open cell before anything else happens. Events are handled one at a time, in
-// the order they were sent; an event sent while another is being handled waits its turn.
+// that finishes an open cell before the person does anything else. Events are handled one at a time,
+// in the order they were sent; an event sent while another is being handled waits its turn.
 //
 // `client` is the WebAssembly `TableClient`. `source` is `listSource` from list-source.js.
-// `draw(screen)` draws a screen. `unfinished()` returns `{ row, column, value }` for a cell that
-// is open and not being saved, with the value as typed, or `null`. `hooks` holds the parts that
-// show things: `ask(question)` resolves to whether the person agreed, `say(text)`, `focus(target)`,
+// `draw(screen)` draws a screen. `cell` is the open cell as cell-editor.js gives it: `state()` is
+// `{ row, column, name, changed, refused }`, or `null` when none is open or it is being saved, and
+// `leave()` is the event that finishes it, or `null`. `hooks` holds the parts that show things:
+// `ask(question)` resolves to whether the person agreed, `say(text)`, `focus(target)`,
 // `highlight(row)`, and `remember(view)` when a later task needs it. A missing hook does nothing.
 
+// Events that come by themselves. What is half typed in a cell is not finished for them.
+const BACKGROUND = new Set(['started', 'answered', 'save_timer', 'confirmed', 'leaving']);
+// Events that end the open cell themselves.
+const ENDS_CELL = new Set(['finish_cell', 'cancel_cell']);
+// Requests that only read. Leaving the page while one is out loses nothing.
+const READS = new Set(['load_views', 'run_query', 'get_row']);
+
+const sameCell = (one, other) => one.row === other?.row && one.column === other?.column;
+
 /**
- * Returns `{ send(event), busy() }`. `send` queues an event; `busy()` says whether a request is out
- * or a cell has unfinished text, which is what leaving the page would lose.
+ * Returns `{ send(event), busy() }`. `send` queues an event; `busy()` says whether leaving the page
+ * would lose something: a save is out, or a cell has text that is not saved.
  */
 export function createPort({
   client,
   source,
   draw,
-  unfinished = () => null,
+  cell,
   hooks = {},
   newId = () => globalThis.crypto.randomUUID(),
   setTimer = globalThis.setTimeout,
@@ -25,7 +35,7 @@ export function createPort({
 }) {
   const queue = [];
   let running = false;
-  let outstanding = 0;
+  let saves = 0;
   let saveTimer = null;
 
   const stamp = (event) => ({ ...event, new_id: newId() });
@@ -43,10 +53,8 @@ export function createPort({
     try {
       while (queue.length > 0) {
         const event = queue.shift();
-        const open = unfinished();
-        if (open && leavesCell(event, open)) {
-          apply(stamp({ event: 'finish_cell', value: open.value, by: 'leave' }));
-        }
+        const leaving = leavesCell(event) ? cell.leave() : null;
+        if (leaving) apply(stamp(leaving));
         apply(event);
       }
     } finally {
@@ -54,10 +62,23 @@ export function createPort({
     }
   }
 
+  // Whether the person goes on from the open cell with `event`. Starting the same cell again keeps
+  // it open.
+  function leavesCell(event) {
+    if (BACKGROUND.has(event.event) || ENDS_CELL.has(event.event)) return false;
+    return event.event !== 'start_cell' || !sameCell(event, cell.state());
+  }
+
   function apply(event) {
+    const open = ENDS_CELL.has(event.event) ? null : cell.state();
     const update = JSON.parse(client.handle(JSON.stringify(event)));
     if (update.screen) draw(update.screen);
     for (const effect of update.effects ?? []) run(effect);
+    // The cell went with its row or column, and what was typed in it with the cell. Rust doesn't
+    // know of text it wasn't given; of a value it refused it speaks itself.
+    if (open?.changed && !open.refused && !sameCell(open, cell.state())) {
+      hooks.say?.(`${open.name} was not saved.`);
+    }
   }
 
   function run(effect) {
@@ -97,9 +118,10 @@ export function createPort({
   }
 
   function sendRequest({ number, request, keepalive }) {
-    outstanding += 1;
+    const weight = READS.has(request.request) ? 0 : 1;
+    saves += weight;
     const answered = (answer) => {
-      outstanding -= 1;
+      saves -= weight;
       send({ event: 'answered', number, status: answer.status, body: answer.body ?? null });
     };
     source.send(request, { keepalive }).then(answered, () => answered({ status: 0, body: null }));
@@ -120,16 +142,6 @@ export function createPort({
 
   return {
     send,
-    busy: () => outstanding > 0 || unfinished() !== null,
+    busy: () => saves > 0 || Boolean(cell.state()?.changed),
   };
-}
-
-// Whether an open cell must be finished before `event`. Finishing and cancelling it are the
-// events that end it, and starting the same cell again keeps it open.
-function leavesCell(event, open) {
-  if (event.event === 'finish_cell' || event.event === 'cancel_cell') return false;
-  if (event.event === 'start_cell' && event.row === open.row && event.column === open.column) {
-    return false;
-  }
-  return true;
 }
