@@ -7,30 +7,27 @@
 //!
 //! The commands of the view menu are requests of their own, one at a time ([`Action`]). One that
 //! is about to remove a view holds back that view's saves, so none can bring it back.
+//!
+//! What a change does to a view's settings is in `edit`, and what the page draws in `screen`.
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use table_core::{
-    Filter, Kanban, MAX_COLUMN_WIDTH, MAX_PINNED_ITEMS, MAX_SORT_KEYS, MIN_COLUMN_WIDTH,
-    ResolvedType, SortKey, ViewColumn, ViewMode, ViewRecord, check_view, chips_default,
-    default_view, fields_fingerprint, fit_view, from_json, valid_name,
+    ResolvedType, ViewRecord, check_view, default_view, fields_fingerprint, fit_view, from_json,
 };
 use uuid::Uuid;
 
-use crate::protocol::{
-    Can, Command, Config, Effect, Event, LoadState, Menu, MenuView, Note, Question, Request,
-    SaveState, ViewsScreen,
-};
+use crate::protocol::{Can, Command, Config, Effect, Event, Note, Question, Request};
 use crate::table::{Outbox, Session};
+use edit::{BAD_NAME, clean_name, free_name};
+
+mod edit;
+mod screen;
 
 /// How long after the last change a save follows.
 const SAVE_DELAY_MS: u32 = 800;
-/// The largest request body sent while the page is closing. Browsers allow about 64 KB in all.
-const MAX_LEAVING_BYTES: usize = 60_000;
 
 const BUSY: &str = "Wait until the last change is finished, then try again.";
-const BAD_NAME: &str = "Enter a name of 1 to 120 characters. It can’t end with a dot or contain \
-                        any of these: \" * : < > ? / \\ |";
 const UNUSABLE: &str = "That setting can’t be used in this view.";
 const PUBLISHED: &str = "The view was updated for everyone.";
 const PUBLISHED_COPY_LEFT: &str =
@@ -38,9 +35,6 @@ const PUBLISHED_COPY_LEFT: &str =
 const NOT_REMOVED: &str = "Nothing was removed, and your changes are still here. Try again.";
 const NAME_TAKEN: &str = "You already have a view with that name. Choose a different name.";
 const ORIGINAL_GONE: &str = "The shared view was deleted. Your copy is kept as a view of your own.";
-
-/// The most characters a view's name may have.
-const MAX_NAME_CHARS: usize = 120;
 
 /// Which view something belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,16 +201,6 @@ impl Slot {
         } else {
             self.last_name.as_ref() == Some(&view.name)
         }
-    }
-
-    /// The bytes of the body `{"view":...,"version":...}` that would save this view.
-    fn body_bytes(&self) -> usize {
-        let view = serde_json::to_string(&self.view).map_or(0, |text| text.len());
-        let version = match &self.stored {
-            Some(stored) => stored.version.to_string().len(),
-            None => "null".len(),
-        };
-        r#"{"view":,"version":}"#.len() + view + version
     }
 }
 
@@ -776,112 +760,6 @@ impl ViewSession {
         }
     }
 
-    /// Makes the change `event` asks for in `view`, the open view's settings.
-    ///
-    /// # Errors
-    /// Returns the sentence to show when the change is refused.
-    fn edit(
-        &self,
-        view: &mut ViewRecord,
-        event: Event,
-        resolved: &ResolvedType,
-    ) -> Result<(), String> {
-        match event {
-            Event::SetFilter { column, condition } => {
-                let at = view
-                    .filters
-                    .iter()
-                    .position(|filter| filter.column == column);
-                match (condition, at.and_then(|at| view.filters.get_mut(at))) {
-                    (Some(condition), Some(filter)) => filter.condition = condition,
-                    (Some(condition), None) => view.filters.push(Filter { column, condition }),
-                    (None, _) => view.filters.retain(|filter| filter.column != column),
-                }
-            }
-            Event::ClearAll {} => {
-                view.filters.clear();
-                view.sort.clear();
-            }
-            Event::CycleSort { column } => {
-                let full = view.sort.len() >= MAX_SORT_KEYS;
-                match view.sort.iter_mut().find(|key| key.column == column) {
-                    Some(key) if key.descending => key.descending = false,
-                    Some(_) => view.sort.retain(|key| key.column != column),
-                    None if full => {
-                        return Err(format!(
-                            "A view can sort by at most {MAX_SORT_KEYS} columns."
-                        ));
-                    }
-                    None => view.sort.push(SortKey {
-                        column,
-                        descending: true,
-                    }),
-                }
-            }
-            Event::SetWidth { column, px } => {
-                let px = px
-                    .round()
-                    .clamp(f64::from(MIN_COLUMN_WIDTH), f64::from(MAX_COLUMN_WIDTH));
-                if let Some(shown) = view.columns.iter_mut().find(|shown| shown.column == column) {
-                    shown.width = Some(px as u16);
-                }
-            }
-            Event::SetMode { mode } => {
-                if mode == ViewMode::Kanban && view.kanban.is_none() {
-                    let column = chips_default(resolved)
-                        .and_then(|chips| chips.colour)
-                        .ok_or("This list has no choice field to make lanes from.")?;
-                    view.kanban = Some(Kanban {
-                        column,
-                        order: Vec::new(),
-                    });
-                }
-                view.mode = mode;
-            }
-            Event::SetPageSize { size } => view.page_size = size,
-            Event::TogglePin { row } => {
-                if view.pinned.contains(&row) {
-                    view.pinned.retain(|pinned| *pinned != row);
-                } else if view.pinned.len() >= MAX_PINNED_ITEMS {
-                    return Err(format!("A view can pin at most {MAX_PINNED_ITEMS} items."));
-                } else {
-                    view.pinned.push(row);
-                }
-            }
-            Event::EditView {
-                name,
-                columns,
-                chips,
-                kanban,
-            } => {
-                if let (Key::Own(_), Some(name)) = (self.open, name) {
-                    view.name = clean_name(&name).ok_or(BAD_NAME)?;
-                }
-                view.columns = arranged(&view.columns, &columns, resolved);
-                view.chips = chips.or(view.chips.take());
-                view.kanban = kanban.or(view.kanban.take());
-            }
-            Event::KeepMine {} if self.note(resolved).is_some() => {
-                view.base = self.fingerprint(self.open.id(), resolved);
-            }
-            Event::ResetView {} => {
-                if let Some((original, _)) = view
-                    .parent
-                    .and_then(|parent| self.original(Some(parent), resolved))
-                {
-                    *view = ViewRecord {
-                        id: view.id,
-                        name: std::mem::take(&mut view.name),
-                        parent: view.parent,
-                        ..original
-                    };
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     // Saves.
 
     fn holds(&self, key: Key) -> bool {
@@ -1376,107 +1254,6 @@ impl ViewSession {
             (None, Key::Own(_)) => "The view was deleted.",
         });
     }
-
-    // The screen.
-
-    pub(crate) fn screen(&self, config: &Config) -> ViewsScreen {
-        let resolved = &config.resolved;
-        let state = match self.load {
-            Load::Start | Load::Asked(_) => LoadState::Loading,
-            Load::Failed => LoadState::Failed,
-            Load::Ready => LoadState::Ready,
-        };
-        let shown = self.shown(resolved).filter(|_| state == LoadState::Ready);
-        let Some((current, dropped)) = shown else {
-            return ViewsScreen {
-                state,
-                current: default_view(resolved),
-                title: String::new(),
-                changed: false,
-                menu: Menu::default(),
-                note: None,
-                dropped: 0,
-                save: SaveState::Saved,
-                cannot_finish: false,
-                commands: Vec::new(),
-            };
-        };
-        let menu = self.menu(&default_view(resolved));
-        // A copy goes by its shared view's name, whatever name it is stored under.
-        let title = menu
-            .shared
-            .iter()
-            .find(|entry| entry.open)
-            .map_or_else(|| current.name.clone(), |entry| entry.name.clone());
-        let (save, cannot_finish) = self.save_state();
-        ViewsScreen {
-            state,
-            current,
-            title,
-            changed: matches!(self.open, Key::Shared(_)) && self.slot(self.open).is_some(),
-            menu,
-            note: self.note(resolved),
-            dropped,
-            save,
-            cannot_finish,
-            commands: Command::ALL
-                .into_iter()
-                .filter(|command| self.allows(*command, config.can))
-                .collect(),
-        }
-    }
-
-    fn menu(&self, all_items: &ViewRecord) -> Menu {
-        let entry = |key: Key, name: &str| MenuView {
-            id: key.id(),
-            name: name.to_owned(),
-            changed: matches!(key, Key::Shared(_)) && self.slot(key).is_some(),
-            default: key == Key::Shared(self.default_view),
-            open: key == self.open,
-        };
-        Menu {
-            shared: std::iter::once(entry(Key::Shared(None), &all_items.name))
-                .chain(
-                    self.shared
-                        .iter()
-                        .map(|view| entry(Key::Shared(Some(view.id)), &view.name)),
-                )
-                .collect(),
-            own: self
-                .slots
-                .iter()
-                .filter(|slot| matches!(slot.key, Key::Own(_)))
-                .map(|slot| entry(slot.key, &slot.view.name))
-                .collect(),
-        }
-    }
-
-    /// The state of the saves of all views, since leaving the page would lose any of them, and
-    /// whether leaving now would lose one.
-    fn save_state(&self) -> (SaveState, bool) {
-        let failed = self
-            .slots
-            .iter()
-            .any(|slot| matches!(slot.step, Step::Failed));
-        let saving = self.action.is_some() || self.slots.iter().any(Slot::is_out);
-        let waiting: Vec<usize> = self
-            .slots
-            .iter()
-            .filter(|slot| matches!(slot.step, Step::Idle | Step::Waiting) && slot.unsaved())
-            .map(Slot::body_bytes)
-            .collect();
-        let state = if failed {
-            SaveState::Failed
-        } else if saving {
-            SaveState::Saving
-        } else if waiting.is_empty() {
-            SaveState::Saved
-        } else {
-            SaveState::Waiting
-        };
-        let too_large = waiting.iter().sum::<usize>() > MAX_LEAVING_BYTES;
-        (state, failed || saving || too_large)
-    }
 }
 
 fn succeeded(status: u16) -> bool {
@@ -1512,12 +1289,6 @@ fn error_code(body: &Value) -> String {
         .to_owned()
 }
 
-/// `name` without surrounding spaces, if a view can have it.
-fn clean_name(name: &str) -> Option<String> {
-    let name = name.trim();
-    valid_name(name).then(|| name.to_owned())
-}
-
 /// As [`clean_name`], and says why when the name can't be used.
 fn usable_name(name: &str, turn: &mut Turn<'_>) -> Option<String> {
     let name = clean_name(name);
@@ -1525,49 +1296,6 @@ fn usable_name(name: &str, turn: &mut Turn<'_>) -> Option<String> {
         turn.say(BAD_NAME);
     }
     name
-}
-
-/// The first of `name (2)`, `name (3)` … that is not `taken`. `name` is shortened when the result
-/// would be too long.
-fn free_name(name: &str, taken: &[&str]) -> String {
-    (2_u32..)
-        .map(|number| {
-            let suffix = format!(" ({number})");
-            let room = MAX_NAME_CHARS.saturating_sub(suffix.len());
-            let stem: String = name.chars().take(room).collect();
-            format!("{}{suffix}", stem.trim_end())
-        })
-        .find(|candidate| !taken.contains(&candidate.as_str()))
-        .unwrap_or_default()
-}
-
-/// The columns `listed` by the view editor, in that order, with the widths they had. The editor
-/// lists only the item's own visible fields, so the others in `before` keep their place.
-fn arranged(before: &[ViewColumn], listed: &[Uuid], resolved: &ResolvedType) -> Vec<ViewColumn> {
-    let is_listed = |column: Uuid| {
-        resolved
-            .root
-            .fields
-            .iter()
-            .any(|field| field.column.id == column && !field.uses.hidden)
-    };
-    let mut columns: Vec<ViewColumn> = listed
-        .iter()
-        .filter(|column| is_listed(**column))
-        .map(|column| ViewColumn {
-            column: *column,
-            width: before
-                .iter()
-                .find(|shown| shown.column == *column)
-                .and_then(|shown| shown.width),
-        })
-        .collect();
-    for (at, kept) in before.iter().enumerate() {
-        if !is_listed(kept.column) {
-            columns.insert(at.min(columns.len()), kept.clone());
-        }
-    }
-    columns
 }
 
 /// The sentence for a request the server refused or never answered.
