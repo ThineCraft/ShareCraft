@@ -70,7 +70,13 @@ impl RowSession {
     }
 
     pub(super) fn finish_cell(&mut self, value: Value, config: &Config) {
-        let Some(cell) = self.cell.as_mut().filter(|cell| !cell.is_saving()) else {
+        // A row that is being deleted is not saved beside that.
+        let usable = self
+            .cell
+            .as_ref()
+            .is_some_and(|cell| self.is_usable(cell.row));
+        let open = self.cell.as_mut().filter(|cell| !cell.is_saving());
+        let Some(cell) = open.filter(|_| usable) else {
             return;
         };
         let Some((field, _)) = config.resolved.field(cell.column) else {
@@ -96,8 +102,9 @@ impl RowSession {
         }
     }
 
-    /// Closes the cell when its row or column is no longer on screen. A save of it goes on, and
-    /// without one the person is told, since what they typed is lost.
+    /// Closes the cell when its row or column is no longer on screen. A save of it goes on. The
+    /// person is told when a refused value goes with the cell. One that was only opened loses
+    /// nothing, since the page finishes a cell with what was typed before it does anything else.
     pub(super) fn settle_cell(&mut self, view: &ViewRecord, turn: &mut Turn<'_>) {
         let resolved = &turn.config.resolved;
         let listed = &self.listed;
@@ -106,7 +113,7 @@ impl RowSession {
                 || !listed.has(cell.row)
                 || !columns(view, resolved).any(|(shown, _)| shown.column == cell.column)
         });
-        if let Some(cell) = gone.filter(|cell| !cell.is_saving()) {
+        if let Some(cell) = gone.filter(|cell| cell.reason.is_some()) {
             turn.say(not_saved(cell.column, resolved));
         }
     }

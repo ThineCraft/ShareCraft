@@ -33,6 +33,14 @@ pub(crate) fn refusal(status: u16, error: &str, body: &Value, resolved: &Resolve
     let text = match (status, error) {
         (0, _) => "The server could not be reached. Try again.",
         (401, _) => "You were signed out. Sign in and try again.",
+        (_, "archived") => {
+            "This site is archived, so nothing in it can be changed. An administrator can \
+             reactivate it."
+        }
+        (_, "https_required") => {
+            "This address must be opened with https://. Ask your administrator to check the proxy \
+             settings."
+        }
         (403, _) => "You don’t have permission to do that.",
         (404, _) => "That could not be found. Reload the page and try again.",
         (_, "type_broken") => {
@@ -51,6 +59,21 @@ pub(crate) fn refusal(status: u16, error: &str, body: &Value, resolved: &Resolve
             }
             None => "This view’s filters or sort can’t be used. Change them and try again.",
         },
+        (_, "quota_exceeded") => {
+            "This site has no room left under its storage quota. Delete or purge what is not \
+             needed, or ask an administrator for more."
+        }
+        (_, "unavailable" | "busy") => {
+            "The server is busy or its database is unavailable. Try again in a moment."
+        }
+        (_, "bad_request" | "not_json") => {
+            "The server could not read that request. Reload the page and try again."
+        }
+        (_, "invalid_time_zone") => {
+            "That is not a known time zone. Use one like UTC or Europe/London."
+        }
+        (_, "invalid_request") => "That change is not allowed.",
+        (_, "too_large") => "That is too large to save.",
         _ => "The server could not do that. Try again.",
     };
     text.to_owned()

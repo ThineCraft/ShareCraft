@@ -75,6 +75,7 @@ impl RowSession {
             (200..=299, _, Some(item)) => {
                 self.rebase(&save, &item.version);
                 self.learn_whole(item, number, turn);
+                self.item_saved(save.row, view, turn);
                 turn.say(if save.card {
                     "The card was moved."
                 } else {

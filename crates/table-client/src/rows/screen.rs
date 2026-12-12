@@ -6,7 +6,7 @@ use table_core::{
 };
 use uuid::Uuid;
 
-use super::{Detail, RowSession, cell::editable, count, has_details, pages};
+use super::{Detail, RowSession, cell::editable, count, has_details, pages, visible_field};
 use crate::protocol::{
     CellEdit, Chip, ChipList, Config, Details, HeadCell, HeadSort, LoadState, Row, RowCommand,
     RowsScreen,
@@ -17,13 +17,9 @@ pub(super) fn columns<'a>(
     view: &'a ViewRecord,
     resolved: &'a ResolvedType,
 ) -> impl Iterator<Item = (&'a ViewColumn, &'a ResolvedField)> {
-    view.columns.iter().filter_map(|shown| {
-        let fields = &resolved.root.fields;
-        let field = fields
-            .iter()
-            .find(|field| field.column.id == shown.column && !field.uses.hidden)?;
-        Some((shown, field))
-    })
+    view.columns
+        .iter()
+        .filter_map(|shown| Some((shown, visible_field(resolved, shown.column)?)))
 }
 
 impl RowSession {

@@ -1,8 +1,9 @@
 //! The rows of the open view: reading them, their details, and deleting one.
 //!
 //! One query counts at a time: asking again makes any older one late. Lanes need every row, so
-//! their query goes on window after window until all are here. The rows on screen change only when
-//! the whole answer is in, and stay when there is none.
+//! their query goes on window after window until all are here, and starts over when the items
+//! changed meanwhile. The rows on screen change only when the whole answer is in. When there is
+//! none they stay, unless they were read with other settings than the view has now.
 //!
 //! Answers about one row (a save, a conflict, its details) and those of a query can cross on the
 //! way. [`RowSession::learn`] decides which is newer, so a row never goes back to values that are
@@ -11,11 +12,14 @@
 //! Editing a cell is in `cell`, lanes and moving their cards in `lanes`, the saves both lead to in
 //! `saves`, and what the page draws in `screen`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use table_core::{BoundValue, ResolvedGroup, Stamp, ViewMode, ViewRecord, parse_bound};
+use table_core::{
+    BoundValue, Filter, ResolvedField, ResolvedGroup, ResolvedType, SortKey, Stamp, ViewMode,
+    ViewRecord, parse_bound,
+};
 use uuid::Uuid;
 
 use crate::answers::{error_code, refusal, succeeded, take};
@@ -32,6 +36,9 @@ mod screen;
 
 /// The rows of one query for lanes: the most the server answers with.
 const LANES_WINDOW: i64 = 200;
+
+/// How many times in a row the lanes are read again because others changed the items meanwhile.
+const LANES_AGAIN: u8 = 3;
 
 const ITEM_GONE: &str = "That item could not be found. It may have been deleted.";
 
@@ -93,9 +100,42 @@ struct Known {
     after: u32,
 }
 
+/// What decides which rows a query gives, and how they are paged.
+#[derive(Debug, PartialEq, Eq)]
+struct Settings {
+    /// The view. A person's automatic copy counts as the view it was made of, since it takes its
+    /// place.
+    view: Uuid,
+    filters: Vec<Filter>,
+    sort: Vec<SortKey>,
+    pinned: Vec<Uuid>,
+    mode: ViewMode,
+    page_size: u16,
+}
+
+impl Settings {
+    fn of(view: &ViewRecord) -> Self {
+        Self {
+            // All items has the nil identifier, and no copy of it has a parent.
+            view: if view.auto {
+                view.parent.unwrap_or_default()
+            } else {
+                view.id
+            },
+            filters: view.filters.clone(),
+            sort: view.sort.clone(),
+            pinned: view.pinned.clone(),
+            mode: view.mode,
+            page_size: view.page_size,
+        }
+    }
+}
+
 /// Rows as a query gave them.
 #[derive(Debug, Default)]
 struct Listed {
+    /// What they were asked for with, or `None` when there was no answer yet.
+    settings: Option<Settings>,
     /// Where the page begins.
     offset: i64,
     /// The size of the page, or `None` for lanes, which have all rows.
@@ -112,6 +152,12 @@ struct Query {
     number: u32,
     /// What it and the windows before it gave so far.
     read: Listed,
+    /// Whether the number of rows changed between those windows.
+    changed: bool,
+    /// How many times the lanes were read again for a change by others.
+    again: u8,
+    /// The rows that earlier queries with the same filters gave.
+    seen: BTreeSet<Uuid>,
 }
 
 /// A row whose repeating groups are shown.
@@ -151,6 +197,8 @@ pub(crate) struct RowSession {
     /// The changes of single values that are out or waiting, oldest first.
     saves: Vec<Save>,
     last_save: u32,
+    /// The items saved here since the lanes were last read without a change meanwhile.
+    saved: BTreeSet<Uuid>,
     /// How many cards are shown of each lane for which that was raised.
     more: Vec<(Option<String>, usize)>,
     /// The item the person was asked about deleting.
@@ -170,6 +218,7 @@ impl RowSession {
             cell: None,
             saves: Vec::new(),
             last_save: 0,
+            saved: BTreeSet::new(),
             more: Vec::new(),
             asked: None,
             deletions: Vec::new(),
@@ -233,7 +282,13 @@ impl RowSession {
                     });
                 }
             }
-            Event::Refresh {} => self.read(view, turn),
+            Event::Refresh {} => {
+                // Details that failed to load are asked for again too.
+                for detail in self.details.iter_mut().filter(|one| one.failed.is_some()) {
+                    detail.version = None;
+                }
+                self.read(view, turn);
+            }
             _ => {}
         }
     }
@@ -295,17 +350,37 @@ impl RowSession {
     fn read(&mut self, view: &ViewRecord, turn: &mut Turn<'_>) {
         let size = (view.mode != ViewMode::Kanban).then_some(i64::from(view.page_size));
         let before = i64::from(self.page.saturating_sub(1));
-        let read = Listed {
-            offset: size.map_or(0, |size| before.saturating_mul(size)),
-            size,
-            ..Listed::default()
+        let same_filters = |read: &Listed| {
+            let settings = read.settings.as_ref();
+            settings.is_some_and(|settings| settings.filters == view.filters)
+        };
+        let mut seen = BTreeSet::new();
+        if let Some(stopped) = self.query.take().filter(|query| same_filters(&query.read)) {
+            seen = stopped.seen;
+            seen.extend(stopped.read.items);
+        }
+        if same_filters(&self.listed) {
+            seen.extend(&self.listed.items);
+        }
+        let query = Query {
+            number: 0,
+            read: Listed {
+                settings: Some(Settings::of(view)),
+                offset: size.map_or(0, |size| before.saturating_mul(size)),
+                size,
+                ..Listed::default()
+            },
+            changed: false,
+            again: 0,
+            seen,
         };
         self.failed = None;
-        self.ask(read, view, turn);
+        self.ask(query, view, turn);
     }
 
-    /// Asks for the rows that follow those in `read`.
-    fn ask(&mut self, read: Listed, view: &ViewRecord, turn: &mut Turn<'_>) {
+    /// Sends `query` for the rows that follow those it has read.
+    fn ask(&mut self, mut query: Query, view: &ViewRecord, turn: &mut Turn<'_>) {
+        let read = &query.read;
         let body = QueryBody {
             filters: view.filters.clone(),
             sort: view.sort.clone(),
@@ -313,10 +388,19 @@ impl RowSession {
             offset: read.offset.saturating_add(count(&read.items)),
             limit: read.size.unwrap_or(LANES_WINDOW),
         };
-        let number = turn
+        query.number = turn
             .out
             .send(Session::Rows, Request::RunQuery { body }, false);
-        self.query = Some(Query { number, read });
+        self.query = Some(query);
+    }
+
+    /// Notes that `row` was saved here. That can move it to a window of the lanes that was read
+    /// before, so they are read again if they are being read, or were without finding it.
+    fn item_saved(&mut self, row: Uuid, view: &ViewRecord, turn: &mut Turn<'_>) {
+        self.saved.insert(row);
+        if view.mode == ViewMode::Kanban && (self.query.is_some() || !self.is_listed(row)) {
+            self.read(view, turn);
+        }
     }
 
     fn answered(
@@ -344,13 +428,13 @@ impl RowSession {
 
     fn query_answered(
         &mut self,
-        query: Query,
+        mut query: Query,
         status: u16,
         mut body: Value,
         view: &ViewRecord,
         turn: &mut Turn<'_>,
     ) {
-        let Query { number, mut read } = query;
+        let read = &mut query.read;
         let (true, Some(items), Some(pinned), Some(total)) = (
             succeeded(status),
             take::<Vec<Item>>(&mut body, "items"),
@@ -359,20 +443,46 @@ impl RowSession {
         ) else {
             let resolved = &turn.config.resolved;
             self.failed = Some(refusal(status, &error_code(&body), &body, resolved));
+            // Rows of another filter or view would look like those of this one.
+            if self.listed.settings != read.settings {
+                self.listed = Listed::default();
+                self.known.clear();
+            }
             return;
         };
         let nothing = items.is_empty();
+        query.changed |= !read.items.is_empty() && read.total != total;
         read.total = total;
         read.items.extend(items.iter().map(|item| item.id));
         read.pinned = pinned.iter().map(|item| item.id).collect();
         for item in items.into_iter().chain(pinned) {
-            self.learn(item, number, turn);
+            self.learn(item, query.number, turn);
         }
         match read.size {
             None if !nothing && count(&read.items) < total => {
-                self.ask(read, view, turn);
+                self.ask(query, view, turn);
                 return;
             }
+            // An item that moved between the windows comes twice, or makes another one do so.
+            // Then one can be missing too.
+            None if query.changed || repeats(&read.items) => {
+                if query.again < LANES_AGAIN {
+                    query.again = query.again.saturating_add(1);
+                    query.changed = false;
+                    query.seen.extend(read.items.drain(..));
+                    self.ask(query, view, turn);
+                    return;
+                }
+                // The person must not lose an item they just changed, so one that this view gave
+                // before stays. Without a sort it would come first.
+                let saving = self.saves.iter().map(|save| save.row);
+                for row in self.saved.iter().copied().chain(saving) {
+                    if query.seen.contains(&row) && !read.has(row) {
+                        read.items.insert(0, row);
+                    }
+                }
+            }
+            None => self.saved.clear(),
             // The page is past the end, because rows were deleted or no longer match.
             Some(size) if nothing && self.page > 1 => {
                 let last = u32::try_from(pages(total, size)).unwrap_or(u32::MAX);
@@ -384,8 +494,8 @@ impl RowSession {
             }
             _ => {}
         }
-        // Only what is on screen stays known. A row that moved down while the windows were read
-        // came twice, and is kept once.
+        // Only what is on screen stays known. A row that came twice is kept once.
+        let mut read = query.read;
         let mut before = std::mem::take(&mut self.known);
         let known = &mut self.known;
         let mut keep = |row: &Uuid| match before.remove(row) {
@@ -492,6 +602,7 @@ impl RowSession {
         }
         self.listed.pinned.retain(|pinned| *pinned != row);
         self.saves.retain(|save| save.row != row);
+        self.saved.remove(&row);
         self.deletions.retain(|deletion| deletion.row != row);
     }
 }
@@ -504,6 +615,17 @@ impl Listed {
 
 fn count(rows: &[Uuid]) -> i64 {
     i64::try_from(rows.len()).unwrap_or(i64::MAX)
+}
+
+/// Whether a row comes more than once.
+fn repeats(rows: &[Uuid]) -> bool {
+    rows.iter().collect::<BTreeSet<_>>().len() < rows.len()
+}
+
+/// The field of the item itself with this column, unless it is hidden.
+fn visible_field(resolved: &ResolvedType, column: Uuid) -> Option<&ResolvedField> {
+    let mut fields = resolved.root.fields.iter();
+    fields.find(|field| field.column.id == column && !field.uses.hidden)
 }
 
 /// How many pages of `size` hold `total` rows. No rows are one empty page.

@@ -4,7 +4,7 @@ use serde_json::Value;
 use table_core::{Choice, ColumnKind, ResolvedField, ResolvedType, ViewMode, ViewRecord};
 use uuid::Uuid;
 
-use super::{RowSession, Save};
+use super::{RowSession, Save, visible_field};
 use crate::protocol::{Config, Lane, Lanes};
 
 /// How many cards of a lane are shown at first, and added each time.
@@ -24,10 +24,7 @@ impl<'a> LaneField<'a> {
             .kanban
             .as_ref()
             .filter(|_| view.mode == ViewMode::Kanban)?;
-        let fields = &resolved.root.fields;
-        let field = fields
-            .iter()
-            .find(|field| field.column.id == kanban.column && !field.uses.hidden)?;
+        let field = visible_field(resolved, kanban.column)?;
         let ColumnKind::Choice {
             multiple: false,
             choices: offered,

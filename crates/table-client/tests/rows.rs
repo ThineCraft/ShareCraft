@@ -345,6 +345,50 @@ impl Page {
         self.event(json!({ "event": "refresh" }));
     }
 
+    /// Answers a query as a server does that now holds `all`, in this order.
+    fn serve_to(&mut self, query: &Sent, all: &[Value]) {
+        let (offset, limit) = query.window();
+        let window = all
+            .iter()
+            .skip(offset.try_into().unwrap())
+            .take(limit.try_into().unwrap());
+        let body = rows_body(
+            window.cloned().collect(),
+            all.len().try_into().unwrap(),
+            vec![],
+        );
+        self.answer(query, 200, body);
+    }
+
+    /// Answers the query that is out, and those that follow it, from `all`.
+    fn serve(&mut self, all: &[Value]) {
+        while !self.sent.is_empty() {
+            let query = self.only("run_query");
+            self.serve_to(&query, all);
+        }
+    }
+
+    /// Reads lanes again with 425 items, where the server goes over from `before` to `after` once
+    /// the first of the three windows is answered.
+    fn serve_changing(&mut self, before: &[Value], after: &[Value]) {
+        let first = self.only("run_query");
+        assert_eq!(first.window(), (0, 200));
+        self.serve_to(&first, before);
+        for _ in 0..2 {
+            let next = self.only("run_query");
+            self.serve_to(&next, after);
+        }
+    }
+
+    /// The number of cards in each lane, those not shown included.
+    fn totals(&self) -> Vec<u64> {
+        let lanes = self.screen["lanes"]["lanes"].as_array().unwrap();
+        lanes
+            .iter()
+            .map(|lane| lane["total"].as_u64().unwrap())
+            .collect()
+    }
+
     /// The titles of a part of the screen, `rows` or `pinned`.
     fn titles(&self, part: &str) -> Vec<&str> {
         self.screen[part]
@@ -620,6 +664,48 @@ fn a_failed_query_keeps_the_rows_until_refresh() {
             "This list’s structure is being updated. Try again in a moment.",
         ),
         (
+            403,
+            json!({ "error": "forbidden" }),
+            "You don’t have permission to do that.",
+        ),
+        (
+            403,
+            json!({ "error": "archived" }),
+            "This site is archived, so nothing in it can be changed. An administrator can \
+             reactivate it.",
+        ),
+        (
+            507,
+            json!({ "error": "quota_exceeded" }),
+            "This site has no room left under its storage quota. Delete or purge what is not \
+             needed, or ask an administrator for more.",
+        ),
+        (
+            503,
+            json!({ "error": "unavailable" }),
+            "The server is busy or its database is unavailable. Try again in a moment.",
+        ),
+        (
+            422,
+            json!({ "error": "invalid_time_zone" }),
+            "That is not a known time zone. Use one like UTC or Europe/London.",
+        ),
+        (
+            400,
+            json!({ "error": "bad_request" }),
+            "The server could not read that request. Reload the page and try again.",
+        ),
+        (
+            422,
+            json!({ "error": "invalid_request" }),
+            "That change is not allowed.",
+        ),
+        (
+            413,
+            json!({ "error": "too_large" }),
+            "That is too large to save.",
+        ),
+        (
             200,
             json!({ "items": "nonsense" }),
             "The server could not do that. Try again.",
@@ -640,6 +726,106 @@ fn a_failed_query_keeps_the_rows_until_refresh() {
     page.answer(&query, 200, rows_body(items(4..5), 1, vec![]));
     assert_eq!(page.screen["state"], "ready");
     assert_eq!(page.titles("rows"), ["Item 4"]);
+}
+
+#[test]
+fn a_refused_change_shows_no_old_rows() {
+    let filter = json!({
+        "event": "set_filter", "column": id(TITLE), "condition": { "op": "contains", "text": "a" }
+    });
+    let on_page_two = || {
+        let mut page = Page::showing(json!({}), rows_body(items(1..51), 60, vec![item(9)]));
+        page.go_to(2);
+        let query = page.only("run_query");
+        page.answer(&query, 200, rows_body(items(51..61), 60, vec![item(9)]));
+        page
+    };
+    for (event, status, error) in [
+        (filter.clone(), 422, "invalid_view"),
+        (
+            json!({ "event": "open_view", "id": id(OTHER) }),
+            503,
+            "unavailable",
+        ),
+        (
+            json!({ "event": "cycle_sort", "column": id(TITLE) }),
+            503,
+            "unavailable",
+        ),
+        (
+            json!({ "event": "toggle_pin", "row": item_id(51) }),
+            503,
+            "unavailable",
+        ),
+        (
+            json!({ "event": "set_page_size", "size": 25 }),
+            503,
+            "unavailable",
+        ),
+        (
+            json!({ "event": "set_mode", "mode": "chips" }),
+            503,
+            "unavailable",
+        ),
+    ] {
+        let mut page = on_page_two();
+        page.event(event.clone());
+        let query = page.only("run_query");
+        page.answer(&query, status, json!({ "error": error }));
+        assert_eq!(page.screen["state"], "failed", "{event}");
+        assert!(page.screen["message"].is_string());
+        for (name, expected) in [
+            ("rows", json!([])),
+            ("pinned", json!([])),
+            ("total", json!(0)),
+            ("page", json!(1)),
+            ("pages", json!(1)),
+            ("first", json!(0)),
+            ("last", json!(0)),
+        ] {
+            assert_eq!(page.screen[name], expected, "{event} {name}");
+        }
+        page.refresh();
+        let query = page.only("run_query");
+        page.answer(&query, 200, rows_body(items(1..3), 2, vec![]));
+        assert_eq!(page.titles("rows"), ["Item 1", "Item 2"]);
+    }
+
+    // A page that can't be read leaves the one on screen, with its number.
+    let mut page = on_page_two();
+    page.go_to(1);
+    let query = page.only("run_query");
+    page.answer(&query, 503, Value::Null);
+    assert_eq!(page.screen["state"], "failed");
+    assert_eq!(page.screen["page"], 2);
+    assert_eq!(page.screen["rows"][0]["number"], 51);
+    assert_eq!(page.titles("pinned"), ["Item 9"]);
+
+    // So do settings that are back to what the rows were read with.
+    let mut page = Page::table();
+    page.event(filter);
+    page.event(json!({ "event": "clear_all" }));
+    let query = page.sent.pop().unwrap();
+    page.answer(&query, 503, Value::Null);
+    assert_eq!(page.titles("rows").len(), 3);
+
+    // So does the copy that a first change makes of All items: it is still the same view.
+    let mut page = Page::table();
+    page.event(json!({ "event": "open_view", "id": null }));
+    let query = page.only("run_query");
+    page.answer(&query, 200, rows_body(items(1..4), 3, vec![]));
+    page.event(json!({ "event": "set_width", "column": id(TITLE), "px": 200 }));
+    page.refresh();
+    let query = page.only("run_query");
+    page.answer(&query, 503, Value::Null);
+    assert_eq!(page.titles("rows").len(), 3);
+
+    // Lanes are no different.
+    let mut page = Page::lanes();
+    page.filter("a");
+    let query = page.only("run_query");
+    page.answer(&query, 503, Value::Null);
+    assert_eq!(page.totals(), [0, 0, 0, 0]);
 }
 
 #[test]
@@ -805,6 +991,15 @@ fn details_load_when_opened_and_follow_the_row() {
         page.screen["details"][0]["message"],
         "The server could not do that. Try again."
     );
+
+    // Refresh asks for them again, although the row is the same.
+    page.refresh();
+    let sent = std::mem::take(&mut page.sent);
+    let names: Vec<&Value> = sent.iter().map(|sent| &sent.request["request"]).collect();
+    assert_eq!(names, ["run_query", "get_row"]);
+    assert_eq!(page.screen["details"][0]["state"], "loading");
+    page.answer(&sent[1], 503, Value::Null);
+    page.nothing_sent();
 
     // Closed and opened again, it asks again. An answer after closing is ignored.
     page.event(toggle.clone());
@@ -1219,14 +1414,14 @@ fn changing_the_page_during_a_save_loses_nothing() {
     assert_eq!(page.screen["cell"], Value::Null);
     assert_eq!(page.said(), ["Amount was not saved."]);
 
-    // And when someone else deletes the row while its cell is open.
+    // A cell that was only opened loses nothing when someone else deletes its row.
     let mut page = Page::table();
     page.start(1, AMOUNT);
     page.refresh();
     let query = page.only("run_query");
     page.answer(&query, 200, rows_body(items(2..4), 2, vec![]));
     assert_eq!(page.screen["cell"], Value::Null);
-    assert_eq!(page.said(), ["Amount was not saved."]);
+    assert!(page.said().is_empty());
     page.finish(json!("5"), "leave");
     page.nothing_sent();
 }
@@ -1351,6 +1546,18 @@ fn a_delete_waits_for_the_save_of_its_row() {
     page.answer(&patch, 200, item_body(mine, None));
     assert_eq!(page.only("delete_row").request["version"], "b1");
     assert_eq!(page.screen["cell"], Value::Null);
+
+    // Nor is a cell saved that was open before the delete.
+    let mut page = Page::table();
+    page.start(1, AMOUNT);
+    page.event(json!({ "event": "delete_row", "row": item_id(1) }));
+    page.event(json!({ "event": "confirmed", "question": "delete_row" }));
+    let delete = page.only("delete_row");
+    page.finish(json!("5"), "leave");
+    page.nothing_sent();
+    page.answer(&delete, 204, Value::Null);
+    page.only("run_query");
+    assert_eq!(page.screen["cell"], Value::Null);
 }
 
 #[test]
@@ -1429,22 +1636,21 @@ fn kanban_reads_every_page() {
     );
     let first = page.only("run_query");
     assert_eq!(first.window(), (0, 200));
-    page.answer(&first, 200, rows_body(items(1..201), 425, vec![item(900)]));
+    page.answer(&first, 200, rows_body(items(1..201), 424, vec![item(900)]));
     let second = page.only("run_query");
     assert_eq!(second.window(), (200, 200));
     assert_eq!(page.screen["state"], "loading");
-    // One row moved down while the pages were read, so it comes twice and shows once.
     page.answer(
         &second,
         200,
-        rows_body(items(200..400), 425, vec![item(900)]),
+        rows_body(items(201..401), 424, vec![item(900)]),
     );
     let third = page.only("run_query");
     assert_eq!(third.window(), (400, 200));
     page.answer(
         &third,
         200,
-        rows_body(items(400..425), 425, vec![item(900)]),
+        rows_body(items(401..425), 424, vec![item(900)]),
     );
     page.nothing_sent();
     assert_eq!(page.screen["state"], "ready");
@@ -1711,9 +1917,17 @@ fn a_card_dropped_while_the_lanes_load_stays_put() {
     let patch = page.only("patch_row");
     page.answer(&patch, 200, item_body(moved(), None));
     assert_eq!(page.lane_of(1), "Done");
+    let again = page.only("run_query");
+    assert_eq!(again.window(), (0, 200));
     page.answer(&second, 200, rows_body(items(201..202), 201, vec![]));
+    page.nothing_sent();
     assert_eq!(page.lane_of(1), "Done");
-    assert_eq!(page.screen["lanes"]["lanes"][0]["total"], 200);
+    let mut all = vec![moved()];
+    all.extend(items(2..202));
+    page.serve_to(&again, &all);
+    page.serve(&all);
+    assert_eq!(page.lane_of(1), "Done");
+    assert_eq!(page.totals(), [200, 0, 1, 0]);
 
     // The same when the rows are here before the answer to the drop.
     let mut page = Page::lanes();
@@ -1725,4 +1939,183 @@ fn a_card_dropped_while_the_lanes_load_stays_put() {
     assert_eq!(page.lane_of(1), "Done");
     page.answer(&patch, 200, item_body(moved(), None));
     assert_eq!(page.lane_of(1), "Done");
+}
+
+/// `all` with item `number` in the lane `lane` and at place `at`, as `by` saved it.
+fn moved_to(all: &[Value], number: u128, lane: &str, at: usize, by: &str) -> Vec<Value> {
+    let mut all = all.to_vec();
+    let from = all
+        .iter()
+        .position(|row| row["id"] == json!(item_id(number)))
+        .unwrap();
+    let row = all.remove(from);
+    let row = saved(row, STATUS, json!(lane), &format!("{by}{number}"), 2, by);
+    all.insert(at, row);
+    all
+}
+
+/// Lanes with these items on screen, being read again.
+fn refreshing(all: &[Value]) -> Page {
+    let mut page = Page::loading(json!({}), kanban(STATUS, &[]));
+    page.serve(all);
+    page.refresh();
+    page
+}
+
+#[test]
+fn a_card_moved_while_the_lanes_load_is_not_lost() {
+    let all = items(1..426);
+    // Any save puts its item first, so the windows still to come no longer have it.
+    let after = moved_to(&all, 300, "Done", 0, "Me");
+    let answer = || item_body(after[0].clone(), None);
+    let drop_at_300 = || {
+        let mut page = refreshing(&all);
+        let first = page.only("run_query");
+        page.serve_to(&first, &all);
+        let second = page.only("run_query");
+        page.drop_card(300, json!("Done"));
+        let patch = page.only("patch_row");
+        page.serve_to(&second, &after);
+        (page, patch)
+    };
+
+    // The move is answered before the last window: the lanes are read from the start.
+    let (mut page, patch) = drop_at_300();
+    let third = page.only("run_query");
+    page.answer(&patch, 200, answer());
+    let again = page.only("run_query");
+    assert_eq!(again.window(), (0, 200));
+    page.serve_to(&third, &after);
+    assert_eq!(page.lane_of(300), "Done");
+    page.serve_to(&again, &after);
+    page.serve(&after);
+    assert_eq!(page.screen["state"], "ready");
+    assert_eq!(page.lane_of(300), "Done");
+    assert_eq!(page.totals(), [424, 0, 1, 0]);
+
+    // It is answered after it: the windows showed that something moved, so they were read again.
+    let (mut page, patch) = drop_at_300();
+    page.serve(&after);
+    assert_eq!(page.screen["state"], "ready");
+    page.answer(&patch, 200, answer());
+    page.nothing_sent();
+    assert_eq!(page.lane_of(300), "Done");
+    assert_eq!(page.totals(), [424, 0, 1, 0]);
+
+    // Had they missed the card without a sign of it, they are read again for the answer.
+    let (mut page, patch) = drop_at_300();
+    page.serve(&after[1..]);
+    assert_eq!(page.totals(), [424, 0, 0, 0]);
+    page.answer(&patch, 200, answer());
+    assert_eq!(page.screen["state"], "loading");
+    page.serve(&after);
+    assert_eq!(page.lane_of(300), "Done");
+    assert_eq!(page.totals(), [424, 0, 1, 0]);
+}
+
+#[test]
+fn a_delete_while_the_lanes_load_starts_them_again() {
+    let all = items(1..426);
+    let mut page = refreshing(&all);
+    let first = page.only("run_query");
+    page.serve_to(&first, &all);
+    let second = page.only("run_query");
+    page.event(json!({ "event": "delete_row", "row": item_id(5) }));
+    page.event(json!({ "event": "confirmed", "question": "delete_row" }));
+    let delete = page.only("delete_row");
+    page.answer(&delete, 204, Value::Null);
+    let again = page.only("run_query");
+    assert_eq!(again.window(), (0, 200));
+    let mut after = all;
+    after.remove(4);
+    page.serve_to(&second, &after);
+    page.serve_to(&again, &after);
+    page.serve(&after);
+    assert_eq!(page.screen["state"], "ready");
+    assert_eq!(page.totals(), [424, 0, 0, 0]);
+}
+
+#[test]
+fn lanes_are_read_again_when_someone_else_changed_them() {
+    let all = items(1..426);
+    let edited = moved_to(&all, 300, "Done", 0, "Bob");
+    let mut deleted = all.clone();
+    deleted.remove(4);
+    for (after, totals) in [(edited, [424, 0, 1, 0]), (deleted, [424, 0, 0, 0])] {
+        let mut page = refreshing(&all);
+        page.serve_changing(&all, &after);
+        // The cards of before stay until a whole reading is in.
+        assert_eq!(page.screen["state"], "loading");
+        assert_eq!(page.totals(), [425, 0, 0, 0]);
+        assert_eq!(page.sent[0].window(), (0, 200));
+        page.serve(&after);
+        assert_eq!(page.screen["state"], "ready");
+        assert_eq!(page.totals(), totals);
+    }
+}
+
+#[test]
+fn lanes_are_read_again_three_times_at_most() {
+    let mut all = items(1..426);
+    let mut page = refreshing(&all);
+    for _ in 0..4 {
+        assert_eq!(page.screen["state"], "loading");
+        // Someone saves the last item while this goes on.
+        let mut after = all.clone();
+        let last = after.pop().unwrap();
+        after.insert(0, last);
+        page.serve_changing(&all, &after);
+        all = after;
+    }
+    // Now what was read is shown: one item came twice and shows once, and one was missed.
+    page.nothing_sent();
+    assert_eq!(page.screen["state"], "ready");
+    assert_eq!(page.totals(), [424, 0, 0, 0]);
+    // Refresh starts over.
+    page.refresh();
+    page.serve(&all);
+    assert_eq!(page.totals(), [425, 0, 0, 0]);
+}
+
+#[test]
+fn a_card_just_moved_outlasts_the_limit() {
+    let all = items(1..426);
+    let mut page = refreshing(&all);
+    page.serve(&all);
+    page.drop_card(300, json!("Done"));
+    let patch = page.only("patch_row");
+    // The view is sorted, say, so the card keeps its place.
+    let stored = moved_to(&all, 300, "Done", 299, "Me");
+    page.answer(&patch, 200, item_body(stored[299].clone(), None));
+    page.nothing_sent();
+    page.refresh();
+    let front = moved_to(&stored, 300, "Done", 0, "Me");
+    for _ in 0..4 {
+        page.serve_changing(&stored, &front);
+    }
+    page.nothing_sent();
+    assert_eq!(page.screen["state"], "ready");
+    assert_eq!(page.lane_of(300), "Done");
+    assert_eq!(page.totals(), [424, 0, 1, 0]);
+    // A whole reading without it is believed.
+    page.refresh();
+    page.serve(&all[..299]);
+    assert_eq!(page.totals(), [299, 0, 0, 0]);
+
+    // A view opened meanwhile keeps it too, once it was seen there.
+    let mut page = refreshing(&all);
+    page.serve(&all);
+    page.drop_card(300, json!("Done"));
+    let patch = page.only("patch_row");
+    page.answer(&patch, 200, item_body(stored[299].clone(), None));
+    page.filter("Item");
+    let mut early = stored.clone();
+    let card = early.remove(299);
+    early.insert(0, card);
+    page.serve_changing(&early, &stored[1..]);
+    for _ in 0..3 {
+        page.serve_changing(&stored, &front);
+    }
+    page.nothing_sent();
+    assert_eq!(page.lane_of(300), "Done");
 }
