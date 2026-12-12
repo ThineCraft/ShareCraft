@@ -129,7 +129,8 @@ export function createCellEditor({ send, setTimer = globalThis.setTimeout }) {
       if (pressed) left = true;
       else send(finish('leave'));
     });
-    td.dataset.editing = '';
+    // column-widths.js measures the cell by this text while the editor is in its place.
+    td.dataset.editing = td.textContent;
     td.replaceChildren(box);
     element.focus();
     element.select?.();

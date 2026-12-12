@@ -180,6 +180,18 @@ class Element extends Node {
     return this.querySelectorAll(selector)[0] ?? null;
   }
 
+  /** A copy with all its children, without listeners, as the browser makes it. */
+  cloneNode() {
+    const copy = new Element(this.tagName);
+    for (const [name, value] of this.attributes) copy.setAttribute(name, value);
+    copy.append(...this.childNodes.map((node) => (node instanceof Text ? node.textContent : node.cloneNode())));
+    return copy;
+  }
+
+  getBoundingClientRect() {
+    return { width: 0 };
+  }
+
   addEventListener(type, listener) {
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
   }

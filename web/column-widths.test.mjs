@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createCellEditor } from './cell-editor.js';
 import { h } from './common.js';
-import { WIDTH_LIMITS, createColumnWidths, widthAfterKey, widthDrag } from './column-widths.js';
+import { WIDTH_LIMITS, contentWidths, createColumnWidths, widthAfterKey, widthDrag } from './column-widths.js';
 import { standInPage } from './page-stand-in.test.mjs';
 
 test('the arrow keys move a column width by 10 px within its limits', () => {
@@ -62,6 +63,26 @@ test('each column is drawn at its stored width, or at that of its content up to 
   assert.equal(name.getAttribute('aria-valuenow'), '200');
   assert.equal(city.getAttribute('aria-valuenow'), '320');
   assert.equal(name.getAttribute('aria-label'), 'Resize name');
+});
+
+test('an open cell is measured with its stored text, without its editor and reason', () => {
+  const { body } = standInPage();
+  const td = h('td', {}, 'Stored');
+  const table = h('table', {}, h('thead', {}, h('tr', {}, h('th', { 'data-key': 'name' }, 'Name'))), h('tbody', {}, h('tr', {}, td)));
+  body.append(table);
+  createCellEditor({ send: () => {} }).show(
+    { row: 'a', column: 'name', value: 'Stored', reason: 'A long sentence.', saving: false },
+    () => ({ td, column: { id: 'name', name: 'Name', kind: { kind: 'text' } } }),
+  );
+  let copy = null;
+  body.append = (box) => {
+    copy = box.cloneNode();
+    body.insertBefore(box, null);
+  };
+  contentWidths(table);
+  assert.equal(copy.querySelector('td').textContent, 'Stored');
+  assert.equal(copy.querySelector('.cell-editor'), null);
+  assert.equal(td.querySelector('input').value, 'Stored', 'the cell itself stays open');
 });
 
 test('the content is measured again only when it changed or a column is new', () => {
