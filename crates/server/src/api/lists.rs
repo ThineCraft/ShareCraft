@@ -19,6 +19,7 @@ use crate::AppState;
 use crate::auth::Signed;
 use crate::lists::schema::SchemaSnapshot;
 use crate::lists::values::ItemInput;
+use crate::lists::views::SharedViewCheck;
 use crate::tree;
 
 /// The body of `POST /api/sites/{id}/lists`.
@@ -88,11 +89,13 @@ pub(crate) struct RestoreItem {
     version: String,
 }
 
-/// Optimistic body for a shared-view save.
+/// Optimistic body for a shared-view save. With `base`, the fingerprint of the shared view the
+/// caller last saw, only that view is compared and `views_version` is ignored.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SharedViewInput {
     view: ViewRecord,
+    base: Option<String>,
     views_version: u32,
 }
 
@@ -208,17 +211,14 @@ pub(crate) async fn save_shared_view(
     Path((id, view)): Path<(Uuid, Uuid)>,
     JsonBody(input): JsonBody<SharedViewInput>,
 ) -> Result<Json<crate::lists::views::SharedViewAnswer>, ApiError> {
-    crate::lists::views::save_shared_view(
-        &state,
-        &signed.session.user,
-        id,
-        view,
-        input.view,
-        input.views_version,
-    )
-    .await
-    .map(Json)
-    .map_err(ApiError::from)
+    let check = match input.base {
+        Some(base) => SharedViewCheck::Base(base),
+        None => SharedViewCheck::Version(input.views_version),
+    };
+    crate::lists::views::save_shared_view(&state, &signed.session.user, id, view, input.view, check)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
 }
 
 /// `DELETE /api/lists/{id}/views/shared/{view}`: removes one shared view.

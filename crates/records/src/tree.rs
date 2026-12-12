@@ -26,7 +26,8 @@ use crate::sites::{SiteSettings, ensure_site_row, purge_site_rows, upsert_site};
 use crate::sources::{ExternalEntry, SourceItem, record_source_items_with};
 use crate::{AccessError, Db, DbError, Editor, Perms};
 
-const MAX_NAME_CHARS: usize = 120;
+/// Longest name [`validate_node_name`] allows, in characters.
+pub(crate) const MAX_NAME_CHARS: usize = 120;
 /// The events of a purge, whose detail gets what the purge gave back.
 const PURGE_EVENTS: [&str; 2] = ["node.purged", "site.purged"];
 const REFUSED_CHARS: [char; 9] = ['"', '*', ':', '<', '>', '?', '/', '\\', '|'];

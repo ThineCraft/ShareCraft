@@ -5,9 +5,12 @@ use revisions::ViewRecord;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::tree::MAX_NAME_CHARS;
 use crate::{Db, DbError, validate_node_name};
 
 const MAX_PERSONAL_VIEWS: i64 = 50;
+/// How often a free name is looked for before giving up, when renames keep taking it.
+const MAX_NAME_ATTEMPTS: usize = 5;
 const UNIQUE_NAME_CONSTRAINT: &str = "list_personal_views_list_id_owner_name_key";
 
 /// Why a personal view could not be saved.
@@ -25,9 +28,17 @@ pub enum ViewWriteError {
     /// The name does not satisfy the content-tree naming rules.
     #[error("invalid personal view name")]
     InvalidName,
-    /// The owner already has fifty personal views for this list.
+    /// The owner already has fifty personal views for this list, not counting automatic copies.
     #[error("too many personal views")]
     TooMany,
+    /// The owner already has an automatic copy of this shared view, or of All items.
+    #[error("an automatic copy of this view already exists")]
+    CopyExists {
+        /// The stored copy.
+        view: Box<ViewRecord>,
+        /// Its current version.
+        version: i32,
+    },
     /// PostgreSQL failed.
     #[error(transparent)]
     Db(#[from] DbError),
@@ -43,6 +54,31 @@ fn write_error(error: sqlx::Error) -> ViewWriteError {
     } else {
         ViewWriteError::Db(error.into())
     }
+}
+
+fn with_clean_name(view: &ViewRecord) -> Result<ViewRecord, ViewWriteError> {
+    let name = validate_node_name(&view.name).map_err(|_| ViewWriteError::InvalidName)?;
+    Ok(ViewRecord {
+        name: name.to_owned(),
+        ..view.clone()
+    })
+}
+
+/// `name`, or the first of `name (mine)`, `name (mine 2)` … that `taken` does not hold. Names
+/// compare exactly, as the unique constraint compares them, and `name` is shortened by whole
+/// characters when the result would pass the name limit.
+fn free_copy_name(name: &str, taken: &[String]) -> String {
+    let is_free = |candidate: &String| !taken.contains(candidate);
+    let mine = |suffix: &str| {
+        let room = MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let stem: String = name.chars().take(room).collect();
+        format!("{}{suffix}", stem.trim_end())
+    };
+    std::iter::once(name.to_owned())
+        .chain(std::iter::once_with(|| mine(" (mine)")))
+        .chain((2_u64..).map(|number| mine(&format!(" (mine {number})"))))
+        .find(is_free)
+        .unwrap_or_else(|| name.to_owned())
 }
 
 impl Db {
@@ -69,54 +105,112 @@ impl Db {
             .collect()
     }
 
-    /// Creates or optimistically updates one personal view and returns its version.
+    /// Creates or optimistically updates one personal view; returns it as stored, with its
+    /// version.
+    ///
+    /// Creating a view with `auto` set makes the owner's one automatic copy of its `parent`, or
+    /// of All items without one, under a free name. An update keeps the stored `auto` and
+    /// `parent`, whatever `view` holds. `base` is stored only on automatic copies.
+    ///
+    /// # Errors
+    /// `CopyExists` when the owner already has that automatic copy; otherwise as each
+    /// [`ViewWriteError`] says.
     pub async fn save_personal_view(
         &self,
         list: Uuid,
         owner: UserId,
         view: &ViewRecord,
         version: Option<i32>,
-    ) -> Result<i32, ViewWriteError> {
-        let clean_name = validate_node_name(&view.name).map_err(|_| ViewWriteError::InvalidName)?;
-        let mut stored = view.clone();
-        stored.name = clean_name.to_owned();
-        let body = serde_json::to_value(&stored).map_err(DbError::new)?;
-
-        if let Some(version) = version {
-            let next: Option<i32> = sqlx::query_scalar(
-                "update list_personal_views \
-                 set name = $5, body = $6, version = version + 1, updated_at = now() \
-                 where id = $1 and list_id = $2 and owner = $3 and version = $4 \
-                 returning version",
-            )
-            .bind(view.id)
-            .bind(list)
-            .bind(owner.0)
-            .bind(version)
-            .bind(clean_name)
-            .bind(body)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(write_error)?;
-            if let Some(next) = next {
-                return Ok(next);
+    ) -> Result<(ViewRecord, i32), ViewWriteError> {
+        let stored = with_clean_name(view)?;
+        match version {
+            Some(version) => {
+                self.update_personal_view(list, owner, stored, version)
+                    .await
             }
-            let current: Option<i32> = sqlx::query_scalar(
-                "select version from list_personal_views \
-                 where id = $1 and list_id = $2 and owner = $3",
-            )
-            .bind(view.id)
-            .bind(list)
-            .bind(owner.0)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(DbError::from)?;
-            return current.map_or_else(
-                || Err(ViewWriteError::NotFound),
-                |current| Err(ViewWriteError::Changed(current)),
-            );
+            None => {
+                let free_name = stored.auto;
+                self.insert_personal_view(list, owner, stored, free_name)
+                    .await
+            }
         }
+    }
 
+    /// Creates an ordinary personal view from an automatic copy whose shared view no longer
+    /// exists, under a free name; returns it as stored, with its version.
+    ///
+    /// # Errors
+    /// As [`Db::save_personal_view`] for a view the owner makes on purpose, except that a taken
+    /// name is replaced.
+    pub async fn save_detached_copy(
+        &self,
+        list: Uuid,
+        owner: UserId,
+        view: &ViewRecord,
+    ) -> Result<(ViewRecord, i32), ViewWriteError> {
+        let mut stored = with_clean_name(view)?;
+        stored.auto = false;
+        stored.parent = None;
+        self.insert_personal_view(list, owner, stored, true).await
+    }
+
+    async fn update_personal_view(
+        &self,
+        list: Uuid,
+        owner: UserId,
+        mut stored: ViewRecord,
+        version: i32,
+    ) -> Result<(ViewRecord, i32), ViewWriteError> {
+        let mut transaction = self.pool().begin().await.map_err(DbError::from)?;
+        // The row stays locked, so a shared view deleted meanwhile frees this copy either before
+        // it is read here or after it is written.
+        let current: Option<(Value, i32)> = sqlx::query_as(
+            "select body, version from list_personal_views \
+             where id = $1 and list_id = $2 and owner = $3 for update",
+        )
+        .bind(stored.id)
+        .bind(list)
+        .bind(owner.0)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(DbError::from)?;
+        let (current, current_version) = current.ok_or(ViewWriteError::NotFound)?;
+        if current_version != version {
+            return Err(ViewWriteError::Changed(current_version));
+        }
+        let current: ViewRecord = serde_json::from_value(current).map_err(DbError::new)?;
+        stored.auto = current.auto;
+        stored.parent = current.parent;
+        if !stored.auto {
+            stored.base = None;
+        }
+        let next: i32 = sqlx::query_scalar(
+            "update list_personal_views \
+             set name = $2, body = $3, version = version + 1, updated_at = now() \
+             where id = $1 returning version",
+        )
+        .bind(stored.id)
+        .bind(&stored.name)
+        .bind(serde_json::to_value(&stored).map_err(DbError::new)?)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(write_error)?;
+        transaction.commit().await.map_err(DbError::from)?;
+        Ok((stored, next))
+    }
+
+    /// Inserts one personal view and returns it as stored. With `free_name` a name already taken
+    /// is replaced by a free one; without it, it is refused.
+    async fn insert_personal_view(
+        &self,
+        list: Uuid,
+        owner: UserId,
+        mut stored: ViewRecord,
+        free_name: bool,
+    ) -> Result<(ViewRecord, i32), ViewWriteError> {
+        if !stored.auto {
+            stored.base = None;
+        }
         let mut transaction = self.pool().begin().await.map_err(DbError::from)?;
         let list_exists: Option<Uuid> =
             sqlx::query_scalar("select id from lists where id = $1 for update")
@@ -127,31 +221,73 @@ impl Db {
         if list_exists.is_none() {
             return Err(ViewWriteError::Db(DbError::new("list does not exist")));
         }
-        let count: i64 = sqlx::query_scalar(
-            "select count(*) from list_personal_views where list_id = $1 and owner = $2",
-        )
-        .bind(list)
-        .bind(owner.0)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(DbError::from)?;
-        if count >= MAX_PERSONAL_VIEWS {
-            return Err(ViewWriteError::TooMany);
+        if stored.auto {
+            let copy: Option<(Value, i32)> = sqlx::query_as(
+                "select body, version from list_personal_views \
+                 where list_id = $1 and owner = $2 and body ->> 'auto' = 'true' \
+                   and body ->> 'parent' is not distinct from $3 \
+                 limit 1",
+            )
+            .bind(list)
+            .bind(owner.0)
+            .bind(stored.parent.map(|parent| parent.to_string()))
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(DbError::from)?;
+            if let Some((view, version)) = copy {
+                let view = serde_json::from_value(view).map_err(DbError::new)?;
+                return Err(ViewWriteError::CopyExists { view, version });
+            }
+        } else {
+            let count: i64 = sqlx::query_scalar(
+                "select count(*) from list_personal_views \
+                 where list_id = $1 and owner = $2 \
+                   and body ->> 'auto' is distinct from 'true'",
+            )
+            .bind(list)
+            .bind(owner.0)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(DbError::from)?;
+            if count >= MAX_PERSONAL_VIEWS {
+                return Err(ViewWriteError::TooMany);
+            }
         }
-        let version: i32 = sqlx::query_scalar(
-            "insert into list_personal_views (id, list_id, owner, name, body) \
-             values ($1, $2, $3, $4, $5) returning version",
-        )
-        .bind(view.id)
-        .bind(list)
-        .bind(owner.0)
-        .bind(clean_name)
-        .bind(body)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(write_error)?;
-        transaction.commit().await.map_err(DbError::from)?;
-        Ok(version)
+        let wanted = stored.name.clone();
+        // The list's lock keeps other creates out, but a view can be renamed without it. A name
+        // taken that way leaves nothing inserted, and the next attempt sees it.
+        let attempts = if free_name { MAX_NAME_ATTEMPTS } else { 1 };
+        for _ in 0..attempts {
+            if free_name {
+                let taken: Vec<String> = sqlx::query_scalar(
+                    "select name from list_personal_views where list_id = $1 and owner = $2",
+                )
+                .bind(list)
+                .bind(owner.0)
+                .fetch_all(&mut *transaction)
+                .await
+                .map_err(DbError::from)?;
+                stored.name = free_copy_name(&wanted, &taken);
+            }
+            let version: Option<i32> = sqlx::query_scalar(
+                "insert into list_personal_views (id, list_id, owner, name, body) \
+                 values ($1, $2, $3, $4, $5) \
+                 on conflict (list_id, owner, name) do nothing returning version",
+            )
+            .bind(stored.id)
+            .bind(list)
+            .bind(owner.0)
+            .bind(&stored.name)
+            .bind(serde_json::to_value(&stored).map_err(DbError::new)?)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(DbError::from)?;
+            if let Some(version) = version {
+                transaction.commit().await.map_err(DbError::from)?;
+                return Ok((stored, version));
+            }
+        }
+        Err(ViewWriteError::NameTaken)
     }
 
     /// Deletes one owner's personal view, returning whether it existed.
@@ -172,7 +308,8 @@ impl Db {
         Ok(result.rows_affected() != 0)
     }
 
-    /// Detaches personal views made from a shared view that has been deleted.
+    /// Detaches personal views made from a shared view that has been deleted. Automatic copies of
+    /// it become ordinary personal views, even when that puts their owner over the limit.
     pub async fn clear_personal_view_parent(
         &self,
         list: Uuid,
@@ -180,7 +317,7 @@ impl Db {
     ) -> Result<(), DbError> {
         sqlx::query(
             "update list_personal_views \
-             set body = jsonb_set(body, '{parent}', 'null'::jsonb), \
+             set body = jsonb_set(body - 'auto' - 'base', '{parent}', 'null'::jsonb), \
                  version = version + 1, updated_at = now() \
              where list_id = $1 and body ->> 'parent' = $2",
         )
