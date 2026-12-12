@@ -80,10 +80,11 @@ impl Item {
         json!({ "id": self.id, "values": self.values, "groups": self.groups })
     }
 
-    /// Whether the list's type has changed since the page read it.
-    pub(crate) fn has_other_type(&self, resolved: &ResolvedType) -> bool {
+    /// Whether the list's type has changed since the page read it. An older version says nothing:
+    /// a save that changed nothing is answered with the one the item was last saved under.
+    pub(crate) fn has_newer_type(&self, resolved: &ResolvedType) -> bool {
         let content_type = self.content_type.as_ref();
-        content_type.is_some_and(|content_type| content_type.version != resolved.version)
+        content_type.is_some_and(|content_type| content_type.version > resolved.version)
     }
 
     /// What the item goes by: the value of its first text field.

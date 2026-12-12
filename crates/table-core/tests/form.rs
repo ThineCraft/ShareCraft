@@ -767,6 +767,71 @@ fn a_stored_null_stays_null_when_the_field_has_a_default() {
 }
 
 #[test]
+fn a_form_goes_on_from_the_item_made_of_it() {
+    let mut definition = lines_delivery_packages();
+    definition.root.fields = vec![
+        field_of(6, text(), |uses| uses.hidden = true),
+        field_of(7, text(), |uses| uses.read_only = true),
+    ];
+    let mut sent = FormModel::new(&definition, None, None);
+    let first = sent.add_entry(id(10), None).unwrap();
+    let second = sent.add_entry(id(10), None).unwrap();
+    let delivery = sent.groups[0].entries[0].groups[0].entries[0].key.clone();
+    let package = sent.add_entry(id(13), Some(&delivery)).unwrap();
+    let stored = |values: Value| {
+        json!({ "id": s(900), "values": values, "groups": { (s(10)): [
+            { "id": s(101), "values": {}, "groups": { (s(12)): [
+                { "id": s(201), "values": {}, "groups": { (s(13)): [
+                    { "id": s(301), "values": {}, "groups": {} }
+                ] } }
+            ] } },
+            { "id": s(102), "values": {}, "groups": {} }
+        ] } })
+    };
+    let item = stored(json!({ (s(6)): "unseen" }));
+
+    let ids = sent.stored_ids(&item);
+    // The second line's delivery is not in the item, so it has no identifier yet.
+    assert_eq!(ids.len(), 4);
+    for (key, number) in [
+        (&first, 101),
+        (&second, 102),
+        (&delivery, 201),
+        (&package, 301),
+    ] {
+        assert_eq!(ids[key], id(number));
+    }
+
+    let mut now = sent.clone();
+    now.move_entry(&second, 0);
+    let third = now.add_entry(id(10), None).unwrap();
+    assert!(!now.go_on_from(&item, &ids));
+    assert_eq!(now.id, Some(id(900)));
+    let lines: Vec<_> = now.groups[0]
+        .entries
+        .iter()
+        .map(|line| (line.key.clone(), line.id))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (second, Some(id(102))),
+            (first, Some(id(101))),
+            (third, None)
+        ]
+    );
+    assert_eq!(now.fields[0].value, "unseen");
+    // A change the person sees is told.
+    assert!(now.go_on_from(&stored(json!({ (s(7)): "shown" })), &ids));
+    assert_eq!(now.fields[1].value, "shown");
+
+    // With an entry more or less, the positions say nothing.
+    sent.remove_entry(&package);
+    sent.add_entry(id(10), None).unwrap();
+    assert!(sent.stored_ids(&item).is_empty());
+}
+
+#[test]
 fn check_refuses_more_than_a_thousand_stored_entries() {
     let serials: Vec<Value> = (0..1_001_u128)
         .map(|number| json!({ "id": id(10_000 + number).to_string(), "values": {}, "groups": {} }))

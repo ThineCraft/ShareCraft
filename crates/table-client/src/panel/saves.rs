@@ -4,7 +4,7 @@ use serde_json::Value;
 use table_core::{FormModel, GROUP_FULL, Place, SINGLE_ENTRY, ViewRecord};
 use uuid::Uuid;
 
-use super::{Next, Panel, PanelSession, not_stored, same};
+use super::{Answer, Next, Panel, PanelSession, not_stored};
 use crate::answers::{blamed_column, error_code, invalid_value, refusal};
 use crate::protocol::{Config, Effect, FocusTarget, Request};
 use crate::rows::{ITEM_GONE, Item, RowSession};
@@ -15,6 +15,8 @@ const NO_ANSWER: &str = "The server didn’t answer. The item may have been save
                          before you save again.";
 const TYPED_SINCE: &str =
     "The item was saved, but not what you typed after that. Save again to keep it.";
+const TYPED_SINCE_READ_ONLY: &str = "The item was saved, but not what you typed after that. You \
+                                     don’t have permission to change it now.";
 const NOTHING_SAVED: &str = "Nothing was saved, because this list’s fields have changed. Copy what \
                              you typed, then reload the page.";
 
@@ -92,27 +94,45 @@ impl Panel {
         }
     }
 
-    /// Goes on as the saved `item`, with the form as it is.
-    fn become_saved(&mut self, item: &Item, config: &Config) {
+    /// Goes on as `item`, which the server `stored` from the form `sent`. What was typed since
+    /// stays. Returns whether the form must be drawn again.
+    fn become_saved(
+        &mut self,
+        mut sent: FormModel,
+        item: &Item,
+        stored: &Value,
+        config: &Config,
+    ) -> bool {
+        let ids = sent.stored_ids(stored);
+        sent.go_on_from(stored, &ids);
+        self.clean = sent.to_input();
         self.row = Some(item.id);
         self.title = item.title(&config.resolved);
         self.unanswered.clear();
-        if let Some(form) = &mut self.form {
-            form.id = self.row;
+        self.form.as_mut().is_some_and(|form| {
             form.version = Some(item.version.clone());
-        }
+            form.go_on_from(stored, &ids)
+        })
     }
 }
 
-/// The place of the value in `column` that the server refused, which then shows why. `None` when
-/// it could be one of several.
-fn find_refused(form: &mut FormModel, column: Uuid, reason: String) -> Option<Place> {
-    let places = form.places(column);
+/// The place of the value in `column` that the server refused in `sent`, which then shows why in
+/// `form`. `None` when it could be one of several, or was changed since.
+fn find_refused(
+    form: &mut FormModel,
+    sent: &mut FormModel,
+    column: Uuid,
+    reason: String,
+) -> Option<Place> {
+    let places = sent.places(column);
     let [only] = places.as_slice() else {
-        // The answer names no entry, but the form may know which of them is wrong.
-        return form.check().filter(|place| place.column == column);
+        return None;
     };
-    form.field_mut(only)?.error = Some(reason);
+    let refused = sent.field_mut(only)?;
+    let field = form
+        .field_mut(only)
+        .filter(|field| field.value == refused.value)?;
+    field.error = Some(reason);
     Some(only.clone())
 }
 
@@ -148,17 +168,20 @@ impl PanelSession {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Takes the answer to the save of the form `sent`.
     pub(super) fn save_answered(
         &mut self,
-        sent: Box<FormModel>,
-        number: u32,
-        status: u16,
-        mut body: Value,
+        mut sent: FormModel,
+        answer: Answer,
         rows: &mut RowSession,
         view: &ViewRecord,
         turn: &mut Turn<'_>,
     ) {
+        let Answer {
+            number,
+            status,
+            mut body,
+        } = answer;
         let resolved = &turn.config.resolved;
         let Some(panel) = &mut self.open else {
             return;
@@ -166,7 +189,7 @@ impl PanelSession {
         let error = error_code(&body);
         match (status, error.as_str(), Item::read(&mut body)) {
             (200..=299, _, Some(item)) => {
-                self.saved(&sent, item, number, rows, view, turn);
+                self.saved(sent, item, number, rows, view, turn);
                 return;
             }
             (409, "item_changed", Some(item)) => {
@@ -174,22 +197,33 @@ impl PanelSession {
                 let is_stored = |form: &FormModel| not_stored(form, &stored).is_empty();
                 // After a save without an answer, the item may have changed by that one.
                 if !panel.unanswered.is_empty() && is_stored(&sent) {
-                    self.saved(&sent, item, number, rows, view, turn);
+                    self.saved(sent, item, number, rows, view, turn);
                     return;
                 }
-                let mut unanswered = panel.unanswered.iter();
-                if let Some(ours) = unanswered.find(|form| is_stored(form)) {
-                    panel.clean = ours.to_input();
-                    panel.become_saved(&item, turn.config);
+                let ours = panel.unanswered.iter().position(is_stored);
+                if let Some(ours) = ours.map(|at| panel.unanswered.swap_remove(at)) {
+                    let redraw = panel.become_saved(ours, &item, &stored, turn.config);
                     panel.save = Save::Waiting;
+                    if redraw {
+                        self.redraw();
+                    }
                     rows.take_save(sent.version.as_deref().unwrap_or(""), item, number, turn);
                     return;
                 }
-                panel.conflict = Some(format!(
-                    "{} saved this item meanwhile. Reload takes their version and drops what you \
-                     typed.",
-                    item.saved_by()
-                ));
+                let who = item.saved_by();
+                if panel.is_dirty() {
+                    panel.conflict = Some(format!(
+                        "{who} saved this item meanwhile. Reload takes their version and drops \
+                         what you typed."
+                    ));
+                } else {
+                    let message =
+                        format!("{who} saved this item meanwhile. Their version is shown.");
+                    self.show(&item, turn.config);
+                    if let Some(panel) = &mut self.open {
+                        panel.message = Some(message);
+                    }
+                }
                 rows.learn_whole(item, number, turn);
             }
             (404, ..) if panel.row.is_some() => {
@@ -204,10 +238,10 @@ impl PanelSession {
                     rows.read(view, turn);
                 } else {
                     panel.message = Some(refusal(status, &error, &body, resolved));
-                    panel.unanswered.push(*sent);
+                    panel.unanswered.push(sent);
                 }
             }
-            (_, "invalid_value", _) => self.value_refused(&body, turn),
+            (_, "invalid_value", _) => self.value_refused(&mut sent, &body, turn),
             _ => panel.message = Some(refusal(status, &error, &body, resolved)),
         }
         if let Some(panel) = &mut self.open {
@@ -219,7 +253,7 @@ impl PanelSession {
     /// not stored.
     fn saved(
         &mut self,
-        sent: &FormModel,
+        sent: FormModel,
         item: Item,
         number: u32,
         rows: &mut RowSession,
@@ -232,16 +266,14 @@ impl PanelSession {
         };
         let row = item.id;
         let next = panel.next.take();
-        let clean = sent.to_input();
-        let typed_since = panel
-            .form
-            .as_ref()
-            .is_some_and(|form| !same(&form.to_input(), &clean));
-        panel.become_saved(&item, config);
-        let outdated = item.has_other_type(&config.resolved);
+        let stored = item.json();
+        let from = sent.version.clone().unwrap_or_default();
+        // The server leaves out the values of fields that the type no longer has.
+        let outdated =
+            item.has_newer_type(&config.resolved) || !not_stored(&sent, &stored).is_empty();
+        let redraw = panel.become_saved(sent, &item, &stored, config);
+        let typed_since = panel.is_dirty();
         if outdated {
-            // The server left out the values of fields that the type no longer has.
-            let stored = item.json();
             let form = panel.form.as_ref();
             let names = form.map_or_else(Vec::new, |form| not_stored(form, &stored));
             let names = if names.is_empty() {
@@ -249,17 +281,25 @@ impl PanelSession {
             } else {
                 format!(": {}", names.join(", "))
             };
-            panel.blocked = Some(format!(
+            panel.block(format!(
                 "The item was saved, but this list’s fields have changed, so some values may not \
                  have been saved{names}. Copy what you typed, then reload the page."
             ));
             panel.partly = Some(stored);
             self.outdated = true;
-        } else {
-            panel.clean = clean;
-            panel.message = typed_since.then(|| TYPED_SINCE.to_owned());
+        } else if typed_since {
+            // Someone who may only add items can't save a second time.
+            let sentence = if panel.is_read_only(config) {
+                TYPED_SINCE_READ_ONLY
+            } else {
+                TYPED_SINCE
+            };
+            panel.message = Some(sentence.to_owned());
         }
-        rows.take_save(sent.version.as_deref().unwrap_or(""), item, number, turn);
+        if redraw {
+            self.redraw();
+        }
+        rows.take_save(&from, item, number, turn);
         if outdated {
             rows.read(view, turn);
             return;
@@ -274,8 +314,8 @@ impl PanelSession {
     }
 
     /// Shows why the server refused a value: beside its field when it is certain which one that
-    /// is and the person can change it, and otherwise for the panel.
-    fn value_refused(&mut self, body: &Value, turn: &mut Turn<'_>) {
+    /// is and it still holds that value, and otherwise for the panel.
+    fn value_refused(&mut self, sent: &mut FormModel, body: &Value, turn: &mut Turn<'_>) {
         let resolved = &turn.config.resolved;
         let Some(panel) = &mut self.open else {
             return;
@@ -285,12 +325,12 @@ impl PanelSession {
                 Some((field, _)) if !field.uses.hidden && !field.uses.read_only => {
                     let reason = invalid_value(body, Some(column), resolved);
                     let form = panel.form.as_mut();
-                    form.and_then(|form| find_refused(form, column, reason))
+                    form.and_then(|form| find_refused(form, sent, column, reason))
                 }
                 None if resolved.group(column).is_none() => {
                     // A field the form doesn't have was added to the type.
                     self.outdated = true;
-                    panel.blocked = Some(NOTHING_SAVED.to_owned());
+                    panel.block(NOTHING_SAVED.to_owned());
                     return;
                 }
                 _ => None,

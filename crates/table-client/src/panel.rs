@@ -5,7 +5,9 @@
 //! in the way of a save: that someone else saved the item (`conflict`), and that the item can't be
 //! saved from this page at all (`blocked`), because it was deleted or the list's fields changed.
 //! The server doesn't notice that a form has old fields: it drops their values and reports
-//! success. So the version of the type in each answer is compared with the page's.
+//! success. So the version of the type in each answer is compared with the page's. That version
+//! stays the same when a parent type changes, so after each save the stored item is compared with
+//! what was sent too.
 //!
 //! Changing the form is in `edit`, saving it in `saves`, comparing it with what the server holds
 //! in `stored`, and what the page draws in `screen`.
@@ -54,6 +56,14 @@ struct Load {
     /// What the form held when a reload was agreed to. If it holds something else by the time the
     /// item is here, that was typed since, and stays.
     agreed: Option<Value>,
+}
+
+/// The answer to one of the panel's requests.
+#[derive(Debug)]
+struct Answer {
+    number: u32,
+    status: u16,
+    body: Value,
 }
 
 /// The contents of the panel.
@@ -113,14 +123,22 @@ impl Panel {
         }
     }
 
+    /// Notes why the item can't be saved any more. An older message matters less.
+    fn block(&mut self, reason: String) {
+        self.blocked = Some(reason);
+        self.message = None;
+    }
+
     /// Notes that the list's fields changed, unless another reason is shown already.
     fn block_changed_type(&mut self, config: &Config) {
-        let sentence = if self.is_read_only(config) {
-            TYPE_CHANGED_READ_ONLY
-        } else {
-            TYPE_CHANGED
-        };
-        self.blocked.get_or_insert_with(|| sentence.to_owned());
+        if self.blocked.is_none() {
+            let sentence = if self.is_read_only(config) {
+                TYPE_CHANGED_READ_ONLY
+            } else {
+                TYPE_CHANGED
+            };
+            self.block(sentence.to_owned());
+        }
     }
 
     fn is_read_only(&self, config: &Config) -> bool {
@@ -179,7 +197,14 @@ impl PanelSession {
                 number,
                 status,
                 body,
-            } => self.answered(number, status, body, rows, view, turn),
+            } => {
+                let answer = Answer {
+                    number,
+                    status,
+                    body,
+                };
+                self.answered(answer, rows, view, turn);
+            }
             Event::OpenRow { row } => {
                 let shown = self.open.as_ref().is_some_and(|panel| {
                     panel.row == Some(row) && (panel.form.is_some() || panel.load.is_some())
@@ -270,7 +295,7 @@ impl PanelSession {
 
     /// Shows an item as the server holds it.
     fn show(&mut self, item: &Item, config: &Config) {
-        self.outdated |= item.has_other_type(&config.resolved);
+        self.outdated |= item.has_newer_type(&config.resolved);
         if let Some(panel) = &mut self.open {
             let version = Some(item.version.clone());
             let form = FormModel::new(&config.resolved, Some(&item.json()), version);
@@ -284,9 +309,7 @@ impl PanelSession {
 
     fn answered(
         &mut self,
-        number: u32,
-        status: u16,
-        mut body: Value,
+        answer: Answer,
         rows: &mut RowSession,
         view: &ViewRecord,
         turn: &mut Turn<'_>,
@@ -295,10 +318,15 @@ impl PanelSession {
         let Some(panel) = &mut self.open else {
             return;
         };
-        if let Some(sent) = panel.save.answered(number) {
-            self.save_answered(sent, number, status, body, rows, view, turn);
+        if let Some(sent) = panel.save.answered(answer.number) {
+            self.save_answered(*sent, answer, rows, view, turn);
             return;
         }
+        let Answer {
+            number,
+            status,
+            mut body,
+        } = answer;
         let Some((load, row)) = panel
             .load
             .take_if(|load| load.number == number)
@@ -326,7 +354,7 @@ impl PanelSession {
     pub(crate) fn hear(&mut self, news: News, config: &Config) {
         match news {
             News::Is(item) => {
-                self.outdated |= item.has_other_type(&config.resolved);
+                self.outdated |= item.has_newer_type(&config.resolved);
                 let Some(panel) = &mut self.open else {
                     return;
                 };
@@ -351,8 +379,7 @@ impl PanelSession {
                     panel.stop_saving();
                     panel.load = None;
                     panel.conflict = None;
-                    panel.message = None;
-                    panel.blocked = Some(DELETED.to_owned());
+                    panel.block(DELETED.to_owned());
                 } else {
                     self.open = None;
                 }

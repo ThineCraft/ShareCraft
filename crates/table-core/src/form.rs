@@ -22,8 +22,8 @@ pub const SINGLE_ENTRY: &str = "This group holds only one entry.";
 /// The sentence for a repeating group with more than [`MAX_GROUP_ENTRIES`].
 pub const GROUP_FULL: &str = "This group may have at most 1,000 entries in one item.";
 
-/// One item being edited. Entries are keyed by their identifier once saved, and by `new:N` until
-/// then. Changes are made through the methods below, and `check` says which field is wrong.
+/// One item being edited. Entries read from the server are keyed by their identifier, and those
+/// added here by `new:N`, also once they are saved. Changes are made through the methods below, and `check` says which field is wrong.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FormModel {
     /// The item's identifier, or `None` for an item not yet saved.
@@ -71,7 +71,8 @@ pub struct FormGroup {
 /// One entry of a group, with its own fields and nested groups.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FormEntry {
-    /// The entry's key: its identifier once saved, or `new:N` until then.
+    /// The entry's key, which stays the same as long as the form is open: the identifier it was
+    /// read with, or `new:N`.
     pub key: String,
     /// The identifier the save routes take, or `None` for a new entry.
     pub id: Option<Uuid>,
@@ -98,10 +99,7 @@ impl FormModel {
     #[must_use]
     pub fn new(resolved: &ResolvedType, item: Option<&Value>, version: Option<String>) -> Self {
         let stored = item.and_then(Value::as_object);
-        let id = stored
-            .and_then(|item| item.get("id"))
-            .and_then(Value::as_str)
-            .and_then(|id| Uuid::parse_str(id).ok());
+        let id = item.and_then(id_of);
         let values = stored
             .and_then(|item| item.get("values"))
             .and_then(Value::as_object);
@@ -231,6 +229,84 @@ impl FormModel {
             "groups": groups_of(&self.groups),
         })
     }
+
+    /// The identifiers, by entry key, that the new entries got when the server stored this form as
+    /// `item`. It keeps their order, so they are found by position.
+    #[must_use]
+    pub fn stored_ids(&self, item: &Value) -> HashMap<String, Uuid> {
+        let mut ids = HashMap::new();
+        ids_in(&self.groups, item, &mut ids);
+        ids
+    }
+
+    /// Goes on from the stored `item`: takes its identifier, gives new entries those in `ids`, and
+    /// takes the values of hidden and read-only fields. Everything else stays, and so do the keys
+    /// of the entries. Returns whether a value changed that the person sees.
+    pub fn go_on_from(&mut self, item: &Value, ids: &HashMap<String, Uuid>) -> bool {
+        self.id = id_of(item).or(self.id);
+        follow(&mut self.fields, &mut self.groups, item, ids)
+    }
+}
+
+fn id_of(stored: &Value) -> Option<Uuid> {
+    Uuid::parse_str(stored.get("id")?.as_str()?).ok()
+}
+
+/// The entries of a group in a stored item or entry.
+fn stored_entries(stored: &Value, group: Uuid) -> &[Value] {
+    stored
+        .get("groups")
+        .and_then(|groups| groups.get(group.to_string()))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn ids_in(groups: &[FormGroup], stored: &Value, ids: &mut HashMap<String, Uuid>) {
+    for group in groups {
+        let entries = stored_entries(stored, group.id);
+        // With another number of entries, the positions tell nothing.
+        if entries.len() != group.entries.len() {
+            continue;
+        }
+        for (entry, stored) in group.entries.iter().zip(entries) {
+            if let (None, Some(id)) = (entry.id, id_of(stored)) {
+                ids.insert(entry.key.clone(), id);
+            }
+            ids_in(&entry.groups, stored, ids);
+        }
+    }
+}
+
+fn follow(
+    fields: &mut [FormField],
+    groups: &mut [FormGroup],
+    stored: &Value,
+    ids: &HashMap<String, Uuid>,
+) -> bool {
+    let mut visible = false;
+    let values = stored.get("values");
+    for field in fields {
+        let value = values.and_then(|values| values.get(field.column.id.to_string()));
+        if let Some(value) = value.filter(|value| **value != field.value)
+            && (field.uses.hidden || field.uses.read_only)
+        {
+            field.value = value.clone();
+            visible |= !field.uses.hidden;
+        }
+    }
+    for group in groups {
+        let entries: HashMap<_, _> = stored_entries(stored, group.id)
+            .iter()
+            .filter_map(|entry| Some((id_of(entry)?, entry)))
+            .collect();
+        for entry in &mut group.entries {
+            entry.id = entry.id.or_else(|| ids.get(&entry.key).copied());
+            if let Some(stored) = entry.id.and_then(|id| entries.get(&id)) {
+                visible |= follow(&mut entry.fields, &mut entry.groups, stored, ids);
+            }
+        }
+    }
+    visible
 }
 
 fn fields_from(
@@ -296,10 +372,7 @@ fn groups_from(
 }
 
 fn entry_from(definition: &ResolvedGroup, stored: &Value, next_key: &mut u32) -> FormEntry {
-    let id = stored
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|id| Uuid::parse_str(id).ok());
+    let id = id_of(stored);
     let key = match id {
         Some(id) => id.to_string(),
         None => fresh_key(next_key),

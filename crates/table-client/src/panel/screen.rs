@@ -20,7 +20,10 @@ impl PanelSession {
             read_only,
             saving: panel.is_saving(),
             dirty: panel.is_dirty(),
-            message: panel.message.as_ref().or(panel.blocked.as_ref()).cloned(),
+            message: match (&panel.message, &panel.blocked) {
+                (Some(message), Some(blocked)) => Some(format!("{message} {blocked}")),
+                (message, blocked) => message.as_ref().or(blocked.as_ref()).cloned(),
+            },
             conflict: panel.conflict.clone(),
             revision: self.revision,
         })

@@ -73,27 +73,28 @@ fn member<'a>(stored: &'a Value, part: &str, id: Uuid) -> &'a Value {
 
 /// Whether `stored` is what the server makes of the field's value.
 fn holds(stored: &Value, field: &FormField) -> bool {
-    let plain =
-        |value: &Value| check_plain(&field.column.kind, value).is_ok_and(|it| it == *stored);
+    let kind = &field.column.kind;
+    let is_made_of = |value: &Value| match kind {
+        // The server writes the names anew.
+        ColumnKind::Person { .. } | ColumnKind::Lookup { .. } => {
+            identifiers(stored) == identifiers(value)
+        }
+        _ => check_plain(kind, value).is_ok_and(|made| made == *stored),
+    };
     if missing(&field.value) {
         // The server puts the default back.
         return missing(stored)
-            || field.uses.default.as_ref().is_some_and(plain)
-            || matches!(&field.column.kind, ColumnKind::YesNo { default } if *stored == *default);
+            || field.uses.default.as_ref().is_some_and(is_made_of)
+            || matches!(kind, ColumnKind::YesNo { default } if *stored == *default);
     }
-    match &field.column.kind {
-        // The server writes the names anew.
-        ColumnKind::Person { .. } | ColumnKind::Lookup { .. } => {
-            identifiers(stored) == identifiers(&field.value)
-        }
-        _ => plain(&field.value),
-    }
+    is_made_of(&field.value)
 }
 
 /// The identifiers of one person or item, or of several.
-fn identifiers(value: &Value) -> Vec<Option<&Value>> {
+fn identifiers(value: &Value) -> Vec<Option<Uuid>> {
+    let id = |value: &Value| value.get("id")?.as_str()?.parse().ok();
     match value {
-        Value::Array(values) => values.iter().map(|value| value.get("id")).collect(),
-        value => vec![value.get("id")],
+        Value::Array(values) => values.iter().map(id).collect(),
+        value => vec![id(value)],
     }
 }
