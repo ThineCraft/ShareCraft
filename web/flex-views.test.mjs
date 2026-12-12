@@ -42,6 +42,8 @@ function setup(change = {}, client = () => []) {
   const said = [];
   const requests = [];
   const timers = [];
+  // The port's save timer, while it runs.
+  const saves = [];
   const bar = create({
     root,
     send: (event) => port.send(event),
@@ -67,13 +69,15 @@ function setup(change = {}, client = () => []) {
     cell: { state: () => null, leave: () => null },
     hooks: { say: (text) => said.push(text), ask: bar.ask },
     newId: () => 'fresh',
+    setTimer: (run) => saves.push(run),
+    clearTimer: () => saves.pop(),
   });
   bar.draw({ views });
   const all = (selector) => root.querySelectorAll(selector);
   const dialogs = () => body.querySelectorAll('dialog');
   const button = (text, within = body) => within.querySelectorAll('button').find((each) => each.textContent === text);
   return {
-    body, root, bar, views, seen, said, requests, timers, elsewhere, dialogs, button,
+    body, root, bar, views, seen, said, requests, timers, elsewhere, dialogs, button, send: port.send,
     picker: all('.view-picker')[0],
     menu: all('.menu')[0],
     edit: button('Edit view'),
@@ -88,6 +92,7 @@ function setup(change = {}, client = () => []) {
       Object.assign(views, more);
       bar.draw({ views });
     },
+    saveTimer: () => saves.pop()(),
     runTimers() {
       for (const timer of timers.splice(0)) timer?.run();
     },
@@ -197,6 +202,16 @@ test('a redraw keeps the open menu and its focus, also when the entry with the f
   redraw({ menu: { ...views.menu, own: [] } });
   assert.equal(menu.hidden, false);
   assert.equal(document.activeElement.textContent, 'All items');
+});
+
+test('a redraw leaves the parts of an unchanged entry alone, so a click on them is not lost', () => {
+  const { picker, item, redraw, views } = setup();
+  picker.press();
+  const parts = item('My list').children;
+  redraw({ save: 'saving', menu: structuredClone(views.menu) });
+  assert.equal(item('My list').children.every((part, index) => part === parts[index]), true);
+  redraw({ menu: { ...views.menu, own: [entry('mine', 'My list', { default: true })] } });
+  assert.ok(item('My list (default)'));
 });
 
 test('resetting and making default are sent at once', () => {
@@ -403,10 +418,72 @@ test('publishing over a view that changed asks, starting on Cancel, and goes on 
   }
 });
 
+// Publishes as `name` over a shared view that someone else renamed to "Late orders 2026".
+async function publishOverRenamed(name) {
+  const page = setup(PUBLISHING, (event, now) => {
+    if (event.event !== 'answered' || event.status !== 409) return publishing(event);
+    now.title = 'Late orders 2026';
+    return [{ effect: 'ask', question: 'publish_over' }];
+  });
+  page.picker.press();
+  page.item('Update for everyone…').press();
+  const input = page.dialog().querySelector('input');
+  if (name) input.value = name;
+  await page.press('Update for everyone');
+  await page.answer(409);
+  return { ...page, input, question: page.dialog().textContent };
+}
+
+test('publishing over a view that was renamed keeps the new name, unless the person typed one', async () => {
+  const { question, input, press, seen } = await publishOverRenamed(null);
+  assert.ok(question.includes('“Late orders 2026”'));
+  assert.ok(!question.includes('“Open orders”'));
+  assert.equal(input.value, 'Late orders 2026');
+  await press('Replace it');
+  assert.deepEqual(seen.at(-1), { event: 'publish_anyway', name: 'Late orders 2026' });
+});
+
+test('with a name of their own, the person is told the view’s new name and what it will be called', async () => {
+  const { question, input, press, seen } = await publishOverRenamed('Orders');
+  assert.ok(question.includes('“Late orders 2026”'));
+  assert.ok(question.includes('called “Orders”'));
+  assert.equal(input.value, 'Orders');
+  await press('Replace it');
+  assert.deepEqual(seen.at(-1), { event: 'publish_anyway', name: 'Orders' });
+});
+
+test('after Cancel, the new name counts as the one the dialog started from', async () => {
+  const { press, seen, answer, dialog } = await publishOverRenamed(null);
+  await press('Cancel');
+  await press('Update for everyone');
+  assert.deepEqual(seen.at(-1), { event: 'publish', name: 'Late orders 2026' });
+  await answer(409);
+  assert.ok(!dialog().textContent.includes('called'));
+});
+
+test('while a name waits for its answer it can’t be changed, the focus stays in the dialog, and Cancel works', async () => {
+  const { picker, item, dialog, dialogs, press, answer } = setup({}, (event) => (
+    event.event === 'answered' ? [saying(NAME_TAKEN)] : newView(event)));
+  picker.press();
+  item('New view…').press();
+  const input = dialog().querySelector('input');
+  input.value = 'Taken';
+  input.fire('keydown', { key: 'Enter' });
+  assert.ok(input.closest('[inert]'));
+  assert.equal(document.activeElement.textContent, 'Create');
+  await answer(409);
+  assert.equal(input.closest('[inert]'), null);
+  assert.equal(document.activeElement, input);
+  await press('Create');
+  await press('Cancel');
+  assert.equal(dialogs().length, 0);
+});
+
 test('a view is shared under its own name, and one that has another’s name starts empty', async () => {
   const share = (event) => (event.event === 'save_as_shared' ? [sending({ ...MINE, id: 'new' }, 1, 'save_shared_view')] : []);
   for (const [current, title, start] of [[MINE, 'My list', 'My list'], [COPY, 'Open orders', '']]) {
-    const { picker, item, dialog, dialogs, press, answer, seen } = setup({ ...PUBLISHING, current, title, commands: ['save_as_shared', ...(current === MINE ? ['rename'] : [])] }, share);
+    const menu = { shared: [entry('orders', 'Open orders', { open: current === COPY })], own: [entry('mine', 'My list', { open: current === MINE })] };
+    const { picker, item, dialog, dialogs, press, answer, seen } = setup({ ...PUBLISHING, current, title, menu }, share);
     picker.press();
     item('Save as a shared view…').press();
     assert.equal(dialog().querySelector('input').value, start);
@@ -522,35 +599,178 @@ test('only a view the person may rename has its name in a box', () => {
   assert.ok(shared.dialog().textContent.includes('Open orders'));
 });
 
+// Saves the person's own view as Rust does: a change waits for the timer, but after a failure for
+// `retry_save`. A name that is taken goes back, and what else changed is sent again.
+function saving() {
+  let number = 0;
+  let stored = MINE;
+  const send = (now) => {
+    now.save = 'saving';
+    number += 1;
+    return [sending(now.current, number)];
+  };
+  return (event, now) => {
+    switch (event.event) {
+      case 'edit_view':
+        now.current = { ...now.current, name: event.name, columns: columns(...event.columns) };
+        if (now.save === 'failed') return [];
+        if (JSON.stringify(now.current) === JSON.stringify(stored)) return [];
+        now.save = 'waiting';
+        return [{ effect: 'start_save_timer', ms: 800 }];
+      case 'save_timer':
+        return send(now);
+      case 'retry_save':
+        return now.save === 'failed' ? send(now) : [];
+      case 'answered':
+        if (event.status === 409) {
+          now.current = { ...now.current, name: stored.name };
+          now.save = 'saved';
+          const others = JSON.stringify(now.current) !== JSON.stringify(stored);
+          return [saying(NAME_TAKEN), ...(others ? send(now) : [])];
+        }
+        now.save = event.status === 200 ? 'saved' : 'failed';
+        if (event.status === 200) stored = now.current;
+        return [];
+      default:
+        return [];
+    }
+  };
+}
+
 test('a new name that is taken leaves the editor open with the reason, and the draft as it was', async () => {
-  const { nameBox, tick, listed, press, answer, reasons, changes, dialogs, said } = editor(OWN, (event, now) => {
-    if (event.event === 'edit_view') {
-      Object.assign(now, { current: { ...MINE, name: event.name, columns: columns(...event.columns) }, save: 'saving' });
-      return event.name === 'My list' ? [] : [sending(now.current)];
-    }
-    if (event.event === 'answered' && event.status === 409) {
-      Object.assign(now, { current: { ...now.current, name: 'My list' }, save: 'saved' });
-      return [saying(NAME_TAKEN)];
-    }
-    if (event.event === 'answered') now.save = 'saved';
-    return [];
-  });
+  const { nameBox, tick, listed, press, answer, reasons, changes, dialogs, said, saveTimer } = editor(OWN, saving());
   nameBox().value = 'Taken';
   tick('Due', true);
   await press('Save');
-  assert.equal(dialogs().length, 1);
+  saveTimer();
   await answer(409);
-  assert.deepEqual(reasons(), [NAME_TAKEN]);
+  // The other changes are on their way. Only once they are stored is it said.
+  assert.deepEqual(reasons(), []);
+  await answer(200);
+  assert.deepEqual(reasons(), [`${NAME_TAKEN} Your other changes were saved.`]);
   assert.equal(document.activeElement, nameBox());
   assert.equal(nameBox().value, 'Taken');
-  assert.deepEqual(listed(), ['+Title', '+Status', '+Due', '-Owner'].sort((a, b) => listed().indexOf(a) - listed().indexOf(b)));
+  assert.deepEqual(listed(), ['+Title', '+Status', '-Owner', '+Due']);
   assert.deepEqual(said, []);
   // The columns were saved with the first try, which is no change by someone else.
   nameBox().value = 'Free';
   await press('Save');
+  saveTimer();
   await answer(200);
-  assert.equal(changes().length, 2);
+  assert.equal(changes().filter(({ event }) => event === 'edit_view').length, 2);
   assert.equal(dialogs().length, 0);
+});
+
+test('that other changes were saved is said only when there were any, and they were', async () => {
+  for (const [others, answers] of [[false, [409]], [true, [409, 500]]]) {
+    const { nameBox, tick, press, answer, reasons, saveTimer } = editor(OWN, saving());
+    nameBox().value = 'Taken';
+    if (others) tick('Due', true);
+    await press('Save');
+    saveTimer();
+    for (const status of answers) await answer(status);
+    assert.deepEqual(reasons(), [NAME_TAKEN]);
+  }
+});
+
+test('after a failed save, Save in the editor tries again and waits for the real outcome', async () => {
+  const { nameBox, press, answer, reasons, dialogs, changes, button, dialog, saveTimer } = editor({ ...OWN, save: 'failed' }, saving());
+  nameBox().value = 'Better';
+  await press('Save');
+  assert.deepEqual(changes().map(({ event }) => event), ['edit_view', 'retry_save']);
+  assert.equal(button('Save', dialog()).getAttribute('aria-disabled'), 'true');
+  await answer(500);
+  assert.equal(dialogs().length, 1);
+  assert.deepEqual(reasons(), ['This view could not be saved. Try again.']);
+  assert.equal(button('Save', dialog()).getAttribute('aria-disabled'), null);
+  // The name is already the open view's, but not the server's.
+  await press('Save');
+  await answer(409);
+  assert.deepEqual(reasons(), [NAME_TAKEN]);
+  nameBox().value = 'Best';
+  await press('Save');
+  saveTimer();
+  await answer(200);
+  assert.equal(dialogs().length, 0);
+});
+
+test('a failed save is tried again also when the editor renames nothing', async () => {
+  const { tick, press, answer, reasons, dialogs } = editor({ ...OWN, save: 'failed' }, saving());
+  tick('Due', true);
+  await press('Save');
+  await answer(500);
+  assert.deepEqual(reasons(), ['This view could not be saved. Try again.']);
+  await press('Save');
+  await answer(200);
+  assert.equal(dialogs().length, 0);
+});
+
+test('a save that was out when the name changed, and fails, is told in the editor too', async () => {
+  const { nameBox, press, reasons, send } = editor(OWN, (event, now) => {
+    if (event.event === 'edit_view') now.current = { ...now.current, name: event.name };
+    if (event.event === 'edit_view') now.save = 'saving';
+    if (event.event === 'answered') now.save = 'failed';
+    return [];
+  });
+  nameBox().value = 'Better';
+  await press('Save');
+  assert.deepEqual(reasons(), []);
+  send({ event: 'answered', number: 9, status: 500, body: null });
+  await settle();
+  assert.deepEqual(reasons(), ['This view could not be saved. Try again.']);
+});
+
+test('a view that is gone is made again under a new identifier, and the editor waits for that', async () => {
+  const { nameBox, press, answer, reasons, said, saveTimer } = editor(OWN, (event, now) => {
+    if (event.event === 'edit_view') {
+      now.current = { ...now.current, name: event.name };
+      return [{ effect: 'start_save_timer', ms: 800 }];
+    }
+    if (event.event === 'save_timer') return [sending(now.current, 1)];
+    if (event.event === 'answered' && event.status === 404) {
+      now.current = { ...now.current, id: 'again' };
+      return [sending(now.current, 2)];
+    }
+    return event.event === 'answered' ? [saying('Too many settings.')] : [];
+  });
+  nameBox().value = 'Better';
+  await press('Save');
+  saveTimer();
+  await answer(404);
+  assert.deepEqual(reasons(), []);
+  await answer(413);
+  assert.deepEqual(reasons(), ['Too many settings.']);
+  assert.deepEqual(said, []);
+});
+
+test('another view’s failed save does not hold up a change here', async () => {
+  const { tick, press, dialogs } = editor({ ...OWN, save: 'failed' }, (event) => (
+    event.event === 'retry_save' ? [sending({ ...ORDERS, id: 'elsewhere' })] : []));
+  tick('Due', true);
+  await press('Save');
+  assert.equal(dialogs().length, 0);
+});
+
+test('nothing in the editor can be changed while Save waits, but Cancel works', async () => {
+  const { nameBox, grip, press, answer, saveTimer, dialogs, button, dialog, said } = editor(OWN, saving());
+  nameBox().value = 'Taken';
+  nameBox().fire('keydown', { key: 'Enter' });
+  for (const part of [nameBox(), grip('Title'), button('Delete view', dialog())]) assert.ok(part.closest('[inert]'));
+  assert.equal(button('Cancel', dialog()).closest('[inert]'), null);
+  assert.equal(document.activeElement, button('Save', dialog()));
+  saveTimer();
+  await press('Cancel');
+  assert.equal(dialogs().length, 0);
+  await answer(409);
+  assert.deepEqual(said, [NAME_TAKEN]);
+});
+
+test('each column has a switch', () => {
+  const { dialog } = editor();
+  const switches = dialog().querySelectorAll('[role=switch]');
+  assert.equal(switches.length, 4);
+  assert.ok(switches[0].closest('.switch'));
+  assert.ok(!dialog().textContent.includes('Tick'));
 });
 
 test('an editor that renames nothing closes at once, also when the save goes wrong later', async () => {

@@ -2772,13 +2772,13 @@ table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
 .view-editor-buttons>.danger{margin-right:auto}
 dialog button[aria-disabled=true]{opacity:.7;cursor:progress}
 /* items put in order by dragging (drag-order.js): the others make room, and the dragged one lies on top */
-.drag-handle{flex:none;min-width:var(--control);min-height:var(--control);padding:0;border-color:transparent;background:transparent;color:var(--muted);cursor:grab;touch-action:none}
-.drag-handle:hover{background:var(--soft);border-color:var(--line);color:var(--text);box-shadow:none}
+.list .drag-handle{flex:none;min-width:var(--control);min-height:var(--control);padding:0;border-color:transparent;background:transparent;color:var(--muted);cursor:grab;touch-action:none}
+.list .drag-handle:hover{background:var(--soft);border-color:var(--line);color:var(--text);box-shadow:none}
 .drag-handle .icon{width:18px;height:18px}
-.reordering,.reordering .drag-handle{cursor:grabbing}
+.reordering,.list.reordering .drag-handle{cursor:grabbing}
 .reordering>:not(.dragged){transition:transform var(--dur-fast) var(--ease)}
 .reordering>.dragged{position:relative;z-index:1;box-shadow:var(--shadow-2)}
-@media (pointer:coarse){.drag-handle{min-width:var(--control-touch);min-height:var(--control-touch)}}
+@media (pointer:coarse),(max-width:760px){.list .drag-handle{min-width:var(--control-touch);min-height:var(--control-touch)}}
 @media (max-width:700px){
  .view-bar>.menu-wrap{flex:1}
  .view-picker{width:100%;justify-content:space-between}

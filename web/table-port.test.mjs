@@ -294,6 +294,22 @@ test('what is said with a success, or while an attempt still waits, is shown as 
   assert.deepEqual(judged, [['publish', 2, true], ['answered', 1, false]]);
 });
 
+test('a judge can keep what is said for the attempt, and wait on', async () => {
+  const shown = [];
+  const source = fakeSource();
+  const { attempt, send } = port({
+    source,
+    client: fakeClient((event) => ({ screen: {}, effects: event.event === 'refresh' ? [{ effect: 'say', text: 'Taken.' }] : [] })),
+    hooks: { say: (text) => shown.push(text) },
+  });
+  const verdicts = { refresh: 'keep', leaving: false };
+  const attempted = attempt({ event: 'edit_view' }, (event) => verdicts[event.event]);
+  send({ event: 'refresh' });
+  send({ event: 'leaving' });
+  assert.deepEqual(await attempted, { ok: false, reason: 'Taken.', question: null });
+  assert.deepEqual(shown, []);
+});
+
 test('save timer effects start, restart and stop the timer, which sends save_timer', () => {
   const client = fakeClient((event) => {
     if (event.event === 'start') return { screen: null, effects: [{ effect: 'start_save_timer', ms: 800 }] };

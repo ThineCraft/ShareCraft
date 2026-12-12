@@ -31,6 +31,7 @@ export const speaks = ({ effect }) => effect === 'say' || effect === 'ask';
  * drawn; `own` says that it is the attempt's. It returns `undefined` to wait, or whether the attempt
  * went well. The promise resolves to `{ ok, reason, question }`. When the attempt was refused, what
  * that update says and asks is in `reason` and `question`, for the dialog to show in place of the page.
+ * `'keep'` waits too, but keeps what this update says and asks until the outcome is known.
  */
 export function createPort({
   client,
@@ -47,7 +48,7 @@ export function createPort({
   let saves = 0;
   let saveTimer = null;
 
-  // The attempts whose outcome is not known yet: `{ judge, resolve }`.
+  // The attempts whose outcome is not known yet: `{ judge, resolve, kept }`.
   let attempts = [];
 
   const stamp = (event) => ({ ...event, new_id: newId() });
@@ -59,7 +60,7 @@ export function createPort({
 
   function attempt(event, judge) {
     return new Promise((resolve) => {
-      queue.push({ event: stamp(event), attempted: { judge, resolve } });
+      queue.push({ event: stamp(event), attempted: { judge, resolve, kept: [] } });
       drain();
     });
   }
@@ -107,8 +108,18 @@ export function createPort({
     attempts = attempts.filter((each) => {
       const ok = each.judge(event, { effects }, each === attempted);
       if (ok === undefined) return true;
-      const told = ok ? [] : effects.filter(speaks);
+      if (ok === true) {
+        // Nothing was refused, so what was kept is for the page after all.
+        left = [...each.kept, ...left];
+        each.resolve({ ok, reason: null, question: null });
+        return false;
+      }
+      const told = [...each.kept, ...left.filter(speaks)];
       left = left.filter((effect) => !told.includes(effect));
+      if (ok === 'keep') {
+        each.kept = told;
+        return true;
+      }
       each.resolve({
         ok,
         reason: told.find(({ effect }) => effect === 'say')?.text ?? null,

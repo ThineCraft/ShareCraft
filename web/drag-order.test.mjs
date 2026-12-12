@@ -265,6 +265,62 @@ test('near an edge the list scrolls while the pointer rests there, and the item 
   assert.deepEqual(frames.filter(Boolean), []);
 });
 
+test('near an edge the list scrolls towards it, wherever the drag began', () => {
+  const { list, grip, at, frame } = setup({ height: 120 });
+  list.scrollTop = 40;
+  // Taken near the top edge, moved down a little, and still near the top edge.
+  grip('Status').fire('pointerdown', at(10));
+  grip('Status').fire('pointermove', at(18));
+  frame();
+  const up = list.scrollTop;
+  assert.ok(up < 40);
+  grip('Status').fire('pointerup', at(18));
+  // Taken near the bottom edge, moved up a little.
+  grip('Due').fire('pointerdown', at(115));
+  grip('Due').fire('pointermove', at(108));
+  frame();
+  assert.ok(list.scrollTop > up);
+});
+
+test('a drag ends with the list it is in, and leaves Escape to the rest of the page', () => {
+  const { outer, list, grip, at, frame, frames, moves } = setup();
+  const heard = [];
+  outer.addEventListener('keydown', (event) => heard.push(event.key));
+  grip('Status').fire('pointerdown', at(60));
+  grip('Status').fire('pointermove', at(130));
+  list.remove();
+  const escape = outer.fire('keydown', { key: 'Escape' });
+  assert.equal(escape.defaultPrevented, false);
+  assert.deepEqual(heard, ['Escape']);
+  assert.deepEqual(frames.filter(Boolean), []);
+
+  const other = setup();
+  other.grip('Status').fire('pointerdown', other.at(60));
+  other.list.remove();
+  other.frame();
+  assert.deepEqual(other.frames.filter(Boolean), []);
+  frame();
+  assert.deepEqual([...moves, ...other.moves], []);
+});
+
+test('a capture lost because the list left the page is heard where the browser tells it: on the document', () => {
+  const { outer, list, grip, at, frames, shifts } = setup();
+  grip('Status').fire('pointerdown', at(60));
+  grip('Status').fire('pointermove', at(130));
+  list.remove();
+  outer.fire('lostpointercapture', at(130));
+  assert.deepEqual(frames.filter(Boolean), []);
+  assert.deepEqual(shifts(), ['', '', '', '', '']);
+});
+
+test('a moved item is scrolled fully into view', () => {
+  const { grip, row } = setup();
+  const shown = [];
+  row('Status').scrollIntoView = (options) => shown.push(options);
+  grip('Status').fire('keydown', { key: 'End' });
+  assert.deepEqual(shown, [{ block: 'nearest' }]);
+});
+
 test('lists within the items of a list each move their own items', () => {
   const { body } = standInPage();
   const moves = [];

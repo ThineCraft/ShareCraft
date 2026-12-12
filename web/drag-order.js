@@ -7,6 +7,8 @@
 const EDGE = 48;
 const FASTEST = 14;
 const SETTLE_MS = 140;
+// What tells that the pointer is no longer the drag's.
+const LOST = ['pointercancel', 'lostpointercapture'];
 
 const KEYS = {
   ArrowUp: (at) => Math.max(0, at - 1),
@@ -45,9 +47,9 @@ const still = () => document.documentElement?.dataset.motion === 'off'
  * stays keeps its element (keyed.js).
  */
 export function dragOrder(container, { handle, item, onMove, announce }) {
-  // While an item is dragged: `{ dragged, button, pointer, items, from, to, boxes, grab, start, y,
+  // While an item is dragged: `{ dragged, button, pointer, items, from, to, boxes, grab, y, moved,
   // scroller, frame }`. `items`, `from` and `boxes` are as last measured, `grab` is how far below the
-  // item's top it was taken, and `start` and `y` are where the pointer was and is on the screen.
+  // item's top it was taken, `y` is where the pointer is on the screen, and `moved` whether it moved.
   let drag = null;
 
   const itemsNow = () => [...container.children].filter((child) => child.matches(item));
@@ -78,10 +80,10 @@ export function dragOrder(container, { handle, item, onMove, announce }) {
   };
 
   // Lays the dragged item under the pointer, and the others around the place it would take. Returns
-  // false when the item is there no more.
+  // false when the item, or the whole list, is there no more.
   function place() {
     const now = itemsNow();
-    if (!now.includes(drag.dragged)) {
+    if (!container.isConnected || !now.includes(drag.dragged)) {
       stop();
       return false;
     }
@@ -104,14 +106,14 @@ export function dragOrder(container, { handle, item, onMove, announce }) {
     return true;
   }
 
-  // Scrolls while the pointer is near an edge it was moved towards.
+  // Scrolls towards an edge while the pointer is near it. A press that never moved scrolls nothing.
   function scroll() {
-    const { scroller, start, y } = drag;
-    if (!scroller) return;
+    const { scroller, moved, y } = drag;
+    if (!scroller || !moved) return;
     const page = scroller === document.scrollingElement;
     const { top, bottom } = page ? { top: 0, bottom: scroller.clientHeight } : scroller.getBoundingClientRect();
     const edge = Math.min(EDGE, (bottom - top) / 3);
-    const beyond = y < start ? Math.min(0, y - top - edge) : Math.max(0, y - bottom + edge);
+    const beyond = Math.min(0, y - top - edge) || Math.max(0, y - bottom + edge);
     if (beyond) scroller.scrollTop += Math.sign(beyond) * Math.ceil(FASTEST * Math.min(1, Math.abs(beyond) / edge));
   }
 
@@ -127,6 +129,7 @@ export function dragOrder(container, { handle, item, onMove, announce }) {
     drag = null;
     cancelAnimationFrame(ended.frame);
     document.removeEventListener('keydown', escape, true);
+    for (const type of LOST) document.removeEventListener(type, lose);
     container.classList.remove('reordering');
     ended.dragged.classList.remove('dragged');
     for (const each of new Set([...ended.items, ...itemsNow()])) shift(each, 0);
@@ -150,6 +153,8 @@ export function dragOrder(container, { handle, item, onMove, announce }) {
     onMove(from, to);
     const items = itemsNow();
     button.focus();
+    // The focus alone leaves an item that is half in view where it is.
+    owner.scrollIntoView?.({ block: 'nearest' });
     // Where it is now, also if the move was not accepted.
     announce(`${button.getAttribute('aria-label')}, position ${items.indexOf(owner) + 1} of ${items.length}`);
   }
@@ -157,9 +162,17 @@ export function dragOrder(container, { handle, item, onMove, announce }) {
   // Heard before everything else on the page, so that it ends the drag only and not a dialog too.
   function escape(event) {
     if (event.key !== 'Escape') return;
-    event.preventDefault();
-    event.stopPropagation();
+    if (container.isConnected) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
     slide(stop);
+  }
+
+  const follows = (event) => drag?.pointer === event.pointerId;
+
+  function lose(event) {
+    if (follows(event)) slide(stop);
   }
 
   container.addEventListener('pointerdown', (event) => {
@@ -172,20 +185,21 @@ export function dragOrder(container, { handle, item, onMove, announce }) {
     const { button, owner } = found;
     button.focus();
     button.setPointerCapture?.(event.pointerId);
-    drag = { dragged: owner, button, pointer: event.pointerId, start: event.clientY, y: event.clientY, scroller: scrollerOf(container) };
+    drag = { dragged: owner, button, pointer: event.pointerId, y: event.clientY, moved: false, scroller: scrollerOf(container) };
     measure();
     drag.to = drag.from;
     drag.grab = within(event.clientY) - drag.boxes[drag.from].top;
     container.classList.add('reordering');
     owner.classList.add('dragged');
     document.addEventListener('keydown', escape, true);
+    // When the list leaves the page during the drag, the browser tells only the document.
+    for (const type of LOST) document.addEventListener(type, lose);
     drag.frame = requestAnimationFrame(follow);
   });
 
-  const follows = (event) => drag?.pointer === event.pointerId;
-
   container.addEventListener('pointermove', (event) => {
     if (!follows(event)) return;
+    drag.moved ||= event.clientY !== drag.y;
     drag.y = event.clientY;
     place();
   });
@@ -199,12 +213,6 @@ export function dragOrder(container, { handle, item, onMove, announce }) {
       if (to !== from) move(button, dragged, from, to);
     });
   });
-
-  for (const lost of ['pointercancel', 'lostpointercapture']) {
-    container.addEventListener(lost, (event) => {
-      if (follows(event)) slide(stop);
-    });
-  }
 
   container.addEventListener('keydown', (event) => {
     const found = taken(event);

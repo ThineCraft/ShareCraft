@@ -15,6 +15,8 @@ const QUIET_MS = 1200;
 const SAVE_TEXT = { saved: 'Saved', waiting: 'Saving…', saving: 'Saving…', failed: 'Not saved' };
 const NOT_LOADED = 'The views could not be loaded.';
 const NOT_DONE = 'That could not be done. Check the view and try again.';
+const NOT_SAVED = 'This view could not be saved. Try again.';
+const OTHERS_SAVED = 'Your other changes were saved.';
 const ANOTHER_VIEW = 'Another view is open now, so nothing was changed. Cancel, and open the view again.';
 const COLUMNS_CHANGED = 'The columns of this view were changed while this was open. Save again to replace them with these.';
 const NOTES = {
@@ -96,10 +98,17 @@ export function create({
 
   const menuEntry = (role, className = null) => h('li', { role: 'none' }, h('button', { type: 'button', role, class: className, tabindex: '-1' }));
 
+  // What each entry shows. One that stays the same keeps its parts, as a click is lost when what was
+  // pressed is replaced before it is let go.
+  const drawnAs = new WeakMap();
+
   function drawViews(list, entries) {
     keyed(list, entries.map((view) => ({ key: view.id ?? 'all-items', view })), () => menuEntry('menuitemradio'), (li, { view }) => {
       const button = li.firstElementChild;
       button.setAttribute('aria-checked', String(view.open));
+      const looks = JSON.stringify([view.name, view.changed, view.default]);
+      if (drawnAs.get(li) === looks) return;
+      drawnAs.set(li, looks);
       button.replaceChildren(
         h('span', { class: 'radio-dot', 'aria-hidden': 'true' }),
         h('span', { class: 'view-title' }, view.name),
@@ -196,11 +205,12 @@ export function create({
 
   // What the dialogs ask of Rust.
 
-  // Sends `event` if the dialog's view is still the open one. `judge` is as the port describes it.
-  async function act(openedFor, event, judge) {
+  // Sends `event` if the dialog's view is still the open one. `judge` is as the port describes it, and
+  // `silent` is the reason when it was refused without one.
+  async function act(openedFor, event, judge, silent = NOT_DONE) {
     if (opened !== openedFor) return { ok: false, reason: ANOTHER_VIEW, question: null };
     const { ok, reason, question } = await attempt(event, judge);
-    return { ok, reason: ok || question ? null : reason ?? NOT_DONE, question };
+    return { ok, reason: ok || question ? null : reason ?? silent, question };
   }
 
   // Judges an event that has a view stored under a name: refused at once, or else by the server. A new
@@ -217,21 +227,54 @@ export function create({
     };
   }
 
-  // Judges the editor's changes. They count at once, except a new name: that waits for the server, which
-  // refuses one that is taken. The name then goes back, while the other changes are stored.
+  // Judges the editor's changes. They count at once, with two exceptions that wait for the server. It
+  // refuses a name that is taken: the name then goes back, and the other changes are saved after it.
+  // `othersSaved()` says whether they were. And after a failed save Rust sends nothing by itself, so
+  // the changes try again.
   function changesView(nameBefore) {
-    let wanted;
-    return (event, { effects }, isOwn) => {
+    let id;
+    // The request that is out for this view, and whether one follows when the save timer ends.
+    let sent = null;
+    let timed = false;
+    let refused = false;
+    let othersSaved = false;
+
+    function judge(event, { effects }, isOwn) {
       const told = effects.some(speaks);
-      const { current, save: state } = views;
       if (isOwn) {
-        wanted = current.name;
         if (told) return false;
-        return wanted === nameBefore ? true : undefined;
+        id = views.current.id;
+        timed = effects.some(({ effect }) => effect === 'start_save_timer');
+        // With the timer running, the failed save is another view's.
+        if (views.save === 'failed' && !timed) send({ event: 'retry_save' });
+        else if (views.current.name === nameBefore) return true;
+        return undefined;
       }
-      if (told && (current.name !== wanted || state === 'failed')) return false;
-      return state === 'saved' || state === 'failed' ? true : undefined;
-    };
+      const answered = event.event === 'answered';
+      if (sent !== null && !(answered && event.number === sent)) return undefined;
+      // The views are read again when the server may already have this one under another name. A view
+      // that was deleted is made again with another identifier, after the answer that said so.
+      const next = effects.find(({ effect, request }) => effect === 'send'
+        && (request.request === 'load_views' || (request.view && (sent !== null || request.view.id === id))));
+      if (next) {
+        sent = next.number;
+        if (!told) return undefined;
+        refused = true;
+        return 'keep';
+      }
+      if (sent !== null) {
+        const stored = event.status >= 200 && event.status < 300;
+        othersSaved = refused && stored;
+        return stored && !refused && !told;
+      }
+      // It was another view's save that had failed.
+      if (event.event === 'retry_save') return true;
+      // A save that was out before these changes.
+      if (!answered || timed) return undefined;
+      if (views.save === 'failed') return false;
+      return views.save === 'saved' ? true : undefined;
+    }
+    return { judge, othersSaved: () => othersSaved };
   }
 
   function nameView({ event, ...dialog }) {
@@ -262,23 +305,33 @@ export function create({
       text: 'Everyone who can open this list gets this view in their menu.',
       action: 'Share',
       // A shared view, or a copy of one, has a name that is taken.
-      value: views.commands.includes('rename') ? views.title : '',
+      value: views.menu.own.some(({ open }) => open) ? views.title : '',
     });
   }
 
   function namePublished() {
     const openedFor = opened;
-    const shownAs = views.title;
+    // The shared view's name as the person last saw it here.
+    let shownAs = views.title;
     nameView({
       title: 'Update for everyone',
       text: 'Your changes become the shared view that everyone sees.',
       action: 'Update for everyone',
       value: shownAs,
-      async submit(name, isOpen) {
+      async submit(typed, isOpen, rename) {
+        let name = typed;
         let result = await act(openedFor, { event: 'publish', name }, storesView());
         while (result.question === 'publish_over') {
+          // Whoever changed the view may have renamed it. That name stays, unless the person typed one.
+          const untouched = name.trim() === shownAs;
+          shownAs = views.title;
+          if (untouched) {
+            name = shownAs;
+            rename(name);
+          }
           if (!isOpen()) return { ok: false, reason: `“${shownAs}” was changed by someone else, so your changes were not shared.` };
-          const agreed = await confirmDialog(`Someone else has changed the shared view “${shownAs}” since you made your changes. Replace it with yours?`, 'Replace it');
+          const called = name.trim() === shownAs ? '' : ` It will be called “${name.trim()}”.`;
+          const agreed = await confirmDialog(`Someone else has changed the shared view “${shownAs}” since you made your changes. Replace it with yours?${called}`, 'Replace it');
           if (!agreed) return { ok: false, reason: null };
           result = await act(openedFor, { event: 'publish_anyway', name }, storesView());
         }
@@ -315,9 +368,10 @@ export function create({
           known = shownFields().join();
           return { ok: false, reason: COLUMNS_CHANGED };
         }
-        const result = await act(openedFor, { event: 'edit_view', ...draft, chips: null, kanban: null }, changesView(views.current.name));
+        const { judge, othersSaved } = changesView(views.current.name);
+        const result = await act(openedFor, { event: 'edit_view', ...draft, chips: null, kanban: null }, judge, NOT_SAVED);
         known = shownFields().join();
-        return result;
+        return othersSaved() ? { ...result, reason: `${result.reason} ${OTHERS_SAVED}` } : result;
       },
       remove: commands.includes('delete_view') ? async (close) => {
         // Asked for here, so that the draft stays when the answer is no.

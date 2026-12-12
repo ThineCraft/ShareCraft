@@ -126,6 +126,20 @@ class Element extends Node {
     else this.removeAttribute('disabled');
   }
 
+  get inert() {
+    return this.hasAttribute('inert');
+  }
+
+  /** What is inert loses the focus. */
+  set inert(on) {
+    if (!on) {
+      this.removeAttribute('inert');
+      return;
+    }
+    this.setAttribute('inert', '');
+    if (this.contains(globalThis.document.activeElement)) globalThis.document.activeElement.blur();
+  }
+
   get title() {
     return this.getAttribute('title') ?? '';
   }
@@ -257,7 +271,7 @@ class Element extends Node {
 
   get focusable() {
     return this.isConnected
-      && !this.closest('[hidden]')
+      && !this.closest('[hidden],[inert]')
       && !this.disabled
       && (['BUTTON', 'INPUT', 'SELECT'].includes(this.tagName) || this.hasAttribute('tabindex'));
   }
