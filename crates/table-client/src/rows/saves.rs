@@ -4,11 +4,11 @@
 //! brings the next one.
 
 use serde_json::{Value, json};
-use table_core::{ResolvedType, ViewRecord};
+use table_core::{ViewMode, ViewRecord};
 use uuid::Uuid;
 
 use super::{ITEM_GONE, Item, RowSession, cell::not_saved};
-use crate::answers::{blamed, error_code, refusal};
+use crate::answers::{error_code, invalid_value, refusal};
 use crate::protocol::Request;
 use crate::table::Session;
 use crate::views::Turn;
@@ -29,13 +29,14 @@ pub(super) struct Save {
 }
 
 impl RowSession {
-    /// Sends each save whose item has no other one out.
-    pub(super) fn send_saves(&mut self, turn: &mut Turn<'_>) {
+    /// Sends each save whose item has no other one out. `panel` is the item the panel is saving.
+    pub(super) fn send_saves(&mut self, panel: Option<Uuid>, turn: &mut Turn<'_>) {
         let mut busy: Vec<Uuid> = self
             .saves
             .iter()
             .filter(|save| save.number.is_some())
             .map(|save| save.row)
+            .chain(panel)
             .collect();
         // A card moved away and back while its first move was saved is where it should be.
         let known = &self.known;
@@ -73,9 +74,14 @@ impl RowSession {
         let error = error_code(&body);
         match (status, error.as_str(), Item::read(&mut body)) {
             (200..=299, _, Some(item)) => {
-                self.rebase(&save, &item.version);
-                self.learn_whole(item, number, turn);
-                self.item_saved(save.row, view, turn);
+                self.take_save(&save.version, item, number, turn);
+                // That can move the item to a window of the lanes that was read before, so they
+                // are read again if they are being read, or were without finding it.
+                if view.mode == ViewMode::Kanban
+                    && (self.query.is_some() || !self.is_listed(save.row))
+                {
+                    self.read(view, turn);
+                }
                 turn.say(if save.card {
                     "The card was moved."
                 } else {
@@ -95,11 +101,7 @@ impl RowSession {
                 ));
                 self.learn_whole(item, number, turn);
             }
-            (404, ..) => {
-                self.forget(save.row);
-                turn.say(ITEM_GONE);
-                self.read(view, turn);
-            }
+            (404, ..) => self.item_gone(save.row, ITEM_GONE, view, turn),
             _ => {
                 let own = (!save.card).then_some(save.column);
                 let reason = if error == "invalid_value" {
@@ -127,9 +129,11 @@ impl RowSession {
         }
     }
 
-    /// After `save` made `version` of the version it names, what else was based on that one goes
-    /// on from the new one: only the person's own change is between them.
-    fn rebase(&mut self, save: &Save, version: &str) {
+    /// Takes the answer to a save made here, from a cell, a card or the panel. `from` is the
+    /// version the save changed. What else was based on that one goes on from the new one, since
+    /// only the person's own change is between them.
+    pub(crate) fn take_save(&mut self, from: &str, item: Item, number: u32, turn: &Turn<'_>) {
+        let (id, version) = (item.id, &item.version);
         let cell = self.cell.iter_mut();
         let cell = cell.map(|cell| (cell.row, &mut cell.version));
         let saves = self.saves.iter_mut();
@@ -137,26 +141,16 @@ impl RowSession {
         let deletions = self.deletions.iter_mut();
         let deletions = deletions.map(|deletion| (deletion.row, &mut deletion.version));
         for (row, based_on) in cell.chain(saves).chain(deletions) {
-            if row == save.row && *based_on == save.version {
+            if row == id && *based_on == from {
                 version.clone_into(based_on);
             }
         }
+        self.saved.insert(id);
+        self.learn_whole(item, number, turn);
     }
 
     /// Gives up the moves of a card, which shows it in the lane of its stored value.
     fn return_card(&mut self, row: Uuid) {
         self.saves.retain(|save| !save.card || save.row != row);
-    }
-}
-
-/// Why the server refused a value. It names the field, unless that is the cell's `own`.
-fn invalid_value(body: &Value, own: Option<Uuid>, resolved: &ResolvedType) -> String {
-    let reason = body
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("Check this item’s values.");
-    match blamed(body, resolved).filter(|field| Some(field.column.id) != own) {
-        Some(field) => format!("{}: {reason}", field.column.name),
-        None => reason.to_owned(),
     }
 }

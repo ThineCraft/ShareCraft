@@ -10,6 +10,7 @@ use table_core::{
 };
 use uuid::Uuid;
 
+use crate::panel::PanelSession;
 use crate::protocol::{Config, Effect, Event, LoadState, Question, Request, Screen};
 use crate::rows::RowSession;
 use crate::views::{Reload, Turn, ViewSession};
@@ -75,6 +76,7 @@ pub struct Table {
     out: Outbox,
     views: ViewSession,
     rows: RowSession,
+    panel: PanelSession,
     /// The screen the page last drew, as JSON. Empty before the first.
     drawn: String,
 }
@@ -88,6 +90,7 @@ impl Table {
             out: Outbox::default(),
             views: ViewSession::new(),
             rows: RowSession::new(),
+            panel: PanelSession::new(),
             drawn: String::new(),
         }
     }
@@ -127,7 +130,7 @@ impl Table {
         let screen = Screen {
             views,
             rows,
-            panel: None,
+            panel: self.panel.screen(&self.config),
         };
         // The screens are compared as they are written, because comparing and copying every type
         // in them takes much more room in the WebAssembly.
@@ -169,9 +172,23 @@ impl Table {
             | Event::Confirmed {
                 question: Question::DeleteRow,
             } => Session::Rows,
+            Event::OpenRow { .. }
+            | Event::NewRow {}
+            | Event::SetValue { .. }
+            | Event::SetTyped { .. }
+            | Event::AddEntry { .. }
+            | Event::MoveEntry { .. }
+            | Event::RemoveEntry { .. }
+            | Event::SavePanel {}
+            | Event::ClosePanel {}
+            | Event::ReloadPanel {}
+            | Event::DeletePanelRow {}
+            | Event::Confirmed {
+                question: Question::Discard,
+            } => Session::Panel,
             _ => Session::Views,
         };
-        let (reload, for_rows) = match (session, event) {
+        let (reload, event) = match (session, event) {
             (
                 Session::Views,
                 Event::Answered {
@@ -181,18 +198,24 @@ impl Table {
                 },
             ) => (self.views.answered(number, status, body, &mut turn), None),
             (Session::Views, event) => (self.views.handle(event, &mut turn), None),
-            (Session::Rows, event) => (Reload::No, Some(event)),
-            // The panel sends nothing yet.
-            (Session::Panel, _) => return,
+            (_, event) => (Reload::No, Some(event)),
         };
         let Some(view) = self.views.current(&self.config.resolved) else {
             return;
         };
         self.rows.reload(reload, &view, &mut turn);
-        if let Some(event) = for_rows {
-            self.rows.handle(event, &view, &mut turn);
+        if let Some(event) = event {
+            if session == Session::Panel {
+                self.panel.handle(event, &mut self.rows, &view, &mut turn);
+            } else {
+                self.rows.handle(event, &view, &mut turn);
+            }
         }
-        self.rows.settle(&view, &mut turn);
+        if let Some(news) = self.rows.take_news() {
+            self.panel.hear(news, &self.config);
+        }
+        self.rows.settle(&view, self.panel.saving_row(), &mut turn);
+        self.panel.settle(&self.rows, &mut turn);
     }
 }
 

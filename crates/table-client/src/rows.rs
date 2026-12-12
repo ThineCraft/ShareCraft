@@ -15,10 +15,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use table_core::{
-    BoundValue, Filter, ResolvedField, ResolvedGroup, ResolvedType, SortKey, Stamp, ViewMode,
-    ViewRecord, parse_bound,
+    BoundValue, ColumnKind, Filter, ResolvedField, ResolvedGroup, ResolvedType, SortKey, Stamp,
+    ViewMode, ViewRecord, parse_bound,
 };
 use uuid::Uuid;
 
@@ -29,7 +29,7 @@ use crate::views::{Reload, Turn};
 use cell::Cell;
 use saves::Save;
 
-mod cell;
+pub(crate) mod cell;
 mod lanes;
 mod saves;
 mod screen;
@@ -40,15 +40,18 @@ const LANES_WINDOW: i64 = 200;
 /// How many times in a row the lanes are read again because others changed the items meanwhile.
 const LANES_AGAIN: u8 = 3;
 
-const ITEM_GONE: &str = "That item could not be found. It may have been deleted.";
+pub(crate) const ITEM_GONE: &str = "That item could not be found. It may have been deleted.";
+const SAVED: &str = "The item was saved.";
 
 /// An item as the server sends it.
-#[derive(Debug, Deserialize)]
-struct Item {
-    id: Uuid,
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Item {
+    pub(crate) id: Uuid,
     /// Beside the item instead when the answer is about one item.
     #[serde(default)]
-    version: String,
+    pub(crate) version: String,
+    /// The type it is shown by. A query leaves it out.
+    content_type: Option<ItemType>,
     values: Map<String, Value>,
     /// The entries of its groups. A query leaves them out.
     #[serde(default)]
@@ -57,9 +60,46 @@ struct Item {
     modified: Option<Stamp>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct ItemType {
+    version: u32,
+}
+
+/// What the rows learnt of an item, which its panel may have to follow.
+#[derive(Debug)]
+pub(crate) enum News {
+    /// The item as it is now, with its groups.
+    Is(Box<Item>),
+    /// It no longer exists.
+    Gone(Uuid),
+}
+
 impl Item {
+    /// The item as the form reads it.
+    pub(crate) fn json(&self) -> Value {
+        json!({ "id": self.id, "values": self.values, "groups": self.groups })
+    }
+
+    /// Whether the list's type has changed since the page read it.
+    pub(crate) fn has_other_type(&self, resolved: &ResolvedType) -> bool {
+        let content_type = self.content_type.as_ref();
+        content_type.is_some_and(|content_type| content_type.version != resolved.version)
+    }
+
+    /// What the item goes by: the value of its first text field.
+    pub(crate) fn title(&self, resolved: &ResolvedType) -> String {
+        let mut fields = resolved.root.fields.iter();
+        fields
+            .find(|field| matches!(field.column.kind, ColumnKind::Text { .. }))
+            .and_then(|field| self.value(field.column.id).as_str())
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("Untitled item")
+            .to_owned()
+    }
+
     /// Takes the item and its version out of an answer about one item.
-    fn read(body: &mut Value) -> Option<Self> {
+    pub(crate) fn read(body: &mut Value) -> Option<Self> {
         let version = take(body, "version")?;
         let item = take(body, "item")?;
         Some(Self { version, ..item })
@@ -74,7 +114,7 @@ impl Item {
     }
 
     /// Who saved it last, as a sentence begins.
-    fn saved_by(&self) -> &str {
+    pub(crate) fn saved_by(&self) -> &str {
         match self.last_saved().by.name.as_str() {
             "" => "Someone",
             name => name,
@@ -201,9 +241,14 @@ pub(crate) struct RowSession {
     saved: BTreeSet<Uuid>,
     /// How many cards are shown of each lane for which that was raised.
     more: Vec<(Option<String>, usize)>,
-    /// The item the person was asked about deleting.
-    asked: Option<Uuid>,
+    /// The item the person was asked about deleting, and the version the panel shows if it was
+    /// asked there.
+    asked: Option<(Uuid, Option<String>)>,
     deletions: Vec<Deletion>,
+    /// The items saved in the panel that are to be shown when the rows are read again.
+    to_show: Vec<Uuid>,
+    /// What the event being handled brought, until the panel has heard it.
+    news: Option<News>,
 }
 
 impl RowSession {
@@ -222,6 +267,8 @@ impl RowSession {
             more: Vec::new(),
             asked: None,
             deletions: Vec::new(),
+            to_show: Vec::new(),
+            news: None,
         }
     }
 
@@ -263,23 +310,22 @@ impl RowSession {
             Event::DropCard { row, lane } => self.drop_card(row, lane, view, turn.config),
             Event::MoreCards { lane } => self.show_more(lane),
             Event::DeleteRow { row } => {
-                if turn.config.can.delete && self.is_usable(row) {
-                    self.asked = Some(row);
-                    turn.effect(Effect::Ask {
-                        question: Question::DeleteRow,
-                    });
+                if self.is_usable(row) {
+                    self.ask_delete(row, None, turn);
                 }
             }
             Event::Confirmed {
                 question: Question::DeleteRow,
             } => {
-                let asked = self.asked.take().filter(|row| self.is_usable(*row));
-                if let Some(known) = asked.and_then(|row| self.known.get(&row)) {
-                    self.deletions.push(Deletion {
-                        row: known.item.id,
-                        version: known.item.version.clone(),
+                let asked = self.asked.take();
+                if let Some((row, version)) = asked.filter(|(row, _)| !self.is_deleting(*row)) {
+                    let known = self.known.get(&row).filter(|_| self.is_listed(row));
+                    let version = version.or_else(|| Some(known?.item.version.clone()));
+                    self.deletions.extend(version.map(|version| Deletion {
+                        row,
+                        version,
                         number: None,
-                    });
+                    }));
                 }
             }
             Event::Refresh {} => {
@@ -307,13 +353,18 @@ impl RowSession {
         self.read(view, turn);
     }
 
-    /// Closes what went with its row or column, and sends what has become due.
-    pub(crate) fn settle(&mut self, view: &ViewRecord, turn: &mut Turn<'_>) {
+    /// Closes what went with its row or column, and sends what has become due. `panel` is the item
+    /// the panel is saving.
+    pub(crate) fn settle(&mut self, view: &ViewRecord, panel: Option<Uuid>, turn: &mut Turn<'_>) {
         self.settle_cell(view, turn);
-        self.send_saves(turn);
+        self.send_saves(panel, turn);
         let saves = &self.saves;
         for deletion in &mut self.deletions {
-            if deletion.number.is_none() && !saves.iter().any(|save| save.row == deletion.row) {
+            let saving = panel == Some(deletion.row);
+            if deletion.number.is_none()
+                && !saving
+                && !saves.iter().any(|save| save.row == deletion.row)
+            {
                 let request = Request::DeleteRow {
                     id: deletion.row,
                     version: deletion.version.clone(),
@@ -340,14 +391,55 @@ impl RowSession {
     }
 
     /// Whether the row is on screen and not being deleted.
-    fn is_usable(&self, row: Uuid) -> bool {
-        self.is_listed(row) && !self.deletions.iter().any(|deletion| deletion.row == row)
+    pub(crate) fn is_usable(&self, row: Uuid) -> bool {
+        self.is_listed(row) && !self.is_deleting(row)
+    }
+
+    fn is_deleting(&self, row: Uuid) -> bool {
+        self.deletions.iter().any(|deletion| deletion.row == row)
+    }
+
+    /// Whether a save or the deletion of the item is under way here, so that the panel's save of
+    /// it must wait.
+    pub(crate) fn is_busy(&self, row: Uuid) -> bool {
+        self.is_deleting(row) || self.saves.iter().any(|save| save.row == row)
+    }
+
+    /// What a row on screen goes by, or an empty text for another.
+    pub(crate) fn title(&self, row: Uuid, resolved: &ResolvedType) -> String {
+        let known = self.known.get(&row);
+        known.map_or_else(String::new, |known| known.item.title(resolved))
+    }
+
+    pub(crate) fn take_news(&mut self) -> Option<News> {
+        self.news.take()
+    }
+
+    /// Reads the rows again after a save in the panel, and then shows `row` or says where it is.
+    pub(crate) fn show_saved(&mut self, row: Uuid, view: &ViewRecord, turn: &mut Turn<'_>) {
+        self.to_show.push(row);
+        self.read(view, turn);
+    }
+
+    /// Says what became of the items saved in the panel, now that the rows are here.
+    fn show(&mut self, turn: &mut Turn<'_>) {
+        for row in std::mem::take(&mut self.to_show) {
+            if self.is_listed(row) {
+                turn.effect(Effect::Highlight { row });
+                turn.say(SAVED);
+            } else if self.listed.total > count(&self.listed.items) {
+                // Whether it is on another page can't be told from this one.
+                turn.say("Saved. This item isn’t on this page.");
+            } else {
+                turn.say("Saved. This item isn’t in the current view.");
+            }
+        }
     }
 
     // Reading.
 
     /// Asks for the page, or for the first window of the lanes.
-    fn read(&mut self, view: &ViewRecord, turn: &mut Turn<'_>) {
+    pub(crate) fn read(&mut self, view: &ViewRecord, turn: &mut Turn<'_>) {
         let size = (view.mode != ViewMode::Kanban).then_some(i64::from(view.page_size));
         let before = i64::from(self.page.saturating_sub(1));
         let same_filters = |read: &Listed| {
@@ -394,15 +486,6 @@ impl RowSession {
         self.query = Some(query);
     }
 
-    /// Notes that `row` was saved here. That can move it to a window of the lanes that was read
-    /// before, so they are read again if they are being read, or were without finding it.
-    fn item_saved(&mut self, row: Uuid, view: &ViewRecord, turn: &mut Turn<'_>) {
-        self.saved.insert(row);
-        if view.mode == ViewMode::Kanban && (self.query.is_some() || !self.is_listed(row)) {
-            self.read(view, turn);
-        }
-    }
-
     fn answered(
         &mut self,
         number: u32,
@@ -447,6 +530,9 @@ impl RowSession {
             if self.listed.settings != read.settings {
                 self.listed = Listed::default();
                 self.known.clear();
+            }
+            for _ in std::mem::take(&mut self.to_show) {
+                turn.say(SAVED);
             }
             return;
         };
@@ -506,11 +592,12 @@ impl RowSession {
         read.pinned
             .retain(|row| read.items.contains(row) || keep(row));
         self.listed = read;
+        self.show(turn);
     }
 
     /// Takes an item the answer to request `number` brought, unless what is known of it is newer:
-    /// learnt after that request was sent, and saved later.
-    fn learn(&mut self, item: Item, number: u32, turn: &Turn<'_>) {
+    /// learnt after that request was sent, and saved later. Returns whether it was taken.
+    fn learn(&mut self, item: Item, number: u32, turn: &Turn<'_>) -> bool {
         let newer = self
             .known
             .get(&item.id)
@@ -519,10 +606,12 @@ impl RowSession {
             let after = turn.out.last_number();
             self.known.insert(item.id, Known { item, after });
         }
+        !newer
     }
 
-    /// As [`Self::learn`], for an answer that has the item's groups too.
-    fn learn_whole(&mut self, mut item: Item, number: u32, turn: &Turn<'_>) {
+    /// As [`Self::learn`], for an answer that has the item's groups too. The panel hears of it.
+    pub(crate) fn learn_whole(&mut self, mut item: Item, number: u32, turn: &Turn<'_>) -> bool {
+        let whole = Box::new(item.clone());
         if let Some(detail) = self.details.iter_mut().find(|detail| detail.row == item.id) {
             *detail = Detail {
                 row: item.id,
@@ -532,7 +621,11 @@ impl RowSession {
                 groups: Some(item.groups.take()),
             };
         }
-        self.learn(item, number, turn);
+        let taken = self.learn(item, number, turn);
+        if taken {
+            self.news = Some(News::Is(whole));
+        }
+        taken
     }
 
     fn detail_answered(
@@ -559,6 +652,17 @@ impl RowSession {
 
     // Deleting.
 
+    /// Asks the person about deleting an item. `version` is the one the panel shows, when they are
+    /// asked there.
+    pub(crate) fn ask_delete(&mut self, row: Uuid, version: Option<String>, turn: &mut Turn<'_>) {
+        if turn.config.can.delete && !self.is_deleting(row) {
+            self.asked = Some((row, version));
+            turn.effect(Effect::Ask {
+                question: Question::DeleteRow,
+            });
+        }
+    }
+
     fn deletion_answered(
         &mut self,
         deletion: &Deletion,
@@ -571,13 +675,12 @@ impl RowSession {
         let error = error_code(&body);
         match (status, error.as_str(), Item::read(&mut body)) {
             (200..=299 | 404, ..) => {
-                self.forget(deletion.row);
-                turn.say(if status == 404 {
+                let said = if status == 404 {
                     ITEM_GONE
                 } else {
                     "The item was moved to the recycle bin."
-                });
-                self.read(view, turn);
+                };
+                self.item_gone(deletion.row, said, view, turn);
             }
             (409, "item_changed", Some(item)) => {
                 turn.say(format!(
@@ -593,8 +696,14 @@ impl RowSession {
         }
     }
 
-    /// Takes an item that no longer exists off the screen.
-    fn forget(&mut self, row: Uuid) {
+    /// Takes an item that no longer exists off the screen, says so, and reads the rows again.
+    pub(crate) fn item_gone(
+        &mut self,
+        row: Uuid,
+        said: &str,
+        view: &ViewRecord,
+        turn: &mut Turn<'_>,
+    ) {
         let before = self.listed.items.len();
         self.listed.items.retain(|listed| *listed != row);
         if self.listed.items.len() < before {
@@ -604,6 +713,10 @@ impl RowSession {
         self.saves.retain(|save| save.row != row);
         self.saved.remove(&row);
         self.deletions.retain(|deletion| deletion.row != row);
+        self.to_show.retain(|saved| *saved != row);
+        self.news = Some(News::Gone(row));
+        turn.say(said);
+        self.read(view, turn);
     }
 }
 

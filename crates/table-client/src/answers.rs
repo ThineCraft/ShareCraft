@@ -3,6 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use table_core::{ResolvedField, ResolvedType, from_json};
+use uuid::Uuid;
 
 pub(crate) fn succeeded(status: u16) -> bool {
     (200..300).contains(&status)
@@ -22,10 +23,29 @@ pub(crate) fn error_code(body: &Value) -> String {
         .to_owned()
 }
 
+/// The column, or group, an answer names as the cause of a refusal. The server writes the nil
+/// identifier when it doesn't know which it was.
+pub(crate) fn blamed_column(body: &Value) -> Option<Uuid> {
+    let column: Uuid = body.get("column")?.as_str()?.parse().ok()?;
+    (!column.is_nil()).then_some(column)
+}
+
 /// The field an answer names as the cause of a refusal.
 pub(crate) fn blamed<'a>(body: &Value, resolved: &'a ResolvedType) -> Option<&'a ResolvedField> {
-    let column = body.get("column")?.as_str()?.parse().ok()?;
-    resolved.field(column).map(|(field, _)| field)
+    resolved.field(blamed_column(body)?).map(|(field, _)| field)
+}
+
+/// Why the server refused a value. It names the field, unless that is `own`, beside which the
+/// reason is shown.
+pub(crate) fn invalid_value(body: &Value, own: Option<Uuid>, resolved: &ResolvedType) -> String {
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("Check this item’s values.");
+    match blamed(body, resolved).filter(|field| Some(field.column.id) != own) {
+        Some(field) => format!("{}: {reason}", field.column.name),
+        None => reason.to_owned(),
+    }
 }
 
 /// The sentence for a request the server refused or never answered.

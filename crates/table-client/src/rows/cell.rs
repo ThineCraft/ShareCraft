@@ -148,6 +148,21 @@ pub(super) fn editable(field: &ResolvedField, can: Can) -> bool {
         )
 }
 
+/// Reads what the person entered in a field, in its cell or in the panel: typed text, or the value
+/// itself for choices, yes/no, people and lookups. The server checks people and lookups.
+///
+/// # Errors
+/// Returns the sentence to show when it can't be used.
+pub(crate) fn read_entered(kind: &ColumnKind, value: &Value) -> Result<Value, String> {
+    match (kind, value) {
+        // A choice is taken as it is, because reading it as typed text would trim it.
+        (ColumnKind::Choice { .. } | ColumnKind::YesNo { .. }, _) => check_plain(kind, value),
+        (_, Value::String(typed)) => parse_typed(kind, typed),
+        (ColumnKind::Person { .. } | ColumnKind::Lookup { .. }, _) => Ok(value.clone()),
+        _ => check_plain(kind, value),
+    }
+}
+
 /// The value to save when a cell that held `before` is finished with `value`, or `None` when that
 /// changes nothing. A value the field no longer allows may stay as it is.
 ///
@@ -158,17 +173,7 @@ fn entered(field: &ResolvedField, before: &Value, value: &Value) -> Result<Optio
     if unchanged(value) {
         return Ok(None);
     }
-    let kind = &field.column.kind;
-    let value = match (kind, value) {
-        (
-            ColumnKind::Text { .. }
-            | ColumnKind::Number { .. }
-            | ColumnKind::Currency { .. }
-            | ColumnKind::Date { .. },
-            Value::String(typed),
-        ) => parse_typed(kind, typed)?,
-        _ => check_plain(kind, value)?,
-    };
+    let value = read_entered(&field.column.kind, value)?;
     if unchanged(&value) {
         Ok(None)
     } else if field.uses.required && missing(&value) {

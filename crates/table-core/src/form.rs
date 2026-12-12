@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -17,8 +17,10 @@ pub const MAX_GROUP_ENTRIES: usize = 1_000;
 /// The sentence for a required field without a value.
 pub const REQUIRED: &str = "This value is required.";
 const NOT_AVAILABLE: &str = "This group is not available below that entry.";
-const SINGLE_ENTRY: &str = "This group holds only one entry.";
-const FULL: &str = "This group may have at most 1,000 entries in one item.";
+/// The sentence for a second entry in a group that doesn't repeat.
+pub const SINGLE_ENTRY: &str = "This group holds only one entry.";
+/// The sentence for a repeating group with more than [`MAX_GROUP_ENTRIES`].
+pub const GROUP_FULL: &str = "This group may have at most 1,000 entries in one item.";
 
 /// One item being edited. Entries are keyed by their identifier once saved, and by `new:N` until
 /// then. Changes are made through the methods below, and `check` says which field is wrong.
@@ -81,7 +83,7 @@ pub struct FormEntry {
 
 /// Where a field sits: the entry it belongs to, or `None` for the item itself and any
 /// non-repeating group it holds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     /// The key of the entry holding the field, or `None` for the item.
     pub entry: Option<String>,
@@ -121,15 +123,27 @@ impl FormModel {
 
     /// Sets the value of the field at `place`. A place that names no field changes nothing.
     pub fn set(&mut self, place: &Place, value: Value) {
-        let field = match &place.entry {
+        if let Some(field) = self.field_mut(place) {
+            field.value = value;
+        }
+    }
+
+    /// The field at `place`, or `None` when there is none.
+    pub fn field_mut(&mut self, place: &Place) -> Option<&mut FormField> {
+        match &place.entry {
             None => field_in_scope(&mut self.fields, &mut self.groups, place.column),
             Some(key) => entry_mut(&mut self.groups, key).and_then(|entry| {
                 field_in_scope(&mut entry.fields, &mut entry.groups, place.column)
             }),
-        };
-        if let Some(field) = field {
-            field.value = value;
         }
+    }
+
+    /// Every place that has a field for `column`, in drawing order.
+    #[must_use]
+    pub fn places(&self, column: Uuid) -> Vec<Place> {
+        let mut places = Vec::new();
+        places_in(&self.fields, &self.groups, None, column, &mut places);
+        places
     }
 
     /// Adds an empty entry to `group`, under the entry keyed `parent`, or at the top of the item
@@ -158,7 +172,7 @@ impl FormModel {
             return Err(SINGLE_ENTRY.to_owned());
         }
         if total >= MAX_GROUP_ENTRIES {
-            return Err(FULL.to_owned());
+            return Err(GROUP_FULL.to_owned());
         }
         let entry = new_entry(definition, &mut self.next_key);
         let key = entry.key.clone();
@@ -167,31 +181,28 @@ impl FormModel {
     }
 
     /// Moves the entry keyed `key` to position `to` within its group, which is limited to the last
-    /// position. Entries of a non-repeating group do not move.
-    pub fn move_entry(&mut self, key: &str, to: usize) {
-        let Some(group) = owner_mut(&mut self.groups, key) else {
-            return;
+    /// position. Entries of a non-repeating group do not move. Returns whether the order changed.
+    pub fn move_entry(&mut self, key: &str, to: usize) -> bool {
+        let Some(group) = owner_mut(&mut self.groups, key).filter(|group| group.repeating) else {
+            return false;
         };
-        if !group.repeating {
-            return;
-        }
         let Some(index) = group.entries.iter().position(|entry| entry.key == key) else {
-            return;
+            return false;
         };
         let entry = group.entries.remove(index);
         let to = to.min(group.entries.len());
         group.entries.insert(to, entry);
+        to != index
     }
 
     /// Removes the entry keyed `key` with everything nested under it. Entries of a non-repeating
-    /// group are not removed.
-    pub fn remove_entry(&mut self, key: &str) {
-        let Some(group) = owner_mut(&mut self.groups, key) else {
-            return;
+    /// group are not removed. Returns whether there was one to remove.
+    pub fn remove_entry(&mut self, key: &str) -> bool {
+        let Some(group) = owner_mut(&mut self.groups, key).filter(|group| group.repeating) else {
+            return false;
         };
-        if group.repeating {
-            group.entries.retain(|entry| entry.key != key);
-        }
+        group.entries.retain(|entry| entry.key != key);
+        true
     }
 
     /// Checks every field against its column kind, the required rule and the group limits. It
@@ -366,6 +377,33 @@ fn field_in_scope<'a>(
         }
     }
     None
+}
+
+/// Collects the places of `column` in a scope. `scope` is the key of the entry it belongs to, or
+/// `None` for the item.
+fn places_in(
+    fields: &[FormField],
+    groups: &[FormGroup],
+    scope: Option<&str>,
+    column: Uuid,
+    places: &mut Vec<Place>,
+) {
+    if fields.iter().any(|field| field.column.id == column) {
+        places.push(Place {
+            entry: scope.map(str::to_owned),
+            column,
+        });
+    }
+    for group in groups {
+        for entry in &group.entries {
+            let scope = if group.repeating {
+                Some(entry.key.as_str())
+            } else {
+                scope
+            };
+            places_in(&entry.fields, &entry.groups, scope, column, places);
+        }
+    }
 }
 
 fn count_entries(groups: &[FormGroup], id: Uuid) -> usize {

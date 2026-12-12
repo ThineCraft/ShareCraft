@@ -641,6 +641,47 @@ fn set_reaches_a_field_of_a_non_repeating_group_inside_a_repeating_entry() {
 }
 
 #[test]
+fn places_name_every_field_of_a_column_once() {
+    let mut form = FormModel::new(&lines_delivery_packages(), None, None);
+    assert!(form.places(id(4)).is_empty());
+    let first = form.add_entry(id(10), None).unwrap();
+    let second = form.add_entry(id(10), None).unwrap();
+    let places = form.places(id(4));
+    // The delivery is reached through the line that holds it.
+    assert_eq!(
+        places,
+        [first, second].map(|key| Place {
+            entry: Some(key),
+            column: id(4)
+        })
+    );
+    for place in &places {
+        assert_eq!(form.field_mut(place).unwrap().column.id, id(4));
+    }
+    assert!(form.places(id(99)).is_empty());
+    let form = FormModel::new(&with_delivery(), None, None);
+    assert_eq!(
+        form.places(id(4)),
+        [Place {
+            entry: None,
+            column: id(4)
+        }]
+    );
+}
+
+#[test]
+fn moving_and_removing_say_whether_they_changed_anything() {
+    let mut form = FormModel::new(&purchase_order(), Some(&item()), None);
+    assert!(form.move_entry(&s(102), 0));
+    assert!(!form.move_entry(&s(102), 0));
+    assert!(form.move_entry(&s(102), 9));
+    assert!(!form.move_entry(&s(102), 9));
+    assert!(!form.move_entry("new:9", 0));
+    assert!(form.remove_entry(&s(102)));
+    assert!(!form.remove_entry(&s(102)));
+}
+
+#[test]
 fn check_returns_a_place_inside_an_entry() {
     let stored = json!({
         "values": {},

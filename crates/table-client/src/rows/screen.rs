@@ -129,14 +129,6 @@ impl RowSession {
         config: &Config,
     ) -> Option<Row> {
         let item = &self.known.get(&id)?.item;
-        let fields = &config.resolved.root.fields;
-        let title = fields
-            .iter()
-            .find(|field| matches!(field.column.kind, ColumnKind::Text { .. }))
-            .and_then(|field| item.value(field.column.id).as_str())
-            .map(str::trim)
-            .filter(|title| !title.is_empty())
-            .unwrap_or("Untitled item");
         let pin = if view.pinned.contains(&id) {
             RowCommand::Unpin
         } else {
@@ -153,7 +145,7 @@ impl RowSession {
             number,
             id,
             version: item.version.clone(),
-            title: title.to_owned(),
+            title: item.title(&config.resolved),
             values: item.values.clone(),
             commands: commands
                 .into_iter()

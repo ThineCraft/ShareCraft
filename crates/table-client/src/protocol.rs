@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use table_core::{
-    Chips, ColumnRecord, Condition, Filter, Kanban, ResolvedType, SortKey, ViewMode, ViewRecord,
+    Chips, ColumnRecord, Condition, Filter, FormModel, Kanban, Place, ResolvedType, SortKey,
+    ViewMode, ViewRecord,
 };
 use uuid::Uuid;
 
@@ -201,6 +202,57 @@ pub enum Event {
     },
     /// Read the rows again, on the same page.
     Refresh {},
+    /// Open an item of the rows in the panel. While the panel saves, this, `NewRow` and
+    /// `ClosePanel` wait, and they are dropped if the save is refused. The person is asked first
+    /// when changes would be lost.
+    OpenRow {
+        /// The item.
+        row: Uuid,
+    },
+    /// Open the panel for a new item.
+    NewRow {},
+    /// Give a field of the panel a value: a choice, yes or no, people, or a lookup.
+    SetValue {
+        /// The field.
+        place: Place,
+        /// The value itself, or `null` for none.
+        value: Value,
+    },
+    /// Text typed into a text, number, currency or date field of the panel.
+    SetTyped {
+        /// The field.
+        place: Place,
+        /// All of its text. For a date with a time, the moment with its time zone.
+        text: String,
+    },
+    /// Add an empty entry at the end of a repeating group.
+    AddEntry {
+        /// The group.
+        group: Uuid,
+        /// The key of the entry that holds the group, or `None` at the top of the item.
+        parent: Option<String>,
+    },
+    /// Move an entry within its group.
+    MoveEntry {
+        /// The entry's key.
+        key: String,
+        /// Its new position, counted from 0.
+        to: usize,
+    },
+    /// Remove an entry and all it holds. Nothing is stored until the item is saved.
+    RemoveEntry {
+        /// The entry's key.
+        key: String,
+    },
+    /// Save the item in the panel.
+    SavePanel {},
+    /// Close the panel. The person is asked first when changes would be lost.
+    ClosePanel {},
+    /// Take the stored version of the item in the panel. The person is asked first when changes
+    /// would be lost. Also tries again when the item could not be read.
+    ReloadPanel {},
+    /// Delete the item in the panel. The person is asked first.
+    DeletePanelRow {},
 }
 
 /// How a person finished editing a cell. Both save it.
@@ -520,9 +572,32 @@ pub struct Chip {
     pub colour: Option<String>,
 }
 
-/// The item panel. Its contents are added with the panel.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct PanelScreen {}
+/// The item panel.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PanelScreen {
+    /// The item, or `None` for one that was never saved.
+    pub row: Option<Uuid>,
+    /// What the panel is for, such as "Edit item".
+    pub heading: &'static str,
+    /// What the item goes by, or an empty text for a new one.
+    pub title: String,
+    /// The form. `None` until the item is read; if that failed, `message` says why. Hidden fields
+    /// are in it and marked so, for the page to leave out.
+    pub form: Option<FormModel>,
+    /// Whether the person may only look.
+    pub read_only: bool,
+    /// Whether the item is being saved. What is typed meanwhile is kept, but not part of the save.
+    pub saving: bool,
+    /// Whether closing the panel would lose something.
+    pub dirty: bool,
+    /// What the person must know about the item as a whole, such as why it was not saved.
+    pub message: Option<String>,
+    /// That someone else saved the item meanwhile. `ReloadPanel` takes their version.
+    pub conflict: Option<String>,
+    /// Grows when the fields or entries must be drawn again. It does not while the person types:
+    /// then only the errors and the other parts of this screen may differ.
+    pub revision: u32,
+}
 
 /// Something the page must do.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -684,7 +759,7 @@ pub enum Question {
 }
 
 /// Where keyboard focus can be sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FocusTarget {
     /// The view bar.
@@ -693,4 +768,6 @@ pub enum FocusTarget {
     Rows,
     /// The item panel.
     Panel,
+    /// A field of the item panel.
+    Field(Place),
 }

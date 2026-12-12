@@ -5,6 +5,7 @@
 //! plain Rust, so ordinary tests run them; this file only exposes them to JavaScript.
 
 mod answers;
+mod panel;
 pub mod protocol;
 mod rows;
 pub mod table;
