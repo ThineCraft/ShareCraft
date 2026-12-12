@@ -124,6 +124,16 @@ test('money is written as in the cells, with its currency and decimals', () => {
   assert.equal(text('0', null), 'At least EUR 0.00');
 });
 
+test('a limit with more decimals than its column is shown with all of them', () => {
+  const text = (kind, decimals, min) => conditionText({ op: 'range', min, max: null }, column(kind, { code: 'EUR', decimals }), 'en-GB', new Map())
+    .replaceAll(String.fromCharCode(160), ' ');
+  assert.equal(text('currency', 2, '0.004'), 'At least EUR 0.004');
+  assert.equal(text('currency', 2, '0.5000'), 'At least EUR 0.50');
+  assert.equal(text('currency', 0, '12.5'), 'At least EUR 12.5');
+  assert.equal(text('number', 2, '0.004'), 'At least 0.004');
+  assert.equal(text('number', 2, '3'), 'At least 3.00');
+});
+
 test('a chip names people it knows, and never shows an identifier', () => {
   const text = (ids, entries, of = PERSON) => conditionText({ op: 'any_of_ids', ids }, of, 'en-GB', new Map(entries));
   assert.equal(text(['p1', 'p2', 'p3'], [['p1', 'Ann'], ['p2', 'Bo'], ['p3', 'Cy']]), 'Ann and 2 more');
@@ -438,7 +448,7 @@ test('a ticked item beyond the first matches is named from its own list', async 
 });
 
 test('a failed request leaves items unnamed, while a list that is gone has none', async () => {
-  for (const [status, text] of [[503, '+…'], [404, '+Unknown item']]) {
+  for (const [status, text] of [[503, '+…'], [404, '+Unknown item'], [403, '+Unknown item']]) {
     const { listed } = open(LOOKUP, { op: 'any_of_ids', ids: ['i9'] }, {
       lookup: async () => ({ status, body: null }),
       items: async () => ({ status, body: null }),
@@ -446,6 +456,21 @@ test('a failed request leaves items unnamed, while a list that is gone has none'
     await settle();
     assert.deepEqual(listed(), [text]);
   }
+});
+
+test('once a search works again, the ticked names that failed before are asked for again', async () => {
+  let works = false;
+  const answer = (body) => (works ? { status: 200, body } : { status: 503, body: null });
+  const { inputs, listed } = open(LOOKUP, { op: 'any_of_ids', ids: ['i9'] }, {
+    lookup: async () => answer({ items: [{ id: 'i1', shown: 'Bolt' }] }),
+    items: async () => answer({ pinned: [{ id: 'i9', values: { title: 'Washer' } }] }),
+  });
+  await settle();
+  assert.deepEqual(listed(), ['+…']);
+  works = true;
+  inputs()[0].fire('keydown', { key: 'Enter' });
+  await settle();
+  assert.deepEqual(listed(), ['+Washer', '-Bolt']);
 });
 
 test('the dialog gives the focus back to what opened it', async () => {

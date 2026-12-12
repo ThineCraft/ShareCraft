@@ -45,7 +45,7 @@ export function createLabels({ source, changed = () => {} }) {
   async function nameItems({ kind: { list, shown } }, ids) {
     const { status, body } = await source.items(list, ids);
     // The list is gone, or not for this person to see: its items have no names here.
-    if (status === 404) return true;
+    if (status === 404 || status === 403) return true;
     if (status !== 200) return false;
     for (const { id, values } of body.pinned) if (values[shown]) names.set(id, values[shown]);
     return true;

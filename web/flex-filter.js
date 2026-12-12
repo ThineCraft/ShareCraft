@@ -12,6 +12,8 @@ import { RELATIVE_PERIODS } from './view-model.js';
 
 // The most people or items that can be ticked.
 const MOST_TICKED = 200;
+// The most decimals a limit is shown with.
+const MOST_DECIMALS = 20;
 const UNKNOWN = { person: 'Unknown person', lookup: 'Unknown item' };
 const A_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -50,10 +52,12 @@ export function conditionText(condition, column, locale, labels) {
     case 'contains':
       return condition.text;
     case 'range': {
-      // Money as in the cells. A number with all its decimals.
-      const write = (value) => (column.kind.kind === 'currency'
-        ? formatValue(column, value, locale)
-        : new Intl.NumberFormat(locale, { maximumFractionDigits: 20 }).format(value));
+      // As in the cells, but with all its decimals when it has more than the column.
+      const write = (value) => {
+        const own = /\.(\d*?)0*$/.exec(value)?.[1].length ?? 0;
+        const decimals = Math.max(column.kind.decimals ?? 0, Math.min(own, MOST_DECIMALS));
+        return formatValue({ ...column, kind: { ...column.kind, decimals } }, value, locale);
+      };
       const { min, max } = condition;
       if (min !== null && max !== null) return `${write(min)}–${write(max)}`;
       return min !== null ? `At least ${write(min)}` : `At most ${write(max)}`;
@@ -290,6 +294,11 @@ function pickEditor({ column, condition, labels }) {
     alone: draft,
   });
 
+  // Looks for the names of what is ticked, also those whose request failed before.
+  const findNames = () => labels.find(column, [...ticked], true).then(() => ticks.draw());
+  // Set by Enter: once a search gets its answer, the names are looked for again too.
+  let retrying = false;
+
   const search = createPickerSearch({
     find(text) {
       status.textContent = 'Searching…';
@@ -303,15 +312,21 @@ function pickEditor({ column, condition, labels }) {
       ticks.draw([...new Set([...ticked, ...matches.map(({ id }) => id)])]);
       // The entry that had the focus may be gone.
       if (focused && !ticks.element.contains(document.activeElement)) input.focus();
+      if (found && retrying) {
+        retrying = false;
+        findNames();
+      }
     },
   });
   input.addEventListener('input', () => search.debounce(input.value.trim()));
   input.addEventListener('keydown', (event) => {
-    if (isEnter(event)) search.now(input.value.trim());
+    if (!isEnter(event)) return;
+    retrying = true;
+    search.now(input.value.trim());
   });
 
   ticks.draw([...ticked]);
-  labels.find(column, [...ticked], true).then(() => ticks.draw());
+  findNames();
   search.now('');
   return {
     element: h('div', {}, input, status, ticks.element),
