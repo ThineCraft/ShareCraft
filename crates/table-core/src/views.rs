@@ -40,7 +40,9 @@ pub struct ViewRecord {
     pub kanban: Option<Kanban>,
     /// Items displayed above the filtered, paged rows.
     pub pinned: Vec<Uuid>,
-    /// Whether this personal view is an automatic copy of a shared view, kept in step with it.
+    /// Whether this personal view is the person's own automatic copy of a shared view or of All
+    /// items, made when they first change it. It is not updated from the original unless the
+    /// person asks.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto: bool,
     /// The fingerprint of the shared view or field list this copy was taken from, if any.

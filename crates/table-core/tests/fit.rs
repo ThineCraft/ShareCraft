@@ -244,6 +244,127 @@ fn chips_with_no_visible_field_fall_back_to_a_table() {
 }
 
 #[test]
+fn chips_view_keeps_its_mode_when_its_lanes_are_lost() {
+    let resolved = resolved(
+        vec![
+            field(1, text(), false, false),
+            field(2, single_choice(), false, false),
+        ],
+        Vec::new(),
+    );
+    let mut stored = chips_view(1, Some(2));
+    stored.kanban = Some(Kanban {
+        column: id(9),
+        order: vec!["New".into()],
+    });
+
+    let (fitted, dropped) = fit_view(&stored, &resolved);
+
+    assert_eq!(dropped, 0);
+    assert_eq!(fitted.mode, ViewMode::Chips);
+    assert_eq!(fitted.kanban, None);
+    assert_eq!(fitted.chips, stored.chips);
+
+    let mut without_chips = stored.clone();
+    without_chips.chips = None;
+    let (fitted, dropped) = fit_view(&without_chips, &resolved);
+    assert_eq!(dropped, 0);
+    assert_eq!(fitted.mode, ViewMode::Chips);
+    assert_eq!(fitted.kanban, None);
+
+    let mut multiple_lanes = stored;
+    multiple_lanes.kanban = Some(Kanban {
+        column: id(3),
+        order: Vec::new(),
+    });
+    let multiple = resolved_with_multiple_lanes();
+    let (fitted, _) = fit_view(&multiple_lanes, &multiple);
+    assert_eq!(fitted.mode, ViewMode::Chips);
+    assert_eq!(fitted.kanban, None);
+}
+
+fn resolved_with_multiple_lanes() -> ResolvedType {
+    resolved(
+        vec![
+            field(1, text(), false, false),
+            field(2, single_choice(), false, false),
+            field(
+                3,
+                ColumnKind::Choice {
+                    choices: Vec::new(),
+                    multiple: true,
+                },
+                false,
+                false,
+            ),
+        ],
+        Vec::new(),
+    )
+}
+
+#[test]
+fn chips_colour_must_not_be_a_multiple_choice_field() {
+    let resolved = resolved(
+        vec![
+            field(1, text(), false, false),
+            field(
+                2,
+                ColumnKind::Choice {
+                    choices: Vec::new(),
+                    multiple: true,
+                },
+                false,
+                false,
+            ),
+        ],
+        Vec::new(),
+    );
+
+    let (fitted, dropped) = fit_view(&chips_view(1, Some(2)), &resolved);
+    assert_eq!(dropped, 1);
+    assert_eq!(fitted.chips.unwrap().colour, None);
+    assert_eq!(
+        check_view(&chips_view(1, Some(2)), &resolved),
+        Err(Some(id(2)))
+    );
+}
+
+#[test]
+fn stored_chips_on_a_type_with_no_visible_field_are_dropped() {
+    let resolved = resolved(vec![field(1, text(), false, true)], Vec::new());
+    let mut stored = chips_view(1, None);
+    stored.mode = ViewMode::Table;
+
+    let (fitted, dropped) = fit_view(&stored, &resolved);
+
+    assert_eq!(dropped, 1);
+    assert_eq!(fitted.mode, ViewMode::Table);
+    assert_eq!(fitted.chips, None);
+    assert_eq!(check_view(&stored, &resolved), Err(Some(id(1))));
+}
+
+#[test]
+fn chips_label_inside_a_group_is_not_a_root_field() {
+    let group = ResolvedGroup {
+        id: id(50),
+        name: "Details".into(),
+        repeating: true,
+        fields: vec![field(5, text(), false, false)],
+        groups: Vec::new(),
+    };
+    let resolved = resolved(vec![field(1, text(), false, false)], vec![group]);
+
+    let (fitted, dropped) = fit_view(&chips_view(5, None), &resolved);
+
+    assert_eq!(dropped, 1);
+    assert_eq!(fitted.chips.unwrap().label, id(1));
+    assert_eq!(
+        check_view(&chips_view(5, None), &resolved),
+        Err(Some(id(5)))
+    );
+}
+
+#[test]
 fn fit_drops_what_the_type_lost() {
     let resolved = resolved(vec![field(1, text(), false, false)], Vec::new());
     let mut stored = view();

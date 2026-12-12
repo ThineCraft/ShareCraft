@@ -110,14 +110,7 @@ fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
 fn kanban_fits(resolved: &ResolvedType, view: &ViewRecord) -> bool {
     view.kanban.as_ref().is_none_or(|kanban| {
         resolved.field(kanban.column).is_some_and(|(field, group)| {
-            group.id == resolved.root.id
-                && matches!(
-                    field.column.kind,
-                    ColumnKind::Choice {
-                        multiple: false,
-                        ..
-                    }
-                )
+            group.id == resolved.root.id && is_single_choice(&field.column.kind)
         })
     })
 }
@@ -131,7 +124,6 @@ fn visible_root_fields(resolved: &ResolvedType) -> impl Iterator<Item = &Resolve
         .iter()
         .filter(|field| !field.uses.hidden)
 }
-
 fn visible_root_field(resolved: &ResolvedType, column: Uuid) -> Option<&ResolvedField> {
     visible_root_fields(resolved).find(|field| field.column.id == column)
 }
@@ -221,7 +213,9 @@ pub fn fit_view(view: &ViewRecord, resolved: &ResolvedType) -> (ViewRecord, usiz
     fitted.sort.retain(|key| sortable(resolved, key.column));
     if !kanban_fits(resolved, &fitted) {
         fitted.kanban = None;
-        fitted.mode = ViewMode::Table;
+        if fitted.mode == ViewMode::Kanban {
+            fitted.mode = ViewMode::Table;
+        }
     }
     let (chips, chips_dropped) = fit_chips(view, resolved);
     fitted.chips = chips;
@@ -284,11 +278,7 @@ pub fn default_view(resolved: &ResolvedType) -> ViewRecord {
         id: Uuid::nil(),
         name: "All items".into(),
         parent: None,
-        columns: resolved
-            .root
-            .fields
-            .iter()
-            .filter(|field| !field.uses.hidden)
+        columns: visible_root_fields(resolved)
             .map(|field| ViewColumn {
                 column: field.column.id,
                 width: None,
