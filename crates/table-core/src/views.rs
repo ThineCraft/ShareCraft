@@ -7,12 +7,17 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::fields::Decimal;
+use crate::json::tagged_enum;
 
-const MAX_SORT_KEYS: usize = 5;
+/// The most columns a view may sort by.
+pub const MAX_SORT_KEYS: usize = 5;
 pub(crate) const MAX_TICKED_VALUES: usize = 200;
-const MAX_PINNED_ITEMS: usize = 50;
-const MIN_COLUMN_WIDTH: u16 = 60;
-const MAX_COLUMN_WIDTH: u16 = 800;
+/// The most items a view may pin.
+pub const MAX_PINNED_ITEMS: usize = 50;
+/// The narrowest fixed column width, in pixels.
+pub const MIN_COLUMN_WIDTH: u16 = 60;
+/// The widest fixed column width, in pixels.
+pub const MAX_COLUMN_WIDTH: u16 = 800;
 const PAGE_SIZES: [u16; 4] = [25, 50, 100, 200];
 /// The longest text a contains filter may hold, in characters.
 pub(crate) const MAX_CONTAINS_CHARS: usize = 1000;
@@ -88,58 +93,61 @@ pub struct Filter {
     pub condition: Condition,
 }
 
-/// A typed filter condition.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum Condition {
-    /// Case-insensitive text containment.
-    Contains {
-        /// Text to find literally.
-        text: String,
-    },
-    /// An inclusive number or currency range with either end open.
-    Range {
-        /// Inclusive lower bound.
-        min: Option<Decimal>,
-        /// Inclusive upper bound.
-        max: Option<Decimal>,
-    },
-    /// A date or date-time range with either end open.
-    Between {
-        /// Inclusive lower bound as a date or RFC 3339 value.
-        from: Option<String>,
-        /// Inclusive upper bound as a date or RFC 3339 value.
-        to: Option<String>,
-    },
-    /// A date period relative to the viewer's time zone.
-    Relative {
-        /// The relative period.
-        period: RelativePeriod,
-    },
-    /// The last or next whole number of weeks, months or years, counted from the viewer's today.
-    RelativeCount {
-        /// Whether the period looks back or ahead.
-        direction: Direction,
-        /// How many units, from 1 to 999.
-        count: u16,
-        /// The unit counted.
-        unit: Unit,
-    },
-    /// A yes/no value.
-    Is {
-        /// The required value.
-        value: bool,
-    },
-    /// Any of the selected choice values.
-    AnyOf {
-        /// Selected stored choice values.
-        values: Vec<String>,
-    },
-    /// Any of the selected person or lookup identifiers.
-    AnyOfIds {
-        /// Selected identifiers.
-        ids: Vec<Uuid>,
-    },
+tagged_enum! {
+    "op", ConditionFields;
+    /// A typed filter condition.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Condition {
+        /// Case-insensitive text containment.
+        Contains {
+            /// Text to find literally.
+            text: String,
+        },
+        /// An inclusive number or currency range with either end open.
+        Range {
+            /// Inclusive lower bound.
+            min: Option<Decimal>,
+            /// Inclusive upper bound.
+            max: Option<Decimal>,
+        },
+        /// A date or date-time range with either end open.
+        Between {
+            /// Inclusive lower bound as a date or RFC 3339 value.
+            from: Option<String>,
+            /// Inclusive upper bound as a date or RFC 3339 value.
+            to: Option<String>,
+        },
+        /// A date period relative to the viewer's time zone.
+        Relative {
+            /// The relative period.
+            period: RelativePeriod,
+        },
+        /// The last or next whole number of weeks, months or years, counted from the viewer's
+        /// today.
+        RelativeCount {
+            /// Whether the period looks back or ahead.
+            direction: Direction,
+            /// How many units, from 1 to 999.
+            count: u16,
+            /// The unit counted.
+            unit: Unit,
+        },
+        /// A yes/no value.
+        Is {
+            /// The required value.
+            value: bool,
+        },
+        /// Any of the selected choice values.
+        AnyOf {
+            /// Selected stored choice values.
+            values: Vec<String>,
+        },
+        /// Any of the selected person or lookup identifiers.
+        AnyOfIds {
+            /// Selected identifiers.
+            ids: Vec<Uuid>,
+        },
+    }
 }
 
 /// A date range relative to the viewer's current date.

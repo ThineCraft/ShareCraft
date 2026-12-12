@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::json::tagged_enum;
+
 const SCHEMA_VERSION: u32 = 1;
 
 /// A person credited on a revision.
@@ -104,64 +106,66 @@ pub struct Choice {
     pub colour: Option<String>,
 }
 
-/// A column's value kind and its settings.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ColumnKind {
-    /// Text, on one line or several.
-    Text {
-        /// Whether the editor accepts several lines.
-        multiline: bool,
-        /// The largest accepted character count.
-        max_length: u32,
-    },
-    /// An arbitrary decimal number.
-    Number {
-        /// Fixed decimal places, or unrestricted when absent.
-        decimals: Option<u8>,
-        /// The inclusive minimum.
-        min: Option<Decimal>,
-        /// The inclusive maximum.
-        max: Option<Decimal>,
-    },
-    /// A monetary decimal.
-    Currency {
-        /// The currency code.
-        code: String,
-        /// Fixed decimal places, from zero through four.
-        decimals: u8,
-    },
-    /// A calendar date, optionally including a time.
-    Date {
-        /// Whether the value includes a time.
-        time: bool,
-    },
-    /// A boolean value.
-    YesNo {
-        /// The default value.
-        default: bool,
-    },
-    /// One or several values selected from a fixed set.
-    Choice {
-        /// Choices in display order.
-        choices: Vec<Choice>,
-        /// Whether several choices may be selected.
-        multiple: bool,
-    },
-    /// One or several people or groups.
-    Person {
-        /// Whether several principals may be selected.
-        multiple: bool,
-        /// Whether groups may be selected too.
-        groups: bool,
-    },
-    /// An item in another list.
-    Lookup {
-        /// The target list.
-        list: Uuid,
-        /// The target column shown to readers.
-        shown: Uuid,
-    },
+tagged_enum! {
+    "kind", ColumnKindFields;
+    /// A column's value kind and its settings.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum ColumnKind {
+        /// Text, on one line or several.
+        Text {
+            /// Whether the editor accepts several lines.
+            multiline: bool,
+            /// The largest accepted character count.
+            max_length: u32,
+        },
+        /// An arbitrary decimal number.
+        Number {
+            /// Fixed decimal places, or unrestricted when absent.
+            decimals: Option<u8>,
+            /// The inclusive minimum.
+            min: Option<Decimal>,
+            /// The inclusive maximum.
+            max: Option<Decimal>,
+        },
+        /// A monetary decimal.
+        Currency {
+            /// The currency code.
+            code: String,
+            /// Fixed decimal places, from zero through four.
+            decimals: u8,
+        },
+        /// A calendar date, optionally including a time.
+        Date {
+            /// Whether the value includes a time.
+            time: bool,
+        },
+        /// A boolean value.
+        YesNo {
+            /// The default value.
+            default: bool,
+        },
+        /// One or several values selected from a fixed set.
+        Choice {
+            /// Choices in display order.
+            choices: Vec<Choice>,
+            /// Whether several choices may be selected.
+            multiple: bool,
+        },
+        /// One or several people or groups.
+        Person {
+            /// Whether several principals may be selected.
+            multiple: bool,
+            /// Whether groups may be selected too.
+            groups: bool,
+        },
+        /// An item in another list.
+        Lookup {
+            /// The target list.
+            list: Uuid,
+            /// The target column shown to readers.
+            shown: Uuid,
+        },
+    }
 }
 
 /// A reusable column definition stored under `columns/`.

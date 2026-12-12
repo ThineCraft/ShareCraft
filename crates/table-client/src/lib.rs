@@ -6,6 +6,7 @@
 
 pub mod protocol;
 pub mod table;
+mod views;
 
 use table::{Table, filter_condition_text, relative_days_text};
 use wasm_bindgen::prelude::*;

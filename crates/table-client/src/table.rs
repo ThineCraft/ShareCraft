@@ -1,16 +1,19 @@
 //! The table's rules as plain Rust: which request each part of the page is waiting for, where
-//! each answer goes, and the two conversions the page asks for. `lib.rs` only passes JSON text in
-//! and out.
+//! each event and answer goes, and the two conversions the page asks for. `lib.rs` only passes
+//! JSON text in and out.
 
 use std::collections::BTreeMap;
 
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use table_core::{
     BoundValue, ColumnKind, Condition, Draft, MAX_RELATIVE_COUNT, bound_parses, condition,
-    count_bounds, parse_bound, period_bounds,
+    count_bounds, from_json, parse_bound, period_bounds, read_tagged,
 };
+use uuid::Uuid;
 
-use crate::protocol::{Config, Effect, Event, Request, Update};
+use crate::protocol::{Config, Effect, Event, Request, RowsScreen, Screen, Update, ViewsScreen};
+use crate::views::{Turn, ViewSession};
 
 /// The answer for an event that changed nothing.
 const NOTHING: &str = r#"{"screen":null,"effects":[]}"#;
@@ -28,70 +31,23 @@ pub enum Session {
     Panel,
 }
 
-/// An answer, routed to the session that sent its request.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Routed {
-    /// The number the request was sent under, so the session can tell its requests apart.
-    pub number: u32,
-    /// The session that asked.
-    pub session: Session,
-    /// The HTTP status, or 0 when the server could not be reached.
-    pub status: u16,
-    /// The answer's JSON body.
-    pub body: Value,
-}
-
-/// The table between events.
-#[derive(Debug)]
-pub struct Table {
-    config: Config,
-    /// The number the next request is sent under. Numbers start at 1 and only go up.
-    next_number: u32,
+/// What the sessions want done: the effects for the page, and who waits for which answer.
+#[derive(Debug, Default)]
+pub struct Outbox {
+    /// The number of the last request. Numbers start at 1 and only go up.
+    last_number: u32,
     /// The session that asked for each request still waiting for its answer.
     waiting: BTreeMap<u32, Session>,
     /// The effects queued for the update of the event being handled.
-    effects: Vec<Effect>,
-    /// Answers that arrived and have not been taken yet.
-    routed: Vec<Routed>,
+    pub effects: Vec<Effect>,
 }
 
-impl Table {
-    /// A table for the list `config` describes.
-    #[must_use]
-    pub fn new(config: Config) -> Self {
-        Self {
-            config,
-            next_number: 1,
-            waiting: BTreeMap::new(),
-            effects: Vec::new(),
-            routed: Vec::new(),
-        }
-    }
-
-    /// A table for the list described by the JSON `text`.
-    ///
-    /// # Errors
-    /// Returns the reason when `text` is not a valid configuration, including a `today` that is
-    /// not a calendar date.
-    pub fn from_json(text: &str) -> Result<Self, String> {
-        let config: Config = serde_json::from_str(text).map_err(|error| error.to_string())?;
-        match parse_bound(&config.today) {
-            Some(BoundValue::Date(_)) if bound_parses(&config.today) => Ok(Self::new(config)),
-            _ => Err("today must be a calendar date, such as 2026-12-11.".to_owned()),
-        }
-    }
-
-    /// The list and what this person may do with it.
-    #[must_use]
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    /// Asks for `request` on behalf of `session` and returns its number. The `send` effect goes
-    /// out with the update of the event being handled.
+impl Outbox {
+    /// Asks for `request` on behalf of `session` and returns its number, which comes back with the
+    /// answer. The `send` effect goes out with the update of the event being handled.
     pub fn send(&mut self, session: Session, request: Request, keepalive: bool) -> u32 {
-        let number = self.next_number;
-        self.next_number = self.next_number.saturating_add(1);
+        self.last_number = self.last_number.saturating_add(1);
+        let number = self.last_number;
         self.waiting.insert(number, session);
         self.effects.push(Effect::Send {
             number,
@@ -101,60 +57,115 @@ impl Table {
         number
     }
 
-    /// Handles one event. An answer to a request that is not waiting changes nothing.
-    pub fn handle(&mut self, event: Event) -> Update {
-        self.route(event);
-        Update {
-            screen: None,
-            effects: std::mem::take(&mut self.effects),
+    /// The session waiting for the answer to request `number`, which is then used up.
+    fn answered(&mut self, number: u32) -> Option<Session> {
+        self.waiting.remove(&number)
+    }
+}
+
+/// The table between events.
+#[derive(Debug)]
+pub struct Table {
+    config: Config,
+    out: Outbox,
+    views: ViewSession,
+    /// Whether the rows on screen no longer match the open view.
+    reload: bool,
+    /// The view bar as the page last drew it.
+    drawn: Option<ViewsScreen>,
+}
+
+impl Table {
+    /// A table for the list `config` describes.
+    #[must_use]
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            out: Outbox::default(),
+            views: ViewSession::new(),
+            reload: false,
+            drawn: None,
         }
     }
 
-    /// Handles one event as JSON and returns the update as JSON. An event that cannot be read,
-    /// or is not known, changes nothing. The queued requests leave only once the update has been
-    /// written out, so a failed write cannot lose them.
+    /// A table for the list described by the JSON `text`.
+    ///
+    /// # Errors
+    /// Returns the reason when `text` is not a valid configuration, including a `today` that is
+    /// not a calendar date.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let config: Config = read(text).map_err(|error| error.to_string())?;
+        match parse_bound(&config.today) {
+            Some(BoundValue::Date(_)) if bound_parses(&config.today) => Ok(Self::new(config)),
+            _ => Err("today must be a calendar date, such as 2026-12-11.".to_owned()),
+        }
+    }
+
+    /// Handles one event as JSON and returns the update as JSON. An event that cannot be read, or
+    /// is not known, and an answer to a request that is not waiting change nothing. The screen is
+    /// sent when it differs from the one last sent. The queued effects leave only once the update
+    /// has been written out, so a failed write cannot lose them.
     pub fn handle_text(&mut self, event: &str) -> String {
-        let Ok(event) = serde_json::from_str::<Event>(event) else {
+        let Ok(event) = read::<Value>(event) else {
             return NOTHING.to_owned();
         };
-        self.route(event);
+        let new_id = event
+            .get("new_id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse().ok());
+        let Ok(event) = read_tagged(event, "event") else {
+            return NOTHING.to_owned();
+        };
+        self.route(event, new_id);
+        let views = self.views.screen(&self.config);
+        let screen = (self.drawn.as_ref() != Some(&views)).then(|| Screen {
+            views: views.clone(),
+            rows: RowsScreen {},
+            panel: None,
+        });
         let update = Update {
-            screen: None,
-            effects: self.effects.clone(),
+            screen,
+            effects: self.out.effects.clone(),
         };
         match serde_json::to_string(&update) {
             Ok(text) => {
-                self.effects.clear();
+                self.out.effects.clear();
+                self.drawn = Some(views);
                 text
             }
             Err(_) => NOTHING.to_owned(),
         }
     }
 
-    /// Routes an answer to the session that asked for it. Any other event changes nothing yet.
-    fn route(&mut self, event: Event) {
-        match event {
+    /// Passes an answer to the session that asked for it, and any other event to the session it
+    /// is for.
+    fn route(&mut self, event: Event, new_id: Option<Uuid>) {
+        let mut turn = Turn::new(&self.config, &mut self.out, new_id);
+        let outcome = match event {
             Event::Answered {
                 number,
                 status,
                 body,
-            } => {
-                if let Some(session) = self.waiting.remove(&number) {
-                    self.routed.push(Routed {
-                        number,
-                        session,
-                        status,
-                        body,
-                    });
-                }
-            }
-        }
+            } => match turn.out.answered(number) {
+                Some(Session::Views) => self.views.answered(number, status, body, &mut turn),
+                // These sessions send nothing yet.
+                Some(Session::Rows | Session::Panel) | None => return,
+            },
+            event => self.views.handle(event, &mut turn),
+        };
+        self.reload |= outcome.reload;
     }
 
-    /// Takes the answers that have arrived since the last call, each with the session that asked.
-    pub fn take_routed(&mut self) -> Vec<Routed> {
-        std::mem::take(&mut self.routed)
+    /// Whether the rows on screen no longer match the open view since the last call.
+    pub fn take_reload(&mut self) -> bool {
+        std::mem::take(&mut self.reload)
     }
+}
+
+/// Reads JSON text as `T`. Going through [`Value`] keeps one reader per type in the WebAssembly,
+/// because answers arrive as values too.
+fn read<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
+    from_json(serde_json::from_str(text)?)
 }
 
 /// The condition a filter dialog's draft stands for, as JSON: `{"ok":true,"condition":...}` with
@@ -162,17 +173,17 @@ impl Table {
 /// dialog.
 #[must_use]
 pub fn filter_condition_text(kind: &str, draft: &str) -> String {
-    let answer = match (
-        serde_json::from_str::<ColumnKind>(kind),
-        serde_json::from_str::<Draft>(draft),
-    ) {
-        (Ok(kind), Ok(draft)) => match condition(&kind, &draft) {
-            Ok(found) => json!({ "ok": true, "condition": found }),
-            Err(reason) => json!({ "ok": false, "reason": reason }),
-        },
-        _ => json!({ "ok": false, "reason": UNREADABLE_DRAFT }),
+    let draft = read::<Value>(draft).and_then(|draft| read_tagged::<Draft, _>(draft, "kind"));
+    let found = match (read::<ColumnKind>(kind), draft) {
+        (Ok(kind), Ok(draft)) => condition(&kind, &draft),
+        _ => Err(UNREADABLE_DRAFT.to_owned()),
     };
-    answer.to_string()
+    // The condition is written as text, like everywhere else: turning it into a `Value` first
+    // would need a second writer in the WebAssembly.
+    match found.and_then(|found| serde_json::to_string(&found).map_err(|error| error.to_string())) {
+        Ok(found) => format!(r#"{{"condition":{found},"ok":true}}"#),
+        Err(reason) => json!({ "ok": false, "reason": reason }).to_string(),
+    }
 }
 
 /// The first and last day of a relative date condition, both inclusive, as JSON
@@ -182,7 +193,7 @@ pub fn relative_days_text(condition: &str, today: &str) -> String {
     let Some(BoundValue::Date(today)) = parse_bound(today).filter(|_| bound_parses(today)) else {
         return "null".to_owned();
     };
-    let bounds = match serde_json::from_str::<Condition>(condition) {
+    let bounds = match read::<Condition>(condition) {
         Ok(Condition::Relative { period }) => Some(period_bounds(period, today)),
         Ok(Condition::RelativeCount {
             direction,
@@ -214,8 +225,8 @@ mod tests {
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use super::{Routed, Session, Table, filter_condition_text, relative_days_text};
-    use crate::protocol::{Event, Request, Update};
+    use super::{Outbox, Session, Table, filter_condition_text, relative_days_text};
+    use crate::protocol::Request;
 
     const NOTHING: &str = r#"{"screen":null,"effects":[]}"#;
 
@@ -242,12 +253,8 @@ mod tests {
         .unwrap()
     }
 
-    fn answered(number: u32, status: u16, body: Value) -> Event {
-        Event::Answered {
-            number,
-            status,
-            body,
-        }
+    fn handle(table: &mut Table, event: &Value) -> Value {
+        serde_json::from_str(&table.handle_text(&event.to_string())).unwrap()
     }
 
     #[test]
@@ -259,114 +266,72 @@ mod tests {
             table.handle_text(r#"{"event":"answered","number":1}"#),
             NOTHING
         );
-        assert!(table.take_routed().is_empty());
     }
 
     #[test]
     fn an_answer_is_used_once() {
         let mut table = table();
-        let row = Uuid::from_u128(3);
-        assert_eq!(table.send(Session::Views, Request::LoadViews, false), 1);
-        assert_eq!(
-            table.send(Session::Panel, Request::GetRow { id: row }, true),
-            2
+        let update = handle(
+            &mut table,
+            &json!({ "event": "started", "remembered": null }),
         );
-
-        // The requests sent so far go out with the update of the next event.
-        let update = table.handle(answered(2, 200, json!({ "id": row })));
-        assert_eq!(update.effects.len(), 2);
         assert_eq!(
-            table.take_routed(),
-            vec![Routed {
-                number: 2,
-                session: Session::Panel,
-                status: 200,
-                body: json!({ "id": row }),
-            }]
+            update["effects"],
+            json!([{
+                "effect": "send", "number": 1, "request": { "request": "load_views" },
+                "keepalive": false
+            }])
         );
+        assert_eq!(update["screen"]["views"]["state"], "loading");
 
-        // The same number again, a number never sent, and an answer for a request that
-        // already got its answer change nothing.
-        assert_eq!(table.handle(answered(2, 200, json!({}))), Update::default());
-        assert_eq!(table.handle(answered(9, 200, json!({}))), Update::default());
-        assert!(table.take_routed().is_empty());
+        // A number never sent changes nothing.
+        let answer = |number: u32, status: u16| {
+            json!({
+                "event": "answered", "number": number, "status": status,
+                "body": {
+                    "shared": [], "personal": [], "default_view": null, "views_version": 0
+                }
+            })
+        };
+        let nothing: Value = serde_json::from_str(NOTHING).unwrap();
+        assert_eq!(handle(&mut table, &answer(9, 200)), nothing);
+
+        let update = handle(&mut table, &answer(1, 200));
+        assert_eq!(update["screen"]["views"]["state"], "ready");
+        // The same number again changes nothing.
+        assert_eq!(handle(&mut table, &answer(1, 503)), nothing);
     }
 
     #[test]
-    fn an_answer_goes_to_the_session_that_asked() {
-        let mut table = table();
-        table.send(Session::Views, Request::LoadViews, false);
-        table.send(Session::Rows, Request::LoadViews, false);
-        table.handle(answered(2, 0, Value::Null));
-        table.handle(answered(1, 200, json!([])));
-        assert_eq!(
-            table.take_routed(),
-            vec![
-                Routed {
-                    number: 2,
-                    session: Session::Rows,
-                    status: 0,
-                    body: Value::Null,
-                },
-                Routed {
-                    number: 1,
-                    session: Session::Views,
-                    status: 200,
-                    body: json!([]),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn two_requests_from_one_session_keep_their_numbers() {
-        let mut table = table();
-        let first = table.send(
-            Session::Panel,
-            Request::GetRow {
-                id: Uuid::from_u128(4),
-            },
-            false,
-        );
-        let second = table.send(
-            Session::Panel,
-            Request::GetRow {
-                id: Uuid::from_u128(5),
-            },
-            false,
-        );
-        assert_eq!((first, second), (1, 2));
-        // Answered in reverse order: each answer still names the request it answers.
-        table.handle(answered(2, 200, json!({ "answer": "second" })));
-        table.handle(answered(1, 200, json!({ "answer": "first" })));
-        let routed = table.take_routed();
-        assert_eq!(
-            routed
-                .iter()
-                .map(|r| (r.number, r.body.clone()))
-                .collect::<Vec<_>>(),
-            vec![
-                (2, json!({ "answer": "second" })),
-                (1, json!({ "answer": "first" })),
-            ]
-        );
-        assert!(routed.iter().all(|r| r.session == Session::Panel));
+    fn a_request_remembers_the_session_that_asked() {
+        let mut out = Outbox::default();
+        let row = |id: u128| Request::GetRow {
+            id: Uuid::from_u128(id),
+        };
+        assert_eq!(out.send(Session::Panel, row(4), false), 1);
+        assert_eq!(out.send(Session::Rows, Request::LoadViews, false), 2);
+        assert_eq!(out.send(Session::Panel, row(5), true), 3);
+        assert_eq!(out.effects.len(), 3);
+        // Answers may come in any order, and each is used once.
+        assert_eq!(out.answered(3), Some(Session::Panel));
+        assert_eq!(out.answered(2), Some(Session::Rows));
+        assert_eq!(out.answered(1), Some(Session::Panel));
+        assert_eq!(out.answered(1), None);
+        assert_eq!(out.answered(4), None);
     }
 
     #[test]
     fn an_answer_without_a_body_is_still_used() {
         let mut table = table();
-        table.send(Session::Rows, Request::LoadViews, false);
-        table.handle_text(r#"{"event":"answered","number":1,"status":204}"#);
-        assert_eq!(
-            table.take_routed(),
-            vec![Routed {
-                number: 1,
-                session: Session::Rows,
-                status: 204,
-                body: Value::Null,
-            }]
+        handle(
+            &mut table,
+            &json!({ "event": "started", "remembered": null }),
         );
+        let update = handle(
+            &mut table,
+            &json!({ "event": "answered", "number": 1, "status": 204 }),
+        );
+        assert_eq!(update["screen"]["views"]["state"], "failed");
     }
 
     #[test]

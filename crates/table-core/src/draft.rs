@@ -15,8 +15,11 @@ use crate::views::{
 };
 
 /// What a filter dialog holds for one column. Text is kept as typed.
+///
+/// As JSON it is an object whose `kind` names the variant, read with
+/// [`read_tagged`](crate::read_tagged).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum Draft {
     /// Text to find, for a text column.
     Contains {

@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use table_core::{Filter, ResolvedType, SortKey, ViewRecord};
+use table_core::{Chips, Condition, Filter, Kanban, ResolvedType, SortKey, ViewMode, ViewRecord};
 use uuid::Uuid;
 
 /// The list as the page resolved it, and what this person may do with it.
@@ -35,8 +35,13 @@ pub struct Can {
 
 /// Something that happened on the page. An event that cannot be read, or is not known, changes
 /// nothing.
+///
+/// Beside its own fields every event carries `new_id`, a fresh identifier made by the page. It is
+/// used when the event makes the client create a view.
+///
+/// As JSON it is an object whose `event` names the variant, read with [`table_core::read_tagged`].
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum Event {
     /// The server answered request `number`. `status` is 0 when the server could not be reached.
     Answered {
@@ -47,6 +52,104 @@ pub enum Event {
         /// The answer's JSON body; `null` when the answer has none.
         #[serde(default)]
         body: Value,
+    },
+    /// The page is ready. Asks for the list's views.
+    Started {
+        /// The view this browser showed last, if any.
+        remembered: Option<Uuid>,
+    },
+    /// The save timer fired.
+    SaveTimer {},
+    /// The page is being left or hidden.
+    Leaving {},
+    /// Save again what failed, or load the views again if that failed.
+    RetrySave {},
+    /// Open a view.
+    OpenView {
+        /// A shared view, or one of the person's own; `None` for All items.
+        id: Option<Uuid>,
+    },
+    /// Filter a column.
+    SetFilter {
+        /// The column to filter.
+        column: Uuid,
+        /// The condition, or `None` to remove the column's filter.
+        condition: Option<Condition>,
+    },
+    /// Remove every filter and sort.
+    ClearAll {},
+    /// Sort by a column: descending first, then ascending, then not at all.
+    CycleSort {
+        /// The column whose sort button was pressed.
+        column: Uuid,
+    },
+    /// Give a column a fixed width.
+    SetWidth {
+        /// The column.
+        column: Uuid,
+        /// The width in pixels. It is rounded, and kept within the limits.
+        px: f64,
+    },
+    /// Show the items as a table, as chips or in lanes.
+    SetMode {
+        /// The new presentation.
+        mode: ViewMode,
+    },
+    /// Change how many rows a page shows.
+    SetPageSize {
+        /// 25, 50, 100 or 200.
+        size: u16,
+    },
+    /// Pin an item above the others, or unpin it.
+    TogglePin {
+        /// The item.
+        row: Uuid,
+    },
+    /// Apply the view editor.
+    EditView {
+        /// The view's name. Used only for a view the person made.
+        name: Option<String>,
+        /// The shown columns in order. The editor lists only the item's own visible fields; other
+        /// columns of the view keep their place.
+        columns: Vec<Uuid>,
+        /// The chip settings, or `None` to leave them as they are.
+        chips: Option<Chips>,
+        /// The lane settings, or `None` to leave them as they are.
+        kanban: Option<Kanban>,
+    },
+    /// Make a view of the person's own from the open one, and open it.
+    NewView {
+        /// Its name.
+        name: String,
+    },
+    /// Go back to the shared view, or to all items.
+    ResetView {},
+    /// Keep the person's copy although the shared view or the list's fields changed.
+    KeepMine {},
+    /// Write the person's copy to its shared view.
+    Publish {
+        /// The shared view's name from now on.
+        name: String,
+    },
+    /// As `Publish`, after the person agreed to replace a shared view that changed.
+    PublishAnyway {
+        /// The shared view's name from now on.
+        name: String,
+    },
+    /// Make a shared view from the open one, and open it. `new_id` becomes its identifier.
+    SaveAsShared {
+        /// Its name.
+        name: String,
+    },
+    /// Make the open shared view, or All items, the one that opens first for everyone.
+    MakeDefault {},
+    /// Delete the open view. The person is asked first.
+    DeleteView {},
+    /// The person agreed to a question. `PublishOver` is answered with `PublishAnyway` instead,
+    /// which carries the name.
+    Confirmed {
+        /// The question that was asked.
+        question: Question,
     },
 }
 
@@ -70,9 +173,126 @@ pub struct Screen {
     pub panel: Option<PanelScreen>,
 }
 
-/// The view bar and its menus. Its contents are added with the views.
+/// The view bar and its menus.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ViewsScreen {
+    /// Whether the views are loaded. Until they are, the other fields hold an unchanged
+    /// All items with an empty title, menu and command list.
+    pub state: LoadState,
+    /// The open view with the settings on screen: for a changed shared view, the person's copy.
+    pub current: ViewRecord,
+    /// The open view's name. A copy goes by its shared view's name.
+    pub title: String,
+    /// Whether the open view is the person's copy of a shared view or of All items.
+    pub changed: bool,
+    /// The views to choose from.
+    pub menu: Menu,
+    /// Why the open copy may be out of date, if it may be.
+    pub note: Option<Note>,
+    /// How many stored settings of the open view no longer fit the list and were left out.
+    pub dropped: usize,
+    /// How far the saves are, those of views no longer open included.
+    pub save: SaveState,
+    /// Whether leaving the page now could lose a change: a save failed, a request that changes
+    /// views is out, or what is waiting is too large to send while the page closes.
+    pub cannot_finish: bool,
+    /// What the person may do with the open view.
+    pub commands: Vec<Command>,
+}
+
+/// Whether a part of the page has its data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadState {
+    /// The data was asked for.
+    Loading,
+    /// The data is here.
+    Ready,
+    /// The data could not be read.
+    Failed,
+}
+
+/// The views to choose from, in menu order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ViewsScreen {}
+pub struct Menu {
+    /// All items, then the shared views.
+    pub shared: Vec<MenuView>,
+    /// The views this person made.
+    pub own: Vec<MenuView>,
+}
+
+/// One view in the menu.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MenuView {
+    /// What `OpenView` takes; `None` for All items.
+    pub id: Option<Uuid>,
+    /// Its name.
+    pub name: String,
+    /// Whether the person has a changed copy of it, marked with a star.
+    pub changed: bool,
+    /// Whether it opens first on this list.
+    pub default: bool,
+    /// Whether it is the open view.
+    pub open: bool,
+}
+
+/// Why a copy may be out of date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Note {
+    /// The shared view changed since the copy was made, or the copy doesn't say what it was made
+    /// from.
+    SharedChanged,
+    /// The same for a copy of All items and the list's visible fields.
+    FieldsChanged,
+}
+
+/// How far the saves of the person's views are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveState {
+    /// Every change is stored.
+    Saved,
+    /// A change is waiting to be sent.
+    Waiting,
+    /// A request is out.
+    Saving,
+    /// A save failed and waits for `RetrySave`.
+    Failed,
+}
+
+/// Something the person may do with the open view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Command {
+    /// Make a view of their own from it.
+    NewView,
+    /// Change its name in the view editor.
+    Rename,
+    /// Go back to the shared view or to all items.
+    ResetView,
+    /// Write their copy to its shared view.
+    Publish,
+    /// Make a shared view from it.
+    SaveAsShared,
+    /// Make it open first for everyone.
+    MakeDefault,
+    /// Delete it.
+    DeleteView,
+}
+
+impl Command {
+    /// Every command, in menu order.
+    pub const ALL: [Self; 7] = [
+        Self::NewView,
+        Self::Rename,
+        Self::ResetView,
+        Self::Publish,
+        Self::SaveAsShared,
+        Self::MakeDefault,
+        Self::DeleteView,
+    ];
+}
 
 /// The rows of the table. Its contents are added with the rows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -96,7 +316,8 @@ pub enum Effect {
         /// Whether the request must finish after the page is left.
         keepalive: bool,
     },
-    /// Start the timer that saves a change once the person has stopped typing.
+    /// Start the timer that saves a change, or start it again if it is running. It sends
+    /// `save_timer` when it fires.
     StartSaveTimer {
         /// The delay in milliseconds.
         ms: u32,
@@ -104,9 +325,10 @@ pub enum Effect {
     /// Cancel the save timer.
     StopSaveTimer,
     /// Remember, in this browser, the last view opened on this list, so it is the one shown next
-    /// time. `None` when no view is open.
+    /// time. `None` for All items, and for a view the person did not choose, so that the list's
+    /// default opens next time.
     Remember {
-        /// The view's identifier, if it has one.
+        /// The view's identifier; the shared view's for a copy of one.
         view: Option<Uuid>,
     },
     /// Ask the person a question and wait for the answer.
@@ -226,14 +448,14 @@ pub struct QueryBody {
 }
 
 /// A question the page asks the person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Question {
     /// Changes will be lost if the page moves on.
     Discard,
     /// Deletes an item.
     DeleteRow,
-    /// Deletes a shared view.
+    /// Deletes the open view.
     DeleteView,
     /// Publishes a copy over a shared view that has changed since it was copied.
     PublishOver,
