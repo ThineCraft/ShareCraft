@@ -5,6 +5,7 @@
 // flex-pager.js. Chips and lanes replace the table; while they are on screen it is hidden.
 
 import { createCellEditor } from './cell-editor.js';
+import { choiceBadge } from './choice-badge.js';
 import { contentWidths, createColumnWidths } from './column-widths.js';
 import { h } from './common.js';
 import { readOnlyGroup } from './item-groups.js';
@@ -276,17 +277,12 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
     return button;
   }
 
-  // A value's content: for a choice its text with its colour as a mark beside it, or plain text.
+  // A value's content: a badge for each choice, or plain text.
   function contentOf(column, value) {
     if (column.kind.kind !== 'choice' || value === null || value === undefined) {
       return [format.text(column, value)];
     }
-    return [value].flat().map((text) => {
-      const mark = h('span', { class: 'choice-mark', 'aria-hidden': 'true' });
-      const colour = column.kind.choices.find((choice) => choice.value === text)?.colour;
-      if (colour) mark.style.backgroundColor = colour;
-      return h('span', { class: 'choice-badge' }, mark, h('span', {}, text));
-    });
+    return [value].flat().map((text) => choiceBadge(column.kind, text));
   }
 
   // The columns keep their widths while a cell is open: they must not move under the typing.

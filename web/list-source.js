@@ -71,7 +71,8 @@ export function routeOf(request, listId, timeZone) {
  * no page.
  *
  * `send(request, { keepalive })` resolves to `{ status, body }` and never rejects. `people` and
- * `lookup` search the field's choices while the person types; they resolve the same way.
+ * `lookup` search the field's choices while the person types; they resolve the same way. So does
+ * `items(list, ids)`, which reads at most 50 items of another list: they are the answer's `pinned`.
  */
 export function listSource({ listId, timeZone, api, fetch }) {
   const call = async (method, path, body) => {
@@ -115,6 +116,8 @@ export function listSource({ listId, timeZone, api, fetch }) {
       call('GET', `/lists/${seg(listId)}/people?q=${seg(text)}&column=${seg(column)}`),
     lookup: (column, text) =>
       call('GET', `/lists/${seg(listId)}/lookup/${seg(column)}?q=${seg(text)}`),
+    items: (list, ids) =>
+      call('POST', `/lists/${seg(list)}/query`, { filters: [], sort: [], pinned: ids, offset: 0, limit: 1, tz: timeZone }),
   };
 }
 

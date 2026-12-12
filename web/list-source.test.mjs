@@ -213,6 +213,16 @@ test('people and lookup search the field with the query text encoded', async () 
   ]);
 });
 
+test('items of another list are asked for by their identifiers, as pins of an empty query', async () => {
+  const { api, calls } = fakeApi();
+  await listSource({ listId: LIST, timeZone: 'UTC', api, fetch: fakeFetch().fetch }).items(VIEW, [ITEM]);
+  assert.deepEqual(calls, [{
+    method: 'POST',
+    path: `/lists/${VIEW}/query`,
+    body: { filters: [], sort: [], pinned: [ITEM], offset: 0, limit: 1, tz: 'UTC' },
+  }]);
+});
+
 test('the package refetch passes its options and rejects an error status', async () => {
   const { fetch, calls } = fakeFetch();
   await packageRefetch({ fetch })({ cache: 'reload' });

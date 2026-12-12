@@ -239,7 +239,8 @@ export function toQuery(view, offset, tz, saved, resolved = null) {
   };
 }
 
-const collectColumns = (group, columns) => {
+/** Adds the columns of `group` and of the groups in it to the map `columns`, by identifier. */
+export const collectColumns = (group, columns) => {
   for (const field of group?.fields ?? []) {
     if (field.column && typeof field.column === 'object') columns.set(field.column.id, field.column);
   }

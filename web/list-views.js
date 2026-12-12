@@ -6,9 +6,9 @@ import {
   seg,
   showMessage,
 } from './common.js';
+import { dialogShell, openDialog } from './flex-dialog.js';
 import { setupMenu } from './menu.js';
 import { createPickerSearch } from './picker-search.js';
-import { dragToClose, phoneShellNow } from './sheet.js';
 import {
   RELATIVE_PERIODS,
   cycleSort,
@@ -877,29 +877,6 @@ export function createListViews({
     input.addEventListener('input', () => search.debounce(input.value.trim()));
     search.now('');
     return editor(h('div', { class: 'list-search' }, input, list), input, () => ids.size ? { op: 'any_of_ids', ids: [...ids] } : null, () => search.cancel());
-  }
-
-  function dialogShell(title, ...contents) {
-    return h('dialog', { class: 'list-view-dialog', 'aria-label': title },
-      h('div', { class: 'sheet-handle', 'aria-hidden': 'true' }),
-      h('div', { class: 'sheet-head' }, h('h2', {}, title)),
-      ...contents);
-  }
-
-  function openDialog(dialog, opener, cancelWork = null, afterClose = null) {
-    document.body.append(dialog);
-    const phone = phoneShellNow();
-    dialog.classList.toggle('shell-sheet', phone);
-    dialog.showModal();
-    const stopDrag = phone ? dragToClose(dialog, () => dialog.close(), { handle: dialog.querySelector('.sheet-handle') }) : null;
-    dialog.addEventListener('close', () => {
-      cancelWork?.();
-      stopDrag?.();
-      dialog.remove();
-      afterClose?.();
-    }, { once: true });
-    opener?.setAttribute('aria-expanded', 'true');
-    dialog.addEventListener('close', () => opener?.setAttribute('aria-expanded', 'false'), { once: true });
   }
 
   function askName(title, initial) {

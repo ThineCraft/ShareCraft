@@ -1,16 +1,18 @@
 // The list page on the Rust table client. Reachable only by its address until it replaces list.html.
 // This module loads the list and the WebAssembly, creates the parts that draw and send, and starts
-// the client. The parts that come later (the view bar, chips, lanes, the item panel) hook in here.
+// the client. The parts that come later (the view bar, cards, lanes, the item panel) hook in here.
 
 import { api, confirmDialog, messageFor, queryId, regionalSettings, requireMe, seg, setupTopbar, showCrumbs, siteChrome } from './common.js';
 import { hydrateResolved } from './list-page-model.js';
 import { formatValue } from './list-values.js';
 import { listSource, packageRefetch } from './list-source.js';
+import { create as createStrip } from './filter-strip.js';
 import { create as createPager } from './flex-pager.js';
 import { create as createTable } from './flex-table.js';
 import { createPort } from './table-port.js';
 import { loadTable } from './table-wasm.js';
 import { showToast } from './toast.js';
+import { collectColumns } from './view-model.js';
 
 const $ = (id) => document.getElementById(id);
 const MISSING = 'This list does not exist, or you do not have access to it.';
@@ -80,12 +82,27 @@ async function boot() {
 
   // The parts send through the port, which draws them.
   const send = (event) => port.send(event);
+  // A toast lies over the page, so nothing moves, and is read aloud once. Several in a row show as one.
+  const say = (text) => showToast(text, { replace: true });
+  const strip = createStrip({
+    root: $('filters-root'),
+    send,
+    columns: collectColumns(config.resolved.root, new Map()),
+    source,
+    wasm,
+    locale: settings.language,
+    today: () => todayIn(settings.timeZone),
+    hooks: { say, rows: () => table.focus('rows') },
+  });
   const pager = createPager({ root: $('pager-root'), send, format });
-  const table = createTable({ root: $('table-root'), send, format, groups: config.resolved.root.groups });
+  const table = createTable({
+    root: $('table-root'), send, format, groups: config.resolved.root.groups, hooks: { filter: strip.open },
+  });
   const port = createPort({
     client,
     source,
     draw: (screen) => {
+      strip.draw(screen);
       pager.draw(screen);
       table.draw(screen);
     },
@@ -95,9 +112,7 @@ async function boot() {
         const asked = QUESTIONS[question];
         return asked ? confirmDialog(asked.text, asked.label) : false;
       },
-      // A toast lies over the page, so nothing moves, and is read aloud once. Several saves in a row
-      // show one toast.
-      say: (text) => showToast(text, { replace: true }),
+      say,
       focus: (target) => table.focus(target),
       highlight: (row) => table.highlight(row),
     },

@@ -219,7 +219,20 @@ class Element extends Node {
 
   get focusable() {
     return this.isConnected
+      && !this.closest('[hidden]')
       && (['BUTTON', 'INPUT', 'SELECT'].includes(this.tagName) || this.hasAttribute('tabindex'));
+  }
+
+  /** Opens a dialog. Closing it gives the focus back to what had it. */
+  showModal() {
+    this.open = true;
+    this.before = globalThis.document.activeElement;
+  }
+
+  close() {
+    this.open = false;
+    this.before.focus();
+    this.fire('close');
   }
 
   focus() {
