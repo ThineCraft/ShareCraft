@@ -4,7 +4,9 @@
 //! Everything crosses to JavaScript as JSON text. The rules live in [`table`] and [`protocol`] as
 //! plain Rust, so ordinary tests run them; this file only exposes them to JavaScript.
 
+mod answers;
 pub mod protocol;
+mod rows;
 pub mod table;
 mod views;
 

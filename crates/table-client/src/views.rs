@@ -10,13 +10,13 @@
 //!
 //! What a change does to a view's settings is in `edit`, and what the page draws in `screen`.
 
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use table_core::{
-    ResolvedType, ViewRecord, check_view, default_view, fields_fingerprint, fit_view, from_json,
+    ResolvedType, ViewRecord, check_view, default_view, fields_fingerprint, fit_view,
 };
 use uuid::Uuid;
 
+use crate::answers::{self, blamed, error_code, succeeded, take};
 use crate::protocol::{Can, Command, Config, Effect, Event, Note, Question, Request};
 use crate::table::{Outbox, Session};
 use edit::{BAD_NAME, clean_name, free_name};
@@ -261,9 +261,9 @@ enum Load {
     Ready,
 }
 
-/// What one event gives the views to work with.
+/// What one event gives the sessions to work with.
 pub(crate) struct Turn<'a> {
-    config: &'a Config,
+    pub(crate) config: &'a Config,
     pub(crate) out: &'a mut Outbox,
     /// A fresh identifier made by the page, until it is used.
     new_id: Option<Uuid>,
@@ -288,21 +288,25 @@ impl<'a> Turn<'a> {
         self.out.send(Session::Views, request, self.keepalive)
     }
 
-    fn effect(&mut self, effect: Effect) {
+    pub(crate) fn effect(&mut self, effect: Effect) {
         self.out.effects.push(effect);
     }
 
-    fn say(&mut self, text: impl Into<String>) {
+    pub(crate) fn say(&mut self, text: impl Into<String>) {
         self.effect(Effect::Say { text: text.into() });
     }
 }
 
-/// What an event did to the views.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Whether an event to the views left rows on screen that no longer match the open view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
-pub(crate) struct Outcome {
-    /// Whether the rows on screen no longer match the open view, so they must be read again.
-    pub(crate) reload: bool,
+pub(crate) enum Reload {
+    /// They still match.
+    No,
+    /// Only the pinned items changed. The rows are read again on the same page.
+    SamePage,
+    /// They are read again from the first page.
+    FirstPage,
 }
 
 /// The list's views and the one that is open.
@@ -340,7 +344,7 @@ impl ViewSession {
     }
 
     /// Handles an event of the page. Until the views are loaded, only those that load them count.
-    pub(crate) fn handle(&mut self, event: Event, turn: &mut Turn<'_>) -> Outcome {
+    pub(crate) fn handle(&mut self, event: Event, turn: &mut Turn<'_>) -> Reload {
         self.turn(turn, |views, turn| match (&views.load, event) {
             (Load::Ready, event) => views.act(event, turn),
             (Load::Start | Load::Failed, Event::Started { remembered }) => {
@@ -359,7 +363,7 @@ impl ViewSession {
         status: u16,
         body: Value,
         turn: &mut Turn<'_>,
-    ) -> Outcome {
+    ) -> Reload {
         self.turn(turn, |views, turn| {
             if matches!(views.load, Load::Asked(asked) if asked == number) {
                 views.loaded(status, body, turn);
@@ -376,35 +380,42 @@ impl ViewSession {
     }
 
     /// Runs one step, sends what has become due, and compares what the rows depend on.
-    fn turn(
-        &mut self,
-        turn: &mut Turn<'_>,
-        step: impl FnOnce(&mut Self, &mut Turn<'_>),
-    ) -> Outcome {
+    fn turn(&mut self, turn: &mut Turn<'_>, step: impl FnOnce(&mut Self, &mut Turn<'_>)) -> Reload {
         let resolved = &turn.config.resolved;
         let before = self.shown(resolved);
         step(self, turn);
         if !matches!(self.load, Load::Ready) {
-            return Outcome::default();
+            return Reload::No;
         }
         self.advance_action(turn);
         if self.shown(resolved).is_none() {
             self.open_view(self.home(), false, turn);
         }
         self.send_saves(turn);
-        let same_rows = match (before, self.shown(resolved)) {
-            (Some((before, _)), Some((after, _))) => {
-                before.filters == after.filters
+        match (before, self.shown(resolved)) {
+            (Some((before, _)), Some((after, _)))
+                if !turn.opened
+                    && before.filters == after.filters
                     && before.sort == after.sort
-                    && before.pinned == after.pinned
                     && before.page_size == after.page_size
-                    && before.mode == after.mode
+                    && before.mode == after.mode =>
+            {
+                if before.pinned == after.pinned {
+                    Reload::No
+                } else {
+                    Reload::SamePage
+                }
             }
-            _ => false,
-        };
-        Outcome {
-            reload: turn.opened || !same_rows,
+            _ => Reload::FirstPage,
         }
+    }
+
+    /// The open view as the rows need it, or `None` until the views are loaded.
+    pub(crate) fn current(&self, resolved: &ResolvedType) -> Option<ViewRecord> {
+        let (view, _) = self
+            .shown(resolved)
+            .filter(|_| matches!(self.load, Load::Ready))?;
+        Some(view)
     }
 
     // Loading, and looking views up.
@@ -1291,10 +1302,6 @@ impl ViewSession {
     }
 }
 
-fn succeeded(status: u16) -> bool {
-    (200..300).contains(&status)
-}
-
 /// Whether the server may have done what an unusable answer of this `status` is about. It did not
 /// when it refused.
 fn unknown_outcome(status: u16) -> bool {
@@ -1310,20 +1317,6 @@ fn own_views(body: &mut Value) -> Option<Vec<(ViewRecord, i32)>> {
         .collect()
 }
 
-/// Takes `name` out of an answer, or `None` when it is absent or of another type. A `null` is
-/// absent unless `T` has a place for it.
-fn take<T: DeserializeOwned>(body: &mut Value, name: &str) -> Option<T> {
-    from_json(body.get_mut(name)?.take()).ok()
-}
-
-/// The code the server gives for a refusal, or an empty text.
-fn error_code(body: &Value) -> String {
-    body.get("error")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
 /// As [`clean_name`], and says why when the name can't be used.
 fn usable_name(name: &str, turn: &mut Turn<'_>) -> Option<String> {
     let name = clean_name(name);
@@ -1333,31 +1326,16 @@ fn usable_name(name: &str, turn: &mut Turn<'_>) -> Option<String> {
     name
 }
 
-/// The sentence for a request the server refused or never answered.
+/// As [`answers::refusal`], with the sentences for refusals that only a save of a view gets.
 fn refusal(status: u16, error: &str, body: &Value, resolved: &ResolvedType) -> String {
     let text = match (status, error) {
-        (0, _) => "The server could not be reached. Try again.",
-        (401, _) => "You were signed out. Sign in and try again.",
-        (403, _) => "You don’t have permission to do that.",
-        (404, _) => "That could not be found. Reload the page and try again.",
         (413, _) => "This view has too many settings to save. Remove some and try again.",
         (_, "name_taken") => NAME_TAKEN,
         (_, "views_changed") => "Someone else changed the shared views. Check them and try again.",
-        (_, "invalid_view") => {
-            let field = body
-                .get("column")
-                .and_then(Value::as_str)
-                .and_then(|column| column.parse().ok())
-                .and_then(|column| resolved.field(column));
-            if let Some((field, _)) = field {
-                return format!(
-                    "The view’s setting for {} can’t be used. Change or remove it and try again.",
-                    field.column.name
-                );
-            }
+        (_, "invalid_view") if blamed(body, resolved).is_none() => {
             "The view’s name or one of its settings can’t be used, or the list already has 50 views."
         }
-        _ => "The server could not do that. Try again.",
+        _ => return answers::refusal(status, error, body, resolved),
     };
     text.to_owned()
 }

@@ -2,8 +2,6 @@
 //! each event and answer goes, and the two conversions the page asks for. `lib.rs` only passes
 //! JSON text in and out.
 
-use std::collections::BTreeMap;
-
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use table_core::{
@@ -12,8 +10,9 @@ use table_core::{
 };
 use uuid::Uuid;
 
-use crate::protocol::{Config, Effect, Event, Request, RowsScreen, Screen, Update, ViewsScreen};
-use crate::views::{Turn, ViewSession};
+use crate::protocol::{Config, Effect, Event, LoadState, Question, Request, Screen};
+use crate::rows::RowSession;
+use crate::views::{Reload, Turn, ViewSession};
 
 /// The answer for an event that changed nothing.
 const NOTHING: &str = r#"{"screen":null,"effects":[]}"#;
@@ -37,7 +36,7 @@ pub struct Outbox {
     /// The number of the last request. Numbers start at 1 and only go up.
     last_number: u32,
     /// The session that asked for each request still waiting for its answer.
-    waiting: BTreeMap<u32, Session>,
+    waiting: Vec<(u32, Session)>,
     /// The effects queued for the update of the event being handled.
     pub effects: Vec<Effect>,
 }
@@ -48,7 +47,7 @@ impl Outbox {
     pub fn send(&mut self, session: Session, request: Request, keepalive: bool) -> u32 {
         self.last_number = self.last_number.saturating_add(1);
         let number = self.last_number;
-        self.waiting.insert(number, session);
+        self.waiting.push((number, session));
         self.effects.push(Effect::Send {
             number,
             request: Box::new(request),
@@ -57,9 +56,15 @@ impl Outbox {
         number
     }
 
+    /// The number of the last request sent, or 0 before the first.
+    pub(crate) fn last_number(&self) -> u32 {
+        self.last_number
+    }
+
     /// The session waiting for the answer to request `number`, which is then used up.
     fn answered(&mut self, number: u32) -> Option<Session> {
-        self.waiting.remove(&number)
+        let at = self.waiting.iter().position(|(sent, _)| *sent == number)?;
+        Some(self.waiting.swap_remove(at).1)
     }
 }
 
@@ -69,10 +74,9 @@ pub struct Table {
     config: Config,
     out: Outbox,
     views: ViewSession,
-    /// Whether the rows on screen no longer match the open view.
-    reload: bool,
-    /// The view bar as the page last drew it.
-    drawn: Option<ViewsScreen>,
+    rows: RowSession,
+    /// The screen the page last drew, as JSON. Empty before the first.
+    drawn: String,
 }
 
 impl Table {
@@ -83,8 +87,8 @@ impl Table {
             config,
             out: Outbox::default(),
             views: ViewSession::new(),
-            reload: false,
-            drawn: None,
+            rows: RowSession::new(),
+            drawn: String::new(),
         }
     }
 
@@ -118,47 +122,77 @@ impl Table {
         };
         self.route(event, new_id);
         let views = self.views.screen(&self.config);
-        let screen = (self.drawn.as_ref() != Some(&views)).then(|| Screen {
-            views: views.clone(),
-            rows: RowsScreen {},
+        let current = (views.state == LoadState::Ready).then_some(&views.current);
+        let rows = self.rows.screen(current, views.state, &self.config);
+        let screen = Screen {
+            views,
+            rows,
             panel: None,
-        });
-        let update = Update {
-            screen,
-            effects: self.out.effects.clone(),
         };
-        match serde_json::to_string(&update) {
-            Ok(text) => {
-                self.out.effects.clear();
-                self.drawn = Some(views);
-                text
-            }
-            Err(_) => NOTHING.to_owned(),
-        }
+        // The screens are compared as they are written, because comparing and copying every type
+        // in them takes much more room in the WebAssembly.
+        let (Ok(screen), Ok(effects)) = (
+            serde_json::to_string(&screen),
+            serde_json::to_string(&self.out.effects),
+        ) else {
+            return NOTHING.to_owned();
+        };
+        self.out.effects.clear();
+        let changed = if screen == self.drawn {
+            "null"
+        } else {
+            &screen
+        };
+        let update = format!(r#"{{"screen":{changed},"effects":{effects}}}"#);
+        self.drawn = screen;
+        update
     }
 
     /// Passes an answer to the session that asked for it, and any other event to the session it
-    /// is for.
+    /// is for. Then the rows follow what the event did to the open view.
     fn route(&mut self, event: Event, new_id: Option<Uuid>) {
         let mut turn = Turn::new(&self.config, &mut self.out, new_id);
-        let outcome = match event {
-            Event::Answered {
-                number,
-                status,
-                body,
-            } => match turn.out.answered(number) {
-                Some(Session::Views) => self.views.answered(number, status, body, &mut turn),
-                // These sessions send nothing yet.
-                Some(Session::Rows | Session::Panel) | None => return,
+        let session = match &event {
+            Event::Answered { number, .. } => match turn.out.answered(*number) {
+                Some(session) => session,
+                None => return,
             },
-            event => self.views.handle(event, &mut turn),
+            Event::GoToPage { .. }
+            | Event::ToggleDetails { .. }
+            | Event::StartCell { .. }
+            | Event::FinishCell { .. }
+            | Event::CancelCell {}
+            | Event::DropCard { .. }
+            | Event::MoreCards { .. }
+            | Event::DeleteRow { .. }
+            | Event::Refresh {}
+            | Event::Confirmed {
+                question: Question::DeleteRow,
+            } => Session::Rows,
+            _ => Session::Views,
         };
-        self.reload |= outcome.reload;
-    }
-
-    /// Whether the rows on screen no longer match the open view since the last call.
-    pub fn take_reload(&mut self) -> bool {
-        std::mem::take(&mut self.reload)
+        let (reload, for_rows) = match (session, event) {
+            (
+                Session::Views,
+                Event::Answered {
+                    number,
+                    status,
+                    body,
+                },
+            ) => (self.views.answered(number, status, body, &mut turn), None),
+            (Session::Views, event) => (self.views.handle(event, &mut turn), None),
+            (Session::Rows, event) => (Reload::No, Some(event)),
+            // The panel sends nothing yet.
+            (Session::Panel, _) => return,
+        };
+        let Some(view) = self.views.current(&self.config.resolved) else {
+            return;
+        };
+        self.rows.reload(reload, &view, &mut turn);
+        if let Some(event) = for_rows {
+            self.rows.handle(event, &view, &mut turn);
+        }
+        self.rows.settle(&view, &mut turn);
     }
 }
 

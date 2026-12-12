@@ -24,7 +24,7 @@ pub use fit::{
     BoundValue, bound_parses, check_view, chips_default, condition_fits, default_view,
     fields_fingerprint, fit_view, parse_bound, sortable,
 };
-pub use form::{FormEntry, FormField, FormGroup, FormModel, MAX_GROUP_ENTRIES, Place};
+pub use form::{FormEntry, FormField, FormGroup, FormModel, MAX_GROUP_ENTRIES, Place, REQUIRED};
 pub use json::{from_json, read_tagged};
 pub use values::{DecimalParts, check_plain, compare_decimal, missing, parse_typed};
 pub use views::{

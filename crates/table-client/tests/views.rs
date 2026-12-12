@@ -146,6 +146,8 @@ struct Page {
     screen: Value,
     sent: Vec<Sent>,
     effects: Vec<Value>,
+    /// Whether the rows were asked for since the last look.
+    reloaded: bool,
     ids: u128,
 }
 
@@ -161,6 +163,7 @@ impl Page {
             screen: Value::Null,
             sent: Vec::new(),
             effects: Vec::new(),
+            reloaded: false,
             ids: 9000,
         }
     }
@@ -185,7 +188,10 @@ impl Page {
             self.screen = update["screen"]["views"].clone();
         }
         for effect in update["effects"].as_array().unwrap() {
-            if effect["effect"] == "send" {
+            if effect["request"]["request"] == "run_query" {
+                // What the rows do is tested apart.
+                self.reloaded = true;
+            } else if effect["effect"] == "send" {
                 self.sent.push(Sent {
                     number: effect["number"].as_u64().unwrap(),
                     request: effect["request"].clone(),
@@ -222,6 +228,10 @@ impl Page {
 
     fn take(&mut self) -> Vec<Sent> {
         std::mem::take(&mut self.sent)
+    }
+
+    fn take_reload(&mut self) -> bool {
+        std::mem::take(&mut self.reloaded)
     }
 
     fn effects(&mut self) -> Vec<Value> {
@@ -318,7 +328,7 @@ fn loading_is_shown_and_changes_are_ignored_until_the_views_arrive() {
     page.answer(&load, 200, answer(vec![]));
     assert_eq!(page.screen["state"], "ready");
     assert_eq!(page.screen["title"], "Closed orders");
-    assert!(page.table.take_reload());
+    assert!(page.take_reload());
 
     // The views are loaded once.
     page.event(json!({ "event": "started", "remembered": null }));
@@ -399,10 +409,10 @@ fn shared_view_opens_the_copy() {
         page.effects(),
         vec![json!({ "effect": "remember", "view": null })]
     );
-    page.table.take_reload();
+    page.take_reload();
     page.show(Some(OPEN));
     check(&page);
-    assert!(page.table.take_reload());
+    assert!(page.take_reload());
     assert_eq!(
         page.menu("shared"),
         vec![
@@ -637,10 +647,10 @@ fn a_change_follows_its_own_view() {
     assert_eq!(page.save(), "saving");
 
     let before = page.screen["current"].clone();
-    page.table.take_reload();
+    page.take_reload();
     page.stored(&save, COPY, 1);
     assert_eq!(page.screen["current"], before);
-    assert!(!page.table.take_reload());
+    assert!(!page.take_reload());
     page.nothing_sent();
 
     page.show(Some(OPEN));
@@ -1026,7 +1036,7 @@ fn editing_a_shared_view_does_not_rename_it() {
 #[test]
 fn only_changes_to_the_rows_ask_for_a_reload() {
     let mut page = Page::open(false, vec![(own(), 3)], Some(MINE));
-    page.table.take_reload();
+    page.take_reload();
     page.width(SUPPLIER, 200);
     page.event(json!({
         "event": "edit_view", "name": "Mine", "columns": [id(STATUS)], "chips": null,
@@ -1035,7 +1045,7 @@ fn only_changes_to_the_rows_ask_for_a_reload() {
     page.named("save_timer");
     let save = page.only_request("save_own_view");
     page.stored(&save, MINE, 4);
-    assert!(!page.table.take_reload());
+    assert!(!page.take_reload());
     for event in [
         json!({ "event": "page_size" }),
         json!({ "event": "set_page_size", "size": 25 }),
@@ -1049,8 +1059,8 @@ fn only_changes_to_the_rows_ask_for_a_reload() {
     ] {
         let known = event["event"] != "page_size";
         page.event(event.clone());
-        assert_eq!(page.table.take_reload(), known, "{event}");
-        assert!(!page.table.take_reload());
+        assert_eq!(page.take_reload(), known, "{event}");
+        assert!(!page.take_reload());
     }
 }
 
@@ -1074,7 +1084,7 @@ fn the_note_comes_and_goes() {
     assert_eq!(save.request["view"]["page_size"], 25);
     page.stored(&save, COPY, 5);
 
-    page.table.take_reload();
+    page.take_reload();
     page.named("reset_view");
     let delete = page.only_request("delete_own_view");
     assert_eq!(delete.request["id"], json!(id(COPY)));
@@ -1083,7 +1093,7 @@ fn the_note_comes_and_goes() {
     page.answer(&delete, 204, Value::Null);
     assert_eq!(page.screen["changed"], false);
     assert_eq!(page.screen["current"], view(OPEN, "Open orders"));
-    assert!(page.table.take_reload());
+    assert!(page.take_reload());
     assert_eq!(page.said(), ["Your changes to this view were removed."]);
 
     // A view made on purpose never shows the note; its reset keeps the view.
@@ -1214,7 +1224,7 @@ fn publish_then_delete_the_copy() {
     assert_eq!(page.save(), "saving");
     assert_eq!(page.screen["cannot_finish"], true);
 
-    page.table.take_reload();
+    page.take_reload();
     page.answer(
         &publish,
         200,
@@ -1232,7 +1242,7 @@ fn publish_then_delete_the_copy() {
         (json!("Open orders 2"), json!(false))
     );
     // The same rows are on screen, so nothing is read again.
-    assert!(!page.table.take_reload());
+    assert!(!page.take_reload());
     page.nothing_sent();
 
     // The new version is the one used from here on.

@@ -1,12 +1,15 @@
 //! What the page and this client say to each other, as the types that JSON reads and writes.
 //!
-//! The page sends an [`Event`] and receives an [`Update`]. The update says what to draw and lists
-//! the [`Effect`]s the page must carry out in order, among them the [`Request`]s it sends to the
-//! server. A request names no address: the page turns it into one.
+//! The page sends an [`Event`] and receives an update: `{"screen": ..., "effects": [...]}`. The
+//! [`Screen`] says what to draw, and is `null` when nothing on screen changed. The [`Effect`]s are
+//! what the page must carry out in order, among them the [`Request`]s it sends to the server. A
+//! request names no address: the page turns it into one.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use table_core::{Chips, Condition, Filter, Kanban, ResolvedType, SortKey, ViewMode, ViewRecord};
+use serde_json::{Map, Value};
+use table_core::{
+    Chips, ColumnRecord, Condition, Filter, Kanban, ResolvedType, SortKey, ViewMode, ViewRecord,
+};
 use uuid::Uuid;
 
 /// The list as the page resolved it, and what this person may do with it.
@@ -151,15 +154,63 @@ pub enum Event {
         /// The question that was asked.
         question: Question,
     },
+    /// Show another page of rows. Lanes have no pages.
+    GoToPage {
+        /// The page, counted from 1. One past the end goes to the last.
+        page: u32,
+    },
+    /// Show or hide the repeating groups of a row.
+    ToggleDetails {
+        /// The item.
+        row: Uuid,
+    },
+    /// Edit a value in its cell. The page first finishes the cell it has open with `FinishCell`.
+    /// While that one is being saved this one waits, and it doesn't open if that one is refused.
+    StartCell {
+        /// The item.
+        row: Uuid,
+        /// The column.
+        column: Uuid,
+    },
+    /// Save the open cell. A value that did not change closes it, and one that can't be used
+    /// leaves it open with the reason.
+    FinishCell {
+        /// The text as typed for text, numbers, currencies and dates; otherwise the value itself.
+        value: Value,
+        /// How the person finished.
+        by: FinishBy,
+    },
+    /// Close the open cell without saving.
+    CancelCell {},
+    /// Move a card to a lane.
+    DropCard {
+        /// The card's item.
+        row: Uuid,
+        /// The lane's value; `None` for the lane of items without one.
+        lane: Option<String>,
+    },
+    /// Show more cards of a lane.
+    MoreCards {
+        /// The lane's value.
+        lane: Option<String>,
+    },
+    /// Delete an item. The person is asked first.
+    DeleteRow {
+        /// The item.
+        row: Uuid,
+    },
+    /// Read the rows again, on the same page.
+    Refresh {},
 }
 
-/// What the page should show and do after one event.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct Update {
-    /// The screens to draw again, or `None` when nothing on screen changed.
-    pub screen: Option<Screen>,
-    /// What the page must do, in order.
-    pub effects: Vec<Effect>,
+/// How a person finished editing a cell. Both save it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishBy {
+    /// They pressed Enter.
+    Enter,
+    /// The focus left the cell.
+    Leave,
 }
 
 /// The parts of the page to draw again.
@@ -167,7 +218,7 @@ pub struct Update {
 pub struct Screen {
     /// The view bar and its menus.
     pub views: ViewsScreen,
-    /// The rows of the table, or the chips or kanban that replace it.
+    /// The table, or the chips or lanes that replace it.
     pub rows: RowsScreen,
     /// The item panel, when one is open.
     pub panel: Option<PanelScreen>,
@@ -294,9 +345,179 @@ impl Command {
     ];
 }
 
-/// The rows of the table. Its contents are added with the rows.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct RowsScreen {}
+/// The rows as a table, as chips or in lanes.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RowsScreen {
+    /// Whether the rows match the open view. While they load, and after that failed, the rows read
+    /// before stay on screen.
+    pub state: LoadState,
+    /// Why the rows could not be read, when that failed. Not set when it was the views that
+    /// failed, since the view bar says so.
+    pub message: Option<String>,
+    /// The table's columns in order: the view's columns that are visible fields of the item itself.
+    pub columns: Vec<HeadCell>,
+    /// The page's rows. Empty in lanes, which hold their own cards.
+    pub rows: Vec<Row>,
+    /// The pinned rows, shown above the others on every page. Empty in lanes.
+    pub pinned: Vec<Row>,
+    /// How many items match, the pinned ones not counted.
+    pub total: u64,
+    /// The page on screen, counted from 1.
+    pub page: u32,
+    /// How many pages there are, at least 1.
+    pub pages: u32,
+    /// The number of the first row of the page, or 0 when it is empty.
+    pub first: u64,
+    /// The number of the last row of the page, or 0 when it is empty.
+    pub last: u64,
+    /// The rows whose repeating groups are shown.
+    pub details: Vec<Details>,
+    /// The cell being edited.
+    pub cell: Option<CellEdit>,
+    /// The lanes, when the view shows them.
+    pub lanes: Option<Lanes>,
+    /// The chips, when the view shows them.
+    pub chips: Option<ChipList>,
+}
+
+/// One column of the table.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HeadCell {
+    /// The column itself.
+    pub column: ColumnRecord,
+    /// Its width in pixels, or `None` to size itself.
+    pub width: Option<u16>,
+    /// How the rows are sorted by it, if they are.
+    pub sort: Option<HeadSort>,
+    /// Whether it has a filter.
+    pub filtered: bool,
+    /// Whether the rows can be sorted by it.
+    pub sortable: bool,
+    /// Whether the person may edit its values in their cells.
+    pub editable: bool,
+}
+
+/// How the rows are sorted by a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct HeadSort {
+    /// Whether larger values come first.
+    pub descending: bool,
+    /// The place among the sort keys, counted from 1.
+    pub priority: usize,
+}
+
+/// One item, as a row or a card.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Row {
+    /// The number shown beside it, which goes on across pages. Pinned rows and cards have none.
+    pub number: Option<u64>,
+    /// The item's identifier.
+    pub id: Uuid,
+    /// The version read.
+    pub version: String,
+    /// What the item goes by: the value of its first text field.
+    pub title: String,
+    /// The values by column identifier, as the server sends them.
+    pub values: Map<String, Value>,
+    /// What the person may do with it.
+    pub commands: Vec<RowCommand>,
+}
+
+/// Something the person may do with a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowCommand {
+    /// Show its repeating groups. Only in a table whose items can have some.
+    Details,
+    /// Change it in the item panel.
+    Edit,
+    /// See its earlier versions.
+    History,
+    /// Keep it above the others.
+    Pin,
+    /// Put it back among the others.
+    Unpin,
+    /// Delete it.
+    Delete,
+}
+
+/// The repeating groups of a row.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Details {
+    /// The item.
+    pub row: Uuid,
+    /// Whether the groups are here. Those read before stay while they are read again.
+    pub state: LoadState,
+    /// Why they could not be read, when that failed.
+    pub message: Option<String>,
+    /// The groups by identifier, as the server sends them.
+    pub groups: Option<Value>,
+}
+
+/// The cell being edited.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CellEdit {
+    /// The item.
+    pub row: Uuid,
+    /// The column.
+    pub column: Uuid,
+    /// The value it had when it was opened.
+    pub value: Value,
+    /// Why the value entered last was refused, if it was.
+    pub reason: Option<String>,
+    /// Whether the value is being saved. Until the answer is here the cell takes no input.
+    pub saving: bool,
+}
+
+/// The items in lanes by the value of one field.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Lanes {
+    /// The single-choice field.
+    pub column: Uuid,
+    /// Whether the person may move cards.
+    pub movable: bool,
+    /// The lanes in order. The last holds the items without a value.
+    pub lanes: Vec<Lane>,
+}
+
+/// One lane.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Lane {
+    /// The value of its cards, or `None` for the items without one.
+    pub value: Option<String>,
+    /// Its heading.
+    pub label: String,
+    /// The choice's colour, if it has one.
+    pub colour: Option<String>,
+    /// How many cards it has, those not shown included.
+    pub total: usize,
+    /// The cards shown. `MoreCards` shows more.
+    pub cards: Vec<Row>,
+}
+
+/// The items as chips.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ChipList {
+    /// The column of each chip's label.
+    pub label: Uuid,
+    /// The column whose choice colours each chip, if any.
+    pub colour: Option<Uuid>,
+    /// The chips, pinned ones first. Each is of an item in `rows` or `pinned`.
+    pub chips: Vec<Chip>,
+}
+
+/// One chip.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Chip {
+    /// The item.
+    pub row: Uuid,
+    /// The label's value, as the server sends it; `null` when the item has none.
+    pub label: Value,
+    /// The choice that colours it, if the item has one.
+    pub choice: Option<String>,
+    /// That choice's colour, if it has one.
+    pub colour: Option<String>,
+}
 
 /// The item panel. Its contents are added with the panel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

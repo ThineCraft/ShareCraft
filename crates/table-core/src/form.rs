@@ -14,7 +14,8 @@ use crate::values::{check_plain, missing};
 
 /// The most entries one repeating group may hold in one item, counted across every parent.
 pub const MAX_GROUP_ENTRIES: usize = 1_000;
-const REQUIRED: &str = "This value is required.";
+/// The sentence for a required field without a value.
+pub const REQUIRED: &str = "This value is required.";
 const NOT_AVAILABLE: &str = "This group is not available below that entry.";
 const SINGLE_ENTRY: &str = "This group holds only one entry.";
 const FULL: &str = "This group may have at most 1,000 entries in one item.";
