@@ -1,20 +1,22 @@
 //! Column and content-type definitions, versioned on `refs/sharecraft/schema`.
 
 use std::collections::HashSet;
-use std::fmt;
-use std::str::FromStr;
 
 use gix::object::tree::EntryKind;
 use gix::refs::Target;
 use gix::refs::transaction::PreviousValue;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::sites::{file_bytes, read_sharded};
 use crate::store::{RevisionStore, corrupt, read_blob, ref_target, signature, valid_author};
 use crate::tree::{Stamp, shard};
 use crate::{CheckpointError, GitError, RevisionId};
+
+use table_core::valid_name;
+pub use table_core::{
+    Choice, ColumnKind, ColumnRecord, Decimal, FieldUse, Level, ParseDecimalError,
+};
 
 /// The ref containing all column and content-type definitions.
 pub const SCHEMA_REF: &str = "refs/sharecraft/schema";
@@ -23,185 +25,6 @@ const COLUMNS_DIR: &str = "columns";
 const TYPES_DIR: &str = "types";
 const MAX_FIELDS: usize = 200;
 const MAX_GROUP_DEPTH: usize = 5;
-
-/// Whether a definition belongs to the organisation or to one site.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Level {
-    /// Available across the organisation.
-    Org,
-    /// Belongs to the named site.
-    Site(Uuid),
-}
-
-/// A decimal kept as text so JSON storage cannot round it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Decimal(String);
-
-impl Decimal {
-    /// The validated decimal text.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl FromStr for Decimal {
-    type Err = ParseDecimalError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
-        let mut parts = unsigned.split('.');
-        let whole = parts.next().unwrap_or_default();
-        let fraction = parts.next();
-        let valid = !whole.is_empty()
-            && whole.bytes().all(|byte| byte.is_ascii_digit())
-            && fraction.is_none_or(|digits| {
-                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-            })
-            && parts.next().is_none();
-        valid
-            .then(|| Decimal(value.to_owned()))
-            .ok_or(ParseDecimalError)
-    }
-}
-
-impl TryFrom<String> for Decimal {
-    type Error = ParseDecimalError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
-    }
-}
-
-impl From<Decimal> for String {
-    fn from(value: Decimal) -> Self {
-        value.0
-    }
-}
-
-impl fmt::Display for Decimal {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// Text that is not a plain decimal number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a decimal must contain digits with an optional sign and fractional part")]
-pub struct ParseDecimalError;
-
-/// One choice offered by a choice column.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Choice {
-    /// The stored and displayed value.
-    pub value: String,
-    /// An optional display colour.
-    pub colour: Option<String>,
-}
-
-/// A column's value kind and its settings.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ColumnKind {
-    /// Text, on one line or several.
-    Text {
-        /// Whether the editor accepts several lines.
-        multiline: bool,
-        /// The largest accepted character count.
-        max_length: u32,
-    },
-    /// An arbitrary decimal number.
-    Number {
-        /// Fixed decimal places, or unrestricted when absent.
-        decimals: Option<u8>,
-        /// The inclusive minimum.
-        min: Option<Decimal>,
-        /// The inclusive maximum.
-        max: Option<Decimal>,
-    },
-    /// A monetary decimal.
-    Currency {
-        /// The currency code.
-        code: String,
-        /// Fixed decimal places, from zero through four.
-        decimals: u8,
-    },
-    /// A calendar date, optionally including a time.
-    Date {
-        /// Whether the value includes a time.
-        time: bool,
-    },
-    /// A boolean value.
-    YesNo {
-        /// The default value.
-        default: bool,
-    },
-    /// One or several values selected from a fixed set.
-    Choice {
-        /// Choices in display order.
-        choices: Vec<Choice>,
-        /// Whether several choices may be selected.
-        multiple: bool,
-    },
-    /// One or several people or groups.
-    Person {
-        /// Whether several principals may be selected.
-        multiple: bool,
-        /// Whether groups may be selected too.
-        groups: bool,
-    },
-    /// An item in another list.
-    Lookup {
-        /// The target list.
-        list: Uuid,
-        /// The target column shown to readers.
-        shown: Uuid,
-    },
-}
-
-/// A reusable column definition stored under `columns/`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ColumnRecord {
-    /// Format version; currently 1.
-    pub schema: u32,
-    /// The column's lasting identifier.
-    pub id: Uuid,
-    /// Where the definition belongs.
-    pub level: Level,
-    /// Display name.
-    pub name: String,
-    /// Explanatory text.
-    pub description: String,
-    /// Gallery group used to find the column.
-    pub group: String,
-    /// Value kind and settings.
-    pub kind: ColumnKind,
-    /// When and by whom it was created.
-    pub created: Stamp,
-    /// Its latest change, if any.
-    pub changed: Option<Stamp>,
-}
-
-/// How a column is used by a content type.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct FieldUse {
-    /// The column definition.
-    pub column: Uuid,
-    /// Whether an item must contain a value.
-    pub required: bool,
-    /// Whether the field is hidden from ordinary forms.
-    pub hidden: bool,
-    /// The value supplied when none is entered.
-    pub default: Option<Value>,
-    /// Whether ordinary editors may change it.
-    pub read_only: bool,
-    /// Whether lists index it.
-    pub indexed: bool,
-    /// Whether its value must be unique within a list.
-    pub unique: bool,
-}
 
 /// A named group of fields and nested groups.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -327,56 +150,6 @@ pub struct SchemaSnapshot {
     pub types: Vec<TypeRecord>,
     /// Invalid definition files that were skipped.
     pub failures: Vec<SchemaReadFailure>,
-}
-
-fn valid_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    (1..=120).contains(&trimmed.chars().count())
-        && trimmed == name
-        && !trimmed.ends_with('.')
-        && !trimmed
-            .chars()
-            .any(|character| character.is_control() || "\"*:<>?/\\|".contains(character))
-}
-
-impl ColumnRecord {
-    /// Checks whether this record can be stored in the schema ref.
-    ///
-    /// # Errors
-    /// Returns a short description when the schema version, name, or kind settings are invalid.
-    pub fn validate(&self) -> Result<(), String> {
-        self.problem().map_or(Ok(()), Err)
-    }
-
-    fn problem(&self) -> Option<String> {
-        if self.schema != SCHEMA_VERSION {
-            return Some(format!("unknown schema {}", self.schema));
-        }
-        if !valid_name(&self.name) {
-            return Some(format!("invalid column name {:?}", self.name));
-        }
-        match &self.kind {
-            ColumnKind::Text {
-                multiline,
-                max_length,
-            } if *max_length == 0 || *max_length > if *multiline { 65_536 } else { 4_000 } => {
-                Some(format!("invalid text maximum {max_length}"))
-            }
-            ColumnKind::Currency { code, decimals }
-                if code.len() != 3
-                    || !code.bytes().all(|byte| byte.is_ascii_uppercase())
-                    || *decimals > 4 =>
-            {
-                Some(format!(
-                    "invalid currency settings {code:?}, {decimals} decimals"
-                ))
-            }
-            ColumnKind::Choice { choices, .. } if choices.len() > 200 => {
-                Some("more than 200 choices".into())
-            }
-            _ => None,
-        }
-    }
 }
 
 fn group_problem(
@@ -526,7 +299,7 @@ fn parse_column(
 ) -> Result<ColumnRecord, CheckpointError> {
     let record: ColumnRecord = serde_json::from_slice(bytes)
         .map_err(|error| corrupt(commit, format!("{path} cannot be read: {error}")))?;
-    if let Some(problem) = record.problem() {
+    if let Err(problem) = record.validate() {
         return Err(corrupt(commit, format!("{path}: {problem}")));
     }
     if column_path(record.id) != path {

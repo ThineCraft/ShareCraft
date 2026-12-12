@@ -6,10 +6,14 @@ use jiff::{Span, Timestamp, civil::Date, tz::TimeZone};
 use revisions::{ColumnKind, Condition, Filter, RelativePeriod, SortKey};
 use serde_json::Value;
 use sqlx::{Postgres, QueryBuilder};
+use table_core::condition_fits;
 use uuid::Uuid;
 
 use crate::list_tables::{page_item, safe_column, safe_table};
 use crate::{ColumnMap, Db, DbError, ListMap, group_table, item_table};
+
+#[cfg(test)]
+use table_core::bound_parses as check_between;
 
 /// The variable parts of one list-view query.
 pub struct ItemQuery<'a> {
@@ -121,27 +125,6 @@ fn escape_like(text: &str) -> String {
     escaped
 }
 
-fn condition_fits(kind: &ColumnKind, condition: &Condition) -> bool {
-    matches!(
-        (kind, condition),
-        (ColumnKind::Text { .. }, Condition::Contains { .. })
-            | (
-                ColumnKind::Number { .. } | ColumnKind::Currency { .. },
-                Condition::Range { .. }
-            )
-            | (
-                ColumnKind::Date { .. },
-                Condition::Between { .. } | Condition::Relative { .. }
-            )
-            | (ColumnKind::YesNo { .. }, Condition::Is { .. })
-            | (ColumnKind::Choice { .. }, Condition::AnyOf { .. })
-            | (
-                ColumnKind::Person { .. } | ColumnKind::Lookup { .. },
-                Condition::AnyOfIds { .. }
-            )
-    )
-}
-
 fn generated_column(mapping: &ColumnMap, shown: bool) -> Result<String, QueryError> {
     let suffix = if shown { "_shown" } else { "" };
     let column = format!("c_{}{suffix}", mapping.column_no);
@@ -200,19 +183,6 @@ fn normalize_between_bound(
             Some((if upper { " <= " } else { " >= " }, timestamp.to_string()))
         }
     }
-}
-
-/// Whether `value` can bound a date-range filter: a calendar date or an RFC 3339 instant, usable
-/// as either end on a date or a date-and-time column.
-#[must_use]
-pub fn check_between(value: &str) -> bool {
-    [BetweenColumn::Date, BetweenColumn::DateTime]
-        .into_iter()
-        .all(|column| {
-            [false, true].into_iter().all(|upper| {
-                normalize_between_bound(value, upper, column, &TimeZone::UTC).is_some()
-            })
-        })
 }
 
 fn push_condition(
@@ -653,11 +623,11 @@ fn person_ids_sql(map: &ListMap, column: Uuid) -> Result<Option<String>, QueryEr
 #[allow(clippy::expect_used)]
 mod tests {
     use jiff::{Timestamp, civil::date, tz::TimeZone};
-    use revisions::{ColumnKind, Condition, RelativePeriod};
+    use revisions::RelativePeriod;
 
     use super::{
-        BetweenColumn, BetweenValue, condition_fits, escape_like, normalize_between_bound,
-        parse_between_value, relative_bounds,
+        BetweenColumn, BetweenValue, escape_like, normalize_between_bound, parse_between_value,
+        relative_bounds,
     };
 
     fn timestamp(value: &str) -> Timestamp {
@@ -851,26 +821,5 @@ mod tests {
             ),
             Some((" >= ", "2026-12-01T00:00:00Z".into()))
         );
-    }
-
-    #[test]
-    fn condition_must_fit_the_column_kind() {
-        let text = ColumnKind::Text {
-            multiline: false,
-            max_length: 255,
-        };
-        let choice = ColumnKind::Choice {
-            choices: Vec::new(),
-            multiple: false,
-        };
-        let contains = Condition::Contains { text: "x".into() };
-        let any_of = Condition::AnyOf {
-            values: vec!["x".into()],
-        };
-
-        assert!(condition_fits(&text, &contains));
-        assert!(!condition_fits(&text, &any_of));
-        assert!(condition_fits(&choice, &any_of));
-        assert!(!condition_fits(&choice, &contains));
     }
 }

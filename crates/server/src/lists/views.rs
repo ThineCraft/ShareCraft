@@ -7,12 +7,10 @@ use records::{
     AccessError, ItemQuery, NewEvent, Perms, QueryError, User, ViewWriteError, validate_node_name,
     validate_time_zone,
 };
-use revisions::{
-    ColumnKind, Condition, Filter, ListChange, ListRecord, RevisionId, SortKey, ViewMode,
-    ViewRecord,
-};
+use revisions::{Filter, ListChange, ListRecord, RevisionId, SortKey, ViewMode, ViewRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use table_core::fit_view;
 use uuid::Uuid;
 
 use super::{ListError, ResolvedType, locks, schema};
@@ -87,115 +85,8 @@ fn invalid_view(column: Option<Uuid>) -> ListError {
     ListError::InvalidView { column }
 }
 
-fn condition_fits(kind: &ColumnKind, condition: &Condition) -> bool {
-    matches!(
-        (kind, condition),
-        (ColumnKind::Text { .. }, Condition::Contains { .. })
-            | (
-                ColumnKind::Number { .. } | ColumnKind::Currency { .. },
-                Condition::Range { .. }
-            )
-            | (
-                ColumnKind::Date { .. },
-                Condition::Between { .. } | Condition::Relative { .. }
-            )
-            | (ColumnKind::YesNo { .. }, Condition::Is { .. })
-            | (ColumnKind::Choice { .. }, Condition::AnyOf { .. })
-            | (
-                ColumnKind::Person { .. } | ColumnKind::Lookup { .. },
-                Condition::AnyOfIds { .. }
-            )
-    )
-}
-
-fn sortable(resolved: &ResolvedType, column: Uuid) -> bool {
-    resolved.field(column).is_some_and(|(field, group)| {
-        group.id == resolved.root.id
-            && !matches!(
-                field.column.kind,
-                ColumnKind::Choice { multiple: true, .. }
-                    | ColumnKind::Person { multiple: true, .. }
-            )
-    })
-}
-
-/// Whether a date range's given bounds can be queried; other conditions have no text bounds.
-fn bounds_parse(condition: &Condition) -> bool {
-    match condition {
-        Condition::Between { from, to } => [from, to]
-            .into_iter()
-            .flatten()
-            .all(|bound| records::check_between(bound)),
-        _ => true,
-    }
-}
-
-fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
-    bounds_parse(&filter.condition)
-        && resolved
-            .field(filter.column)
-            .is_some_and(|(field, _)| condition_fits(&field.column.kind, &filter.condition))
-}
-
-fn kanban_fits(resolved: &ResolvedType, view: &ViewRecord) -> bool {
-    view.kanban.as_ref().is_none_or(|kanban| {
-        resolved.field(kanban.column).is_some_and(|(field, group)| {
-            group.id == resolved.root.id
-                && matches!(
-                    field.column.kind,
-                    ColumnKind::Choice {
-                        multiple: false,
-                        ..
-                    }
-                )
-        })
-    })
-}
-
-/// Drops saved settings that no longer apply to a resolved content type.
-#[must_use]
-pub fn fit_view(view: &ViewRecord, resolved: &ResolvedType) -> (ViewRecord, usize) {
-    let mut fitted = view.clone();
-    fitted
-        .columns
-        .retain(|column| resolved.field(column.column).is_some());
-    let filters_before = fitted.filters.len();
-    fitted
-        .filters
-        .retain(|filter| filter_fits(resolved, filter));
-    let sort_before = fitted.sort.len();
-    fitted.sort.retain(|key| sortable(resolved, key.column));
-    if !kanban_fits(resolved, &fitted) {
-        fitted.kanban = None;
-        fitted.mode = ViewMode::Table;
-    }
-    let dropped = filters_before - fitted.filters.len() + sort_before - fitted.sort.len();
-    (fitted, dropped)
-}
-
 fn check_view(view: &ViewRecord, resolved: &ResolvedType) -> Result<(), ListError> {
-    view.check_shape().map_err(|_| invalid_view(None))?;
-    for column in &view.columns {
-        if resolved.field(column.column).is_none() {
-            return Err(invalid_view(Some(column.column)));
-        }
-    }
-    for filter in &view.filters {
-        if !filter_fits(resolved, filter) {
-            return Err(invalid_view(Some(filter.column)));
-        }
-    }
-    for key in &view.sort {
-        if !sortable(resolved, key.column) {
-            return Err(invalid_view(Some(key.column)));
-        }
-    }
-    if !kanban_fits(resolved, view) {
-        return Err(invalid_view(
-            view.kanban.as_ref().map(|kanban| kanban.column),
-        ));
-    }
-    Ok(())
+    table_core::check_view(view, resolved).map_err(invalid_view)
 }
 
 fn check_query_parts(
@@ -215,18 +106,7 @@ fn check_query_parts(
         kanban: None,
         pinned: Vec::new(),
     };
-    shape.check_shape().map_err(|_| invalid_view(None))?;
-    for filter in filters {
-        if !filter_fits(resolved, filter) {
-            return Err(invalid_view(Some(filter.column)));
-        }
-    }
-    for key in sort {
-        if !sortable(resolved, key.column) {
-            return Err(invalid_view(Some(key.column)));
-        }
-    }
-    Ok(())
+    check_view(&shape, resolved)
 }
 
 async fn list_context(

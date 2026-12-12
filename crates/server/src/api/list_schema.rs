@@ -15,7 +15,6 @@ use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::lists::schema::{self, ColumnEdit, NewColumn, NewType, TypeEdit};
-use crate::lists::{ResolvedGroup, ResolvedType};
 use crate::tree;
 
 /// The optional site selecting site-level definitions; absent selects organisation definitions.
@@ -193,7 +192,7 @@ pub(crate) async fn show_type(
     let resolved = schema::resolved(&state, id).await.map_err(ApiError::from)?;
     Ok(Json(json!({
         "record": record,
-        "resolved": resolved_out(&resolved),
+        "resolved": resolved,
     })))
 }
 
@@ -285,26 +284,4 @@ async fn authorize_level_read(
     }
     tree::require(&access, Perms::VIEW)?;
     Ok(())
-}
-
-fn resolved_out(resolved: &ResolvedType) -> Value {
-    json!({
-        "id": resolved.id,
-        "version": resolved.version,
-        "chain": resolved.chain,
-        "root": group_out(&resolved.root),
-    })
-}
-
-fn group_out(group: &ResolvedGroup) -> Value {
-    json!({
-        "id": group.id,
-        "name": group.name,
-        "repeating": group.repeating,
-        "fields": group.fields.iter().map(|field| json!({
-            "column": field.column,
-            "uses": field.uses,
-        })).collect::<Vec<_>>(),
-        "groups": group.groups.iter().map(group_out).collect::<Vec<_>>(),
-    })
 }

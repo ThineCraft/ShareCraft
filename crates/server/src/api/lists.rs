@@ -19,7 +19,6 @@ use crate::AppState;
 use crate::auth::Signed;
 use crate::lists::schema::SchemaSnapshot;
 use crate::lists::values::ItemInput;
-use crate::lists::{ResolvedGroup, ResolvedType};
 use crate::tree;
 
 /// The body of `POST /api/sites/{id}/lists`.
@@ -728,7 +727,7 @@ async fn list_out(
             "version": content_type.record.version,
             "name": content_type.record.name,
         },
-        "resolved": resolved_out(&resolved),
+        "resolved": resolved,
         "can": permissions_out(&access),
         "structure_pending": list.structure_pending,
     }))
@@ -740,27 +739,5 @@ fn permissions_out(access: &Access) -> Value {
         "edit": access.can_edit(),
         "delete": access.can_delete(),
         "manage": access.can_manage_site(),
-    })
-}
-
-fn resolved_out(resolved: &ResolvedType) -> Value {
-    json!({
-        "id": resolved.id,
-        "version": resolved.version,
-        "chain": resolved.chain,
-        "root": group_out(&resolved.root),
-    })
-}
-
-fn group_out(group: &ResolvedGroup) -> Value {
-    json!({
-        "id": group.id,
-        "name": group.name,
-        "repeating": group.repeating,
-        "fields": group.fields.iter().map(|field| json!({
-            "column": field.column,
-            "uses": field.uses,
-        })).collect::<Vec<_>>(),
-        "groups": group.groups.iter().map(group_out).collect::<Vec<_>>(),
     })
 }

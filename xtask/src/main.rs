@@ -45,11 +45,12 @@ use std::process::{Command, ExitCode};
 
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 /// Crates that must keep compiling for the browser.
-const WASM_CRATES: [&str; 5] = [
+const WASM_CRATES: [&str; 6] = [
     "collab-core",
     "collab-live",
     "collab-text",
     "protocol",
+    "table-core",
     "web-client",
 ];
 
