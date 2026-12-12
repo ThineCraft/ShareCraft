@@ -2769,6 +2769,19 @@ table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
 .view-columns .check{flex:1;min-width:0;min-height:var(--control)}
 .view-columns .check>input{flex:none}
 .view-columns .check>span{min-width:0}
+/* the switch of a column: off is an outline with the thumb on the left, on is filled with the thumb on
+   the right. The label around it is the target */
+.view-columns .switch input{appearance:none;position:relative;width:36px;height:20px;margin:0;border:2px solid var(--muted);border-radius:var(--radius-pill);background:var(--paper);cursor:pointer;transition:background-color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease)}
+.view-columns .switch input::before{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--muted);transition:transform var(--dur-fast) var(--ease),background-color var(--dur-fast) var(--ease)}
+.view-columns .switch input:checked{border-color:var(--accent-ink);background:var(--accent-ink)}
+.view-columns .switch input:checked::before{background:var(--paper);transform:translateX(16px)}
+@media (forced-colors:active){
+ .view-columns .switch input{forced-color-adjust:none;border-color:ButtonText;background:ButtonFace}
+ .view-columns .switch input::before{background:ButtonText}
+ .view-columns .switch input:checked{border-color:Highlight;background:Highlight}
+ .view-columns .switch input:checked::before{background:HighlightText}
+ .view-columns .switch input:focus-visible{outline-color:CanvasText}
+}
 .view-editor-buttons>.danger{margin-right:auto}
 dialog button[aria-disabled=true]{opacity:.7;cursor:progress}
 /* items put in order by dragging (drag-order.js): the others make room, and the dragged one lies on top */

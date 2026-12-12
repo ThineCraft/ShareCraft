@@ -611,14 +611,20 @@ function saving() {
   };
   return (event, now) => {
     switch (event.event) {
-      case 'edit_view':
+      case 'edit_view': {
+        const before = JSON.stringify(now.current);
         now.current = { ...now.current, name: event.name, columns: columns(...event.columns) };
-        if (now.save === 'failed') return [];
-        if (JSON.stringify(now.current) === JSON.stringify(stored)) return [];
+        if (now.save === 'failed' || JSON.stringify(now.current) === before) return [];
         now.save = 'waiting';
         return [{ effect: 'start_save_timer', ms: 800 }];
+      }
       case 'save_timer':
-        return send(now);
+      case 'leaving': {
+        const stop = event.event === 'leaving' ? [{ effect: 'stop_save_timer' }] : [];
+        if (JSON.stringify(now.current) !== JSON.stringify(stored)) return [...stop, ...send(now)];
+        now.save = 'saved';
+        return stop;
+      }
       case 'retry_save':
         return now.save === 'failed' ? send(now) : [];
       case 'answered':
@@ -741,6 +747,61 @@ test('a view that is gone is made again under a new identifier, and the editor w
   await answer(413);
   assert.deepEqual(reasons(), ['Too many settings.']);
   assert.deepEqual(said, []);
+});
+
+test('a name changed back before it was sent leaves nothing to wait for', async () => {
+  for (const end of ['save_timer', 'leaving']) {
+    const { nameBox, press, edit, dialogs, requests, saveTimer, send } = editor(OWN, saving());
+    nameBox().value = 'Better';
+    await press('Save');
+    await press('Cancel');
+    edit.press();
+    nameBox().value = 'My list';
+    await press('Save');
+    assert.equal(dialogs().length, 1);
+    if (end === 'leaving') send({ event: 'leaving' });
+    else saveTimer();
+    await settle();
+    assert.equal(requests.length, 0);
+    assert.equal(dialogs().length, 0, end);
+  }
+});
+
+test('a copy that was never stored is tried again under a new identifier, and the editor waits for that', async () => {
+  const { tick, press, answer, reasons, dialogs, said } = editor({ current: COPY, save: 'failed' }, (event, now) => {
+    if (event.event === 'retry_save') {
+      Object.assign(now, { current: { ...now.current, id: 'again' }, save: 'saving' });
+      return [sending(now.current)];
+    }
+    if (event.event !== 'answered') return [];
+    now.save = 'failed';
+    return [saying('Too many settings.')];
+  });
+  tick('Due', true);
+  await press('Save');
+  assert.equal(dialogs().length, 1);
+  await answer(413);
+  assert.deepEqual(reasons(), ['Too many settings.']);
+  assert.deepEqual(said, []);
+});
+
+test('a view that stays unsaved after the views were read again keeps the editor open', async () => {
+  const { nameBox, press, answer, reasons, saveTimer } = editor(OWN, (event, now) => {
+    if (event.event === 'edit_view') {
+      now.current = { ...now.current, name: event.name };
+      return [{ effect: 'start_save_timer', ms: 800 }];
+    }
+    if (event.event === 'save_timer') return [sending(now.current)];
+    if (event.status === 409) return [{ effect: 'send', number: 2, request: { request: 'load_views' }, keepalive: false }];
+    now.save = 'failed';
+    return [];
+  });
+  nameBox().value = 'Better';
+  await press('Save');
+  saveTimer();
+  await answer(409);
+  await answer(200);
+  assert.deepEqual(reasons(), ['This view could not be saved. Try again.']);
 });
 
 test('another view’s failed save does not hold up a change here', async () => {

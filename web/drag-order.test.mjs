@@ -321,6 +321,30 @@ test('a moved item is scrolled fully into view', () => {
   assert.deepEqual(shown, [{ block: 'nearest' }]);
 });
 
+test('a held key scrolls to where the item will rest, not to where it still slides', () => {
+  const { grip, row, list } = setup();
+  // Each row lies where its place and its running slides put it.
+  const sliding = new Map();
+  for (const each of list.children) {
+    sliding.set(each, []);
+    const shifted = () => sliding.get(each).reduce((sum, { by }) => sum + by, 0);
+    each.getBoundingClientRect = () => ({ top: each.offsetTop + shifted() });
+    each.getAnimations = () => [...sliding.get(each)];
+    each.animate = ([{ transform }]) => {
+      const slide = { by: parseFloat(transform.slice('translateY('.length)) };
+      slide.cancel = () => sliding.set(each, sliding.get(each).filter((other) => other !== slide));
+      sliding.get(each).push(slide);
+    };
+  }
+  const scrolledTo = [];
+  const status = row('Status');
+  status.scrollIntoView = () => scrolledTo.push(status.getBoundingClientRect().top);
+  for (let press = 0; press < 3; press += 1) grip('Status').fire('keydown', { key: 'ArrowDown' });
+  assert.deepEqual(scrolledTo, [2 * ROW, 3 * ROW, 4 * ROW]);
+  // It still slides, from where it was last seen.
+  assert.deepEqual(sliding.get(status).map(({ by }) => by), [-3 * ROW]);
+});
+
 test('lists within the items of a list each move their own items', () => {
   const { body } = standInPage();
   const moves = [];

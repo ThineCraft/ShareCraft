@@ -152,6 +152,9 @@ export function dragOrder(container, { handle, item, onMove, announce }) {
   function move(button, owner, from, to) {
     onMove(from, to);
     const items = itemsNow();
+    // While it still slides from the last move, the browser would scroll to where it appears and not
+    // to where it will rest.
+    for (const running of owner.getAnimations?.() ?? []) running.cancel();
     button.focus();
     // The focus alone leaves an item that is half in view where it is.
     owner.scrollIntoView?.({ block: 'nearest' });

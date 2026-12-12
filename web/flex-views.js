@@ -233,9 +233,12 @@ export function create({
   // the changes try again.
   function changesView(nameBefore) {
     let id;
-    // The request that is out for this view, and whether one follows when the save timer ends.
+    // The request that is out for this view, and whether it reads the views again. `timed` while one
+    // follows when the save timer ends, `retrying` until a failed save was tried again.
     let sent = null;
+    let reading = false;
     let timed = false;
+    let retrying = false;
     let refused = false;
     let othersSaved = false;
 
@@ -246,11 +249,15 @@ export function create({
         id = views.current.id;
         timed = effects.some(({ effect }) => effect === 'start_save_timer');
         // With the timer running, the failed save is another view's.
-        if (views.save === 'failed' && !timed) send({ event: 'retry_save' });
+        retrying = views.save === 'failed' && !timed;
+        if (retrying) send({ event: 'retry_save' });
         else if (views.current.name === nameBefore) return true;
         return undefined;
       }
       const answered = event.event === 'answered';
+      const retried = retrying && event.event === 'retry_save';
+      // A view that was never stored gets a new identifier with every try.
+      if (retried) id = views.current.id;
       if (sent !== null && !(answered && event.number === sent)) return undefined;
       // The views are read again when the server may already have this one under another name. A view
       // that was deleted is made again with another identifier, after the answer that said so.
@@ -258,19 +265,25 @@ export function create({
         && (request.request === 'load_views' || (request.view && (sent !== null || request.view.id === id))));
       if (next) {
         sent = next.number;
+        reading = next.request.request === 'load_views';
         if (!told) return undefined;
         refused = true;
         return 'keep';
       }
       if (sent !== null) {
-        const stored = event.status >= 200 && event.status < 300;
+        // The views can be read and this one still not be saved.
+        const stored = event.status >= 200 && event.status < 300 && !(reading && views.save === 'failed');
         othersSaved = refused && stored;
         return stored && !refused && !told;
       }
       // It was another view's save that had failed.
-      if (event.event === 'retry_save') return true;
-      // A save that was out before these changes.
-      if (!answered || timed) return undefined;
+      if (retried) return true;
+      // The timer ended, or was stopped as the page is left, and there was nothing to send: the name
+      // was changed back before it went out.
+      const ended = timed && (event.event === 'save_timer' || effects.some(({ effect }) => effect === 'stop_save_timer'));
+      if (ended) timed = false;
+      // Otherwise only the answer to a save that was out before these changes decides.
+      else if (!answered || timed) return undefined;
       if (views.save === 'failed') return false;
       return views.save === 'saved' ? true : undefined;
     }
