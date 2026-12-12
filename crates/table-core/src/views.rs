@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::fields::Decimal;
@@ -33,12 +34,34 @@ pub struct ViewRecord {
     pub sort: Vec<SortKey>,
     /// Rows shown on one table page.
     pub page_size: u16,
-    /// Table or kanban presentation.
+    /// Table, kanban or chips presentation.
     pub mode: ViewMode,
     /// Kanban settings, when configured.
     pub kanban: Option<Kanban>,
     /// Items displayed above the filtered, paged rows.
     pub pinned: Vec<Uuid>,
+    /// Whether this personal view is an automatic copy of a shared view, kept in step with it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto: bool,
+    /// The fingerprint of the shared view or field list this copy was taken from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Chip settings, used by the chips presentation. `None` means the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chips: Option<Chips>,
+}
+
+/// Which field labels each chip and which single-choice field tints it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chips {
+    /// The visible root field whose value is the chip's label.
+    pub label: Uuid,
+    /// The visible single-choice root field whose choice colour tints the chip, if any.
+    pub colour: Option<Uuid>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One visible column and its optional fixed width.
@@ -174,6 +197,8 @@ pub enum ViewMode {
     Table,
     /// Cards grouped into lanes.
     Kanban,
+    /// Cards shown as chips.
+    Chips,
 }
 
 /// Kanban lane settings.
@@ -213,15 +238,52 @@ impl ViewRecord {
                 .width
                 .is_none_or(|width| (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&width))
         });
+        let base_fits = self.base.as_deref().is_none_or(is_fingerprint);
         let valid = self.sort.len() <= MAX_SORT_KEYS
             && filters_are_unique
             && ticked_values_fit
             && counts_fit
             && self.pinned.len() <= MAX_PINNED_ITEMS
             && PAGE_SIZES.contains(&self.page_size)
-            && widths_fit;
+            && widths_fit
+            && base_fits;
         valid.then_some(()).ok_or(ViewShapeError)
     }
+
+    /// The fingerprint of the view's settings: the first 32 lowercase hexadecimal digits of the
+    /// SHA-256 of its compact JSON. The id, name, parent, `auto` and `base` are left out, so
+    /// renaming a shared view or copying it does not change it.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let settings = Self {
+            id: Uuid::nil(),
+            name: String::new(),
+            parent: None,
+            auto: false,
+            base: None,
+            ..self.clone()
+        };
+        digest_json(&settings)
+    }
+}
+
+/// Whether `text` has the shape of a fingerprint: 32 lowercase hexadecimal digits.
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The first 16 bytes of the SHA-256 of `value`'s compact JSON, as 32 lowercase hexadecimal
+/// digits. The values hashed here are plain structs and lists, which always serialize.
+pub(crate) fn digest_json(value: &impl Serialize) -> String {
+    let text = serde_json::to_string(value).unwrap_or_default();
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -267,6 +329,9 @@ mod tests {
                 order: vec!["New".into(), "Done".into()],
             }),
             pinned: vec![id(7)],
+            auto: false,
+            base: None,
+            chips: None,
         }
     }
 

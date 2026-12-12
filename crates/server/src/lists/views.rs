@@ -105,6 +105,9 @@ fn check_query_parts(
         mode: ViewMode::Table,
         kanban: None,
         pinned: Vec::new(),
+        auto: false,
+        base: None,
+        chips: None,
     };
     check_view(&shape, resolved)
 }

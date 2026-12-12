@@ -7,9 +7,9 @@
 
 use serde_json::json;
 use table_core::{
-    Author, Choice, ColumnKind, ColumnRecord, Condition, Direction, FieldUse, Filter, Kanban,
-    Level, ResolvedField, ResolvedGroup, ResolvedType, SortKey, Stamp, Unit, ViewColumn, ViewMode,
-    ViewRecord, default_view, fit_view,
+    Author, Chips, Choice, ColumnKind, ColumnRecord, Condition, Direction, FieldUse, Filter,
+    Kanban, Level, ResolvedField, ResolvedGroup, ResolvedType, SortKey, Stamp, Unit, ViewColumn,
+    ViewMode, ViewRecord, check_view, chips_default, default_view, fit_view,
 };
 use uuid::Uuid;
 
@@ -101,7 +101,146 @@ fn view() -> ViewRecord {
         mode: ViewMode::Table,
         kanban: None,
         pinned: Vec::new(),
+        auto: false,
+        base: None,
+        chips: None,
     }
+}
+
+fn chips_view(label: u128, colour: Option<u128>) -> ViewRecord {
+    let mut stored = view();
+    stored.mode = ViewMode::Chips;
+    stored.chips = Some(Chips {
+        label: id(label),
+        colour: colour.map(id),
+    });
+    stored
+}
+
+#[test]
+fn chips_colour_must_be_a_single_choice() {
+    let resolved = resolved(
+        vec![
+            field(1, text(), false, false),
+            field(2, single_choice(), false, false),
+            field(3, single_choice(), false, true),
+        ],
+        Vec::new(),
+    );
+
+    let (fitted, dropped) = fit_view(&chips_view(1, Some(1)), &resolved);
+    assert_eq!(dropped, 1);
+    assert_eq!(fitted.chips.unwrap().colour, None);
+
+    let (fitted, dropped) = fit_view(&chips_view(1, Some(3)), &resolved);
+    assert_eq!(dropped, 1);
+    assert_eq!(fitted.chips.unwrap().colour, None);
+
+    let (fitted, dropped) = fit_view(&chips_view(1, Some(2)), &resolved);
+    assert_eq!(dropped, 0);
+    assert_eq!(fitted.chips.unwrap().colour, Some(id(2)));
+
+    assert_eq!(
+        check_view(&chips_view(1, Some(1)), &resolved),
+        Err(Some(id(1)))
+    );
+    assert_eq!(check_view(&chips_view(1, Some(2)), &resolved), Ok(()));
+}
+
+#[test]
+fn chips_on_a_lost_label_use_the_default() {
+    let resolved = resolved(
+        vec![
+            field(1, text(), false, false),
+            field(2, single_choice(), false, false),
+            field(4, text(), false, true),
+        ],
+        Vec::new(),
+    );
+
+    let (fitted, dropped) = fit_view(&chips_view(9, Some(2)), &resolved);
+    assert_eq!(dropped, 1);
+    assert_eq!(
+        fitted.chips,
+        Some(Chips {
+            label: id(1),
+            colour: Some(id(2)),
+        })
+    );
+
+    let (fitted, dropped) = fit_view(&chips_view(4, None), &resolved);
+    assert_eq!(dropped, 1);
+    assert_eq!(fitted.chips.unwrap().label, id(1));
+
+    assert_eq!(
+        check_view(&chips_view(9, None), &resolved),
+        Err(Some(id(9)))
+    );
+}
+
+#[test]
+fn chips_default_takes_the_first_visible_text_field_and_first_single_choice() {
+    let mixed = resolved(
+        vec![
+            field(1, ColumnKind::Date { time: false }, false, false),
+            field(2, text(), false, true),
+            field(3, text(), false, false),
+            field(4, single_choice(), false, false),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(
+        chips_default(&mixed),
+        Some(Chips {
+            label: id(3),
+            colour: Some(id(4)),
+        })
+    );
+
+    let without_text = resolved(
+        vec![
+            field(1, ColumnKind::Date { time: false }, false, false),
+            field(2, single_choice(), false, false),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(
+        chips_default(&without_text),
+        Some(Chips {
+            label: id(1),
+            colour: Some(id(2)),
+        })
+    );
+
+    let nothing_visible = resolved(vec![field(1, text(), false, true)], Vec::new());
+    assert_eq!(chips_default(&nothing_visible), None);
+}
+
+#[test]
+fn chips_without_settings_use_the_default_label() {
+    let resolved = resolved(vec![field(1, text(), false, false)], Vec::new());
+    let mut stored = view();
+    stored.mode = ViewMode::Chips;
+
+    let (fitted, dropped) = fit_view(&stored, &resolved);
+
+    assert_eq!(dropped, 0);
+    assert_eq!(fitted.mode, ViewMode::Chips);
+    assert_eq!(fitted.chips, None);
+    assert_eq!(check_view(&stored, &resolved), Ok(()));
+}
+
+#[test]
+fn chips_with_no_visible_field_fall_back_to_a_table() {
+    let resolved = resolved(vec![field(1, text(), false, true)], Vec::new());
+    let mut stored = view();
+    stored.mode = ViewMode::Chips;
+
+    let (fitted, _) = fit_view(&stored, &resolved);
+
+    assert_eq!(fitted.mode, ViewMode::Table);
+    assert_eq!(fitted.chips, None);
+    assert_eq!(check_view(&stored, &resolved), Err(None));
 }
 
 #[test]

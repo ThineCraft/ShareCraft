@@ -27,6 +27,9 @@ fn view(name: impl Into<String>) -> ViewRecord {
         mode: ViewMode::Table,
         kanban: None,
         pinned: Vec::new(),
+        auto: false,
+        base: None,
+        chips: None,
     }
 }
 

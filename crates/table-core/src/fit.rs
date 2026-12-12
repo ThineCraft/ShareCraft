@@ -3,8 +3,10 @@
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use uuid::Uuid;
 
-use crate::fields::{ColumnKind, ResolvedType};
-use crate::views::{Condition, Filter, MAX_RELATIVE_COUNT, ViewColumn, ViewMode, ViewRecord};
+use crate::fields::{ColumnKind, ResolvedField, ResolvedType};
+use crate::views::{
+    Chips, Condition, Filter, MAX_RELATIVE_COUNT, ViewColumn, ViewMode, ViewRecord, digest_json,
+};
 
 /// Whether a condition's shape suits a column's kind.
 #[must_use]
@@ -120,9 +122,91 @@ fn kanban_fits(resolved: &ResolvedType, view: &ViewRecord) -> bool {
     })
 }
 
-/// Drops saved settings that no longer apply to a resolved content type.
+/// The fields of the item itself that are not hidden, in type order. Fields of nested groups are
+/// not included.
+fn visible_root_fields(resolved: &ResolvedType) -> impl Iterator<Item = &ResolvedField> {
+    resolved
+        .root
+        .fields
+        .iter()
+        .filter(|field| !field.uses.hidden)
+}
+
+fn visible_root_field(resolved: &ResolvedType, column: Uuid) -> Option<&ResolvedField> {
+    visible_root_fields(resolved).find(|field| field.column.id == column)
+}
+
+fn is_single_choice(kind: &ColumnKind) -> bool {
+    matches!(
+        kind,
+        ColumnKind::Choice {
+            multiple: false,
+            ..
+        }
+    )
+}
+
+fn visible_single_choice(resolved: &ResolvedType, column: Uuid) -> bool {
+    visible_root_field(resolved, column).is_some_and(|field| is_single_choice(&field.column.kind))
+}
+
+/// The chip settings a view uses when it has none: the label is the first visible text field of
+/// the item, or the first visible field when there is none; the colour is the first visible
+/// single-choice field. `None` when the item has no visible field.
+#[must_use]
+pub fn chips_default(resolved: &ResolvedType) -> Option<Chips> {
+    let label = visible_root_fields(resolved)
+        .find(|field| matches!(field.column.kind, ColumnKind::Text { .. }))
+        .or_else(|| visible_root_fields(resolved).next())?;
+    let colour = visible_root_fields(resolved).find(|field| is_single_choice(&field.column.kind));
+    Some(Chips {
+        label: label.column.id,
+        colour: colour.map(|field| field.column.id),
+    })
+}
+
+/// The fingerprint of the item's visible fields in type order: the first 32 lowercase hexadecimal
+/// digits of the SHA-256 of their identifiers. An "All items" copy keeps it as its base, so a
+/// visible field added to the item shows as a change, and a hidden one does not.
+#[must_use]
+pub fn fields_fingerprint(resolved: &ResolvedType) -> String {
+    let ids: Vec<Uuid> = visible_root_fields(resolved)
+        .map(|field| field.column.id)
+        .collect();
+    digest_json(&ids)
+}
+
+/// Fits the chip settings. A label that is no longer a visible root field takes the default
+/// label, and a colour that is no longer a visible single-choice root field is dropped; each
+/// counts as one dropped setting. When the item has no visible field there is no default, so the
+/// chip settings go as one.
+fn fit_chips(view: &ViewRecord, resolved: &ResolvedType) -> (Option<Chips>, usize) {
+    let Some(stored) = view.chips.as_ref() else {
+        return (None, 0);
+    };
+    let Some(default) = chips_default(resolved) else {
+        return (None, 1);
+    };
+    let label_fits = visible_root_field(resolved, stored.label).is_some();
+    let colour_fits = stored
+        .colour
+        .is_none_or(|colour| visible_single_choice(resolved, colour));
+    let dropped = usize::from(!label_fits) + usize::from(!colour_fits);
+    let chips = Chips {
+        label: if label_fits {
+            stored.label
+        } else {
+            default.label
+        },
+        colour: stored.colour.filter(|_| colour_fits),
+    };
+    (Some(chips), dropped)
+}
+
+/// Drops saved settings that no longer apply to a resolved content type. A chips view whose
+/// content type has no visible field becomes a table.
 ///
-/// Returns the fitted view and how many filters and sort keys were dropped.
+/// Returns the fitted view and how many filters, sort keys and chip settings were dropped.
 #[must_use]
 pub fn fit_view(view: &ViewRecord, resolved: &ResolvedType) -> (ViewRecord, usize) {
     let mut fitted = view.clone();
@@ -139,15 +223,23 @@ pub fn fit_view(view: &ViewRecord, resolved: &ResolvedType) -> (ViewRecord, usiz
         fitted.kanban = None;
         fitted.mode = ViewMode::Table;
     }
-    let dropped = filters_before - fitted.filters.len() + sort_before - fitted.sort.len();
+    let (chips, chips_dropped) = fit_chips(view, resolved);
+    fitted.chips = chips;
+    if fitted.mode == ViewMode::Chips && chips_default(resolved).is_none() {
+        fitted.mode = ViewMode::Table;
+    }
+    let dropped =
+        filters_before - fitted.filters.len() + sort_before - fitted.sort.len() + chips_dropped;
     (fitted, dropped)
 }
 
 /// Checks a view against a resolved content type without changing it.
 ///
 /// # Errors
-/// Returns `Err(None)` when the view's own shape is over a limit, and `Err(Some(column))` naming
-/// the first column that the content type does not allow the view to use.
+/// Returns `Err(None)` when the view's own shape is over a limit, or it shows chips in a content
+/// type with no visible field to take them from. Returns `Err(Some(column))` naming the first
+/// column that the content type does not allow the view to use, including a chips label or
+/// colour that is not a visible field of the right kind.
 pub fn check_view(view: &ViewRecord, resolved: &ResolvedType) -> Result<(), Option<Uuid>> {
     view.check_shape().map_err(|_| None)?;
     for column in &view.columns {
@@ -167,6 +259,19 @@ pub fn check_view(view: &ViewRecord, resolved: &ResolvedType) -> Result<(), Opti
     }
     if !kanban_fits(resolved, view) {
         return Err(view.kanban.as_ref().map(|kanban| kanban.column));
+    }
+    if let Some(chips) = &view.chips {
+        if visible_root_field(resolved, chips.label).is_none() {
+            return Err(Some(chips.label));
+        }
+        if let Some(colour) = chips.colour
+            && !visible_single_choice(resolved, colour)
+        {
+            return Err(Some(colour));
+        }
+    }
+    if view.mode == ViewMode::Chips && chips_default(resolved).is_none() {
+        return Err(None);
     }
     Ok(())
 }
@@ -195,6 +300,9 @@ pub fn default_view(resolved: &ResolvedType) -> ViewRecord {
         mode: ViewMode::Table,
         kanban: None,
         pinned: Vec::new(),
+        auto: false,
+        base: None,
+        chips: None,
     }
 }
 
