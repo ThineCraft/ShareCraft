@@ -558,3 +558,202 @@ fn check_uses_the_plain_rules_and_replaces_old_errors() {
     assert_eq!(model.fields[0].error, None);
     assert_eq!(model.to_input()["values"][s(6)], json!("2.5"));
 }
+
+#[test]
+fn set_with_an_entry_key_changes_only_that_entry() {
+    let mut model = FormModel::new(&purchase_order(), Some(&item()), None);
+
+    model.set(
+        &Place {
+            entry: Some(s(102)),
+            column: id(2),
+        },
+        json!("Table"),
+    );
+
+    let lines = &model.groups[0].entries;
+    assert_eq!(lines[0].fields[0].value, "Chair");
+    assert_eq!(lines[1].fields[0].value, "Table");
+}
+
+#[test]
+fn set_reaches_a_field_inside_a_nested_repeating_entry() {
+    let mut model = FormModel::new(&purchase_order(), Some(&item()), None);
+
+    model.set(
+        &Place {
+            entry: Some(s(201)),
+            column: id(3),
+        },
+        json!("A2"),
+    );
+
+    assert_eq!(
+        model.groups[0].entries[0].groups[0].entries[0].fields[0].value,
+        "A2"
+    );
+}
+
+#[test]
+fn set_reaches_a_field_of_a_non_repeating_group_on_the_item() {
+    let stored = json!({
+        "values": {},
+        "groups": { (s(12)): [{ "id": s(301), "values": { (s(4)): "Main Street" }, "groups": {} }] }
+    });
+    let mut model = FormModel::new(&with_delivery(), Some(&stored), None);
+
+    model.set(
+        &Place {
+            entry: None,
+            column: id(4),
+        },
+        json!("Side Street"),
+    );
+
+    assert_eq!(model.groups[0].entries[0].fields[0].value, "Side Street");
+    assert_eq!(
+        model.to_input()["groups"][s(12)],
+        json!([{ "id": s(301), "values": { (s(4)): "Side Street" }, "groups": {} }])
+    );
+}
+
+#[test]
+fn set_reaches_a_field_of_a_non_repeating_group_inside_a_repeating_entry() {
+    let mut model = FormModel::new(&lines_delivery_packages(), None, None);
+    let line = model.add_entry(id(10), None).unwrap();
+
+    model.set(
+        &Place {
+            entry: Some(line),
+            column: id(4),
+        },
+        json!("Depot"),
+    );
+
+    assert_eq!(
+        model.groups[0].entries[0].groups[0].entries[0].fields[0].value,
+        "Depot"
+    );
+    assert_eq!(
+        model.to_input()["groups"][s(10)][0]["groups"][s(12)][0]["values"][s(4)],
+        json!("Depot")
+    );
+}
+
+#[test]
+fn check_returns_a_place_inside_an_entry() {
+    let stored = json!({
+        "values": {},
+        "groups": { (s(10)): [
+            { "id": s(101), "values": { (s(2)): "Chair" }, "groups": {} },
+            { "id": s(102), "values": { (s(2)): "" }, "groups": {} }
+        ] }
+    });
+    let definition = resolved(
+        Vec::new(),
+        vec![group(10, true, vec![required(field(2))], Vec::new())],
+    );
+    let mut model = FormModel::new(&definition, Some(&stored), None);
+
+    assert_eq!(
+        model.check(),
+        Some(Place {
+            entry: Some(s(102)),
+            column: id(2),
+        })
+    );
+    assert_eq!(model.groups[0].entries[0].fields[0].error, None);
+    assert_eq!(
+        model.groups[0].entries[1].fields[0].error.as_deref(),
+        Some("This value is required.")
+    );
+}
+
+#[test]
+fn hidden_and_read_only_values_are_kept_in_the_input() {
+    let definition = resolved(
+        vec![
+            field_of(1, text(), |uses| uses.hidden = true),
+            field_of(2, text(), |uses| uses.read_only = true),
+        ],
+        Vec::new(),
+    );
+    let stored = json!({
+        "values": { (s(1)): "secret", (s(2)): "fixed" },
+        "groups": {}
+    });
+    let model = FormModel::new(&definition, Some(&stored), None);
+
+    assert_eq!(
+        model.to_input()["values"],
+        json!({ (s(1)): "secret", (s(2)): "fixed" })
+    );
+}
+
+#[test]
+fn a_new_item_takes_column_and_yes_no_defaults() {
+    let definition = resolved(
+        vec![
+            field_of(1, text(), |uses| uses.default = Some(json!("Draft"))),
+            field_of(2, ColumnKind::YesNo { default: true }, |_| {}),
+            field_of(3, ColumnKind::YesNo { default: false }, |uses| {
+                uses.default = Some(json!(true));
+            }),
+        ],
+        Vec::new(),
+    );
+
+    let model = FormModel::new(&definition, None, None);
+
+    assert_eq!(model.fields[0].value, "Draft");
+    assert_eq!(model.fields[1].value, Value::Bool(true));
+    assert_eq!(model.fields[2].value, Value::Bool(true));
+}
+
+#[test]
+fn a_stored_null_stays_null_when_the_field_has_a_default() {
+    let definition = resolved(
+        vec![field_of(1, text(), |uses| {
+            uses.default = Some(json!("Draft"))
+        })],
+        Vec::new(),
+    );
+    let stored = json!({ "values": { (s(1)): null }, "groups": {} });
+
+    let model = FormModel::new(&definition, Some(&stored), None);
+
+    assert_eq!(model.fields[0].value, Value::Null);
+}
+
+#[test]
+fn check_refuses_more_than_a_thousand_stored_entries() {
+    let serials: Vec<Value> = (0..1_001_u128)
+        .map(|number| json!({ "id": id(10_000 + number).to_string(), "values": {}, "groups": {} }))
+        .collect();
+    let stored = json!({ "values": {}, "groups": { (s(10)): serials } });
+    let mut model = FormModel::new(&purchase_order(), Some(&stored), None);
+
+    assert_eq!(
+        model.check(),
+        Some(Place {
+            entry: Some(id(10_000 + 1_000).to_string()),
+            column: id(10),
+        })
+    );
+}
+
+#[test]
+fn check_accepts_exactly_a_thousand_stored_entries() {
+    let serials: Vec<Value> = (0..1_000_u128)
+        .map(|number| json!({ "id": id(10_000 + number).to_string(), "values": {}, "groups": {} }))
+        .collect();
+    let stored = json!({ "values": {}, "groups": { (s(10)): serials } });
+    let mut model = FormModel::new(&purchase_order(), Some(&stored), None);
+
+    assert_eq!(model.check(), None);
+}
+
+fn required(mut field: ResolvedField) -> ResolvedField {
+    field.uses.required = true;
+    field
+}

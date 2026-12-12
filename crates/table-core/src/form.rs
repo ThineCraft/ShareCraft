@@ -13,7 +13,7 @@ use crate::fields::{
 use crate::values::{check_plain, missing};
 
 /// The most entries one repeating group may hold in one item, counted across every parent.
-const MAX_REPEATING_ENTRIES: usize = 1_000;
+pub const MAX_GROUP_ENTRIES: usize = 1_000;
 const REQUIRED: &str = "This value is required.";
 const NOT_AVAILABLE: &str = "This group is not available below that entry.";
 const SINGLE_ENTRY: &str = "This group holds only one entry.";
@@ -135,6 +135,10 @@ impl FormModel {
     /// when `parent` is `None`. Returns the new entry's key. Entries of the group are counted over
     /// the whole item, across every parent.
     ///
+    /// A repeating group nested in a non-repeating group is added to by passing the key of that
+    /// group's single entry as `parent`. This differs from `Place`, where `None` reaches into
+    /// non-repeating groups, because `None` here means the top of the item only.
+    ///
     /// # Errors
     /// Returns a sentence to show when the group is not under that entry, does not repeat, or
     /// already holds 1,000 entries in the item.
@@ -152,7 +156,7 @@ impl FormModel {
         if !target.repeating {
             return Err(SINGLE_ENTRY.to_owned());
         }
-        if total >= MAX_REPEATING_ENTRIES {
+        if total >= MAX_GROUP_ENTRIES {
             return Err(FULL.to_owned());
         }
         let entry = new_entry(definition, &mut self.next_key);
@@ -404,7 +408,7 @@ fn check_scope(
             let over_limit = if group.repeating {
                 let count = seen.entry(group.id).or_default();
                 *count += 1;
-                *count > MAX_REPEATING_ENTRIES
+                *count > MAX_GROUP_ENTRIES
             } else {
                 index > 0
             };

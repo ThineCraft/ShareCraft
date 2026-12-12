@@ -23,7 +23,7 @@ pub use fit::{
     BoundValue, bound_parses, check_view, condition_fits, default_view, fit_view, parse_bound,
     sortable,
 };
-pub use form::{FormEntry, FormField, FormGroup, FormModel, Place};
+pub use form::{FormEntry, FormField, FormGroup, FormModel, MAX_GROUP_ENTRIES, Place};
 pub use values::{DecimalParts, check_plain, compare_decimal, missing, parse_typed};
 pub use views::{
     Condition, Direction, Filter, Kanban, RelativePeriod, SortKey, Unit, ViewColumn, ViewMode,

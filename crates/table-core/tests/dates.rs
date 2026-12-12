@@ -88,10 +88,10 @@ fn counted_bounds_survive_the_largest_count() {
     let after = date(2026, 12, 12);
 
     let (start, end) = count_bounds(Direction::Last, u16::MAX, Unit::Week, today);
-    assert!(start < today);
+    assert_eq!(start, date(770, 12, 7));
     assert_eq!(end, after);
     let (start, end) = count_bounds(Direction::Last, u16::MAX, Unit::Month, today);
-    assert!(start < today);
+    assert_eq!(start, date(-3435, 9, 1));
     assert_eq!(end, after);
     assert_eq!(
         count_bounds(Direction::Last, u16::MAX, Unit::Year, today),
@@ -100,10 +100,10 @@ fn counted_bounds_survive_the_largest_count() {
 
     let (start, end) = count_bounds(Direction::Next, u16::MAX, Unit::Week, today);
     assert_eq!(start, today);
-    assert!(end > today);
+    assert_eq!(end, date(3282, 12, 14));
     let (start, end) = count_bounds(Direction::Next, u16::MAX, Unit::Month, today);
     assert_eq!(start, today);
-    assert!(end > today);
+    assert_eq!(end, date(7488, 4, 1));
     assert_eq!(
         count_bounds(Direction::Next, u16::MAX, Unit::Year, today),
         (today, Date::MAX)

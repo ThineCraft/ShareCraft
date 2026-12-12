@@ -6,12 +6,10 @@ use records::{GroupRow, ListMap, RowSet, SqlValue};
 use revisions::{Author, ColumnKind, ItemRecord, Stamp, TypeRef};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use table_core::{check_plain, missing};
+use table_core::{MAX_GROUP_ENTRIES, check_plain, missing};
 use uuid::Uuid;
 
 use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
-
-const MAX_GROUP_ENTRIES: usize = 1_000;
 
 /// The complete item values sent by a create or update request.
 #[derive(Clone, Debug, Deserialize)]
