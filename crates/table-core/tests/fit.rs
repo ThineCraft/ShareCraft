@@ -7,9 +7,9 @@
 
 use serde_json::json;
 use table_core::{
-    Author, Choice, ColumnKind, ColumnRecord, Condition, FieldUse, Filter, Kanban, Level,
-    ResolvedField, ResolvedGroup, ResolvedType, SortKey, Stamp, ViewColumn, ViewMode, ViewRecord,
-    default_view, fit_view,
+    Author, Choice, ColumnKind, ColumnRecord, Condition, Direction, FieldUse, Filter, Kanban,
+    Level, ResolvedField, ResolvedGroup, ResolvedType, SortKey, Stamp, Unit, ViewColumn, ViewMode,
+    ViewRecord, default_view, fit_view,
 };
 use uuid::Uuid;
 
@@ -187,6 +187,37 @@ fn fit_drops_a_bad_date_bound() {
             to: None,
         }
     );
+}
+
+#[test]
+fn fit_drops_a_relative_count_outside_one_to_999() {
+    let resolved = resolved(vec![field(3, date(), false, false)], Vec::new());
+    let counted = |count| Condition::RelativeCount {
+        direction: Direction::Next,
+        count,
+        unit: Unit::Week,
+    };
+    let mut stored = view();
+    stored.filters = vec![
+        Filter {
+            column: id(3),
+            condition: counted(0),
+        },
+        Filter {
+            column: id(3),
+            condition: counted(1000),
+        },
+        Filter {
+            column: id(3),
+            condition: counted(999),
+        },
+    ];
+
+    let (fitted, dropped) = fit_view(&stored, &resolved);
+
+    assert_eq!(dropped, 2);
+    assert_eq!(fitted.filters.len(), 1);
+    assert_eq!(fitted.filters[0].condition, counted(999));
 }
 
 #[test]

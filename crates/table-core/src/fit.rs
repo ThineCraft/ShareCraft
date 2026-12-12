@@ -4,7 +4,7 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use uuid::Uuid;
 
 use crate::fields::{ColumnKind, ResolvedType};
-use crate::views::{Condition, Filter, ViewColumn, ViewMode, ViewRecord};
+use crate::views::{Condition, Filter, MAX_RELATIVE_COUNT, ViewColumn, ViewMode, ViewRecord};
 
 /// Whether a condition's shape suits a column's kind.
 #[must_use]
@@ -83,7 +83,8 @@ pub fn parse_bound(value: &str) -> Option<BoundValue> {
     }
     value.parse::<Timestamp>().map(BoundValue::Timestamp).ok()
 }
-/// Whether a filter's condition fits its column, and its date bounds parse.
+/// Whether a filter's condition fits its column, its date bounds parse, and its count is from 1
+/// to 999.
 fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
     let bounds_parse = match &filter.condition {
         Condition::Between { from, to } => [from, to]
@@ -92,7 +93,12 @@ fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
             .all(|bound| bound_parses(bound)),
         _ => true,
     };
+    let count_in_range = match &filter.condition {
+        Condition::RelativeCount { count, .. } => (1..=MAX_RELATIVE_COUNT).contains(count),
+        _ => true,
+    };
     bounds_parse
+        && count_in_range
         && resolved
             .field(filter.column)
             .is_some_and(|(field, _)| condition_fits(&field.column.kind, &filter.condition))

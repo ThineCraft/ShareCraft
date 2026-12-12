@@ -63,10 +63,50 @@ fn counted_last_bounds() {
         count_bounds(Direction::Last, 1, Unit::Week, date(2027, 1, 4)),
         (date(2026, 12, 28), date(2027, 1, 5))
     );
-    // The brief names Date::MIN here, but 999 years back from year 5 is year -994, which jiff holds.
+    // 999 years back from year 5 is year -994, which jiff holds.
     assert_eq!(
         count_bounds(Direction::Last, 999, Unit::Year, date(5, 1, 1)).0,
         date(-994, 1, 1)
+    );
+}
+
+#[test]
+fn counted_next_bounds_end_on_the_whole_unit() {
+    assert_eq!(
+        count_bounds(Direction::Next, 1, Unit::Month, date(2027, 1, 31)),
+        (date(2027, 1, 31), date(2027, 3, 1))
+    );
+    assert_eq!(
+        count_bounds(Direction::Next, 1, Unit::Year, date(2028, 2, 29)),
+        (date(2028, 2, 29), date(2030, 1, 1))
+    );
+}
+
+#[test]
+fn counted_bounds_survive_the_largest_count() {
+    let today = date(2026, 12, 11);
+    let after = date(2026, 12, 12);
+
+    let (start, end) = count_bounds(Direction::Last, u16::MAX, Unit::Week, today);
+    assert!(start < today);
+    assert_eq!(end, after);
+    let (start, end) = count_bounds(Direction::Last, u16::MAX, Unit::Month, today);
+    assert!(start < today);
+    assert_eq!(end, after);
+    assert_eq!(
+        count_bounds(Direction::Last, u16::MAX, Unit::Year, today),
+        (Date::MIN, after)
+    );
+
+    let (start, end) = count_bounds(Direction::Next, u16::MAX, Unit::Week, today);
+    assert_eq!(start, today);
+    assert!(end > today);
+    let (start, end) = count_bounds(Direction::Next, u16::MAX, Unit::Month, today);
+    assert_eq!(start, today);
+    assert!(end > today);
+    assert_eq!(
+        count_bounds(Direction::Next, u16::MAX, Unit::Year, today),
+        (today, Date::MAX)
     );
 }
 
