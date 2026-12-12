@@ -1,0 +1,200 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createPort } from './table-port.js';
+
+const ROW = 'row-1';
+const COLUMN = 'col-1';
+
+// A client that records each event and answers with the update `respond(event)` returns.
+function fakeClient(respond = () => ({ screen: null, effects: [] })) {
+  const seen = [];
+  return {
+    seen,
+    handle(text) {
+      const event = JSON.parse(text);
+      seen.push(event);
+      return JSON.stringify(respond(event));
+    },
+  };
+}
+
+// A source whose requests wait until the test answers them.
+function fakeSource() {
+  const requests = [];
+  return {
+    requests,
+    send(request, options) {
+      return new Promise((resolve) => requests.push({ request, options, resolve }));
+    },
+  };
+}
+
+function port({ client = fakeClient(), source = fakeSource(), cell = null, hooks = {}, draw = () => {} } = {}) {
+  let next = 0;
+  const timers = [];
+  const built = createPort({
+    client,
+    source,
+    draw,
+    unfinished: () => cell,
+    newId: () => `id-${(next += 1)}`,
+    setTimer: (fn, ms) => {
+      timers.push({ fn, ms });
+      return timers.length;
+    },
+    clearTimer: (id) => {
+      timers[id - 1] = null;
+    },
+    hooks: {
+      ask: async () => false,
+      say() {},
+      focus() {},
+      highlight() {},
+      ...hooks,
+    },
+  });
+  return { ...built, timers, client, source };
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test('every event carries a new identifier of its own', () => {
+  const { send, client } = port();
+  send({ event: 'refresh' });
+  send({ event: 'go_to_page', page: 2 });
+  send({ event: 'leaving' });
+  const ids = client.seen.map((event) => event.new_id);
+  assert.equal(ids.every((id) => typeof id === 'string' && id !== ''), true);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test('an open cell with unfinished text is finished by leave before another event', () => {
+  const cell = { row: ROW, column: COLUMN, value: 'typed' };
+  const { send, client } = port({ cell });
+  send({ event: 'cycle_sort', column: COLUMN });
+  assert.deepEqual(
+    client.seen.map((event) => [event.event, event.by ?? null, event.value ?? null]),
+    [['finish_cell', 'leave', 'typed'], ['cycle_sort', null, null]],
+  );
+  assert.equal(client.seen[0].new_id !== undefined, true);
+});
+
+test('the open cell is not finished again before its own finish or cancel, or the start of the same cell', () => {
+  const cell = { row: ROW, column: COLUMN, value: 'typed' };
+  const { send, client } = port({ cell });
+  send({ event: 'finish_cell', value: 'typed', by: 'enter' });
+  send({ event: 'cancel_cell' });
+  send({ event: 'start_cell', row: ROW, column: COLUMN });
+  assert.deepEqual(client.seen.map((event) => event.event), ['finish_cell', 'cancel_cell', 'start_cell']);
+});
+
+test('a start of another cell finishes the open one first', () => {
+  const cell = { row: ROW, column: COLUMN, value: 'typed' };
+  const { send, client } = port({ cell });
+  send({ event: 'start_cell', row: 'row-2', column: COLUMN });
+  assert.deepEqual(client.seen.map((event) => event.event), ['finish_cell', 'start_cell']);
+});
+
+test('nothing is finished when no cell is open', () => {
+  const { send, client } = port();
+  send({ event: 'refresh' });
+  assert.deepEqual(client.seen.map((event) => event.event), ['refresh']);
+});
+
+test('events are handled in order and never nested', () => {
+  const log = [];
+  let port;
+  const client = {
+    handle(text) {
+      const event = JSON.parse(text);
+      log.push(`start ${event.event}`);
+      if (event.event === 'first') port.send({ event: 'second' });
+      log.push(`end ${event.event}`);
+      return JSON.stringify({ screen: null, effects: [] });
+    },
+  };
+  port = createPort({ client, source: fakeSource(), draw() {}, unfinished: () => null, hooks: {} });
+  port.send({ event: 'first' });
+  port.send({ event: 'third' });
+  assert.deepEqual(log, ['start first', 'end first', 'start second', 'end second', 'start third', 'end third']);
+});
+
+test('a send effect is answered with its number, status and body', async () => {
+  const source = fakeSource();
+  const client = fakeClient((event) => (event.event === 'refresh'
+    ? { screen: null, effects: [{ effect: 'send', number: 7, request: { request: 'run_query', body: {} }, keepalive: false }] }
+    : { screen: null, effects: [] }));
+  const { send } = port({ client, source });
+  send({ event: 'refresh' });
+  assert.equal(source.requests.length, 1);
+  assert.equal(source.requests[0].options.keepalive, false);
+  source.requests[0].resolve({ status: 0, body: null });
+  await flush();
+  const answered = client.seen.at(-1);
+  assert.equal(answered.event, 'answered');
+  assert.equal(answered.number, 7);
+  assert.equal(answered.status, 0);
+  assert.equal(answered.body, null);
+});
+
+test('a request out makes the page busy until it is answered', async () => {
+  const source = fakeSource();
+  const client = fakeClient((event) => (event.event === 'refresh'
+    ? { screen: null, effects: [{ effect: 'send', number: 1, request: { request: 'load_views' }, keepalive: true }] }
+    : { screen: null, effects: [] }));
+  const { send, busy } = port({ client, source });
+  assert.equal(busy(), false);
+  send({ event: 'refresh' });
+  assert.equal(busy(), true);
+  assert.equal(source.requests[0].options.keepalive, true);
+  source.requests[0].resolve({ status: 200, body: [] });
+  await flush();
+  assert.equal(busy(), false);
+});
+
+test('an ask answered yes sends the question as confirmed, and no sends nothing', async () => {
+  const answers = [true, false];
+  const client = fakeClient((event) => (event.event === 'delete_row'
+    ? { screen: null, effects: [{ effect: 'ask', question: 'delete_row' }] }
+    : { screen: null, effects: [] }));
+  const { send } = port({ client, hooks: { ask: async () => answers.shift() } });
+  send({ event: 'delete_row', row: ROW });
+  send({ event: 'delete_row', row: ROW });
+  await flush();
+  assert.deepEqual(client.seen.filter((event) => event.event === 'confirmed').map((event) => event.question), ['delete_row']);
+});
+
+test('save timer effects start, restart and stop the timer, which sends save_timer', () => {
+  const client = fakeClient((event) => {
+    if (event.event === 'start') return { screen: null, effects: [{ effect: 'start_save_timer', ms: 800 }] };
+    if (event.event === 'stop') return { screen: null, effects: [{ effect: 'stop_save_timer' }] };
+    return { screen: null, effects: [] };
+  });
+  const { send, timers } = port({ client });
+  send({ event: 'start' });
+  assert.equal(timers[0].ms, 800);
+  send({ event: 'start' });
+  assert.equal(timers[0], null);
+  timers[1].fn();
+  assert.equal(client.seen.at(-1).event, 'save_timer');
+  send({ event: 'stop' });
+});
+
+test('an unknown effect is ignored', () => {
+  const client = fakeClient(() => ({ screen: null, effects: [{ effect: 'something_new' }] }));
+  const { send, client: used } = port({ client });
+  assert.doesNotThrow(() => send({ event: 'refresh' }));
+  assert.equal(used.seen.length, 1);
+});
+
+test('a screen is drawn before the effects of its update run', () => {
+  const order = [];
+  const client = fakeClient(() => ({ screen: { rows: {} }, effects: [{ effect: 'say', text: 'Saved' }] }));
+  const { send } = port({
+    client,
+    draw: () => order.push('draw'),
+    hooks: { say: (text) => order.push(`say ${text}`) },
+  });
+  send({ event: 'refresh' });
+  assert.deepEqual(order, ['draw', 'say Saved']);
+});
