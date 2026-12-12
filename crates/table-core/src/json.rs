@@ -1,13 +1,16 @@
 //! Reading JSON with little code.
 //!
 //! The list page's WebAssembly is limited to 500 KB, and serde's readers are most of it. Two
-//! things keep them small, and both accept the JSON that serde's own readers accept:
+//! things keep them small. Both give what serde's own readers give for the JSON that serde writes,
+//! and differ for some that it doesn't:
 //!
-//! - [`from_json`] reads from a [`Value`] as `serde_json::from_value` does, but leaves out what
-//!   nothing here uses, such as reading a struct from a list of its fields.
+//! - [`from_json`] reads from a [`Value`] as `serde_json::from_value` does. A struct, or the fields
+//!   of a variant, written as a list is refused, where serde takes the list's elements in order.
 //! - [`read_tagged`] reads an enum kept as an object whose tag field names the variant, such as
 //!   `{"op":"is",...}`. serde's own reader for these first copies the object into a form of its
-//!   own, with over 100 KB of code.
+//!   own, with over 100 KB of code. Going through a [`Value`] instead, a field given twice has its
+//!   last value, where serde refuses it, and a variant written as a list is refused, where serde
+//!   takes the tag and the fields in order.
 
 use serde::de::{
     DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, Error, IntoDeserializer,
@@ -250,24 +253,31 @@ impl<'de> VariantAccess<'de> for Json {
 
 /// Declares an enum that is written with serde's `tag` attribute and read with [`read_tagged`].
 /// `$fields` names a private twin that serde reads the variant's fields into.
+///
+/// The enum may have doc comments and one `derive`, and its variants and fields only doc comments.
+/// The twin has none of them, so a serde attribute such as `default` or `rename` would change what
+/// is written but not what is read. With the attributes spelled out here, it doesn't compile.
 macro_rules! tagged_enum {
     (
         $tag:literal, $fields:ident;
-        $(#[$meta:meta])*
+        $(#[doc = $doc:literal])*
+        #[derive($($derived:ident),*)]
         pub enum $name:ident {
             $(
-                $(#[$variant_meta:meta])*
-                $variant:ident { $( $(#[$field_meta:meta])* $field:ident: $type:ty, )* },
+                $(#[doc = $variant_doc:literal])*
+                $variant:ident {
+                    $( $(#[doc = $field_doc:literal])* $field:ident: $type:ty, )*
+                },
             )*
         }
     ) => {
-        $(#[$meta])*
-        #[derive(serde::Serialize)]
+        $(#[doc = $doc])*
+        #[derive($($derived,)* serde::Serialize)]
         #[serde(tag = $tag, rename_all = "snake_case")]
         pub enum $name {
             $(
-                $(#[$variant_meta])*
-                $variant { $( $(#[$field_meta])* $field: $type, )* },
+                $(#[doc = $variant_doc])*
+                $variant { $( $(#[doc = $field_doc])* $field: $type, )* },
             )*
         }
 

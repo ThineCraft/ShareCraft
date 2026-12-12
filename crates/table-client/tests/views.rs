@@ -810,8 +810,11 @@ fn a_taken_name_goes_back_and_the_rest_is_saved() {
         again.request["view"]["columns"],
         json!([column(STATUS), column(PRODUCT)])
     );
-    // Refused under its stored name too: nothing better can be sent.
+    // Refused under its stored name too, which the server never does: the views are read once, and
+    // nothing is sent over and over.
     page.answer(&again, 409, json!({ "error": "name_taken" }));
+    let find = page.only_request("load_views");
+    page.answer(&find, 200, answer(vec![(own(), 3)]));
     page.nothing_sent();
     assert_eq!(page.save(), "failed");
 }
@@ -1691,4 +1694,390 @@ fn only_allowed_commands_are_listed_and_followed() {
         manager.screen["commands"],
         json!(["new_view", "save_as_shared"])
     );
+}
+
+// Creates whose answer was lost.
+
+/// Changes "Open orders" for the first time; the server's answer to that save is lost.
+fn lose_the_first_save(page: &mut Page, status: u16) {
+    page.width(SUPPLIER, 200);
+    page.named("save_timer");
+    let save = page.only_request("save_own_view");
+    page.answer(&save, status, Value::Null);
+    page.nothing_sent();
+    assert_eq!(page.save(), "failed");
+    page.effects();
+}
+
+/// The first save sent again, which tells which copy there is. The server either had stored the
+/// first one or stores this one.
+fn find_the_copy(page: &mut Page, had_stored: bool) {
+    let again = page.only_request("save_own_view");
+    assert_eq!(again.request["version"], Value::Null);
+    assert_eq!(again.request["view"]["auto"], true);
+    assert_eq!(page.save(), "saving");
+    if had_stored {
+        page.answer(
+            &again,
+            409,
+            json!({ "error": "copy_exists", "view": copy(), "version": 1 }),
+        );
+    } else {
+        page.stored(&again, COPY, 1);
+    }
+    let delete = page.only_request("delete_own_view");
+    assert_eq!(delete.request["id"], json!(id(COPY)));
+    page.answer(&delete, 204, Value::Null);
+    page.nothing_sent();
+    assert_eq!(page.screen["changed"], false);
+    assert_eq!(page.save(), "saved");
+}
+
+#[test]
+fn a_reset_removes_a_copy_whose_first_save_went_unanswered() {
+    for status in [0, 503] {
+        for had_stored in [true, false] {
+            let mut page = Page::open(false, vec![], Some(OPEN));
+            lose_the_first_save(&mut page, status);
+            page.named("reset_view");
+            find_the_copy(&mut page, had_stored);
+            assert_eq!(page.said(), ["Your changes to this view were removed."]);
+
+            // The same when the answer is lost while the reset waits for it.
+            page.width(SUPPLIER, 200);
+            page.named("save_timer");
+            let save = page.only_request("save_own_view");
+            page.named("reset_view");
+            page.nothing_sent();
+            page.effects();
+            page.answer(&save, status, Value::Null);
+            find_the_copy(&mut page, had_stored);
+            assert_eq!(page.said(), ["Your changes to this view were removed."]);
+        }
+    }
+}
+
+#[test]
+fn a_reset_that_cannot_find_the_copy_removes_nothing() {
+    for status in [0, 403, 503] {
+        let mut page = Page::open(false, vec![], Some(OPEN));
+        lose_the_first_save(&mut page, 0);
+        page.named("reset_view");
+        let again = page.only_request("save_own_view");
+        page.answer(&again, status, Value::Null);
+        page.nothing_sent();
+        assert_eq!(
+            page.said(),
+            ["Nothing was removed, and your changes are still here. Try again."]
+        );
+        assert_eq!(page.screen["changed"], true);
+        assert_eq!(page.screen["current"]["columns"][0]["width"], 200);
+        assert_eq!(page.save(), "failed");
+        // Trying again looks again.
+        page.named("reset_view");
+        find_the_copy(&mut page, true);
+    }
+}
+
+#[test]
+fn publishing_removes_a_copy_whose_first_save_went_unanswered() {
+    for during in [false, true] {
+        for had_stored in [true, false] {
+            let mut page = Page::open(true, vec![], Some(OPEN));
+            page.width(SUPPLIER, 200);
+            page.named("save_timer");
+            let save = page.only_request("save_own_view");
+            if !during {
+                page.answer(&save, 0, Value::Null);
+            }
+            page.event(json!({ "event": "publish", "name": "Open orders" }));
+            let publish = page.only_request("save_shared_view");
+            let published = json!({ "view": publish.request["view"], "views_version": 8 });
+            page.answer(&publish, 200, published);
+            if during {
+                page.nothing_sent();
+                page.answer(&save, 0, Value::Null);
+            }
+            page.effects();
+            find_the_copy(&mut page, had_stored);
+            assert_eq!(page.said(), ["The view was updated for everyone."]);
+            assert_eq!(page.screen["current"]["columns"][0]["width"], 200);
+        }
+    }
+}
+
+#[test]
+fn publishing_says_when_the_copy_could_not_be_found() {
+    let mut page = Page::open(true, vec![], Some(OPEN));
+    lose_the_first_save(&mut page, 0);
+    page.event(json!({ "event": "publish", "name": "Open orders" }));
+    let publish = page.only_request("save_shared_view");
+    let published = json!({ "view": publish.request["view"], "views_version": 8 });
+    page.answer(&publish, 200, published);
+    let again = page.only_request("save_own_view");
+    page.effects();
+    page.answer(&again, 503, Value::Null);
+    page.nothing_sent();
+    assert_eq!(
+        page.said(),
+        ["The view was updated for everyone, but your own copy of it could not be removed."]
+    );
+    assert_eq!(page.screen["changed"], true);
+    assert_eq!(page.screen["note"], Value::Null);
+}
+
+#[test]
+fn a_change_during_a_reset_is_refused_aloud() {
+    let busy = ["Wait until the last change is finished, then try again."];
+    let mut page = Page::open(false, vec![(copy(), 4)], Some(OPEN));
+    page.width(SUPPLIER, 200);
+    page.named("save_timer");
+    let save = page.only_request("save_own_view");
+    page.named("reset_view");
+    page.effects();
+    // While it waits for the save, and while the delete is out.
+    page.width(SUPPLIER, 230);
+    assert_eq!(page.said(), busy);
+    page.stored(&save, COPY, 5);
+    let delete = page.only_request("delete_own_view");
+    page.page_size(200);
+    assert_eq!(page.said(), busy);
+    assert_eq!(page.screen["current"]["page_size"], 25);
+    assert_eq!(page.screen["current"]["columns"][0]["width"], 200);
+    // What would change nothing needs no refusal.
+    page.page_size(25);
+    assert!(page.said().is_empty());
+    page.answer(&delete, 204, Value::Null);
+    page.nothing_sent();
+}
+
+/// The person's own view, deleted in another tab, then made again by a save whose answer is lost.
+fn lose_the_second_create() -> Page {
+    let mut page = Page::open(false, vec![(own(), 3)], Some(MINE));
+    page.width(SUPPLIER, 200);
+    page.named("save_timer");
+    let update = page.only_request("save_own_view");
+    page.answer(&update, 404, json!({ "error": "not_found" }));
+    let create = page.only_request("save_own_view");
+    assert_eq!(create.request["version"], Value::Null);
+    page.answer(&create, 0, Value::Null);
+    page.nothing_sent();
+    assert_eq!(page.save(), "failed");
+    page.effects();
+    page
+}
+
+#[test]
+fn a_retry_goes_on_with_the_view_that_was_stored() {
+    let mut page = lose_the_second_create();
+    // Renamed meanwhile, so that its name alone would not give it away.
+    page.event(json!({
+        "event": "edit_view", "name": "Ours", "columns": [id(STATUS)], "chips": null,
+        "kanban": null
+    }));
+    page.named("retry_save");
+    let find = page.only_request("load_views");
+    assert_eq!(page.save(), "saving");
+    let stored = with(own(), json!({ "id": id(201) }));
+    page.answer(&find, 200, answer(vec![(copy(), 4), (stored, 1)]));
+    let save = page.only_request("save_own_view");
+    assert_eq!(save.request["id"], json!(id(201)));
+    assert_eq!(save.request["version"], 1);
+    assert_eq!(save.request["view"]["name"], "Ours");
+    assert_eq!(save.request["view"]["columns"][0], column(STATUS));
+    page.stored(&save, 201, 2);
+    assert_eq!(page.save(), "saved");
+    assert_eq!(page.menu("own"), vec![(json!("Ours"), json!(false))]);
+    assert_eq!(page.screen["menu"]["own"][0]["id"], json!(id(201)));
+
+    // It was not stored after all: it is made now.
+    let mut page = lose_the_second_create();
+    page.named("retry_save");
+    let find = page.only_request("load_views");
+    page.answer(&find, 200, answer(vec![]));
+    let create = page.only_request("save_own_view");
+    assert_eq!(create.request["version"], Value::Null);
+    assert_eq!(create.request["view"]["name"], "Mine");
+
+    // The views could not be read: Retry is still there, and asks again.
+    let mut page = lose_the_second_create();
+    page.named("retry_save");
+    let find = page.only_request("load_views");
+    page.answer(&find, 503, Value::Null);
+    page.nothing_sent();
+    assert_eq!(page.save(), "failed");
+    page.named("retry_save");
+    page.only_request("load_views");
+}
+
+#[test]
+fn deleting_a_view_whose_create_went_unanswered() {
+    let delete_it = |page: &mut Page| {
+        page.named("delete_view");
+        page.event(json!({ "event": "confirmed", "question": "delete_view" }));
+        page.effects();
+        page.only_request("load_views")
+    };
+    let mut page = lose_the_second_create();
+    let find = delete_it(&mut page);
+    let stored = with(own(), json!({ "id": id(201) }));
+    page.answer(&find, 200, answer(vec![(stored, 1)]));
+    let delete = page.only_request("delete_own_view");
+    assert_eq!(delete.request["id"], json!(id(201)));
+    page.answer(&delete, 204, Value::Null);
+    page.nothing_sent();
+    assert_eq!(page.said(), ["The view was deleted."]);
+    assert!(page.menu("own").is_empty());
+
+    let mut page = lose_the_second_create();
+    let find = delete_it(&mut page);
+    page.answer(&find, 200, answer(vec![]));
+    page.nothing_sent();
+    assert!(page.menu("own").is_empty());
+
+    let mut page = lose_the_second_create();
+    let find = delete_it(&mut page);
+    page.answer(&find, 0, Value::Null);
+    page.nothing_sent();
+    assert_eq!(
+        page.said(),
+        ["Nothing was removed, and your changes are still here. Try again."]
+    );
+    assert_eq!(page.menu("own").len(), 1);
+}
+
+#[test]
+fn a_view_made_again_under_a_taken_name() {
+    let refused = |own: Vec<(Value, i32)>| {
+        let mut page = Page::open(false, own, Some(MINE));
+        page.width(SUPPLIER, 200);
+        page.named("save_timer");
+        let update = page.only_request("save_own_view");
+        page.answer(&update, 404, json!({ "error": "not_found" }));
+        let create = page.only_request("save_own_view");
+        page.effects();
+        page.answer(&create, 409, json!({ "error": "name_taken" }));
+        let find = page.only_request("load_views");
+        (page, find)
+    };
+    // Another tab made the same view again first: this one goes on with it.
+    let (mut page, find) = refused(vec![(own(), 3)]);
+    let again = with(own(), json!({ "id": id(201) }));
+    page.answer(&find, 200, answer(vec![(again, 6)]));
+    let save = page.only_request("save_own_view");
+    assert_eq!(save.request["id"], json!(id(201)));
+    assert_eq!(save.request["version"], 6);
+    assert_eq!(save.request["view"]["columns"][0]["width"], 200);
+    assert!(page.said().is_empty());
+
+    // A different view took the name: that one is left alone, and this one gets a free name.
+    let other = with(view(202, "Other"), json!({}));
+    let (mut page, find) = refused(vec![(own(), 3), (other, 1)]);
+    let renamed = view(202, "Mine");
+    page.answer(
+        &find,
+        200,
+        answer(vec![(renamed, 2), (view(203, "Mine (2)"), 1)]),
+    );
+    let save = page.only_request("save_own_view");
+    assert_eq!(save.request["version"], Value::Null);
+    assert_eq!(save.request["view"]["name"], "Mine (3)");
+    assert_eq!(
+        page.said(),
+        ["You already have a view called “Mine”, so this one is now called “Mine (3)”."]
+    );
+}
+
+#[test]
+fn a_rename_refused_after_another_tabs_change_goes_back() {
+    let mut page = Page::open(false, vec![(own(), 3)], Some(MINE));
+    page.event(json!({
+        "event": "edit_view", "name": "Yours", "columns": [id(STATUS)], "chips": null,
+        "kanban": null
+    }));
+    page.named("save_timer");
+    let first = page.only_request("save_own_view");
+    page.answer(
+        &first,
+        409,
+        json!({ "error": "view_changed", "version": 8 }),
+    );
+    let second = page.only_request("save_own_view");
+    page.effects();
+    page.answer(&second, 409, json!({ "error": "name_taken" }));
+    // The name the other tab stored is not known, so it is asked for.
+    let find = page.only_request("load_views");
+    let theirs = with(own(), json!({ "name": "Mine now" }));
+    page.answer(
+        &find,
+        200,
+        answer(vec![(view(202, "Yours"), 1), (theirs, 8)]),
+    );
+    assert_eq!(
+        page.said(),
+        ["You already have a view with that name. Choose a different name."]
+    );
+    let save = page.only_request("save_own_view");
+    assert_eq!(save.request["id"], json!(id(MINE)));
+    assert_eq!(save.request["version"], 8);
+    assert_eq!(save.request["view"]["name"], "Mine now");
+    assert_eq!(save.request["view"]["columns"][0], column(STATUS));
+    page.stored(&save, MINE, 9);
+    assert_eq!(page.save(), "saved");
+}
+
+#[test]
+fn a_new_view_whose_answer_was_lost_can_be_retried() {
+    let mut page = Page::open(false, vec![], Some(OPEN));
+    page.event(json!({ "event": "new_view", "name": "Late" }));
+    let create = page.only_request("save_own_view");
+    page.effects();
+    page.answer(&create, 0, Value::Null);
+    page.nothing_sent();
+    assert_eq!(page.said(), ["The server could not be reached. Try again."]);
+    assert_eq!(page.screen["title"], "Late");
+    assert_eq!(page.save(), "failed");
+    page.named("retry_save");
+    let find = page.only_request("load_views");
+    let stored = with(create.request["view"].clone(), json!({ "id": id(201) }));
+    page.answer(&find, 200, answer(vec![(stored, 1)]));
+    page.nothing_sent();
+    assert_eq!(page.save(), "saved");
+    assert_eq!(page.screen["current"]["id"], json!(id(201)));
+    assert_eq!(page.menu("own"), vec![(json!("Late"), json!(false))]);
+}
+
+#[test]
+fn a_copy_stays_listed_when_its_shared_view_goes_during_the_first_save() {
+    let mut page = Page::open(true, vec![], Some(OPEN));
+    page.width(SUPPLIER, 200);
+    page.named("save_timer");
+    let save = page.only_request("save_own_view");
+    page.named("make_default");
+    let default = page.only_request("set_default_view");
+    page.answer(
+        &default,
+        409,
+        json!({
+            "error": "views_changed", "shared": [view(CLOSED, "Closed orders")],
+            "default_view": null, "views_version": 9
+        }),
+    );
+    let listed = vec![(json!("Open orders"), json!(false))];
+    assert_eq!(page.menu("own"), listed);
+    assert_eq!(page.screen["menu"]["own"][0]["open"], true);
+    assert_eq!(page.screen["changed"], false);
+    // It can be left and opened again from there.
+    let entry = page.screen["menu"]["own"][0]["id"].clone();
+    page.show(None);
+    page.event(json!({ "event": "open_view", "id": entry }));
+    assert_eq!(page.screen["title"], "Open orders");
+    assert_eq!(page.screen["current"]["columns"][0]["width"], 200);
+    // The answer was written before the shared view went; the copy is the person's own since.
+    page.stored(&save, COPY, 1);
+    page.nothing_sent();
+    assert_eq!(page.menu("own"), listed);
+    assert_eq!(page.screen["menu"]["own"][0]["id"], json!(id(COPY)));
+    assert_eq!(page.screen["current"]["parent"], Value::Null);
+    assert_eq!(page.save(), "saved");
 }
