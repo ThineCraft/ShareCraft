@@ -7,8 +7,8 @@
 //! - `licences`, `wasm` and `pages` run those parts of `check` on their own, so CI can run them
 //!   side by side;
 //! - `test` loads `.env`, then runs `cargo test` with the arguments given;
-//! - `scale` loads `.env`, then runs the ignored scale tests (a library of 100,000 files) in a
-//!   debug build, one at a time, printing the times they measure;
+//! - `scale` loads `.env`, then runs the ignored scale tests (a library of 100,000 files and a
+//!   list of 100,000 items) in a debug build, one at a time, printing the times they measure;
 //! - `editors <list|build|compress|verify>` builds an editor from its fork and installs it into
 //!   `editors/<id>`, with Brotli and gzip copies of its files; `compress` adds the copies to an
 //!   editor already installed;
@@ -67,7 +67,7 @@ struct WebPackage {
     /// Whether wasm-bindgen removes the names and producers sections.
     slim: bool,
     /// The most its WebAssembly may weigh, in bytes, before compression.
-    limit: Option<u64>,
+    limit: Option<usize>,
 }
 
 const WEB_PACKAGES: [WebPackage; 2] = [
@@ -175,38 +175,39 @@ fn web() -> Result<()> {
         // older than its file would have the server send the old code.
         remove_copy(&copy)?;
         run(bindgen.arg(&wasm))?;
-        let size = std::fs::metadata(&bytes)
-            .map_err(|e| format!("cannot read {}: {e}", bytes.display()))?
-            .len();
-        let original =
-            std::fs::read(&bytes).map_err(|e| format!("cannot read {}: {e}", bytes.display()))?;
-        let packed = gzip_bytes(&original)?;
-        println!(
-            "xtask: {stem}_bg.wasm is {size} bytes, {} bytes gzipped",
-            packed.len()
-        );
-        if let Some(limit) = limit
-            && size > limit
-        {
-            return Err(format!(
-                "{stem}_bg.wasm is {size} bytes, over the limit of {limit} bytes"
-            ));
-        }
-        write_copy(&copy, &packed)?;
+        pack_wasm(&bytes, &copy, limit)?;
     }
     println!("xtask: wrote {}", out_dir.display());
     Ok(())
 }
 
+/// Writes the gzip copy of the WebAssembly at `path` to `copy`, and prints both sizes. Fails when
+/// the WebAssembly is over `limit` bytes. Whatever fails, no older copy is left at `copy`.
+fn pack_wasm(path: &Path, copy: &Path, limit: Option<usize>) -> Result<()> {
+    remove_copy(copy)?;
+    let shown = path.display();
+    let original = std::fs::read(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let size = original.len();
+    let packed = gzip_bytes(&original).map_err(|e| format!("cannot compress {shown}: {e}"))?;
+    println!(
+        "xtask: {shown} is {size} bytes, {} bytes gzipped",
+        packed.len()
+    );
+    if let Some(limit) = limit
+        && size > limit
+    {
+        return Err(format!(
+            "{shown} is {size} bytes, over the limit of {limit} bytes"
+        ));
+    }
+    write_copy(copy, &packed)
+}
+
 /// The gzip form of `bytes`, at the best compression.
-fn gzip_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+fn gzip_bytes(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    encoder
-        .write_all(bytes)
-        .map_err(|e| format!("cannot compress: {e}"))?;
-    encoder
-        .finish()
-        .map_err(|e| format!("cannot compress: {e}"))
+    encoder.write_all(bytes)?;
+    encoder.finish()
 }
 
 /// Removes the gzip copy at `path`, if there is one.
@@ -594,18 +595,53 @@ mod tests {
         assert_eq!(locked_version(lock, "uuid"), None);
     }
 
+    fn unpacked(packed: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut unpacked = Vec::new();
+        flate2::read::GzDecoder::new(packed)
+            .read_to_end(&mut unpacked)
+            .unwrap();
+        unpacked
+    }
+
     #[test]
     fn gzip_bytes_unpack_to_the_original() {
-        use std::io::Read;
         let original = "module bytes, module bytes, module bytes "
             .repeat(40)
             .into_bytes();
         let packed = gzip_bytes(&original).unwrap();
         assert!(packed.len() < original.len());
-        let mut unpacked = Vec::new();
-        flate2::read::GzDecoder::new(packed.as_slice())
-            .read_to_end(&mut unpacked)
-            .unwrap();
-        assert_eq!(unpacked, original);
+        assert_eq!(unpacked(&packed), original);
+    }
+
+    #[test]
+    fn a_packed_copy_is_always_of_the_current_file() {
+        let dir = std::env::temp_dir().join(format!("xtask-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm = dir.join("page_bg.wasm");
+        let copy = dir.join("page_bg.wasm.gz");
+        std::fs::write(&wasm, b"new module").unwrap();
+
+        // An old copy is replaced. A file of exactly the limit is allowed.
+        std::fs::write(&copy, b"old copy").unwrap();
+        pack_wasm(&wasm, &copy, Some(10)).unwrap();
+        assert_eq!(unpacked(&std::fs::read(&copy).unwrap()), b"new module");
+
+        // Over the limit there is no copy, not even the old one.
+        let message = pack_wasm(&wasm, &copy, Some(9)).unwrap_err();
+        assert!(
+            message.ends_with("page_bg.wasm is 10 bytes, over the limit of 9 bytes"),
+            "{message}"
+        );
+        assert!(!copy.exists());
+
+        // Nor is one left when the file cannot be read.
+        std::fs::write(&copy, b"old copy").unwrap();
+        std::fs::remove_file(&wasm).unwrap();
+        assert!(pack_wasm(&wasm, &copy, None).is_err());
+        assert!(!copy.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

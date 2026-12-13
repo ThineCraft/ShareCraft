@@ -304,6 +304,22 @@ fn typed_numbers() {
     );
 }
 
+/// Zeros before a number are dropped, as the page always has.
+#[test]
+fn typed_numbers_lose_leading_zeros() {
+    assert_eq!(parse_typed(&number(None), "007"), Ok(json!("7")));
+    assert_eq!(parse_typed(&number(None), "000"), Ok(json!("0")));
+    assert_eq!(parse_typed(&number(None), "-007"), Ok(json!("-7")));
+    assert_eq!(parse_typed(&number(None), "+007.5"), Ok(json!("7.5")));
+    assert_eq!(parse_typed(&number(Some(2)), "+007.5"), Ok(json!("7.50")));
+    assert_eq!(parse_typed(&currency(2), "001.20"), Ok(json!("1.20")));
+    // They count neither as digits nor against a limit.
+    assert_eq!(
+        parse_typed(&bounded("1", "7"), "0000000000000000000007"),
+        Ok(json!("7"))
+    );
+}
+
 #[test]
 fn typed_empty_is_null_and_text_keeps_its_spaces() {
     assert_eq!(parse_typed(&number(None), "   "), Ok(Value::Null));

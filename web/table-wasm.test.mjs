@@ -134,6 +134,30 @@ test('a second failed import in the same tab rejects as missing', async () => {
   assert.equal(calls.refetch.length, 1);
 });
 
+test('a mismatch and then a failed import rejects as missing, without a second reload', async () => {
+  const { options, calls, storage } = harness({ imports: [PROTOCOL + 1, 'throw'] });
+  loadTable(options).catch(() => {});
+  await settle();
+  assert.equal(calls.reload, 1);
+  await assert.rejects(loadTable(options), { kind: 'missing' });
+  assert.equal(calls.imports, 2);
+  assert.equal(calls.reload, 1);
+  assert.equal(calls.refetch.length, 1);
+  assert.equal(storage.getItem(MARKER), '1');
+});
+
+test('a failed import and then a mismatch rejects as a mismatch, without a second reload', async () => {
+  const { options, calls, storage } = harness({ imports: ['throw', PROTOCOL + 1] });
+  loadTable(options).catch(() => {});
+  await settle();
+  assert.equal(calls.reload, 1);
+  await assert.rejects(loadTable(options), { kind: 'mismatch' });
+  assert.equal(calls.imports, 2);
+  assert.equal(calls.reload, 1);
+  assert.equal(calls.refetch.length, 1);
+  assert.equal(storage.getItem(MARKER), '1');
+});
+
 test('a failed refetch clears the marker, rejects as missing and does not reload', async () => {
   const { options, calls, storage } = harness({ imports: [PROTOCOL + 1], failRefetch: true });
   await assert.rejects(loadTable(options), { kind: 'missing' });

@@ -314,8 +314,12 @@ fn is_fingerprint(text: &str) -> bool {
 }
 
 /// The first 16 bytes of the SHA-256 of `value`'s compact JSON, as 32 lowercase hexadecimal
-/// digits. The values hashed here are plain structs and lists, which always serialize.
+/// digits. Only for types that always serialize, such as a [`ViewRecord`] or a list of
+/// identifiers.
 pub(crate) fn digest_json(value: &impl Serialize) -> String {
+    // Writing JSON to a string fails only for a map whose keys are not text, or when a type's own
+    // `Serialize` refuses. The types hashed here hold no map and derive theirs from text, numbers,
+    // booleans and identifiers, so the empty text, whose digest would look valid, never stands in.
     let text = serde_json::to_string(value).unwrap_or_default();
     Sha256::digest(text.as_bytes())
         .iter()

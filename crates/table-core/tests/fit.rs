@@ -5,11 +5,11 @@
     clippy::unwrap_used
 )]
 
-use serde_json::json;
+use serde_json::{Value, json};
 use table_core::{
     Author, Chips, Choice, ColumnKind, ColumnRecord, Condition, Direction, FieldUse, Filter,
     Kanban, Level, ResolvedField, ResolvedGroup, ResolvedType, SortKey, Stamp, Unit, ViewColumn,
-    ViewMode, ViewRecord, check_view, chips_default, default_view, fit_view,
+    ViewMode, ViewRecord, check_view, chips_default, default_view, fit_view, from_json,
 };
 use uuid::Uuid;
 
@@ -438,67 +438,57 @@ fn fit_drops_what_the_type_lost() {
 
 #[test]
 fn fit_drops_a_bad_date_bound() {
-    let resolved = resolved(vec![field(3, date(), false, false)], Vec::new());
+    let resolved = resolved(
+        vec![
+            field(3, date(), false, false),
+            field(4, date(), false, false),
+        ],
+        Vec::new(),
+    );
+    let from = |column, day: &str| Filter {
+        column: id(column),
+        condition: Condition::Between {
+            from: Some(day.into()),
+            to: None,
+        },
+    };
     let mut stored = view();
-    stored.filters = vec![
-        Filter {
-            column: id(3),
-            condition: Condition::Between {
-                from: Some("2026-02-30".into()),
-                to: None,
-            },
-        },
-        Filter {
-            column: id(3),
-            condition: Condition::Between {
-                from: Some("2026-02-28".into()),
-                to: None,
-            },
-        },
-    ];
+    stored.filters = vec![from(3, "2026-02-30"), from(4, "2026-02-28")];
+    assert_eq!(check_view(&stored, &resolved), Err(Some(id(3))));
 
     let (fitted, dropped) = fit_view(&stored, &resolved);
 
     assert_eq!(dropped, 1);
-    assert_eq!(fitted.filters.len(), 1);
-    assert_eq!(
-        fitted.filters[0].condition,
-        Condition::Between {
-            from: Some("2026-02-28".into()),
-            to: None,
-        }
-    );
+    assert_eq!(fitted.filters, vec![from(4, "2026-02-28")]);
+    assert_eq!(check_view(&fitted, &resolved), Ok(()));
 }
 
 #[test]
 fn fit_drops_a_relative_count_outside_one_to_999() {
-    let resolved = resolved(vec![field(3, date(), false, false)], Vec::new());
-    let counted = |count| Condition::RelativeCount {
-        direction: Direction::Next,
-        count,
-        unit: Unit::Week,
+    let resolved = resolved(
+        vec![
+            field(3, date(), false, false),
+            field(4, date(), false, false),
+            field(5, date(), false, false),
+        ],
+        Vec::new(),
+    );
+    let counted = |column, count| Filter {
+        column: id(column),
+        condition: Condition::RelativeCount {
+            direction: Direction::Next,
+            count,
+            unit: Unit::Week,
+        },
     };
     let mut stored = view();
-    stored.filters = vec![
-        Filter {
-            column: id(3),
-            condition: counted(0),
-        },
-        Filter {
-            column: id(3),
-            condition: counted(1000),
-        },
-        Filter {
-            column: id(3),
-            condition: counted(999),
-        },
-    ];
+    stored.filters = vec![counted(3, 0), counted(4, 1000), counted(5, 999)];
 
     let (fitted, dropped) = fit_view(&stored, &resolved);
 
     assert_eq!(dropped, 2);
-    assert_eq!(fitted.filters.len(), 1);
-    assert_eq!(fitted.filters[0].condition, counted(999));
+    assert_eq!(fitted.filters, vec![counted(5, 999)]);
+    assert_eq!(check_view(&fitted, &resolved), Ok(()));
 }
 
 fn contains(column: u128, text: String) -> Filter {
@@ -609,6 +599,27 @@ fn group_filters_are_kept() {
     assert_eq!(dropped, 1);
 }
 
+/// Hiding a field takes it out of the form, not out of the views that use it.
+#[test]
+fn a_filter_and_a_sort_on_a_hidden_field_are_kept() {
+    let resolved = resolved(
+        vec![
+            field(1, text(), false, false),
+            field(2, text(), false, true),
+        ],
+        Vec::new(),
+    );
+    let mut stored = view();
+    stored.filters = vec![contains(2, "x".into())];
+    stored.sort = vec![SortKey {
+        column: id(2),
+        descending: false,
+    }];
+
+    assert_eq!(fit_view(&stored, &resolved), (stored.clone(), 0));
+    assert_eq!(check_view(&stored, &resolved), Ok(()));
+}
+
 #[test]
 fn kanban_on_a_lost_field_falls_back_to_table() {
     let resolved = resolved(vec![field(5, single_choice(), false, false)], Vec::new());
@@ -681,42 +692,69 @@ fn default_view_leaves_out_hidden_and_group_fields() {
 
 #[test]
 fn resolved_type_reads_the_route_answer() {
+    let field = |number: u128, name: &str, level: Value, kind: Value| {
+        json!({
+            "column": {
+                "schema": 1,
+                "id": id(number),
+                "level": level,
+                "name": name,
+                "description": "",
+                "group": "General",
+                "kind": kind,
+                "created": {"at": "2026-12-01T00:00:00Z", "by": {"id": "ann", "name": "Ann"}},
+                "changed": null
+            },
+            "uses": {
+                "column": id(number),
+                "required": false,
+                "hidden": false,
+                "default": null,
+                "read_only": false,
+                "indexed": false,
+                "unique": false
+            }
+        })
+    };
+    let text = json!({"kind": "text", "multiline": false, "max_length": 255});
+    let number = json!({"kind": "number", "decimals": 0, "min": "1", "max": null});
     let shape = json!({
         "id": id(100),
-        "version": 1,
-        "chain": [[id(100), 1]],
+        "version": 2,
+        "chain": [[id(100), 2], [id(99), 1]],
         "root": {
             "id": id(100),
-            "name": "Item",
+            "name": "Order",
             "repeating": false,
-            "fields": [{
-                "column": {
-                    "schema": 1,
-                    "id": id(1),
-                    "level": "org",
-                    "name": "Title",
-                    "description": "",
-                    "group": "General",
-                    "kind": {"kind": "text", "multiline": false, "max_length": 255},
-                    "created": {"at": "2026-12-01T00:00:00Z", "by": {"id": "ann", "name": "Ann"}},
-                    "changed": null
-                },
-                "uses": {
-                    "column": id(1),
-                    "required": false,
-                    "hidden": false,
-                    "default": null,
-                    "read_only": false,
-                    "indexed": false,
-                    "unique": false
-                }
-            }],
-            "groups": []
+            "fields": [field(1, "Title", json!("org"), text.clone())],
+            "groups": [{
+                "id": id(50),
+                "name": "Lines",
+                "repeating": true,
+                "fields": [field(2, "Quantity", json!({"site": id(7)}), number)],
+                "groups": [{
+                    "id": id(51),
+                    "name": "Delivery",
+                    "repeating": false,
+                    "fields": [field(3, "Address", json!({"site": id(7)}), text)],
+                    "groups": []
+                }]
+            }]
         }
     });
 
     let decoded: ResolvedType = serde_json::from_value(shape.clone()).unwrap();
 
-    assert_eq!(decoded.root.fields[0].column.name, "Title");
+    let (title, group) = decoded.field(id(1)).unwrap();
+    assert_eq!((title.column.name.as_str(), group.id), ("Title", id(100)));
+    assert_eq!(title.column.level, Level::Org);
+    let (address, group) = decoded.field(id(3)).unwrap();
+    assert_eq!(
+        (address.column.name.as_str(), group.id),
+        ("Address", id(51))
+    );
+    assert_eq!(address.column.level, Level::Site(id(7)));
     assert_eq!(serde_json::to_value(&decoded).unwrap(), shape);
+    // The page reads the answer with the smaller reader.
+    assert_eq!(from_json::<ResolvedType>(shape).unwrap(), decoded);
 }
