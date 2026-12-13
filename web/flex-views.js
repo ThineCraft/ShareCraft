@@ -1,6 +1,6 @@
 // The view bar: the button with the open view's name and the menu of views, the view editor, the
 // buttons for the view's mode, how far the saves are, and the notes above the items: when a shared view or
-// the list's fields changed, and when settings of the view no longer fit the list. Rust says which
+// the list's fields changed, and when its filters, sort or chips no longer fit. Rust says which
 // commands the person has; the bar offers those and no others.
 
 import { confirmDialog, h } from './common.js';
@@ -216,7 +216,8 @@ export function create({
     if (focused) picker.focus();
   }
 
-  // Filters, sort keys and settings of the mode whose field is gone or of another kind now.
+  // Rust counts the filters, sort keys and chip settings that no longer fit the list. A lost lane field
+  // is not counted: the view shows as a table then.
   function drawLost() {
     const { dropped } = views;
     const text = dropped === 1
