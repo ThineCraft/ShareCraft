@@ -188,6 +188,7 @@ impl Table {
             } => Session::Panel,
             _ => Session::Views,
         };
+        let retry = matches!(event, Event::RetrySave {});
         let (reload, event) = match (session, event) {
             (
                 Session::Views,
@@ -204,6 +205,9 @@ impl Table {
             return;
         };
         self.rows.reload(reload, &view, &mut turn);
+        if retry {
+            self.rows.retry(&view, &mut turn);
+        }
         if let Some(event) = event {
             if session == Session::Panel {
                 self.panel.handle(event, &mut self.rows, &view, &mut turn);

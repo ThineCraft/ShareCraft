@@ -825,6 +825,56 @@ fn a_refused_change_shows_no_old_rows() {
 }
 
 #[test]
+fn retry_reads_rows_the_server_did_not_give() {
+    let retry = json!({ "event": "retry_save" });
+    // Without a failure there is nothing to read again.
+    let mut page = Page::table();
+    page.event(retry.clone());
+    page.nothing_sent();
+
+    for (status, again) in [
+        (0, true),
+        (500, true),
+        (503, true),
+        (400, false),
+        (403, false),
+        (422, false),
+    ] {
+        let mut page = Page::table();
+        page.event(json!({ "event": "cycle_sort", "column": id(TITLE) }));
+        let query = page.only("run_query");
+        page.answer(&query, status, Value::Null);
+        assert_eq!(page.screen["state"], "failed", "{status}");
+        page.event(retry.clone());
+        if !again {
+            page.nothing_sent();
+            assert_eq!(page.screen["state"], "failed", "{status}");
+            continue;
+        }
+        let second = page.only("run_query");
+        assert_eq!(second.request, query.request);
+        assert_eq!(page.screen["state"], "loading");
+        // They are on their way now, so another Retry asks for nothing.
+        page.event(retry.clone());
+        page.nothing_sent();
+        page.answer(&second, 200, rows_body(items(1..3), 2, vec![]));
+        assert_eq!(page.titles("rows"), ["Item 1", "Item 2"]);
+        page.event(retry.clone());
+        page.nothing_sent();
+    }
+
+    // Refresh first and Retry after it are one request too.
+    let mut page = Page::table();
+    page.refresh();
+    let query = page.only("run_query");
+    page.answer(&query, 0, Value::Null);
+    page.refresh();
+    page.only("run_query");
+    page.event(retry);
+    page.nothing_sent();
+}
+
+#[test]
 fn headings_say_how_a_column_is_sorted_and_filtered() {
     let columns = [TITLE, STATUS, TAGS, LOCKED]
         .map(|column| json!({ "column": id(column), "width": 90 }))

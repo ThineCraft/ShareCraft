@@ -2,7 +2,9 @@
 // and starts the Rust client, which decides what the page shows.
 
 import { api, confirmDialog, messageFor, queryId, regionalSettings, requireMe, seg, setupTopbar, showCrumbs, siteChrome } from './common.js';
+import { connection } from './connection.js';
 import { create as createPanel } from './item-panel.js';
+import { createReadAgain } from './list-connection.js';
 import { collectColumns, hydrateResolved, visibleRootFields } from './list-fields.js';
 import { createBin, createHistory, createStructureWatcher, groupName, listErrorMessage } from './list-history.js';
 import { formatValue } from './list-values.js';
@@ -12,6 +14,7 @@ import { create as createCards } from './flex-cards.js';
 import { create as createPager } from './flex-pager.js';
 import { create as createTable } from './flex-table.js';
 import { create as createViewBar, shouldWarn } from './flex-views.js';
+
 import { createPort } from './table-port.js';
 import { loadTable, tabStorage } from './table-wasm.js';
 import { showToast } from './toast.js';
@@ -166,6 +169,7 @@ async function boot() {
   $('new-item').addEventListener('click', panel.newItem);
   $('open-bin').hidden = false;
   $('open-bin').addEventListener('click', panel.openBin);
+  const readAgain = createReadAgain({ link: connection(), refresh: () => send({ event: 'refresh' }) });
   const remembered = rememberedView(listId);
   let shown = null;
   const port = createPort({
@@ -185,6 +189,7 @@ async function boot() {
       table.draw(screen);
       cards.draw(screen);
       panel.draw(screen);
+      readAgain.draw(screen);
     },
     cell: table.cell,
     hooks: {

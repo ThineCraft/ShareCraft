@@ -233,6 +233,9 @@ pub(crate) struct RowSession {
     query: Option<Query>,
     /// Why the last query failed, if it did.
     failed: Option<String>,
+    /// Whether that was for want of a connection or the server's own fault, and not a refusal, so
+    /// that asking the same again can help.
+    can_retry: bool,
     details: Vec<Detail>,
     cell: Option<Cell>,
     /// The changes of single values that are out or waiting, oldest first.
@@ -260,6 +263,7 @@ impl RowSession {
             page: 1,
             query: None,
             failed: None,
+            can_retry: false,
             details: Vec::new(),
             cell: None,
             saves: Vec::new(),
@@ -329,14 +333,24 @@ impl RowSession {
                     }));
                 }
             }
-            Event::Refresh {} => {
-                // Details that failed to load are asked for again too.
-                for detail in self.details.iter_mut().filter(|one| one.failed.is_some()) {
-                    detail.version = None;
-                }
-                self.read(view, turn);
-            }
+            Event::Refresh {} => self.refresh(view, turn),
             _ => {}
+        }
+    }
+
+    fn refresh(&mut self, view: &ViewRecord, turn: &mut Turn<'_>) {
+        // Details that failed to load are asked for again too.
+        for detail in self.details.iter_mut().filter(|one| one.failed.is_some()) {
+            detail.version = None;
+        }
+        self.read(view, turn);
+    }
+
+    /// Reads the rows again when the person has a view's save tried again and the last read failed
+    /// too, unless the server refused it. Rows that are being read have not failed.
+    pub(crate) fn retry(&mut self, view: &ViewRecord, turn: &mut Turn<'_>) {
+        if self.failed.is_some() && self.can_retry {
+            self.refresh(view, turn);
         }
     }
 
@@ -527,6 +541,7 @@ impl RowSession {
         ) else {
             let resolved = &turn.config.resolved;
             self.failed = Some(refusal(status, &error_code(&body), &body, resolved));
+            self.can_retry = !(400..500).contains(&status);
             // Rows of another filter or view would look like those of this one.
             if self.listed.settings != read.settings {
                 self.listed = Listed::default();
