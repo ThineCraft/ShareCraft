@@ -75,6 +75,26 @@ test('an answer that comes after a newer request is dropped', async () => {
   assert.equal(elements.list.children.length, 1);
 });
 
+test('clearing takes away what is shown, and an answer still on its way is dropped', async () => {
+  const { history, requests, answer, elements } = historyPage();
+  history.open();
+  await answer(ok({ versions: [version('v2'), version('v1')], more: true }));
+  for (const result of [ok({ versions: [version('v0')], more: true }), refused(500, 'internal')]) {
+    history.open();
+    elements.error.textContent = 'Old.';
+    history.clear();
+    assert.equal(elements.list.children.length, 0);
+    assert.equal(elements.error.textContent, '');
+    assert.equal(elements.more.hidden, true);
+    await answer(result);
+    assert.equal(elements.list.children.length, 0);
+    assert.equal(elements.error.textContent, '');
+    assert.equal(elements.more.hidden, true);
+  }
+  // The next item is read from its newest version.
+  history.open();
+  assert.equal(requests[0].path, '/lists/L/items/a/history?limit=50');
+});
 test('restoring names the current version, and says what came of it once the page has followed', async () => {
   const { history, requests, answer, button, told } = historyPage();
   history.open();

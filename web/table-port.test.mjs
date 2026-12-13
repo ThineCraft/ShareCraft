@@ -105,6 +105,13 @@ test('the open cell is not finished again before its own finish or cancel, or th
   assert.deepEqual(client.seen.map((event) => event.event), ['finish_cell', 'cancel_cell', 'start_cell']);
 });
 
+test('an event that follows a late answer leaves the open cell alone, when it is sent that way', () => {
+  const { send, client } = port({ cell: openCell() });
+  send({ event: 'refresh' }, { late: true });
+  assert.deepEqual(client.seen.map((event) => event.event), ['refresh']);
+  send({ event: 'refresh' });
+  assert.deepEqual(client.seen.map((event) => event.event), ['refresh', 'finish_cell', 'refresh']);
+});
 test('a start of another cell finishes the open one first', () => {
   const { send, client } = port({ cell: openCell() });
   send({ event: 'start_cell', row: 'row-2', column: COLUMN });
@@ -343,4 +350,47 @@ test('a screen is drawn before the effects of its update run', () => {
   });
   send({ event: 'refresh' });
   assert.deepEqual(order, ['draw', 'say Saved']);
+});
+
+test('when drawing fails, the effects still run, and so do the events that wait', (t) => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const said = [];
+  const source = fakeSource();
+  const client = fakeClient((event) => ({
+    screen: {},
+    effects: event.event === 'leaving' ? [] : [
+      { effect: 'send', number: 1, request: { request: 'patch_row' }, keepalive: false },
+      { effect: 'say', text: 'Saved' },
+    ],
+  }));
+  const { send, busy } = port({
+    client,
+    source,
+    draw() {
+      if (client.seen.length === 1) send({ event: 'leaving' });
+      throw new Error('cannot draw');
+    },
+    hooks: { say: (text) => said.push(text) },
+  });
+  send({ event: 'refresh' });
+  assert.equal(source.requests.length, 1);
+  assert.equal(busy(), true);
+  assert.deepEqual(said, ['Saved']);
+  assert.deepEqual(client.seen.map((event) => event.event), ['refresh', 'leaving']);
+  assert.equal(logged.mock.callCount(), 2);
+});
+
+test('when Rust fails, the page says to reload, and no dialog waits for it', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const broken = [];
+  const client = {
+    handle() {
+      throw new Error('unreachable');
+    },
+  };
+  const { send, attempt } = port({ client, hooks: { broken: (text) => broken.push(text) } });
+  assert.doesNotThrow(() => send({ event: 'refresh' }));
+  assert.equal(broken.length, 1);
+  assert.match(broken[0], /Reload the page/);
+  assert.deepEqual(await attempt({ event: 'publish' }, () => undefined), { ok: false, reason: broken[0], question: null });
 });

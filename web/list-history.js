@@ -112,7 +112,7 @@ export function createBinPager(stages, request) {
  * or `null`. `mayRestore()` resolves to what the person agreed to lose for it, in a form of the page's
  * own, or to something false when nothing may be restored. `restored(data, agreement)` and
  * `conflict(data, agreement)` take the server's answer and that; `say(text)` comes after the first is
- * done. Returns `{ open(), reload() }`.
+ * done. Returns `{ open(), reload(), clear() }`; `clear` takes away what is shown when another item is.
  */
 export function createHistory({
   request, listId, canEdit, nameOf, current, restored, conflict, say, mayRestore = null, list, error, more,
@@ -176,6 +176,15 @@ export function createHistory({
     return load(true);
   }
 
+  function clear() {
+    // An answer that is still on its way is about what was shown.
+    generation += 1;
+    before = null;
+    list.replaceChildren();
+    showMessage(error, '');
+    more.hidden = true;
+  }
+
   more.addEventListener('click', () => load(false));
   return {
     open() {
@@ -183,6 +192,7 @@ export function createHistory({
       return reload();
     },
     reload,
+    clear,
   };
 }
 

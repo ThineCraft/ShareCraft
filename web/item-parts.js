@@ -84,9 +84,13 @@ export function sortMark(sort) {
 // For how long a row, card or chip that was just changed is marked.
 const CHANGED_MS = 1500;
 
-/** Marks an element as just changed, for a moment. */
+// The timer that ends the mark of an element.
+const marks = new WeakMap();
+
+/** Marks an element as just changed, for a moment. A change within that moment starts it anew. */
 export function markChanged(element) {
   if (!element) return;
+  clearTimeout(marks.get(element));
   element.classList.add('just-changed');
-  setTimeout(() => element.classList.remove('just-changed'), CHANGED_MS);
+  marks.set(element, setTimeout(() => element.classList.remove('just-changed'), CHANGED_MS));
 }

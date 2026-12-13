@@ -91,7 +91,7 @@ async function boot() {
   const source = listSource({ listId, timeZone: settings.timeZone, api, fetch: globalThis.fetch.bind(globalThis) });
 
   // The parts send through the port, which draws them.
-  const send = (event) => port.send(event);
+  const send = (event, sending) => port.send(event, sending);
   // A toast lies over the page, so nothing moves, and is read aloud once. Several in a row show as one.
   const say = (text) => showToast(text, { replace: true });
   // The items are in the table, or in its place on chips or cards.
@@ -210,11 +210,12 @@ async function boot() {
         cards.highlight(row);
       },
       remember: remembered.set,
+      broken: (text) => fail(text, { reload: true }),
     },
   });
 
   addEventListener('beforeunload', (event) => {
-    if (!shouldWarn(shown, port.busy())) return;
+    if (!shouldWarn(shown, port.busy() || panel.unfinished())) return;
     event.preventDefault();
     event.returnValue = '';
   });

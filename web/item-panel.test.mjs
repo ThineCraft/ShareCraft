@@ -125,6 +125,29 @@ test('an Enter still held when the panel closes does not open the row again', ()
   assert.equal(key(rowButton, 'Enter').defaultPrevented, false);
 });
 
+test('Enter can be held in the large text box, but does not press what a press of it opened', () => {
+  const { button, body, key, rowButton } = setup(panelOf(formOf([field('notes', 'memo', 'One')])));
+  const opener = button('Open Notes large');
+  key(opener, 'Enter');
+  opener.press();
+  const box = body.querySelector('dialog').querySelector('textarea');
+  assert.equal(key(box, 'Enter', { repeat: true }).defaultPrevented, true);
+  box.fire('keyup', { key: 'Enter' });
+  assert.equal(key(box, 'Enter').defaultPrevented, false);
+  assert.equal(key(box, 'Enter', { repeat: true }).defaultPrevented, false);
+  assert.equal(key(rowButton, 'Enter', { repeat: true }).defaultPrevented, true);
+});
+
+test('a date typed in part counts as typed until it is handed over', () => {
+  const { control, part, rowButton } = setup(panelOf(formOf([field('due', 'date', null), field('title', 'text', 'Chairs')])));
+  assert.equal(part.unfinished(), false);
+  control('Due').focus();
+  control('Due').validity = { badInput: true };
+  control('Due').fire('input');
+  assert.equal(part.unfinished(), true);
+  rowButton.focus();
+  assert.equal(part.unfinished(), false);
+});
 test('a date typed in part is handed over before the save', () => {
   const { control, key, events } = setup(panelOf(formOf([field('due', 'date', null)])));
   control('Due').focus();
@@ -317,6 +340,15 @@ test('the history of another row opens once that item is here', () => {
   assert.deepEqual(events(), []);
 });
 
+test('another item’s history starts empty, also when the last one was still being read', () => {
+  const { part, button, show, views } = setup(item(), client);
+  button('History').press();
+  assert.equal(views.filled, true);
+  part.openHistory('b');
+  assert.equal(views.filled, false);
+  show(item('Lamps', { row: 'b' }));
+  assert.deepEqual(views.history, ['open', 'open']);
+});
 test('if the item can’t be read, its history gives way to the reason', () => {
   const { part, show, root } = setup(null, client);
   part.openHistory('a');
@@ -340,6 +372,29 @@ test('a restored version is read into the form without a second question', async
   assert.ok(button('Save'));
 });
 
+test('what comes after a restore does not finish a cell that was opened meanwhile', async () => {
+  let finished = 0;
+  const cell = {
+    state: () => ({ row: 'b', column: 'title', name: 'Title', changed: true, refused: false }),
+    leave() {
+      finished += 1;
+      return { event: 'finish_cell', value: 'Ha', by: 'leave' };
+    },
+  };
+  const { button, part, views, events, send } = setup(item(), client, { cell });
+  button('History').press();
+  const agreement = await views.historyParts.mayRestore();
+  part.draw({ panel: item() });
+  events();
+  finished = 0;
+  views.historyParts.restored({}, agreement);
+  views.binParts.changed();
+  assert.deepEqual(events().map((each) => each.event), ['reload_panel', 'refresh', 'refresh']);
+  assert.equal(finished, 0);
+  // The person's own Refresh does.
+  send({ event: 'refresh' });
+  assert.equal(finished, 1);
+});
 // Restored, or refused because someone else saved: either way the item on the server is another one.
 for (const answer of ['restored', 'conflict']) {
   test(`${answer}: what was typed in the item since Restore is not dropped without asking`, async () => {

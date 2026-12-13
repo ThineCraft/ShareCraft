@@ -8,7 +8,8 @@
 // `{ row, column, name, changed, refused }`, or `null` when none is open or it is being saved, and
 // `leave()` is the event that finishes it, or `null`. `hooks` holds the parts that show things:
 // `ask(question)` resolves to whether the person agreed, `say(text)`, `focus(target)`,
-// `highlight(row)`, and `remember(view)`. A missing hook does nothing.
+// `highlight(row)`, `remember(view)`, and `broken(text)`, which says for good that the page has to be
+// reloaded. A missing hook does nothing.
 
 // Events that come by themselves. What is half typed in a cell is not finished for them.
 const BACKGROUND = new Set(['started', 'answered', 'save_timer', 'confirmed', 'leaving']);
@@ -17,13 +18,17 @@ const ENDS_CELL = new Set(['finish_cell', 'cancel_cell']);
 // Requests that only read. Leaving the page while one is out loses nothing.
 const READS = new Set(['load_views', 'run_query', 'get_row']);
 
+// What is said when the Rust client failed. It can't go on after that.
+const BROKEN = 'Something went wrong on this page. Reload the page to go on.';
+
 const sameCell = (one, other) => one.row === other?.row && one.column === other?.column;
 
 /** Whether an effect tells the person something. */
 export const speaks = ({ effect }) => effect === 'say' || effect === 'ask';
 
 /**
- * Returns `{ send(event), attempt(event, judge), busy() }`. `send` queues an event; `busy()` says
+ * Returns `{ send(event, { late }), attempt(event, judge), busy() }`. `send` queues an event. With `late`
+ * it follows an answer that came after the person went on, so it leaves the open cell alone. `busy()` says
  * whether leaving the page would lose something: a save is out, or a cell has text that is not saved.
  *
  * `attempt` sends an event for a dialog that stays open until it is known how that went. From then on
@@ -53,8 +58,8 @@ export function createPort({
 
   const stamp = (event) => ({ ...event, new_id: newId() });
 
-  function send(event) {
-    queue.push({ event: stamp(event) });
+  function send(event, { late = false } = {}) {
+    queue.push({ event: stamp(event), late });
     drain();
   }
 
@@ -72,8 +77,8 @@ export function createPort({
     running = true;
     try {
       while (queue.length > 0) {
-        const { event, attempted } = queue.shift();
-        const leaving = leavesCell(event) ? cell.leave() : null;
+        const { event, attempted, late } = queue.shift();
+        const leaving = !late && leavesCell(event) ? cell.leave() : null;
         if (leaving) apply(stamp(leaving));
         if (attempted) attempts.push(attempted);
         apply(event, attempted);
@@ -92,14 +97,32 @@ export function createPort({
 
   function apply(event, attempted = null) {
     const open = ENDS_CELL.has(event.event) ? null : cell.state();
-    const update = JSON.parse(client.handle(JSON.stringify(event)));
-    if (update.screen) draw(update.screen);
+    let update;
+    try {
+      update = JSON.parse(client.handle(JSON.stringify(event)));
+    } catch (error) {
+      console.error(error);
+      giveUp();
+      return;
+    }
+    try {
+      if (update.screen) draw(update.screen);
+    } catch (error) {
+      // A request that was not sent, or a save timer not started, would lose more than the drawing.
+      console.error(error);
+    }
     for (const effect of judged(event, update.effects ?? [], attempted)) run(effect);
     // The cell went with its row or column, and what was typed in it with the cell. Rust doesn't
     // know of text it wasn't given; of a value it refused it speaks itself.
     if (open?.changed && !open.refused && !sameCell(open, cell.state())) {
       hooks.say?.(`${open.name} was not saved.`);
     }
+  }
+
+  // Says that the page can't go on, also in the dialogs that wait for an attempt.
+  function giveUp() {
+    hooks.broken?.(BROKEN);
+    for (const { resolve } of attempts.splice(0)) resolve({ ok: false, reason: BROKEN, question: null });
   }
 
   // Settles the attempts that this update decides. Returns the effects left for the page.

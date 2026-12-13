@@ -51,9 +51,13 @@ export function create({ root, send, format }) {
     else element.removeAttribute('aria-current');
   }
 
+  // Whether the items were read once. Until then Rust gives 0.
+  let known = false;
+
   return {
     draw({ views, rows }) {
-      summary.textContent = `Total items: ${format.number(rows.total)}`;
+      known ||= rows.state === 'ready' || rows.total > 0;
+      summary.textContent = known ? `Total items: ${format.number(rows.total)}` : '';
       sizes.hidden = views.current.mode === 'kanban';
       pages.hidden = sizes.hidden;
       size.value = String(views.current.page_size);

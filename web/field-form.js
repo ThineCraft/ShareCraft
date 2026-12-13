@@ -21,6 +21,7 @@ const placeKey = ({ entry, column }) => `${entry ?? ''}|${column}`;
  * - `draw(panel)`: draws `panel.form`, or takes the form away when it is `null`.
  * - `clear()`: takes the form away, with what is open over it. The next one starts anew.
  * - `commit()`: hands over what is in the control that has the focus, before the form is saved or left.
+ * - `unfinished()`: whether a control holds text that was not handed over yet.
  * - `focusFirst()` and `focus(place)`: put the focus in the first field, or in the one at a place.
  *   They return whether there was one.
  */
@@ -277,6 +278,7 @@ export function create({ root, send, format, source, timeZone }) {
       if (record) focusControl(record);
       return Boolean(record);
     },
+    unfinished: () => [...shown.values()].some(({ control }) => control.unfinished?.()),
     commit() {
       for (const { control } of shown.values()) {
         if (control.target === document.activeElement) control.commit?.();

@@ -24,8 +24,8 @@ const ABOVE = 'dialog, script, .toasts, .conn-banner, [aria-live]';
 const confirmDiscard = () => confirmDialog('Your changes have not been saved. Discard them?', 'Discard changes');
 
 /**
- * Draws the panel in `root`, a child of `<body>`. `send(event)` passes an event to Rust. `format` writes
- * values, `source` searches people and items, and `timeZone` is the viewer's. `typeName` is the name of
+ * Draws the panel in `root`, a child of `<body>`. `send(event, sending)` is the port's (table-port.js).
+ * `format` writes values, `source` searches people and items, and `timeZone` is the viewer's. `typeName` is the name of
  * the list's content type and `can` holds the person's permissions. `history(parts)` and `bin(parts)`
  * make the two other views in the elements and with the functions given (list-history.js).
  *
@@ -33,8 +33,9 @@ const confirmDiscard = () => confirmDialog('Your changes have not been saved. Di
  * returns whether it could, and `hooks.focusRows()` puts it on the items as a whole. `storage` and
  * `narrow` are for tests.
  *
- * Returns `{ draw(screen), newItem(), openHistory(row), openBin(), focus(target), askDiscard() }`.
+ * Returns `{ draw(screen), newItem(), openHistory(row), openBin(), focus(target), askDiscard(), unfinished() }`.
  * `focus` takes the target of a focus effect, and `askDiscard` answers Rust's question `discard`.
+ * `unfinished` says whether a box holds text that Rust doesn't have yet, such as a date typed in part.
  */
 export function create({
   root, send, format, source, timeZone, typeName, can, history, bin, hooks,
@@ -141,9 +142,9 @@ export function create({
   let agreed = false;
 
   // Anything else the person does takes back what they asked for before.
-  function act(event) {
+  function act(event, sending) {
     wanted = null;
-    send(event);
+    send(event, sending);
   }
 
   // Sends what the person asked for. Rust may have to ask about changes first, or wait for a save. If
@@ -303,7 +304,7 @@ export function create({
   const recycleBin = bin({
     ...deleted,
     async changed() {
-      send({ event: 'refresh' });
+      send({ event: 'refresh' }, { late: true });
     },
     say: hooks.say,
   });
@@ -324,15 +325,16 @@ export function create({
 
   // The item `row` is another one on the server now. If it is still open here it is read again. Rust asks
   // before it drops changes, unless the person was asked for this restore and has changed nothing since.
+  // They may be typing in a cell of the table by now, which goes on.
   function readAgain({ row, asked, edits: before }) {
     if (panel?.row === row) {
       if (view === 'history') show('form');
       form.commit();
       agreed = asked && edits === before;
-      act({ event: 'reload_panel' });
+      act({ event: 'reload_panel' }, { late: true });
       agreed = false;
     }
-    send({ event: 'refresh' });
+    send({ event: 'refresh' }, { late: true });
   }
 
   function showBin() {
@@ -354,18 +356,19 @@ export function create({
     if (isEnter(event)) saveNow();
   });
 
-  // An Enter that closed the panel may still be held down, and would press what has the focus then.
-  let enterHeld = false;
+  // An Enter that closed the panel, or opened something over it, may still be held down, and would press
+  // what has the focus then. Where it was pressed it goes on, as for new lines in the large text box.
+  let enterFrom = null;
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter') return;
-    if (!event.repeat) enterHeld = view !== null;
-    else if (enterHeld && !root.contains(event.target)) {
+    if (!event.repeat) enterFrom = view === null ? null : event.target;
+    else if (enterFrom && event.target !== enterFrom && !root.contains(event.target)) {
       event.preventDefault();
       event.stopPropagation();
     }
   }, true);
   document.addEventListener('keyup', (event) => {
-    if (event.key === 'Enter') enterHeld = false;
+    if (event.key === 'Enter') enterFrom = null;
   }, true);
 
   document.addEventListener('keydown', (event) => {
@@ -413,6 +416,8 @@ export function create({
     if (next.row !== null || another) lastRow = next.row;
     if (another) {
       form.clear();
+      // The versions of the last item would stand under the name of this one until its own are here.
+      itemHistory.clear();
       comeFrom(activeElement);
       // The history that was asked for shows its name while the item is on its way.
       const asHistory = wanted?.view === 'history' && wanted.row === next.row;
@@ -497,5 +502,6 @@ export function create({
       if (!yes) wanted = null;
       return yes;
     },
+    unfinished: form.unfinished,
   };
 }

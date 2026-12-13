@@ -86,9 +86,10 @@ function edit(event, screen) {
 /**
  * The panel of a list page. `panel` is what is open at the start. `client(event, screen)` does what Rust
  * does beyond editing the form: it may change `screen.panel` and returns the effects. What is searched
- * or sent waits in `requests`. `options` take the place of what the panel is created with.
+ * or sent waits in `requests`. `cell` is the open cell of the table, and the other `options` take the
+ * place of what the panel is created with.
  */
-export function setup(panel = null, client = () => [], options = {}) {
+export function setup(panel = null, client = () => [], { cell = { state: () => null, leave: () => null }, ...options } = {}) {
   const { body } = standInPage();
   const rowButton = h('button', { type: 'button' }, '1');
   const newButton = h('button', { type: 'button' }, 'New item');
@@ -103,14 +104,22 @@ export function setup(panel = null, client = () => [], options = {}) {
   const screen = { panel: null, entryOf: () => entry('new:0', []) };
   const narrow = { matches: false, addEventListener: (_, run) => { narrow.changed = run; } };
   const stored = new Map();
-  const views = { history: [], bin: [] };
+  // What was called of the two other views, and whether the last one read still holds what it read.
+  const views = { history: [], bin: [], filled: false };
   const viewOf = (name) => (parts) => {
     views[`${name}Parts`] = parts;
-    return { open: () => views[name].push('open'), reload: () => views[name].push('reload') };
+    const read = (how) => () => {
+      views[name].push(how);
+      views.filled = true;
+    };
+    const clear = () => {
+      views.filled = false;
+    };
+    return { open: read('open'), reload: read('reload'), clear };
   };
   const part = create({
     root,
-    send: (event) => port.send(event),
+    send: (event, sending) => port.send(event, sending),
     format: { text: (column, value) => String(value ?? '') },
     source: {
       people: (column, text) => asked(['people', column, text]),
@@ -146,7 +155,7 @@ export function setup(panel = null, client = () => [], options = {}) {
     },
     source: { send: (request) => asked(request) },
     draw: (drawn) => part.draw(drawn),
-    cell: { state: () => null, leave: () => null },
+    cell,
     hooks: { say: (text) => said.push(text), ask: () => part.askDiscard(), focus: part.focus },
     newId: () => 'fresh',
   });

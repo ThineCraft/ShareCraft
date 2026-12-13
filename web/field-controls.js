@@ -50,10 +50,11 @@ export function momentText(text, drawn, timeZone) {
  * and the id of the element with the field's name. `typed(text)` takes what was typed and `picked(value)`
  * a value chosen. `format`, `source` and `timeZone` are the panel's.
  *
- * Returns `{ element, target, show(value) }`, and where it applies `commit()`, `fit()`, `say(reason)` and
- * `dispose()`. `target` takes the focus and the reason a value was refused. `show` leaves a control alone
- * that shows the value already or is being typed in. `commit` hands over what was not handed over while
- * typing, `fit` sizes the control once it is on the page, and `dispose` closes what it has open.
+ * Returns `{ element, target, show(value) }`, and where it applies `commit()`, `unfinished()`, `fit()`,
+ * `say(reason)` and `dispose()`. `target` takes the focus and the reason a value was refused. `show`
+ * leaves a control alone that shows the value already or is being typed in. `commit` hands over what was
+ * not handed over while typing, and `unfinished` says whether there is any. `fit` sizes the control once
+ * it is on the page, and `dispose` closes what it has open.
  */
 export function makeControl(type, options) {
   return MAKERS[type](options);
@@ -130,6 +131,7 @@ function typedControl({ typed }, input, {
     element,
     target: input,
     commit,
+    unfinished: () => read() !== given,
     show(value) {
       if (read() === String(value ?? '')) waiting = null;
       else if (typing && document.activeElement === input) waiting = { value };

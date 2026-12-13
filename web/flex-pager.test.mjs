@@ -12,7 +12,7 @@ test('page numbers show the first, the last and the pages round the current one,
   assert.deepEqual(pageNumbers(1, 2), [1, 2]);
 });
 
-function setup() {
+function setup(first = {}) {
   const { body } = standInPage();
   const root = h('div');
   body.append(root);
@@ -20,9 +20,9 @@ function setup() {
   const pager = create({ root, send: (event) => sent.push(event), format: { number: (count) => `#${count}` } });
   const draw = (rows = {}, page_size = 50, mode = 'table') => pager.draw({
     views: { current: { page_size, mode } },
-    rows: { total: 1204, page: 1, pages: 25, lanes: null, chips: null, ...rows },
+    rows: { state: 'ready', total: 1204, page: 1, pages: 25, lanes: null, chips: null, ...rows },
   });
-  draw();
+  draw(first);
   const button = (label) => root.querySelector(`[aria-label="${label}"]`);
   return { root, sent, draw, button, select: root.querySelector('select') };
 }
@@ -67,4 +67,16 @@ test('lanes have no pages, and chips have the same pager as the table', () => {
   assert.equal(root.querySelector('nav').hidden, true);
   draw({ chips: { chips: [] } }, 50, 'chips');
   assert.equal(root.querySelector('nav').hidden, false);
+});
+
+test('no total is shown until one is known', () => {
+  const { root, draw } = setup({ total: 0, state: 'loading' });
+  assert.doesNotMatch(root.textContent, /Total items/);
+  draw({ total: 0, state: 'failed' });
+  assert.doesNotMatch(root.textContent, /Total items/);
+  draw({ total: 0, state: 'ready' });
+  assert.match(root.textContent, /Total items: #0/);
+  // Reading it again changes nothing that is known.
+  draw({ total: 0, state: 'loading' });
+  assert.match(root.textContent, /Total items: #0/);
 });

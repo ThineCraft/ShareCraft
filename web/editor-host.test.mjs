@@ -606,15 +606,17 @@ test('non_utf8_content_is_an_error', async () => {
   host.close();
 });
 
-test('polling_stops_when_disconnected', async () => {
+test('polling_stops_when_disconnected', async (t) => {
   const { frame, appear } = standInFrame();
   const { seen, handlers } = recorder();
   const editor = standInEditor({ 'document.export': exported(2, true) });
   appear(editor.solidcraft);
   const host = connect(frame, FAST, handlers);
-  await wait(80);
-  const polls = editor.count('document.export');
-  assert.ok(polls >= 2, `polled ${polls} times`);
+  // A host left open polls for ever, which keeps node alive after a failure.
+  t.after(() => host.close());
+  const polls = () => editor.count('document.export');
+  for (let tries = 0; (polls() < 2 || !seen.dirty.includes(true)) && tries < 500; tries += 1) await wait(10);
+  assert.ok(polls() >= 2, `polled ${polls()} times`);
   assert.ok(seen.dirty.includes(true), 'dirty is reported');
   host.close();
   const before = editor.calls.length;
@@ -627,9 +629,9 @@ test('polling_stops_when_disconnected', async () => {
   hidden.appear(quiet.solidcraft);
   hidden.frame.ownerDocument.visibilityState = 'hidden';
   const other = connect(hidden.frame, FAST, recorder().handlers);
+  t.after(() => other.close());
   await wait(60);
   assert.equal(quiet.calls.length, 0);
-  other.close();
 });
 
 test('polls_never_overlap', async () => {
