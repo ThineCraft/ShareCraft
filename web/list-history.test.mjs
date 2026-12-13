@@ -95,6 +95,7 @@ test('clearing takes away what is shown, and an answer still on its way is dropp
   history.open();
   assert.equal(requests[0].path, '/lists/L/items/a/history?limit=50');
 });
+
 test('restoring names the current version, and says what came of it once the page has followed', async () => {
   const { history, requests, answer, button, told } = historyPage();
   history.open();
@@ -142,15 +143,18 @@ const gone = (item, stage, more = {}) => ({ item, stage, title: `Item ${item}`, 
 
 function binPage(can = {}) {
   const at = page('list', 'error', 'empty', 'more');
+  const heading = h('h2', { tabindex: '-1' });
+  at.body.append(heading);
   const bin = createBin({
     request: at.request,
     listId: () => 'L',
     can: () => ({ delete: true, manage: true, ...can }),
     changed: async () => at.told.push('changed'),
     say: (text) => at.told.push(text),
+    focusPanel: () => heading.focus(),
     ...at.elements,
   });
-  return { ...at, bin };
+  return { ...at, bin, heading };
 }
 
 test('the bin shows both stages to who manages the list, each with its buttons', async () => {
@@ -202,6 +206,64 @@ test('purging asks first', async () => {
   await settle();
   assert.equal(requests[0].path, '/lists/L/bin/b/purge');
 });
+
+// The bin of a manager with the entries `[item, stage]`, and what an action on one of them leaves.
+async function binWith(entries) {
+  const at = binPage();
+  const read = async (left) => {
+    for (const stage of [1, 2]) {
+      await at.answer(ok({ entries: left.filter((each) => each[1] === stage).map((each) => gone(...each)), more: false }));
+    }
+  };
+  at.bin.open();
+  await read(entries);
+  return {
+    ...at,
+    async act(place, text, left, meanwhile = () => {}) {
+      at.button(text, at.elements.list.children[place]).press();
+      if (text === 'Purge') {
+        at.button('Purge item', at.body.querySelector('dialog')).press();
+        await settle();
+      }
+      await at.answer(ok({}));
+      meanwhile();
+      await read(left);
+    },
+  };
+}
+
+for (const [text, entries, left] of [
+  ['Restore', [['a', 1], ['b', 1], ['c', 1]], [['a', 1], ['c', 1]]],
+  ['Move to second stage', [['a', 1], ['b', 1], ['c', 1]], [['a', 1], ['c', 1], ['b', 2]]],
+  ['Purge', [['a', 2], ['b', 2], ['c', 2]], [['a', 2], ['c', 2]]],
+]) {
+  test(`after ${text} the focus is on the entry now at that place`, async () => {
+    const { act, elements, button } = await binWith(entries);
+    await act(1, text, left);
+    assert.match(elements.list.children[1].textContent, /Item c/);
+    assert.equal(document.activeElement, button('Restore', elements.list.children[1]));
+  });
+
+  test(`after ${text} of the last entry the focus is on the one before`, async () => {
+    const { act, elements, button } = await binWith(entries.slice(0, 2));
+    await act(1, text, entries.slice(0, 1));
+    assert.equal(document.activeElement, button('Restore', elements.list.children[0]));
+  });
+
+  test(`after ${text} that empties the bin the focus is on the panel’s heading`, async () => {
+    const { act, heading } = await binWith(entries.slice(0, 1));
+    await act(0, text, []);
+    assert.equal(document.activeElement, heading);
+  });
+
+  test(`after ${text} the focus stays where the person has moved it`, async () => {
+    const { act, body } = await binWith(entries);
+    const other = h('button', { type: 'button' }, 'Elsewhere');
+    body.append(other);
+    await act(1, text, left, () => other.focus());
+    assert.equal(document.activeElement, other);
+  });
+}
 
 test('refusals that a list gives have their own sentences', () => {
   assert.equal(listErrorMessage(refused(422, 'invalid_value', { reason: 'Too long.' })), 'Too long.');

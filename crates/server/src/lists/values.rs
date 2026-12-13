@@ -415,6 +415,9 @@ fn check_field_value(
     people: &HashMap<Uuid, String>,
     targets: &HashMap<Uuid, String>,
 ) -> Result<Value, ListError> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
     if matches!(field.column.kind, ColumnKind::Person { multiple: true, .. }) {
         return check_multiple_people(field.column.id, value, previous, people);
     }
@@ -1911,6 +1914,96 @@ mod tests {
             input(json!({ (column.to_string()): null }), json!({})),
             column,
         );
+    }
+
+    /// The kinds one after the other, each way its settings change how a value is read. A new kind
+    /// doesn't compile until it has its place here.
+    fn kind_after(kind: Option<&ColumnKind>) -> Option<ColumnKind> {
+        let choice = |multiple| ColumnKind::Choice {
+            choices: vec![Choice {
+                value: "New".into(),
+                colour: None,
+            }],
+            multiple,
+        };
+        let person = |multiple| ColumnKind::Person {
+            multiple,
+            groups: false,
+        };
+        Some(match kind {
+            None => ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+            Some(ColumnKind::Text { .. }) => ColumnKind::Number {
+                decimals: Some(2),
+                min: None,
+                max: None,
+            },
+            Some(ColumnKind::Number { .. }) => ColumnKind::Currency {
+                code: "EUR".into(),
+                decimals: 2,
+            },
+            Some(ColumnKind::Currency { .. }) => ColumnKind::Date { time: false },
+            Some(ColumnKind::Date { time: false }) => ColumnKind::Date { time: true },
+            Some(ColumnKind::Date { time: true }) => ColumnKind::YesNo { default: true },
+            Some(ColumnKind::YesNo { .. }) => choice(false),
+            Some(ColumnKind::Choice {
+                multiple: false, ..
+            }) => choice(true),
+            Some(ColumnKind::Choice { multiple: true, .. }) => person(false),
+            Some(ColumnKind::Person {
+                multiple: false, ..
+            }) => person(true),
+            Some(ColumnKind::Person { multiple: true, .. }) => ColumnKind::Lookup {
+                list: id(700),
+                shown: id(701),
+            },
+            Some(ColumnKind::Lookup { .. }) => return None,
+        })
+    }
+
+    #[test]
+    fn a_field_of_any_kind_can_be_empty() {
+        let (column, lines) = (id(21).to_string(), id(30).to_string());
+        let people = HashMap::new();
+        let mut refused = Vec::new();
+        let mut next = kind_after(None);
+        while let Some(kind) = next {
+            for read_only in [false, true] {
+                let mut only = field(21, kind.clone());
+                only.uses.read_only = read_only;
+                let resolved = resolved(
+                    vec![only.clone()],
+                    vec![group(30, true, vec![only], Vec::new())],
+                );
+                let values = json!({ (column.as_str()): null });
+                let groups = json!({ (lines.as_str()): [
+                    { "id": id(500), "values": values, "groups": {} }
+                ] });
+                let before = previous(values.clone(), groups.clone());
+                for stored in [None, Some(&before)] {
+                    let case = format!("{kind:?}, read-only {read_only}, {}", stored.is_some());
+                    let sent = input(values.clone(), groups.clone());
+                    let Ok(saved) = check_item(&resolved, &sent, stored, &people, &people) else {
+                        refused.push(case);
+                        continue;
+                    };
+                    // Yes/No has no empty state. A read-only field keeps what it holds.
+                    let yes_no = matches!(kind, ColumnKind::YesNo { .. });
+                    let expected = if yes_no && !(read_only && stored.is_some()) {
+                        json!(true)
+                    } else {
+                        Value::Null
+                    };
+                    let entry = &saved.item.groups[&lines][0]["values"];
+                    assert_eq!(saved.item.values[&column], expected, "{case}");
+                    assert_eq!(entry[&column], expected, "{case}");
+                }
+            }
+            next = kind_after(Some(&kind));
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
     }
 
     /// Nobody can empty a hidden field, so a null in one is not a person's choice.

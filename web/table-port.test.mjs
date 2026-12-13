@@ -112,6 +112,7 @@ test('an event that follows a late answer leaves the open cell alone, when it is
   send({ event: 'refresh' });
   assert.deepEqual(client.seen.map((event) => event.event), ['refresh', 'finish_cell', 'refresh']);
 });
+
 test('a start of another cell finishes the open one first', () => {
   const { send, client } = port({ cell: openCell() });
   send({ event: 'start_cell', row: 'row-2', column: COLUMN });

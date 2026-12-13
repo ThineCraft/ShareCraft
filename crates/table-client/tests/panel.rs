@@ -1447,7 +1447,6 @@ fn lost() -> (Page, Value) {
     page.typed_at(key, PRODUCT, "Lamp");
     let save = page.saving();
     let mut mine = stored(&save.request["body"], 1, "b1", 2);
-
     mine["values"][s(OWNER)]["name"] = json!("Bo Smith");
     page.answer(&save, 0, Value::Null);
     assert_eq!(

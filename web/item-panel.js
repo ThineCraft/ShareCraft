@@ -306,6 +306,7 @@ export function create({
     async changed() {
       send({ event: 'refresh' }, { late: true });
     },
+    focusPanel: () => heading.focus(),
     say: hooks.say,
   });
 

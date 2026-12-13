@@ -148,6 +148,7 @@ test('a date typed in part counts as typed until it is handed over', () => {
   rowButton.focus();
   assert.equal(part.unfinished(), false);
 });
+
 test('a date typed in part is handed over before the save', () => {
   const { control, key, events } = setup(panelOf(formOf([field('due', 'date', null)])));
   control('Due').focus();
@@ -349,6 +350,7 @@ test('another item’s history starts empty, also when the last one was still be
   show(item('Lamps', { row: 'b' }));
   assert.deepEqual(views.history, ['open', 'open']);
 });
+
 test('if the item can’t be read, its history gives way to the reason', () => {
   const { part, show, root } = setup(null, client);
   part.openHistory('a');
@@ -395,6 +397,7 @@ test('what comes after a restore does not finish a cell that was opened meanwhil
   send({ event: 'refresh' });
   assert.equal(finished, 1);
 });
+
 // Restored, or refused because someone else saved: either way the item on the server is another one.
 for (const answer of ['restored', 'conflict']) {
   test(`${answer}: what was typed in the item since Restore is not dropped without asking`, async () => {
@@ -525,6 +528,14 @@ test('the panel works where the browser blocks storage', (t) => {
   const { button, root } = setup(item(), client, { storage: undefined });
   button('Widen the panel').press();
   assert.equal(root.classList.contains('wide'), true);
+});
+
+test('the recycle bin gives the focus to the heading of the panel when it has nothing for it', () => {
+  const { part, views, root } = setup(null, client);
+  part.openBin();
+  document.activeElement.blur();
+  views.binParts.focusPanel();
+  assert.equal(document.activeElement, root.querySelector('h2'));
 });
 
 test('the recycle bin opens in the panel, and Escape or Close leads back to its button', () => {

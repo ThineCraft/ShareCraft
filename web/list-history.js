@@ -199,9 +199,10 @@ export function createHistory({
 /**
  * The list's deleted items, drawn in the elements `list`, `error`, `empty` and the button `more`.
  * `can()` gives the person's permissions on the list. `changed()` reads the items again after one came
- * back, and `say(text)` tells what was done. Returns `{ open() }`.
+ * back, `say(text)` tells what was done, and `focusPanel()` takes the focus when no entry can. Returns
+ * `{ open() }`.
  */
-export function createBin({ request, listId, can, changed, say, list, error, empty, more }) {
+export function createBin({ request, listId, can, changed, say, focusPanel, list, error, empty, more }) {
   let pager = null;
 
   async function load(reset = true) {
@@ -251,15 +252,29 @@ export function createBin({ request, listId, can, changed, say, list, error, emp
     return result.ok;
   }
 
+  // Reads the entries again after something was done with `button`. They are drawn anew, which takes the
+  // focus away with it. Unless the person has moved it by then, it goes to the entry now at that place.
+  async function loadAfter(button) {
+    const place = [...list.children].indexOf(button.closest('li'));
+    await load();
+    const focused = document.activeElement;
+    if (focused && focused !== document.body) return;
+    const rows = [...list.children];
+    const row = rows[Math.max(place, 0)] ?? rows.at(-1);
+    const next = [...(row?.querySelectorAll('button') ?? [])].find((each) => !each.hidden && !each.disabled);
+    if (next) next.focus();
+    else focusPanel();
+  }
+
   async function restore(entry, button) {
     if (!(await act(entry, 'restore', button))) return;
-    await Promise.all([load(), changed()]);
+    await Promise.all([loadAfter(button), changed()]);
     say('The item was restored.');
   }
 
   async function moveOn(entry, button) {
     if (!(await act(entry, 'second-stage', button))) return;
-    await load();
+    await loadAfter(button);
     say('The item was moved to the second recycle-bin stage.');
   }
 
@@ -270,7 +285,7 @@ export function createBin({ request, listId, can, changed, say, list, error, emp
       return;
     }
     if (!(await act(entry, 'purge', button))) return;
-    await load();
+    await loadAfter(button);
     say('The item was purged.');
   }
 

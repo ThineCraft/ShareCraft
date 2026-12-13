@@ -1337,6 +1337,48 @@ async fn an_emptied_field_with_a_default_stays_empty() {
     assert_eq!(restored["item"]["values"][&title], Value::Null);
 }
 
+#[tokio::test]
+async fn an_item_without_people_can_be_changed() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let people = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": people, "name": "Owners", "description": "", "group": "General",
+            "kind": { "kind": "person", "multiple": true, "groups": false }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({ "version": 1, "fields": [field(w.title), field(people)] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (title, people) = (w.title.to_string(), people.to_string());
+    let items = format!("/api/lists/{}/items", w.list);
+    let new = json!({ "values": { &title: "Before" }, "groups": {} });
+    let (status, saved) = call(&w.server, &w.root, Method::POST, &items, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(saved["item"]["values"].get(&people), Some(&Value::Null));
+
+    // A cell or a card sends one field, and the server adds what is stored in the others.
+    let path = format!("{items}/{}", saved["item"]["id"].as_str().unwrap());
+    let patch = json!({ "values": { &title: "After" }, "version": saved["version"] });
+    let (status, saved) = call(&w.server, &w.root, Method::PATCH, &path, Some(patch)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["item"]["values"][&title], "After");
+    assert_eq!(saved["item"]["values"].get(&people), Some(&Value::Null));
+}
+
 /// Nobody can empty a hidden field, so an item that holds null in one can still be saved.
 #[tokio::test]
 async fn a_null_in_a_hidden_required_field_becomes_the_default() {

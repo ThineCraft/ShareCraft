@@ -622,6 +622,7 @@ test('an item that changes twice stays marked for as long as after one change', 
   t.mock.timers.tick(500);
   assert.deepEqual(marked(), []);
 });
+
 test('the items as a whole take the focus in the mode that is on', () => {
   const { cards, root, send } = setup();
   assert.equal(cards.focus('rows'), true);
