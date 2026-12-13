@@ -119,6 +119,7 @@ async function boot() {
   const pager = createPager({ root: $('pager-root'), send, format });
   const table = createTable({
     root: $('table-root'),
+    problem: $('problem-root'),
     send,
     format,
     groups: config.resolved.root.groups,

@@ -95,15 +95,15 @@ const ITEMS = () => [
 // The cards, chips and table of one page, as list.js puts them together.
 function setup(items = ITEMS(), options = {}) {
   const { body } = standInPage();
-  const [root, tableRoot, elsewhere] = [h('div'), h('div'), h('button', {}, 'Elsewhere')];
-  body.append(root, tableRoot, elsewhere);
+  const [problem, root, tableRoot, elsewhere] = [h('div'), h('div'), h('div'), h('button', {}, 'Elsewhere')];
+  body.append(problem, root, tableRoot, elsewhere);
   const state = pretendClient(items, options);
   const hooked = [];
   const said = [];
   const send = (event) => port.send(event);
   const format = { text: (column, value) => String(value ?? ''), number: String };
   const table = createTable({
-    root: tableRoot, send, format, measure: () => new Map(), hooks: { rows: () => cards.focus('rows') },
+    root: tableRoot, problem, send, format, measure: () => new Map(), hooks: { rows: () => cards.focus('rows') },
   });
   const cards = create({
     root,
@@ -137,7 +137,7 @@ function setup(items = ITEMS(), options = {}) {
   const card = (id) => root.querySelector(`.item-card[data-row="${id}"]`);
   const menu = () => root.querySelectorAll('.menu').find((each) => !each.hidden);
   return {
-    body, root, tableRoot, elsewhere, state, hooked, said, send, redraw, cards, table, lane, card, menu,
+    body, root, problem, tableRoot, elsewhere, state, hooked, said, send, redraw, cards, table, lane, card, menu,
     names: (name) => lane(name).querySelectorAll('.item-card').map((each) => each.querySelector('.card-open').textContent),
     command: (id, name) => card(id).querySelector(`button[data-command="${name}"]`),
     entries: () => menu().querySelectorAll('button').map((each) => each.textContent),
@@ -534,8 +534,8 @@ test('near an edge the lanes scroll towards it, faster the nearer', () => {
 });
 
 test('once the items are read again, the hidden Refresh gives the focus to the items', () => {
-  const { tableRoot, root, state, redraw } = setup();
-  const refresh = tableRoot.querySelector('button[data-command=refresh]');
+  const { problem, root, state, redraw } = setup();
+  const refresh = problem.querySelector('button[data-command=refresh]');
   state.rows = 'failed';
   redraw();
   refresh.focus();
@@ -543,6 +543,18 @@ test('once the items are read again, the hidden Refresh gives the focus to the i
   redraw();
   assert.equal(refresh.hidden, true);
   assert.equal(document.activeElement, root.querySelector('.items-area'));
+});
+
+test('chips and lanes that could not be read say so in the same place, above them', () => {
+  for (const mode of ['chips', 'kanban']) {
+    const { problem, tableRoot, state, redraw } = setup(undefined, { mode });
+    state.rows = 'failed';
+    redraw();
+    assert.equal(problem.querySelector('p').textContent, 'The items could not be read.');
+    assert.equal(tableRoot.querySelector('.rows-message').textContent, '');
+    problem.querySelector('button[data-command=refresh]').press();
+    assert.deepEqual(state.seen.at(-1), { event: 'refresh' });
+  }
 });
 
 // The chips.

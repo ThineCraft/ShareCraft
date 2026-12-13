@@ -3,7 +3,7 @@
 // is there, and drawn again only where it changed, so the focus, typed text and selected text stay.
 // The widths are in column-widths.js, the open cell in cell-editor.js, and the line above the table in
 // flex-pager.js. In the modes chips and kanban, flex-cards.js shows the items and the table is hidden;
-// the message under the items and its Refresh button are for every mode.
+// what is said of the items, above and under them, is for every mode.
 
 import { createCellEditor } from './cell-editor.js';
 import { contentWidths, createColumnWidths } from './column-widths.js';
@@ -21,9 +21,11 @@ export function emptyMessage(filtered) {
 }
 
 /**
- * Draws the table in `root`. `send(event)` passes an event on. `format.text(column, value)` writes a
- * value in the viewer's locale and time zone. `groups` are the groups of the list's type, for the
- * details under a row. `hooks.history(row)` opens an item's history and `hooks.filter(column, button)`
+ * Draws the table in `root`. `problem` is an element above the items of every mode, near the pager: it
+ * shows why they could not be read, with Refresh. `send(event)` passes an event on.
+ * `format.text(column, value)` writes a value in the viewer's locale and time zone. `groups` are the
+ * groups of the list's type, for the details under a row. `hooks.history(row)` opens an item's history
+ * and `hooks.filter(column, button)`
  * a column's filter, and `hooks.rows()` puts the focus on the items while the table is hidden; a missing
  * one does nothing. `measure` is for tests.
  *
@@ -31,7 +33,7 @@ export function emptyMessage(filtered) {
  * table-port.js needs to know of the open cell. `focusRow` puts the focus on a row's number and returns
  * whether it could.
  */
-export function create({ root, send, format, groups = [], hooks = {}, measure = contentWidths }) {
+export function create({ root, problem, send, format, groups = [], hooks = {}, measure = contentWidths }) {
   const cols = h('colgroup');
   const namesRow = h('tr');
   const toolsRow = h('tr');
@@ -40,7 +42,11 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
   const scroll = h('div', { class: 'scroll list-scroll', role: 'group', 'aria-label': 'Items', tabindex: '-1' }, table);
   const message = h('p', { class: 'meta rows-message', role: 'status' });
   const refresh = h('button', { type: 'button', class: 'plain', 'data-command': 'refresh', hidden: true }, 'Refresh');
-  root.replaceChildren(scroll, message, refresh);
+  root.replaceChildren(scroll, message);
+  // Always there, as a part of the page that appears with its text is not read aloud.
+  const reason = h('p', { role: 'status' });
+  problem.classList.add('rows-problem');
+  problem.replaceChildren(reason, refresh);
 
   const editor = createCellEditor({ send });
   const widths = createColumnWidths({ table, cols, send, measure });
@@ -75,15 +81,14 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
       case 'filter':
         hooks.filter?.(column, button);
         break;
-      case 'refresh':
-        // Without the views there are no rows to read again.
-        send({ event: viewsFailed ? 'retry_save' : 'refresh' });
-        break;
       default:
         runCommand({ command, row }, { send, history: hooks.history });
         break;
     }
   });
+
+  // Without the views there are no rows to read again.
+  refresh.addEventListener('click', () => send({ event: viewsFailed ? 'retry_save' : 'refresh' }));
 
   const click = rowClick({ open: ({ row }) => send({ event: 'open_row', row }), edit: editOrOpen });
   body.addEventListener('click', (event) => {
@@ -242,20 +247,25 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
     if (cols.children.length > 0 && !scroll.hidden) drawWidths();
   });
 
+  // Writing the same text again would have it read aloud again.
+  function write(element, text) {
+    if (element.textContent !== text) element.textContent = text;
+  }
+
   function drawMessage(rows, views) {
     root.setAttribute('aria-busy', String(rows.state === 'loading'));
     // In kanban mode the items are in the lanes. Without lanes, flex-cards.js says why.
     const empty = views.current.mode === 'kanban'
       ? Boolean(rows.lanes) && rows.total === 0 && rows.lanes.lanes.every((lane) => lane.total === 0)
       : rows.rows.length === 0 && rows.pinned.length === 0;
+    const failed = rows.state === 'failed';
     let text = '';
     if (rows.state === 'loading') text = 'Loading…';
-    else if (rows.state === 'failed') text = rows.message ?? 'The items could not be read.';
-    else if (empty) text = emptyMessage(views.current.filters.length > 0);
-    // Writing the same text again would have it read aloud again.
-    if (message.textContent !== text) message.textContent = text;
+    else if (!failed && empty) text = emptyMessage(views.current.filters.length > 0);
+    write(message, text);
+    write(reason, failed ? rows.message ?? 'The items could not be read.' : '');
     const focused = document.activeElement === refresh;
-    refresh.hidden = rows.state !== 'failed';
+    refresh.hidden = !failed;
     if (!focused || !refresh.hidden) return;
     if (scroll.hidden) hooks.rows?.();
     else scroll.focus();

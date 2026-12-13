@@ -34,13 +34,14 @@ const LINES = {
 
 function setup(first = {}, views = {}) {
   const { body } = standInPage();
-  const root = h('div');
-  body.append(root);
+  const [problem, root] = [h('div'), h('div')];
+  body.append(problem, root);
   const sent = [];
   const hooked = [];
   const natural = { name: 100 };
   const table = create({
     root,
+    problem,
     send: (event) => sent.push(event),
     format: { text: (column, value) => String(value ?? '') },
     groups: [LINES],
@@ -60,7 +61,7 @@ function setup(first = {}, views = {}) {
   const button = (id, command) => rowOf(id).querySelector(`button[data-command="${command}"]`);
   const cell = (id, column = 'name') => rowOf(id).querySelector(`td[data-key="${column}"]`);
   const width = (key = 'name') => root.querySelector(`col[data-key="${key}"]`).style.width;
-  return { root, sent, hooked, table, draw, rowOf, button, cell, natural, width };
+  return { root, problem, sent, hooked, table, draw, rowOf, button, cell, natural, width };
 }
 
 const cellEdit = (id, more = {}) => ({ row: id, column: 'name', value: `Name ${id}`, reason: null, saving: false, ...more });
@@ -279,20 +280,46 @@ test('choices show as their text with the colour as a mark', () => {
 });
 
 test('it says when it is busy, and Refresh asks for what failed', () => {
-  const { draw, root, sent } = setup();
+  const { draw, root, problem, sent } = setup();
   draw({ state: 'loading' });
   assert.equal(root.getAttribute('aria-busy'), 'true');
-  const refresh = root.querySelector('button[data-command="refresh"]');
+  const refresh = problem.querySelector('button[data-command="refresh"]');
   assert.equal(refresh.hidden, true);
   draw({ state: 'failed', message: 'No answer.' });
   assert.equal(root.getAttribute('aria-busy'), 'false');
-  assert.equal(root.querySelector('.rows-message').textContent, 'No answer.');
+  assert.equal(problem.querySelector('p').textContent, 'No answer.');
   refresh.press();
   draw({ state: 'failed', rows: [] }, { state: 'failed' });
   refresh.press();
   assert.deepEqual(sent, [{ event: 'refresh' }, { event: 'retry_save' }]);
   draw({ state: 'loading' });
   assert.equal(document.activeElement, root.querySelector('.list-scroll'), 'the hidden button passes the focus on');
+});
+
+test('why the rows could not be read stands above them, and is said once', () => {
+  const { draw, root, problem } = setup();
+  const line = problem.querySelector('p');
+  const below = root.querySelector('.rows-message');
+  // A part of the page is read aloud when it changes only if it was there before.
+  assert.equal(line.getAttribute('role'), 'status');
+  assert.equal(line.closest('[hidden]'), null);
+  let written = 0;
+  const write = line.replaceChildren.bind(line);
+  line.replaceChildren = (...nodes) => {
+    written += 1;
+    write(...nodes);
+  };
+  draw({ state: 'failed', message: 'No answer.' });
+  draw({ state: 'failed', message: 'No answer.' }, {}, { row: 'b' });
+  assert.equal(written, 1);
+  assert.equal(line.textContent, 'No answer.');
+  assert.equal(below.textContent, '');
+  draw({ state: 'failed', message: null, rows: [] });
+  assert.equal(line.textContent, 'The items could not be read.');
+  assert.equal(below.textContent, '', 'that there are none is not known');
+  draw({ rows: [] });
+  assert.equal(line.textContent, '');
+  assert.equal(below.textContent, 'There are no items.');
 });
 
 test('each value’s cell names its kind, by which the print keeps numbers whole', () => {
