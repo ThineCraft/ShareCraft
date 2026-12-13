@@ -17,7 +17,10 @@ mod common;
 use std::time::{Duration, Instant};
 
 use collab_core::ids::{NodeId, Seq};
-use common::{Site, TestClient, TestServer, TestUser, new_doc, spawn_server, spawn_server_config};
+use common::{
+    Site, TestClient, TestServer, TestUser, new_doc, spawn_server,
+    spawn_server_config_without_workers,
+};
 use fake_graph::{Config, FakeGraph, Spell};
 use records::{Editor, NewGraphState, NewSource, SourceKind, SourceMode, SourceState};
 use reqwest::{Method, StatusCode};
@@ -537,9 +540,12 @@ async fn a_refused_change_sends_nothing() {
     assert!(seen.is_empty(), "{seen:?}");
 }
 
-/// A server with the fake Graph, a synced SharePoint library and a viewer of it.
+/// A server with the fake Graph, a synced SharePoint library and a viewer of it. Of the
+/// background workers only the sync worker runs: the fast checks of a watched library would see
+/// a test's change by themselves and ask for a sync of their own beside "Update now".
 struct Graph {
     server: TestServer,
+    _syncer: server::source_sync::Worker,
     fake: FakeGraph,
     admin: TestUser,
     viewer: TestUser,
@@ -552,10 +558,11 @@ impl Graph {
     async fn open() -> Graph {
         let fake = FakeGraph::start(Config::default()).unwrap();
         let bases = GraphBases::loopback(&fake.graph_base(), &fake.graph_base()).unwrap();
-        let server = spawn_server_config(|config| {
+        let server = spawn_server_config_without_workers(|config| {
             config.graph_test_bases = Some(bases);
         })
         .await;
+        let syncer = server::source_sync::start_worker(server.state().await.clone());
         let admin = server.admin("Ada Admin").await;
         let viewer = server.user("Vic Viewer").await;
         let library = Site::library(&server).await;
@@ -618,6 +625,7 @@ impl Graph {
             .unwrap();
         let graph = Graph {
             server,
+            _syncer: syncer,
             fake,
             admin,
             viewer,

@@ -605,7 +605,7 @@ const ROUTES: &[(&str, Decision)] = &[
 /// parsed and classified too.
 const MOUNTS: &[&str] = &[
     // lib.rs: the static files of `web/`, read only.
-    "fallback_service(ServeDir::new(&state.config().web_dir))",
+    "fallback_service(ServeDir::new(&state.config().web_dir).precompressed_gzip())",
     "nest(\"/api\",api::router().layer(middleware::from_fn_with_state(state.clone(),library_events::announce_changes,)),)",
     "merge(editors::router(state.clone()))",
     "fallback_service(files)",
