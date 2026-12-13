@@ -1192,6 +1192,40 @@ fn an_emptied_field_with_a_default_is_empty_when_opened_again() {
     assert_eq!(page.value(AMOUNT), &Value::Null);
 }
 
+/// The server fills in a hidden field that holds null, in an entry too. Nobody typed there, so that
+/// is no reason for a warning or a conflict, and the next save sends what was filled in.
+#[test]
+fn defaults_put_in_hidden_fields_are_what_was_saved() {
+    for lost in [false, true] {
+        let mut page = Page::new(json!({}));
+        page.open_row(1);
+        let mut empty = whole(1);
+        empty["values"][s(SECRET)] = Value::Null;
+        empty["groups"][s(LINES)][0]["values"][s(SECRET_PART)] = Value::Null;
+        page.loaded(empty);
+        page.typed(TITLE, "Mine");
+        let save = page.saving();
+        assert_eq!(save.request["body"]["values"][s(SECRET)], Value::Null);
+        let mut mine = stored(&save.request["body"], 1, "b1", 2);
+        mine["values"][s(SECRET)] = json!("filled");
+        mine["groups"][s(LINES)][0]["values"][s(SECRET_PART)] = json!("filled too");
+        if !lost {
+            page.answer(&save, 200, item_body(mine, None));
+            assert_eq!(page.panel, Value::Null);
+            continue;
+        }
+        page.answer(&save, 0, Value::Null);
+        page.typed(TITLE, "Mine too");
+        let save = page.saving();
+        page.answer(&save, 409, item_body(mine, Some("item_changed")));
+        assert_eq!(page.panel["conflict"], Value::Null);
+        let body = page.only("save_row").request["body"].clone();
+        assert_eq!(body["values"][s(SECRET)], "filled");
+        let line = &body["groups"][s(LINES)][0]["values"];
+        assert_eq!(line[s(SECRET_PART)], "filled too");
+    }
+}
+
 /// A default that comes back is not what was saved, so the person is told.
 #[test]
 fn a_default_put_back_is_not_what_was_saved() {

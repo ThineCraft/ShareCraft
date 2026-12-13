@@ -304,9 +304,10 @@ fn string_member(object: &Map<String, Value>, key: &str) -> Result<String, ListE
 /// Checks a complete incoming item against its current resolved content type.
 ///
 /// A value that is not sent gets its default, and one sent as null is stored empty, except for
-/// Yes/No. Read-only and removed values are retained, person and lookup display text is stamped
-/// from trusted maps, dates and times are normalized, and group entry identifiers are made or
-/// checked. The save layer supplies create metadata and physical PostgreSQL mappings.
+/// Yes/No and hidden fields, which get their default then too. Read-only and removed values are
+/// retained, person and lookup display text is stamped from trusted maps, dates and times are
+/// normalized, and group entry identifiers are made or checked. The save layer supplies create
+/// metadata and physical PostgreSQL mappings.
 ///
 /// # Errors
 /// Returns [`ListError::InvalidValue`] naming the field or group that refused the input.
@@ -385,14 +386,15 @@ fn check_fields(
         let key = field.column.id.to_string();
         let before = previous.and_then(|values| values.get(&key));
         let supplied = incoming.get(&key);
-        // Null is a field that was left empty. Yes/No has no empty state, so there it is as if
-        // nothing was sent.
-        let has_empty = !matches!(field.column.kind, ColumnKind::YesNo { .. });
-        let kept = if field.uses.read_only {
-            before
+        // Null is a field that the person left empty. Yes/No has no empty state, and nobody can
+        // empty a hidden field, so there it is as if there was no value.
+        let yes_no = matches!(field.column.kind, ColumnKind::YesNo { .. });
+        let (value, can_be_empty) = if field.uses.read_only {
+            (before, !field.uses.hidden)
         } else {
-            supplied.filter(|value| has_empty || !value.is_null())
+            (supplied, !field.uses.hidden && !yes_no)
         };
+        let kept = value.filter(|value| can_be_empty || !value.is_null());
         let candidate = kept.cloned().or_else(|| default_value(field));
         let normalized = match candidate {
             Some(value) => check_field_value(field, &value, before, people, targets)?,
@@ -1909,6 +1911,51 @@ mod tests {
             input(json!({ (column.to_string()): null }), json!({})),
             column,
         );
+    }
+
+    /// Nobody can empty a hidden field, so a null in one is not a person's choice.
+    #[test]
+    fn a_null_in_a_hidden_field_gets_the_default() {
+        let text = ColumnKind::Text {
+            multiline: false,
+            max_length: 255,
+        };
+        let mut hidden = field(21, text.clone());
+        hidden.uses.hidden = true;
+        hidden.uses.required = true;
+        hidden.uses.default = Some(json!("New"));
+        let mut locked = field(22, text.clone());
+        locked.uses = hidden.uses.clone();
+        locked.uses.column = id(22);
+        locked.uses.read_only = true;
+        let fields = vec![hidden, locked];
+        let lines = id(30);
+        let of = |fields: &[ResolvedField]| {
+            resolved(
+                fields.to_vec(),
+                vec![group(30, true, fields.to_vec(), Vec::new())],
+            )
+        };
+        let empty = json!({ (id(21).to_string()): null, (id(22).to_string()): null });
+        let filled = json!({ (id(21).to_string()): "New", (id(22).to_string()): "New" });
+        let sent = || {
+            input(
+                empty.clone(),
+                json!({ (lines.to_string()): [{ "id": id(500), "values": empty, "groups": {} }] }),
+            )
+        };
+        // Saved before the fields were hidden, required and had a default.
+        let before = checked(&of(&[field(21, text.clone()), field(22, text)]), sent());
+        assert_eq!(Value::Object(before.values.clone()), empty);
+
+        let people = HashMap::new();
+        for previous in [None, Some(&before)] {
+            let saved = check_item(&of(&fields), &sent(), previous, &people, &people)
+                .unwrap()
+                .item;
+            assert_eq!(Value::Object(saved.values), filled);
+            assert_eq!(saved.groups[&lines.to_string()][0]["values"], filled);
+        }
     }
 
     #[test]

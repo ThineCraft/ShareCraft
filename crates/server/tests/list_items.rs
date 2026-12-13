@@ -1337,6 +1337,69 @@ async fn an_emptied_field_with_a_default_stays_empty() {
     assert_eq!(restored["item"]["values"][&title], Value::Null);
 }
 
+/// Nobody can empty a hidden field, so an item that holds null in one can still be saved.
+#[tokio::test]
+async fn a_null_in_a_hidden_required_field_becomes_the_default() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let (title, product) = (w.title.to_string(), w.product.to_string());
+    let items = format!("/api/lists/{}/items", w.list);
+    let set_type = async |version: u32, title: Value, product: Value| {
+        let (status, body) = call(
+            &w.server,
+            &w.root,
+            Method::PUT,
+            &format!("/api/types/{}", w.content_type),
+            Some(json!({
+                "version": version,
+                "fields": [title],
+                "groups": [{
+                    "id": w.lines, "name": "Lines", "repeating": true,
+                    "fields": [product, field(w.quantity)],
+                    "groups": [{
+                        "id": w.serials, "name": "Serial numbers", "repeating": true,
+                        "fields": [field(w.serial)], "groups": []
+                    }]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    set_type(1, field(w.title), field(w.product)).await;
+    let new = json!({ "values": { &title: null }, "groups": { (w.lines.to_string()): [
+        { "values": { &product: null }, "groups": {} }
+    ] } });
+    let (status, stored) = call(&w.server, &w.root, Method::POST, &items, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{stored}");
+    assert_eq!(stored["item"]["values"][&title], Value::Null);
+
+    let hidden = |column: Uuid, default: &str| {
+        let mut uses = field(column);
+        uses["hidden"] = json!(true);
+        uses["required"] = json!(true);
+        uses["default"] = json!(default);
+        uses
+    };
+    set_type(2, hidden(w.title, "Draft"), hidden(w.product, "Chair")).await;
+
+    // The page sends the hidden values as it read them.
+    let path = format!("{items}/{}", stored["item"]["id"].as_str().unwrap());
+    let whole = json!({
+        "values": stored["item"]["values"], "groups": stored["item"]["groups"],
+        "version": stored["version"]
+    });
+    let (status, saved) = call(&w.server, &w.root, Method::PUT, &path, Some(whole)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, read) = call(&w.server, &w.root, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["item"]["values"][&title], "Draft");
+    assert_eq!(
+        read["item"]["groups"][w.lines.to_string()][0]["values"][&product],
+        "Chair"
+    );
+}
+
 #[tokio::test]
 async fn patch_accepts_uppercase_column_id() {
     let _shared = DATABASE_WIDE.read().await;
