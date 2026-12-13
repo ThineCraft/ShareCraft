@@ -118,7 +118,7 @@ test('what the person agreed to comes back with the answer', async () => {
   assert.ok(taken.every((each) => each === agreement));
 });
 
-const gone =(item, stage, more = {}) => ({ item, stage, title: `Item ${item}`, deleted_at: '2026-12-01T10:00:00Z', deleted_by: { name: 'Ann' }, ...more });
+const gone = (item, stage, more = {}) => ({ item, stage, title: `Item ${item}`, deleted_at: '2026-12-01T10:00:00Z', deleted_by: { name: 'Ann' }, ...more });
 
 function binPage(can = {}) {
   const at = page('list', 'error', 'empty', 'more');

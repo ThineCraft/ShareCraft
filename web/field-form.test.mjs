@@ -276,7 +276,24 @@ test('a half-typed date that is refused stays in the box, also when a new value 
   assert.equal(written, 0);
 });
 
-test('long text opens large,and what is typed there is in the field at once', () => {
+test('a half-typed date that Ctrl+S handed over stays in the box when it is left', () => {
+  const { control, events, show, key } = setup(panelOf(formOf([field('due', 'date', '2026-12-03')])));
+  const input = control('Due');
+  input.focus();
+  input.validity = { badInput: true };
+  input.fire('input');
+  show(panelOf(formOf([field('due', 'date', '2026-12-24')]), { revision: 2 }));
+  let written = 0;
+  Object.defineProperty(input, 'value', { get: () => '', set: () => { written += 1; } });
+  key(input, 's', { ctrlKey: true });
+  assert.equal(events()[0].text, 'unfinished');
+  assert.equal(document.activeElement, input);
+  input.blur();
+  assert.deepEqual(events(), []);
+  assert.equal(written, 0);
+});
+
+test('long text opens large, and what is typed there is in the field at once', () => {
   const { button, control, events, body } = setup(panelOf(formOf([field('notes', 'memo', 'One')])));
   button('Open Notes large').press();
   const large = body.querySelector('dialog').querySelector('textarea');

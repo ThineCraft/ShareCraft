@@ -105,6 +105,8 @@ function typedControl({ typed }, input, {
     const text = read();
     if (text === given) return false;
     given = text;
+    // What is handed over is newer than the value that waited.
+    waiting = null;
     typed(text);
     return true;
   }
@@ -120,7 +122,6 @@ function typedControl({ typed }, input, {
     // In another window the page keeps its active element: the person is still typing.
     if (!input.isConnected || document.activeElement === input) return;
     typing = false;
-    // What was handed over just now is newer than the value that waited.
     if (!commit() && waiting) put(waiting.value);
     waiting = null;
   });
