@@ -82,10 +82,13 @@ fn holds(stored: &Value, field: &FormField) -> bool {
         _ => check_plain(kind, value).is_ok_and(|made| made == *stored),
     };
     if missing(&field.value) {
-        // The server puts the default back.
-        return missing(stored)
-            || field.uses.default.as_ref().is_some_and(is_made_of)
-            || matches!(kind, ColumnKind::YesNo { default } if *stored == *default);
+        // The server leaves the field empty. Yes/No can't be, and gets its default.
+        let is_default = match (kind, &field.uses.default) {
+            (ColumnKind::YesNo { .. }, Some(default)) => stored == default,
+            (ColumnKind::YesNo { default }, None) => stored == default,
+            _ => false,
+        };
+        return missing(stored) || is_default;
     }
     is_made_of(&field.value)
 }

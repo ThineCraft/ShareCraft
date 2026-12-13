@@ -2,8 +2,10 @@
 # long builds and the test suite do not have to run on a developer's machine.
 #
 # The parts of `cargo xtask check` run as separate jobs side by side: lints, the tests (split
-# into shards with cargo-nextest), the WebAssembly builds and the page scripts. The final
-# `check` job passes only when every other job passed, so it can stand for the whole check.
+# into shards with cargo-nextest), the WebAssembly builds and the page scripts. The WebAssembly
+# job also builds the pages' packages with `cargo xtask web`, which `cargo xtask check` does
+# not. The final `check` job passes only when every other job passed, so it can stand for the
+# whole check.
 name: check
 
 on:
@@ -98,6 +100,12 @@ jobs:
           shared-key: wasm
       - name: Build for the browser
         run: cargo xtask wasm
+      # The version must be the one in Cargo.lock; `cargo xtask web` stops if it is another.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - name: Build the page packages, with their size limit and gzip copies
+        run: cargo xtask web
 
   pages:
     name: page scripts

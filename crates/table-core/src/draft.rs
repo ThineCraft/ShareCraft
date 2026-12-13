@@ -8,10 +8,12 @@ use uuid::Uuid;
 
 use crate::fields::{ColumnKind, Decimal};
 use crate::fit::{BoundValue, bound_parses, parse_bound};
-use crate::values::{DecimalParts, compare_decimal};
+use crate::values::{
+    DecimalParts, MAX_WHOLE_DIGITS, NUL_IN_TEXT, TOO_LONG_FRACTION, TOO_LONG_WHOLE, compare_decimal,
+};
 use crate::views::{
-    Condition, Direction, MAX_CONTAINS_CHARS, MAX_RELATIVE_COUNT, MAX_TICKED_VALUES,
-    RelativePeriod, Unit,
+    Condition, Direction, MAX_FRACTION_DIGITS, MAX_RELATIVE_COUNT, MAX_TEXT_CHARS,
+    MAX_TICKED_VALUES, RelativePeriod, Unit,
 };
 
 /// What a filter dialog holds for one column. Text is kept as typed.
@@ -87,13 +89,16 @@ const DOES_NOT_SUIT: &str = "This filter does not suit this column.";
 pub fn condition(kind: &ColumnKind, draft: &Draft) -> Result<Option<Condition>, String> {
     match (kind, draft) {
         (ColumnKind::Text { .. }, Draft::Contains { text }) => {
-            if text.chars().count() > MAX_CONTAINS_CHARS {
+            if text.chars().count() > MAX_TEXT_CHARS {
                 return Err(TOO_LONG_TEXT.into());
+            }
+            if text.contains('\0') {
+                return Err(NUL_IN_TEXT.into());
             }
             Ok((!text.is_empty()).then(|| Condition::Contains { text: text.clone() }))
         }
         (ColumnKind::Number { .. } | ColumnKind::Currency { .. }, Draft::Range { min, max }) => {
-            decimal_range(min, max)
+            decimal_range(kind, min, max)
         }
         (ColumnKind::Date { .. }, Draft::Between { from, to }) => date_range(from, to),
         (ColumnKind::Date { .. }, Draft::Relative { period }) => {
@@ -145,20 +150,30 @@ fn count_value(text: &str) -> Result<u16, String> {
 }
 
 /// One decimal end of a range, stored as canonical text; `None` when the end is empty.
-fn decimal_end(text: &str) -> Result<Option<Decimal>, String> {
+fn decimal_end(kind: &ColumnKind, text: &str) -> Result<Option<Decimal>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
-    DecimalParts::parse(text)
-        .and_then(|parts| parts.canonical(None).parse::<Decimal>().ok())
+    let parts = DecimalParts::parse(text).ok_or_else(|| NOT_A_DECIMAL.to_owned())?;
+    if parts.fraction_places() > MAX_FRACTION_DIGITS {
+        return Err(TOO_LONG_FRACTION.into());
+    }
+    if matches!(kind, ColumnKind::Currency { .. }) && parts.whole_places() > MAX_WHOLE_DIGITS {
+        return Err(TOO_LONG_WHOLE.into());
+    }
+    let text = parts.canonical(None);
+    if text.len() > MAX_TEXT_CHARS {
+        return Err(TOO_LONG_TEXT.into());
+    }
+    text.parse::<Decimal>()
         .map(Some)
-        .ok_or_else(|| NOT_A_DECIMAL.into())
+        .map_err(|_| NOT_A_DECIMAL.into())
 }
 
-fn decimal_range(min: &str, max: &str) -> Result<Option<Condition>, String> {
-    let min = decimal_end(min)?;
-    let max = decimal_end(max)?;
+fn decimal_range(kind: &ColumnKind, min: &str, max: &str) -> Result<Option<Condition>, String> {
+    let min = decimal_end(kind, min)?;
+    let max = decimal_end(kind, max)?;
     if let (Some(low), Some(high)) = (&min, &max)
         && DecimalParts::parse(low.as_str())
             .is_some_and(|low| compare_decimal(&low, high) == Ordering::Greater)

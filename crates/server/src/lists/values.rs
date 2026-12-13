@@ -303,9 +303,10 @@ fn string_member(object: &Map<String, Value>, key: &str) -> Result<String, ListE
 
 /// Checks a complete incoming item against its current resolved content type.
 ///
-/// Defaults are filled, read-only and removed values are retained, person and lookup display
-/// text is stamped from trusted maps, dates and times are normalized, and group entry identifiers
-/// are made or checked. The save layer supplies create metadata and physical PostgreSQL mappings.
+/// A value that is not sent gets its default, and one sent as null is stored empty, except for
+/// Yes/No. Read-only and removed values are retained, person and lookup display text is stamped
+/// from trusted maps, dates and times are normalized, and group entry identifiers are made or
+/// checked. The save layer supplies create metadata and physical PostgreSQL mappings.
 ///
 /// # Errors
 /// Returns [`ListError::InvalidValue`] naming the field or group that refused the input.
@@ -384,14 +385,15 @@ fn check_fields(
         let key = field.column.id.to_string();
         let before = previous.and_then(|values| values.get(&key));
         let supplied = incoming.get(&key);
-        let candidate = if field.uses.read_only {
-            before.cloned().or_else(|| default_value(field))
+        // Null is a field that was left empty. Yes/No has no empty state, so there it is as if
+        // nothing was sent.
+        let has_empty = !matches!(field.column.kind, ColumnKind::YesNo { .. });
+        let kept = if field.uses.read_only {
+            before
         } else {
-            supplied
-                .filter(|value| !value.is_null())
-                .cloned()
-                .or_else(|| default_value(field))
+            supplied.filter(|value| has_empty || !value.is_null())
         };
+        let candidate = kept.cloned().or_else(|| default_value(field));
         let normalized = match candidate {
             Some(value) => check_field_value(field, &value, before, people, targets)?,
             None => Value::Null,
@@ -1831,6 +1833,82 @@ mod tests {
 
         assert_eq!(item.values[&text_column.to_string()], "New");
         assert_eq!(item.values[&bool_column.to_string()], true);
+    }
+
+    #[test]
+    fn an_emptied_field_stays_empty_though_it_has_a_default() {
+        let (text_column, bool_column, locked_column) = (id(21), id(22), id(23));
+        let text_kind = ColumnKind::Text {
+            multiline: false,
+            max_length: 255,
+        };
+        let mut text = field(21, text_kind.clone());
+        text.uses.default = Some(json!("New"));
+        let mut locked = field(23, text_kind);
+        locked.uses.default = Some(json!("Fixed"));
+        locked.uses.read_only = true;
+        let fields = vec![text, field(22, ColumnKind::YesNo { default: true }), locked];
+        let lines = id(30);
+        let resolved = resolved(fields.clone(), vec![group(30, true, fields, Vec::new())]);
+        let emptied = json!({
+            (text_column.to_string()): null,
+            (bool_column.to_string()): null,
+            (locked_column.to_string()): null
+        });
+        let expected = json!({
+            (text_column.to_string()): null,
+            (bool_column.to_string()): true,
+            (locked_column.to_string()): "Fixed"
+        });
+        let sent = || {
+            input(
+                emptied.clone(),
+                json!({ (lines.to_string()): [{ "id": id(500), "values": emptied, "groups": {} }] }),
+            )
+        };
+        let holds = |item: &ItemRecord| {
+            assert_eq!(Value::Object(item.values.clone()), expected);
+            assert_eq!(item.groups[&lines.to_string()][0]["values"], expected);
+        };
+
+        holds(&checked(&resolved, sent()));
+
+        // The same on an item that held values, where nothing sent means the default as before.
+        let full = checked(
+            &resolved,
+            input(
+                json!({}),
+                json!({ (lines.to_string()): [{ "id": id(500), "values": {}, "groups": {} }] }),
+            ),
+        );
+        assert_eq!(full.values[&text_column.to_string()], "New");
+        let people = HashMap::new();
+        let saved = check_item(&resolved, &sent(), Some(&full), &people, &people).unwrap();
+        assert!(saved.changed);
+        holds(&saved.item);
+    }
+
+    #[test]
+    fn an_emptied_required_field_is_refused_though_it_has_a_default() {
+        let column = id(20);
+        let mut required = field(
+            20,
+            ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        );
+        required.uses.required = true;
+        required.uses.default = Some(json!("New"));
+        let resolved = resolved(vec![required], Vec::new());
+
+        let item = checked(&resolved, input(json!({}), json!({})));
+        assert_eq!(item.values[&column.to_string()], "New");
+        invalid(
+            &resolved,
+            input(json!({ (column.to_string()): null }), json!({})),
+            column,
+        );
     }
 
     #[test]

@@ -985,6 +985,19 @@ impl World {
         body
     }
 
+    /// Stores a personal view as it is, as one saved before a limit was.
+    async fn store_unchecked(&self, view: &Value) {
+        self.server
+            .records_db()
+            .create_personal_view(
+                self.list,
+                self.root.id,
+                &serde_json::from_value(view.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
     async fn put_personal(
         &self,
         user: &TestUser,
@@ -1678,6 +1691,81 @@ async fn a_view_over_the_size_limits_is_refused_but_still_opens() {
     let (status, answer) = w.query(json!({ "view": large["id"] })).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["dropped"], 1);
+    assert_eq!(answer["total"], 1);
+}
+
+#[tokio::test]
+async fn filters_and_lanes_over_the_length_limits_are_refused_but_still_open() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let amount = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": amount, "name": "Amount", "description": "", "group": "General",
+            "kind": { "kind": "number", "decimals": null, "min": null, "max": null }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [
+                field(w.status), field(w.supplier), field(w.order_date), field(w.tags),
+                field(amount)
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    w.add("Open", "Acme", "2026-01-01").await;
+
+    let filters = [
+        json!({ "column": amount, "condition":
+            { "op": "range", "min": "9".repeat(140_000), "max": null } }),
+        json!({ "column": amount, "condition":
+            { "op": "range", "min": null, "max": format!("0.{}", "1".repeat(11)) } }),
+        json!({ "column": w.status, "condition":
+            { "op": "any_of", "values": ["x".repeat(1001)] } }),
+        json!({ "column": w.supplier, "condition": { "op": "contains", "text": "a\u{0}b" } }),
+    ];
+    for (index, filter) in filters.iter().enumerate() {
+        let (status, body) = w.query(json!({ "filters": [filter] })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{index} {body}");
+        assert_eq!(body["error"], "invalid_view");
+        let mut large = view(Uuid::new_v4(), &format!("Large {index}"), &[w.supplier]);
+        large["filters"] = json!([filter]);
+        let (status, body) = w.put_personal(&w.root, &large, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{index} {body}");
+        assert_eq!(body["error"], "invalid_view");
+        // The database stores no text with U+0000, so there is no such view to open.
+        if index == 3 {
+            continue;
+        }
+        w.store_unchecked(&large).await;
+        let (status, answer) = w.query(json!({ "view": large["id"] })).await;
+        assert_eq!(status, StatusCode::OK, "{index} {answer}");
+        assert_eq!(answer["dropped"], 1);
+        assert_eq!(answer["total"], 1);
+    }
+
+    let mut lanes = view(Uuid::new_v4(), "Lanes", &[w.supplier]);
+    lanes["mode"] = json!("kanban");
+    lanes["kanban"] = json!({ "column": w.status, "order": ["x".repeat(1001), "Open"] });
+    let (status, body) = w.put_personal(&w.root, &lanes, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_view");
+    w.store_unchecked(&lanes).await;
+    let (status, answer) = w.query(json!({ "view": lanes["id"] })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["total"], 1);
 }
 

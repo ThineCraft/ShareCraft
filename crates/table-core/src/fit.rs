@@ -6,9 +6,10 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use uuid::Uuid;
 
 use crate::fields::{ColumnKind, ResolvedField, ResolvedType};
+use crate::values::{DecimalParts, MAX_WHOLE_DIGITS};
 use crate::views::{
     Chips, Condition, Filter, MAX_LANES, MAX_RELATIVE_COUNT, ViewColumn, ViewMode, ViewRecord,
-    contains_text_fits, digest_json,
+    digest_json, text_fits, texts_fit,
 };
 
 /// Whether a condition's shape suits a column's kind.
@@ -88,8 +89,23 @@ pub fn parse_bound(value: &str) -> Option<BoundValue> {
     }
     value.parse::<Timestamp>().map(BoundValue::Timestamp).ok()
 }
+
+/// Whether the ends of a range are amounts of money that can be stored. Other number fields hold
+/// numbers of any length.
+fn amounts_fit(kind: &ColumnKind, condition: &Condition) -> bool {
+    match (kind, condition) {
+        (ColumnKind::Currency { .. }, Condition::Range { min, max }) => {
+            [min, max].into_iter().flatten().all(|end| {
+                DecimalParts::parse(end.as_str())
+                    .is_some_and(|parts| parts.whole_places() <= MAX_WHOLE_DIGITS)
+            })
+        }
+        _ => true,
+    }
+}
+
 /// Whether a filter's condition fits its column, its date bounds parse, its count is from 1 to
-/// 999, and its text is within the limit.
+/// 999, and its texts and numbers are within the limits.
 fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
     let bounds_parse = match &filter.condition {
         Condition::Between { from, to } => [from, to]
@@ -104,10 +120,11 @@ fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
     };
     bounds_parse
         && count_in_range
-        && contains_text_fits(&filter.condition)
-        && resolved
-            .field(filter.column)
-            .is_some_and(|(field, _)| condition_fits(&field.column.kind, &filter.condition))
+        && texts_fit(&filter.condition)
+        && resolved.field(filter.column).is_some_and(|(field, _)| {
+            condition_fits(&field.column.kind, &filter.condition)
+                && amounts_fit(&field.column.kind, &filter.condition)
+        })
 }
 
 /// Whether a kanban view's column is still a single-choice field of the item itself.
@@ -128,6 +145,7 @@ fn visible_root_fields(resolved: &ResolvedType) -> impl Iterator<Item = &Resolve
         .iter()
         .filter(|field| !field.uses.hidden)
 }
+
 fn visible_root_field(resolved: &ResolvedType, column: Uuid) -> Option<&ResolvedField> {
     visible_root_fields(resolved).find(|field| field.column.id == column)
 }
@@ -202,8 +220,9 @@ fn fit_chips(view: &ViewRecord, resolved: &ResolvedType) -> (Option<Chips>, usiz
 /// Drops saved settings that no longer apply to a resolved content type. A chips view whose
 /// content type has no visible field becomes a table.
 ///
-/// It also brings views stored before today's limits within them: a filter with too long a text is
-/// dropped, the first of a repeated column or lane is kept, and a lane order is cut to its limit.
+/// It also brings views stored before today's limits within them: a filter with too long a text or
+/// number is dropped, the first of a repeated column or lane is kept, a lane with too long a name
+/// is left out, and a lane order is cut to its limit.
 ///
 /// Returns the fitted view and how many filters, sort keys and chip settings were dropped.
 #[must_use]
@@ -227,7 +246,9 @@ pub fn fit_view(view: &ViewRecord, resolved: &ResolvedType) -> (ViewRecord, usiz
     }
     if let Some(kanban) = &mut fitted.kanban {
         let mut seen_lanes = HashSet::new();
-        kanban.order.retain(|lane| seen_lanes.insert(lane.clone()));
+        kanban
+            .order
+            .retain(|lane| text_fits(lane) && seen_lanes.insert(lane.clone()));
         kanban.order.truncate(MAX_LANES);
     }
     let (chips, chips_dropped) = fit_chips(view, resolved);

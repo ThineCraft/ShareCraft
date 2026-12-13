@@ -9,6 +9,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime, UtcOffset};
 
 use crate::fields::{ColumnKind, Decimal};
+use crate::views::MAX_FRACTION_DIGITS;
 
 /// A decimal number split into its sign, whole digits and fraction digits. Leading zeros of the
 /// whole part and trailing zeros of the fraction are dropped, and zero is never negative.
@@ -128,6 +129,15 @@ fn compare_magnitude(left: &DecimalParts, right: &DecimalParts) -> Ordering {
         })
 }
 
+/// The most digits before the decimal point of an amount of money.
+pub(crate) const MAX_WHOLE_DIGITS: usize = 15;
+/// The sentence for a fraction that is too long in a number field without fixed decimals.
+pub(crate) const TOO_LONG_FRACTION: &str = "Enter no more than 10 digits after the decimal point.";
+/// The sentence for an amount of money with too many digits before the decimal point.
+pub(crate) const TOO_LONG_WHOLE: &str = "Enter no more than 15 digits before the decimal point.";
+/// The sentence for a text with U+0000, which the database can't hold.
+pub(crate) const NUL_IN_TEXT: &str = "Text cannot contain a NUL character.";
+
 /// Whether a value is absent for the purpose of a required field: null, empty text or no items.
 #[must_use]
 pub fn missing(value: &Value) -> bool {
@@ -156,7 +166,7 @@ pub fn check_plain(kind: &ColumnKind, value: &Value) -> Result<Value, String> {
                 return Err("Enter one line of text.".to_owned());
             }
             if text.contains('\0') {
-                return Err("Text cannot contain a NUL character.".to_owned());
+                return Err(NUL_IN_TEXT.to_owned());
             }
             let length = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
             if length > *max_length {
@@ -173,8 +183,8 @@ pub fn check_plain(kind: &ColumnKind, value: &Value) -> Result<Value, String> {
             {
                 return Err(format!("Use at most {places} decimal places."));
             }
-            if decimals.is_none() && parts.fraction_places() > 10 {
-                return Err("Enter no more than 10 digits after the decimal point.".to_owned());
+            if decimals.is_none() && parts.fraction_places() > MAX_FRACTION_DIGITS {
+                return Err(TOO_LONG_FRACTION.to_owned());
             }
             if let Some(bound) = min
                 && compare_decimal(&parts, bound) == Ordering::Less
@@ -195,8 +205,8 @@ pub fn check_plain(kind: &ColumnKind, value: &Value) -> Result<Value, String> {
             if parts.fraction_places() > usize::from(*decimals) || *decimals > 4 {
                 return Err(format!("Use at most {decimals} decimal places."));
             }
-            if parts.whole_places() > 15 {
-                return Err("Enter no more than 15 digits before the decimal point.".to_owned());
+            if parts.whole_places() > MAX_WHOLE_DIGITS {
+                return Err(TOO_LONG_WHOLE.to_owned());
             }
             Ok(Value::String(parts.canonical(Some(usize::from(*decimals)))))
         }

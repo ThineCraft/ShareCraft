@@ -544,6 +544,90 @@ fn fit_drops_contains_text_over_the_limit() {
     assert_eq!(check_view(&fitted, &resolved), Ok(()));
 }
 
+/// What stands in a filter is bounded like what can be stored, so a long one is refused here and
+/// not by the database.
+#[test]
+fn filters_over_the_length_limits_are_refused_and_dropped() {
+    let number = ColumnKind::Number {
+        decimals: None,
+        min: None,
+        max: None,
+    };
+    let currency = ColumnKind::Currency {
+        code: "EUR".into(),
+        decimals: 2,
+    };
+    let resolved = resolved(
+        vec![
+            field(1, text(), false, false),
+            field(2, number, false, false),
+            field(3, currency, false, false),
+            field(5, single_choice(), false, false),
+        ],
+        Vec::new(),
+    );
+    let range = |column, min: Option<String>, max: Option<String>| Filter {
+        column: id(column),
+        condition: Condition::Range {
+            min: min.map(|min| min.parse().unwrap()),
+            max: max.map(|max| max.parse().unwrap()),
+        },
+    };
+    let any_of = |value: String| Filter {
+        column: id(5),
+        condition: Condition::AnyOf {
+            values: vec!["New".into(), value],
+        },
+    };
+    let nines = |count: usize| "9".repeat(count);
+    for good in [
+        // A number field holds numbers of any length, such as a long code.
+        range(2, Some(nines(18)), None),
+        range(2, None, Some(format!("-{}.{}", nines(15), nines(10)))),
+        range(3, Some(nines(15)), Some(format!("{}.5", nines(15)))),
+        any_of("é".repeat(1000)),
+    ] {
+        let mut stored = view();
+        stored.filters = vec![good];
+        assert_eq!(check_view(&stored, &resolved), Ok(()), "{stored:?}");
+        assert_eq!(fit_view(&stored, &resolved), (stored.clone(), 0));
+    }
+    for bad in [
+        range(2, Some(nines(140_000)), None),
+        range(2, None, Some(format!("{}1", "0".repeat(140_000)))),
+        range(2, None, Some(format!("0.{}", nines(11)))),
+        range(3, Some(nines(16)), None),
+        any_of("x".repeat(1001)),
+        any_of("a\0b".into()),
+        contains(1, "a\0b".into()),
+    ] {
+        let mut stored = view();
+        stored.filters = vec![bad];
+        assert!(check_view(&stored, &resolved).is_err());
+        let (fitted, dropped) = fit_view(&stored, &resolved);
+        assert_eq!((fitted.filters.len(), dropped), (0, 1));
+        assert_eq!(check_view(&fitted, &resolved), Ok(()));
+    }
+}
+
+#[test]
+fn lanes_over_the_length_limit_are_refused_and_left_out() {
+    let resolved = resolved(vec![field(5, single_choice(), false, false)], Vec::new());
+    let mut stored = view();
+    stored.mode = ViewMode::Kanban;
+    stored.kanban = Some(Kanban {
+        column: id(5),
+        order: vec!["x".repeat(1001), "a\0b".into(), "New".into()],
+    });
+    assert_eq!(check_view(&stored, &resolved), Err(None));
+
+    let (fitted, dropped) = fit_view(&stored, &resolved);
+
+    assert_eq!(dropped, 0);
+    assert_eq!(fitted.kanban.as_ref().unwrap().order, ["New"]);
+    assert_eq!(check_view(&fitted, &resolved), Ok(()));
+}
+
 #[test]
 fn fit_shortens_a_lane_order() {
     let resolved = resolved(vec![field(5, single_choice(), false, false)], Vec::new());

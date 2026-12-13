@@ -105,6 +105,45 @@ fn range_refuses_text_that_is_not_a_decimal() {
     );
 }
 
+/// The dialog names what the save would refuse.
+#[test]
+fn a_filter_over_the_length_limits_says_so() {
+    let currency = ColumnKind::Currency {
+        code: "EUR".into(),
+        decimals: 2,
+    };
+    let text = ColumnKind::Text {
+        multiline: false,
+        max_length: 255,
+    };
+    for (kind, draft, expected) in [
+        (
+            number(),
+            range("0.12345678901", ""),
+            "Enter no more than 10 digits after the decimal point.",
+        ),
+        (
+            number(),
+            range("", &"9".repeat(1001)),
+            "Use at most 1,000 characters.",
+        ),
+        (
+            currency,
+            range("1234567890123456", ""),
+            "Enter no more than 15 digits before the decimal point.",
+        ),
+        (
+            text,
+            Draft::Contains {
+                text: "a\0b".into(),
+            },
+            "Text cannot contain a NUL character.",
+        ),
+    ] {
+        assert_eq!(condition(&kind, &draft), Err(expected.into()));
+    }
+}
+
 #[test]
 fn between_dates_with_either_end_open() {
     assert_eq!(condition(&date(), &between("", "")), Ok(None));

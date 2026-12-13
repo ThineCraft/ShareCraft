@@ -253,7 +253,8 @@ pub struct FieldUse {
     pub required: bool,
     /// Whether the field is hidden from ordinary forms.
     pub hidden: bool,
-    /// The value supplied when none is entered.
+    /// The value of an item or entry that is saved without one. A field that was emptied on purpose
+    /// is sent as null and stays empty.
     pub default: Option<Value>,
     /// Whether ordinary editors may change it.
     pub read_only: bool,

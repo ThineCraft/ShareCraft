@@ -1132,6 +1132,12 @@ fn what_the_server_writes_differently_is_not_lost() {
         } else {
             Value::Null
         };
+        // Yes/No has no empty state, so the server keeps its default there.
+        let emptied_stored = if kind["kind"] == "yes_no" {
+            &default_stored
+        } else {
+            &none
+        };
         let emptied = Some(set(Value::Null));
         for (default, entered, expected) in [
             (Value::Null, None, &none),
@@ -1139,7 +1145,7 @@ fn what_the_server_writes_differently_is_not_lost() {
             (Value::Null, emptied.clone(), &none),
             (default.clone(), None, &default_stored),
             (default.clone(), Some(entered), &entered_stored),
-            (default, emptied, &default_stored),
+            (default, emptied, emptied_stored),
         ] {
             let mut resolved = resolved();
             resolved["root"]["fields"]
@@ -1166,6 +1172,36 @@ fn what_the_server_writes_differently_is_not_lost() {
             assert_eq!(page.panel, Value::Null, "{kind} {entered:?}");
         }
     }
+}
+
+#[test]
+fn an_emptied_field_with_a_default_is_empty_when_opened_again() {
+    let mut page = Page::open();
+    page.typed(AMOUNT, "");
+    let save = page.saving();
+    assert_eq!(
+        save.request["body"]["values"].get(s(AMOUNT)),
+        Some(&Value::Null)
+    );
+    let empty = saved(whole(1), AMOUNT, Value::Null, "b1", 2, "Me");
+    page.answer(&save, 200, item_body(empty.clone(), None));
+    assert_eq!(page.panel, Value::Null);
+    page.reloaded(vec![empty.clone()], 1);
+    page.open_row(1);
+    page.loaded(empty);
+    assert_eq!(page.value(AMOUNT), &Value::Null);
+}
+
+/// A default that comes back is not what was saved, so the person is told.
+#[test]
+fn a_default_put_back_is_not_what_was_saved() {
+    let mut page = Page::open();
+    page.typed(AMOUNT, "");
+    let save = page.saving();
+    let put_back = saved(whole(1), AMOUNT, json!("5.00"), "b1", 2, "Me");
+    page.answer(&save, 200, item_body(put_back, None));
+    let message = page.panel["message"].as_str().unwrap_or_default();
+    assert!(message.contains(": Amount."), "{:?}", page.panel);
 }
 
 // Refusals.
@@ -1368,7 +1404,8 @@ fn a_lost_answer_is_kept_when_the_fields_change() {
 fn lost() -> (Page, Value) {
     let mut page = Page::open();
     page.typed(TITLE, "Mine");
-    // The server puts the default back, and writes out the value of a person anew.
+    // The server leaves an emptied field empty, though it has a default, and writes out the value
+    // of a person anew.
     page.typed(AMOUNT, "");
     page.set_at(Value::Null, OWNER, json!({ "id": id(70), "name": "Bo" }));
     page.event(json!({ "event": "add_entry", "group": id(LINES), "parent": null }));
@@ -1376,7 +1413,7 @@ fn lost() -> (Page, Value) {
     page.typed_at(key, PRODUCT, "Lamp");
     let save = page.saving();
     let mut mine = stored(&save.request["body"], 1, "b1", 2);
-    mine["values"][s(AMOUNT)] = json!("5.00");
+
     mine["values"][s(OWNER)]["name"] = json!("Bo Smith");
     page.answer(&save, 0, Value::Null);
     assert_eq!(

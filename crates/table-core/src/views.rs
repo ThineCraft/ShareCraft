@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::fields::Decimal;
 use crate::json::tagged_enum;
+use crate::values::DecimalParts;
 
 /// The most columns a view may sort by.
 pub const MAX_SORT_KEYS: usize = 5;
@@ -19,8 +20,11 @@ pub const MIN_COLUMN_WIDTH: u16 = 60;
 /// The widest fixed column width, in pixels.
 pub const MAX_COLUMN_WIDTH: u16 = 800;
 const PAGE_SIZES: [u16; 4] = [25, 50, 100, 200];
-/// The longest text a contains filter may hold, in characters.
-pub(crate) const MAX_CONTAINS_CHARS: usize = 1000;
+/// The longest text in a view's settings, in characters: what a contains filter looks for, an end
+/// of a number range, a ticked choice, and a lane. Choices have no limit of their own.
+pub(crate) const MAX_TEXT_CHARS: usize = 1000;
+/// The most digits after the decimal point in an end of a number range, as in a number field.
+pub(crate) const MAX_FRACTION_DIGITS: usize = 10;
 /// The most lanes a kanban order may list: as many as a choice field may have choices.
 pub(crate) const MAX_LANES: usize = 200;
 /// The largest count a relative-count date filter may hold.
@@ -256,9 +260,11 @@ impl ViewRecord {
         let texts_fit = self
             .filters
             .iter()
-            .all(|filter| contains_text_fits(&filter.condition));
+            .all(|filter| texts_fit(&filter.condition));
         let lanes_fit = self.kanban.as_ref().is_none_or(|kanban| {
-            kanban.order.len() <= MAX_LANES && all_different(kanban.order.iter())
+            kanban.order.len() <= MAX_LANES
+                && all_different(kanban.order.iter())
+                && kanban.order.iter().all(|lane| text_fits(lane))
         });
         let base_fits = self.base.as_deref().is_none_or(is_fingerprint);
         let valid = self.sort.len() <= MAX_SORT_KEYS
@@ -297,12 +303,27 @@ fn all_different<T: Eq + std::hash::Hash>(mut values: impl Iterator<Item = T>) -
     values.all(|value| seen.insert(value))
 }
 
-/// Whether a contains filter's text is within the limit. Other conditions always are.
-pub(crate) fn contains_text_fits(condition: &Condition) -> bool {
+/// Whether `text` is within the limit and the database can take it, which no text with U+0000 is.
+pub(crate) fn text_fits(text: &str) -> bool {
+    text.chars().count() <= MAX_TEXT_CHARS && !text.contains('\0')
+}
+
+/// Whether the texts and numbers in a condition are within the limits. Date ends have their own
+/// rule, and the other conditions hold none.
+pub(crate) fn texts_fit(condition: &Condition) -> bool {
     match condition {
-        Condition::Contains { text } => text.chars().count() <= MAX_CONTAINS_CHARS,
+        Condition::Contains { text } => text_fits(text),
+        Condition::Range { min, max } => [min, max].into_iter().flatten().all(decimal_fits),
+        Condition::AnyOf { values } => values.iter().all(|value| text_fits(value)),
         _ => true,
     }
+}
+
+/// Whether an end of a number range is within the limits.
+fn decimal_fits(end: &Decimal) -> bool {
+    text_fits(end.as_str())
+        && DecimalParts::parse(end.as_str())
+            .is_some_and(|parts| parts.fraction_places() <= MAX_FRACTION_DIGITS)
 }
 
 /// Whether `text` has the shape of a fingerprint: 32 lowercase hexadecimal digits.
