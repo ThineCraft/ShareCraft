@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { h } from './common.js';
-import { createBin, createHistory, listErrorMessage } from './list-history.js';
+import { createBin, createBinPager, createHistory, createStructureWatcher, listErrorMessage } from './list-history.js';
 import { standInPage } from './page-stand-in.test.mjs';
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -187,4 +187,61 @@ test('refusals that a list gives have their own sentences', () => {
   assert.equal(listErrorMessage(refused(422, 'invalid_value', { reason: 'Too long.' })), 'Too long.');
   assert.match(listErrorMessage(refused(409, 'structure_pending')), /being updated/);
   assert.match(listErrorMessage(refused(500, 'type_broken')), /content type/);
+});
+
+test('structure watcher waits ten seconds and clears a finished notice', async () => {
+  const shown = [];
+  const timers = new Map();
+  let nextTimer = 0;
+  let pending = false;
+  const watcher = createStructureWatcher(
+    async () => ({ ok: true, pending }),
+    (value) => shown.push(value),
+    {
+      setTimer(run, delay) {
+        const id = ++nextTimer;
+        timers.set(id, { run, delay });
+        return id;
+      },
+      clearTimer(id) {
+        timers.delete(id);
+      },
+    },
+  );
+
+  watcher.apply(true);
+  const [scheduledId, scheduled] = [...timers.entries()][0];
+  assert.equal(scheduled.delay, 10_000);
+  assert.deepEqual(shown, [true]);
+
+  timers.delete(scheduledId);
+  await scheduled.run();
+  assert.deepEqual(shown, [true, false]);
+  assert.equal(timers.size, 0);
+});
+
+test('list bin show more sends next as before and appends entries', async () => {
+  const calls = [];
+  const replies = new Map([
+    ['1:first', { entries: [{ item: 'newest', stage: 1 }], more: true, next: 'cursor-1' }],
+    ['2:first', { entries: [{ item: 'old-stage', stage: 2 }], more: false, next: null }],
+    ['1:cursor-1', { entries: [{ item: 'older', stage: 1 }], more: false, next: null }],
+  ]);
+  const pager = createBinPager([1, 2], async (stage, before) => {
+    calls.push({ stage, before });
+    return { ok: true, data: replies.get(`${stage}:${before ?? 'first'}`) };
+  });
+
+  const first = await pager.reset();
+  const second = await pager.more();
+
+  assert.deepEqual(first.entries.map(({ item }) => item), ['newest', 'old-stage']);
+  assert.equal(first.more, true);
+  assert.deepEqual(second.entries.map(({ item }) => item), ['newest', 'older', 'old-stage']);
+  assert.equal(second.more, false);
+  assert.deepEqual(calls, [
+    { stage: 1, before: null },
+    { stage: 2, before: null },
+    { stage: 1, before: 'cursor-1' },
+  ]);
 });

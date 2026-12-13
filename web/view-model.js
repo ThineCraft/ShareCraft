@@ -1,18 +1,13 @@
+import { RELATIVE_PERIODS } from './flex-filter.js';
+import { collectColumns } from './list-fields.js';
+
+export { harvestLabels } from './filter-labels.js';
+export { RELATIVE_PERIODS };
+
 const MIN_COLUMN_WIDTH = 60;
 const MAX_COLUMN_WIDTH = 800;
 const MAX_SORT_KEYS = 5;
 const MAX_PINS = 50;
-
-export const RELATIVE_PERIODS = Object.freeze([
-  Object.freeze({ id: 'today', label: 'Today' }),
-  Object.freeze({ id: 'yesterday', label: 'Yesterday' }),
-  Object.freeze({ id: 'this_week', label: 'This week' }),
-  Object.freeze({ id: 'last_week', label: 'Last week' }),
-  Object.freeze({ id: 'this_month', label: 'This month' }),
-  Object.freeze({ id: 'last_month', label: 'Last month' }),
-  Object.freeze({ id: 'this_year', label: 'This year' }),
-  Object.freeze({ id: 'last_year', label: 'Last year' }),
-]);
 
 const relativeLabels = new Map(RELATIVE_PERIODS.map(({ id, label }) => [id, label]));
 
@@ -239,15 +234,6 @@ export function toQuery(view, offset, tz, saved, resolved = null) {
   };
 }
 
-/** Adds the columns of `group` and of the groups in it to the map `columns`, by identifier. */
-export const collectColumns = (group, columns) => {
-  for (const field of group?.fields ?? []) {
-    if (field.column && typeof field.column === 'object') columns.set(field.column.id, field.column);
-  }
-  for (const child of group?.groups ?? []) collectColumns(child, columns);
-  return columns;
-};
-
 const shownNumber = (value, locale) => {
   const number = Number(value);
   return Number.isFinite(number) ? new Intl.NumberFormat(locale).format(number) : String(value);
@@ -309,28 +295,4 @@ export function filterChips(view, resolved, locale, labels = null) {
     if (!column) return [];
     return [{ columnId: filter.column, text: `${column.name}: ${conditionText(filter.condition, locale, labels)}` }];
   });
-}
-
-/**
- * Records the names of every person (`{id, name}`) and lookup item (`{id, shown}`) found in the
- * values of loaded query rows, their repeating-group entries included, into `labels`.
- */
-export function harvestLabels(rows, labels = new Map()) {
-  const note = (value) => {
-    for (const entry of Array.isArray(value) ? value : [value]) {
-      if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string') continue;
-      const name = typeof entry.name === 'string' ? entry.name : entry.shown;
-      if (typeof name === 'string' && name !== '') labels.set(entry.id, name);
-    }
-  };
-  const walkEntry = (entry) => {
-    for (const value of Object.values(entry?.values ?? {})) note(value);
-    for (const entries of Object.values(entry?.groups ?? {})) {
-      if (Array.isArray(entries)) entries.forEach(walkEntry);
-    }
-  };
-  for (const row of Array.isArray(rows) ? rows : []) {
-    walkEntry(row?.item && typeof row.item === 'object' ? row.item : row);
-  }
-  return labels;
 }

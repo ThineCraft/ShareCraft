@@ -1,10 +1,32 @@
 // The names of the people and lookup items that filters tick. A view stores only their identifiers,
 // so the names come from the rows on screen, from searches, or are looked for once.
 
-import { harvestLabels } from './view-model.js';
-
 // The most items one request names: as many as a query may pin.
 const ITEMS_AT_ONCE = 50;
+
+/**
+ * Records the names of every person (`{id, name}`) and lookup item (`{id, shown}`) found in the
+ * values of loaded query rows, their repeating-group entries included, into `labels`.
+ */
+export function harvestLabels(rows, labels = new Map()) {
+  const note = (value) => {
+    for (const entry of Array.isArray(value) ? value : [value]) {
+      if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string') continue;
+      const name = typeof entry.name === 'string' ? entry.name : entry.shown;
+      if (typeof name === 'string' && name !== '') labels.set(entry.id, name);
+    }
+  };
+  const walkEntry = (entry) => {
+    for (const value of Object.values(entry?.values ?? {})) note(value);
+    for (const entries of Object.values(entry?.groups ?? {})) {
+      if (Array.isArray(entries)) entries.forEach(walkEntry);
+    }
+  };
+  for (const row of Array.isArray(rows) ? rows : []) {
+    walkEntry(row?.item && typeof row.item === 'object' ? row.item : row);
+  }
+  return labels;
+}
 
 /**
  * The names known on this page, and the search for more. `source` is `listSource` from list-source.js.

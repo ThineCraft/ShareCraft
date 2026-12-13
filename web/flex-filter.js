@@ -9,7 +9,17 @@ import { dialogShell, openDialog } from './flex-dialog.js';
 import { keyed } from './keyed.js';
 import { formatValue } from './list-values.js';
 import { createPickerSearch } from './picker-search.js';
-import { RELATIVE_PERIODS } from './view-model.js';
+
+export const RELATIVE_PERIODS = Object.freeze([
+  Object.freeze({ id: 'today', label: 'Today' }),
+  Object.freeze({ id: 'yesterday', label: 'Yesterday' }),
+  Object.freeze({ id: 'this_week', label: 'This week' }),
+  Object.freeze({ id: 'last_week', label: 'Last week' }),
+  Object.freeze({ id: 'this_month', label: 'This month' }),
+  Object.freeze({ id: 'last_month', label: 'Last month' }),
+  Object.freeze({ id: 'this_year', label: 'This year' }),
+  Object.freeze({ id: 'last_year', label: 'Last year' }),
+]);
 
 // The most people or items that can be ticked.
 const MOST_TICKED = 200;

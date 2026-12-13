@@ -4,8 +4,8 @@
 
 import { api, confirmDialog, messageFor, queryId, regionalSettings, requireMe, seg, setupTopbar, showCrumbs, siteChrome } from './common.js';
 import { create as createPanel } from './item-panel.js';
+import { collectColumns, hydrateResolved, visibleRootFields } from './list-fields.js';
 import { createBin, createHistory, groupName } from './list-history.js';
-import { hydrateResolved, visibleRootFields } from './list-page-model.js';
 import { formatValue } from './list-values.js';
 import { listSource, packageRefetch } from './list-source.js';
 import { create as createStrip } from './filter-strip.js';
@@ -16,7 +16,6 @@ import { create as createViewBar, shouldWarn } from './flex-views.js';
 import { createPort } from './table-port.js';
 import { loadTable, tabStorage } from './table-wasm.js';
 import { showToast } from './toast.js';
-import { collectColumns } from './view-model.js';
 
 const $ = (id) => document.getElementById(id);
 const MISSING = 'This list does not exist, or you do not have access to it.';

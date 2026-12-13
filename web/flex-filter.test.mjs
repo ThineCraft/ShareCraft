@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { h } from './common.js';
 import { createLabels } from './filter-labels.js';
-import { conditionText, openFilter, selectAllState } from './flex-filter.js';
+import { RELATIVE_PERIODS, conditionText, openFilter, selectAllState } from './flex-filter.js';
 import { standInPage } from './page-stand-in.test.mjs';
 
 const column = (kind, more = {}) => ({ id: 'col', name: 'Field', kind: { kind, ...more } });
@@ -95,6 +95,19 @@ test('Select all is empty, partial or full', () => {
   assert.equal(selectAllState(3, 2), 'some');
   assert.equal(selectAllState(3, 3), 'all');
   assert.equal(selectAllState(0, 0), 'none');
+});
+
+test('the named periods are those a view can hold', () => {
+  assert.deepEqual(RELATIVE_PERIODS, [
+    { id: 'today', label: 'Today' },
+    { id: 'yesterday', label: 'Yesterday' },
+    { id: 'this_week', label: 'This week' },
+    { id: 'last_week', label: 'Last week' },
+    { id: 'this_month', label: 'This month' },
+    { id: 'last_month', label: 'Last month' },
+    { id: 'this_year', label: 'This year' },
+    { id: 'last_year', label: 'Last year' },
+  ]);
 });
 
 test('each condition has a short text', () => {
