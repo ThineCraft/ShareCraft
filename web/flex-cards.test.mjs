@@ -320,15 +320,32 @@ test('a redraw leaves the element with the focus alone, as giving it again can s
   assert.equal(given, 0);
 });
 
-test('a click that ends a text selection does not open the card', (t) => {
-  const { card, state } = setup(undefined, { movable: false });
-  let text = 'some words';
-  globalThis.getSelection = () => text;
+test('a click that ends a text selection in the card does not open it, and text selected elsewhere changes nothing', (t) => {
+  const { card, state, elsewhere } = setup(undefined, { movable: false });
+  const [inside, other] = [card('a').querySelector('dd'), card('b').querySelector('dd')];
+  let selection;
+  globalThis.getSelection = () => selection;
   t.after(() => delete globalThis.getSelection);
-  card('a').querySelector('dd').press();
-  assert.deepEqual(state.seen, []);
-  text = '';
-  card('a').querySelector('dd').press();
+  const opens = (anchorNode, focusNode, isCollapsed = false) => {
+    selection = { anchorNode, focusNode, isCollapsed, toString: () => (isCollapsed ? '' : 'some words') };
+    state.seen.length = 0;
+    inside.press();
+    return state.seen.some(({ event, row }) => event === 'open_row' && row === 'a');
+  };
+  // The browser keeps a selection when a card that can be moved is clicked.
+  assert.equal(opens(elsewhere, elsewhere), true);
+  assert.equal(opens(other, other), true);
+  assert.equal(opens(inside, inside), false);
+  assert.equal(opens(elsewhere, inside), false);
+  assert.equal(opens(inside, elsewhere), false);
+  assert.equal(opens(inside, inside, true), true);
+});
+
+test('a chip opens its item, whatever text is selected', (t) => {
+  const { chip, state } = setup(undefined, { mode: 'chips' });
+  globalThis.getSelection = () => ({ anchorNode: chip('a'), focusNode: chip('a'), isCollapsed: false, toString: () => 'Ann' });
+  t.after(() => delete globalThis.getSelection);
+  chip('a').press();
   assert.deepEqual(state.seen, [{ event: 'open_row', row: 'a' }]);
 });
 

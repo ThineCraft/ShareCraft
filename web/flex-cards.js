@@ -8,9 +8,16 @@ import { createChips } from './flex-chips.js';
 import { createLanes } from './flex-lanes.js';
 import { markChanged, runCommand } from './item-parts.js';
 import { isSingleChoice, NO_FIELD } from './mode-settings.js';
-import { selectedText } from './row-click.js';
 
 const FIELD_GONE = 'The field these lanes came from can’t be shown. Choose another one in the view editor.';
+
+// Whether text in `card` is selected, so that a click there only ended the selecting. Text selected
+// elsewhere says nothing: it stays selected when a card that can be moved is clicked.
+function hasSelection(card) {
+  const selection = globalThis.getSelection?.();
+  return Boolean(selection) && !selection.isCollapsed
+    && (card.contains(selection.anchorNode) || card.contains(selection.focusNode));
+}
 
 /**
  * Draws in `root`. `format.text(column, value)` and `format.number(count)` write in the viewer's way.
@@ -39,8 +46,7 @@ export function create({ root, send, format, columns, fields, titleColumn, hooks
     const button = event.target.closest('button');
     const card = event.target.closest('.item-card');
     if (button?.dataset.command) runCommand(button.dataset, { send, history: hooks.history });
-    // A click that ends a text selection does nothing, as in the table.
-    else if (card && !button && selectedText() === '') send({ event: 'open_row', row: card.dataset.row });
+    else if (card && !button && !hasSelection(card)) send({ event: 'open_row', row: card.dataset.row });
   });
 
   // The focus.
