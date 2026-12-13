@@ -330,13 +330,146 @@ test('a restored version is read into the form without a second question', async
   button('History').press();
   const may = views.historyParts.mayRestore();
   button('Discard changes').press();
-  assert.equal(await may, true);
+  const agreement = await may;
+  assert.ok(agreement);
   events();
-  views.historyParts.restored({});
+  views.historyParts.restored({}, agreement);
   await settle();
   assert.equal(body.querySelector('dialog'), null);
   assert.deepEqual(events().map((each) => each.event), ['reload_panel', 'refresh', 'confirmed']);
   assert.ok(button('Save'));
+});
+
+// Restored, or refused because someone else saved: either way the item on the server is another one.
+for (const answer of ['restored', 'conflict']) {
+  test(`${answer}: what was typed in the item since Restore is not dropped without asking`, async () => {
+    const { button, views, type, control, events, body } = setup(item(), client);
+    button('History').press();
+    const agreement = await views.historyParts.mayRestore();
+    button('Back to item').press();
+    type('Title', 'Desks');
+    events();
+    views.historyParts[answer]({}, agreement);
+    await settle();
+    assert.deepEqual(events().map((each) => each.event), ['reload_panel', 'refresh']);
+    button('Cancel', body.querySelector('dialog')).press();
+    await settle();
+    assert.deepEqual(events(), []);
+    assert.equal(control('Title').value, 'Desks');
+  });
+
+  test(`${answer}: an agreement to drop changes does not cover what was typed after it`, async () => {
+    const { button, views, type, body } = setup(item(), client);
+    type('Title', 'Desks');
+    button('History').press();
+    const may = views.historyParts.mayRestore();
+    button('Discard changes').press();
+    const agreement = await may;
+    button('Back to item').press();
+    type('Title', 'Lamps');
+    views.historyParts[answer]({}, agreement);
+    await settle();
+    assert.ok(body.querySelector('dialog'));
+  });
+
+  test(`${answer}: another item that was opened meanwhile is left alone`, async () => {
+    const { button, views, type, control, events, body, send, show } = setup(item(), client);
+    button('History').press();
+    const agreement = await views.historyParts.mayRestore();
+    send({ event: 'open_row', row: 'b' });
+    show(item('Lamps', { row: 'b' }));
+    type('Title', 'Desks');
+    events();
+    views.historyParts[answer]({}, agreement);
+    await settle();
+    assert.deepEqual(events(), [{ event: 'refresh' }]);
+    assert.equal(body.querySelector('dialog'), null);
+    assert.equal(control('Title').value, 'Desks');
+  });
+}
+
+test('History of a row that is still loading is shown at once', () => {
+  const { part, send, show, views, all, events } = setup(null, client);
+  send({ event: 'open_row', row: 'a' });
+  events();
+  part.openHistory('a');
+  assert.deepEqual(events(), []);
+  assert.equal(all('h2')[0].textContent, 'History');
+  show(item());
+  assert.deepEqual(views.history, ['open']);
+});
+
+test('History of a row that could not be read tries again', () => {
+  const { part, show, events, all, views } = setup(null, client);
+  show({ ...loading('a'), message: 'The server is busy.' });
+  part.openHistory('a');
+  assert.deepEqual(events(), [{ event: 'reload_panel' }]);
+  show(loading('a'));
+  assert.equal(all('h2')[0].textContent, 'History');
+  show(item());
+  assert.deepEqual(views.history, ['open']);
+});
+
+test('a history that was asked for and left is not opened by a later click on that row', () => {
+  const { part, send, show, all, button } = setup(null, client);
+  const heading = () => all('h2')[0].textContent;
+  // Another row was opened before the item came.
+  part.openHistory('a');
+  send({ event: 'open_row', row: 'b' });
+  send({ event: 'open_row', row: 'a' });
+  assert.equal(heading(), 'Purchase order');
+  // The person went back to the item before it came.
+  part.openHistory('b');
+  button('Back to item').press();
+  send({ event: 'open_row', row: 'a' });
+  send({ event: 'open_row', row: 'b' });
+  show(item('Lamps', { row: 'b' }));
+  assert.equal(heading(), 'Purchase order');
+});
+
+test('a history asked for during a save goes when the save is refused', () => {
+  let saving = true;
+  const { part, show, send, all } = setup(item('', { saving: true, dirty: true }), (event, screen) => (saving ? [] : client(event, screen)));
+  part.openHistory('b');
+  saving = false;
+  show(item('', { message: 'The server is busy.' }));
+  send({ event: 'open_row', row: 'b' });
+  assert.equal(all('h2')[0].textContent, 'Purchase order');
+});
+
+test('a history asked for during a save still opens when Rust asks about what was typed since', async () => {
+  const { part, send, button, all } = setup(item('', { saving: true, dirty: true }), (event, screen) => {
+    if (event.event === 'open_row') {
+      screen.next = () => loading(event.row);
+      return [];
+    }
+    if (event.event !== 'answered') return client(event, screen);
+    screen.panel = item('', { dirty: true });
+    return [{ effect: 'ask', question: 'discard' }];
+  });
+  part.openHistory('b');
+  send({ event: 'answered' });
+  button('Discard changes').press();
+  await settle();
+  assert.equal(all('h2')[0].textContent, 'History');
+});
+
+test('a history that Rust would not open is forgotten', () => {
+  let listed = false;
+  const { part, send, all } = setup(null, (event, screen) => (listed ? client(event, screen) : []));
+  part.openHistory('a');
+  listed = true;
+  send({ event: 'open_row', row: 'a' });
+  assert.equal(all('h2')[0].textContent, 'Purchase order');
+});
+
+test('the panel works where the browser blocks storage', (t) => {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('blocked'); } });
+  t.after(() => (before ? Object.defineProperty(globalThis, 'localStorage', before) : delete globalThis.localStorage));
+  const { button, root } = setup(item(), client, { storage: undefined });
+  button('Widen the panel').press();
+  assert.equal(root.classList.contains('wide'), true);
 });
 
 test('the recycle bin opens in the panel, and Escape or Close leads back to its button', () => {

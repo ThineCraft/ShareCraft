@@ -34,8 +34,9 @@ export function groupName(groups, id) {
  * `error` and the button `more`.
  *
  * `request(method, path, body)` is `api` of common.js. `nameOf(id)` is the name of a column or a group,
- * or `null`. `mayRestore()` resolves to whether a version may take the place of what is in the form.
- * `restored(data)` and `conflict(data)` take the server's answer; `say(text)` comes after the first is
+ * or `null`. `mayRestore()` resolves to what the person agreed to lose for it, in a form of the page's
+ * own, or to something false when nothing may be restored. `restored(data, agreement)` and
+ * `conflict(data, agreement)` take the server's answer and that; `say(text)` comes after the first is
  * done. Returns `{ open(), reload() }`.
  */
 export function createHistory({
@@ -79,16 +80,17 @@ export function createHistory({
   }
 
   async function restoreVersion(from, button) {
-    if (mayRestore && !(await mayRestore())) return;
+    const agreement = mayRestore ? await mayRestore() : true;
+    if (!agreement) return;
     const { id, version } = current();
     button.disabled = true;
     const result = await request('POST', `/lists/${seg(listId())}/items/${seg(id)}/restore`, { from, version });
     button.disabled = false;
     if (result.ok) {
-      await restored(result.data);
+      await restored(result.data, agreement);
       say(result.data.unchanged ? 'Already the same as this version' : 'That version was restored as a new version.');
     } else if (result.status === 409 && result.error === 'item_changed') {
-      conflict(result.data);
+      conflict(result.data, agreement);
     } else {
       showMessage(error, listErrorMessage(result));
     }

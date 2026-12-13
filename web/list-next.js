@@ -13,7 +13,7 @@ import { create as createPager } from './flex-pager.js';
 import { create as createTable } from './flex-table.js';
 import { create as createViewBar, shouldWarn } from './flex-views.js';
 import { createPort } from './table-port.js';
-import { loadTable } from './table-wasm.js';
+import { loadTable, tabStorage } from './table-wasm.js';
 import { showToast } from './toast.js';
 import { collectColumns } from './view-model.js';
 
@@ -61,7 +61,7 @@ async function boot() {
       },
       refetch: packageRefetch({ fetch: globalThis.fetch.bind(globalThis) }),
       reload: () => location.reload(),
-      storage: sessionStorage,
+      storage: tabStorage,
     });
   } catch (error) {
     return fail(error.message, { reload: true });

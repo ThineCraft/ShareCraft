@@ -99,7 +99,26 @@ test('nothing is restored when the person keeps their changes', async () => {
   assert.equal(requests.length, 0);
 });
 
-const gone = (item, stage, more = {}) => ({ item, stage, title: `Item ${item}`, deleted_at: '2026-12-01T10:00:00Z', deleted_by: { name: 'Ann' }, ...more });
+test('what the person agreed to comes back with the answer', async () => {
+  const agreement = { asked: true };
+  const taken = [];
+  const { history, answer, button } = historyPage({
+    mayRestore: async () => agreement,
+    restored: async (_, agreed) => taken.push(agreed),
+    conflict: (_, agreed) => taken.push(agreed),
+  });
+  history.open();
+  await answer(ok({ versions: [version('v1')], more: false }));
+  for (const result of [ok({}), refused(409, 'item_changed')]) {
+    button('Restore').press();
+    await settle();
+    await answer(result);
+  }
+  assert.equal(taken.length, 2);
+  assert.ok(taken.every((each) => each === agreement));
+});
+
+const gone =(item, stage, more = {}) => ({ item, stage, title: `Item ${item}`, deleted_at: '2026-12-01T10:00:00Z', deleted_by: { name: 'Ann' }, ...more });
 
 function binPage(can = {}) {
   const at = page('list', 'error', 'empty', 'more');

@@ -16,6 +16,16 @@ const MESSAGES = {
 };
 
 /**
+ * This tab's session storage, for `loadTable`. Where the browser blocks storage, reading the property
+ * `sessionStorage` itself throws, so it is read in each method, whose callers expect that.
+ */
+export const tabStorage = {
+  getItem: (key) => globalThis.sessionStorage.getItem(key),
+  setItem: (key, value) => globalThis.sessionStorage.setItem(key, value),
+  removeItem: (key) => globalThis.sessionStorage.removeItem(key),
+};
+
+/**
  * Resolves to the package once its version matches this script's.
  *
  * `importPackage` imports and initialises the package. `refetch` fetches the script and the

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PROTOCOL, loadTable } from './table-wasm.js';
+import { PROTOCOL, loadTable, tabStorage } from './table-wasm.js';
 
 const MARKER = 'sharecraft:table-reload';
 
@@ -22,6 +22,18 @@ function fakeStorage({ broken = [], drops = false } = {}) {
     values,
   };
 }
+
+test('a browser that blocks storage loads the package', async (t) => {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  // Where storage is blocked, reading the property itself throws.
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() { throw new Error('blocked'); } });
+  t.after(() => (before ? Object.defineProperty(globalThis, 'sessionStorage', before) : delete globalThis.sessionStorage));
+  const { options } = harness({ imports: [PROTOCOL], storage: tabStorage });
+  assert.equal((await loadTable(options)).name, 'package');
+  const stale = harness({ imports: [PROTOCOL + 1], storage: tabStorage });
+  await assert.rejects(loadTable(stale.options), { kind: 'mismatch' });
+  assert.equal(stale.calls.reload, 0);
+});
 
 // A page whose package imports go through `imports`, in order: a version number, or 'throw'
 // for an import that fails.

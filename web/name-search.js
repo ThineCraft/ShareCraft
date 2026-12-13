@@ -16,6 +16,8 @@ import { icon } from './table-icons.js';
  */
 export function nameSearch({ name, find, shown, multiple, change, input: attributes }) {
   let chosen = [];
+  // The matches in the list, by id.
+  let offered = new Map();
 
   const input = h('input', {
     type: 'text', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', autocomplete: 'off',
@@ -34,7 +36,14 @@ export function nameSearch({ name, find, shown, multiple, change, input: attribu
     find,
     draw(matches) {
       const left = (matches ?? []).filter((match) => !chosen.some((each) => each.id === match.id));
-      listbox.replaceChildren(...left.map(makeOption));
+      offered = new Map();
+      // The focus goes to the box before its match is taken away: lost to the page, it would close the list.
+      const focused = document.activeElement?.closest?.('li[data-key]');
+      if (listbox.contains(focused) && !left.some((match) => match.id === focused.dataset.key)) input.focus();
+      keyed(listbox, left.map((match) => ({ key: match.id, match })), makeOption, (li, { match }) => {
+        offered.set(match.id, match);
+        li.firstElementChild.textContent = match[shown];
+      });
       listbox.hidden = left.length === 0;
       if (!matches) tell('The search failed. Press Enter to try again.');
       else tell(left.length === 0 ? 'No matches.' : '');
@@ -63,9 +72,10 @@ export function nameSearch({ name, find, shown, multiple, change, input: attribu
     input.setAttribute('aria-expanded', 'false');
   }
 
-  function makeOption(match) {
-    const option = h('button', { type: 'button', role: 'option', 'aria-selected': 'false', tabindex: '-1' }, match[shown]);
+  function makeOption({ key }) {
+    const option = h('button', { type: 'button', role: 'option', 'aria-selected': 'false', tabindex: '-1' });
     option.addEventListener('click', () => {
+      const match = offered.get(key);
       chosen = multiple ? [...chosen, match] : [match];
       input.value = '';
       input.focus();

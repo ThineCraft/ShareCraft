@@ -217,7 +217,66 @@ test('people can be several, and an empty answer and a failed search say differe
   assert.deepEqual(events().at(-1).value, [{ id: 'p1', name: 'Ann' }, { id: 'p2', name: 'Bob' }]);
 });
 
-test('long text opens large, and what is typed there is in the field at once', () => {
+// A lookup with two matches, the second with the focus, and a new search on its way.
+async function searching() {
+  const page = setup(panelOf(formOf([field('supplier', 'lookup', null)])));
+  const box = page.control('Supplier');
+  const options = () => page.fieldNamed('Supplier').querySelectorAll('[role=option]');
+  box.focus();
+  box.fire('click');
+  await page.answer(200, { items: [{ id: 's1', shown: 'Acme' }, { id: 's2', shown: 'Borden' }] });
+  page.key(box, 'Enter');
+  page.key(box, 'ArrowDown');
+  page.key(document.activeElement, 'ArrowDown');
+  assert.equal(document.activeElement, options()[1]);
+  return { ...page, box, options };
+}
+
+test('a match keeps the focus when new matches arrive that hold it', async () => {
+  const { answer, options, events } = await searching();
+  const focused = options()[1];
+  await answer(200, { items: [{ id: 's2', shown: 'Borden BV' }, { id: 's3', shown: 'Cole' }] });
+  assert.equal(document.activeElement, focused);
+  assert.deepEqual(options().map((each) => each.textContent), ['Borden BV', 'Cole']);
+  focused.press();
+  assert.deepEqual(events()[0].value, { id: 's2', shown: 'Borden BV', list: 'suppliers' });
+});
+
+for (const [what, status, body] of [
+  ['other matches', 200, { items: [{ id: 's3', shown: 'Cole' }] }],
+  ['no matches', 200, { items: [] }],
+  ['a failed search', 0, null],
+]) {
+  test(`the focus goes to the box when ${what} take its match away, and Escape closes the list only`, async () => {
+    const { answer, box, key, events, fieldNamed } = await searching();
+    // The focus must not pass through the page: leaving the control closes the list.
+    let lost = false;
+    const focused = document.activeElement;
+    focused.addEventListener('blur', () => { lost = !focused.isConnected; });
+    await answer(status, body);
+    assert.equal(lost, false);
+    assert.equal(document.activeElement, box);
+    key(box, 'Escape');
+    assert.equal(fieldNamed('Supplier').querySelector('.list-search-options').hidden, true);
+    assert.deepEqual(events(), []);
+  });
+}
+
+test('a half-typed date that is refused stays in the box, also when a new value came meanwhile', () => {
+  const { control, events, show } = setup(panelOf(formOf([field('due', 'date', '2026-12-03')])));
+  const input = control('Due');
+  input.focus();
+  input.validity = { badInput: true };
+  input.fire('input');
+  show(panelOf(formOf([field('due', 'date', '2026-12-24')]), { revision: 2 }));
+  let written = 0;
+  Object.defineProperty(input, 'value', { get: () => '', set: () => { written += 1; } });
+  input.blur();
+  assert.equal(events()[0].text, 'unfinished');
+  assert.equal(written, 0);
+});
+
+test('long text opens large,and what is typed there is in the field at once', () => {
   const { button, control, events, body } = setup(panelOf(formOf([field('notes', 'memo', 'One')])));
   button('Open Notes large').press();
   const large = body.querySelector('dialog').querySelector('textarea');

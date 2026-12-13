@@ -86,9 +86,9 @@ function edit(event, screen) {
 /**
  * The panel of a list page. `panel` is what is open at the start. `client(event, screen)` does what Rust
  * does beyond editing the form: it may change `screen.panel` and returns the effects. What is searched
- * or sent waits in `requests`.
+ * or sent waits in `requests`. `options` take the place of what the panel is created with.
  */
-export function setup(panel = null, client = () => []) {
+export function setup(panel = null, client = () => [], options = {}) {
   const { body } = standInPage();
   const rowButton = h('button', { type: 'button' }, '1');
   const newButton = h('button', { type: 'button' }, 'New item');
@@ -132,6 +132,7 @@ export function setup(panel = null, client = () => []) {
     },
     storage: { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: (key) => stored.delete(key) },
     narrow,
+    ...options,
   });
   const port = createPort({
     client: {

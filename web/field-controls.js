@@ -100,11 +100,13 @@ function typedControl({ typed }, input, {
     drawn();
   }
 
+  // Returns whether there was something to hand over.
   function commit() {
     const text = read();
-    if (text === given) return;
+    if (text === given) return false;
     given = text;
     typed(text);
+    return true;
   }
 
   input.addEventListener('input', () => {
@@ -118,8 +120,8 @@ function typedControl({ typed }, input, {
     // In another window the page keeps its active element: the person is still typing.
     if (!input.isConnected || document.activeElement === input) return;
     typing = false;
-    commit();
-    if (waiting) put(waiting.value);
+    // What was handed over just now is newer than the value that waited.
+    if (!commit() && waiting) put(waiting.value);
     waiting = null;
   });
 

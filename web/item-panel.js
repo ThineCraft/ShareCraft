@@ -38,8 +38,11 @@ const confirmDiscard = () => confirmDialog('Your changes have not been saved. Di
  */
 export function create({
   root, send, format, source, timeZone, typeName, can, history, bin, hooks,
-  storage = globalThis.localStorage, narrow = globalThis.matchMedia(NARROW),
+  storage = null, narrow = globalThis.matchMedia(NARROW),
 }) {
+  // Where the browser blocks storage, reading the property itself throws. This is called within a try.
+  const stored = () => storage ?? globalThis.localStorage;
+
   // The parts.
 
   const button = (text, kind, run) => {
@@ -106,7 +109,18 @@ export function create({
     ...all.map((parts) => parts.at(-1)),
   );
 
-  const form = createForm({ root: formRoot, send, format, source, timeZone });
+  // How often the person changed something in a form.
+  let edits = 0;
+  const form = createForm({
+    root: formRoot,
+    send(event) {
+      edits += 1;
+      send(event);
+    },
+    format,
+    source,
+    timeZone,
+  });
 
   // The state.
 
@@ -117,17 +131,28 @@ export function create({
   // What the person asked for that has to wait for Rust: `{ view: 'form' }` for a new item,
   // `{ view: 'history', row }`, or `{ view: 'bin' }`.
   let wanted = null;
+  // The same, for the moment after a save in which Rust may still ask about it.
+  let waited = null;
   // The button or cell the person came from.
   let opener = null;
   // The version of the item whose history is shown.
   let versionShown = null;
-  // Whether the person has already agreed to lose the changes in the form.
+  // Whether the person has already agreed to lose the changes in the form, when Rust asks now.
   let agreed = false;
 
   // Anything else the person does takes back what they asked for before.
   function act(event) {
     wanted = null;
     send(event);
+  }
+
+  // Sends what the person asked for. Rust may have to ask about changes first, or wait for a save. If
+  // neither is so and it did not happen, it never will.
+  function want(what, event) {
+    wanted = what;
+    send(event);
+    const underway = panel && (panel.dirty || panel.saving || panel.row === what.row);
+    if (wanted === what && !underway) wanted = null;
   }
 
   const atForm = () => !panel?.read_only && Boolean(panel?.form);
@@ -237,15 +262,15 @@ export function create({
     widen.title = label;
     widen.replaceChildren(icon(wide ? 'narrow' : 'widen'));
     try {
-      if (wide) storage.setItem(WIDE_KEY, '1');
-      else storage.removeItem(WIDE_KEY);
+      if (wide) stored().setItem(WIDE_KEY, '1');
+      else stored().removeItem(WIDE_KEY);
     } catch {
       // Only a convenience.
     }
   }
   function wasWide() {
     try {
-      return storage.getItem(WIDE_KEY) !== null;
+      return stored().getItem(WIDE_KEY) !== null;
     } catch {
       return false;
     }
@@ -261,14 +286,17 @@ export function create({
   const itemHistory = history({
     ...versions,
     current: () => ({ id: panel?.row ?? null, version: panel?.form?.version ?? null }),
+    // While the answer is on its way the person can go on, so it is kept what the agreement was about.
     async mayRestore() {
-      return !panel?.dirty || confirmDiscard();
+      const asked = panel.dirty;
+      const agreement = { row: panel.row, asked, edits };
+      return (!asked || (await confirmDiscard())) && agreement;
     },
-    restored: () => readAgain(),
-    conflict(data) {
+    restored: (_, agreement) => readAgain(agreement),
+    conflict(data, agreement) {
       const by = data?.item?.modified?.by?.name ?? 'Someone';
-      readAgain();
-      hooks.say(`${by} saved this item meanwhile. No version was restored.`);
+      readAgain(agreement);
+      hooks.say(`${by} saved the item meanwhile. No version was restored.`);
     },
     say: hooks.say,
   });
@@ -289,16 +317,21 @@ export function create({
   }
 
   function backToItem() {
+    wanted = null;
     show('form');
     toHistory.focus();
   }
 
-  // The item on the server is another one now. That the changes here are lost was agreed to before.
-  function readAgain() {
-    if (view === 'history') show('form');
-    agreed = true;
-    act({ event: 'reload_panel' });
-    agreed = false;
+  // The item `row` is another one on the server now. If it is still open here it is read again. Rust asks
+  // before it drops changes, unless the person was asked for this restore and has changed nothing since.
+  function readAgain({ row, asked, edits: before }) {
+    if (panel?.row === row) {
+      if (view === 'history') show('form');
+      form.commit();
+      agreed = asked && edits === before;
+      act({ event: 'reload_panel' });
+      agreed = false;
+    }
     send({ event: 'refresh' });
   }
 
@@ -381,10 +414,20 @@ export function create({
     if (another) {
       form.clear();
       comeFrom(activeElement);
-      if (wanted?.view === 'form') wanted = null;
       // The history that was asked for shows its name while the item is on its way.
-      show(wanted?.view === 'history' && wanted.row === next.row ? 'history' : 'form');
+      const asHistory = wanted?.view === 'history' && wanted.row === next.row;
+      if (!asHistory) wanted = null;
+      show(asHistory ? 'history' : 'form');
     } else {
+      // A save is over and the item still open, so Rust has dropped what waited for the save. Or it asks,
+      // right after this drawing, about what was typed since.
+      if (before.saving && !next.saving && wanted?.row !== next.row) {
+        waited = wanted;
+        wanted = null;
+        queueMicrotask(() => {
+          waited = null;
+        });
+      }
       drawFrame();
     }
     form.draw(next);
@@ -400,7 +443,10 @@ export function create({
   // The history is read once its item is here, and again when that has been saved.
   function followHistory() {
     if (!panel.form) {
-      if (panel.message !== null) show('form');
+      if (panel.message !== null) {
+        wanted = null;
+        show('form');
+      }
       return;
     }
     if (wanted?.view === 'history') showHistory();
@@ -413,16 +459,19 @@ export function create({
   return {
     draw,
     newItem() {
-      wanted = { view: 'form' };
-      send({ event: 'new_row' });
+      want({ view: 'form' }, { event: 'new_row' });
     },
     openHistory(row) {
-      if (panel?.form && panel.row === row) {
+      if (panel?.row !== row) {
+        want({ view: 'history', row }, { event: 'open_row', row });
+      } else if (panel.form) {
         showHistory();
-        return;
+      } else {
+        // Its item is on its way, or could not be read. The history follows once it is here.
+        if (panel.message !== null) act({ event: 'reload_panel' });
+        wanted = { view: 'history', row };
+        show('history');
       }
-      wanted = { view: 'history', row };
-      send({ event: 'open_row', row });
     },
     openBin() {
       if (!panel) {
@@ -430,8 +479,7 @@ export function create({
         return;
       }
       form.commit();
-      wanted = { view: 'bin' };
-      send({ event: 'close_panel' });
+      want({ view: 'bin' }, { event: 'close_panel' });
     },
     focus(target) {
       if (!view) return;
@@ -444,6 +492,7 @@ export function create({
     },
     async askDiscard() {
       if (agreed) return true;
+      wanted ??= waited;
       const yes = await confirmDiscard();
       if (!yes) wanted = null;
       return yes;
