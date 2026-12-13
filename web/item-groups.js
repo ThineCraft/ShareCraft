@@ -1,6 +1,18 @@
-// An item's repeating groups, to read and not to change, as both list pages show them under a row.
+// An item's groups: what their entries and Add buttons are called, and the repeating groups to read and
+// not to change, as both list pages show them under a row.
 
 import { h } from './common.js';
+
+/** Names one group entry without changing the group's chosen display name. */
+export const entryLabel = (name, index) => `${name} ${index + 1}`;
+
+/** Names an Add button, including the parent entry when the group is nested. */
+export function addButtonName(groupName, parentGroupName = null, parentIndex = null) {
+  const where = parentGroupName === null || parentIndex === null
+    ? ''
+    : ` to ${entryLabel(parentGroupName, parentIndex)}`;
+  return `Add ${groupName}${where}`;
+}
 
 /**
  * The entries of `group`, a group of the resolved type, as a table with the groups inside it.

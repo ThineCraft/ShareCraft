@@ -3,7 +3,6 @@
 import {
   api,
   confirmDialog,
-  formatDate,
   h,
   messageFor,
   queryId,
@@ -19,9 +18,9 @@ import { readOnlyGroup } from './item-groups.js';
 import { addButtonName, addEntry, entryLabel, formModel, moveEntry, removeEntry, toInput } from './list-form.js';
 import { editable, finishEdit, primarySortAria, startEdit } from './grid-model.js';
 import { drop, dropRefusal, kanbanColumns, lanes, replaceItem } from './kanban-model.js';
+import { createBin, createHistory, groupName } from './list-history.js';
 import {
   conflictReloadOptions,
-  createBinPager,
   createStructureWatcher,
   expandedNeedsFetch,
   hydrateResolved,
@@ -56,8 +55,8 @@ let editorVersion = null;
 let editorDirty = false;
 let fieldReaders = [];
 let controlNumber = 0;
-let historyBefore = null;
-let historyLoadGeneration = 0;
+let itemHistory;
+let bin;
 let returnFocus = null;
 let conflictItem = null;
 let queryState = null;
@@ -65,7 +64,6 @@ const expandedItems = new Map();
 const expandedVersions = new Map();
 const expandedRows = new Set();
 let draggedCardId = null;
-let binPager = null;
 let structureWatcher = null;
 
 await boot();
@@ -125,8 +123,30 @@ function wirePage() {
   $('delete-item').addEventListener('click', deleteItem);
   $('item-history').addEventListener('click', openHistory);
   $('close-history').addEventListener('click', () => showPanel('item-panel'));
-  $('more-history').addEventListener('click', () => loadHistory(false));
-  $('more-bin').addEventListener('click', () => loadBin(false));
+  const shared = { request: api, listId: () => listId, say: (text) => showMessage($('status'), text) };
+  itemHistory = createHistory({
+    ...shared,
+    canEdit: () => listInfo.can.edit,
+    nameOf: (id) => columns.get(id)?.name ?? groupName(resolved.root.groups, id),
+    current: () => ({ id: editorItemId, version: editorVersion }),
+    restored: takeRestored,
+    conflict(data) {
+      showPanel('item-panel');
+      showConflict(data);
+    },
+    list: $('history-list'),
+    error: $('history-error'),
+    more: $('more-history'),
+  });
+  bin = createBin({
+    ...shared,
+    can: () => listInfo.can,
+    changed: () => loadItems(),
+    list: $('bin-list'),
+    error: $('bin-error'),
+    empty: $('bin-empty'),
+    more: $('more-bin'),
+  });
   $('close-bin').addEventListener('click', closeBin);
   $('reload-item').addEventListener('click', reloadItem);
   addEventListener('keydown', (event) => {
@@ -1120,10 +1140,7 @@ async function saveItem(event) {
   refreshExpanded(result.data);
   drawItemForm();
   await structureWatcher?.refresh();
-  if (!$('history-panel').hidden) {
-    historyBefore = null;
-    await loadHistory(true);
-  }
+  if (!$('history-panel').hidden) await itemHistory.reload();
   await loadItems({ focus: editorItemId });
   showMessage($('status'), 'The item was saved.');
 }
@@ -1211,82 +1228,19 @@ async function confirmDiscardChanges() {
 
 async function openHistory() {
   if (!editorItemId) return;
-  historyBefore = null;
-  $('history-list').replaceChildren();
   showPanel('history-panel');
-  await loadHistory(true);
+  await itemHistory.open();
 }
 
-async function loadHistory(replace) {
-  const generation = ++historyLoadGeneration;
-  showMessage($('history-error'), '');
-  const before = historyBefore ? `&before=${seg(historyBefore)}` : '';
-  const result = await api('GET', `/lists/${seg(listId)}/items/${seg(editorItemId)}/history?limit=50${before}`);
-  if (generation !== historyLoadGeneration) return;
-  if (!result.ok) return showMessage($('history-error'), viewErrorMessage(result, resolved));
-  const versions = result.data.versions ?? [];
-  const rows = versions.map(historyRow);
-  if (replace) $('history-list').replaceChildren(...rows);
-  else $('history-list').append(...rows);
-  historyBefore = versions.at(-1)?.version ?? null;
-  $('more-history').hidden = !result.data.more;
-}
-
-function historyRow(version) {
-  const names = (version.changed ?? []).map(nameOfStructure).join(', ') || 'Item';
-  const restore = h('button', {
-    type: 'button',
-    class: 'plain small',
-    hidden: !listInfo.can.edit || version.version === editorVersion,
-  }, 'Restore');
-  restore.addEventListener('click', () => restoreVersion(version.version, restore));
-  return h('li', {},
-    h('span', { class: 'grow' },
-      h('strong', {}, formatDate(version.at)),
-      h('br'),
-      h('small', {}, `${version.by?.name ?? 'Someone'} · ${names}`),
-    ),
-    restore,
-  );
-}
-
-function nameOfStructure(id) {
-  return columns.get(id)?.name ?? findGroupName(resolved.root.groups, id) ?? 'Structure';
-}
-
-function findGroupName(groups, id) {
-  for (const group of groups) {
-    if (group.id === id) return group.name;
-    const nested = findGroupName(group.groups, id);
-    if (nested) return nested;
-  }
-  return null;
-}
-
-async function restoreVersion(from, button) {
-  button.disabled = true;
-  const result = await api('POST', `/lists/${seg(listId)}/items/${seg(editorItemId)}/restore`, { from, version: editorVersion });
-  button.disabled = false;
-  if (!result.ok) {
-    if (result.status === 409 && result.error === 'item_changed') {
-      showPanel('item-panel');
-      return showConflict(result.data);
-    }
-    return showMessage($('history-error'), viewErrorMessage(result, resolved));
-  }
-  editorVersion = result.data.version;
-  editorModel = formModel(resolved, { ...result.data.item, version: editorVersion });
+// A version was put back: the form takes it on.
+async function takeRestored(data) {
+  editorVersion = data.version;
+  editorModel = formModel(resolved, { ...data.item, version: editorVersion });
   editorDirty = false;
-  refreshExpanded(result.data);
+  refreshExpanded(data);
   drawItemForm();
   showPanel('item-panel');
   await loadItems({ focus: editorItemId });
-  showMessage(
-    $('status'),
-    result.data.unchanged
-      ? 'Already the same as this version'
-      : 'That version was restored as a new version.',
-  );
 }
 
 async function openBin(trigger) {
@@ -1294,77 +1248,7 @@ async function openBin(trigger) {
   returnFocus = trigger;
   editorDirty = false;
   showPanel('bin-panel');
-  await loadBin();
-}
-
-async function loadBin(reset = true) {
-  showMessage($('bin-error'), '');
-  const first = reset || !binPager;
-  if (first) {
-    binPager = createBinPager(listInfo.can.manage ? [1, 2] : [1], (stage, before) => {
-      const cursor = before ? `&before=${seg(before)}` : '';
-      return api('GET', `/lists/${seg(listId)}/bin?stage=${stage}${cursor}`);
-    });
-  }
-  $('more-bin').disabled = true;
-  const result = await (first ? binPager.reset() : binPager.more());
-  $('more-bin').disabled = false;
-  if (!result.ok) return showMessage($('bin-error'), viewErrorMessage(result, resolved));
-  $('bin-list').replaceChildren(...result.entries.map(binRow));
-  $('bin-empty').hidden = result.entries.length !== 0;
-  $('more-bin').hidden = !result.more;
-}
-
-function binRow(entry) {
-  const restore = h('button', { type: 'button', class: 'plain small', hidden: !listInfo.can.delete }, 'Restore');
-  restore.addEventListener('click', () => restoreFromBin(entry.item, restore));
-  const secondStage = h('button', {
-    type: 'button',
-    class: 'plain small',
-    hidden: !listInfo.can.delete || entry.stage !== 1,
-  }, 'Move to second stage');
-  secondStage.addEventListener('click', () => moveToSecondStage(entry, secondStage));
-  const purge = h('button', { type: 'button', class: 'danger small', hidden: !listInfo.can.manage || entry.stage !== 2 }, 'Purge');
-  purge.addEventListener('click', () => purgeFromBin(entry, purge));
-  const by = typeof entry.deleted_by === 'string' ? entry.deleted_by : entry.deleted_by?.name;
-  return h('li', {},
-    h('span', { class: 'grow' },
-      h('strong', {}, entry.damaged ? '(damaged)' : (entry.title || 'Untitled item')),
-      h('br'),
-      h('small', {}, `Stage ${entry.stage} · deleted ${formatDate(entry.deleted_at)}${by ? ` by ${by}` : ''}`),
-    ),
-    restore,
-    secondStage,
-    purge,
-  );
-}
-
-async function restoreFromBin(itemId, button) {
-  button.disabled = true;
-  const result = await api('POST', `/lists/${seg(listId)}/bin/${seg(itemId)}/restore`);
-  button.disabled = false;
-  if (!result.ok) return showMessage($('bin-error'), viewErrorMessage(result, resolved));
-  await Promise.all([loadBin(), loadItems()]);
-  showMessage($('status'), 'The item was restored.');
-}
-
-async function moveToSecondStage(entry, button) {
-  button.disabled = true;
-  const result = await api('POST', `/lists/${seg(listId)}/bin/${seg(entry.item)}/second-stage`);
-  button.disabled = false;
-  if (!result.ok) return showMessage($('bin-error'), viewErrorMessage(result, resolved));
-  await loadBin();
-  showMessage($('status'), 'The item was moved to the second recycle-bin stage.');
-}
-
-async function purgeFromBin(entry, button) {
-  if (!(await confirmDialog(`Purge ${entry.title || 'this item'}? Its row will be removed, while Git keeps its history.`, 'Purge item'))) return button.focus();
-  button.disabled = true;
-  const result = await api('POST', `/lists/${seg(listId)}/bin/${seg(entry.item)}/purge`);
-  button.disabled = false;
-  if (!result.ok) return showMessage($('bin-error'), viewErrorMessage(result, resolved));
-  await loadBin();
-  showMessage($('status'), 'The item was purged.');
+  await bin.open();
 }
 
 function closeBin() {

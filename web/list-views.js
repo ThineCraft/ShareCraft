@@ -2,11 +2,11 @@ import {
   api,
   confirmDialog,
   h,
-  messageFor,
   seg,
   showMessage,
 } from './common.js';
 import { dialogShell, openDialog } from './flex-dialog.js';
+import { listErrorMessage } from './list-history.js';
 import { setupMenu } from './menu.js';
 import { createPickerSearch } from './picker-search.js';
 import {
@@ -92,18 +92,12 @@ export function viewErrorMessage(result, resolved, { saving = false, savedView =
         ? 'That view name or one of its settings cannot be used. Choose a different name and check the filters.'
         : 'This view’s filters or sort cannot be used. Change them and try again.';
     }
-    case 'invalid_value':
-      return typeof data.reason === 'string' && data.reason ? data.reason : 'Check this value and try again.';
-    case 'type_broken':
-      return 'This list’s content type cannot be read, so the list cannot be used until an administrator repairs the type.';
-    case 'structure_pending':
-      return 'This list’s structure is being updated. Try again in a moment.';
     case 'not_found':
       return saving || savedView
         ? 'This view no longer exists. Choose another view.'
-        : messageFor(result.error);
+        : listErrorMessage(result);
     default:
-      return messageFor(result?.error);
+      return listErrorMessage(result);
   }
 }
 

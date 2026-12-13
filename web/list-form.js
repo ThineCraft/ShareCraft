@@ -1,3 +1,5 @@
+export { addButtonName, entryLabel } from './item-groups.js';
+
 const clone = (value) => {
   if (Array.isArray(value)) return value.map(clone);
   if (value !== null && typeof value === 'object') {
@@ -5,17 +7,6 @@ const clone = (value) => {
   }
   return value;
 };
-
-/** Names one group entry without changing the group's chosen display name. */
-export const entryLabel = (name, index) => `${name} ${index + 1}`;
-
-/** Names an Add button, including the parent entry when the group is nested. */
-export function addButtonName(groupName, parentGroupName = null, parentIndex = null) {
-  const where = parentGroupName === null || parentIndex === null
-    ? ''
-    : ` to ${entryLabel(parentGroupName, parentIndex)}`;
-  return `Add ${groupName}${where}`;
-}
 
 const initialValue = ({ column, uses }, values) => {
   if (Object.hasOwn(values, column.id)) return clone(values[column.id]);
