@@ -1,4 +1,4 @@
-// The fields of the list pages' dialogs: a control with its label, and a line for the reason it was
+// The fields of the list page's dialogs: a control with its label, and a line for the reason it was
 // refused.
 
 import { h } from './common.js';

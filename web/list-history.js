@@ -1,6 +1,6 @@
-// An item's history and a list's recycle bin. Both list pages use them; each page makes the elements
-// they are drawn in and shows them. What can differ between requests (the list, the permissions, the
-// item) is given as a function, so that a page can create these before it has loaded its list.
+// An item's history, a list's recycle bin, and the notice about a list's structure. Whoever uses the
+// history and the bin makes the elements they are drawn in and shows them. What can differ between
+// requests (the list, the permissions, the item) is given as a function.
 
 import { confirmDialog, formatDate, h, messageFor, seg, showMessage } from './common.js';
 

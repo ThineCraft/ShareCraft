@@ -103,6 +103,28 @@ fn text_reasons() {
 }
 
 #[test]
+fn an_emoji_is_one_character() {
+    assert_eq!(
+        check_plain(&text(1, false), &json!("\u{1fa91}")),
+        Ok(json!("\u{1fa91}"))
+    );
+}
+
+/// 2^53 + 1 can't be told from 2^53 in a browser's numbers.
+#[test]
+fn numbers_past_a_browsers_precision_stay_exact() {
+    let kind = bounded("9007199254740993", "9007199254740995");
+    assert_eq!(
+        parse_typed(&kind, "9007199254740993"),
+        Ok(json!("9007199254740993"))
+    );
+    assert_eq!(
+        parse_typed(&kind, "9007199254740992"),
+        refused("Enter 9007199254740993 or more.")
+    );
+}
+
+#[test]
 fn number_reasons() {
     assert_eq!(
         check_plain(&number(Some(2)), &json!("-12.50")),

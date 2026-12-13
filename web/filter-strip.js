@@ -52,7 +52,7 @@ export function create({ root, send, columns, source, wasm, locale, today, hooks
 
     keyed(chips, view.filters.map(({ column, condition }) => ({ key: column, condition })), makeChip, (chip, { key, condition }) => {
       const column = columns.get(key);
-      const text = `${column.name}: ${conditionText(condition, column, locale, labels)}`;
+      const text = `${column.name}: ${conditionText(condition, column, locale, labels.of(column))}`;
       const button = chip.firstElementChild;
       if (button.textContent !== text) button.textContent = text;
       // A long text is cut off.
@@ -69,10 +69,12 @@ export function create({ root, send, columns, source, wasm, locale, today, hooks
 
   // The names a chip needs that are not known. With three or more ticked it shows one name. Any of
   // them may be gone, so all are looked for until one is known.
-  function findNames({ column, condition }) {
+  function findNames({ column: id, condition }) {
     if (condition.op !== 'any_of_ids') return;
     const { ids } = condition;
-    if (ids.length <= 2 || !ids.some((id) => labels.get(id))) labels.find(columns.get(column), ids);
+    const column = columns.get(id);
+    const names = labels.of(column);
+    if (ids.length <= 2 || !ids.some((each) => names.get(each))) labels.find(column, ids);
   }
 
   async function open(id, opener) {

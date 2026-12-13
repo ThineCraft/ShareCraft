@@ -303,6 +303,27 @@ fn resolved_with_multiple_lanes() -> ResolvedType {
 }
 
 #[test]
+fn a_sort_on_a_field_with_several_values_is_dropped() {
+    let people = ColumnKind::Person {
+        multiple: true,
+        groups: false,
+    };
+    let mut resolved = resolved_with_multiple_lanes();
+    resolved.root.fields.push(field(4, people, false, false));
+    let key = |number| SortKey {
+        column: id(number),
+        descending: false,
+    };
+    let mut stored = view();
+    stored.sort = vec![key(2), key(3), key(4)];
+
+    let (fitted, dropped) = fit_view(&stored, &resolved);
+
+    assert_eq!(fitted.sort, vec![key(2)]);
+    assert_eq!(dropped, 2);
+}
+
+#[test]
 fn chips_colour_must_not_be_a_multiple_choice_field() {
     let resolved = resolved(
         vec![

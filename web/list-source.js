@@ -1,5 +1,5 @@
 // The list page's addresses. Rust names each request ("run this query", "save this item"); this
-// module turns it into a method and an address, and is the only code of the new page that knows
+// module turns it into a method and an address, and is where the page's parts find
 // the list routes. Every request gets exactly one answer, `{ status, body }`: a request that never
 // reached the server is answered with status 0 and no body, so the page never waits for it for ever.
 

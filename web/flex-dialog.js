@@ -1,4 +1,4 @@
-// The frame of the list pages' dialogs: a box in the middle of the page, or on a phone a sheet at the
+// The frame of the list page's dialogs: a box in the middle of the page, or on a phone a sheet at the
 // bottom that can be pulled down to close.
 
 import { h } from './common.js';

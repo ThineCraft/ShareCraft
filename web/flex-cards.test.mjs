@@ -92,7 +92,7 @@ const ITEMS = () => [
   { id: 'd', title: '', status: null },
 ];
 
-// The cards, chips and table of one page, as list-next.js puts them together.
+// The cards, chips and table of one page, as list.js puts them together.
 function setup(items = ITEMS(), options = {}) {
   const { body } = standInPage();
   const [root, tableRoot, elsewhere] = [h('div'), h('div'), h('button', {}, 'Elsewhere')];

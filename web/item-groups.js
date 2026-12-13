@@ -1,5 +1,5 @@
 // An item's groups: what their entries and Add buttons are called, and the repeating groups to read and
-// not to change, as both list pages show them under a row.
+// not to change, as the list page shows them under a row.
 
 import { h } from './common.js';
 

@@ -2685,26 +2685,13 @@ html[data-motion=off] .toast-time{animation:none;display:none}
 }
 /* a leaning card is its own layer: one with its menu open stays above its neighbours */
 :is(.site-card,.library-card):has(.menu:not([hidden])){z-index:20}
-.list-head,.list-panel-head,.list-form-actions,.entry-actions,.pager{display:flex;align-items:center;gap:var(--space-2) var(--space-3)}
-.list-head{justify-content:space-between;align-items:flex-end;margin-bottom:var(--space-3)}
-.list-head h1,.list-panel-head h2{margin-bottom:var(--space-1)}
+.list-head{display:flex;align-items:flex-end;justify-content:space-between;gap:var(--space-2) var(--space-3);margin-bottom:var(--space-3)}
+.list-head h1{margin-bottom:var(--space-1)}
 .list-actions{justify-content:flex-end}
-.list-mode{display:inline-flex;align-items:center;gap:var(--space-1)}
-.list-mode button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}
-.list-kanban-picker{display:flex;flex-direction:row;align-items:center;gap:var(--space-2);margin:0}
-.list-kanban-picker select{min-width:150px}
 .list-workspace{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-4);align-items:start}
-.list-workspace:has(.list-side-panel:not([hidden])){grid-template-columns:minmax(0,1fr) minmax(340px,430px)}
 .list-table-panel{min-width:0}
 .list-scroll{border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--paper);box-shadow:var(--shadow-1)}
-.list-table{margin:0;min-width:540px}
-.list-table th,.list-table td{max-width:320px}
-.list-pin-column{white-space:nowrap}
-.list-pin-column button+button{margin-left:var(--space-1)}
-.list-table td[data-focus-kind=cell]:focus{outline:2px solid var(--accent-ink);outline-offset:-2px}
-.list-table td[data-editing=true]{min-width:180px;white-space:normal}
-.list-table td[data-editing=true] :is(input,select){width:100%}
-/* The table of list-next.html (flex-table.js). Its layout is fixed: column-widths.js sets each column's
+/* The list page's table (flex-table.js). Its layout is fixed: column-widths.js sets each column's
    width, and the empty last column takes what is left. Only its own cells are styled, not those of the
    tables inside its details rows. */
 table.flex-table{table-layout:fixed;min-width:100%;margin:0;border-collapse:separate;border-spacing:0}
@@ -2819,7 +2806,7 @@ dialog button[aria-disabled=true]{opacity:.7;cursor:progress}
 .filter-chip-open:is(*,:hover){display:block;min-width:0;max-width:40ch;min-height:var(--control-sm);padding:0 0 0 var(--space-3);border:0;border-radius:var(--radius-pill);background:transparent;box-shadow:none;color:var(--text);font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .filter-chip-open:hover{text-decoration:underline}
 .filter-chip .chip-remove{flex:none}
-/* the fields of the list pages' dialogs (dialog-fields.js), and the filter dialogs (flex-filter.js).
+/* the fields of the list page's dialogs (dialog-fields.js), and the filter dialogs (flex-filter.js).
    The lines for a reason, the days and the search's state keep their height while empty, and the
    matches theirs, so that nothing moves. */
 .dialog-field>label{display:block;margin-bottom:var(--space-1);color:var(--muted);font-size:var(--text-sm)}
@@ -3035,44 +3022,13 @@ dialog:has(.memo-large):not(.shell-sheet){max-width:min(800px,calc(100vw - 32px)
  :is(.chip-text,.chip-choice){max-width:none;white-space:normal;overflow-wrap:anywhere}
  :is(.item-card,.item-chip):is(.just-changed,.open-row){background:var(--paper);border-color:var(--line)}
 }
-.list-item-open{display:block;width:100%;min-height:var(--control-sm);padding:0;border:0;background:transparent;color:var(--accent-ink);font-weight:600;text-align:left;overflow-wrap:anywhere}
-.list-item-open:hover{background:transparent;box-shadow:none;text-decoration:underline}
-.list-expanded-row>td{padding:var(--space-3);background:var(--sheet)}
 .list-expanded-content,.list-expanded-group,.list-nested-groups{display:flex;flex-direction:column;gap:var(--space-3)}
 .list-expanded-group{min-width:0;padding:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper)}
 .list-expanded-group h3{margin:0;font-size:var(--text-md)}
 .list-nested-table{min-width:360px;margin:0}
 .list-nested-groups .list-expanded-group{margin:0}
-.list-kanban-panel{min-width:0}
-.list-kanban-board{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(260px,320px);gap:var(--space-3);overflow-x:auto;padding:var(--space-1) var(--space-1) var(--space-3)}
-.list-kanban-lane{min-height:180px;padding:var(--space-3);border:1px solid var(--line);border-top:4px solid var(--lane-colour,var(--accent));border-radius:var(--radius-md);background:var(--sheet)}
-.list-kanban-lane.drag-over{background:var(--soft);box-shadow:0 0 0 2px var(--accent-ink)}
-.list-kanban-lane>h3{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);margin:0 0 var(--space-3);font-size:var(--text-lg)}
-.list-kanban-cards{display:flex;flex-direction:column;gap:var(--space-2)}
-.list-kanban-card{display:flex;flex-direction:column;gap:var(--space-2);padding:var(--space-3);cursor:grab}
-.list-kanban-card:focus{outline:2px solid var(--accent-ink);outline-offset:2px}
-.list-kanban-card[draggable=true]:active{cursor:grabbing}
-.list-kanban-open{padding:0;text-align:left;font-weight:700}
-.list-kanban-card p{margin:0}
-.list-card-move summary{color:var(--accent-ink);cursor:pointer}
-.list-card-move .toolbar{margin-top:var(--space-2)}
-.pager{justify-content:flex-end;margin-top:var(--space-3)}
-.list-side-panel{position:sticky;top:var(--space-2);max-height:calc(100dvh - var(--space-4));overflow:auto;padding:var(--space-4);border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--paper);box-shadow:var(--shadow-2)}
-.list-panel-head{justify-content:space-between;align-items:flex-start;margin-bottom:var(--space-3);border-bottom:1px solid var(--line)}
-.list-panel-head h2{margin-top:0}
 .conflict-note{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);justify-content:space-between}
-.list-form-fields{display:flex;flex-direction:column;gap:var(--space-3)}
-.list-field-set{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:0 var(--space-3)}
-.list-field{max-width:none}
-.list-field>.list-search{width:100%}
 .field-error{margin-top:var(--space-1)}
-.list-group{min-width:0;margin:0;padding:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--sheet)}
-.list-group legend{max-width:100%;padding:0 var(--space-1);font-weight:600}
-.list-group legend button{margin-left:var(--space-2)}
-.list-entry{margin-top:var(--space-3);padding:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper)}
-.list-entry>.list-group{margin-top:var(--space-3)}
-.entry-actions{margin-bottom:var(--space-3)}
-.list-form-actions{position:sticky;bottom:calc(-1 * var(--space-4));z-index:2;margin:var(--space-4) calc(-1 * var(--space-4)) calc(-1 * var(--space-4));padding:var(--space-3) var(--space-4);border-top:1px solid var(--line);background:var(--paper)}
 .choice-set.compact{max-height:220px;overflow:auto;padding:var(--space-2);border:1px solid var(--line);border-radius:var(--radius-sm)}
 .switch input{width:36px;height:20px;accent-color:var(--accent)}
 .list-search{position:relative}
@@ -3089,16 +3045,5 @@ dialog:has(.memo-large):not(.shell-sheet){max-width:min(800px,calc(100vw - 32px)
 @media (max-width:700px){
  .list-head{align-items:flex-start;flex-direction:column}
  .list-actions{width:100%;justify-content:flex-start}
- .list-view-bar>.toolbar{align-items:flex-end}
- .list-kanban-picker{flex-basis:100%;align-items:flex-start;flex-direction:column}
- .list-kanban-picker select{width:100%}
- .list-kanban-board{grid-auto-columns:minmax(260px,85vw)}
- .list-workspace:has(.list-side-panel:not([hidden])){display:block}
- .list-side-panel{position:fixed;inset:0;z-index:80;max-height:none;padding:var(--space-3);border:0;border-radius:0;overflow:auto}
  body.list-panel-open{overflow:hidden}
- .list-form-actions{bottom:calc(-1 * var(--space-3));margin:var(--space-4) calc(-1 * var(--space-3)) calc(-1 * var(--space-3));padding:var(--space-3)}
- .entry-actions{flex-wrap:wrap}
- .entry-actions .spacer{display:none}
- .entry-actions strong{flex-basis:100%}
- .pager{justify-content:space-between}
 }

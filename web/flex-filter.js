@@ -49,16 +49,16 @@ function daysText(first, last, locale) {
 
 const listText = (names) => (names.length > 2 ? `${names[0]} and ${names.length - 1} more` : names.join(', '));
 
-const nameText = (id, kind, labels) => {
-  const name = labels.get(id);
+const nameText = (id, kind, names) => {
+  const name = names.get(id);
   return name === undefined ? '…' : name ?? UNKNOWN[kind];
 };
 
 /**
- * A filter in a few words, such as "Last 3 months". `labels.get(id)` gives the name of a person or an
- * item: `null` when it can't be found, `undefined` while it is not known.
+ * A filter in a few words, such as "Last 3 months". `names.get(id)` gives the name of a person or an
+ * item in this column: `null` when it can't be found, `undefined` while it is not known.
  */
-export function conditionText(condition, column, locale, labels) {
+export function conditionText(condition, column, locale, names) {
   switch (condition.op) {
     case 'contains':
       return condition.text;
@@ -90,9 +90,9 @@ export function conditionText(condition, column, locale, labels) {
       return listText(condition.values);
     case 'any_of_ids': {
       // Names that are known come first, so that they are the ones shown.
-      const known = condition.ids.filter((id) => labels.get(id));
-      const others = condition.ids.filter((id) => !labels.get(id));
-      return listText([...known, ...others].map((id) => nameText(id, column.kind.kind, labels)));
+      const known = condition.ids.filter((id) => names.get(id));
+      const others = condition.ids.filter((id) => !names.get(id));
+      return listText([...known, ...others].map((id) => nameText(id, column.kind.kind, names)));
     }
     default:
       return '';
@@ -253,7 +253,7 @@ function pickEditor({ column, condition, labels }) {
     name: column.name,
     allText: 'Select all (visible)',
     ticked,
-    content: (id) => nameText(id, column.kind.kind, labels),
+    content: (id) => nameText(id, column.kind.kind, labels.of(column)),
     className: 'filter-matches',
     most: MOST_TICKED,
     alone: draft,
