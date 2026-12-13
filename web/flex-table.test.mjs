@@ -47,7 +47,8 @@ function setup(first = {}, views = {}) {
     hooks: { history: (id) => hooked.push(['history', id]), filter: (id) => hooked.push(['filter', id]) },
     measure: () => new Map([['number', 30], ['chevron', 40], ['name', natural.name], ['status', 90], ['commands', 160]]),
   });
-  const draw = (rows = {}, more = {}) => table.draw({
+  const draw = (rows = {}, more = {}, panel = null) => table.draw({
+    panel,
     views: { state: 'ready', current: { filters: [] }, ...views, ...more },
     rows: {
       state: 'ready', message: null, columns: [head('name')], rows: [row('a', 1), row('b', 2), row('c', 3)],
@@ -109,6 +110,19 @@ test('a row that is pinned and listed is drawn once', () => {
   draw({ pinned: [pinnedRow('a')] });
   draw();
   assert.deepEqual(root.querySelectorAll('tr[data-row]').map((tr) => tr.dataset.row), ['a', 'b', 'c']);
+});
+
+test('the row of the item in the panel is marked, and can take the focus', () => {
+  const { draw, rowOf, button, table } = setup();
+  draw({}, {}, { row: 'b' });
+  assert.equal(rowOf('b').classList.contains('open-row'), true);
+  assert.equal(rowOf('b').getAttribute('aria-current'), 'true');
+  assert.equal(rowOf('a').hasAttribute('aria-current'), false);
+  draw();
+  assert.equal(rowOf('b').classList.contains('open-row'), false);
+  assert.equal(table.focusRow('b'), true);
+  assert.equal(document.activeElement, button('b', 'open'));
+  assert.equal(table.focusRow('gone'), false);
 });
 
 test('each button sends its event', () => {

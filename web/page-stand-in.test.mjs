@@ -140,6 +140,14 @@ class Element extends Node {
     if (this.contains(globalThis.document.activeElement)) globalThis.document.activeElement.blur();
   }
 
+  get id() {
+    return this.getAttribute('id') ?? '';
+  }
+
+  set id(text) {
+    this.setAttribute('id', text);
+  }
+
   get title() {
     return this.getAttribute('title') ?? '';
   }
@@ -273,7 +281,16 @@ class Element extends Node {
     return this.isConnected
       && !this.closest('[hidden],[inert]')
       && !this.disabled
-      && (['BUTTON', 'INPUT', 'SELECT'].includes(this.tagName) || this.hasAttribute('tabindex'));
+      && (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(this.tagName) || this.hasAttribute('tabindex'));
+  }
+
+  get open() {
+    return this.hasAttribute('open');
+  }
+
+  set open(on) {
+    if (on) this.setAttribute('open', '');
+    else this.removeAttribute('open');
   }
 
   /** Opens a dialog. Closing it gives the focus back to what had it. */
@@ -308,19 +325,19 @@ class Element extends Node {
   }
 
   pressDown() {
-    this.fire('pointerdown');
+    this.fire('pointerdown', { pointerId: 1 });
     this.mouseDown();
   }
 
   pressUp() {
-    this.fire('pointerup');
+    this.fire('pointerup', { pointerId: 1 });
     this.mouseUp();
   }
 
   /** The second half of a press. After a finger's it comes once the finger is up. */
   mouseDown() {
     this.fire('mousedown');
-    const target = this.closest('button, input, select, [tabindex]');
+    const target = this.closest('button, input, select, textarea, [tabindex]');
     if (target) target.focus();
     else globalThis.document.activeElement.blur();
   }

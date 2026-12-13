@@ -1,5 +1,5 @@
-// The table's icons: small outlines drawn with the DOM, so no markup is written as text. Each is
-// decorative; the button that holds it carries the name and the tooltip.
+// The icons of the list page's table and panel: small outlines drawn with the DOM, so no markup is
+// written as text. Each is decorative; the button that holds it carries the name and the tooltip.
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -15,6 +15,12 @@ const PATHS = {
   delete: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
   open: 'M6 9l6 6 6-6',
   drag: 'M5 8h14M5 12h14M5 16h14',
+  add: 'M12 5v14M5 12h14',
+  close: 'M6 6l12 12M18 6L6 18',
+  lock: 'M6 11h12v9H6zM9 11V7a3 3 0 0 1 6 0v4',
+  large: 'M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7',
+  widen: 'M11 6l-6 6 6 6M19 6l-6 6 6 6',
+  narrow: 'M5 6l6 6-6 6M13 6l6 6-6 6',
 };
 
 /** An icon named `name`, one of the names above. */

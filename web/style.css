@@ -2715,7 +2715,7 @@ table.flex-table>tbody>tr>[data-key=number]{white-space:nowrap}
 .row-buttons{display:flex}
 .row-buttons>button{flex:none}
 table.flex-table>tbody>tr.pinned>td:first-child{border-left:3px solid var(--accent-ink)}
-table.flex-table>tbody>tr.just-changed>td{background:var(--soft)}
+table.flex-table>tbody>tr:is(.just-changed,.open-row)>td{background:var(--soft)}
 table.flex-table>tbody>tr.details-row>td{padding:var(--space-3);background:var(--sheet)}
 table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
 [aria-busy=true]>.scroll>.flex-table{opacity:.6}
@@ -2769,29 +2769,29 @@ table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
 .view-columns .check{flex:1;min-width:0;min-height:var(--control)}
 .view-columns .check>input{flex:none}
 .view-columns .check>span{min-width:0}
-/* the switch of a column: off is an outline with the thumb on the left, on is filled with the thumb on
-   the right. The label around it is the target */
-.view-columns .switch input{appearance:none;position:relative;width:36px;height:20px;margin:0;border:2px solid var(--muted);border-radius:var(--radius-pill);background:var(--paper);cursor:pointer;transition:background-color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease)}
-.view-columns .switch input::before{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--muted);transition:transform var(--dur-fast) var(--ease),background-color var(--dur-fast) var(--ease)}
-.view-columns .switch input:checked{border-color:var(--accent-ink);background:var(--accent-ink)}
-.view-columns .switch input:checked::before{background:var(--paper);transform:translateX(16px)}
+/* a switch, of a column in the view editor and of a yes/no field in the item panel: off is an outline
+   with the thumb on the left, on is filled with the thumb on the right. Its label is a target too */
+:is(.view-columns,.item-panel) .switch input{appearance:none;position:relative;width:36px;height:20px;margin:0;border:2px solid var(--muted);border-radius:var(--radius-pill);background:var(--paper);cursor:pointer;transition:background-color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease)}
+:is(.view-columns,.item-panel) .switch input::before{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--muted);transition:transform var(--dur-fast) var(--ease),background-color var(--dur-fast) var(--ease)}
+:is(.view-columns,.item-panel) .switch input:checked{border-color:var(--accent-ink);background:var(--accent-ink)}
+:is(.view-columns,.item-panel) .switch input:checked::before{background:var(--paper);transform:translateX(16px)}
 @media (forced-colors:active){
- .view-columns .switch input{forced-color-adjust:none;border-color:ButtonText;background:ButtonFace}
- .view-columns .switch input::before{background:ButtonText}
- .view-columns .switch input:checked{border-color:Highlight;background:Highlight}
- .view-columns .switch input:checked::before{background:HighlightText}
- .view-columns .switch input:focus-visible{outline-color:CanvasText}
+ :is(.view-columns,.item-panel) .switch input{forced-color-adjust:none;border-color:ButtonText;background:ButtonFace}
+ :is(.view-columns,.item-panel) .switch input::before{background:ButtonText}
+ :is(.view-columns,.item-panel) .switch input:checked{border-color:Highlight;background:Highlight}
+ :is(.view-columns,.item-panel) .switch input:checked::before{background:HighlightText}
+ :is(.view-columns,.item-panel) .switch input:focus-visible{outline-color:CanvasText}
 }
 .view-editor-buttons>.danger{margin-right:auto}
 dialog button[aria-disabled=true]{opacity:.7;cursor:progress}
 /* items put in order by dragging (drag-order.js): the others make room, and the dragged one lies on top */
-.list .drag-handle{flex:none;min-width:var(--control);min-height:var(--control);padding:0;border-color:transparent;background:transparent;color:var(--muted);cursor:grab;touch-action:none}
-.list .drag-handle:hover{background:var(--soft);border-color:var(--line);color:var(--text);box-shadow:none}
+:is(.list,.entry) .drag-handle{flex:none;min-width:var(--control);min-height:var(--control);padding:0;border-color:transparent;background:transparent;color:var(--muted);cursor:grab;touch-action:none}
+:is(.list,.entry) .drag-handle:hover{background:var(--soft);border-color:var(--line);color:var(--text);box-shadow:none}
 .drag-handle .icon{width:18px;height:18px}
-.reordering,.list.reordering .drag-handle{cursor:grabbing}
+.reordering,:is(.list,.entries).reordering .drag-handle{cursor:grabbing}
 .reordering>:not(.dragged){transition:transform var(--dur-fast) var(--ease)}
 .reordering>.dragged{position:relative;z-index:1;box-shadow:var(--shadow-2)}
-@media (pointer:coarse),(max-width:760px){.list .drag-handle{min-width:var(--control-touch);min-height:var(--control-touch)}}
+@media (pointer:coarse),(max-width:760px){:is(.list,.entry) .drag-handle{min-width:var(--control-touch);min-height:var(--control-touch)}}
 @media (max-width:700px){
  .view-bar>.menu-wrap{flex:1}
  .view-picker{width:100%;justify-content:space-between}
@@ -2837,8 +2837,88 @@ dialog:has(.filter-matches) input[type=search]{width:100%}
  .flex-table .icon-button.active{border-color:CanvasText}
  .page-numbers button[aria-current=page]{border:3px solid Highlight}
  .page-nav button[aria-disabled=true]:is(*,:hover){color:GrayText;border-color:GrayText}
- table.flex-table>tbody>tr.just-changed>td{outline:1px solid Highlight;outline-offset:-1px}
+ table.flex-table>tbody>tr:is(.just-changed,.open-row)>td{outline:1px solid Highlight;outline-offset:-1px}
 }
+/* the panel in which items are made and edited (item-panel.js). It lies over the page at the right and
+   moves nothing under it: above the phone's bar, below the toasts. Its top stays while the rest
+   scrolls. */
+.item-panel{position:fixed;inset:0 0 0 auto;z-index:55;display:flex;flex-direction:column;box-sizing:border-box;width:min(440px,100vw);padding-top:env(safe-area-inset-top);border-left:1px solid var(--line);background:var(--paper);color:var(--text);box-shadow:var(--shadow-3);animation:panel-in var(--dur) var(--ease)}
+.item-panel.wide{width:min(880px,100vw)}
+@keyframes panel-in{from{transform:translateX(100%)}}
+.panel-top{display:flex;align-items:flex-start;gap:var(--space-1);padding:var(--space-3) var(--space-3) 0 var(--space-4)}
+.panel-names{flex:1;min-width:0}
+.panel-names h2{margin:0;color:var(--muted);font-size:var(--text-sm);font-weight:500;line-height:var(--leading-tight)}
+.panel-title{margin:2px 0 0;font-size:var(--text-lg);font-weight:600;line-height:var(--leading-tight);overflow-wrap:anywhere}
+.panel-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);padding:var(--space-3) var(--space-4);border-bottom:1px solid var(--line)}
+.item-panel .panel-message{margin:var(--space-2) var(--space-4) 0}
+.item-panel .conflict-note{margin:var(--space-2) var(--space-4) 0}
+.item-panel button[aria-disabled=true]{opacity:.7;cursor:progress}
+.panel-body{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:var(--space-4) var(--space-4) calc(var(--space-5) + env(safe-area-inset-bottom))}
+.panel-icon{flex:none;min-width:var(--control);min-height:var(--control);padding:0;border-color:transparent;background:transparent;color:var(--muted)}
+.panel-icon:hover{background:var(--soft);border-color:var(--line);color:var(--text);box-shadow:none}
+.item-panel .icon{width:18px;height:18px;flex:none}
+/* a form, and the fields of an entry: one column, or two in the wide panel */
+.form-scope{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-4) var(--space-5);align-items:start}
+.panel-field{min-width:0}
+.field-label{display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--space-1);margin-bottom:var(--space-1);color:var(--muted);font-size:var(--text-sm);overflow-wrap:anywhere}
+.panel-field>.switch{min-height:var(--control)}
+.panel-field>.switch>input{flex:none}
+.panel-field>.switch>.field-label{flex:1;margin:0;color:var(--text)}
+.field-required{color:var(--stop-ink)}
+.field-lock{display:inline-flex}
+.field-lock .icon{width:14px;height:14px}
+.field-value{overflow-wrap:anywhere;white-space:pre-wrap}
+.panel-field>.field-error{margin:var(--space-1) 0 0;color:var(--stop-ink);font-size:var(--text-sm)}
+.panel-field :is(input,textarea)[aria-invalid=true]{border-color:var(--stop-ink)}
+.panel-field input:not([type=checkbox]){box-sizing:border-box;width:100%}
+.control-line{display:flex;align-items:flex-start;gap:var(--space-2)}
+.control-line>:first-child{flex:1;min-width:0}
+.currency-code{align-self:center;color:var(--muted);font-size:var(--text-sm)}
+textarea.memo{box-sizing:border-box;width:auto;max-height:50vh;field-sizing:content}
+textarea.memo-large{box-sizing:border-box;min-height:50vh}
+dialog:has(.memo-large):not(.shell-sheet){max-width:min(800px,calc(100vw - 32px))}
+.panel-field>.menu-wrap{display:flex}
+.choice-button:is(*,:hover){flex:1;justify-content:space-between;min-width:0;padding:var(--space-1) var(--space-3);border-color:var(--line);background:var(--paper);color:var(--text);font-weight:400;text-align:left}
+.choice-button:hover{border-color:var(--muted)}
+.choice-button[aria-invalid=true]{border-color:var(--stop-ink)}
+.choice-shown{min-width:0;overflow-wrap:anywhere}
+.item-panel .choice-badge{margin-bottom:0}
+.no-value{color:var(--muted)}
+.choice-menu:not(.as-sheet){min-width:100%;max-width:100%;max-height:320px;overflow-y:auto}
+.choice-menu [role=menuitemradio]{white-space:normal;overflow-wrap:anywhere}
+.item-panel .choice-set{margin:0}
+/* the matches lie under their box, whatever its height */
+.item-panel .list-search-options{top:auto}
+.list-search-options>ul{margin:0;padding:0;list-style:none}
+.search-status{margin:0;padding:var(--space-1) var(--space-3);color:var(--muted);font-size:var(--text-sm)}
+.search-status:empty{padding:0}
+.picked-names{display:flex;flex-wrap:wrap;gap:var(--space-1);margin:var(--space-2) 0 0;padding:0;list-style:none}
+.picked-names li{display:flex;align-items:center;min-width:0;padding-left:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-pill);background:var(--sheet);overflow-wrap:anywhere}
+.picked-names .panel-icon{min-width:var(--control-sm);min-height:var(--control-sm);border-radius:var(--radius-pill)}
+/* groups and their entries */
+.entry-group{min-width:0}
+.form-scope>:is(.entry-group,.full){grid-column:1/-1}
+.entry-head{display:flex;align-items:center;gap:var(--space-2);min-height:var(--control)}
+.entry-head h3{flex:1;min-width:0;margin:0;font-size:var(--text-md);overflow-wrap:anywhere}
+.entry-label{flex:1;min-width:0;overflow-wrap:anywhere}
+.entries{display:flex;flex-direction:column;gap:var(--space-2)}
+.entry{padding:var(--space-2) var(--space-3) var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper)}
+.entry .entry{background:var(--sheet)}
+@media (min-width:701px){
+ .item-panel.wide .form-scope{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .phone-shell .item-panel{bottom:var(--tabbar-space)}
+}
+@media (max-width:700px){
+ .item-panel,.item-panel.wide{width:auto;left:0;border-left:0}
+ .panel-widen{display:none}
+ /* the line that says the connection is gone lies at the top, where the buttons are */
+ body:has(>.conn-banner:not([hidden])) .item-panel{padding-top:calc(var(--control-touch) + var(--space-4) + env(safe-area-inset-top))}
+}
+@media (forced-colors:active){
+ .item-panel{border-left:2px solid CanvasText}
+ .panel-field :is(input,textarea,button)[aria-invalid=true]{outline:2px solid Mark}
+}
+@media print{.item-panel{display:none}}
 .list-item-open{display:block;width:100%;min-height:var(--control-sm);padding:0;border:0;background:transparent;color:var(--accent-ink);font-weight:600;text-align:left;overflow-wrap:anywhere}
 .list-item-open:hover{background:transparent;box-shadow:none;text-decoration:underline}
 .list-expanded-row>td{padding:var(--space-3);background:var(--sheet)}

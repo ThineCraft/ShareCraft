@@ -20,6 +20,10 @@
    <h1 id="title">List</h1>
    <p id="type-name" class="meta"></p>
   </div>
+  <div class="toolbar list-actions">
+   <button type="button" id="new-item" hidden>New item</button>
+   <button type="button" id="open-bin" class="plain" hidden>Recycle bin</button>
+  </div>
  </div>
  <p id="error" role="alert" class="msg"></p>
  <p><button type="button" id="reload-page" class="plain" hidden>Reload the page</button></p>
@@ -34,9 +38,9 @@
    <div id="table-root"></div>
    <!-- Chips and lanes (Task 14) draw here. -->
   </main>
-  <!-- The item panel (Task 13) goes here. -->
  </div>
 </div>
+<div id="panel-root" hidden></div>
 <script type="module" src="./list-next.js"></script>
 </body>
 </html>

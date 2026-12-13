@@ -35,8 +35,9 @@ const ROW_BUTTONS = {
  * details under a row. `hooks.history(row)` opens an item's history and `hooks.filter(column, button)`
  * a column's filter; a missing one does nothing. `measure` is for tests.
  *
- * Returns `{ draw(screen), cell, focus(target), highlight(row) }`; `cell` is what table-port.js needs
- * to know of the open cell.
+ * Returns `{ draw(screen), cell, focus(target), focusRow(row), highlight(row) }`; `cell` is what
+ * table-port.js needs to know of the open cell. `focusRow` puts the focus on a row's number and returns
+ * whether it could.
  */
 export function create({ root, send, format, groups = [], hooks = {}, measure = contentWidths }) {
   const cols = h('colgroup');
@@ -191,7 +192,8 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
     label(filter, `Filter ${column.name}${filtered ? ', filtered' : ''}`);
   }
 
-  function drawRows(items, pinned) {
+  // `openRow` is the item that is open in the panel.
+  function drawRows(items, pinned, openRow) {
     const details = new Map(shown.details.map((detail) => [detail.row, detail]));
     keyed(
       body,
@@ -206,6 +208,9 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
           return;
         }
         tr.classList.toggle('pinned', pinned.has(row.id));
+        tr.classList.toggle('open-row', row.id === openRow);
+        if (row.id === openRow) tr.setAttribute('aria-current', 'true');
+        else tr.removeAttribute('aria-current');
         keyed(
           tr,
           items,
@@ -339,7 +344,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
   }
 
   return {
-    draw({ views, rows }) {
+    draw({ views, rows, panel }) {
       const place = focusedPlace();
       const rowsBefore = shown.rows.map((row) => row.id);
       const pinned = new Set(rows.pinned.map((row) => row.id));
@@ -365,7 +370,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
           { key: 'space' },
         ];
         drawHeadings(items);
-        drawRows(items, pinned);
+        drawRows(items, pinned, panel?.row ?? null);
         drawWidths();
         editor.show(rows.cell, ({ row, column }) => {
           const td = childFor(childFor(body, row), column);
@@ -381,6 +386,11 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
     cell: { state: editor.state, leave: editor.leave },
     focus(target) {
       if (target === 'rows') scroll.focus();
+    },
+    focusRow(row) {
+      const button = childFor(body, row)?.querySelector('button[data-command=open]');
+      button?.focus();
+      return Boolean(button) && document.activeElement === button;
     },
     highlight(row) {
       const tr = childFor(body, row);

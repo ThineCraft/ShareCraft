@@ -1,8 +1,10 @@
 // The list page on the Rust table client. Reachable only by its address until it replaces list.html.
 // This module loads the list and the WebAssembly, creates the parts that draw and send, and starts
-// the client. The parts that come later (cards, lanes, the item panel) hook in here.
+// the client. The parts that come later (cards and lanes) hook in here.
 
 import { api, confirmDialog, messageFor, queryId, regionalSettings, requireMe, seg, setupTopbar, showCrumbs, siteChrome } from './common.js';
+import { create as createPanel } from './item-panel.js';
+import { createBin, createHistory, groupName } from './list-history.js';
 import { hydrateResolved, visibleRootFields } from './list-page-model.js';
 import { formatValue } from './list-values.js';
 import { listSource, packageRefetch } from './list-source.js';
@@ -20,12 +22,6 @@ const MISSING = 'This list does not exist, or you do not have access to it.';
 
 // An identifier, as Rust reads it. Anything else in this browser's storage is not passed on.
 const AN_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-
-// The questions Rust asks, and the words for each. The others are about views, for the view bar.
-const QUESTIONS = {
-  discard: { text: 'Your changes have not been saved. Discard them?', label: 'Discard changes' },
-  delete_row: { text: 'Delete this item? It moves to the recycle bin.', label: 'Delete item' },
-};
 
 await boot();
 
@@ -107,8 +103,42 @@ async function boot() {
   });
   const pager = createPager({ root: $('pager-root'), send, format });
   const table = createTable({
-    root: $('table-root'), send, format, groups: config.resolved.root.groups, hooks: { filter: strip.open },
+    root: $('table-root'),
+    send,
+    format,
+    groups: config.resolved.root.groups,
+    hooks: { filter: strip.open, history: (row) => panel.openHistory(row) },
   });
+  const asking = { request: api, listId: () => listId };
+  const panel = createPanel({
+    root: $('panel-root'),
+    send,
+    format,
+    source,
+    timeZone: settings.timeZone,
+    typeName: listInfo.type.name,
+    can: listInfo.can,
+    history: (parts) => createHistory({
+      ...asking,
+      canEdit: () => listInfo.can.edit,
+      nameOf: (id) => columns.get(id)?.name ?? groupName(config.resolved.root.groups, id),
+      ...parts,
+    }),
+    bin: (parts) => createBin({ ...asking, can: () => listInfo.can, ...parts }),
+    hooks: {
+      say,
+      focusRow: table.focusRow,
+      focusRows() {
+        table.focus('rows');
+        // The items are not shown as rows, or there are none.
+        if (document.activeElement === document.body) bar.focus();
+      },
+    },
+  });
+  $('new-item').hidden = !listInfo.can.add;
+  $('new-item').addEventListener('click', panel.newItem);
+  $('open-bin').hidden = false;
+  $('open-bin').addEventListener('click', panel.openBin);
   const remembered = rememberedView(listId);
   let shown = null;
   const port = createPort({
@@ -120,15 +150,22 @@ async function boot() {
       strip.draw(screen);
       pager.draw(screen);
       table.draw(screen);
+      panel.draw(screen);
     },
     cell: table.cell,
     hooks: {
+      // The other questions are about views.
       ask: async (question) => {
-        const asked = QUESTIONS[question];
-        return asked ? confirmDialog(asked.text, asked.label) : bar.ask(question);
+        if (question === 'discard') return panel.askDiscard();
+        if (question === 'delete_row') return confirmDialog('Delete this item? It moves to the recycle bin.', 'Delete item');
+        return bar.ask(question);
       },
       say,
-      focus: (target) => (target === 'views' ? bar.focus() : table.focus(target)),
+      focus(target) {
+        if (target === 'views') bar.focus();
+        else if (target === 'panel' || target?.field) panel.focus(target);
+        else table.focus(target);
+      },
       highlight: (row) => table.highlight(row),
       remember: remembered.set,
     },
