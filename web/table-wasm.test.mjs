@@ -105,7 +105,10 @@ test('a second mismatch in the same tab rejects as a mismatch', async () => {
   const { options, calls } = harness({ imports: [PROTOCOL + 1, PROTOCOL + 1] });
   loadTable(options).catch(() => {});
   await settle();
-  await assert.rejects(loadTable(options), { kind: 'mismatch' });
+  await assert.rejects(loadTable(options), {
+    kind: 'mismatch',
+    message: 'ShareCraft was just updated. Reload this page in a little while.',
+  });
   assert.equal(calls.reload, 1);
   assert.equal(calls.refetch.length, 1);
 });
@@ -123,7 +126,10 @@ test('a second failed import in the same tab rejects as missing', async () => {
   const { options, calls } = harness({ imports: ['throw', 'throw'] });
   loadTable(options).catch(() => {});
   await settle();
-  await assert.rejects(loadTable(options), { kind: 'missing' });
+  await assert.rejects(loadTable(options), {
+    kind: 'missing',
+    message: 'This list couldn’t be opened because part of the page didn’t load.',
+  });
   assert.equal(calls.reload, 1);
   assert.equal(calls.refetch.length, 1);
 });

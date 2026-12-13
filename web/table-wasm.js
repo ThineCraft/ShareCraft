@@ -11,8 +11,8 @@ export const PROTOCOL = 1;
 const MARKER = 'sharecraft:table-reload';
 
 const MESSAGES = {
-  missing: 'The list page could not load its package.',
-  mismatch: 'The list page does not match its package. Reload the page.',
+  missing: 'This list couldn’t be opened because part of the page didn’t load.',
+  mismatch: 'ShareCraft was just updated. Reload this page in a little while.',
 };
 
 /**

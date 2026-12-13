@@ -302,6 +302,21 @@ test('a note says what changed, with the two ways on, and gives the focus back t
 
 const newView = (event) => (event.event === 'new_view' && event.name ? [sending({ id: 'new', name: event.name })] : []);
 
+test('a view with settings that no longer fit the list says how many, until there are none', () => {
+  const { root, redraw } = setup();
+  const lost = () => root.querySelector('.view-lost').textContent;
+  assert.equal(lost(), '');
+  redraw({ dropped: 1 });
+  assert.equal(lost(), '1 filter or other setting of this view no longer applies.');
+  redraw({ dropped: 3 });
+  const shown = root.querySelector('.view-lost').children[0];
+  assert.equal(lost(), '3 filters or other settings of this view no longer apply.');
+  redraw({});
+  assert.equal(root.querySelector('.view-lost').children[0], shown, 'a redraw does not say it again');
+  redraw({ dropped: 0 });
+  assert.equal(lost(), '');
+});
+
 test('a new view is named first, and its editor opens once it is there', async () => {
   const { picker, item, dialog, dialogs, press, answer, seen, views } = setup({}, (event, now) => {
     if (event.event === 'answered') Object.assign(now, { current: { ...ORDERS, id: 'new', name: 'Late' }, title: 'Late', commands: ['new_view', 'rename'] });

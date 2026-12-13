@@ -1,6 +1,7 @@
 // The view bar: the button with the open view's name and the menu of views, the view editor, the
-// buttons for the view's mode, how far the saves are, and the note above the items when a shared view or
-// the list's fields changed. Rust says which commands the person has; the bar offers those and no others.
+// buttons for the view's mode, how far the saves are, and the notes above the items: when a shared view or
+// the list's fields changed, and when settings of the view no longer fit the list. Rust says which
+// commands the person has; the bar offers those and no others.
 
 import { confirmDialog, h } from './common.js';
 import { keyed } from './keyed.js';
@@ -79,9 +80,11 @@ export function create({
   const save = h('div', { class: 'view-save', role: 'group', 'aria-label': 'Saving', tabindex: '-1' }, saveText, retry);
   const live = h('p', { class: 'visually-hidden view-live', role: 'status' });
   const note = h('div', { class: 'view-note', role: 'status' });
+  const lost = h('div', { class: 'view-lost', role: 'status' });
   root.replaceChildren(
     h('div', { class: 'view-bar' }, h('div', { class: 'menu-wrap' }, picker, menu), edit, modes, save, live),
     note,
+    lost,
   );
   const menuControl = setupMenu(picker, menu);
 
@@ -211,6 +214,16 @@ export function create({
       note.replaceChildren();
     }
     if (focused) picker.focus();
+  }
+
+  // Filters, sort keys and settings of the mode whose field is gone or of another kind now.
+  function drawLost() {
+    const { dropped } = views;
+    const text = dropped === 1
+      ? '1 filter or other setting of this view no longer applies.'
+      : `${dropped} filters or other settings of this view no longer apply.`;
+    if (lost.textContent === (dropped ? text : '')) return;
+    lost.replaceChildren(...(dropped ? [h('p', { class: 'note' }, text)] : []));
   }
 
   // What the dialogs ask of Rust.
@@ -431,6 +444,7 @@ export function create({
       drawMenu();
       drawSave();
       drawNote();
+      drawLost();
     },
     ask: async (question) => question === 'delete_view' && askToDelete(),
     edit: (opener) => openEditor(opener, true),

@@ -5,7 +5,7 @@
 import { api, confirmDialog, messageFor, queryId, regionalSettings, requireMe, seg, setupTopbar, showCrumbs, siteChrome } from './common.js';
 import { create as createPanel } from './item-panel.js';
 import { collectColumns, hydrateResolved, visibleRootFields } from './list-fields.js';
-import { createBin, createHistory, groupName } from './list-history.js';
+import { createBin, createHistory, createStructureWatcher, groupName, listErrorMessage } from './list-history.js';
 import { formatValue } from './list-values.js';
 import { listSource, packageRefetch } from './list-source.js';
 import { create as createStrip } from './filter-strip.js';
@@ -34,8 +34,17 @@ async function boot() {
   const here = await showCrumbs($('crumbs'), listId, { linkLast: false });
   if (!here) return fail(MISSING);
   const answer = await api('GET', `/lists/${seg(listId)}`);
-  if (!answer.ok) return fail(answer.status === 404 ? MISSING : messageFor(answer.error));
+  if (!answer.ok) return fail(answer.status === 404 ? MISSING : listErrorMessage(answer));
   const listInfo = answer.data;
+  // After a change of the list's type, the server brings the stored items up to date in the background.
+  const structure = createStructureWatcher(async () => {
+    const { ok, data } = await api('GET', `/lists/${seg(listId)}`);
+    return { ok, pending: data?.structure_pending };
+  }, (pending) => {
+    $('structure-status').textContent = pending ? 'Updating structure' : '';
+    $('structure-status').hidden = !pending;
+  });
+  structure.apply(listInfo.structure_pending);
   await siteChrome(listInfo.site, { currentId: listId, footer: true });
   const columnAnswer = await api('GET', `/columns?site=${seg(listInfo.site)}`);
   if (!columnAnswer.ok) return fail(messageFor(columnAnswer.error));
@@ -162,7 +171,13 @@ async function boot() {
   let shown = null;
   const port = createPort({
     client,
-    source,
+    source: {
+      async send(request, options) {
+        const result = await source.send(request, options);
+        if (request.request === 'save_row' && result.status >= 200 && result.status < 300) structure.refresh();
+        return result;
+      },
+    },
     draw: (screen) => {
       shown = screen;
       bar.draw(screen);

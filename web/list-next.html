@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>List — ShareCraft</title>
+<title>ShareCraft — List</title>
 <script src="./appearance.js"></script>
 <link rel="stylesheet" href="./style.css">
 <link rel="icon" href="/favicon.svg">
@@ -15,6 +15,7 @@
   <span class="spacer"></span>
  </nav>
  <nav id="crumbs" class="crumbs" aria-label="Breadcrumb"></nav>
+ <p id="structure-status" role="status" aria-live="polite" class="meta" hidden></p>
  <div class="list-head">
   <div>
    <h1 id="title">List</h1>
@@ -26,7 +27,7 @@
   </div>
  </div>
  <p id="error" role="alert" class="msg"></p>
- <p><button type="button" id="reload-page" class="plain" hidden>Reload the page</button></p>
+ <p><button type="button" id="reload-page" class="plain" hidden>Reload</button></p>
 
  <div id="views-root"></div>
  <div id="filters-root"></div>
