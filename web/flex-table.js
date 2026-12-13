@@ -176,9 +176,10 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
         keyed(
           tr,
           items,
-          ({ key }) => h(
+          ({ key, cell }) => h(
             'td',
-            { 'aria-hidden': key === 'space' ? 'true' : null },
+            // The style of the print goes by the kind of value.
+            { 'aria-hidden': key === 'space' ? 'true' : null, 'data-kind': cell?.column.kind.kind },
             key === 'commands' ? h('div', { class: 'row-buttons' }) : null,
           ),
           (td, item) => drawCell(td, item, row, details.has(row.id)),
@@ -243,7 +244,10 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
 
   function drawMessage(rows, views) {
     root.setAttribute('aria-busy', String(rows.state === 'loading'));
-    const empty = rows.rows.length === 0 && rows.pinned.length === 0 && views.current.mode !== 'kanban';
+    // In kanban mode the items are in the lanes. Without lanes, flex-cards.js says why.
+    const empty = views.current.mode === 'kanban'
+      ? Boolean(rows.lanes) && rows.total === 0 && rows.lanes.lanes.every((lane) => lane.total === 0)
+      : rows.rows.length === 0 && rows.pinned.length === 0;
     let text = '';
     if (rows.state === 'loading') text = 'Loading…';
     else if (rows.state === 'failed') text = rows.message ?? 'The items could not be read.';

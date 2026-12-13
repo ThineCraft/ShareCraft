@@ -1026,6 +1026,14 @@ test('in kanban mode the editor has the lane field and the order of the lanes, m
   assert.deepEqual(await saved(), { chips: null, kanban: { column: 'status', order: ['Open', 'Done', 'New'] } });
 });
 
+test('the handles of the lanes and of the columns are each described by their own hint', () => {
+  const { dialog, laneGrip } = modeEditor({ mode: 'kanban', kanban: { column: 'status', order: [] } }, {});
+  const hintOf = (handle) => dialog().querySelector(`[id=${handle.getAttribute('aria-describedby')}]`).textContent;
+  assert.match(hintOf(laneGrip('Done')), /to move a lane/);
+  const columns = dialog().querySelectorAll('ul').find((each) => each.getAttribute('aria-label') === 'Columns');
+  assert.match(hintOf(columns.querySelector('.drag-handle')), /to move a column/);
+});
+
 test('another lane field starts in the order of its choices, and going back keeps what was arranged', async () => {
   const { choose, laneNames, laneGrip, saved } = modeEditor({ mode: 'kanban', kanban: { column: 'status', order: [] } }, {});
   laneGrip('Done').fire('keydown', { key: 'Home' });

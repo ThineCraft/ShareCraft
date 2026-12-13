@@ -10,6 +10,8 @@ import { createSharedMenu } from './shared-menu.js';
 
 // How many of the view's columns a card shows below its title.
 const CARD_VALUES = 3;
+// How often a lane shows more by itself, to show a card that was moved into it.
+const MOST_STEPS = 4;
 
 const mark = (colour) => {
   const element = h('span', { class: 'choice-mark', 'aria-hidden': 'true' });
@@ -34,17 +36,22 @@ export function createLanes({ send, format, titleColumn }) {
   // A lane's key, which says the lane without value from one whose value is empty.
   const keyOf = (value) => JSON.stringify(value);
   const laneOf = (row) => shown.lanes.find((lane) => lane.cards.some((card) => card.id === row));
-  const openButton = (row) => cards.get(row)?.querySelector('.card-open');
+  const buttonOf = (row, command) => cards.get(row)?.querySelector(`button[data-command=${command}]`);
 
-  // Moves a card. If its new lane doesn't show it yet, the lane shows more.
-  function move(row, lane) {
+  // Moves a card, and puts the focus on its button for `command`. If its new lane doesn't show it yet,
+  // the lane shows more, but only so far: then the focus stays where the card was, on the next card
+  // there or on the previous one, or on the lane's heading when there is none.
+  function move(row, lane, command) {
+    const { value: from, cards: old } = laneOf(row);
+    const at = old.findIndex(({ id }) => id === row);
     send({ event: 'drop_card', row, lane });
-    for (let before = -1; !cards.has(row);) {
-      const target = shown.lanes.find(({ value }) => value === lane);
-      if (!target || target.cards.length === target.total || target.cards.length <= before) return;
-      before = target.cards.length;
+    const target = () => shown.lanes.find(({ value }) => value === lane);
+    for (let step = 0; step < MOST_STEPS && !cards.has(row) && target()?.cards.length < target()?.total; step += 1) {
       send({ event: 'more_cards', lane });
     }
+    const next = [old[at], ...old.slice(at + 1), ...old.slice(0, at).reverse()].find(({ id }) => cards.has(id));
+    if (next) buttonOf(next.id, command).focus();
+    else [...board.children].find((section) => section.dataset.key === keyOf(from))?.firstElementChild.focus();
   }
 
   const menu = createSharedMenu({
@@ -59,11 +66,7 @@ export function createLanes({ send, format, titleColumn }) {
         label: `Move “${title}” to`,
         entries: shown.lanes.filter((lane) => lane !== from).map((lane) => ({
           content: h('span', { class: 'lane-name' }, mark(lane.colour), h('span', {}, lane.label)),
-          run() {
-            move(row, lane.value);
-            // A card that its new lane didn't show at once was made anew.
-            cards.get(row)?.querySelector('button[data-command=move]')?.focus();
-          },
+          run: () => move(row, lane.value, 'move'),
         })),
       };
     },
@@ -75,11 +78,7 @@ export function createLanes({ send, format, titleColumn }) {
     lane: '.lane',
     except: 'button:not(.card-open)',
     allowed: () => shown.movable,
-    onDrop(card, lane) {
-      const { row } = card.dataset;
-      move(row, JSON.parse(lane.dataset.key));
-      openButton(row)?.focus();
-    },
+    onDrop: (card, lane) => move(card.dataset.row, JSON.parse(lane.dataset.key), 'open'),
   });
 
   board.addEventListener('click', (event) => {
@@ -89,14 +88,14 @@ export function createLanes({ send, format, titleColumn }) {
     const lane = () => shown.lanes.find(({ value }) => keyOf(value) === key);
     const before = lane().cards.length;
     send({ event: 'more_cards', lane: lane().value });
-    openButton(lane()?.cards[before]?.id)?.focus();
+    buttonOf(lane()?.cards[before]?.id, 'open')?.focus();
   });
 
   // Drawing.
 
   function makeLane() {
     return h('section', { class: 'lane' },
-      h('h3', {}, h('span', { class: 'lane-name' }), h('span', { class: 'mark' })),
+      h('h3', { tabindex: '-1' }, h('span', { class: 'lane-name' }), h('span', { class: 'mark' })),
       h('ul', { class: 'lane-cards' }),
       h('button', { type: 'button', class: 'plain lane-more' }));
   }

@@ -8,6 +8,7 @@ import { createChips } from './flex-chips.js';
 import { createLanes } from './flex-lanes.js';
 import { markChanged, runCommand } from './item-parts.js';
 import { isSingleChoice, NO_FIELD } from './mode-settings.js';
+import { selectedText } from './row-click.js';
 
 const FIELD_GONE = 'The field these lanes came from can’t be shown. Choose another one in the view editor.';
 
@@ -38,7 +39,8 @@ export function create({ root, send, format, columns, fields, titleColumn, hooks
     const button = event.target.closest('button');
     const card = event.target.closest('.item-card');
     if (button?.dataset.command) runCommand(button.dataset, { send, history: hooks.history });
-    else if (card && !button) send({ event: 'open_row', row: card.dataset.row });
+    // A click that ends a text selection does nothing, as in the table.
+    else if (card && !button && selectedText() === '') send({ event: 'open_row', row: card.dataset.row });
   });
 
   // The focus.
@@ -67,7 +69,8 @@ export function create({ root, send, format, columns, fields, titleColumn, hooks
   // one, else on the items as a whole.
   function restoreFocus({ element, command, row, rows }) {
     if (canHaveFocus(element)) {
-      element.focus();
+      // Giving it again can scroll the page.
+      if (document.activeElement !== element) element.focus();
       return;
     }
     const at = rows.indexOf(row);

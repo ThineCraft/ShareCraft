@@ -295,6 +295,12 @@ test('it says when it is busy, and Refresh asks for what failed', () => {
   assert.equal(document.activeElement, root.querySelector('.list-scroll'), 'the hidden button passes the focus on');
 });
 
+test('each value’s cell names its kind, by which the print keeps numbers whole', () => {
+  const { cell } = setup({ columns: [head('name'), head('status', { column: STATUS })] });
+  assert.equal(cell('a').dataset.kind, 'text');
+  assert.equal(cell('a', 'status').dataset.kind, 'choice');
+});
+
 test('lanes and chips hide the table, which comes back whole', () => {
   const { draw, root, cell } = setup();
   draw({ chips: { chips: [] } }, { current: { filters: [], mode: 'chips' } });

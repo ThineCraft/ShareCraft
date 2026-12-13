@@ -1,6 +1,6 @@
 // The view bar: the button with the open view's name and the menu of views, the view editor, the
-// buttons for the view's mode, how far the saves are, and the note above the table when a shared view or the list's fields changed. Rust
-// says which commands the person has; the bar offers those and no others.
+// buttons for the view's mode, how far the saves are, and the note above the items when a shared view or
+// the list's fields changed. Rust says which commands the person has; the bar offers those and no others.
 
 import { confirmDialog, h } from './common.js';
 import { keyed } from './keyed.js';

@@ -4,6 +4,9 @@
 
 const CONTROLS = 'button, a, input, select, textarea, label, [data-editing]';
 
+/** The text that is selected on the page now. */
+export const selectedText = () => globalThis.getSelection?.().toString() ?? '';
+
 const samePlace = (one, other) => one.row === other.row && one.column === other.column;
 
 /**
@@ -17,7 +20,7 @@ export function rowClick({
   wait = 250,
   setTimer = globalThis.setTimeout,
   clearTimer = globalThis.clearTimeout,
-  selected = () => globalThis.getSelection?.().toString() ?? '',
+  selected = selectedText,
 }) {
   let first = null;
   return (event, place) => {

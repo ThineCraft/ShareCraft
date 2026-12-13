@@ -54,10 +54,10 @@ function pretendClient(items, { mode = 'kanban', movable = true, commands = ['ed
   state.screen = () => {
     const listed = state.mode === 'kanban' ? [] : state.items;
     return {
-      views: { state: 'ready', current: { id: 'v', filters: [], mode: state.mode, chips: null, kanban: null } },
+      views: { state: 'ready', current: { id: 'v', filters: state.filters ?? [], mode: state.mode, chips: null, kanban: null } },
       panel: state.panel && { row: state.panel },
       rows: {
-        state: state.rows, message: null, columns: state.columns, details: [], cell: null, lanes: lanes(), chips: chips(),
+        state: state.rows, message: null, total: state.items.length, columns: state.columns, details: [], cell: null, lanes: lanes(), chips: chips(),
         rows: listed.filter(({ id }) => !state.pinned.includes(id)).map(row),
         pinned: listed.filter(({ id }) => state.pinned.includes(id)).map(row),
       },
@@ -287,6 +287,65 @@ test('a card moved to where it isn’t shown yet is brought into view', () => {
   assert.equal(names('Done').at(-1), 'Zoe');
   assert.equal(events('more_cards').length, 2);
   assert.equal(document.activeElement, command('z', 'move'));
+});
+
+test('a card too far down its new lane is not followed: the focus stays where it left', () => {
+  const full = Array.from({ length: 20 }, (_, index) => ({ id: `d${index}`, title: `Done ${index}`, status: 'Done' }));
+  const { command, choose, card, events, lane, names } = setup([...full, { id: 'z', title: 'Zoe', status: null }]);
+  command('z', 'move').press();
+  choose('Done');
+  assert.equal(events('more_cards').length, 4);
+  assert.equal(names('Done').length, 10);
+  assert.equal(card('z'), null);
+  assert.equal(document.activeElement, lane('No value').querySelector('h3'));
+});
+
+test('after such a move by dragging, the next card of the lane it left has the focus', () => {
+  const full = Array.from({ length: 20 }, (_, index) => ({ id: `d${index}`, title: `Done ${index}`, status: 'Done' }));
+  const { card, lane, command } = setup([...full, { id: 'y', title: 'Yo', status: 'New' }, { id: 'z', title: 'Zoe', status: 'New' }]);
+  dragTo(card('y'), lane('Done'));
+  assert.equal(card('y'), null);
+  assert.equal(document.activeElement, command('z', 'open'));
+});
+
+test('a redraw leaves the element with the focus alone, as giving it again can scroll', () => {
+  const { command, redraw } = setup();
+  const button = command('b', 'edit');
+  button.focus();
+  let given = 0;
+  button.focus = () => {
+    given += 1;
+  };
+  redraw();
+  assert.equal(given, 0);
+});
+
+test('a click that ends a text selection does not open the card', (t) => {
+  const { card, state } = setup(undefined, { movable: false });
+  let text = 'some words';
+  globalThis.getSelection = () => text;
+  t.after(() => delete globalThis.getSelection);
+  card('a').querySelector('dd').press();
+  assert.deepEqual(state.seen, []);
+  text = '';
+  card('a').querySelector('dd').press();
+  assert.deepEqual(state.seen, [{ event: 'open_row', row: 'a' }]);
+});
+
+test('lanes without any item say so, as the table and the chips do', () => {
+  const { tableRoot, state, redraw } = setup();
+  const says = () => tableRoot.querySelector('.rows-message').textContent;
+  assert.equal(says(), '');
+  state.items = [];
+  redraw();
+  assert.equal(says(), 'There are no items.');
+  state.filters = [{}];
+  redraw();
+  assert.equal(says(), 'No items match the filters.');
+  // Lanes that can't be drawn have a sentence of their own.
+  state.lane = null;
+  redraw();
+  assert.equal(says(), '');
 });
 
 test('a redraw keeps the cards, the focus and what did not change', () => {

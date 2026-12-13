@@ -2788,6 +2788,13 @@ table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
  :is(.view-columns,.item-panel) .switch input:focus-visible{outline-color:CanvasText}
 }
 .view-editor-buttons>.danger{margin-right:auto}
+/* the editor scrolls as a whole, so its lists don't. Its buttons stay at the bottom, over a dragged row,
+   and what is scrolled into view stops above them */
+.list-view-dialog .view-columns{max-height:none;overflow:visible}
+.list-view-dialog:has(.view-editor-foot){padding-bottom:0;overflow-y:auto;scroll-padding:32px 0 112px}
+.view-editor-foot{position:sticky;bottom:0;z-index:2;padding-bottom:var(--space-4);background:var(--paper)}
+.view-editor-foot>.row.end{margin-top:0}
+.shell-sheet .view-editor-foot{padding-bottom:calc(var(--space-3) + env(safe-area-inset-bottom))}
 dialog button[aria-disabled=true]{opacity:.7;cursor:progress}
 /* items put in order by dragging (drag-order.js): the others make room, and the dragged one lies on top */
 :is(.list,.entry) .drag-handle{flex:none;min-width:var(--control);min-height:var(--control);padding:0;border-color:transparent;background:transparent;color:var(--muted);cursor:grab;touch-action:none}
@@ -2798,9 +2805,10 @@ dialog button[aria-disabled=true]{opacity:.7;cursor:progress}
 .reordering>.dragged{position:relative;z-index:1;box-shadow:var(--shadow-2)}
 @media (pointer:coarse),(max-width:760px){:is(.list,.entry) .drag-handle{min-width:var(--control-touch);min-height:var(--control-touch)}}
 @media (max-width:700px){
- .view-bar>.menu-wrap{flex:1}
+ /* the name and "Edit view" share the first line, and the modes and the save state have their own */
+ .view-bar>.menu-wrap{flex:1 1 150px}
  .view-picker{width:100%;justify-content:space-between}
- .view-save{flex-basis:100%;margin-left:0}
+ .view-bar>:is(.mode-switch,.view-save){flex:0 0 100%;margin-left:0}
 }
 @media (forced-colors:active){.reordering>.dragged{outline:2px solid Highlight;outline-offset:-2px}}
 /* the filters of the open view (filter-strip.js) */
@@ -2976,7 +2984,9 @@ dialog:has(.memo-large):not(.shell-sheet){max-width:min(800px,calc(100vw - 32px)
    scrolls, and always the light colours, also where the person or the theme chose dark. */
 @media print{
  .item-panel{display:none}
- :root:has(.flex-table){color-scheme:light!important}
+ :root:has(.flex-table){color-scheme:light!important;background:Canvas}
+ /* a colour that changes gradually would still be the dark one when the sheet is drawn */
+ :root:has(.flex-table),:root:has(.flex-table) *,:root:has(.flex-table) *::before,:root:has(.flex-table) *::after{transition:none!important;animation:none!important}
  :root:has(.flex-table) body{padding:0;background:Canvas}
  body:has(.flex-table)>:not(.page),
  .page:has(.flex-table) :is(.crumbs,.side,.side-open,.list-actions,[data-site-header],[data-chrome],[data-site-footer]),
@@ -2996,7 +3006,22 @@ dialog:has(.memo-large):not(.shell-sheet){max-width:min(800px,calc(100vw - 32px)
  .flex-table>tbody>tr{break-inside:avoid}
  .flex-table>tbody>tr.details-row{break-inside:auto}
  table.flex-table>tbody>tr:is(.just-changed,.open-row)>td{background:none}
- .flex-table .link-button{color:var(--text)}
+ .flex-table .link-button{display:inline;min-width:0;min-height:0;color:var(--text);font:inherit}
+ .flex-table .choice-badge{margin-bottom:0}
+ /* what gives way so that every column fits an upright sheet, about 700 pixels. Lines break between words
+    only, and in a number or amount not at all; text and lookups may break within a word, but keep room
+    for a short one. */
+ table.flex-table>*>tr>*{overflow-wrap:break-word}
+ .flex-table td:is([data-kind=text],[data-kind=lookup]){min-width:9ch;overflow-wrap:anywhere}
+ .flex-table td:is([data-kind=number],[data-kind=currency]){white-space:nowrap}
+ /* from seven columns (and the four around them that hold no value): smaller type and padding */
+ table.flex-table:has(>colgroup>col:nth-child(11))>*>tr>*{padding:var(--space-1);font-size:var(--text-xs)}
+ .flex-table:has(>colgroup>col:nth-child(11)) .choice-badge{padding:0 var(--space-1);font-size:var(--text-xs)}
+ .flex-table:has(>colgroup>col:nth-child(11)) td:is([data-kind=text],[data-kind=lookup]){min-width:6ch}
+ /* from ten columns text keeps no room, and from eight that are not text anything may break: better that
+    than cut off */
+ .flex-table:has(>colgroup>col:nth-child(14)) td:is([data-kind=text],[data-kind=lookup]){min-width:0}
+ table.flex-table:has(td:nth-child(8 of [data-kind]:not([data-kind=text],[data-kind=lookup])))>*>tr>*{overflow-wrap:anywhere;white-space:normal}
  [aria-busy=true]>:is(.scroll>.flex-table,.items-area){opacity:1}
  .items-area{print-color-adjust:exact;-webkit-print-color-adjust:exact}
  /* each lane under the one before, with its cards side by side */

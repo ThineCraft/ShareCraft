@@ -26,15 +26,15 @@ const named = (fields) => fields.map(({ id, name }) => [id, name]);
 /**
  * The settings of `mode`, or `null` for the table, which has none. `fields` are the item's own visible
  * fields as `{ id, name, kind }`. `chips` are the settings the chips are drawn with now and `kanban` the
- * view's, or `null`. `changed()` is called with every change. `hint` and `announce` are for the order of
- * the lanes (order-list.js).
+ * view's, or `null`. `changed()` is called with every change. `announce` is for the order of the lanes
+ * (order-list.js).
  *
  * Returns `{ element, focus(), read() }`. `read` gives `{ chips, kanban }` for the event `edit_view`, with
  * `null` for what stays as it is.
  */
-export function modeSettings({ mode, fields, chips, kanban, changed, hint, announce }) {
+export function modeSettings({ mode, fields, chips, kanban, changed, announce }) {
   if (mode === 'chips') return chipSettings({ fields, chips, changed });
-  if (mode === 'kanban') return laneSettings({ fields, kanban, changed, hint, announce });
+  if (mode === 'kanban') return laneSettings({ fields, kanban, changed, announce });
   return null;
 }
 
@@ -60,7 +60,7 @@ function chipSettings({ fields, chips, changed }) {
   };
 }
 
-function laneSettings({ fields, kanban, changed, hint, announce }) {
+function laneSettings({ fields, kanban, changed, announce }) {
   const offered = fields.filter(isSingleChoice);
   if (offered.length === 0) return nothingToChoose('kanban');
 
@@ -77,9 +77,10 @@ function laneSettings({ fields, kanban, changed, hint, announce }) {
   const before = JSON.stringify([kanban?.column, orders.get(shown.id)]);
 
   const column = picker('Lanes from', named(offered), shown.id);
+  const hint = h('p', { class: 'meta', id: 'view-lanes-hint' }, 'The order of the lanes. Drag a handle to move a lane, or use the arrow keys, Home and End on it. Items without a value come last.');
   const lanes = orderList({
     label: 'Lanes',
-    hint,
+    hint: hint.id,
     content: (lane) => choiceBadge(shown.kind, lane.name),
     changed,
     announce,
@@ -98,7 +99,7 @@ function laneSettings({ fields, kanban, changed, hint, announce }) {
   return {
     element: h('div', { class: 'mode-settings' },
       column.element,
-      h('p', { class: 'meta' }, 'Order of the lanes. Items without a value come last.'),
+      hint,
       lanes.element),
     focus: column.focus,
     read() {

@@ -113,7 +113,6 @@ export function editView({ name, canRename, columns, mode, atMode, opener, submi
   // Read aloud from within the dialog, as the page behind it is not read.
   const live = h('p', { class: 'visually-hidden', role: 'status' });
   const order = {
-    hint: hint.id,
     changed: () => say(null),
     announce: (text) => {
       live.textContent = text;
@@ -129,7 +128,7 @@ export function editView({ name, canRename, columns, mode, atMode, opener, submi
     });
     return h('label', { class: 'check switch' }, shown, h('span', {}, column.name));
   }
-  const list = orderList({ label: 'Columns', content: columnSwitch, ...order });
+  const list = orderList({ label: 'Columns', hint: hint.id, content: columnSwitch, ...order });
   list.show(columns);
   const settings = modeSettings({ ...mode, ...order });
 
@@ -142,9 +141,9 @@ export function editView({ name, canRename, columns, mode, atMode, opener, submi
     settings?.element,
     hint,
     list.element,
-    line,
     live,
-    h('div', { class: 'row end view-editor-buttons' }, removal, cancel, button),
+    // Always in view. The rest scrolls under it.
+    h('div', { class: 'view-editor-foot' }, line, h('div', { class: 'row end view-editor-buttons' }, removal, cancel, button)),
   );
 
   box?.control.addEventListener('input', () => box.say(null));
