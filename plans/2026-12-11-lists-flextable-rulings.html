@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lists FlexTable: rulings, what was left, and what you decide</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1000px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:560px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+td.no{white-space:nowrap;font-variant-numeric:tabular-nums}
+tbody tr:nth-child(even){background:var(--band)}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+@media print{:root{--bg:#fff;--fg:#000;--band:#f0f0f0;--head:#e4e4e4;--line:#999;--code:#eee;--card:#f6f6f6;--accent:#000;--muted:#333}tr{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<h1>Lists FlexTable: rulings, what was left, and what you decide</h1>
+<p class="sub">The list page rebuilt on a table with its rules in Rust, branch <code>lists-flextable</code> from <code>main</code> at <code>2b682ea</code>, 11 to 13 December 2026. Design: <a href="2026-12-11-lists-flextable-design.html">the FlexTable design</a> (D225 to D245). Plan: <a href="2026-12-11-lists-flextable-plan.html">the plan</a>. How it is built: section 46 of <a href="../BUILDING.html#lists">BUILDING.html</a>.</p>
+
+<div class="note"><p>This record was written from what the code does at the last commit of the branch, not from what the plan intended. Where they differ, the code wins, and the entry says so. Nothing is pushed, merged or deployed.</p>
+<p>The first table gives every decision made while the work ran, where the plan, the design or a review left a choice open: what was decided, why, and what it costs if it turns out wrong. Three of them were corrected later and appear once, in their final form: 13 (the save body), 27 and 29 (one entry; 29 replaced 27) and 31 (when a half-typed cell is finished). The second table lists what was found and left undone on purpose. The third lists what could not be checked and why. The last lists what you should decide.</p></div>
+
+<h2 id="rulings">Rulings</h2>
+<div class="scroll"><table>
+<thead><tr><th>No.</th><th>What was decided</th><th>Why</th><th>Cost if wrong</th></tr></thead>
+<tbody>
+<tr><td class="no">1</td><td>The code that reads and compares decimal numbers moved into the shared rules crate first, and the filter drafts use it.</td><td>The filter drafts needed it before the rest of the value code was moved.</td><td>Nothing lost.</td></tr>
+<tr><td class="no">2</td><td>The three parts of what is drawn (the view bar, the rows, the panel) began as empty shapes, and the later pieces of work filled them in.</td><td>Each later piece defines its own fields.</td><td>Nothing lost.</td></tr>
+<tr><td class="no">3</td><td>A change to a view that needs new rows only set a flag at first. The code that asks for the rows came with the rows piece.</td><td>It let the view code be tested alone.</td><td>A little rework.</td></tr>
+<tr><td class="no">4</td><td>A currency value keeps the server&rsquo;s own sentence, &ldquo;Enter a decimal amount.&rdquo;. The filter dialogs say &ldquo;Enter a decimal number.&rdquo; for numbers and currencies alike.</td><td>The server&rsquo;s sentences must stay word for word.</td><td>One string.</td></tr>
+<tr><td class="no">5</td><td>A view someone made on purpose, deleted in another window, is made again with the same name when they save a change to it.</td><td>The design says nothing a person did is lost, and is silent on this case.</td><td>One branch of code.</td></tr>
+<tr><td class="no">6</td><td>Every commit ends with the owner&rsquo;s standing attribution line.</td><td>It is the standing rule for this project.</td><td>Nothing to undo.</td></tr>
+<tr><td class="no">7</td><td>&ldquo;Last 999 years&rdquo; on 0005-01-01 starts at -0994-01-01, not at the earliest date the code can hold. The plan&rsquo;s example was wrong.</td><td>The date library reaches year -9999. Clamping is tested at a date that really overflows.</td><td>One expected value.</td></tr>
+<tr><td class="no">8</td><td>Spaces around a typed number are cut off in a filter draft. Two reasons got fixed wording: &ldquo;Enter a date, such as 2026-12-05.&rdquo; and &ldquo;This filter does not suit this column.&rdquo;.</td><td>The typed-number rule also ignores spaces, so the two agree.</td><td>Two strings.</td></tr>
+<tr><td class="no">9</td><td>&ldquo;Next N months&rdquo; and &ldquo;Next N years&rdquo; end with the Nth month or year after the present one.</td><td>It is the rule in section 6 of the design.</td><td>One function.</td></tr>
+<tr><td class="no">10</td><td>Five small faults in the date code (one of them could stop the program for a count above 19,998 years) were fixed in their own commit before the next piece built on it.</td><td>Later code uses those functions.</td><td>One small commit.</td></tr>
+<tr><td class="no">11</td><td>The copy of the decimal comparison in the server&rsquo;s schema code was replaced by the shared one.</td><td>The shared crate exists to hold one copy of each rule.</td><td>Small.</td></tr>
+<tr><td class="no">12</td><td>Hidden and read-only fields stay in the form model and in what is sent, as the old page did. The page must not draw hidden fields.</td><td>If a hidden value is left out of a save, the server clears it.</td><td>Lost data, if reversed.</td></tr>
+<tr><td class="no">13</td><td>A save sends only <code>values</code> and <code>groups</code>, plus the item&rsquo;s <code>version</code> when editing; the server refuses anything more. When a value check names a group, the panel shows the 1,000-entries sentence. (The first version of this ruling said the type id and version go in the save body. That was wrong, and was corrected.)</td><td>The item routes refuse unknown members.</td><td>One branch of code.</td></tr>
+<tr><td class="no">14</td><td>The form says &ldquo;This value is required.&rdquo; (the design&rsquo;s words) while the server keeps &ldquo;A value is required.&rdquo;.</td><td>Both are as already approved.</td><td>Two strings.</td></tr>
+<tr><td class="no">15</td><td>Small faults in the value and form tests were fixed in their own commit before the next piece of work.</td><td>The panel builds on them.</td><td>One small commit.</td></tr>
+<tr><td class="no">16</td><td>Making an automatic copy of a shared view that is already gone saves it as an ordinary personal view, with no link to a shared view, instead of refusing.</td><td>Nothing a person did should be lost.</td><td>One branch of code.</td></tr>
+<tr><td class="no">17</td><td>Publishing over a shared view that no longer exists answers <code>409 shared_view_changed</code>. It does not make a new shared view.</td><td>The manager&rsquo;s copy was based on something that was deleted.</td><td>One branch of code.</td></tr>
+<tr><td class="no">18</td><td>An automatic copy whose shared view is not among the list&rsquo;s shared views is read as an ordinary view.</td><td>A delete that stops halfway then leaves no dead link.</td><td>One function.</td></tr>
+<tr><td class="no">19</td><td><code>base</code> is stored only on automatic copies. The page may change it when a person keeps their copy, but never <code>auto</code> or <code>parent</code>.</td><td>Section 7 of the design.</td><td>None known.</td></tr>
+<tr><td class="no">20</td><td>Four faults found in the server&rsquo;s view code (an unfinished write when a request is dropped, no cap on stored view parts, a needless copy of the shared record on every save, a repeated publish counted as a failure) were fixed in their own commit before the page work.</td><td>The new page saves every 800 ms after a change.</td><td>One commit.</td></tr>
+<tr><td class="no">21</td><td>The list page&rsquo;s WebAssembly has its own build settings (smallest code, full link-time optimisation, one code unit, abort on panic), and its name sections are removed. It measured 465,773 bytes then. The document editors&rsquo; build is unchanged. The limit was 500,000 bytes; the owner raised it (see 35).</td><td>The design called 500 KB a target, and the first build was 744,246 bytes.</td><td>None for the editors. If later pieces had passed the limit, the plan was to look at tagged enums first and then tell the owner the real number.</td></tr>
+<tr><td class="no">22</td><td>A failed import of the page&rsquo;s script also fetches both files again and reloads once, under the same marker, and then reports the page as missing parts. The plan said no fetch.</td><td>Hashed names in the generated script make an old script fail before the version check.</td><td>One branch of code.</td></tr>
+<tr><td class="no">23</td><td>Every event carries <code>new_id</code>, a fresh identifier made by the page.</td><td>Rust may not make identifiers, and a first change or a 404 answer needs one to create a view.</td><td>One field in the envelope.</td></tr>
+<tr><td class="no">24</td><td>The shared reader for tagged JSON (<code>table-core/src/json.rs</code>) stays, and the server keeps using it.</td><td>Two readers for one stored format would be riskier. The reader refuses serde attributes, and all 16 variants are compared with serde&rsquo;s own reader.</td><td>Not recorded.</td></tr>
+<tr><td class="no">25</td><td>No more size savings that change code shared with the server. If later pieces passed 500,000 bytes after cheap savings inside <code>table-client</code>, the work would finish and report the number for the owner to decide.</td><td>Shared code carries more risk than a larger file.</td><td>The owner&rsquo;s decision (taken: see 35).</td></tr>
+<tr><td class="no">26</td><td>When a read of the rows fails, the old rows stay only if they were read with the same filters, sort and pins as the open view. Otherwise the table is empty and says why.</td><td>The old page shows no rows under new filters, and old rows would pass for the new ones.</td><td>An empty table where an old, wrong one might have helped.</td></tr>
+<tr><td class="no">27 and 29</td><td>Changed fields are noticed in the page only. A type counts as changed when an answer carries a newer type version, or when a value that was sent is missing from the stored item after a save, whatever the version. Save is refused once the change is known. After a save that went through, the panel stays open and says what may be missing, because the server does not say so for items. (29 replaced 27, which spoke only of the version.)</td><td>The server does not report dropped values on item saves.</td><td>A value typed into a field that was removed meanwhile is reported, not prevented.</td></tr>
+<tr><td class="no">28</td><td>For changed fields the message asks the person to reload the page. The panel&rsquo;s own Reload button is for conflicts only.</td><td>Reloading the item would not bring the new fields.</td><td>One sentence.</td></tr>
+<tr><td class="no">30</td><td>&ldquo;Saved. This item isn&rsquo;t on this page.&rdquo; is said whenever there is more than one page and the saved item is not on the page shown.</td><td>The page cannot know whether the filters leave the item out or it is on another page.</td><td>The message can be wrong about where the item is.</td></tr>
+<tr><td class="no">31</td><td>A cell that is half typed is finished (saved) first only before events the person causes: clicks, keys and menus. Never before an answer, the save timer, a confirmation or leaving. (An earlier note said before every event; that was corrected.)</td><td>Otherwise half-typed text would be saved by something the person did not do.</td><td>Not recorded.</td></tr>
+<tr><td class="no">32</td><td>The fixes to the first drawing pieces went to a fresh, more capable worker, not back to the cheaper one. Later drawing pieces used the more capable worker; the cheaper one only where the work was mechanical.</td><td>Twelve serious faults in drawing code showed it needs judgment.</td><td>More cost, fewer rounds.</td></tr>
+<tr><td class="no">33</td><td>Settings dropped because they no longer fit the list were not to be shown, since the design names no place. <strong>The code now differs:</strong> a note above the items says how many (&ldquo;1 filter or other setting of this view no longer applies.&rdquo;, <code>web/flex-views.js</code> lines 222 to 227), and the browser check passed it.</td><td>The note about changed fields already appears, and the design named no place.</td><td>A person may wonder where a filter went; now they are told.</td></tr>
+<tr><td class="no">34</td><td>Columns in the view editor are drawn as real on/off switches, with CSS limited to the new page&rsquo;s dialogs, so <code>list.html</code>&rsquo;s other controls stay as they are.</td><td>The approved design draws on/off, and a switch role alone still looks like a tick box.</td><td>A few lines of CSS.</td></tr>
+<tr><td class="no">35</td><td>The owner raised the WebAssembly limit to 800,000 bytes before compression. <code>cargo xtask web</code> writes a <code>.gz</code> copy beside each WebAssembly file, the server hands it out to browsers that accept gzip, and the package carries it. Nothing is compressed per request. A copy is never older than its file.</td><td>No work per request, nothing secret compressed together with a person&rsquo;s input, and no new crate.</td><td>One build step.</td></tr>
+<tr><td class="no">36</td><td>Columns are dragged in the view editor only, not by their headings in the table.</td><td>The design (D229, sections 5 and 7) and the owner&rsquo;s words ask for dragging instead of Up and Down buttons, and the editor does that.</td><td>An axis option in the drag code and moving the cells along. See the decisions below.</td></tr>
+<tr><td class="no">37</td><td>Printing leaves out the view&rsquo;s name and the cards behind &ldquo;Show more&rdquo;. The list&rsquo;s name and the rows on screen are printed.</td><td>The design says the rows on screen, without toolbars.</td><td>A line in the print rules.</td></tr>
+<tr><td class="no">38</td><td>A printed table with eight or more number, date or choice columns may break inside numbers.</td><td>They cannot all fit upright on a sheet, and a cut-off number is worse.</td><td>Landscape paper or smaller type in the print rules. See the decisions below.</td></tr>
+<tr><td class="no">39</td><td>Some helpers moved out of the old page files into modules of the new page, so that the old files could go.</td><td>The plan said both files go.</td><td>None. They are moves only.</td></tr>
+<tr><td class="no">40</td><td><code>list.js</code> and <code>style.css</code> carry <code>?v=2</code> in <code>list.html</code>. The scripts <code>list.js</code> imports carry no number.</td><td>It protects this upgrade: browsers and Cloudflare may keep the old two files for hours. New modules have new addresses.</td><td>A stale older module for up to 4 hours after a later upgrade. See the decisions below.</td></tr>
+<tr><td class="no">41</td><td>The checks at the end were done in parts: the speed test and the carried small points; the browser checks; then these documents once both results were in.</td><td>The documents need both results.</td><td>None.</td></tr>
+<tr><td class="no">42</td><td>The kanban reading of a very long list stays as it is: it reads every match in windows of 200, up to four times when others keep changing items. It took 366 s for 100,000 items with no filter or sort.</td><td>The approved design says kanban still loads every match, and the old page read the same windows.</td><td>Kanban is unusable on lists of that size. See the decisions below.</td></tr>
+</tbody>
+</table></div>
+
+<h2 id="left">Left undone on purpose</h2>
+<p>Each was checked against the code at the last commit of the branch. Open means the code still has it.</p>
+<div class="scroll"><table>
+<thead><tr><th>Where</th><th>What is left</th><th>Effect today</th><th>Checked</th></tr></thead>
+<tbody>
+<tr><td>Server, view code</td><td>A repeated publish that answers success does not write the missed audit event, and its name check uses <code>trim()</code> rather than the checked name.</td><td>Harmless. The repeat changes nothing stored.</td><td>Open (<code>crates/server/src/lists/views.rs</code> 323 to 334).</td></tr>
+<tr><td>Server, view code</td><td>Unlinking a copy from its shared view is written out in several places.</td><td>None, but a change must be made in each.</td><td>Open: <code>views.rs</code> (<code>unlinked</code>), <code>list_views.rs</code> in <code>records</code> (update, detached copy, <code>clear_personal_view_parent</code>).</td></tr>
+<tr><td>Tests</td><td>The test of a copy made while its name is being taken waits 500 ms instead of racing for real.</td><td>It can pass without testing the race.</td><td>Open (<code>crates/records/tests/list_views.rs</code> 408 to 428).</td></tr>
+<tr><td>Imports</td><td>Two <code>pub use</code> lines stand apart from the other imports in <code>revisions</code>.</td><td>Looks untidy only.</td><td>Open (<code>meta.rs</code> 7, <code>tree.rs</code> 33).</td></tr>
+<tr><td>Checks in CI</td><td>CI builds the browser crates with <code>cargo xtask wasm</code>, in a debug build. The page&rsquo;s build settings and the 800,000-byte limit are checked only by <code>cargo xtask web</code> or by packaging.</td><td>A page that grows past the limit is found when someone builds, not in CI.</td><td>Open (<code>xtask/src/main.rs</code> 308 to 314; <code>.github/workflows/check.yml</code> line 100).</td></tr>
+<tr><td>Loading the WebAssembly</td><td>A package whose <code>protocol()</code> throws is reported as a version mismatch, not as missing.</td><td>The wrong sentence in a rare case.</td><td>Open (<code>web/table-wasm.js</code> 52 to 56).</td></tr>
+<tr><td>Loading the page</td><td>No message when one of the page&rsquo;s own modules is missing. <code>table-wasm.js</code> itself is not fetched again on a mismatch. Starting the page (<code>list.js</code>) has no automated test.</td><td>A blank page where one script is missing; an old <code>table-wasm.js</code> could keep a mismatch.</td><td>Open (<code>list-source.js</code> 12 lists only the package files; <code>list-page.test.mjs</code> reads <code>list.html</code> only).</td></tr>
+<tr><td>Copies of views</td><td>If the first answer to a copy&rsquo;s first save is lost, the shared view is then deleted and the stored name differs, a copy may exist twice. &ldquo;Mine&rdquo; and &ldquo;Mine (2)&rdquo; may both exist when another tab changed the stored view first. Delete may say a view is gone when another tab renamed it, or when it is stored as &ldquo;X (mine)&rdquo;.</td><td>Nothing is lost. The person can delete one.</td><td>Accepted; not changed.</td></tr>
+<tr><td>Kanban</td><td>After the third repeat of a reading, a card that was saved may show though it no longer matches; changes that leave the total the same and repeat no row can leave a card missing until Refresh.</td><td>Rare and clears with Refresh.</td><td>Accepted (<code>crates/table-client/src/rows.rs</code> 40 to 41).</td></tr>
+<tr><td>Item panel</td><td>A lost answer plus a field removed from a parent type ends in a conflict that names the person themselves.</td><td>Confusing wording in a rare case.</td><td>Accepted.</td></tr>
+<tr><td>Item routes</td><td>The server&rsquo;s no-change answer carries the old type version, and item routes do not take a type version at all (see the decisions below).</td><td>A value typed into a removed field is dropped without a message from the server.</td><td>Open (<code>crates/server/src/lists/items.rs</code> 252 to 256).</td></tr>
+<tr><td>Speed test</td><td>Each of the two tests fills its own list of 100,000 items. The kanban test has no threshold, and times only an unsorted, unfiltered reading.</td><td>The setup is done twice and takes minutes. Kanban time is not guarded.</td><td>Open (<code>crates/server/tests/scale.rs</code>).</td></tr>
+<tr><td>Script tests</td><td><code>polling_stops_when_disconnected</code> in <code>web/editor-host.test.mjs</code> (not part of the lists work) failed in 2 of 6 full runs, and then <code>node --test</code> never ended.</td><td>It could stop CI.</td><td>Open (the test is still there, line 609).</td></tr>
+<tr><td>Local test runs</td><td>The list tests of the server time out during set-up at 16 threads on the development machine, on the earlier commits too. Use <code>--test-threads=4</code> there. The pool timeouts of the read-only source tests were not compared with CI.</td><td>Slow local runs.</td><td>Open; CI has not run this branch.</td></tr>
+<tr><td>Design non-goals</td><td>Showing other people&rsquo;s item changes as they happen, merging two people&rsquo;s edits field by field, changing a column&rsquo;s kind, and building filters on repeating-group fields in the page. A stored group filter is kept and shown.</td><td>As before. They belong to later lists work.</td><td>As the design says.</td></tr>
+</tbody>
+</table></div>
+<p>Closed since they were noted, by reading the code: the missing test for a copy of a deleted shared view (<code>a_copy_of_a_deleted_shared_view_is_an_ordinary_view</code>); the stale comment on <code>dropped</code>; the open cell being measured for column width; the filter limits rounded in a chip; and the automatic reading of the rows, which now stops after two failures in a row.</p>
+
+<h2 id="unchecked">Could not be checked, and why</h2>
+<p>From the check in a browser with two accounts (the second also tried as a Visitor), at 1280 and 375 px, in all seven built-in themes, light and dark.</p>
+<div class="scroll"><table>
+<thead><tr><th>What</th><th>Why it could not be checked</th><th>What stands in for it</th></tr></thead>
+<tbody>
+<tr><td>Forced colours, and reduced motion</td><td>The browser pane cannot switch them on.</td><td>The style rules, which name system colours and turn the animation off.</td></tr>
+<tr><td>Real touch, including dragging a card or an entry with a finger</td><td>Clicks reach the page as mouse clicks.</td><td>Mouse and pen dragging, and the unit tests of the touch path.</td></tr>
+<tr><td>A real print preview</td><td>The pane has none.</td><td>Reading the print rules, and checking that every one is limited to pages with the new table.</td></tr>
+<tr><td>The &ldquo;Updating structure&rdquo; notice</td><td>It was over too quickly with 121 items.</td><td>Unit tests.</td></tr>
+<tr><td>A page with one of its own scripts missing, and a second version mismatch</td><td>They cannot be produced from the page.</td><td>Unit tests.</td></tr>
+<tr><td>A file&rsquo;s History page after the old style rules were removed</td><td>The library was empty.</td><td>Comparing its style classes with the new style sheet.</td></tr>
+<tr><td>The lanes while offline</td><td>The attempt did not trigger a read.</td><td>Unit tests.</td></tr>
+<tr><td>The contrast of the row-number links in dark themes, and of &ldquo;(default)&rdquo; in the view menu in light paper themes, after the fixes</td><td>Seen by eye in dark; the exact numbers come from tests only.</td><td>The new contrast tests.</td></tr>
+<tr><td>The whole test run on GitHub</td><td>Nothing is pushed.</td><td>Each part was tested by itself while it was built. Formatting and lints are clean.</td></tr>
+<tr><td>The last review of the final fixes</td><td>Its review was still running when this was written.</td><td>The fixes were checked in the browser.</td></tr>
+</tbody>
+</table></div>
+<p>What was checked and passed (second round, at <code>3232cd4</code>, and again after the fixes): a new item with a date-and-time default, a locked field, several choices and nested groups; required fields left empty; adding entries to nested groups; text with markup staying text; a lane over 50 cards; a refused card move; a changed type, with &ldquo;Use the new one&rdquo;; a filter on a field that left the type; saving with the server really stopped, with its message, banner and typed values kept, and saving again; reading another page after a failure; restoring a version from before a field was removed; dragging nested entries; the Visitor role with no editing controls; the view bar with two people; and contrast in every theme and in light and dark, with no sideways overflow at 375 px. The whole page loaded in about 0.45 s on a quiet machine. Four faults were found (the failed-read message below the last row, rows staying empty after Retry, two contrast faults) and fixed.</p>
+
+<h2 id="decide">What you decide</h2>
+<div class="scroll"><table>
+<thead><tr><th>Question</th><th>Today</th><th>The choice and what each costs</th></tr></thead>
+<tbody>
+<tr><td>Should the item routes take an optional <code>type_version</code> and answer <code>409 type_changed</code> before writing?</td><td>They do not. If a list&rsquo;s fields changed while a form was open, the server drops a value typed into a removed field. The page notices afterwards and says what may be missing (rulings 27 and 29).</td><td>Yes: the value is never lost, and the page can ask for a reload first. It is a server change to every item save, and the server&rsquo;s no-change answer would carry the current type version. No: what is said after the save stays as the only protection.</td></tr>
+<tr><td>Cloudflare &ldquo;Respect Existing Headers&rdquo; before melli is upgraded?</td><td>The server sends scripts with <code>no-cache</code>, but Cloudflare keeps them for about 4 hours. <code>?v=2</code> protects this upgrade only.</td><td>Turn it on: a changed script is fresh at once, in later upgrades too, and the numbers stop mattering. Leave it: after a later upgrade that changes an older imported module, a stale copy may last up to 4 hours unless the number in <code>list.html</code> is raised and the module is renamed.</td></tr>
+<tr><td>Wide printed tables splitting numbers</td><td>From the eighth number, date or choice column a number may break across two lines (ruling 38).</td><td>Print wide tables on landscape paper, or in smaller type, so numbers stay whole. It costs rules in the print styles and a smaller print for everything. Or keep as it is.</td></tr>
+<tr><td>The view&rsquo;s name on printouts</td><td>The list&rsquo;s name and the rows print; the view&rsquo;s name does not (ruling 37).</td><td>Add it as a line under the title. A line in the print rules. Without it, a printout does not say which view it shows.</td></tr>
+<tr><td>Dragging headings in the table itself</td><td>Columns are put in order in the view editor only (ruling 36). Headings are not dragged.</td><td>Allow dragging a heading as FlexTable does. It needs an axis option in the drag code and the cells moving along, and a way for the keyboard to do the same.</td></tr>
+<tr><td>A faster kanban for very long lists</td><td>One reading of 100,000 items takes about 6 minutes, and up to four such readings if others keep changing items (ruling 42).</td><td>A server answer for each lane, with its count and its first cards, so the board draws at once and loads more on request. It is a new route and a change to how lanes read. Otherwise, a limit on the cards, or leave it for lists of the size where it is not used.</td></tr>
+<tr><td>Pushing the branch, merging it and putting it on melli</td><td>Nothing is pushed, merged or deployed.</td><td>Push first, so the whole test run on GitHub can run. Going back to an older ShareCraft after anyone saves a view with chips or a counted date needs a backup, so take one before the upgrade.</td></tr>
+</tbody>
+</table></div>
+</main>
+</body>
+</html>
