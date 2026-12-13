@@ -1,6 +1,6 @@
 // The list page on the Rust table client. Reachable only by its address until it replaces list.html.
 // This module loads the list and the WebAssembly, creates the parts that draw and send, and starts
-// the client. The parts that come later (cards and lanes) hook in here.
+// the client.
 
 import { api, confirmDialog, messageFor, queryId, regionalSettings, requireMe, seg, setupTopbar, showCrumbs, siteChrome } from './common.js';
 import { create as createPanel } from './item-panel.js';
@@ -9,6 +9,7 @@ import { hydrateResolved, visibleRootFields } from './list-page-model.js';
 import { formatValue } from './list-values.js';
 import { listSource, packageRefetch } from './list-source.js';
 import { create as createStrip } from './filter-strip.js';
+import { create as createCards } from './flex-cards.js';
 import { create as createPager } from './flex-pager.js';
 import { create as createTable } from './flex-table.js';
 import { create as createViewBar, shouldWarn } from './flex-views.js';
@@ -84,22 +85,26 @@ async function boot() {
   const send = (event) => port.send(event);
   // A toast lies over the page, so nothing moves, and is read aloud once. Several in a row show as one.
   const say = (text) => showToast(text, { replace: true });
+  // The items are in the table, or in its place on chips or cards.
+  const focusItems = (target) => cards.focus(target) || table.focus(target);
+  const ownFields = visibleRootFields(config.resolved).map(({ column }) => column);
+  const everyColumn = collectColumns(config.resolved.root, new Map());
   const bar = createViewBar({
     root: $('views-root'),
     send,
     attempt: (event, judge) => port.attempt(event, judge),
-    fields: visibleRootFields(config.resolved).map(({ column }) => ({ id: column.id, name: column.name })),
+    fields: ownFields,
     hooks: { say },
   });
   const strip = createStrip({
     root: $('filters-root'),
     send,
-    columns: collectColumns(config.resolved.root, new Map()),
+    columns: everyColumn,
     source,
     wasm,
     locale: settings.language,
     today: () => todayIn(settings.timeZone),
-    hooks: { say, rows: () => table.focus('rows') },
+    hooks: { say, rows: () => focusItems('rows') },
   });
   const pager = createPager({ root: $('pager-root'), send, format });
   const table = createTable({
@@ -107,7 +112,22 @@ async function boot() {
     send,
     format,
     groups: config.resolved.root.groups,
-    hooks: { filter: strip.open, history: (row) => panel.openHistory(row) },
+    hooks: { filter: strip.open, history: (row) => panel.openHistory(row), rows: () => cards.focus('rows') },
+  });
+  const cards = createCards({
+    root: $('cards-root'),
+    send,
+    format,
+    columns: everyColumn,
+    fields: ownFields,
+    // Rust takes an item's title from the first text field, whether it is hidden or not.
+    titleColumn: config.resolved.root.fields.find(({ column }) => column?.kind.kind === 'text')?.column.id,
+    hooks: {
+      filter: strip.open,
+      history: (row) => panel.openHistory(row),
+      edit: bar.edit,
+      rows: () => table.focus('rows'),
+    },
   });
   const asking = { request: api, listId: () => listId };
   const panel = createPanel({
@@ -127,10 +147,10 @@ async function boot() {
     bin: (parts) => createBin({ ...asking, can: () => listInfo.can, ...parts }),
     hooks: {
       say,
-      focusRow: table.focusRow,
+      focusRow: (row) => cards.focusRow(row) || table.focusRow(row),
       focusRows() {
-        table.focus('rows');
-        // The items are not shown as rows, or there are none.
+        focusItems('rows');
+        // There is nothing to take it.
         if (document.activeElement === document.body) bar.focus();
       },
     },
@@ -150,6 +170,7 @@ async function boot() {
       strip.draw(screen);
       pager.draw(screen);
       table.draw(screen);
+      cards.draw(screen);
       panel.draw(screen);
     },
     cell: table.cell,
@@ -164,9 +185,12 @@ async function boot() {
       focus(target) {
         if (target === 'views') bar.focus();
         else if (target === 'panel' || target?.field) panel.focus(target);
-        else table.focus(target);
+        else focusItems(target);
       },
-      highlight: (row) => table.highlight(row),
+      highlight(row) {
+        table.highlight(row);
+        cards.highlight(row);
+      },
       remember: remembered.set,
     },
   });

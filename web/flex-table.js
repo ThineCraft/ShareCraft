@@ -2,14 +2,15 @@
 // decides what the table shows. Every row, cell and button is kept for as long as its item or column
 // is there, and drawn again only where it changed, so the focus, typed text and selected text stay.
 // The widths are in column-widths.js, the open cell in cell-editor.js, and the line above the table in
-// flex-pager.js. Chips and lanes replace the table; while they are on screen it is hidden.
+// flex-pager.js. In the modes chips and kanban, flex-cards.js shows the items and the table is hidden;
+// the message under the items and its Refresh button are for every mode.
 
 import { createCellEditor } from './cell-editor.js';
-import { choiceBadge } from './choice-badge.js';
 import { contentWidths, createColumnWidths } from './column-widths.js';
 import { h } from './common.js';
 import { readOnlyGroup } from './item-groups.js';
-import { childFor, keyed } from './keyed.js';
+import { direction, drawCommands, iconButton, label, markChanged, runCommand, sortMark, valueContent } from './item-parts.js';
+import { childFor, drawnFrom, keyed } from './keyed.js';
 import { rowClick } from './row-click.js';
 import { viewKey } from './same-view.js';
 import { icon } from './table-icons.js';
@@ -19,21 +20,12 @@ export function emptyMessage(filtered) {
   return filtered ? 'No items match the filters.' : 'There are no items.';
 }
 
-// The buttons of a row's last column: the icon, and the label before the item's title. Pin and Unpin
-// are one button, so that it keeps the focus when the one becomes the other.
-const ROW_BUTTONS = {
-  edit: { icon: 'edit', label: 'Edit' },
-  history: { icon: 'history', label: 'History of' },
-  pin: { icon: 'pin', label: 'Pin' },
-  unpin: { key: 'pin', icon: 'pin', label: 'Unpin' },
-  delete: { icon: 'delete', label: 'Delete' },
-};
-
 /**
  * Draws the table in `root`. `send(event)` passes an event on. `format.text(column, value)` writes a
  * value in the viewer's locale and time zone. `groups` are the groups of the list's type, for the
  * details under a row. `hooks.history(row)` opens an item's history and `hooks.filter(column, button)`
- * a column's filter; a missing one does nothing. `measure` is for tests.
+ * a column's filter, and `hooks.rows()` puts the focus on the items while the table is hidden; a missing
+ * one does nothing. `measure` is for tests.
  *
  * Returns `{ draw(screen), cell, focus(target), focusRow(row), highlight(row) }`; `cell` is what
  * table-port.js needs to know of the open cell. `focusRow` puts the focus on a row's number and returns
@@ -57,16 +49,13 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
   let shown = { view: null, rows: [], columns: [], details: [], cell: null };
   let viewsFailed = false;
 
-  // What each element was last drawn from, as JSON.
-  const drawn = new WeakMap();
+  const drawn = drawnFrom();
   // Whether something was drawn that can make a column's content wider.
   let contentChanged = true;
   function isNew(element, source) {
-    const text = JSON.stringify(source) ?? '';
-    if (drawn.get(element) === text) return false;
-    drawn.set(element, text);
-    contentChanged = true;
-    return true;
+    const changed = drawn(element, source);
+    contentChanged ||= changed;
+    return changed;
   }
 
   // Events.
@@ -77,22 +66,8 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
     if (!button) return;
     const { command, row, column } = button.dataset;
     switch (command) {
-      case 'open':
-      case 'edit':
-        send({ event: 'open_row', row });
-        break;
       case 'details':
         send({ event: 'toggle_details', row });
-        break;
-      case 'pin':
-      case 'unpin':
-        send({ event: 'toggle_pin', row });
-        break;
-      case 'delete':
-        send({ event: 'delete_row', row });
-        break;
-      case 'history':
-        hooks.history?.(row);
         break;
       case 'sort':
         send({ event: 'cycle_sort', column });
@@ -105,6 +80,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
         send({ event: viewsFailed ? 'retry_save' : 'refresh' });
         break;
       default:
+        runCommand({ command, row }, { send, history: hooks.history });
         break;
     }
   });
@@ -134,15 +110,6 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
 
   // Drawing.
 
-  function iconButton(name) {
-    return h('button', { type: 'button', class: 'icon-button' }, icon(name));
-  }
-
-  function label(button, text) {
-    button.setAttribute('aria-label', text);
-    button.title = text;
-  }
-
   // The headings. Their labels, icons and buttons are updated in place.
   function drawHeadings(items) {
     keyed(cols, items, () => h('col'), () => {});
@@ -157,8 +124,6 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
       if (cell && isNew(td, [cell.column.name, cell.sort, cell.sortable, cell.filtered])) drawTools(td, cell);
     });
   }
-
-  const direction = (sort) => (sort.descending ? 'descending' : 'ascending');
 
   function makeName({ key, cell }) {
     if (cell) {
@@ -184,10 +149,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
     sorter.hidden = !sortable;
     sorter.classList.toggle('active', Boolean(sort));
     label(sorter, `Sort by ${column.name}${sort ? `, ${direction(sort)}, priority ${sort.priority}` : ''}`);
-    sorter.replaceChildren(
-      ...(sort ? [h('span', { class: 'sort-priority' }, String(sort.priority))] : []),
-      icon(sort ? direction(sort) : 'sort'),
-    );
+    sorter.replaceChildren(...(sort ? sortMark(sort) : [icon('sort')]));
     filter.classList.toggle('active', filtered);
     label(filter, `Filter ${column.name}${filtered ? ', filtered' : ''}`);
   }
@@ -244,7 +206,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
       if (cell.editable) td.tabIndex = 0;
       else td.removeAttribute('tabindex');
       const value = row.values[key];
-      if (isNew(td, value)) td.replaceChildren(...contentOf(cell.column, value));
+      if (isNew(td, value)) td.replaceChildren(...valueContent(cell.column, value, format));
     } else if (key === 'number') {
       if (!isNew(td, [row.number, row.title])) return;
       keyed(td, [{ key: 'open' }], () => h('button', { type: 'button', class: 'link-button', 'data-command': 'open', 'data-row': row.id }), (button) => {
@@ -254,38 +216,15 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
     } else if (key === 'chevron') {
       const buttons = row.commands.includes('details') ? [{ key: 'details' }] : [];
       if (!isNew(td, [buttons.length, open, row.title])) return;
-      keyed(td, buttons, () => rowButton('chevron', 'details', row), (button) => {
+      keyed(td, buttons, () => iconButton('chevron'), (button) => {
+        button.dataset.command = 'details';
+        button.dataset.row = row.id;
         label(button, `${open ? 'Hide' : 'Show'} details of ${row.title}`);
         button.setAttribute('aria-expanded', String(open));
       });
     } else if (key === 'commands') {
-      if (!isNew(td, [row.commands, row.title])) return;
-      const known = row.commands.filter((command) => Object.hasOwn(ROW_BUTTONS, command));
-      keyed(
-        td.firstElementChild,
-        known.map((command) => ({ key: command, command, ...ROW_BUTTONS[command] })),
-        (item) => rowButton(item.icon, item.command, row),
-        (button, item) => {
-          button.dataset.command = item.command;
-          label(button, `${item.label} ${row.title}`);
-        },
-      );
+      if (isNew(td, [row.commands, row.title])) drawCommands(td.firstElementChild, row);
     }
-  }
-
-  function rowButton(name, command, row) {
-    const button = iconButton(name);
-    button.dataset.command = command;
-    button.dataset.row = row.id;
-    return button;
-  }
-
-  // A value's content: a badge for each choice, or plain text.
-  function contentOf(column, value) {
-    if (column.kind.kind !== 'choice' || value === null || value === undefined) {
-      return [format.text(column, value)];
-    }
-    return [value].flat().map((text) => choiceBadge(column.kind, text));
   }
 
   // The columns keep their widths while a cell is open: they must not move under the typing.
@@ -304,7 +243,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
 
   function drawMessage(rows, views) {
     root.setAttribute('aria-busy', String(rows.state === 'loading'));
-    const empty = rows.rows.length === 0 && rows.pinned.length === 0 && !rows.lanes;
+    const empty = rows.rows.length === 0 && rows.pinned.length === 0 && views.current.mode !== 'kanban';
     let text = '';
     if (rows.state === 'loading') text = 'Loading…';
     else if (rows.state === 'failed') text = rows.message ?? 'The items could not be read.';
@@ -313,7 +252,9 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
     if (message.textContent !== text) message.textContent = text;
     const focused = document.activeElement === refresh;
     refresh.hidden = rows.state !== 'failed';
-    if (focused && refresh.hidden) scroll.focus();
+    if (!focused || !refresh.hidden) return;
+    if (scroll.hidden) hooks.rows?.();
+    else scroll.focus();
   }
 
   // The focus.
@@ -356,7 +297,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
         cell: rows.cell,
       };
       viewsFailed = views.state === 'failed';
-      scroll.hidden = Boolean(rows.lanes || rows.chips);
+      scroll.hidden = ['chips', 'kanban'].includes(views.current.mode);
       editor.closeUnless(rows.cell);
       if (scroll.hidden) {
         // A hidden table cannot be measured.
@@ -376,7 +317,7 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
           const td = childFor(childFor(body, row), column);
           if (!td) return null;
           // The editor replaces what was drawn here, so the value is drawn anew once it closes.
-          drawn.delete(td);
+          drawn.forget(td);
           return { td, column: rows.columns.find((cell) => cell.column.id === column).column };
         });
         restoreFocus(place, rowsBefore);
@@ -392,11 +333,6 @@ export function create({ root, send, format, groups = [], hooks = {}, measure = 
       button?.focus();
       return Boolean(button) && document.activeElement === button;
     },
-    highlight(row) {
-      const tr = childFor(body, row);
-      if (!tr) return;
-      tr.classList.add('just-changed');
-      setTimeout(() => tr.classList.remove('just-changed'), 1500);
-    },
+    highlight: (row) => markChanged(childFor(body, row)),
   };
 }

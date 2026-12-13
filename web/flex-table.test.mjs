@@ -297,8 +297,12 @@ test('it says when it is busy, and Refresh asks for what failed', () => {
 
 test('lanes and chips hide the table, which comes back whole', () => {
   const { draw, root, cell } = setup();
-  draw({ chips: { chips: [] } });
+  draw({ chips: { chips: [] } }, { current: { filters: [], mode: 'chips' } });
   assert.equal(root.querySelector('.list-scroll').hidden, true);
+  // Also when the lanes can't be drawn. Without rows of its own the table then says nothing of them.
+  draw({ rows: [] }, { current: { filters: [], mode: 'kanban' } });
+  assert.equal(root.querySelector('.list-scroll').hidden, true);
+  assert.equal(root.querySelector('.rows-message').textContent, '');
   draw();
   assert.equal(root.querySelector('.list-scroll').hidden, false);
   assert.equal(cell('a').textContent, 'Name a');

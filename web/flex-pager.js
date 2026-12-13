@@ -54,7 +54,7 @@ export function create({ root, send, format }) {
   return {
     draw({ views, rows }) {
       summary.textContent = `Total items: ${format.number(rows.total)}`;
-      sizes.hidden = Boolean(rows.lanes);
+      sizes.hidden = views.current.mode === 'kanban';
       pages.hidden = sizes.hidden;
       size.value = String(views.current.page_size);
       previous.dataset.page = String(rows.page - 1);

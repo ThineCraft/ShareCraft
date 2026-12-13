@@ -18,8 +18,8 @@ function setup() {
   body.append(root);
   const sent = [];
   const pager = create({ root, send: (event) => sent.push(event), format: { number: (count) => `#${count}` } });
-  const draw = (rows = {}, page_size = 50) => pager.draw({
-    views: { current: { page_size } },
+  const draw = (rows = {}, page_size = 50, mode = 'table') => pager.draw({
+    views: { current: { page_size, mode } },
     rows: { total: 1204, page: 1, pages: 25, lanes: null, chips: null, ...rows },
   });
   draw();
@@ -63,8 +63,8 @@ test('the page size is that of the view and can be 25, 50, 100 or 200', () => {
 
 test('lanes have no pages, and chips have the same pager as the table', () => {
   const { root, draw } = setup();
-  draw({ lanes: { lanes: [] } });
+  draw({ lanes: { lanes: [] } }, 50, 'kanban');
   assert.equal(root.querySelector('nav').hidden, true);
-  draw({ chips: { chips: [] } });
+  draw({ chips: { chips: [] } }, 50, 'chips');
   assert.equal(root.querySelector('nav').hidden, false);
 });
