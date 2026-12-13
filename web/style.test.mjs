@@ -260,6 +260,8 @@ function colourOf(text, tokens, mode) {
     const [r, g, b] = [1, 3, 5].map((at) => Number.parseInt(text.slice(at, at + 2), 16));
     return { r, g, b, a: 1 };
   }
+  const black = /^rgb\(0 0 0\/(\.\d+)\)$/.exec(text);
+  if (black) return { r: 0, g: 0, b: 0, a: Number(black[1]) };
   const [, name, inner] = /^([\w-]+)\((.*)\)$/.exec(text) ?? [];
   if (name === 'var' && tokens[inner]) return read(tokens[inner]);
   if (name === 'light-dark') return read(outerParts(inner)[mode === 'light' ? 0 : 1]);
@@ -285,6 +287,19 @@ function declared(selector, property) {
     .flatMap((rule) => rule.declarations.filter(([name]) => name === property));
   assert.ok(values.length, `${selector} { ${property} }`);
   return values.at(-1)[1];
+}
+
+/** What the button `selector` has over its background in `state` (`:hover` or `:active`), as a list of
+    none or one colour: every button gets a shadow that fills it, unless its own rule takes that away. */
+function shade(selector, state) {
+  const own = RULES.filter((rule) => rule.at.length === 0
+    && [`${selector}${state}`, `${selector}:is(:hover,:active)`].includes(rule.selector))
+    .flatMap((rule) => rule.declarations.filter(([name]) => name === 'box-shadow'));
+  const value = own.at(-1)?.[1] ?? declared(`button${state},.button${state}`, 'box-shadow');
+  if (value === 'none') return [];
+  const [, colour] = /^inset 0 0 0 99px (.+)$/.exec(value) ?? [];
+  assert.ok(colour, `cannot read the shadow ${value}`);
+  return [colour];
 }
 
 /** The lowest contrast of `ink` on the backgrounds `layers`, the undermost first, and where that is. */
@@ -313,8 +328,10 @@ test('the number of a row reads on every row of the list table, in every built-i
   // A row under the pointer looks like any other. When that changes, it belongs among the rows below.
   assert.deepEqual(RULES.filter(({ selector }) => /(flex-table|banded)[^,]*tr[^,]*:hover/.test(selector)), []);
   for (const [row, layers] of [['plain', [table]], ['banded', [table, band]], ['open', [table, open]], ['banded and open', [table, band, open]]]) {
-    const { ratio, where } = lowestContrast(ink, layers);
-    assert.ok(ratio >= 4.5, `${row} row: ${ratio.toFixed(2)} in ${where}`);
+    for (const [state, over] of [['', []], ...[':hover', ':active'].map((each) => [each, shade('.flex-table .link-button', each)])]) {
+      const { ratio, where } = lowestContrast(ink, [...layers, ...over]);
+      assert.ok(ratio >= 4.5, `${row} row, button${state}: ${ratio.toFixed(2)} in ${where}`);
+    }
   }
 });
 
@@ -322,7 +339,12 @@ test('“(default)” reads in the view menu, also in the entry under the pointe
   const ink = declared('.view-menu .meta', 'color');
   const menu = declared('.menu,.list .menu', 'background');
   const chosen = declared('.menu [role=menuitemradio]:hover,.menu [role=menuitemradio]:focus', 'background');
-  for (const [entry, layers] of [['plain', [menu]], ['highlighted', [menu, chosen]]]) {
+  const entries = [
+    ['plain', [menu]],
+    ['focused', [menu, chosen]],
+    ...[':hover', ':active'].map((state) => [state, [menu, chosen, ...shade('.view-menu [role=menuitemradio]', state)]]),
+  ];
+  for (const [entry, layers] of entries) {
     const { ratio, where } = lowestContrast(ink, layers);
     assert.ok(ratio >= 4.5, `${entry} entry: ${ratio.toFixed(2)} in ${where}`);
   }

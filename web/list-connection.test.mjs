@@ -64,6 +64,34 @@ test('a refusal is not repeated while the connection is there', async () => {
   assert.equal(asked(), 0);
 });
 
+test('after two reads by itself that failed it stops, until the rows have been there again', async () => {
+  const { link, draw, asked } = setup();
+  const round = async () => {
+    link.lost();
+    draw('failed');
+    await settle();
+    link.reached();
+    await settle();
+  };
+  await round();
+  await round();
+  assert.equal(asked(), 2);
+  await round();
+  await round();
+  assert.equal(asked(), 2);
+  // Refresh is still there. One that fails too changes nothing.
+  draw('loading');
+  await round();
+  assert.equal(asked(), 2);
+  draw('loading');
+  draw('ready');
+  await settle();
+  await round();
+  await round();
+  await round();
+  assert.equal(asked(), 4);
+});
+
 test('an open cell is left in peace: the rows are read once it closes', async () => {
   const { link, draw, asked } = setup();
   link.lost();

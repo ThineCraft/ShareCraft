@@ -14,7 +14,6 @@ import { create as createCards } from './flex-cards.js';
 import { create as createPager } from './flex-pager.js';
 import { create as createTable } from './flex-table.js';
 import { create as createViewBar, shouldWarn } from './flex-views.js';
-
 import { createPort } from './table-port.js';
 import { loadTable, tabStorage } from './table-wasm.js';
 import { showToast } from './toast.js';

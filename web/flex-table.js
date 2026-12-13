@@ -25,9 +25,8 @@ export function emptyMessage(filtered) {
  * shows why they could not be read, with Refresh. `send(event)` passes an event on.
  * `format.text(column, value)` writes a value in the viewer's locale and time zone. `groups` are the
  * groups of the list's type, for the details under a row. `hooks.history(row)` opens an item's history
- * and `hooks.filter(column, button)`
- * a column's filter, and `hooks.rows()` puts the focus on the items while the table is hidden; a missing
- * one does nothing. `measure` is for tests.
+ * and `hooks.filter(column, button)` a column's filter, and `hooks.rows()` puts the focus on the items
+ * while the table is hidden; a missing one does nothing. `measure` is for tests.
  *
  * Returns `{ draw(screen), cell, focus(target), focusRow(row), highlight(row) }`; `cell` is what
  * table-port.js needs to know of the open cell. `focusRow` puts the focus on a row's number and returns

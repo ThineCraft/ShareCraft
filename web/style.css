@@ -2726,7 +2726,7 @@ table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
 :is(.flex-table,.column-button) .sort-priority{font-size:var(--text-xs);line-height:1}
 /* nearer to the text than other links: on the band or an open row the accent alone can be too dark */
 .flex-table .link-button{min-width:var(--control-sm);min-height:var(--control-sm);padding:0;border:0;background:transparent;color:color-mix(in srgb,var(--accent-ink) 75%,var(--text))}
-.flex-table .link-button:hover{box-shadow:none;text-decoration:underline}
+.flex-table .link-button:is(:hover,:active){box-shadow:none;text-decoration:underline}
 /* in a narrow column the editor lies over the next cells */
 .cell-editor{position:relative;z-index:1;min-width:140px}
 .cell-editor :is(input,select){display:block;width:100%;min-height:var(--control-sm)}
@@ -2746,6 +2746,8 @@ table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
 .view-menu [role=menuitemradio]{gap:var(--space-2)}
 /* nearer to the text, as the chosen entry's background leaves the muted colour too little contrast */
 .view-menu .meta{color:color-mix(in srgb,var(--muted) 80%,var(--text))}
+/* the shadow of buttons would darken that background under it */
+.view-menu [role=menuitemradio]:is(:hover,:active){box-shadow:none}
 .mode-switch{display:inline-flex;flex-wrap:wrap;gap:var(--space-1)}
 .mode-switch button[aria-pressed=true]:is(*,:hover){background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
 .view-save{display:flex;align-items:center;gap:var(--space-2);min-height:var(--control-sm);margin-left:auto;color:var(--muted);font-size:var(--text-sm)}

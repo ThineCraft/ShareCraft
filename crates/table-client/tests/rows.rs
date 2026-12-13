@@ -207,6 +207,8 @@ struct Page {
     table: Table,
     screen: Value,
     sent: Vec<Sent>,
+    /// The saves of views, apart from what the rows ask for.
+    view_saves: Vec<Sent>,
     effects: Vec<Value>,
     ids: u128,
 }
@@ -224,6 +226,7 @@ impl Page {
             table: Table::from_json(&config.to_string()).unwrap(),
             screen: Value::Null,
             sent: Vec::new(),
+            view_saves: Vec::new(),
             effects: Vec::new(),
             ids: 9000,
         }
@@ -273,16 +276,15 @@ impl Page {
         }
         for effect in update["effects"].as_array().unwrap() {
             if effect["effect"] == "send" {
-                // The saves of views are tested apart.
-                if !effect["request"]["request"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("view")
-                {
-                    self.sent.push(Sent {
-                        number: effect["number"].as_u64().unwrap(),
-                        request: effect["request"].clone(),
-                    });
+                let sent = Sent {
+                    number: effect["number"].as_u64().unwrap(),
+                    request: effect["request"].clone(),
+                };
+                let name = sent.request["request"].as_str().unwrap();
+                if name.ends_with("view") {
+                    self.view_saves.push(sent);
+                } else {
+                    self.sent.push(sent);
                 }
             } else {
                 self.effects.push(effect.clone());
@@ -862,6 +864,22 @@ fn retry_reads_rows_the_server_did_not_give() {
         page.event(retry.clone());
         page.nothing_sent();
     }
+
+    // When the view could not be saved either, one Retry sends each of the two once.
+    let mut page = Page::table();
+    page.event(json!({ "event": "cycle_sort", "column": id(TITLE) }));
+    page.event(json!({ "event": "save_timer" }));
+    let query = page.only("run_query");
+    let saves = std::mem::take(&mut page.view_saves);
+    assert_eq!(saves.len(), 1, "{saves:?}");
+    page.answer(&query, 0, Value::Null);
+    page.answer(&saves[0], 0, Value::Null);
+    page.nothing_sent();
+    assert!(page.view_saves.is_empty(), "{:?}", page.view_saves);
+    page.event(retry.clone());
+    assert_eq!(page.only("run_query").request, query.request);
+    assert_eq!(page.view_saves.len(), 1, "{:?}", page.view_saves);
+    assert_eq!(page.view_saves[0].request, saves[0].request);
 
     // Refresh first and Retry after it are one request too.
     let mut page = Page::table();
