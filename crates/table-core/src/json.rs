@@ -1,6 +1,7 @@
 //! Reading JSON with little code.
 //!
-//! The list page's WebAssembly is limited to 500 KB, and serde's readers are most of it. Two
+//! The list page's WebAssembly is limited to 800 KB before compression, and it is sent compressed
+//! (the owner raised the limit from 500 KB on 2026-12-12). serde's readers are most of it. Two
 //! things keep them small. Both give what serde's own readers give for the JSON that serde writes,
 //! and differ for some that it doesn't:
 //!

@@ -256,7 +256,7 @@ E = edit, H = history, P = pin, D = delete: icons with tooltips
 <p><b>Other code.</b> The content-types page uses only the date conversions in <code>list-values.js</code>, which stay in JavaScript (D241). In-place editing (<code>grid-model.js</code>) uses the value checks and moves to the Rust ones. The lane rules in <code>kanban-model.js</code> move to Rust as well.</p>
 <p><b>Server changes.</b> The new date condition in queries, the chips mode and <code>chips</code> settings (<code>{"label": column, "colour": column or null}</code>), the <code>auto</code> mark, the <code>base</code> fingerprint, and a larger size limit for saving views and for queries, which carry the same filters. Today&rsquo;s 16 KiB is less than the largest allowed view. The routes stay the same. Deleting a copy and updating the shared view are two requests; if the second fails, the copy is still there and nothing is lost.</p>
 <p><b>Going back.</b> Once someone stores a view with chips or a counted date, an older ShareCraft can&rsquo;t read what was stored. For a shared view that stops the whole list: its items don&rsquo;t show for anyone. For a personal view it stops that person&rsquo;s views. Returning to an older version needs a backup, as with earlier upgrades.</p>
-<p><b>Size.</b> Target for the lists WebAssembly: at most 500 KB before compression. The document editor&rsquo;s is 312 KB.</p>
+<p><b>Size.</b> Target for the lists WebAssembly: at most 800 KB before compression, sent compressed (raised from 500 KB by the owner on 2026-12-12). The document editor&rsquo;s is 312 KB.</p>
 
 <h2>10. How it is checked</h2>
 <ol class="band">

@@ -767,6 +767,8 @@ mod tests {
             "web/pkg/web_client_bg.wasm",
             "web/pkg/table_client.js",
             "web/pkg/table_client_bg.wasm",
+            "web/pkg/table_client_bg.wasm.gz",
+            "web/pkg/web_client_bg.wasm.gz",
             "web/pkg/.gitignore",
             "editors/gridcraft/index.html",
             "editors/gridcraft/index.html.br",
@@ -869,8 +871,10 @@ mod tests {
                 "web/index.html",
                 "web/pkg/table_client.js",
                 "web/pkg/table_client_bg.wasm",
+                "web/pkg/table_client_bg.wasm.gz",
                 "web/pkg/web_client.js",
                 "web/pkg/web_client_bg.wasm",
+                "web/pkg/web_client_bg.wasm.gz",
             ]
         );
         let version = std::fs::read_to_string(folder.join("VERSION")).unwrap();

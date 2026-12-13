@@ -67,7 +67,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <li>No inline scripts, and no change to the content security policy. Set widths and colours through the DOM.</li>
 <li><code>table-core</code> and <code>table-client</code> must not depend on <code>revisions</code>, <code>records</code>, <code>server</code>, <code>gix</code> or <code>sqlx</code>, and must not contain the words <code>/api</code> or <code>/lists</code>.</li>
 <li>Workspace lints apply: no <code>unwrap</code>, <code>expect</code>, <code>panic</code> or indexing outside tests; <code>unsafe</code> forbidden.</li>
-<li>The lists WebAssembly is at most 500 KB before compression.</li>
+<li>The lists WebAssembly is at most 800 KB before compression, sent compressed (raised from 500 KB by the owner on 2026-12-12).</li>
 <li>Never print or edit <code>.env</code>. Never call Bash or Monitor; use PowerShell. Never merge or push. Commits end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>.</li>
 <li>Run only the named tests locally. The full run is <code>check.yml</code> on GitHub, after a push the owner allows.</li>
 </ul>
@@ -266,7 +266,7 @@ Event::Answered { number: u32, status: u16, body: Value } // status 0 when the s
 <li>Write Rust tests in <code>table.rs</code>: <code>an_unknown_event_changes_nothing</code> (bad JSON gives <code>{"screen":null,"effects":[]}</code>); <code>an_answer_is_used_once</code>; <code>relative_days_are_inclusive</code> (Last 3 months on 2026-12-11 gives 2026-09-01 and 2026-12-11).</li>
 <li>Write node tests for <code>loadTable({ importPackage, refetch, reload, storage })</code> in <code>web/table-wasm.js</code>: matching versions resolve to the package; a mismatch refetches the script and WebAssembly with <code>cache: 'reload'</code> and reloads once; a second mismatch in the same tab rejects with <code>{ kind: 'mismatch' }</code>; a failed import rejects with <code>{ kind: 'missing' }</code>. The reload marker lives in <code>sessionStorage</code> as <code>sharecraft:table-reload</code> and is cleared on success.</li>
 <li>Run <code>cargo test -p table-client</code> and <code>node --test web/table-wasm.test.mjs</code>; expect failures. Implement.</li>
-<li>Make <code>xtask web</code> build <code>web-client</code> and <code>table-client</code> in turn into <code>web/pkg</code>, and print each WebAssembly size. Fail if <code>table_client_bg.wasm</code> is over 500,000 bytes. Add the crate to <code>WASM_CRATES</code>, and <code>web/pkg/table_client.js</code> and its WebAssembly to the package tests in <code>package.rs</code>.</li>
+<li>Make <code>xtask web</code> build <code>web-client</code> and <code>table-client</code> in turn into <code>web/pkg</code>, and print each WebAssembly size. Fail if <code>table_client_bg.wasm</code> is over 800,000 bytes before compression (raised from 500,000 by the owner on 2026-12-12). Add the crate to <code>WASM_CRATES</code>, and <code>web/pkg/table_client.js</code> and its WebAssembly to the package tests in <code>package.rs</code>.</li>
 <li>Run both again, <code>cargo test -p xtask</code>, <code>cargo xtask wasm</code> and <code>cargo xtask web</code>; expect passes, and <code>table_client.js</code> and <code>table_client_bg.wasm</code> in <code>web/pkg</code>. Commit: <code>Lists: the page&rsquo;s logic as its own WebAssembly package</code>.</li>
 </ol>
 

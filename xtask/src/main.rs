@@ -1,6 +1,7 @@
 //! Project tasks, run as `cargo xtask <task>`:
 //!
-//! - `web` builds the browser clients for WebAssembly and writes their packages to `web/pkg`;
+//! - `web` builds the browser clients for WebAssembly and writes their packages to `web/pkg`, each
+//!   with a gzip copy of its WebAssembly (`<stem>_bg.wasm.gz`) for the server to send;
 //! - `check` loads `.env`, then runs the licence check, formatting, lints, tests, the
 //!   WebAssembly builds, the page script tests (with Node) and the check of installed editors;
 //! - `licences`, `wasm` and `pages` run those parts of `check` on their own, so CI can run them
@@ -82,7 +83,7 @@ const WEB_PACKAGES: [WebPackage; 2] = [
         stem: "table_client",
         profile: "page",
         slim: true,
-        limit: Some(500_000),
+        limit: Some(800_000),
     },
 ];
 
@@ -123,7 +124,10 @@ fn main() -> ExitCode {
 }
 
 /// Builds `web-client` and `table-client` in release mode, in turn, and generates their JavaScript
-/// bindings in `web/pkg`. Prints each WebAssembly size; fails when one is over its limit.
+/// bindings in `web/pkg`, with a gzip copy of each WebAssembly file beside it
+/// (`<stem>_bg.wasm.gz`), which the server sends to browsers that accept gzip. Prints each
+/// WebAssembly size and its gzipped size; fails when one is over its limit, and then that
+/// package has no copy.
 fn web() -> Result<()> {
     let root = workspace_root()?;
     let lock = std::fs::read_to_string(root.join("Cargo.lock"))
@@ -165,13 +169,22 @@ fn web() -> Result<()> {
                 .arg("--remove-name-section")
                 .arg("--remove-producers-section");
         }
-        run(bindgen.arg(&wasm))?;
         let bytes = out_dir.join(format!("{stem}_bg.wasm"));
+        let copy = out_dir.join(format!("{stem}_bg.wasm.gz"));
+        // wasm-bindgen is about to replace the WebAssembly, so the old copy goes first: a copy
+        // older than its file would have the server send the old code.
+        remove_copy(&copy)?;
+        run(bindgen.arg(&wasm))?;
         let size = std::fs::metadata(&bytes)
             .map_err(|e| format!("cannot read {}: {e}", bytes.display()))?
             .len();
-        let gzipped = gzip_len(&bytes)?;
-        println!("xtask: {stem}_bg.wasm is {size} bytes, {gzipped} bytes gzipped");
+        let original =
+            std::fs::read(&bytes).map_err(|e| format!("cannot read {}: {e}", bytes.display()))?;
+        let packed = gzip_bytes(&original)?;
+        println!(
+            "xtask: {stem}_bg.wasm is {size} bytes, {} bytes gzipped",
+            packed.len()
+        );
         if let Some(limit) = limit
             && size > limit
         {
@@ -179,22 +192,42 @@ fn web() -> Result<()> {
                 "{stem}_bg.wasm is {size} bytes, over the limit of {limit} bytes"
             ));
         }
+        write_copy(&copy, &packed)?;
     }
     println!("xtask: wrote {}", out_dir.display());
     Ok(())
 }
 
-/// The length of the file at `path` once gzipped at the best compression.
-fn gzip_len(path: &Path) -> Result<usize> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+/// The gzip form of `bytes`, at the best compression.
+fn gzip_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     encoder
-        .write_all(&bytes)
-        .map_err(|e| format!("cannot compress {}: {e}", path.display()))?;
-    let packed = encoder
+        .write_all(bytes)
+        .map_err(|e| format!("cannot compress: {e}"))?;
+    encoder
         .finish()
-        .map_err(|e| format!("cannot compress {}: {e}", path.display()))?;
-    Ok(packed.len())
+        .map_err(|e| format!("cannot compress: {e}"))
+}
+
+/// Removes the gzip copy at `path`, if there is one.
+fn remove_copy(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
+    }
+}
+
+/// Writes the gzip copy `packed` to `path` by way of a temporary name, so a half-written copy
+/// never has the name the server reads.
+fn write_copy(path: &Path, packed: &[u8]) -> Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, packed)
+        .map_err(|e| format!("cannot write {}: {e}", temporary.display()))?;
+    std::fs::rename(&temporary, path)
+        .map_err(|e| format!("cannot move {} into place: {e}", path.display()))
 }
 
 /// Runs `cargo test` with `args`, after loading `.env` so database tests find their URL.
@@ -559,5 +592,20 @@ mod tests {
                     [[package]]\nname = \"wasm-bindgen\"\nversion = \"0.2.130\"\nsource = \"x\"\n";
         assert_eq!(locked_version(lock, "wasm-bindgen"), Some("0.2.130"));
         assert_eq!(locked_version(lock, "uuid"), None);
+    }
+
+    #[test]
+    fn gzip_bytes_unpack_to_the_original() {
+        use std::io::Read;
+        let original = "module bytes, module bytes, module bytes "
+            .repeat(40)
+            .into_bytes();
+        let packed = gzip_bytes(&original).unwrap();
+        assert!(packed.len() < original.len());
+        let mut unpacked = Vec::new();
+        flate2::read::GzDecoder::new(packed.as_slice())
+            .read_to_end(&mut unpacked)
+            .unwrap();
+        assert_eq!(unpacked, original);
     }
 }
