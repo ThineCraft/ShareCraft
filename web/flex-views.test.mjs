@@ -5,7 +5,15 @@ import { create, shouldWarn } from './flex-views.js';
 import { standInPage } from './page-stand-in.test.mjs';
 import { createPort } from './table-port.js';
 
-const FIELDS = [['title', 'Title'], ['status', 'Status'], ['owner', 'Owner'], ['due', 'Due']].map(([id, name]) => ({ id, name }));
+const choices = (...values) => ({ kind: 'choice', multiple: false, choices: values.map((value) => ({ value, colour: null })) });
+const FIELDS = [
+  ['title', 'Title', { kind: 'text' }],
+  ['status', 'Status', choices('New', 'Open', 'Done')],
+  ['owner', 'Owner', { kind: 'person' }],
+  ['due', 'Due', { kind: 'date' }],
+].map(([id, name, kind]) => ({ id, name, kind }));
+const STAGE = { id: 'stage', name: 'Stage', kind: choices('Early', 'Late') };
+const TAGS = { id: 'tags', name: 'Tags', kind: { ...choices('Red'), multiple: true } };
 const NAME_TAKEN = 'You already have a view with that name.';
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -16,8 +24,9 @@ const COPY = { ...ORDERS, id: 'copy', name: 'Open orders (mine)', parent: 'order
 const MINE = { ...ORDERS, id: 'mine', name: 'My list' };
 
 // The view bar on a real port. `client(event, views)` does what Rust does: it may change `views` and
-// returns the effects. What is sent waits in `requests` until the test answers it.
-function setup(change = {}, client = () => []) {
+// returns the effects. What is sent waits in `requests` until the test answers it. `rows` is the screen's
+// part about the items, and `fields` are the list's.
+function setup(change = {}, client = () => [], { rows = { chips: null, lanes: null }, fields = FIELDS } = {}) {
   const { body } = standInPage();
   const root = h('div');
   const elsewhere = h('button', {}, 'Elsewhere');
@@ -48,7 +57,7 @@ function setup(change = {}, client = () => []) {
     root,
     send: (event) => port.send(event),
     attempt: (event, judge) => port.attempt(event, judge),
-    fields: FIELDS,
+    fields,
     hooks: { say: (text) => said.push(text) },
     setTimer: (run, ms) => timers.push({ run, ms }),
     clearTimer: (id) => {
@@ -61,7 +70,7 @@ function setup(change = {}, client = () => []) {
         const { new_id: _, ...event } = JSON.parse(text);
         seen.push(event);
         const effects = client(event, views) ?? [];
-        return JSON.stringify({ screen: { views }, effects });
+        return JSON.stringify({ screen: { views, rows }, effects });
       },
     },
     source: { send: (request) => new Promise((resolve) => requests.push({ request, resolve })) },
@@ -72,7 +81,7 @@ function setup(change = {}, client = () => []) {
     setTimer: (run) => saves.push(run),
     clearTimer: () => saves.pop(),
   });
-  bar.draw({ views });
+  bar.draw({ views, rows });
   const all = (selector) => root.querySelectorAll(selector);
   const dialogs = () => body.querySelectorAll('dialog');
   const button = (text, within = body) => within.querySelectorAll('button').find((each) => each.textContent === text);
@@ -90,7 +99,7 @@ function setup(change = {}, client = () => []) {
     reasons: () => dialogs().at(-1).querySelectorAll('.dialog-reason').map((line) => line.textContent).filter(Boolean),
     redraw(more) {
       Object.assign(views, more);
-      bar.draw({ views });
+      bar.draw({ views, rows });
     },
     saveTimer: () => saves.pop()(),
     runTimers() {
@@ -538,8 +547,8 @@ test('deleting a shared view says that it goes for everyone', async () => {
 // The editor.
 
 // Opens the editor and gives its parts.
-function editor(change, client) {
-  const page = setup(change, client);
+function editor(change, client, more) {
+  const page = setup(change, client, more);
   page.edit.press();
   const rows = () => page.dialog().querySelectorAll('.view-column');
   const row = (name) => rows().find((each) => each.textContent === name);
@@ -913,6 +922,155 @@ test('a deletion that can’t be asked for says why in the editor', async () => 
 test('the editor offers no deletion to who may not delete', () => {
   const { button, dialog } = editor();
   assert.equal(button('Delete view', dialog()), undefined);
+});
+
+// The modes, and their settings in the editor.
+
+test('each mode has a button that says whether it is on, and changes the view through Rust', () => {
+  const { body, button, seen } = setup({ current: { ...ORDERS, mode: 'table' } }, (event, views) => {
+    views.current = { ...views.current, mode: event.mode };
+  });
+  const group = body.querySelector('.mode-switch');
+  assert.equal(group.getAttribute('aria-label'), 'View mode');
+  const pressed = () => group.children.map((each) => `${each.textContent} ${each.getAttribute('aria-pressed')}`);
+  assert.deepEqual(pressed(), ['Table true', 'Chips false', 'Kanban false']);
+  button('Kanban').press();
+  assert.deepEqual(pressed(), ['Table false', 'Chips false', 'Kanban true']);
+  assert.equal(document.activeElement, button('Kanban'));
+  // The mode that is on is not asked for again.
+  button('Kanban').press();
+  button('Table').press();
+  assert.deepEqual(seen, [{ event: 'set_mode', mode: 'kanban' }, { event: 'set_mode', mode: 'table' }]);
+});
+
+test('a mode Rust refuses stays off, and the person is told why', () => {
+  const { button, said } = setup({ current: { ...ORDERS, mode: 'table' } }, () => [saying('This list has no choice field to make lanes from.')]);
+  button('Kanban').press();
+  assert.equal(button('Kanban').getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(said, ['This list has no choice field to make lanes from.']);
+});
+
+test('the modes wait for the views', () => {
+  const { button, redraw } = setup({ state: 'loading' });
+  assert.equal(button('Chips').disabled, true);
+  redraw({ state: 'ready' });
+  assert.equal(button('Chips').disabled, false);
+});
+
+// The editor in a mode that has settings. `select(label)` is the list to choose from under that name.
+function modeEditor(current, rows, fields = [...FIELDS, STAGE, TAGS]) {
+  const page = editor({ current: { ...ORDERS, chips: null, kanban: null, ...current } }, () => [], { rows, fields });
+  const { dialog } = page;
+  const select = (text) => {
+    const label = dialog().querySelectorAll('label').find((each) => each.textContent === text);
+    return label && dialog().querySelectorAll('select').find((each) => each.id === label.getAttribute('for'));
+  };
+  const lanes = () => dialog().querySelectorAll('ul').find((each) => each.getAttribute('aria-label') === 'Lanes');
+  return {
+    ...page,
+    select,
+    options: (text) => select(text).children.map((each) => each.textContent),
+    choose(text, value) {
+      select(text).value = value;
+      select(text).fire('change');
+    },
+    laneNames: () => lanes().children.map((each) => each.textContent),
+    laneGrip: (name) => lanes().children.find((each) => each.textContent === name).querySelector('.drag-handle'),
+    async saved() {
+      await page.press('Save');
+      const { chips, kanban } = page.changes().at(-1);
+      return { chips, kanban };
+    },
+  };
+}
+
+test('in table mode the editor has no settings of the other modes', () => {
+  const { select, dialog } = modeEditor({ mode: 'table', kanban: { column: 'status', order: [] } }, {});
+  assert.equal(select('Text on a chip'), undefined);
+  assert.equal(select('Lanes from'), undefined);
+  assert.equal(dialog().querySelectorAll('ul').length, 1);
+});
+
+test('in chips mode the editor has the chip’s field and its colour, as they are drawn now', async () => {
+  const { options, select, choose, saved } = modeEditor(
+    { mode: 'chips', kanban: { column: 'status', order: ['Done'] } },
+    { chips: { label: 'title', colour: 'status', chips: [] } },
+  );
+  assert.deepEqual(options('Text on a chip'), ['Title', 'Status', 'Owner', 'Due', 'Stage', 'Tags']);
+  assert.deepEqual(options('Colour'), ['No colour', 'Status', 'Stage']);
+  assert.equal(select('Text on a chip').value, 'title');
+  assert.equal(select('Colour').value, 'status');
+  choose('Colour', '');
+  choose('Text on a chip', 'due');
+  // The other mode's settings are left as they are.
+  assert.deepEqual(await saved(), { chips: { label: 'due', colour: null }, kanban: null });
+});
+
+test('mode settings nobody changed are not sent, so a view keeps following the defaults', async () => {
+  const chips = modeEditor({ mode: 'chips' }, { chips: { label: 'title', colour: 'status', chips: [] } });
+  assert.deepEqual(await chips.saved(), { chips: null, kanban: null });
+  const lanes = modeEditor({ mode: 'kanban', kanban: { column: 'status', order: ['Done'] } }, {});
+  assert.deepEqual(await lanes.saved(), { chips: null, kanban: null });
+});
+
+test('in kanban mode the editor has the lane field and the order of the lanes, moved like the columns', async () => {
+  const { options, laneNames, laneGrip, dialog, saved } = modeEditor({ mode: 'kanban', kanban: { column: 'status', order: ['Done', 'Gone'] } }, {});
+  assert.deepEqual(options('Lanes from'), ['Status', 'Stage']);
+  // First the view's own order, without what is no longer offered, and then the field's.
+  assert.deepEqual(laneNames(), ['Done', 'New', 'Open']);
+  laneGrip('Open').focus();
+  laneGrip('Open').fire('keydown', { key: 'Home' });
+  assert.deepEqual(laneNames(), ['Open', 'Done', 'New']);
+  assert.equal(document.activeElement, laneGrip('Open'));
+  assert.equal(dialog().querySelector('.visually-hidden[role=status]').textContent, 'Open, position 1 of 3');
+  assert.deepEqual(await saved(), { chips: null, kanban: { column: 'status', order: ['Open', 'Done', 'New'] } });
+});
+
+test('another lane field starts in the order of its choices, and going back keeps what was arranged', async () => {
+  const { choose, laneNames, laneGrip, saved } = modeEditor({ mode: 'kanban', kanban: { column: 'status', order: [] } }, {});
+  laneGrip('Done').fire('keydown', { key: 'Home' });
+  choose('Lanes from', 'stage');
+  assert.deepEqual(laneNames(), ['Early', 'Late']);
+  choose('Lanes from', 'status');
+  assert.deepEqual(laneNames(), ['Done', 'New', 'Open']);
+  choose('Lanes from', 'stage');
+  assert.deepEqual(await saved(), { chips: null, kanban: { column: 'stage', order: ['Early', 'Late'] } });
+});
+
+test('a lane field that can’t be shown gives way to the first that can, also with nothing else changed', async () => {
+  for (const kanban of [null, { column: 'hidden', order: ['x'] }]) {
+    const { select, saved } = modeEditor({ mode: 'kanban', kanban }, {});
+    assert.equal(select('Lanes from').value, 'status');
+    assert.deepEqual((await saved()).kanban, { column: 'status', order: ['New', 'Open', 'Done'] });
+  }
+});
+
+test('without a field for the mode the editor says so', () => {
+  const lanes = modeEditor({ mode: 'kanban' }, {}, [FIELDS[0], TAGS]);
+  assert.equal(lanes.select('Lanes from'), undefined);
+  assert.ok(lanes.dialog().textContent.includes('This list has no choice field to make lanes from.'));
+});
+
+test('the editor can be opened at the mode’s settings by another button, and gives the focus back', async () => {
+  const page = setup({ current: { ...ORDERS, mode: 'kanban', kanban: null } });
+  page.elsewhere.focus();
+  page.bar.edit(page.elsewhere);
+  assert.equal(document.activeElement.tagName, 'SELECT');
+  await page.press('Cancel');
+  assert.equal(document.activeElement, page.elsewhere);
+  // The button is gone once the mode can be drawn.
+  page.bar.edit(page.elsewhere);
+  page.elsewhere.hidden = true;
+  await page.press('Save');
+  assert.equal(document.activeElement, page.edit);
+});
+
+test('mode settings can’t be changed while Save waits', async () => {
+  const rows = { chips: { label: 'title', colour: null, chips: [] } };
+  const { nameBox, dialog } = editor({ ...OWN, current: { ...MINE, mode: 'chips' } }, saving(), { rows });
+  nameBox().value = 'Other';
+  nameBox().fire('keydown', { key: 'Enter' });
+  assert.ok(dialog().querySelector('select').closest('[inert]'));
 });
 
 test('the bar can be given the focus', () => {

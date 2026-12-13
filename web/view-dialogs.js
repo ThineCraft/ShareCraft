@@ -1,13 +1,12 @@
 // The dialogs of the view bar: the name of a view, and the view editor, in which columns are switched on
-// and off and put in order. Both hold a draft. They close once what they handed over went well, and
-// otherwise stay as they are with the reason.
+// and off and put in order, and the settings of chips or lanes are chosen. Both hold a draft. They close
+// once what they handed over went well, and otherwise stay as they are with the reason.
 
 import { h } from './common.js';
 import { isEnter, labelled, reasonLine, textBox } from './dialog-fields.js';
-import { dragOrder } from './drag-order.js';
 import { dialogShell, openDialog } from './flex-dialog.js';
-import { keyed } from './keyed.js';
-import { icon } from './table-icons.js';
+import { modeSettings } from './mode-settings.js';
+import { orderList } from './order-list.js';
 
 const plain = (text, kind = '') => h('button', { type: 'button', class: `plain ${kind}` }, text);
 
@@ -100,57 +99,53 @@ export function askViewName({ title, text, action, value, opener, submit, late }
 
 /**
  * The view editor. `name` is the view's name, in a box when it `canRename`. `columns` are
- * `{ id, name, shown }` in the order to show them. `submit({ name, columns })` gets the name, or `null`
- * when it can't be changed, and the identifiers of the shown columns in order. `remove`, if the
- * person may delete the view, gets a function that closes the editor, and resolves to why the view
- * can't be deleted, or to `null`. For `submit` and `late` see `runDialog`.
+ * `{ id, name, shown }` in the order to show them. `mode` is `{ mode, fields, chips, kanban }` as
+ * mode-settings.js takes them, and `atMode` says that the focus starts at those settings.
+ * `submit({ name, columns, chips, kanban })` gets the name, or `null` when it can't be changed, the
+ * identifiers of the shown columns in order, and the mode's settings, or `null` where they stay as they
+ * are. `remove`, if the person may delete the view, gets a function that closes the editor, and resolves
+ * to why the view can't be deleted, or to `null`. For `submit` and `late` see `runDialog`.
  */
-export function editView({ name, canRename, columns, opener, submit, remove, late }) {
-  const rows = [...columns];
+export function editView({ name, canRename, columns, mode, atMode, opener, submit, remove, late }) {
   const box = canRename ? labelled('Name', textBox({}, name)) : null;
-  const list = h('ul', { class: 'list view-columns', 'aria-label': 'Columns' });
   const hint = h('p', { class: 'meta', id: 'view-columns-hint' }, 'Switch on the columns to show. Drag a handle to move a column, or use the arrow keys, Home and End on it.');
   const { line, say } = reasonLine();
   // Read aloud from within the dialog, as the page behind it is not read.
   const live = h('p', { class: 'visually-hidden', role: 'status' });
-  const button = h('button', { type: 'button' }, 'Save');
-  const cancel = plain('Cancel');
-  const removal = remove ? plain('Delete view', 'danger') : null;
-  const dialog = dialogShell(
-    'Edit view',
-    box?.element ?? h('p', { class: 'view-name' }, name),
-    hint,
-    list,
-    line,
-    live,
-    h('div', { class: 'row end view-editor-buttons' }, removal, cancel, button),
-  );
+  const order = {
+    hint: hint.id,
+    changed: () => say(null),
+    announce: (text) => {
+      live.textContent = text;
+    },
+  };
 
-  function makeRow({ column }) {
+  function columnSwitch(column) {
     const shown = h('input', { type: 'checkbox', role: 'switch' });
     shown.checked = column.shown;
     shown.addEventListener('change', () => {
       column.shown = shown.checked;
       say(null);
     });
-    return h('li', { class: 'view-column' },
-      h('button', { type: 'button', class: 'drag-handle', 'aria-label': column.name, 'aria-describedby': hint.id, title: 'Move' }, icon('drag')),
-      h('label', { class: 'check switch' }, shown, h('span', {}, column.name)));
+    return h('label', { class: 'check switch' }, shown, h('span', {}, column.name));
   }
-  const draw = () => keyed(list, rows.map((column) => ({ key: column.id, column })), makeRow, () => {});
-  draw();
-  dragOrder(list, {
-    handle: '.drag-handle',
-    item: '.view-column',
-    onMove(from, to) {
-      rows.splice(to, 0, ...rows.splice(from, 1));
-      say(null);
-      draw();
-    },
-    announce: (text) => {
-      live.textContent = text;
-    },
-  });
+  const list = orderList({ label: 'Columns', content: columnSwitch, ...order });
+  list.show(columns);
+  const settings = modeSettings({ ...mode, ...order });
+
+  const button = h('button', { type: 'button' }, 'Save');
+  const cancel = plain('Cancel');
+  const removal = remove ? plain('Delete view', 'danger') : null;
+  const dialog = dialogShell(
+    'Edit view',
+    box?.element ?? h('p', { class: 'view-name' }, name),
+    settings?.element,
+    hint,
+    list.element,
+    line,
+    live,
+    h('div', { class: 'row end view-editor-buttons' }, removal, cancel, button),
+  );
 
   box?.control.addEventListener('input', () => box.say(null));
   removal?.addEventListener('click', async () => say(await remove(() => dialog.close())));
@@ -161,12 +156,16 @@ export function editView({ name, canRename, columns, opener, submit, remove, lat
     opener,
     button,
     cancel,
-    draft: [box?.element, list, removal].filter(Boolean),
+    draft: [box?.element, settings?.element, list.element, removal].filter(Boolean),
     name: box,
     submit() {
       say(null);
       renaming = Boolean(box) && box.read().trim() !== name;
-      return submit({ name: box?.read() ?? null, columns: rows.filter((column) => column.shown).map((column) => column.id) });
+      return submit({
+        name: box?.read() ?? null,
+        columns: list.rows().filter((column) => column.shown).map((column) => column.id),
+        ...(settings?.read() ?? { chips: null, kanban: null }),
+      });
     },
     refuse(reason) {
       if (!renaming) {
@@ -178,6 +177,7 @@ export function editView({ name, canRename, columns, opener, submit, remove, lat
     },
     late,
   });
-  (box?.control ?? list.querySelector('.drag-handle') ?? cancel).focus();
+  (box?.control ?? list.element.querySelector('.drag-handle') ?? cancel).focus();
+  if (atMode) settings?.focus();
   return closed;
 }

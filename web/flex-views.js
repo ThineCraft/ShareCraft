@@ -1,5 +1,5 @@
-// The view bar: the button with the open view's name and the menu of views, the view editor, how far
-// the saves are, and the note above the table when a shared view or the list's fields changed. Rust
+// The view bar: the button with the open view's name and the menu of views, the view editor, the
+// buttons for the view's mode, how far the saves are, and the note above the table when a shared view or the list's fields changed. Rust
 // says which commands the person has; the bar offers those and no others.
 
 import { confirmDialog, h } from './common.js';
@@ -19,6 +19,7 @@ const NOT_SAVED = 'This view could not be saved. Try again.';
 const OTHERS_SAVED = 'Your other changes were saved.';
 const ANOTHER_VIEW = 'Another view is open now, so nothing was changed. Cancel, and open the view again.';
 const COLUMNS_CHANGED = 'The columns of this view were changed while this was open. Save again to replace them with these.';
+const MODES = { table: 'Table', chips: 'Chips', kanban: 'Kanban' };
 const NOTES = {
   shared_changed: 'The shared view has changed. If you use the new one, your own changes to this view are removed.',
   fields_changed: 'This list’s fields have changed. If you use the new one, your own changes to this view are removed.',
@@ -34,10 +35,11 @@ export function shouldWarn(screen, busy = false) {
 
 /**
  * Draws the bar in `root`. `attempt` is the port's (table-port.js). `fields` are the item's own visible
- * fields as `{ id, name }`, in the list's order. `hooks.say(text)` tells the person something.
+ * fields as `{ id, name, kind }`, in the list's order. `hooks.say(text)` tells the person something.
  *
- * Returns `{ draw(screen), ask(question), focus() }`. `ask` puts Rust's question about the open view to
- * the person and resolves to whether they agreed; `focus` moves the focus to the bar.
+ * Returns `{ draw(screen), ask(question), edit(opener), focus() }`. `ask` puts Rust's question about the
+ * open view to the person and resolves to whether they agreed; `edit` opens the view editor at the
+ * settings of the view's mode, for the button `opener`; `focus` moves the focus to the bar.
  */
 export function create({
   root,
@@ -49,6 +51,8 @@ export function create({
   clearTimer = globalThis.clearTimeout,
 }) {
   let views = null;
+  // The settings the chips are drawn with, which are Rust's own when the view names none.
+  let drawnChips = null;
   const follow = followView();
   // Changes when another view is open.
   let opened = 0;
@@ -58,6 +62,8 @@ export function create({
   const title = h('span', { class: 'view-title' });
   const picker = h('button', { type: 'button', class: 'plain view-picker', id: 'view-picker', disabled: true }, title, icon('open'));
   const edit = h('button', { type: 'button', class: 'plain', disabled: true }, 'Edit view');
+  const modes = h('div', { class: 'mode-switch', role: 'group', 'aria-label': 'View mode' },
+    ...Object.entries(MODES).map(([mode, text]) => h('button', { type: 'button', class: 'plain', 'data-mode': mode, disabled: true }, text)));
   const group = (label) => h('ul', { class: 'menu-group', role: 'group', 'aria-label': label });
   const shared = group('Shared views');
   const own = group('My views');
@@ -74,12 +80,16 @@ export function create({
   const live = h('p', { class: 'visually-hidden view-live', role: 'status' });
   const note = h('div', { class: 'view-note', role: 'status' });
   root.replaceChildren(
-    h('div', { class: 'view-bar' }, h('div', { class: 'menu-wrap' }, picker, menu), edit, save, live),
+    h('div', { class: 'view-bar' }, h('div', { class: 'menu-wrap' }, picker, menu), edit, modes, save, live),
     note,
   );
   const menuControl = setupMenu(picker, menu);
 
   edit.addEventListener('click', () => openEditor(edit));
+  modes.addEventListener('click', (event) => {
+    const mode = event.target.closest('button')?.dataset.mode;
+    if (mode && mode !== views.current.mode) send({ event: 'set_mode', mode });
+  });
   retry.addEventListener('click', () => send({ event: 'retry_save' }));
 
   // The menu.
@@ -362,9 +372,9 @@ export function create({
 
   const shownFields = () => views.current.columns.map(({ column }) => column).filter((id) => fields.some((field) => field.id === id));
 
-  async function openEditor(opener) {
+  async function openEditor(opener, atMode = false) {
     const openedFor = opened;
-    const { commands, title: name } = views;
+    const { commands, title: name, current } = views;
     const shown = shownFields();
     // The columns the draft started from, or that the person was told of.
     let known = shown.join();
@@ -374,6 +384,8 @@ export function create({
       name,
       canRename: commands.includes('rename'),
       columns: rows.map((field) => ({ id: field.id, name: field.name, shown: shown.includes(field.id) })),
+      mode: { mode: current.mode, fields, chips: drawnChips ?? current.chips ?? null, kanban: current.kanban },
+      atMode,
       opener,
       late: hooks.say,
       async submit(draft) {
@@ -382,7 +394,7 @@ export function create({
           return { ok: false, reason: COLUMNS_CHANGED };
         }
         const { judge, othersSaved } = changesView(views.current.name);
-        const result = await act(openedFor, { event: 'edit_view', ...draft, chips: null, kanban: null }, judge, NOT_SAVED);
+        const result = await act(openedFor, { event: 'edit_view', ...draft }, judge, NOT_SAVED);
         known = shownFields().join();
         return othersSaved() ? { ...result, reason: `${result.reason} ${OTHERS_SAVED}` } : result;
       },
@@ -396,11 +408,14 @@ export function create({
         return reason;
       } : null,
     });
+    // The button that opened it can be gone once the mode has what it needed.
+    if (document.activeElement === document.body) edit.focus();
   }
 
   return {
     draw(screen) {
       views = screen.views;
+      drawnChips = screen.rows.chips;
       opened = follow(views.current);
       const ready = views.state === 'ready';
       const name = ready ? `${views.title}${views.changed ? ' *' : ''}` : 'Views';
@@ -409,11 +424,16 @@ export function create({
       else picker.removeAttribute('aria-label');
       picker.disabled = !ready;
       edit.disabled = !ready;
+      for (const button of modes.children) {
+        button.disabled = !ready;
+        button.setAttribute('aria-pressed', String(ready && button.dataset.mode === views.current.mode));
+      }
       drawMenu();
       drawSave();
       drawNote();
     },
     ask: async (question) => question === 'delete_view' && askToDelete(),
+    edit: (opener) => openEditor(opener, true),
     focus: () => picker.focus(),
   };
 }
