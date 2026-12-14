@@ -1,13 +1,14 @@
 //! Project tasks, run as `cargo xtask <task>`:
 //!
-//! - `web` builds the browser client for WebAssembly and writes the page's package to `web/pkg`;
+//! - `web` builds the browser clients for WebAssembly and writes their packages to `web/pkg`, each
+//!   with a gzip copy of its WebAssembly (`<stem>_bg.wasm.gz`) for the server to send;
 //! - `check` loads `.env`, then runs the licence check, formatting, lints, tests, the
 //!   WebAssembly builds, the page script tests (with Node) and the check of installed editors;
 //! - `licences`, `wasm` and `pages` run those parts of `check` on their own, so CI can run them
 //!   side by side;
 //! - `test` loads `.env`, then runs `cargo test` with the arguments given;
-//! - `scale` loads `.env`, then runs the ignored scale tests (a library of 100,000 files) in a
-//!   debug build, one at a time, printing the times they measure;
+//! - `scale` loads `.env`, then runs the ignored scale tests (a library of 100,000 files and a
+//!   list of 100,000 items) in a debug build, one at a time, printing the times they measure;
 //! - `editors <list|build|compress|verify>` builds an editor from its fork and installs it into
 //!   `editors/<id>`, with Brotli and gzip copies of its files; `compress` adds the copies to an
 //!   editor already installed;
@@ -40,17 +41,50 @@ mod package;
 mod tls_proxy;
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 /// Crates that must keep compiling for the browser.
-const WASM_CRATES: [&str; 5] = [
+const WASM_CRATES: [&str; 7] = [
     "collab-core",
     "collab-live",
     "collab-text",
     "protocol",
+    "table-client",
+    "table-core",
     "web-client",
+];
+/// A WebAssembly package `web` builds into `web/pkg`.
+struct WebPackage {
+    /// The crate.
+    krate: &'static str,
+    /// The file stem cargo and wasm-bindgen give its output.
+    stem: &'static str,
+    /// The cargo profile it is built with; a profile's output is in a folder of its name.
+    profile: &'static str,
+    /// Whether wasm-bindgen removes the names and producers sections.
+    slim: bool,
+    /// The most its WebAssembly may weigh, in bytes, before compression.
+    limit: Option<usize>,
+}
+
+const WEB_PACKAGES: [WebPackage; 2] = [
+    WebPackage {
+        krate: "web-client",
+        stem: "web_client",
+        profile: "release",
+        slim: false,
+        limit: None,
+    },
+    WebPackage {
+        krate: "table-client",
+        stem: "table_client",
+        profile: "page",
+        slim: true,
+        limit: Some(800_000),
+    },
 ];
 
 type Result<T> = std::result::Result<T, String>;
@@ -89,7 +123,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// Builds `web-client` in release mode and generates its JavaScript bindings in `web/pkg`.
+/// Builds `web-client` and `table-client` in release mode, in turn, and generates their JavaScript
+/// bindings in `web/pkg`, with a gzip copy of each WebAssembly file beside it
+/// (`<stem>_bg.wasm.gz`), which the server sends to browsers that accept gzip. Prints each
+/// WebAssembly size and its gzipped size; fails when one is over its limit, and then that
+/// package has no copy.
 fn web() -> Result<()> {
     let root = workspace_root()?;
     let lock = std::fs::read_to_string(root.join("Cargo.lock"))
@@ -98,27 +136,99 @@ fn web() -> Result<()> {
         locked_version(&lock, "wasm-bindgen").ok_or("Cargo.lock does not list wasm-bindgen")?;
     require_wasm_bindgen(version)?;
 
-    run(cargo(&root).args([
-        "build",
-        "-p",
-        "web-client",
-        "--target",
-        WASM_TARGET,
-        "--release",
-    ]))?;
-    let wasm = target_dir(&root)?
-        .join(WASM_TARGET)
-        .join("release")
-        .join("web_client.wasm");
     let out_dir = root.join("web").join("pkg");
-    run(Command::new("wasm-bindgen")
-        .arg("--target")
-        .arg("web")
-        .arg("--out-dir")
-        .arg(&out_dir)
-        .arg(&wasm))?;
+    for package in WEB_PACKAGES {
+        let WebPackage {
+            krate,
+            stem,
+            profile,
+            slim,
+            limit,
+        } = package;
+        run(cargo(&root).args([
+            "build",
+            "-p",
+            krate,
+            "--target",
+            WASM_TARGET,
+            "--profile",
+            profile,
+        ]))?;
+        let wasm = target_dir(&root)?
+            .join(WASM_TARGET)
+            .join(profile)
+            .join(format!("{stem}.wasm"));
+        let mut bindgen = Command::new("wasm-bindgen");
+        bindgen
+            .arg("--target")
+            .arg("web")
+            .arg("--out-dir")
+            .arg(&out_dir);
+        if slim {
+            bindgen
+                .arg("--remove-name-section")
+                .arg("--remove-producers-section");
+        }
+        let bytes = out_dir.join(format!("{stem}_bg.wasm"));
+        let copy = out_dir.join(format!("{stem}_bg.wasm.gz"));
+        // wasm-bindgen is about to replace the WebAssembly, so the old copy goes first: a copy
+        // older than its file would have the server send the old code.
+        remove_copy(&copy)?;
+        run(bindgen.arg(&wasm))?;
+        pack_wasm(&bytes, &copy, limit)?;
+    }
     println!("xtask: wrote {}", out_dir.display());
     Ok(())
+}
+
+/// Writes the gzip copy of the WebAssembly at `path` to `copy`, and prints both sizes. Fails when
+/// the WebAssembly is over `limit` bytes. Whatever fails, no older copy is left at `copy`.
+fn pack_wasm(path: &Path, copy: &Path, limit: Option<usize>) -> Result<()> {
+    remove_copy(copy)?;
+    let shown = path.display();
+    let original = std::fs::read(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let size = original.len();
+    let packed = gzip_bytes(&original).map_err(|e| format!("cannot compress {shown}: {e}"))?;
+    println!(
+        "xtask: {shown} is {size} bytes, {} bytes gzipped",
+        packed.len()
+    );
+    if let Some(limit) = limit
+        && size > limit
+    {
+        return Err(format!(
+            "{shown} is {size} bytes, over the limit of {limit} bytes"
+        ));
+    }
+    write_copy(copy, &packed)
+}
+
+/// The gzip form of `bytes`, at the best compression.
+fn gzip_bytes(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(bytes)?;
+    encoder.finish()
+}
+
+/// Removes the gzip copy at `path`, if there is one.
+fn remove_copy(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
+    }
+}
+
+/// Writes the gzip copy `packed` to `path` by way of a temporary name, so a half-written copy
+/// never has the name the server reads.
+fn write_copy(path: &Path, packed: &[u8]) -> Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, packed)
+        .map_err(|e| format!("cannot write {}: {e}", temporary.display()))?;
+    std::fs::rename(&temporary, path)
+        .map_err(|e| format!("cannot move {} into place: {e}", path.display()))
 }
 
 /// Runs `cargo test` with `args`, after loading `.env` so database tests find their URL.
@@ -483,5 +593,55 @@ mod tests {
                     [[package]]\nname = \"wasm-bindgen\"\nversion = \"0.2.130\"\nsource = \"x\"\n";
         assert_eq!(locked_version(lock, "wasm-bindgen"), Some("0.2.130"));
         assert_eq!(locked_version(lock, "uuid"), None);
+    }
+
+    fn unpacked(packed: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut unpacked = Vec::new();
+        flate2::read::GzDecoder::new(packed)
+            .read_to_end(&mut unpacked)
+            .unwrap();
+        unpacked
+    }
+
+    #[test]
+    fn gzip_bytes_unpack_to_the_original() {
+        let original = "module bytes, module bytes, module bytes "
+            .repeat(40)
+            .into_bytes();
+        let packed = gzip_bytes(&original).unwrap();
+        assert!(packed.len() < original.len());
+        assert_eq!(unpacked(&packed), original);
+    }
+
+    #[test]
+    fn a_packed_copy_is_always_of_the_current_file() {
+        let dir = std::env::temp_dir().join(format!("xtask-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm = dir.join("page_bg.wasm");
+        let copy = dir.join("page_bg.wasm.gz");
+        std::fs::write(&wasm, b"new module").unwrap();
+
+        // An old copy is replaced. A file of exactly the limit is allowed.
+        std::fs::write(&copy, b"old copy").unwrap();
+        pack_wasm(&wasm, &copy, Some(10)).unwrap();
+        assert_eq!(unpacked(&std::fs::read(&copy).unwrap()), b"new module");
+
+        // Over the limit there is no copy, not even the old one.
+        let message = pack_wasm(&wasm, &copy, Some(9)).unwrap_err();
+        assert!(
+            message.ends_with("page_bg.wasm is 10 bytes, over the limit of 9 bytes"),
+            "{message}"
+        );
+        assert!(!copy.exists());
+
+        // Nor is one left when the file cannot be read.
+        std::fs::write(&copy, b"old copy").unwrap();
+        std::fs::remove_file(&wasm).unwrap();
+        assert!(pack_wasm(&wasm, &copy, None).is_err());
+        assert!(!copy.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

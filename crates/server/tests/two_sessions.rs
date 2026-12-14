@@ -1047,6 +1047,78 @@ async fn responses_carry_security_headers() {
     assert_eq!(get("referrer-policy"), Some("same-origin"));
 }
 
+/// A file with a `<file>.gz` copy beside it is sent as that copy to a browser that accepts gzip,
+/// with the file's own type and the usual headers, and `Vary` names `accept-encoding`. Without
+/// that, or for a file with no copy, the original bytes are sent.
+#[tokio::test]
+async fn static_files_with_a_gzip_copy_are_sent_compressed_when_accepted() {
+    use std::io::{Read, Write};
+
+    let web = tempfile::tempdir().unwrap();
+    let original: &[u8] = b"plain module bytes, plain module bytes, plain module bytes";
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(original).unwrap();
+    let copy = encoder.finish().unwrap();
+    std::fs::write(web.path().join("module.wasm"), original).unwrap();
+    std::fs::write(web.path().join("module.wasm.gz"), &copy).unwrap();
+    std::fs::write(web.path().join("plain.wasm"), original).unwrap();
+    let dir = web.path().to_path_buf();
+    let server = spawn_server_config(move |c| c.web_dir = dir).await;
+
+    let gzip = server
+        .http(None)
+        .get(server.url("/module.wasm"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gzip.status(), 200);
+    assert_eq!(gzip.headers()["content-encoding"], "gzip");
+    assert_eq!(gzip.headers()["content-type"], "application/wasm");
+    assert_eq!(gzip.headers()["cache-control"], "no-cache");
+    assert_security_headers(gzip.headers(), "compressed module");
+    assert!(
+        gzip.headers().get_all("vary").iter().any(|v| v
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("accept-encoding")),
+        "{:?}",
+        gzip.headers()
+    );
+    let body = gzip.bytes().await.unwrap();
+    assert_eq!(body.as_ref(), copy.as_slice());
+    let mut unpacked = Vec::new();
+    flate2::read::GzDecoder::new(body.as_ref())
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    assert_eq!(unpacked, original);
+
+    let plain = server
+        .http(None)
+        .get(server.url("/module.wasm"))
+        .header("accept-encoding", "identity")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain.status(), 200);
+    assert!(plain.headers().get("content-encoding").is_none());
+    assert_eq!(plain.headers()["content-type"], "application/wasm");
+    assert_security_headers(plain.headers(), "plain module");
+    assert_eq!(plain.bytes().await.unwrap().as_ref(), original);
+
+    let no_copy = server
+        .http(None)
+        .get(server.url("/plain.wasm"))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_copy.status(), 200);
+    assert!(no_copy.headers().get("content-encoding").is_none());
+    assert_eq!(no_copy.bytes().await.unwrap().as_ref(), original);
+}
+
 #[tokio::test]
 async fn pages_are_served_without_signing_in_and_hold_no_data() {
     let server = spawn_server_config(|c| c.web_dir = web_dir()).await;

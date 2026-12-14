@@ -34,8 +34,8 @@ product decisions.
 - After each task an independent review checks it against the plan; findings marked Critical or
   Important are fixed before the next task. A plan ends with a whole-branch review.
 - Nothing reachable from network input may panic; bound every allocation from hostile input.
-  `collab-core`, `collab-live`, `collab-text`, `protocol` and `web-client` must keep building
-  for `wasm32-unknown-unknown`.
+  `collab-core`, `collab-live`, `collab-text`, `protocol`, `table-client`, `table-core` and
+  `web-client` must keep building for `wasm32-unknown-unknown`.
 
 ## Building and testing on this machine (Windows)
 

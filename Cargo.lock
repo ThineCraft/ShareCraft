@@ -2674,6 +2674,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sqlx",
+ "table-core",
  "thiserror",
  "time",
  "tokio",
@@ -2750,6 +2751,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "table-core",
  "tempfile",
  "thiserror",
  "time",
@@ -3020,6 +3022,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sqlx",
+ "table-core",
  "tar",
  "tempfile",
  "thiserror",
@@ -3387,6 +3390,30 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "table-client"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "table-core",
+ "uuid",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "table-core"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror",
+ "time",
+ "uuid",
 ]
 
 [[package]]

@@ -122,6 +122,25 @@ pub enum ListError {
     /// Another personal view has the same name.
     #[error("a personal view already has that name")]
     ViewNameTaken,
+    /// The caller already has an automatic copy of this shared view, or of All items.
+    #[error("an automatic copy of this view already exists")]
+    CopyExists {
+        /// The stored copy.
+        view: Box<ViewRecord>,
+        /// Its current optimistic version.
+        version: i32,
+    },
+    /// The shared view being published over is no longer the one the caller's copy was based on,
+    /// or no longer exists.
+    #[error("the shared view changed")]
+    SharedViewChanged {
+        /// Current shared views.
+        shared: Vec<ViewRecord>,
+        /// Current default shared view.
+        default_view: Option<Uuid>,
+        /// Current optimistic version.
+        views_version: u32,
+    },
     /// Git could not read or store the authoritative record.
     #[error("Git: {0}")]
     Git(#[from] CheckpointError),

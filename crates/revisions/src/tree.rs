@@ -30,14 +30,7 @@ const KINDS: [&str; 5] = ["site", "library", "folder", "document", "list"];
 /// The message of the commit that moves the records into their sub-folders.
 pub const TREE_MOVE_MESSAGE: &str = "tree: move records into sub-folders";
 
-/// When something happened and who did it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Stamp {
-    /// The moment, as an RFC 3339 timestamp.
-    pub at: String,
-    /// The person.
-    pub by: Author,
-}
+pub use table_core::Stamp;
 
 /// Contents of `tree/<xx>/<id>.json`, where `xx` are the id's first two hex digits: one node of the content tree. Field order here is the file's
 /// field order.

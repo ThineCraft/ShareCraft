@@ -19,7 +19,7 @@ use crate::AppState;
 use crate::auth::Signed;
 use crate::lists::schema::SchemaSnapshot;
 use crate::lists::values::ItemInput;
-use crate::lists::{ResolvedGroup, ResolvedType};
+use crate::lists::views::SharedViewCheck;
 use crate::tree;
 
 /// The body of `POST /api/sites/{id}/lists`.
@@ -89,11 +89,13 @@ pub(crate) struct RestoreItem {
     version: String,
 }
 
-/// Optimistic body for a shared-view save.
+/// Optimistic body for a shared-view save. With `base`, the fingerprint of the shared view the
+/// caller last saw, only that view is compared and `views_version` is ignored.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SharedViewInput {
     view: ViewRecord,
+    base: Option<String>,
     views_version: u32,
 }
 
@@ -209,17 +211,18 @@ pub(crate) async fn save_shared_view(
     Path((id, view)): Path<(Uuid, Uuid)>,
     JsonBody(input): JsonBody<SharedViewInput>,
 ) -> Result<Json<crate::lists::views::SharedViewAnswer>, ApiError> {
-    crate::lists::views::save_shared_view(
-        &state,
-        &signed.session.user,
-        id,
-        view,
-        input.view,
-        input.views_version,
-    )
+    let check = match input.base {
+        Some(base) => SharedViewCheck::Base(base),
+        None => SharedViewCheck::Version(input.views_version),
+    };
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::views::save_shared_view(&state, &actor, id, view, input.view, check)
+            .await
+            .map_err(ApiError::from)
+    })
     .await
     .map(Json)
-    .map_err(ApiError::from)
 }
 
 /// `DELETE /api/lists/{id}/views/shared/{view}`: removes one shared view.
@@ -229,13 +232,12 @@ pub(crate) async fn delete_shared_view(
     Path((id, view)): Path<(Uuid, Uuid)>,
     Query(input): Query<SharedViewVersion>,
 ) -> Result<StatusCode, ApiError> {
-    crate::lists::views::delete_shared_view(
-        &state,
-        &signed.session.user,
-        id,
-        view,
-        input.views_version,
-    )
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::views::delete_shared_view(&state, &actor, id, view, input.views_version)
+            .await
+            .map_err(ApiError::from)
+    })
     .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -247,13 +249,12 @@ pub(crate) async fn set_default_view(
     Path(id): Path<Uuid>,
     JsonBody(input): JsonBody<DefaultViewInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let views_version = crate::lists::views::set_default_view(
-        &state,
-        &signed.session.user,
-        id,
-        input.view,
-        input.views_version,
-    )
+    let actor = signed.session.user;
+    let views_version = to_completion(async move {
+        crate::lists::views::set_default_view(&state, &actor, id, input.view, input.views_version)
+            .await
+            .map_err(ApiError::from)
+    })
     .await?;
     Ok(Json(json!({ "views_version": views_version })))
 }
@@ -265,17 +266,14 @@ pub(crate) async fn save_personal_view(
     Path((id, view)): Path<(Uuid, Uuid)>,
     JsonBody(input): JsonBody<PersonalViewInput>,
 ) -> Result<Json<crate::lists::views::PersonalViewAnswer>, ApiError> {
-    crate::lists::views::save_personal_view(
-        &state,
-        &signed.session.user,
-        id,
-        view,
-        input.view,
-        input.version,
-    )
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::views::save_personal_view(&state, &actor, id, view, input.view, input.version)
+            .await
+            .map_err(ApiError::from)
+    })
     .await
     .map(Json)
-    .map_err(ApiError::from)
 }
 
 /// `DELETE /api/lists/{id}/views/personal/{view}`: removes a personal view.
@@ -728,7 +726,7 @@ async fn list_out(
             "version": content_type.record.version,
             "name": content_type.record.name,
         },
-        "resolved": resolved_out(&resolved),
+        "resolved": resolved,
         "can": permissions_out(&access),
         "structure_pending": list.structure_pending,
     }))
@@ -740,27 +738,5 @@ fn permissions_out(access: &Access) -> Value {
         "edit": access.can_edit(),
         "delete": access.can_delete(),
         "manage": access.can_manage_site(),
-    })
-}
-
-fn resolved_out(resolved: &ResolvedType) -> Value {
-    json!({
-        "id": resolved.id,
-        "version": resolved.version,
-        "chain": resolved.chain,
-        "root": group_out(&resolved.root),
-    })
-}
-
-fn group_out(group: &ResolvedGroup) -> Value {
-    json!({
-        "id": group.id,
-        "name": group.name,
-        "repeating": group.repeating,
-        "fields": group.fields.iter().map(|field| json!({
-            "column": field.column,
-            "uses": field.uses,
-        })).collect::<Vec<_>>(),
-        "groups": group.groups.iter().map(group_out).collect::<Vec<_>>(),
     })
 }

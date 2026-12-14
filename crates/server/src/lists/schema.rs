@@ -10,6 +10,7 @@ use revisions::{
     SchemaChange, SchemaDefinitionKind, Stamp, TypeChange, TypeRecord,
 };
 use serde_json::json;
+use table_core::DecimalParts;
 use uuid::Uuid;
 
 use super::structure::{resolve_for_save, resolve_for_serving};
@@ -615,11 +616,11 @@ fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
                     format!("invalid decimals for column {}", record.id),
                 );
             }
-            if min
-                .as_ref()
-                .zip(max.as_ref())
-                .is_some_and(|(min, max)| compare_decimal_text(min.as_str(), max.as_str()).is_gt())
-            {
+            if min.as_ref().zip(max.as_ref()).is_some_and(|(min, max)| {
+                DecimalParts::parse(min.as_str())
+                    .zip(DecimalParts::parse(max.as_str()))
+                    .is_some_and(|(min, max)| min.compare(&max).is_gt())
+            }) {
                 return invalid_schema(
                     record.id,
                     format!("minimum exceeds maximum for column {}", record.id),
@@ -774,52 +775,6 @@ fn invalid_schema<T>(field: Uuid, reason: String) -> Result<T, ListError> {
 
 fn invalid_schema_error(field: Uuid, reason: String) -> ListError {
     ListError::InvalidStructure { field, reason }
-}
-
-fn compare_decimal_text(left: &str, right: &str) -> std::cmp::Ordering {
-    let left = comparable_decimal_parts(left);
-    let right = comparable_decimal_parts(right);
-    match (left.0, right.0) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => {
-            let width = left.2.len().max(right.2.len());
-            let magnitude = left
-                .1
-                .len()
-                .cmp(&right.1.len())
-                .then_with(|| left.1.cmp(right.1))
-                .then_with(|| {
-                    left.2
-                        .bytes()
-                        .chain(std::iter::repeat(b'0'))
-                        .take(width)
-                        .cmp(right.2.bytes().chain(std::iter::repeat(b'0')).take(width))
-                });
-            if left.0 {
-                magnitude.reverse()
-            } else {
-                magnitude
-            }
-        }
-    }
-}
-
-fn comparable_decimal_parts(value: &str) -> (bool, &str, &str) {
-    let (negative, unsigned) = if let Some(rest) = value.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, value.strip_prefix('+').unwrap_or(value))
-    };
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    let whole = whole.trim_start_matches('0');
-    let fraction = fraction.trim_end_matches('0');
-    let zero = whole.is_empty() && fraction.is_empty();
-    (
-        negative && !zero,
-        if whole.is_empty() { "0" } else { whole },
-        fraction,
-    )
 }
 
 fn validate_parent_level(

@@ -4,14 +4,7 @@ use collab_core::ids::DocId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// A person credited on a revision.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Author {
-    /// Stable identifier; used for the commit email `<id>@sharecraft.invalid`.
-    pub id: String,
-    /// Display name.
-    pub name: String,
-}
+pub use table_core::Author;
 
 /// Contents of `docs/<doc_id>/meta.json`. Field order here is the file's field order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

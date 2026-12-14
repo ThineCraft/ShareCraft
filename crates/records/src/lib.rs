@@ -89,7 +89,7 @@ pub use libraries::{
 };
 pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
 pub use list_query::{
-    ItemQuery, QueryError, QueryResult, check_between, query_now, query_time_zone, relative_bounds,
+    ItemQuery, QueryError, QueryResult, query_now, query_time_zone, relative_bounds,
 };
 pub use list_schema::{ColumnRow, ListRepairState, ListRow, TypeRow};
 pub use list_tables::{

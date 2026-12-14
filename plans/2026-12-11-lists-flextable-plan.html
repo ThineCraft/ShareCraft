@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FlexTable for lists: plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:24px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+ol.steps{list-style:none;padding-left:0}
+ol.steps>li{position:relative;padding:4px 8px 4px 2em}
+ol.steps>li::before{content:"\2610";position:absolute;left:.5em}
+ol.steps>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.82em;line-height:1.45}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>FlexTable and BasicEdit for lists: implementation plan</h1>
+<p class="sub">11 December 2026, branch <code>lists-flextable</code>, from <code>main</code> at <code>2b682ea</code>. Nothing is built yet.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry out this plan task by task. Each step is a checkbox (&#9744;) to tick in the ledger.</p>
+</div>
+
+<p><b>Goal:</b> the list page works like the owner&rsquo;s FlexTable and BasicEdit: filters under each heading, views that save themselves, columns you drag, table, chips and kanban, and items edited in a side panel.</p>
+<p><b>Architecture:</b> a new crate, <code>table-core</code>, holds the view, filter, date, value and form rules, used by the server and the browser. A second, <code>table-client</code>, holds the page&rsquo;s state as plain Rust compiled to WebAssembly: it takes events and answers with what to draw and what to ask for. JavaScript draws, formats and sends. Only <code>web/list-source.js</code> knows list addresses, so a document library can supply its own later (D245).</p>
+<p><b>Tech stack:</b> Rust 2024 (serde, jiff, time, uuid, wasm-bindgen 0.2.130, axum, sqlx on PostgreSQL 18), plain JavaScript modules tested with <code>node --test</code>.</p>
+<p><b>Spec:</b> <a href="2026-12-11-lists-flextable-design.html">plans/2026-12-11-lists-flextable-design.html</a> (D225 to D245). It extends <a href="2026-12-03-lists-design.html">the lists design</a>.</p>
+
+<div class="scroll"><table>
+<thead><tr><th>Part</th><th>Tasks</th><th>What it gives</th><th>Visible?</th></tr></thead>
+<tbody>
+<tr><td>A. Shared rules</td><td>1&ndash;3</td><td><code>table-core</code>: one copy of the types, view rules, dates, value checks and form model</td><td>No</td></tr>
+<tr><td>B. Server</td><td>4&ndash;5</td><td>New view settings, automatic copies, publishing with a check, larger requests</td><td>No</td></tr>
+<tr><td>C. Page logic</td><td>6&ndash;9</td><td><code>table-client</code>: views that save themselves, rows, and the panel</td><td>No</td></tr>
+<tr><td>D. Page</td><td>10&ndash;15</td><td>The new page, built beside the old one as <code>list-next.html</code>, then swapped in</td><td>From Task 15</td></tr>
+<tr><td>E. Finish</td><td>16</td><td>Browser checks, speed, and BUILDING</td><td>&ndash;</td></tr>
+</tbody></table></div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>No database migration. Personal views stay in <code>list_personal_views.body</code>.</li>
+<li>Views stored before this work read unchanged, and a view that uses none of the new settings is written with exactly the same JSON as before.</li>
+<li>Limits: 5 sort keys, 200 ticked values per filter, 50 pins, widths 60 to 800, page sizes 25, 50, 100 and 200, 50 personal views a person made per list, 1,000 entries of one group per item.</li>
+<li>Weeks start on Monday. Days are the viewer&rsquo;s, in <code>regionalSettings().timeZone</code>.</li>
+<li>Rust never reads the clock, the network or the page. JavaScript passes in today&rsquo;s date and new identifiers.</li>
+<li>Formatting numbers, currencies, dates and time zones stays in JavaScript (<code>Intl</code>).</li>
+<li>The page works at 375 px, in light and dark, in every theme, in forced colours, and by keyboard alone. Nothing slides when the person prefers reduced motion. Colours come only from existing CSS variables and the choice&rsquo;s own colour.</li>
+<li>No inline scripts, and no change to the content security policy. Set widths and colours through the DOM.</li>
+<li><code>table-core</code> and <code>table-client</code> must not depend on <code>revisions</code>, <code>records</code>, <code>server</code>, <code>gix</code> or <code>sqlx</code>, and must not contain the words <code>/api</code> or <code>/lists</code>.</li>
+<li>Workspace lints apply: no <code>unwrap</code>, <code>expect</code>, <code>panic</code> or indexing outside tests; <code>unsafe</code> forbidden.</li>
+<li>The lists WebAssembly is at most 800 KB before compression, sent compressed (raised from 500 KB by the owner on 2026-12-12).</li>
+<li>Never print or edit <code>.env</code>. Never call Bash or Monitor; use PowerShell. Never merge or push. Commits end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>.</li>
+<li>Run only the named tests locally. The full run is <code>check.yml</code> on GitHub, after a push the owner allows.</li>
+</ul>
+
+<h2>Review focus</h2>
+<p>Five situations the design implies without spelling out. Each has a test in the task named.</p>
+<ol class="band">
+<li>Someone changes a view and opens a different view within 800 ms. The change is saved to the first view, not lost and not applied to the second. (Task 7)</li>
+<li>Two quick filter changes whose answers come back in the wrong order. The rows match the newest filter. (Task 8)</li>
+<li>Save pressed twice on a new item, or Enter held down. One item is made. (Task 9)</li>
+<li>A saved view filters on a field that has since been removed, and the person then resizes a column. The save succeeds without the dead filter, instead of failing every time. (Task 7)</li>
+<li>Numbers typed as &ldquo; 12 &rdquo;, &ldquo;1,5&rdquo; or &ldquo;1e3&rdquo;. Spaces around a number are ignored; the others are refused with &ldquo;Enter a decimal number.&rdquo;, never read as another number. (Task 3)</li>
+</ol>
+
+<h2>Rulings made in writing this plan</h2>
+<div class="scroll"><table>
+<thead><tr><th>Area</th><th>Ruling</th><th>Cost if wrong</th></tr></thead>
+<tbody>
+<tr><td>Queries</td><td>The new page always sends its whole filter, sort and pin settings and never names a saved view. The route still accepts <code>view</code>. This removes the pin reconciling code in <code>list-views.js</code>.</td><td>Slightly larger requests.</td></tr>
+<tr><td>Names of copies</td><td>The server picks a free name for an automatic copy, under the lock that creates it: <code>X</code>, <code>X (mine)</code>, <code>X (mine 2)</code> and so on. <code>X</code> is shortened if the result would pass the name limit.</td><td>One function.</td></tr>
+<tr><td>A copy&rsquo;s link</td><td>On update, the stored <code>auto</code> and <code>parent</code> win over what the page sends, so a page left open while the shared view is deleted can&rsquo;t restore a dead link.</td><td>None known.</td></tr>
+<tr><td>Fingerprint</td><td>The first 32 hex digits of SHA-256 over the JSON of the view&rsquo;s settings. Its id and name are left out, so renaming a shared view doesn&rsquo;t raise the note.</td><td>One function, if a rename should count.</td></tr>
+<tr><td>History and recycle bin</td><td>Their code moves to <code>web/list-history.js</code>, unchanged in behaviour, and stays JavaScript. It shares no rules with the server.</td><td>Move it later.</td></tr>
+<tr><td>Person and lookup search</td><td>The page calls the source directly while the person types, through the present <code>picker-search.js</code>. Rust receives only what was picked.</td><td>None known.</td></tr>
+<tr><td>Request size</td><td>2 MiB for saving views and for queries: 200 fields, each with 200 ticked identifiers, is about 1.6 MB.</td><td>One constant.</td></tr>
+<tr><td>Order of entries</td><td>Order lines get a drag handle that also takes the arrow keys, like columns. The Up and Down buttons go there too.</td><td>None known.</td></tr>
+</tbody></table></div>
+
+<h2>Files</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>crates/table-core/src/{lib,fields,views,fit,dates,draft,values,form}.rs</code></td><td>Types; view records and fingerprint; what fits; relative dates; filter dialogs&rsquo; input to conditions; value checks; form model</td></tr>
+<tr><td><code>crates/table-client/src/{lib,protocol,table,views,rows,panel}.rs</code></td><td>JavaScript wrapper; events and effects; routing; view session; row session; panel session</td></tr>
+<tr><td><code>web/table-wasm.js</code></td><td>Loads the WebAssembly and handles a version mismatch</td></tr>
+<tr><td><code>web/list-source.js</code></td><td>Turns named requests into list addresses. The only new file, with <code>list-history.js</code>, that knows them</td></tr>
+<tr><td><code>web/flex-table.js</code>, <code>web/flex-cards.js</code></td><td>Draw the table; draw chips and kanban</td></tr>
+<tr><td><code>web/flex-filter.js</code>, <code>web/flex-views.js</code>, <code>web/flex-dialog.js</code></td><td>Filter dialogs; view bar, menu, editor and notes; the dialog frame, moved from <code>list-views.js</code></td></tr>
+<tr><td><code>web/field-form.js</code></td><td>The panel&rsquo;s form (BasicEdit)</td></tr>
+<tr><td><code>web/drag-order.js</code>, <code>web/row-click.js</code>, <code>web/table-icons.js</code></td><td>Reordering by mouse, touch and keys; one click or two; icons</td></tr>
+<tr><td><code>web/list-history.js</code></td><td>Item history and the list&rsquo;s recycle bin, moved from <code>list.js</code></td></tr>
+<tr><td><code>web/list.js</code>, <code>web/list.html</code></td><td>Start the page and join the parts</td></tr>
+</tbody></table></div>
+
+<h2>Part A: shared rules</h2>
+
+<h3>Task 1: <code>table-core</code> with the types and view rules</h3>
+<p><b>Files:</b> create <code>crates/table-core/{Cargo.toml,src/lib.rs,src/fields.rs,src/views.rs,src/fit.rs}</code>; modify <code>crates/revisions/src/{lib,schema,views,tree}.rs</code>, <code>crates/records/src/list_query.rs</code>, <code>crates/server/src/lists/{structure,views}.rs</code>, <code>crates/server/src/api/{lists,list_schema}.rs</code>, <code>xtask/src/main.rs</code> (<code>WASM_CRATES</code>).</p>
+<p><b>Produces:</b></p>
+<pre>// fields.rs: moved as they are, with their tests
+Author, Stamp, Level, Decimal, ParseDecimalError, Choice, ColumnKind, ColumnRecord, FieldUse
+ResolvedType, ResolvedGroup, ResolvedField      // now also Serialize + Deserialize
+impl ResolvedType {
+  pub fn field(&amp;self, column: Uuid) -&gt; Option&lt;(&amp;ResolvedField, &amp;ResolvedGroup)&gt;;
+  pub fn group(&amp;self, id: Uuid) -&gt; Option&lt;&amp;ResolvedGroup&gt;;
+}
+// views.rs: moved from revisions
+ViewRecord, ViewColumn, Filter, Condition, RelativePeriod, SortKey, ViewMode, Kanban, ViewShapeError
+// fit.rs
+pub fn condition_fits(kind: &amp;ColumnKind, condition: &amp;Condition) -&gt; bool;
+pub fn bound_parses(text: &amp;str) -&gt; bool;              // was records::check_between
+pub fn sortable(resolved: &amp;ResolvedType, column: Uuid) -&gt; bool;
+pub fn fit_view(view: &amp;ViewRecord, resolved: &amp;ResolvedType) -&gt; (ViewRecord, usize);
+pub fn check_view(view: &amp;ViewRecord, resolved: &amp;ResolvedType) -&gt; Result&lt;(), Option&lt;Uuid&gt;&gt;; // Err names the column, if one
+pub fn default_view(resolved: &amp;ResolvedType) -&gt; ViewRecord; // nil id, "All items", visible root fields, 50 rows</pre>
+<ol class="steps">
+<li>Write <code>crates/table-core/tests/fit.rs</code>: <code>fit_drops_what_the_type_lost</code> (a view with one good and one removed column, filter and sort key: the removed ones are gone and the count is 2); <code>fit_drops_a_bad_date_bound</code> (<code>between</code> from <code>2026-02-30</code> is dropped, count 1); <code>group_filters_are_kept</code>; <code>kanban_on_a_lost_field_falls_back_to_table</code>; <code>read_only_choice_may_be_lanes</code>; <code>default_view_leaves_out_hidden_and_group_fields</code>; <code>resolved_type_reads_the_route_answer</code> (the JSON shape of <code>resolved_out</code> in <code>api/lists.rs:746</code> deserializes, and serializing it gives the same JSON).</li>
+<li>Run <code>cargo test -p table-core</code>; expect a build failure, as the crate is empty.</li>
+<li>Move the code. Dependencies: <code>serde</code>, <code>serde_json</code>, <code>thiserror</code>, <code>uuid</code> (serde only), and <code>jiff</code> with <code>default-features = false, features = ["alloc"]</code>. <code>revisions</code> re-exports every moved type under its present name, and <code>server::lists</code> re-exports the resolved types, so other files keep their imports. <code>StructureError</code> and the functions that resolve a type stay in the server. Delete both present copies of <code>condition_fits</code>, and replace <code>resolved_out</code> and <code>group_out</code> with serializing the type.</li>
+<li>Add <code>table-core</code> to <code>WASM_CRATES</code>. Run <code>cargo test -p table-core -p revisions</code>, <code>cargo xtask test -p records --test list_query --test list_views</code>, <code>cargo xtask test -p server --test list_views --test list_types --test lists</code> and <code>cargo xtask wasm</code>; expect all to pass with nothing changed in existing tests but imports.</li>
+<li>Commit: <code>Lists: view and field rules in one shared crate</code>.</li>
+</ol>
+
+<h3>Task 2: counted relative dates and filter input</h3>
+<p><b>Files:</b> create <code>crates/table-core/src/{dates,draft}.rs</code>, <code>crates/table-core/tests/{dates,draft}.rs</code>; modify <code>crates/table-core/src/{views,fit}.rs</code>, <code>crates/records/src/list_query.rs</code>, <code>crates/records/tests/list_query.rs</code>.</p>
+<p><b>Produces:</b></p>
+<pre>Condition::RelativeCount { direction: Direction, count: u16, unit: Unit } // "op":"relative_count"; fits Date
+enum Direction { Last, Next }   enum Unit { Week, Month, Year }           // snake_case
+pub fn period_bounds(period: RelativePeriod, today: Date) -&gt; (Date, Date); // first day, day after the last
+pub fn count_bounds(direction: Direction, count: u16, unit: Unit, today: Date) -&gt; (Date, Date);
+// draft.rs: what a filter dialog holds becomes a condition, None when empty, or a reason to show
+pub enum Draft { Contains{text}, Range{min,max}, Between{from,to}, Relative{period},
+  RelativeCount{direction, count: String, unit}, Is{value: Option&lt;bool&gt;}, AnyOf{values}, AnyOfIds{ids} }
+pub fn condition(kind: &amp;ColumnKind, draft: &amp;Draft) -&gt; Result&lt;Option&lt;Condition&gt;, String&gt;;</pre>
+<ol class="steps">
+<li>Write the date tests. <code>count_bounds</code> gives these, with today 2026-12-11 unless another day is named:
+<pre>Last 1 Month  (2026-11-01, 2026-12-12)     Next 2 Week  (2026-12-11, 2026-12-28)
+Last 3 Month  (2026-09-01, 2026-12-12)     Next 1 Year  (2026-12-11, 2028-01-01)
+Last 2 Week   (2026-11-23, 2026-12-12)
+Last 1 Month on 2028-03-31             (2028-02-01, 2028-04-01)
+Last 1 Week on Monday 2027-01-04       (2026-12-28, 2027-01-05)
+Last 999 Year on 0005-01-01            starts at Date::MIN</pre>
+Keep the cases of <code>relative_bounds_edges</code>, now against <code>period_bounds</code>.</li>
+<li>Write the draft tests: both ends empty gives <code>Ok(None)</code>; <code>"0"</code> and <code>"0"</code> give a range of exactly 0; one end alone works each way; 5 to 3 gives <code>Err("The first value must not be more than the second.")</code>, and the same for dates; <code>"abc"</code> gives <code>Err("Enter a decimal number.")</code>; a count of <code>"0"</code>, <code>"1000"</code> or <code>""</code> gives <code>Err("Enter a number from 1 to 999.")</code>; 201 ticked identifiers give <code>Err("Choose at most 200.")</code>.</li>
+<li>Run <code>cargo test -p table-core</code>; expect failures.</li>
+<li>Implement. &ldquo;Last N&rdquo; starts at the start of the unit N back and ends with today; &ldquo;Next N&rdquo; starts today and ends with the unit N ahead. <code>check_shape</code> refuses a count outside 1 to 999. In <code>records</code>, <code>relative_bounds</code> becomes a thin call that finds today from the zone, and <code>push_condition</code> treats both relative conditions alike.</li>
+<li>Write <code>counted_relative_dates_use_the_time_zone</code> in <code>list_query.rs</code>: for a date column and a date-and-time column, in <code>Pacific/Auckland</code> and <code>America/Los_Angeles</code>, rows on the first and last day are found and rows one day outside are not. Run <code>cargo test -p table-core</code> and <code>cargo xtask test -p records --test list_query</code>; expect passes.</li>
+<li>Commit: <code>Lists: filter by the last or next number of weeks, months or years</code>.</li>
+</ol>
+
+<h3>Task 3: value checks and the form model</h3>
+<p><b>Files:</b> create <code>crates/table-core/src/{values,form}.rs</code>, <code>crates/table-core/tests/{values,form}.rs</code>; modify <code>crates/table-core/Cargo.toml</code> (<code>time</code>, with parsing and formatting), <code>crates/server/src/lists/values.rs</code>.</p>
+<p><b>Produces:</b></p>
+<pre>// values.rs
+pub fn check_plain(kind: &amp;ColumnKind, value: &amp;Value) -&gt; Result&lt;Value, String&gt;; // text, number, currency, date, yes/no, choice
+pub fn parse_typed(kind: &amp;ColumnKind, text: &amp;str) -&gt; Result&lt;Value, String&gt;;    // trims all but text; empty = Null
+pub fn missing(value: &amp;Value) -&gt; bool;
+// form.rs; all four structs are Serialize
+pub struct FormModel { pub id: Option&lt;Uuid&gt;, pub version: Option&lt;String&gt;, pub fields: Vec&lt;FormField&gt;, pub groups: Vec&lt;FormGroup&gt; }
+pub struct FormField { pub column: ColumnRecord, pub uses: FieldUse, pub value: Value, pub error: Option&lt;String&gt; }
+pub struct FormGroup { pub id: Uuid, pub name: String, pub repeating: bool, pub entries: Vec&lt;FormEntry&gt; }
+pub struct FormEntry { pub key: String, pub id: Option&lt;Uuid&gt;, pub fields: Vec&lt;FormField&gt;, pub groups: Vec&lt;FormGroup&gt; }
+pub struct Place { pub entry: Option&lt;String&gt;, pub column: Uuid }
+impl FormModel {
+  pub fn new(resolved: &amp;ResolvedType, item: Option&lt;&amp;Value&gt;, version: Option&lt;String&gt;) -&gt; Self;
+  pub fn set(&amp;mut self, place: &amp;Place, value: Value);
+  pub fn add_entry(&amp;mut self, group: Uuid, parent: Option&lt;&amp;str&gt;) -&gt; Result&lt;String, String&gt;; // the new key
+  pub fn move_entry(&amp;mut self, key: &amp;str, to: usize);
+  pub fn remove_entry(&amp;mut self, key: &amp;str);
+  pub fn check(&amp;mut self) -&gt; Option&lt;Place&gt;;  // sets errors; the first place with one
+  pub fn to_input(&amp;self) -&gt; Value;           // {values, groups}
+}</pre>
+<ol class="steps">
+<li>Write <code>values.rs</code> tests from the server&rsquo;s present cases for the six plain kinds, with the same reasons word for word, and <code>typed_numbers</code>: <code>" 12 "</code> gives <code>"12"</code>; <code>"1,5"</code>, <code>"1e3"</code> and <code>"1 000"</code> give <code>Err("Enter a decimal number.")</code>; <code>"+5"</code> gives <code>"5"</code>; <code>"-0"</code> gives <code>"0"</code>; <code>".5"</code> gives <code>"0.5"</code>. (Review focus 5)</li>
+<li>Port every case of <code>web/list-form.test.mjs</code> to <code>form.rs</code>, then add: <code>thousand_entries_are_counted_across_parents</code> (600 serials under one line and 400 under another: the next <code>add_entry</code> under either gives <code>Err("This group may have at most 1,000 entries in one item.")</code>); <code>required_and_empty_is_reported_first</code> (the first wrong field in drawing order is returned, with &ldquo;This value is required.&rdquo;); <code>hidden_and_read_only_fields_are_never_wrong</code>; <code>new_entries_have_keys_but_no_id</code> (keys <code>new:1</code>, <code>new:2</code>; <code>to_input</code> leaves out <code>id</code>).</li>
+<li>Run <code>cargo test -p table-core</code>; expect failures. Implement by moving <code>DecimalParts</code>, the comparisons and the plain arms of <code>check_value</code> out of the server, which then calls <code>check_plain</code> and adds the column to the reason. Person and lookup checks stay in the server.</li>
+<li>Run <code>cargo test -p table-core</code>, <code>cargo xtask test -p server --lib lists::</code> and <code>cargo xtask test -p server --test list_items</code>; expect passes with the server&rsquo;s expected reasons unchanged.</li>
+<li>Commit: <code>Lists: one copy of the value checks, and the form model in Rust</code>.</li>
+</ol>
+
+<h2>Part B: server</h2>
+
+<h3>Task 4: new view settings</h3>
+<p><b>Files:</b> modify <code>crates/table-core/{Cargo.toml,src/views.rs,src/fit.rs}</code>; tests in <code>crates/table-core/tests/{views,fit}.rs</code>.</p>
+<p><b>Produces:</b></p>
+<pre>ViewRecord gains  auto: bool             // default false, not written when false
+                  base: Option&lt;String&gt;   // default None, not written when None
+                  chips: Option&lt;Chips&gt;   // default None, not written when None
+struct Chips { label: Uuid, colour: Option&lt;Uuid&gt; }       ViewMode::Chips  // "chips"
+impl ViewRecord { pub fn fingerprint(&amp;self) -&gt; String }  // 32 hex digits; ignores id, name, parent, auto, base
+pub fn fields_fingerprint(resolved: &amp;ResolvedType) -&gt; String;   // visible root field ids in order; base of an All items copy
+pub fn chips_default(resolved: &amp;ResolvedType) -&gt; Option&lt;Chips&gt;; // first text field, else the first; first single choice</pre>
+<ol class="steps">
+<li>Write tests: <code>old_views_round_trip_byte_for_byte</code> (a stored view&rsquo;s JSON from before this work reads and writes to the same text); <code>fingerprint_ignores_name_but_not_width</code>; <code>fields_fingerprint_changes_when_a_visible_field_is_added</code>, and not when a hidden one is; <code>chips_colour_must_be_a_single_choice</code>; <code>chips_on_a_lost_label_use_the_default</code>; <code>fingerprint_is_stable</code>, with one expected value written in the test so that a later change of format is noticed.</li>
+<li>Run <code>cargo test -p table-core</code>; expect failures. Implement with <code>sha2</code>. <code>fit_view</code> and <code>check_view</code> cover <code>chips</code>.</li>
+<li>Run <code>cargo test -p table-core -p revisions</code>; expect passes. Commit: <code>Lists: chips, automatic copies and fingerprints in the view record</code>.</li>
+</ol>
+
+<h3>Task 5: automatic copies and publishing</h3>
+<p><b>Files:</b> modify <code>crates/records/src/list_views.rs</code>, <code>crates/server/src/lists/{mod,views}.rs</code>, <code>crates/server/src/api/{mod,lists}.rs</code>; tests in <code>crates/records/tests/list_views.rs</code>, <code>crates/server/tests/list_views.rs</code>.</p>
+<p><b>Produces</b> (addresses under <code>/api/lists/{id}</code>):</p>
+<div class="scroll"><table>
+<thead><tr><th>Request</th><th>Change</th></tr></thead>
+<tbody>
+<tr><td><code>PUT /views/personal/{id}</code>, no version, <code>auto: true</code></td><td>Creates the one copy for that <code>parent</code> (or for All items when <code>parent</code> is null), under a free name. If it exists: <code>409 copy_exists</code> with <code>{view, version}</code>, the stored copy. Doesn&rsquo;t count towards the 50</td></tr>
+<tr><td><code>PUT /views/personal/{id}</code> with a version</td><td>The stored <code>auto</code> and <code>parent</code> are kept; the answer carries the stored view</td></tr>
+<tr><td><code>PUT /views/shared/{id}</code> with <code>base</code> beside <code>view</code></td><td>When the view exists, compares <code>base</code> with its present fingerprint and ignores <code>views_version</code>. Different: <code>409 shared_view_changed</code> with <code>{shared, default_view, views_version}</code>. Without <code>base</code>, as today. The stored view has no <code>auto</code>, <code>base</code> or <code>parent</code></td></tr>
+<tr><td><code>DELETE /views/shared/{id}</code></td><td>People&rsquo;s copies lose <code>parent</code>, <code>auto</code> and <code>base</code> in one update</td></tr>
+<tr><td><code>POST /query</code></td><td>Accepts <code>pinned</code>: up to 50 identifiers, replacing the saved view&rsquo;s. Over 50: <code>422 invalid_view</code></td></tr>
+<tr><td>View saves and <code>/query</code></td><td><code>MAX_VIEW_BODY = 2 * 1024 * 1024</code></td></tr>
+</tbody></table></div>
+<ol class="steps">
+<li>Write database tests: <code>one_copy_per_shared_view</code> (two creates at once: one wins, the other gets <code>CopyExists</code> with the winner&rsquo;s id and version); <code>one_copy_of_all_items</code>; <code>copies_do_not_count_towards_fifty</code>; <code>a_taken_name_gets_mine</code> (&ldquo;Open&rdquo; taken gives &ldquo;Open (mine)&rdquo;, then &ldquo;Open (mine 2)&rdquo;; a name at the limit is shortened and still valid); <code>update_keeps_auto_and_parent</code>; <code>deleting_a_shared_view_frees_its_copies</code>.</li>
+<li>Write route tests: <code>a_copy_never_changes_the_shared_view</code>; <code>publishing_over_a_newer_view_is_409</code>; <code>publishing_ignores_other_shared_views</code> (another shared view was saved meanwhile: 200); <code>published_view_has_no_copy_marks</code>; <code>query_uses_the_pins_sent</code>; <code>a_view_with_200_ids_in_ten_filters_saves_and_queries</code>; <code>viewer_can_save_a_copy</code>.</li>
+<li>Run <code>cargo xtask test -p records --test list_views</code> and <code>cargo xtask test -p server --test list_views</code>; expect the new ones to fail.</li>
+<li>Implement. The create runs inside the present transaction that locks the list row, so the copy and name checks can&rsquo;t race. New errors: <code>ViewWriteError::CopyExists</code>, <code>ListError::CopyExists</code>, <code>ListError::SharedViewChanged</code>.</li>
+<li>Run both again; expect passes. Commit: <code>Lists: automatic copies of views, and publishing that checks first</code>.</li>
+</ol>
+
+<h2>Part C: page logic</h2>
+
+<h3>Task 6: <code>table-client</code> and its build</h3>
+<p><b>Files:</b> create <code>crates/table-client/{Cargo.toml,src/lib.rs,src/protocol.rs,src/table.rs}</code>, <code>web/table-wasm.js</code>, <code>web/table-wasm.test.mjs</code>; modify <code>xtask/src/{main,package}.rs</code>.</p>
+<p><b>Produces:</b></p>
+<pre>// lib.rs: everything crosses to JavaScript as JSON text
+#[wasm_bindgen] pub fn protocol() -&gt; u32;              // 1; web/table-wasm.js exports PROTOCOL = 1
+#[wasm_bindgen] pub struct TableClient;                // new(config: &amp;str), handle(event: &amp;str) -&gt; String (an Update)
+#[wasm_bindgen] pub fn filter_condition(kind: &amp;str, draft: &amp;str) -&gt; String;   // {ok, condition} or {ok: false, reason}
+#[wasm_bindgen] pub fn relative_days(condition: &amp;str, today: &amp;str) -&gt; String; // {first, last}, both inclusive
+// protocol.rs
+struct Config { resolved: ResolvedType, can: Can, today: String }   struct Can { add, edit, delete, manage: bool }
+struct Update { screen: Option&lt;Screen&gt;, effects: Vec&lt;Effect&gt; }      // screen is None when nothing to redraw
+struct Screen { views: ViewsScreen, rows: RowsScreen, panel: Option&lt;PanelScreen&gt; }
+enum Effect {                                          // tag "effect", snake_case
+  Send { number: u32, request: Request, keepalive: bool }, StartSaveTimer { ms: u32 }, StopSaveTimer,
+  Remember { view: Option&lt;Uuid&gt; }, Ask { question: Question }, Focus { target: FocusTarget },
+  Say { text: String }, Highlight { row: Uuid } }
+enum Request {                                         // tag "request"; no addresses
+  LoadViews, RunQuery { body }, GetRow { id }, SaveRow { id: Option&lt;Uuid&gt;, body }, PatchRow { id, body },
+  DeleteRow { id, version }, SaveOwnView { id, view, version: Option&lt;i32&gt; }, DeleteOwnView { id },
+  SaveSharedView { id, view, views_version, base: Option&lt;String&gt; }, DeleteSharedView { id, views_version },
+  SetDefaultView { view, views_version } }
+enum Question { Discard, DeleteRow, DeleteView, PublishOver }
+Event::Answered { number: u32, status: u16, body: Value } // status 0 when the server can't be reached</pre>
+<ol class="steps">
+<li>Write Rust tests in <code>table.rs</code>: <code>an_unknown_event_changes_nothing</code> (bad JSON gives <code>{"screen":null,"effects":[]}</code>); <code>an_answer_is_used_once</code>; <code>relative_days_are_inclusive</code> (Last 3 months on 2026-12-11 gives 2026-09-01 and 2026-12-11).</li>
+<li>Write node tests for <code>loadTable({ importPackage, refetch, reload, storage })</code> in <code>web/table-wasm.js</code>: matching versions resolve to the package; a mismatch refetches the script and WebAssembly with <code>cache: 'reload'</code> and reloads once; a second mismatch in the same tab rejects with <code>{ kind: 'mismatch' }</code>; a failed import rejects with <code>{ kind: 'missing' }</code>. The reload marker lives in <code>sessionStorage</code> as <code>sharecraft:table-reload</code> and is cleared on success.</li>
+<li>Run <code>cargo test -p table-client</code> and <code>node --test web/table-wasm.test.mjs</code>; expect failures. Implement.</li>
+<li>Make <code>xtask web</code> build <code>web-client</code> and <code>table-client</code> in turn into <code>web/pkg</code>, and print each WebAssembly size. Fail if <code>table_client_bg.wasm</code> is over 800,000 bytes before compression (raised from 500,000 by the owner on 2026-12-12). Add the crate to <code>WASM_CRATES</code>, and <code>web/pkg/table_client.js</code> and its WebAssembly to the package tests in <code>package.rs</code>.</li>
+<li>Run both again, <code>cargo test -p xtask</code>, <code>cargo xtask wasm</code> and <code>cargo xtask web</code>; expect passes, and <code>table_client.js</code> and <code>table_client_bg.wasm</code> in <code>web/pkg</code>. Commit: <code>Lists: the page&rsquo;s logic as its own WebAssembly package</code>.</li>
+</ol>
+
+<h3>Task 7: views that save themselves</h3>
+<p><b>Files:</b> create <code>crates/table-client/src/views.rs</code>; modify <code>table.rs</code>, <code>protocol.rs</code>.</p>
+<p><b>Events:</b> <code>Started{remembered}</code>, <code>SaveTimer</code>, <code>Leaving</code>, <code>RetrySave</code>, <code>OpenView{id}</code>, <code>SetFilter{column,condition}</code>, <code>ClearAll</code>, <code>CycleSort{column}</code>, <code>SetWidth{column,px}</code>, <code>SetMode{mode}</code>, <code>SetPageSize{size}</code>, <code>TogglePin{row}</code>, <code>EditView{name,columns,chips,kanban}</code>, <code>NewView{name}</code>, <code>ResetView</code>, <code>KeepMine</code>, <code>Publish{name}</code>, <code>PublishAnyway{name}</code>, <code>SaveAsShared{name,new_id}</code>, <code>MakeDefault</code>, <code>DeleteView</code>, <code>Confirmed{question}</code>.</p>
+<p><b>Screen:</b> <code>ViewsScreen { current: ViewRecord, title, changed: bool, menu: {shared, own}, note: Option&lt;"shared_changed"|"fields_changed"&gt;, dropped: usize, save: "saved"|"waiting"|"saving"|"failed", cannot_finish: bool, commands: Vec&lt;Command&gt; }</code>. <code>cannot_finish</code> is true when a save is under way, or the waiting one is over 60,000 bytes.</p>
+<ol class="steps">
+<li>Write tests that feed events and compare requests, one per rule:
+<ul>
+<li><code>opening_a_view_saves_nothing</code>, including one whose settings had to be dropped.</li>
+<li><code>first_change_makes_a_copy</code>: on a shared view, <code>SetWidth</code> starts an 800 ms timer; <code>SaveTimer</code> sends one <code>SaveOwnView</code> with <code>auto</code> true, <code>parent</code> the shared id, <code>base</code> its fingerprint and no version. The same on All items, with <code>parent</code> null and the fields fingerprint.</li>
+<li><code>a_manager_gets_a_copy_too</code>.</li>
+<li><code>changes_during_a_save_go_together</code>: three changes while one save is out send exactly one more, with the version from the answer.</li>
+<li><code>copy_exists_is_adopted</code>: <code>409 copy_exists</code> sends the page&rsquo;s settings again to the stored id and version.</li>
+<li><code>stale_version_sends_again</code>, and <code>404</code> on update creates a new copy.</li>
+<li><code>a_change_follows_its_own_view</code>: change view A and open B before the timer: A&rsquo;s save goes out at once, its answer doesn&rsquo;t touch B, and returning to A shows the change. (Review focus 1)</li>
+<li><code>a_dead_filter_does_not_block_saving</code>. (Review focus 4)</li>
+<li><code>leaving_sends_the_waiting_save</code> with <code>keepalive</code> true, and nothing when a save is out.</li>
+<li><code>a_failed_save_waits_for_retry</code>: status 0, 401 or 503 gives <code>failed</code>; later changes are kept; <code>RetrySave</code> sends the latest settings.</li>
+<li><code>shared_view_opens_the_copy</code>: choosing the shared view, or remembering it, opens the person&rsquo;s copy with <code>changed</code> true.</li>
+<li><code>the_note_comes_and_goes</code>: a different fingerprint shows it; <code>KeepMine</code> stores the new one and hides it; <code>ResetView</code> deletes the copy and shows the shared view; a view made on purpose never shows it, and its reset keeps the view and copies the parent&rsquo;s settings.</li>
+<li><code>publish_then_delete_the_copy</code>: two requests in order; if the delete fails the copy stays open; <code>409 shared_view_changed</code> asks <code>PublishOver</code>; <code>PublishAnyway</code> sends the fingerprint just received. A copy with no <code>base</code> asks first.</li>
+<li><code>sort_cycles_down_up_off</code>, leaving other keys; a sixth key says &ldquo;A view can sort by at most 5 columns.&rdquo;</li>
+<li><code>editing_keeps_unlisted_columns</code>: <code>EditView</code> with only visible root fields leaves a group column in its place.</li>
+</ul></li>
+<li>Run <code>cargo test -p table-client</code>; expect failures. Implement <code>ViewSession</code>. Each view being saved has its own small record (settings, version, waiting, out), keyed by the view it belongs to, so switching views can&rsquo;t mix them.</li>
+<li>Run again; expect passes. Commit: <code>Lists: views save themselves to the person&rsquo;s own copy</code>.</li>
+</ol>
+
+<h3>Task 8: rows, cells, chips and lanes</h3>
+<p><b>Files:</b> create <code>crates/table-client/src/rows.rs</code>; modify <code>table.rs</code>, <code>protocol.rs</code>, <code>views.rs</code>.</p>
+<p><b>Events:</b> <code>GoToPage{page}</code>, <code>ToggleDetails{row}</code>, <code>StartCell{row,column}</code>, <code>FinishCell{value,by}</code> (<code>by</code>: <code>enter</code> or <code>leave</code>), <code>CancelCell</code>, <code>DropCard{row,lane}</code>, <code>MoreCards{lane}</code>, <code>DeleteRow{row}</code>, <code>Refresh</code>.</p>
+<p><b>Screen:</b> <code>RowsScreen { state: "loading"|"ready"|"failed", message, columns: Vec&lt;HeadCell&gt;, rows, pinned, total, page, pages, first, last, details, cell: Option&lt;CellEdit&gt;, lanes, chips }</code>; <code>HeadCell { column: ColumnRecord, width, sort: Option&lt;{descending, priority}&gt;, filtered, sortable }</code>; each row has <code>number</code>, <code>id</code>, <code>version</code>, <code>title</code>, <code>values</code> and its allowed <code>commands</code>.</p>
+<ol class="steps">
+<li>Write tests: <code>late_answers_are_ignored</code> (answers 2 then 1: rows from 2; review focus 2); <code>only_filters_sort_pins_size_and_mode_reload</code> (a width or column change sends no query); <code>numbers_continue_across_pages</code> (page 3 of 50 starts at 101; pinned rows have no number); <code>a_page_past_the_end_goes_to_the_last</code>; <code>details_close_on_sort_filter_and_page</code>; <code>kanban_reads_every_page</code> in windows of 200, and <code>chips_reads_one</code>; <code>a_wrong_value_keeps_the_cell_open</code>; <code>leaving_an_unchanged_cell_sends_nothing</code>; <code>a_stale_cell_takes_their_value</code> and says who saved; <code>read_only_lanes_refuse_a_drop</code>; <code>a_refused_drop_returns_the_card</code> with &ldquo;The card was not moved.&rdquo; and the reason; <code>commands_follow_permissions</code>.</li>
+<li>Port the remaining cases of the <code>grid-model</code>, <code>kanban-model</code>, <code>view-model</code> and <code>list-page-model</code> node tests that still apply. Run <code>cargo test -p table-client</code>; expect failures.</li>
+<li>Implement <code>RowSession</code>. The query body is always <code>{filters, sort, pinned, offset, limit}</code>; the source adds <code>tz</code>. Run again; expect passes. Commit: <code>Lists: rows, paging, cell edits, chips and lanes in Rust</code>.</li>
+</ol>
+
+<h3>Task 9: the panel</h3>
+<p><b>Files:</b> create <code>crates/table-client/src/panel.rs</code>; modify <code>table.rs</code>, <code>protocol.rs</code>.</p>
+<p><b>Events:</b> <code>OpenRow{row}</code>, <code>NewRow</code>, <code>SetValue{place,value}</code>, <code>SetTyped{place,text}</code>, <code>AddEntry{group,parent}</code>, <code>MoveEntry{key,to}</code>, <code>RemoveEntry{key}</code>, <code>SavePanel</code>, <code>ClosePanel</code>, <code>ReloadPanel</code>, <code>DeletePanelRow</code>, and <code>Confirmed{question}</code> for <code>Discard</code> and <code>DeleteRow</code>.</p>
+<p><b>Screen:</b> <code>PanelScreen { row: Option&lt;Uuid&gt;, heading, title, form: FormModel, read_only, saving, dirty, message, conflict: Option&lt;String&gt;, revision: u32 }</code>. <code>revision</code> grows only when fields or entries must be drawn again, so typing never redraws the box being typed in.</p>
+<ol class="steps">
+<li>Write tests: <code>saving_twice_makes_one_item</code> (a second <code>SavePanel</code> while one is out sends nothing; review focus 3); <code>required_stops_the_save</code> and focuses the field; <code>typing_keeps_the_revision</code>, and checks the field so that its error appears and goes as the person types; <code>switching_rows_with_changes_asks</code>, and without changes doesn&rsquo;t; <code>a_save_closes_and_highlights</code>; <code>a_saved_row_outside_the_filters_says_so</code> (&ldquo;Saved. This item isn&rsquo;t in the current view.&rdquo;); <code>a_conflict_keeps_what_was_typed</code> until <code>ReloadPanel</code>; <code>a_server_reason_lands_on_its_field</code> for <code>422 invalid_value</code>; <code>viewers_get_a_read_only_panel</code>; <code>a_row_answer_after_closing_is_ignored</code>; <code>defaults_fill_a_new_item</code>.</li>
+<li>Run <code>cargo test -p table-client</code>; expect failures. Implement <code>PanelSession</code>. Run again; expect passes. Commit: <code>Lists: the item panel&rsquo;s logic in Rust</code>.</li>
+</ol>
+
+<h2>Part D: page</h2>
+<p>Tasks 10 to 14 build <code>web/list-next.html</code> and <code>web/list-next.js</code>, reachable only by typing the address, so the present page keeps working until Task 15. Each drawing module exports a <code>create</code> function taking <code>{ root, send, source, format }</code> and returning <code>{ draw(screen) }</code>; <code>send(event)</code> passes an event to Rust. Pure parts have node tests. Drawing is checked in the browser preview at the end of each task, at 1280 px and 375 px, light and dark, with no console errors.</p>
+
+<h3>Task 10: the table</h3>
+<p><b>Files:</b> create <code>web/{list-next.html,list-next.js,list-source.js,flex-table.js,row-click.js,table-icons.js}</code>, <code>web/{list-source,row-click,flex-table}.test.mjs</code>; modify <code>web/style.css</code>.</p>
+<p><b>Produces:</b> <code>listSource({ listId, timeZone, api, fetch })</code> with <code>send(request, { keepalive })</code> answering <code>{status, body}</code>, <code>people(column, text)</code> and <code>lookup(column, text)</code>; <code>rowClick({ open, edit, wait = 250, setTimer, clearTimer })</code>; <code>pageNumbers(page, pages)</code> answering numbers with <code>null</code> for a gap.</p>
+<ol class="steps">
+<li>Write node tests: every <code>Request</code> maps to its method and address; <code>keepalive</code> uses <code>fetch</code> with <code>keepalive: true</code> under 60,000 bytes and the ordinary way above it; one click opens after 250 ms, two edit and don&rsquo;t open; a click on a button, link or input, or one that ends a text selection, does nothing; <code>pageNumbers(2, 25)</code> is <code>[1, 2, 3, null, 25]</code>, <code>pageNumbers(1, 1)</code> is <code>[1]</code>, <code>pageNumbers(13, 25)</code> is <code>[1, null, 12, 13, 14, null, 25]</code>.</li>
+<li>Run <code>node --test web/list-source.test.mjs web/row-click.test.mjs web/flex-table.test.mjs</code>; expect failures. Implement, with the layout of the design&rsquo;s section 5: total and pager above, the names row, then a row of sort and filter icons, coloured when active and with the sort priority; row number, chevron, and Edit, History, Pin and Delete icons with tooltips; choice values as badges.</li>
+<li>Resizing: drag the heading&rsquo;s edge with pointer events, double-click to fit, and arrow keys move it 10 px when focused (<code>role="separator"</code>, <code>aria-valuenow</code>). Show the width while dragging; send <code>SetWidth</code> once at the end.</li>
+<li>Badges must be readable whatever the colour: draw the choice&rsquo;s colour as a mark beside text in the theme&rsquo;s own text colour, not behind the text.</li>
+<li>Run the tests again and check the browser: sort by two columns, page, resize, open details, edit a cell. Commit: <code>Lists: the new table</code>.</li>
+</ol>
+
+<h3>Task 11: filter dialogs</h3>
+<p><b>Files:</b> create <code>web/{flex-filter,flex-dialog}.js</code>, <code>web/flex-filter.test.mjs</code>; modify <code>web/list-next.js</code>, <code>web/list-views.js</code> (import the moved dialog frame), <code>web/style.css</code>.</p>
+<p><b>Produces:</b> <code>openFilter({ column, condition, today, labels, source, opener })</code>, a promise of a condition, <code>null</code> to clear, or <code>undefined</code> when cancelled; <code>conditionText(condition, column, locale, labels)</code> for the chips; <code>selectAllState(total, ticked)</code> answering <code>'none'</code>, <code>'some'</code> or <code>'all'</code>; <code>dialogShell</code> and <code>openDialog</code> from <code>flex-dialog.js</code>.</p>
+<ol class="steps">
+<li>Write node tests: the three Select all states; the chip texts &ldquo;Last 3 months&rdquo;, &ldquo;Next 1 week&rdquo;, &ldquo;At least 0&rdquo;, &ldquo;0&ndash;0&rdquo; and &ldquo;Ann and 2 more&rdquo;; a failed search and an empty one give different messages (&ldquo;The search didn&rsquo;t work. Try again.&rdquo; and &ldquo;No matches.&rdquo;); &ldquo;Select all (visible)&rdquo; over the 200 limit ticks up to 200 and says &ldquo;You can choose at most 200.&rdquo;</li>
+<li>Run <code>node --test web/flex-filter.test.mjs</code>; expect failures. Implement the design&rsquo;s section 6, titled &ldquo;Filter for: <i>column</i>&rdquo;, with Clear, Cancel and OK. Reasons from <code>filter_condition</code> show under the field, and OK keeps the dialog open. A relative choice shows its days from <code>relative_days</code>. On phones the dialog is the present bottom sheet.</li>
+<li>Add the chip strip with a remove button on each chip and &ldquo;Clear all&rdquo;, which also clears sorts. Focus returns to the filter icon.</li>
+<li>Run again and check each field kind in the browser. Commit: <code>Lists: the new filters</code>.</li>
+</ol>
+
+<h3>Task 12: view bar and editor</h3>
+<p><b>Files:</b> create <code>web/flex-views.js</code>, <code>web/drag-order.js</code>, <code>web/{flex-views,drag-order}.test.mjs</code>; modify <code>web/list-next.js</code>, <code>web/style.css</code>.</p>
+<p><b>Produces:</b> <code>dragOrder(container, { handle, item, onMove(from, to), announce })</code>; <code>targetIndex(boxes, y, from)</code>; <code>shouldWarn(screen)</code>.</p>
+<ol class="steps">
+<li>Write node tests: <code>targetIndex</code> above the first, between two, and below the last; arrow keys, Home and End move a focused handle and announce &ldquo;Status, position 2 of 5&rdquo;; Escape during a drag puts the item back; <code>shouldWarn</code> is true for unsaved panel changes, a failed save, or a waiting save that <code>cannot_finish</code>, and false otherwise.</li>
+<li>Run <code>node --test web/flex-views.test.mjs web/drag-order.test.mjs</code>; expect failures. Implement the drag with pointer events, so mouse and touch share the code, scrolling near an edge.</li>
+<li>Implement the menu, the editor, the save state (&ldquo;Saving&hellip;&rdquo;, &ldquo;Saved&rdquo;, &ldquo;Not saved&rdquo; with Retry) and the note with &ldquo;Use the new one&rdquo; and &ldquo;Keep mine&rdquo;, as the design&rsquo;s section 7 says. Start and stop the 800 ms timer from the effects. Send <code>Leaving</code> on <code>pagehide</code> and when the page is hidden.</li>
+<li>Publishing asks for the name, filled in with the shared view&rsquo;s present name.</li>
+<li>Run again. In the browser, with two accounts: change a shared view as each, publish as the manager, and see the note as the other. Commit: <code>Lists: views you change by using them, and a column editor you drag</code>.</li>
+</ol>
+
+<h3>Task 13: side panel</h3>
+<p><b>Files:</b> create <code>web/field-form.js</code>, <code>web/list-history.js</code>, <code>web/field-form.test.mjs</code>; modify <code>web/list-next.{html,js}</code>, <code>web/style.css</code>.</p>
+<ol class="steps">
+<li>Write node tests for the pure parts: which control each field kind gets; a date-and-time value left alone is sent back unchanged; the label of a nested Add button (&ldquo;Add Serial numbers to Lines 2&rdquo;).</li>
+<li>Run <code>node --test web/field-form.test.mjs</code>; expect failures. Implement the controls of the design&rsquo;s section 8. Redraw only when <code>revision</code> changes; otherwise update messages in place.</li>
+<li>The panel is fixed at the right edge over the page, 440 px, 880 px when widened, and full screen at 700 px or narrower. On wide screens it is a labelled region, not a blocking dialog, so the table stays usable; full screen it keeps the focus inside. The wide setting is remembered in <code>localStorage</code> as <code>sharecraft:panel-wide</code>. Save, Cancel and the heading stay in view while the form scrolls.</li>
+<li>Ctrl+S saves; Escape cancels unless a dialog, menu or search list is open, which it closes first. Focus goes to the first field on opening and back to the row on closing.</li>
+<li>Move history and the recycle bin to <code>list-history.js</code> with their features as they are.</li>
+<li>Run again. In the browser, make and edit a purchase order with two lines and serial numbers; leave a required field empty; save from two windows. Commit: <code>Lists: items open in a side panel</code>.</li>
+</ol>
+
+<h3>Task 14: chips, kanban and printing</h3>
+<p><b>Files:</b> create <code>web/flex-cards.js</code>; modify <code>web/list-next.js</code>, <code>web/flex-views.js</code>, <code>web/style.css</code>.</p>
+<ol class="steps">
+<li>Implement chips (label, coloured mark, opens the panel, same pager as the table) and kanban (lanes, 50 cards at a time, drag, and &ldquo;Move to&rdquo; for keyboard and touch; no dragging when the field is read-only). Both show the bar with one button per column, opening sort and filter.</li>
+<li>Add the chip and lane settings to the view editor. Lane order uses <code>dragOrder</code>.</li>
+<li>Add the print rules: hide toolbars, icons, the panel and the pager; repeat the heading row on each sheet; keep the banding.</li>
+<li>Check in the browser, including print preview and 375 px. Commit: <code>Lists: chips, kanban and printing on the new table</code>.</li>
+</ol>
+
+<h3>Task 15: swap the page</h3>
+<p><b>Files:</b> replace <code>web/list.{html,js}</code> with the new ones; delete <code>web/{list-next.html,list-next.js,list-views.js,list-form.js,list-page-model.js,view-model.js,grid-model.js,kanban-model.js}</code> and their tests; cut <code>web/list-values.js</code> and its tests down to <code>formatValue</code>, <code>shownText</code>, <code>dateTimeInput</code> and <code>dateTimeValue</code>; remove unused rules from <code>web/style.css</code>.</p>
+<ol class="steps">
+<li>Before deleting a test file, check that each case is covered in Rust or in a new node test, and list any dropped on purpose in the ledger with the reason. <code>createStructureWatcher</code> and <code>createBinPager</code> move, with their tests, to <code>web/list-history.js</code>.</li>
+<li>When the WebAssembly can&rsquo;t load, the page shows &ldquo;This list couldn&rsquo;t be opened because part of the page didn&rsquo;t load.&rdquo; with Reload; on a second version mismatch, &ldquo;ShareCraft was just updated. Reload this page in a little while.&rdquo;</li>
+<li>Search for leftovers: <code>list-next</code>, the deleted file names and unused <code>.list-</code> rules must not appear in <code>web/</code>, <code>crates/</code> or <code>xtask/</code>.</li>
+<li>Run <code>node --test web/*.test.mjs</code> and <code>cargo xtask web</code>; expect passes. Open a list from a site, from the navigation and from a share link. Open <code>types.html</code> and set a date default. Commit: <code>Lists: the new page replaces the old</code>.</li>
+</ol>
+
+<h2>Part E: finish</h2>
+
+<h3>Task 16: checks and BUILDING</h3>
+<p><b>Files:</b> modify <code>crates/server/tests/scale.rs</code>, <code>BUILDING.html</code> (section 46), <code>scope.html</code>; create <code>plans/2026-12-11-lists-flextable-rulings.html</code>.</p>
+<ol class="steps">
+<li>Add the ignored scale test <code>hundred_thousand_items_filter_and_page</code>: one list of 100,000 items; time a two-filter, two-key query for the first and the last page. Run it with the server code of <code>main</code> and of this branch; the branch must be no more than 10% slower. Record both times.</li>
+<li>Carry out all 15 checks of the design&rsquo;s section 10 in the browser with two accounts, in every theme at 375 px and 1280 px, and by keyboard alone. Record each result, with what couldn&rsquo;t be checked.</li>
+<li>Update BUILDING section 46: the two crates, the events and effects, the new answers (<code>copy_exists</code>, <code>shared_view_changed</code>), how a library would supply its own source, and that going back to an older version needs a backup. Update the scope&rsquo;s entries for lists and views.</li>
+<li>Write the rulings record. Run <code>cargo fmt --all -- --check</code> and <code>cargo clippy --workspace --all-targets -- -D warnings</code>; expect both clean. Commit: <code>Lists: checks and building notes for the new table</code>.</li>
+<li>Stop and ask the owner before pushing, merging or putting it on melli.</li>
+</ol>
+</main>
+</body>
+</html>

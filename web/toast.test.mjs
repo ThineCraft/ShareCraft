@@ -85,6 +85,21 @@ test('each toast leaves after 8 seconds', () => {
   assert.deepEqual(queue.list(), []);
 });
 
+test('a toast that replaces takes away one with the same words, and no other', () => {
+  const clock = fakeClock();
+  const seen = [];
+  const queue = createToastQueue({ clock, onChange: (list) => seen.push(list.map((t) => t.id)) });
+  const first = queue.add({ message: 'Saved.', replace: true });
+  const other = queue.add({ message: 'Deleted.', replace: true });
+  clock.advance(5000);
+  const second = queue.add({ message: 'Saved.', replace: true });
+  assert.deepEqual(seen, [[first], [first, other], [other, second]]);
+  assert.equal(clock.pending, 2);
+  assert.equal(queue.remaining(second), TOAST_DURATION);
+  queue.add({ message: 'Saved.' });
+  assert.equal(queue.list().length, 3);
+});
+
 test('pausing keeps the time left; resuming restarts from there', () => {
   const clock = fakeClock();
   const queue = createToastQueue({ clock });

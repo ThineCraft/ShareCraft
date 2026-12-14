@@ -16,10 +16,11 @@ const realClock = {
 };
 
 /**
- * A queue of toasts. `add({ message, kind, action, duration })` answers the new toast's id;
- * `dismiss(id)` takes one away; `pause()` and `resume()` hold and restart every timer (the time
- * left is kept); `latestAction()` is the newest toast that still offers its action. `onChange`
- * gets the toasts shown, oldest first, after every change. `clock` is `{ now, set, clear }`.
+ * A queue of toasts. `add({ message, kind, action, duration, replace })` answers the new toast's id;
+ * with `replace` it takes the place of one that says the same. `dismiss(id)` takes one away;
+ * `pause()` and `resume()` hold and restart every timer (the time left is kept); `latestAction()` is
+ * the newest toast that still offers its action. `onChange` gets the toasts shown, oldest first,
+ * after every change. `clock` is `{ now, set, clear }`.
  */
 export function createToastQueue({
   limit = TOAST_LIMIT,
@@ -50,7 +51,7 @@ export function createToastQueue({
     toast.remaining = Math.max(0, toast.remaining - (clock.now() - toast.started));
   }
 
-  function add({ message, kind = 'info', action = null, duration: own } = {}) {
+  function add({ message, kind = 'info', action = null, duration: own, replace = false } = {}) {
     const toast = {
       id: nextId++,
       message: String(message ?? ''),
@@ -60,6 +61,8 @@ export function createToastQueue({
       started: 0,
       timer: null,
     };
+    const same = replace ? toasts.findIndex((other) => other.message === toast.message) : -1;
+    if (same >= 0) stop(...toasts.splice(same, 1));
     toasts.push(toast);
     start(toast);
     while (toasts.length > limit) {
@@ -226,14 +229,14 @@ function announce(text, kind) {
 
 /**
  * Shows a toast. `kind` is 'info' (the default), 'ok' or 'error' (announced assertively);
- * `action` is `{ label, run }` (an Undo); `announce` replaces what screen readers are told.
- * Answers the toast's id.
+ * `action` is `{ label, run }` (an Undo); `announce` replaces what screen readers are told; with
+ * `replace` the toast takes the place of one that says the same. Answers the toast's id.
  */
-export function showToast(message, { kind = 'info', action = null, announce: spoken } = {}) {
+export function showToast(message, { kind = 'info', action = null, announce: spoken, replace = false } = {}) {
   if (typeof document === 'undefined') return null;
   setup();
   const back = document.activeElement;
-  const id = ui.queue.add({ message, kind, action });
+  const id = ui.queue.add({ message, kind, action, replace });
   // add() drew the toast; remember where focus was when it came.
   const entry = ui.shown.get(id);
   if (entry) entry.back = back;

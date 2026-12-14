@@ -1,20 +1,15 @@
 //! Validation and PostgreSQL row conversion for list item values.
 
-use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use records::{GroupRow, ListMap, RowSet, SqlValue};
-use revisions::{Author, ColumnKind, Decimal, ItemRecord, Stamp, TypeRef};
+use revisions::{Author, ColumnKind, ItemRecord, Stamp, TypeRef};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use time::format_description::well_known::Rfc3339;
-use time::{Date, OffsetDateTime, UtcOffset};
+use table_core::{MAX_GROUP_ENTRIES, check_plain, missing};
 use uuid::Uuid;
 
 use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
-
-const MAX_GROUP_ENTRIES: usize = 1_000;
 
 /// The complete item values sent by a create or update request.
 #[derive(Clone, Debug, Deserialize)]
@@ -308,9 +303,11 @@ fn string_member(object: &Map<String, Value>, key: &str) -> Result<String, ListE
 
 /// Checks a complete incoming item against its current resolved content type.
 ///
-/// Defaults are filled, read-only and removed values are retained, person and lookup display
-/// text is stamped from trusted maps, dates and times are normalized, and group entry identifiers
-/// are made or checked. The save layer supplies create metadata and physical PostgreSQL mappings.
+/// A value that is not sent gets its default, and one sent as null is stored empty, except for
+/// Yes/No and hidden fields, which get their default then too. Read-only and removed values are
+/// retained, person and lookup display text is stamped from trusted maps, dates and times are
+/// normalized, and group entry identifiers are made or checked. The save layer supplies create
+/// metadata and physical PostgreSQL mappings.
 ///
 /// # Errors
 /// Returns [`ListError::InvalidValue`] naming the field or group that refused the input.
@@ -389,14 +386,16 @@ fn check_fields(
         let key = field.column.id.to_string();
         let before = previous.and_then(|values| values.get(&key));
         let supplied = incoming.get(&key);
-        let candidate = if field.uses.read_only {
-            before.cloned().or_else(|| default_value(field))
+        // Null is a field that the person left empty. Yes/No has no empty state, and nobody can
+        // empty a hidden field, so there it is as if there was no value.
+        let yes_no = matches!(field.column.kind, ColumnKind::YesNo { .. });
+        let (value, can_be_empty) = if field.uses.read_only {
+            (before, !field.uses.hidden)
         } else {
-            supplied
-                .filter(|value| !value.is_null())
-                .cloned()
-                .or_else(|| default_value(field))
+            (supplied, !field.uses.hidden && !yes_no)
         };
+        let kept = value.filter(|value| can_be_empty || !value.is_null());
+        let candidate = kept.cloned().or_else(|| default_value(field));
         let normalized = match candidate {
             Some(value) => check_field_value(field, &value, before, people, targets)?,
             None => Value::Null,
@@ -416,6 +415,9 @@ fn check_field_value(
     people: &HashMap<Uuid, String>,
     targets: &HashMap<Uuid, String>,
 ) -> Result<Value, ListError> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
     if matches!(field.column.kind, ColumnKind::Person { multiple: true, .. }) {
         return check_multiple_people(field.column.id, value, previous, people);
     }
@@ -533,12 +535,6 @@ fn default_value(field: &ResolvedField) -> Option<Value> {
     })
 }
 
-fn missing(value: &Value) -> bool {
-    value.is_null()
-        || value.as_str().is_some_and(str::is_empty)
-        || value.as_array().is_some_and(Vec::is_empty)
-}
-
 fn check_value(
     field: &ResolvedField,
     value: &Value,
@@ -550,148 +546,6 @@ fn check_value(
     }
     let column = field.column.id;
     match &field.column.kind {
-        ColumnKind::Text {
-            multiline,
-            max_length,
-        } => {
-            let text = value
-                .as_str()
-                .ok_or_else(|| invalid_error(column, "Enter text."))?;
-            if !multiline && text.contains(['\r', '\n']) {
-                return invalid(column, "Enter one line of text.");
-            }
-            if text.contains('\0') {
-                return invalid(column, "Text cannot contain a NUL character.");
-            }
-            let length = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
-            if length > *max_length {
-                return invalid(column, format!("Use {max_length} characters or fewer."));
-            }
-            Ok(Value::String(text.to_owned()))
-        }
-        ColumnKind::Number { decimals, min, max } => {
-            let text = decimal_text(value, column)?;
-            let parts = DecimalParts::parse(&text)
-                .ok_or_else(|| invalid_error(column, "Enter a decimal number."))?;
-            if decimals.is_some_and(|places| parts.fraction.len() > usize::from(places)) {
-                return invalid(
-                    column,
-                    format!(
-                        "Use at most {} decimal places.",
-                        decimals.unwrap_or_default()
-                    ),
-                );
-            }
-            if decimals.is_none() && parts.fraction.len() > 10 {
-                return invalid(
-                    column,
-                    "Enter no more than 10 digits after the decimal point.",
-                );
-            }
-            if min
-                .as_ref()
-                .is_some_and(|bound| compare_decimal(&parts, bound) == Ordering::Less)
-            {
-                return invalid(
-                    column,
-                    format!(
-                        "Enter {min_value} or more.",
-                        min_value = min.as_ref().map_or("", Decimal::as_str)
-                    ),
-                );
-            }
-            if max
-                .as_ref()
-                .is_some_and(|bound| compare_decimal(&parts, bound) == Ordering::Greater)
-            {
-                return invalid(
-                    column,
-                    format!(
-                        "Enter {max_value} or less.",
-                        max_value = max.as_ref().map_or("", Decimal::as_str)
-                    ),
-                );
-            }
-            Ok(Value::String(parts.canonical(decimals.map(usize::from))))
-        }
-        ColumnKind::Currency { decimals, .. } => {
-            let text = decimal_text(value, column)?;
-            let parts = DecimalParts::parse(&text)
-                .ok_or_else(|| invalid_error(column, "Enter a decimal amount."))?;
-            if parts.fraction.len() > usize::from(*decimals) || *decimals > 4 {
-                return invalid(column, format!("Use at most {decimals} decimal places."));
-            }
-            if parts.whole.len() > 15 {
-                return invalid(
-                    column,
-                    "Enter no more than 15 digits before the decimal point.",
-                );
-            }
-            Ok(Value::String(parts.canonical(Some(usize::from(*decimals)))))
-        }
-        ColumnKind::Date { time: false } => {
-            let text = value
-                .as_str()
-                .ok_or_else(|| invalid_error(column, "Enter a date as YYYY-MM-DD."))?;
-            let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
-                .map_err(|error| invalid_error(column, error.to_string()))?;
-            let date = Date::parse(text, &format)
-                .map_err(|_| invalid_error(column, "Enter a real date as YYYY-MM-DD."))?;
-            if !(1..=9999).contains(&date.year()) {
-                return invalid(column, "Enter a year from 0001 through 9999.");
-            }
-            Ok(Value::String(text.to_owned()))
-        }
-        ColumnKind::Date { time: true } => {
-            let text = value.as_str().ok_or_else(|| {
-                invalid_error(column, "Enter a date and time with its time zone.")
-            })?;
-            let instant = OffsetDateTime::parse(text, &Rfc3339).map_err(|_| {
-                invalid_error(column, "Enter a real date and time with its time zone.")
-            })?;
-            let instant = instant
-                .checked_to_offset(UtcOffset::UTC)
-                .ok_or_else(|| invalid_error(column, "Enter a year from 0001 through 9999."))?
-                .replace_nanosecond(0)
-                .map_err(|error| invalid_error(column, error.to_string()))?;
-            if !(1..=9999).contains(&instant.year()) {
-                return invalid(column, "Enter a year from 0001 through 9999.");
-            }
-            let normalized = instant
-                .format(&Rfc3339)
-                .map_err(|error| invalid_error(column, error.to_string()))?;
-            Ok(Value::String(normalized))
-        }
-        ColumnKind::YesNo { .. } => value
-            .as_bool()
-            .map(Value::Bool)
-            .ok_or_else(|| invalid_error(column, "Choose yes or no.")),
-        ColumnKind::Choice { choices, multiple } => {
-            let allowed = choices
-                .iter()
-                .map(|choice| choice.value.as_str())
-                .collect::<HashSet<_>>();
-            if *multiple {
-                let selected = value
-                    .as_array()
-                    .ok_or_else(|| invalid_error(column, "Choose values from the list."))?;
-                let mut seen = HashSet::new();
-                if selected.iter().any(|choice| {
-                    choice.as_str().is_none_or(|choice| {
-                        choice.contains('\0') || !allowed.contains(choice) || !seen.insert(choice)
-                    })
-                }) {
-                    return invalid(column, "Choose values from the list.");
-                }
-                Ok(Value::Array(selected.clone()))
-            } else {
-                let selected = value
-                    .as_str()
-                    .filter(|choice| !choice.contains('\0') && allowed.contains(*choice))
-                    .ok_or_else(|| invalid_error(column, "Choose a value from the list."))?;
-                Ok(Value::String(selected.to_owned()))
-            }
-        }
         ColumnKind::Person { multiple, .. } => {
             if *multiple {
                 let selected = value
@@ -736,40 +590,7 @@ fn check_value(
                 .ok_or_else(|| invalid_error(column, "Choose a readable item."))?;
             Ok(json!({ "id": item, "list": list, "shown": shown }))
         }
-    }
-}
-
-fn decimal_text(value: &Value, column: Uuid) -> Result<Cow<'_, str>, ListError> {
-    match value {
-        Value::String(text) => Ok(Cow::Borrowed(text)),
-        Value::Number(number) => Ok(Cow::Owned(plain_json_number(number))),
-        _ => Err(invalid_error(column, "Enter a decimal number.")),
-    }
-}
-
-fn plain_json_number(number: &serde_json::Number) -> String {
-    let text = number.to_string();
-    let Some(marker) = text.find(['e', 'E']) else {
-        return text;
-    };
-    let exponent = text[marker + 1..].parse::<i32>().unwrap_or_default();
-    let mantissa = &text[..marker];
-    let (sign, unsigned) = mantissa
-        .strip_prefix('-')
-        .map_or(("", mantissa), |unsigned| ("-", unsigned));
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    let digits = format!("{whole}{fraction}");
-    let point = i32::try_from(whole.len()).unwrap_or(i32::MAX) + exponent;
-    if point <= 0 {
-        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
-    } else if usize::try_from(point).is_ok_and(|point| point < digits.len()) {
-        let point = usize::try_from(point).unwrap_or_default();
-        format!("{sign}{}.{}", &digits[..point], &digits[point..])
-    } else {
-        let zeros = usize::try_from(point)
-            .unwrap_or(digits.len())
-            .saturating_sub(digits.len());
-        format!("{sign}{digits}{}", "0".repeat(zeros))
+        kind => check_plain(kind, value).map_err(|reason| invalid_error(column, reason)),
     }
 }
 
@@ -946,100 +767,6 @@ fn invalid_error(column: Uuid, reason: impl Into<String>) -> ListError {
         column,
         reason: reason.into(),
     }
-}
-
-struct DecimalParts {
-    negative: bool,
-    whole: String,
-    fraction: String,
-}
-
-impl DecimalParts {
-    fn parse(text: &str) -> Option<Self> {
-        let (negative, unsigned) = if let Some(rest) = text.strip_prefix('-') {
-            (true, rest)
-        } else {
-            (false, text.strip_prefix('+').unwrap_or(text))
-        };
-        let mut split = unsigned.split('.');
-        let whole = split.next().unwrap_or_default();
-        let fraction = split.next();
-        if split.next().is_some()
-            || (whole.is_empty() && fraction.is_none_or(str::is_empty))
-            || !whole.bytes().all(|byte| byte.is_ascii_digit())
-            || fraction.is_some_and(|part| !part.bytes().all(|byte| byte.is_ascii_digit()))
-        {
-            return None;
-        }
-        let fraction = fraction.unwrap_or_default();
-        let whole = whole.trim_start_matches('0');
-        let fraction = fraction.trim_end_matches('0');
-        let is_zero = whole.is_empty() && fraction.is_empty();
-        Some(Self {
-            negative: negative && !is_zero,
-            whole: if whole.is_empty() { "0" } else { whole }.to_owned(),
-            fraction: fraction.to_owned(),
-        })
-    }
-
-    fn canonical(&self, decimals: Option<usize>) -> String {
-        let mut fraction = self.fraction.clone();
-        if let Some(decimals) = decimals {
-            fraction.extend(std::iter::repeat_n(
-                '0',
-                decimals.saturating_sub(fraction.len()),
-            ));
-        }
-        let unsigned = if fraction.is_empty() {
-            self.whole.clone()
-        } else {
-            format!("{}.{fraction}", self.whole)
-        };
-        if self.negative {
-            format!("-{unsigned}")
-        } else {
-            unsigned
-        }
-    }
-}
-
-fn compare_decimal(value: &DecimalParts, bound: &Decimal) -> Ordering {
-    let Some(bound) = DecimalParts::parse(bound.as_str()) else {
-        return Ordering::Equal;
-    };
-    match (value.negative, bound.negative) {
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        _ => {
-            let magnitude = compare_magnitude(value, &bound);
-            if value.negative {
-                magnitude.reverse()
-            } else {
-                magnitude
-            }
-        }
-    }
-}
-
-fn compare_magnitude(left: &DecimalParts, right: &DecimalParts) -> Ordering {
-    left.whole
-        .len()
-        .cmp(&right.whole.len())
-        .then_with(|| left.whole.cmp(&right.whole))
-        .then_with(|| {
-            let width = left.fraction.len().max(right.fraction.len());
-            left.fraction
-                .bytes()
-                .chain(std::iter::repeat(b'0'))
-                .take(width)
-                .cmp(
-                    right
-                        .fraction
-                        .bytes()
-                        .chain(std::iter::repeat(b'0'))
-                        .take(width),
-                )
-        })
 }
 
 #[cfg(test)]
@@ -2111,6 +1838,217 @@ mod tests {
 
         assert_eq!(item.values[&text_column.to_string()], "New");
         assert_eq!(item.values[&bool_column.to_string()], true);
+    }
+
+    #[test]
+    fn an_emptied_field_stays_empty_though_it_has_a_default() {
+        let (text_column, bool_column, locked_column) = (id(21), id(22), id(23));
+        let text_kind = ColumnKind::Text {
+            multiline: false,
+            max_length: 255,
+        };
+        let mut text = field(21, text_kind.clone());
+        text.uses.default = Some(json!("New"));
+        let mut locked = field(23, text_kind);
+        locked.uses.default = Some(json!("Fixed"));
+        locked.uses.read_only = true;
+        let fields = vec![text, field(22, ColumnKind::YesNo { default: true }), locked];
+        let lines = id(30);
+        let resolved = resolved(fields.clone(), vec![group(30, true, fields, Vec::new())]);
+        let emptied = json!({
+            (text_column.to_string()): null,
+            (bool_column.to_string()): null,
+            (locked_column.to_string()): null
+        });
+        let expected = json!({
+            (text_column.to_string()): null,
+            (bool_column.to_string()): true,
+            (locked_column.to_string()): "Fixed"
+        });
+        let sent = || {
+            input(
+                emptied.clone(),
+                json!({ (lines.to_string()): [{ "id": id(500), "values": emptied, "groups": {} }] }),
+            )
+        };
+        let holds = |item: &ItemRecord| {
+            assert_eq!(Value::Object(item.values.clone()), expected);
+            assert_eq!(item.groups[&lines.to_string()][0]["values"], expected);
+        };
+
+        holds(&checked(&resolved, sent()));
+
+        // The same on an item that held values, where nothing sent means the default as before.
+        let full = checked(
+            &resolved,
+            input(
+                json!({}),
+                json!({ (lines.to_string()): [{ "id": id(500), "values": {}, "groups": {} }] }),
+            ),
+        );
+        assert_eq!(full.values[&text_column.to_string()], "New");
+        let people = HashMap::new();
+        let saved = check_item(&resolved, &sent(), Some(&full), &people, &people).unwrap();
+        assert!(saved.changed);
+        holds(&saved.item);
+    }
+
+    #[test]
+    fn an_emptied_required_field_is_refused_though_it_has_a_default() {
+        let column = id(20);
+        let mut required = field(
+            20,
+            ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        );
+        required.uses.required = true;
+        required.uses.default = Some(json!("New"));
+        let resolved = resolved(vec![required], Vec::new());
+
+        let item = checked(&resolved, input(json!({}), json!({})));
+        assert_eq!(item.values[&column.to_string()], "New");
+        invalid(
+            &resolved,
+            input(json!({ (column.to_string()): null }), json!({})),
+            column,
+        );
+    }
+
+    /// The kinds one after the other, each way its settings change how a value is read. A new kind
+    /// doesn't compile until it has its place here.
+    fn kind_after(kind: Option<&ColumnKind>) -> Option<ColumnKind> {
+        let choice = |multiple| ColumnKind::Choice {
+            choices: vec![Choice {
+                value: "New".into(),
+                colour: None,
+            }],
+            multiple,
+        };
+        let person = |multiple| ColumnKind::Person {
+            multiple,
+            groups: false,
+        };
+        Some(match kind {
+            None => ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+            Some(ColumnKind::Text { .. }) => ColumnKind::Number {
+                decimals: Some(2),
+                min: None,
+                max: None,
+            },
+            Some(ColumnKind::Number { .. }) => ColumnKind::Currency {
+                code: "EUR".into(),
+                decimals: 2,
+            },
+            Some(ColumnKind::Currency { .. }) => ColumnKind::Date { time: false },
+            Some(ColumnKind::Date { time: false }) => ColumnKind::Date { time: true },
+            Some(ColumnKind::Date { time: true }) => ColumnKind::YesNo { default: true },
+            Some(ColumnKind::YesNo { .. }) => choice(false),
+            Some(ColumnKind::Choice {
+                multiple: false, ..
+            }) => choice(true),
+            Some(ColumnKind::Choice { multiple: true, .. }) => person(false),
+            Some(ColumnKind::Person {
+                multiple: false, ..
+            }) => person(true),
+            Some(ColumnKind::Person { multiple: true, .. }) => ColumnKind::Lookup {
+                list: id(700),
+                shown: id(701),
+            },
+            Some(ColumnKind::Lookup { .. }) => return None,
+        })
+    }
+
+    #[test]
+    fn a_field_of_any_kind_can_be_empty() {
+        let (column, lines) = (id(21).to_string(), id(30).to_string());
+        let people = HashMap::new();
+        let mut refused = Vec::new();
+        let mut next = kind_after(None);
+        while let Some(kind) = next {
+            for read_only in [false, true] {
+                let mut only = field(21, kind.clone());
+                only.uses.read_only = read_only;
+                let resolved = resolved(
+                    vec![only.clone()],
+                    vec![group(30, true, vec![only], Vec::new())],
+                );
+                let values = json!({ (column.as_str()): null });
+                let groups = json!({ (lines.as_str()): [
+                    { "id": id(500), "values": values, "groups": {} }
+                ] });
+                let before = previous(values.clone(), groups.clone());
+                for stored in [None, Some(&before)] {
+                    let case = format!("{kind:?}, read-only {read_only}, {}", stored.is_some());
+                    let sent = input(values.clone(), groups.clone());
+                    let Ok(saved) = check_item(&resolved, &sent, stored, &people, &people) else {
+                        refused.push(case);
+                        continue;
+                    };
+                    // Yes/No has no empty state. A read-only field keeps what it holds.
+                    let yes_no = matches!(kind, ColumnKind::YesNo { .. });
+                    let expected = if yes_no && !(read_only && stored.is_some()) {
+                        json!(true)
+                    } else {
+                        Value::Null
+                    };
+                    let entry = &saved.item.groups[&lines][0]["values"];
+                    assert_eq!(saved.item.values[&column], expected, "{case}");
+                    assert_eq!(entry[&column], expected, "{case}");
+                }
+            }
+            next = kind_after(Some(&kind));
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
+
+    /// Nobody can empty a hidden field, so a null in one is not a person's choice.
+    #[test]
+    fn a_null_in_a_hidden_field_gets_the_default() {
+        let text = ColumnKind::Text {
+            multiline: false,
+            max_length: 255,
+        };
+        let mut hidden = field(21, text.clone());
+        hidden.uses.hidden = true;
+        hidden.uses.required = true;
+        hidden.uses.default = Some(json!("New"));
+        let mut locked = field(22, text.clone());
+        locked.uses = hidden.uses.clone();
+        locked.uses.column = id(22);
+        locked.uses.read_only = true;
+        let fields = vec![hidden, locked];
+        let lines = id(30);
+        let of = |fields: &[ResolvedField]| {
+            resolved(
+                fields.to_vec(),
+                vec![group(30, true, fields.to_vec(), Vec::new())],
+            )
+        };
+        let empty = json!({ (id(21).to_string()): null, (id(22).to_string()): null });
+        let filled = json!({ (id(21).to_string()): "New", (id(22).to_string()): "New" });
+        let sent = || {
+            input(
+                empty.clone(),
+                json!({ (lines.to_string()): [{ "id": id(500), "values": empty, "groups": {} }] }),
+            )
+        };
+        // Saved before the fields were hidden, required and had a default.
+        let before = checked(&of(&[field(21, text.clone()), field(22, text)]), sent());
+        assert_eq!(Value::Object(before.values.clone()), empty);
+
+        let people = HashMap::new();
+        for previous in [None, Some(&before)] {
+            let saved = check_item(&of(&fields), &sent(), previous, &people, &people)
+                .unwrap()
+                .item;
+            assert_eq!(Value::Object(saved.values), filled);
+            assert_eq!(saved.groups[&lines.to_string()][0]["values"], filled);
+        }
     }
 
     #[test]

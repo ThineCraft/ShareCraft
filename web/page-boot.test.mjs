@@ -40,7 +40,7 @@ function pageScripts() {
   const scripts = new Set();
   for (const page of readdirSync(WEB).filter((name) => name.endsWith('.html'))) {
     const html = readFileSync(join(WEB, page), 'utf8');
-    for (const match of html.matchAll(/<script\b[^>]*\bsrc="\.?\/?([^"]+\.js)"/g)) scripts.add(match[1]);
+    for (const match of html.matchAll(/<script\b[^>]*\bsrc="\.?\/?([^"?]+\.js)(?:\?[^"]*)?"/g)) scripts.add(match[1]);
   }
   return [...scripts].sort();
 }
@@ -320,6 +320,7 @@ test('the scanner finds top-level statements and skips strings, templates, regex
 test('page scripts run no code that can reach a module-level const, let or class declared below it', () => {
   const scripts = pageScripts();
   assert.ok(scripts.includes('brand-centre.js') && scripts.includes('templates.js'), 'found the page scripts');
+  assert.ok(scripts.includes('list.js'), 'found a script whose address has a version');
   const problems = [];
   for (const script of scripts) {
     const source = readFileSync(join(WEB, script), 'utf8');

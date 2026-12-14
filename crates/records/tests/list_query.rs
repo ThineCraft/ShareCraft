@@ -15,6 +15,7 @@ use records::{ColumnMap, GroupMap, ItemQuery, ListMap, QueryError, StructureStep
 use revisions::{ColumnKind, Condition, Decimal, Filter, RelativePeriod, SortKey};
 use serde_json::Value;
 use sqlx::AssertSqlSafe;
+use table_core::{Direction, Unit};
 use uuid::Uuid;
 
 const NOW: &str = "2026-12-05T12:00:00Z";
@@ -533,6 +534,71 @@ async fn relative_dates_use_the_time_zone() {
             .items),
         vec![order]
     );
+}
+
+fn last_month(column: Uuid) -> [Filter; 1] {
+    [Filter {
+        column,
+        condition: Condition::RelativeCount {
+            direction: Direction::Last,
+            count: 1,
+            unit: Unit::Month,
+        },
+    }]
+}
+
+#[tokio::test]
+async fn counted_relative_dates_use_the_time_zone() {
+    // At NOW, Auckland's day is 2026-12-06 and Los Angeles's is 2026-12-05, so Last 1 Month runs
+    // from 2026-11-01 through that day. Each row is (date, instant, inside the range).
+    let cases = [
+        (
+            "Pacific/Auckland",
+            [
+                ("2026-11-01", "2026-11-01T00:00:00+13:00", true),
+                ("2026-12-06", "2026-12-06T23:59:59+13:00", true),
+                ("2026-10-31", "2026-10-31T23:59:59+13:00", false),
+                ("2026-12-07", "2026-12-07T00:00:00+13:00", false),
+            ],
+        ),
+        (
+            "America/Los_Angeles",
+            [
+                ("2026-11-01", "2026-11-01T00:00:00-07:00", true),
+                ("2026-12-05", "2026-12-05T23:59:59-08:00", true),
+                ("2026-10-31", "2026-10-31T23:59:59-07:00", false),
+                ("2026-12-06", "2026-12-06T00:00:00-08:00", false),
+            ],
+        ),
+    ];
+    for (zone_name, rows) in cases {
+        let w = World::new().await;
+        let zone = TimeZone::get(zone_name).unwrap();
+        let mut expected = Vec::new();
+        for (date, instant, inside) in rows {
+            let id = w
+                .insert(Item {
+                    order_date: Some(date.into()),
+                    ordered_at: Some(instant.into()),
+                    ..Item::named(date)
+                })
+                .await;
+            if inside {
+                expected.push(id);
+            }
+        }
+        expected.sort();
+        for column in [w.order_date, w.ordered_at] {
+            let filters = last_month(column);
+            let mut found = ids(&w
+                .query(&filters, &[], &[], 0, 25, &zone, now())
+                .await
+                .unwrap()
+                .items);
+            found.sort();
+            assert_eq!(found, expected, "{zone_name}");
+        }
+    }
 }
 
 #[tokio::test]

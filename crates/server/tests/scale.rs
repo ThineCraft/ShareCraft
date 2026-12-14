@@ -1,9 +1,11 @@
 //! A library of 100,000 files: breaking and restoring inheritance, listing, the explorer, a
-//! rename and the start-up reconcile, each timed against a threshold for a debug build.
+//! rename and the start-up reconcile, each timed against a threshold for a debug build. And a
+//! list of 100,000 items: the first and the last page of a query, and a reading of every item.
 //!
 //! These tests are ignored by `cargo test`: they take minutes. Run them with `cargo xtask scale`,
 //! which prints the times. The library is written by a bulk loader that exists only here: one
-//! Git commit holding every record, and one database transaction inserting the rows.
+//! Git commit holding every record, and one database transaction inserting the rows. The list is
+//! one Git commit too, and its rows are built by the server's own repair.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,7 +16,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -27,7 +29,7 @@ use protocol::RemovedReason;
 use records::Cursor;
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, ORIGIN};
 use reqwest::{Method, StatusCode};
-use revisions::{Author, Stamp, TreeRecord};
+use revisions::{Author, ItemRecord, ListChange, Stamp, TreeRecord, TypeRef};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -44,6 +46,7 @@ const LISTING_PAGE: Duration = Duration::from_millis(500);
 const EXPLORER: Duration = Duration::from_secs(1);
 const RENAME: Duration = Duration::from_secs(2);
 const START: Duration = Duration::from_secs(60);
+const LIST_PAGE: Duration = Duration::from_secs(1);
 
 /// The times measured, printed as they are taken and checked against their thresholds at the
 /// end, so that one miss does not hide the others.
@@ -407,24 +410,27 @@ async fn load(
     files
 }
 
-/// Writes `records` into the library repository at `library` as one commit by `author` on
-/// `main`, which `refs/sharecraft/tree` follows: the blobs from several threads, then each
-/// sub-folder of `tree/` and `tree/` itself as whole tree objects.
-fn commit_records(library: &Path, records: &[TreeRecord], author: &Author) {
-    let open = || gix::open_opts(library, gix::open::Options::isolated()).unwrap();
+/// Opens the library repository at `library`.
+fn open(library: &Path) -> gix::Repository {
+    gix::open_opts(library, gix::open::Options::isolated()).unwrap()
+}
+
+/// Writes the file of each of `records` into the library repository at `library`, from several
+/// threads, as the server writes it. Returns the blobs in the same order.
+fn write_blobs<T: serde::Serialize + Sync>(library: &Path, records: &[T]) -> Vec<gix::ObjectId> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
     let chunk = records.len().div_ceil(threads).max(1);
-    let blobs: Vec<(Uuid, gix::ObjectId)> = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let workers: Vec<_> = records
             .chunks(chunk)
             .map(|part| {
                 scope.spawn(move || {
-                    let repo = open();
+                    let repo = open(library);
                     part.iter()
                         .map(|record| {
                             let mut bytes = serde_json::to_vec_pretty(record).unwrap();
                             bytes.push(b'\n');
-                            (record.id, repo.write_blob(&bytes).unwrap().detach())
+                            repo.write_blob(&bytes).unwrap().detach()
                         })
                         .collect::<Vec<_>>()
                 })
@@ -434,9 +440,17 @@ fn commit_records(library: &Path, records: &[TreeRecord], author: &Author) {
             .into_iter()
             .flat_map(|worker| worker.join().unwrap())
             .collect()
-    });
+    })
+}
 
-    let repo = open();
+/// Writes `records` into the library repository at `library` as one commit by `author` on
+/// `main`, which `refs/sharecraft/tree` follows: the blobs from several threads, then each
+/// sub-folder of `tree/` and `tree/` itself as whole tree objects.
+fn commit_records(library: &Path, records: &[TreeRecord], author: &Author) {
+    let blobs = write_blobs(library, records);
+    let blobs = records.iter().map(|record| record.id).zip(blobs);
+
+    let repo = open(library);
     let main = repo
         .find_reference("refs/heads/main")
         .unwrap()
@@ -743,6 +757,347 @@ async fn large_library_break_while_open() {
         .call(true, Method::GET, &format!("/api/nodes/{}", doc.0), None)
         .await;
     assert_eq!(status, StatusCode::OK, "{shown}");
+
+    times.check();
+}
+
+/// Items in the large list.
+const ITEMS: usize = 100_000;
+/// How often each page of the list is read before the timed runs, and then timed.
+const WARM_UPS: usize = 3;
+const RUNS: usize = 15;
+/// The rows of one page, and of one window as the kanban presentation reads them.
+const PAGE: usize = 50;
+const WINDOW: usize = 200;
+/// The choices of the list's Status field.
+const STATUSES: [&str; 5] = ["Open", "Ordered", "Received", "Paid", "Cancelled"];
+
+/// A list with the fields Title, Status, Supplier, Order date and Amount.
+struct BigList {
+    list: Uuid,
+    content_type: Uuid,
+    title: Uuid,
+    status: Uuid,
+    supplier: Uuid,
+    order_date: Uuid,
+    amount: Uuid,
+}
+
+/// The `n`th item's status, supplier and order date. They repeat with different periods, so
+/// that every filter and sort key cuts through the whole list.
+fn order(n: usize) -> (&'static str, String, String) {
+    let year = 2025 + (n / STATUSES.len()) % 2;
+    let day = (n * 11) % 336;
+    (
+        STATUSES[n % STATUSES.len()],
+        format!("Supplier {:03}", (n * 7) % 400),
+        format!("{year}-{:02}-{:02}", day / 28 + 1, day % 28 + 1),
+    )
+}
+
+/// The `n`th item's identifier: spread like a random one, but the same in every run.
+fn order_id(n: usize) -> Uuid {
+    let n = u128::try_from(n).unwrap() + 1;
+    Uuid::from_u128(n.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835))
+}
+
+/// Sends one request that must succeed, and returns its answer and how long it took.
+async fn ask(
+    client: &reqwest::Client,
+    server: &TestServer,
+    path: &str,
+    body: Value,
+) -> (Value, Duration) {
+    let (status, answer, took) = call(client, server, Method::POST, path, Some(body)).await;
+    assert!(status.is_success(), "{status} {answer}");
+    (answer, took)
+}
+
+impl BigList {
+    /// Makes a site, the fields, their content type and an empty list of it.
+    async fn new(client: &reqwest::Client, server: &TestServer) -> BigList {
+        let (site, _) = ask(client, server, "/api/sites", json!({ "name": "Orders" })).await;
+        let choices: Vec<Value> = STATUSES
+            .iter()
+            .map(|value| json!({ "value": value, "colour": null }))
+            .collect();
+        let text = json!({ "kind": "text", "multiline": false, "max_length": 255 });
+        let mut fields = Vec::new();
+        for (name, kind) in [
+            ("Title", text.clone()),
+            (
+                "Status",
+                json!({ "kind": "choice", "multiple": false, "choices": choices }),
+            ),
+            ("Supplier", text),
+            ("Order date", json!({ "kind": "date", "time": false })),
+            (
+                "Amount",
+                json!({ "kind": "currency", "code": "GBP", "decimals": 2 }),
+            ),
+        ] {
+            let id = Uuid::new_v4();
+            let column = json!({
+                "id": id, "name": name, "description": "", "group": "General", "kind": kind
+            });
+            ask(client, server, "/api/columns", column).await;
+            fields.push(id);
+        }
+        let uses: Vec<Value> = fields
+            .iter()
+            .map(|column| {
+                json!({
+                    "column": column, "required": false, "hidden": false, "default": null,
+                    "read_only": false, "indexed": false, "unique": false
+                })
+            })
+            .collect();
+        let content_type = Uuid::new_v4();
+        let record = json!({
+            "id": content_type, "name": "Order", "description": "", "parent": null,
+            "fields": uses, "groups": [], "changes": []
+        });
+        ask(client, server, "/api/types", record).await;
+        let (list, _) = ask(
+            client,
+            server,
+            &format!("/api/sites/{}/lists", site["id"].as_str().unwrap()),
+            json!({ "name": "Orders", "type": content_type, "description": "" }),
+        )
+        .await;
+        BigList {
+            list: node(&list["id"]).0,
+            content_type,
+            title: fields[0],
+            status: fields[1],
+            supplier: fields[2],
+            order_date: fields[3],
+            amount: fields[4],
+        }
+    }
+
+    fn item(&self, n: usize, by: &Author) -> ItemRecord {
+        let (status, supplier, date) = order(n);
+        let values = json!({
+            (self.title.to_string()): format!("Order {n:06}"),
+            (self.status.to_string()): status,
+            (self.supplier.to_string()): supplier,
+            (self.order_date.to_string()): date,
+            (self.amount.to_string()): format!("{}.{:02}", n % 5000, n % 100)
+        });
+        ItemRecord {
+            schema: 1,
+            id: order_id(n),
+            list: self.list,
+            content_type: TypeRef {
+                id: self.content_type,
+                version: 1,
+            },
+            values: values.as_object().unwrap().clone(),
+            groups: serde_json::Map::new(),
+            created: Stamp {
+                at: CREATED_AT.into(),
+                by: by.clone(),
+            },
+            modified: None,
+            deleted: None,
+            bin_stage: None,
+            purged: None,
+        }
+    }
+
+    /// Fills the list: every item in one Git commit, then their rows by the same repair that
+    /// rebuilds a list from Git. The table is vacuumed and analysed, as PostgreSQL's autovacuum
+    /// would soon do, so that it doesn't start in the middle of the timed runs.
+    async fn fill(&self, server: &TestServer, by: &TestUser, times: &mut Times) {
+        let author = Author {
+            id: by.id.0.to_string(),
+            name: "Root".into(),
+        };
+        let items: Vec<ItemRecord> = (0..ITEMS).map(|n| self.item(n, &author)).collect();
+        let (store, library, list) = (server.store(), server.library(), self.list);
+        let started = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            // The store writes one file after the other, which takes minutes. It skips those
+            // that are there already.
+            write_blobs(&library, &items);
+            let tip = store.list_tip(list).unwrap();
+            store
+                .write_list(&ListChange {
+                    author: &author,
+                    message: &format!("Load {} items", items.len()),
+                    list,
+                    expected_tip: tip.as_ref(),
+                    list_record: None,
+                    items: &items,
+                    remove: &[],
+                })
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        times.record("list: one commit of 100,000 items", started.elapsed(), None);
+
+        let started = Instant::now();
+        server::lists::reconcile::repair_list(server.state().await, list)
+            .await
+            .unwrap();
+        times.record("list: rows built from Git", started.elapsed(), None);
+
+        let pool = server.db.db.test_pool();
+        let table_no: i32 = sqlx::query_scalar("select table_no from lists where id = $1")
+            .bind(list)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let table = records::item_table(table_no);
+        sqlx::query(sqlx::AssertSqlSafe(format!("vacuum (analyze) {table}")))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Asks the query route for one page. It sends no pins, which servers from before the new
+    /// table refuse, so that this test can time those too.
+    async fn page(
+        &self,
+        client: &reqwest::Client,
+        server: &TestServer,
+        (filters, sort): (&Value, &Value),
+        (offset, limit): (usize, usize),
+    ) -> (Value, Duration) {
+        ask(
+            client,
+            server,
+            &format!("/api/lists/{}/query", self.list),
+            json!({
+                "filters": filters, "sort": sort,
+                "offset": offset, "limit": limit, "tz": "Europe/London"
+            }),
+        )
+        .await
+    }
+}
+
+/// The identifiers of an answer's rows.
+fn ids(answer: &Value) -> Vec<Uuid> {
+    answer["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| node(&item["id"]).0)
+        .collect()
+}
+
+/// The middle of `runs`, after printing them all in the order they were taken.
+fn median(what: &str, mut runs: Vec<Duration>) -> Duration {
+    let shown: Vec<String> = runs
+        .iter()
+        .map(|run| format!("{:.1}", run.as_secs_f64() * 1000.0))
+        .collect();
+    println!("scale: {what}: runs in ms: {}", shown.join(" "));
+    runs.sort_unstable();
+    let middle = runs[runs.len() / 2];
+    println!(
+        "scale: {what}: median {:.1} ms",
+        middle.as_secs_f64() * 1000.0
+    );
+    middle
+}
+
+/// A list of 100,000 items, read at the query route: the first and the last page of two filters
+/// and two sort keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes minutes; run with `cargo xtask scale`"]
+async fn hundred_thousand_items_filter_and_page() {
+    let mut times = Times::default();
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let as_root = client(&server, &root);
+    let big = BigList::new(&as_root, &server).await;
+    big.fill(&server, &root, &mut times).await;
+
+    // Two of the five statuses and one of the two years: a fifth of the list.
+    let filters = json!([
+        { "column": big.status, "condition": { "op": "any_of", "values": ["Open", "Ordered"] } },
+        { "column": big.order_date, "condition": {
+            "op": "between", "from": "2026-01-01", "to": "2026-12-31"
+        } }
+    ]);
+    let sort = json!([
+        { "column": big.supplier, "descending": false },
+        { "column": big.order_date, "descending": true }
+    ]);
+    let mut expected: Vec<(String, std::cmp::Reverse<(String, Uuid)>)> = (0..ITEMS)
+        .filter_map(|n| {
+            let (status, supplier, date) = order(n);
+            (STATUSES[..2].contains(&status) && date.starts_with("2026"))
+                .then(|| (supplier, std::cmp::Reverse((date, order_id(n)))))
+        })
+        .collect();
+    expected.sort_unstable();
+    let expected: Vec<Uuid> = expected.into_iter().map(|(_, key)| key.0.1).collect();
+    assert_eq!(expected.len(), ITEMS / 5);
+    let last = expected.len() - PAGE;
+
+    // The two pages take turns, so that whatever else the machine does meets both alike.
+    let (mut first_runs, mut last_runs) = (Vec::new(), Vec::new());
+    for run in 0..WARM_UPS + RUNS {
+        for (offset, runs) in [(0, &mut first_runs), (last, &mut last_runs)] {
+            let (answer, took) = big
+                .page(&as_root, &server, (&filters, &sort), (offset, PAGE))
+                .await;
+            assert_eq!(answer["total"], expected.len());
+            assert_eq!(ids(&answer), expected[offset..offset + PAGE]);
+            if run >= WARM_UPS {
+                runs.push(took);
+            }
+        }
+    }
+    let first = median("list: first page", first_runs);
+    let last = median("list: last page", last_runs);
+    times.record(
+        "list: first page of 20,000 of 100,000",
+        first,
+        Some(LIST_PAGE),
+    );
+    times.record(
+        "list: last page of 20,000 of 100,000",
+        last,
+        Some(LIST_PAGE),
+    );
+
+    times.check();
+}
+
+/// Every item of the same list, one window after the other, as the kanban presentation reads
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes minutes; run with `cargo xtask scale`"]
+async fn hundred_thousand_items_in_windows() {
+    let mut times = Times::default();
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let as_root = client(&server, &root);
+    let big = BigList::new(&as_root, &server).await;
+    big.fill(&server, &root, &mut times).await;
+
+    let none = json!([]);
+    let mut seen = HashSet::new();
+    let started = Instant::now();
+    for offset in (0..ITEMS).step_by(WINDOW) {
+        let (answer, _) = big
+            .page(&as_root, &server, (&none, &none), (offset, WINDOW))
+            .await;
+        assert_eq!(answer["total"], ITEMS);
+        seen.extend(ids(&answer));
+    }
+    times.record(
+        "list: every item in windows of 200",
+        started.elapsed(),
+        None,
+    );
+    assert_eq!(seen.len(), ITEMS);
 
     times.check();
 }

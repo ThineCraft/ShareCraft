@@ -2,9 +2,9 @@
 //! `ShareCraft-<version>-windows/` and its zip, that installs on a machine with no compiler, no
 //! Git and no PostgreSQL.
 //!
-//! It builds `sharecraft-server` and `xtask` in release mode, builds the browser client as
-//! `cargo xtask web` does, and refuses unless every editor in `editors.toml` is installed and
-//! matches it. It then copies, under the package folder:
+//! It builds `sharecraft-server` and `xtask` in release mode, builds both browser packages
+//! (`web-client` and `table-client`) as `cargo xtask web` does, and refuses unless every editor
+//! in `editors.toml` is installed and matches it. It then copies, under the package folder:
 //!
 //! - `bin\sharecraft-server.exe` and `bin\xtask.exe`;
 //! - `web\` (without the page script tests) and `editors\<id>\` (with their `.br`/`.gz` copies);
@@ -673,6 +673,7 @@ mod tests {
         for kept in [
             "web/index.html",
             "web/pkg/web_client_bg.wasm",
+            "web/pkg/table_client_bg.wasm",
             "editors/gridcraft/index.html.br",
             "scripts/install.ps1",
             "Install ShareCraft.cmd",
@@ -764,6 +765,10 @@ mod tests {
             "web/.env",
             "web/pkg/web_client.js",
             "web/pkg/web_client_bg.wasm",
+            "web/pkg/table_client.js",
+            "web/pkg/table_client_bg.wasm",
+            "web/pkg/table_client_bg.wasm.gz",
+            "web/pkg/web_client_bg.wasm.gz",
             "web/pkg/.gitignore",
             "editors/gridcraft/index.html",
             "editors/gridcraft/index.html.br",
@@ -864,8 +869,12 @@ mod tests {
                 "scripts/start.ps1",
                 "web/common.js",
                 "web/index.html",
+                "web/pkg/table_client.js",
+                "web/pkg/table_client_bg.wasm",
+                "web/pkg/table_client_bg.wasm.gz",
                 "web/pkg/web_client.js",
                 "web/pkg/web_client_bg.wasm",
+                "web/pkg/web_client_bg.wasm.gz",
             ]
         );
         let version = std::fs::read_to_string(folder.join("VERSION")).unwrap();

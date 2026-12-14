@@ -1248,6 +1248,200 @@ async fn patch_changes_one_field_and_keeps_groups() {
     assert_eq!(changed["item"]["groups"], saved["item"]["groups"]);
 }
 
+/// What a person empties stays empty, however they do it, and only a value that is not sent gets
+/// the default.
+#[tokio::test]
+async fn an_emptied_field_with_a_default_stays_empty() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let mut title = field(w.title);
+    title["default"] = json!("Draft");
+    let mut product = field(w.product);
+    product["default"] = json!("Chair");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": 1,
+            "fields": [title],
+            "groups": [{
+                "id": w.lines, "name": "Lines", "repeating": true,
+                "fields": [product, field(w.quantity)],
+                "groups": [{
+                    "id": w.serials, "name": "Serial numbers", "repeating": true,
+                    "fields": [field(w.serial)], "groups": []
+                }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (title, product) = (w.title.to_string(), w.product.to_string());
+    let items = format!("/api/lists/{}/items", w.list);
+    let body_of = |values: Value, line: Value| {
+        json!({ "values": values, "groups": { (w.lines.to_string()): [
+            { "values": line, "groups": {} }
+        ] } })
+    };
+    let line =
+        |saved: &Value| saved["item"]["groups"][w.lines.to_string()][0]["values"][&product].clone();
+
+    // A new item: what is not sent gets the default, what is sent empty does not.
+    let new = body_of(json!({}), json!({}));
+    let (status, full) = call(&w.server, &w.root, Method::POST, &items, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{full}");
+    assert_eq!(full["item"]["values"][&title], "Draft");
+    assert_eq!(line(&full), "Chair");
+    let emptied = body_of(json!({ &title: null }), json!({ &product: null }));
+    let (status, new) = call(&w.server, &w.root, Method::POST, &items, Some(emptied)).await;
+    assert_eq!(status, StatusCode::CREATED, "{new}");
+    assert_eq!(new["item"]["values"][&title], Value::Null);
+    assert_eq!(line(&new), Value::Null);
+
+    // One field of an item, as a cell or a card saves it.
+    let path = format!("{items}/{}", full["item"]["id"].as_str().unwrap());
+    let patch = json!({ "values": { &title: null }, "version": full["version"] });
+    let (status, patched) = call(&w.server, &w.root, Method::PATCH, &path, Some(patch)).await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["item"]["values"][&title], Value::Null);
+    assert_eq!(line(&patched), "Chair");
+
+    // The whole item, as the panel saves it: it reads back empty, and so does its line.
+    let mut whole = json!({
+        "values": patched["item"]["values"], "groups": patched["item"]["groups"],
+        "version": patched["version"]
+    });
+    whole["groups"][w.lines.to_string()][0]["values"][&product] = Value::Null;
+    let (status, body) = call(&w.server, &w.root, Method::PUT, &path, Some(whole)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, read) = call(&w.server, &w.root, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["item"]["values"][&title], Value::Null);
+    assert_eq!(line(&read), Value::Null);
+
+    // Bringing back a version in which the title was empty leaves it empty.
+    let filled = json!({ "values": { &title: "Kept" }, "version": read["version"] });
+    let (status, filled) = call(&w.server, &w.root, Method::PATCH, &path, Some(filled)).await;
+    assert_eq!(status, StatusCode::OK, "{filled}");
+    let (status, restored) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        &format!("{path}/restore"),
+        Some(json!({ "from": patched["version"], "version": filled["version"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["item"]["values"][&title], Value::Null);
+}
+
+#[tokio::test]
+async fn an_item_without_people_can_be_changed() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let people = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": people, "name": "Owners", "description": "", "group": "General",
+            "kind": { "kind": "person", "multiple": true, "groups": false }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({ "version": 1, "fields": [field(w.title), field(people)] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (title, people) = (w.title.to_string(), people.to_string());
+    let items = format!("/api/lists/{}/items", w.list);
+    let new = json!({ "values": { &title: "Before" }, "groups": {} });
+    let (status, saved) = call(&w.server, &w.root, Method::POST, &items, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(saved["item"]["values"].get(&people), Some(&Value::Null));
+
+    // A cell or a card sends one field, and the server adds what is stored in the others.
+    let path = format!("{items}/{}", saved["item"]["id"].as_str().unwrap());
+    let patch = json!({ "values": { &title: "After" }, "version": saved["version"] });
+    let (status, saved) = call(&w.server, &w.root, Method::PATCH, &path, Some(patch)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["item"]["values"][&title], "After");
+    assert_eq!(saved["item"]["values"].get(&people), Some(&Value::Null));
+}
+
+/// Nobody can empty a hidden field, so an item that holds null in one can still be saved.
+#[tokio::test]
+async fn a_null_in_a_hidden_required_field_becomes_the_default() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let (title, product) = (w.title.to_string(), w.product.to_string());
+    let items = format!("/api/lists/{}/items", w.list);
+    let set_type = async |version: u32, title: Value, product: Value| {
+        let (status, body) = call(
+            &w.server,
+            &w.root,
+            Method::PUT,
+            &format!("/api/types/{}", w.content_type),
+            Some(json!({
+                "version": version,
+                "fields": [title],
+                "groups": [{
+                    "id": w.lines, "name": "Lines", "repeating": true,
+                    "fields": [product, field(w.quantity)],
+                    "groups": [{
+                        "id": w.serials, "name": "Serial numbers", "repeating": true,
+                        "fields": [field(w.serial)], "groups": []
+                    }]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    set_type(1, field(w.title), field(w.product)).await;
+    let new = json!({ "values": { &title: null }, "groups": { (w.lines.to_string()): [
+        { "values": { &product: null }, "groups": {} }
+    ] } });
+    let (status, stored) = call(&w.server, &w.root, Method::POST, &items, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{stored}");
+    assert_eq!(stored["item"]["values"][&title], Value::Null);
+
+    let hidden = |column: Uuid, default: &str| {
+        let mut uses = field(column);
+        uses["hidden"] = json!(true);
+        uses["required"] = json!(true);
+        uses["default"] = json!(default);
+        uses
+    };
+    set_type(2, hidden(w.title, "Draft"), hidden(w.product, "Chair")).await;
+
+    // The page sends the hidden values as it read them.
+    let path = format!("{items}/{}", stored["item"]["id"].as_str().unwrap());
+    let whole = json!({
+        "values": stored["item"]["values"], "groups": stored["item"]["groups"],
+        "version": stored["version"]
+    });
+    let (status, saved) = call(&w.server, &w.root, Method::PUT, &path, Some(whole)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, read) = call(&w.server, &w.root, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["item"]["values"][&title], "Draft");
+    assert_eq!(
+        read["item"]["groups"][w.lines.to_string()][0]["values"][&product],
+        "Chair"
+    );
+}
+
 #[tokio::test]
 async fn patch_accepts_uppercase_column_id() {
     let _shared = DATABASE_WIDE.read().await;

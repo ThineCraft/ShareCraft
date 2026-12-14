@@ -122,8 +122,9 @@ const READ_WRITE_ADMIN_ONLY: &str =
 
 /// The `/api` routes, to be nested under `/api`. Unknown paths answer `404 {"error":"not_found"}`
 /// and pass the same guard as the others. Schema routes accept up to [`MAX_SCHEMA_BODY`], item
-/// routes accept up to [`crate::lists::items::MAX_ITEM_BODY`], and file content is streamed into
-/// the content store up to the largest file allowed (`max_file_bytes`) or into an upload's part
+/// routes accept up to [`crate::lists::items::MAX_ITEM_BODY`], list view saves and list queries
+/// accept up to [`crate::lists::views::MAX_VIEW_BODY`], and file content is streamed into the
+/// content store up to the largest file allowed (`max_file_bytes`) or into an upload's part
 /// file up to the size the upload declared. Other JSON routes use [`MAX_BODY`].
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -165,16 +166,23 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/lists/{id}", get(lists::show))
         .route("/lists/{id}/people", get(lists::people))
         .route("/lists/{id}/lookup/{column}", get(lists::lookup))
-        .route("/lists/{id}/query", post(lists::query))
+        .route(
+            "/lists/{id}/query",
+            post(lists::query).layer(DefaultBodyLimit::max(crate::lists::views::MAX_VIEW_BODY)),
+        )
         .route("/lists/{id}/views", get(lists::views))
         .route(
             "/lists/{id}/views/shared/{view}",
-            put(lists::save_shared_view).delete(lists::delete_shared_view),
+            put(lists::save_shared_view)
+                .layer(DefaultBodyLimit::max(crate::lists::views::MAX_VIEW_BODY))
+                .delete(lists::delete_shared_view),
         )
         .route("/lists/{id}/default-view", put(lists::set_default_view))
         .route(
             "/lists/{id}/views/personal/{view}",
-            put(lists::save_personal_view).delete(lists::delete_personal_view),
+            put(lists::save_personal_view)
+                .layer(DefaultBodyLimit::max(crate::lists::views::MAX_VIEW_BODY))
+                .delete(lists::delete_personal_view),
         )
         .route(
             "/lists/{id}/items",
@@ -898,6 +906,19 @@ pub(crate) enum ApiError {
     },
     /// 409: a personal view changed after the caller read it; carries its current version.
     ViewChanged(i32),
+    /// 409: the caller already has an automatic copy of this shared view, or of All items;
+    /// carries the stored copy and its version.
+    CopyExists {
+        view: Box<revisions::ViewRecord>,
+        version: i32,
+    },
+    /// 409: the shared view being published over changed or was deleted since the caller's copy
+    /// was based on it; carries the current shared views and their settings.
+    SharedViewChanged {
+        shared: Vec<revisions::ViewRecord>,
+        default_view: Option<Uuid>,
+        views_version: u32,
+    },
     /// 422: a value is invalid for the named column.
     InvalidListValue { column: Uuid, reason: String },
     /// 409: an item changed after the caller read it; carries the current item and version.
@@ -1145,6 +1166,8 @@ impl ApiError {
             ApiError::InvalidView(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_view"),
             ApiError::ViewsChanged { .. } => (StatusCode::CONFLICT, "views_changed"),
             ApiError::ViewChanged(_) => (StatusCode::CONFLICT, "view_changed"),
+            ApiError::CopyExists { .. } => (StatusCode::CONFLICT, "copy_exists"),
+            ApiError::SharedViewChanged { .. } => (StatusCode::CONFLICT, "shared_view_changed"),
             ApiError::InvalidListValue { .. } => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_value")
             }
@@ -1264,6 +1287,16 @@ impl From<crate::lists::ListError> for ApiError {
             },
             ListError::ViewChanged(version) => ApiError::ViewChanged(version),
             ListError::ViewNameTaken => ApiError::NameTaken,
+            ListError::CopyExists { view, version } => ApiError::CopyExists { view, version },
+            ListError::SharedViewChanged {
+                shared,
+                default_view,
+                views_version,
+            } => ApiError::SharedViewChanged {
+                shared,
+                default_view,
+                views_version,
+            },
             ListError::Git(revisions::CheckpointError::InvalidSchemaChange(_)) => {
                 ApiError::InvalidStructure(None)
             }
@@ -1441,6 +1474,11 @@ impl IntoResponse for ApiError {
                 shared,
                 default_view,
                 views_version,
+            }
+            | ApiError::SharedViewChanged {
+                shared,
+                default_view,
+                views_version,
             } => json!({
                 "error": code,
                 "shared": shared,
@@ -1450,6 +1488,11 @@ impl IntoResponse for ApiError {
             ApiError::ViewChanged(version) => {
                 json!({ "error": code, "version": version })
             }
+            ApiError::CopyExists { view, version } => json!({
+                "error": code,
+                "view": view,
+                "version": version,
+            }),
             ApiError::InvalidListValue { column, reason } => json!({
                 "error": code,
                 "column": column,

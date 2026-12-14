@@ -7,17 +7,18 @@ use records::{
     AccessError, ItemQuery, NewEvent, Perms, QueryError, User, ViewWriteError, validate_node_name,
     validate_time_zone,
 };
-use revisions::{
-    ColumnKind, Condition, Filter, ListChange, ListRecord, RevisionId, SortKey, ViewMode,
-    ViewRecord,
-};
+use revisions::{Filter, ListChange, ListRecord, RevisionId, SortKey, ViewMode, ViewRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use table_core::fit_view;
 use uuid::Uuid;
 
 use super::{ListError, ResolvedType, locks, schema};
 use crate::{AppState, tree};
 
+/// Largest request body for saving a view or querying a list. 200 filters of 200 ticked
+/// identifiers each take about 1.6 MB.
+pub(crate) const MAX_VIEW_BODY: usize = 2 * 1024 * 1024;
 const MAX_SHARED_VIEWS: usize = 50;
 const DEFAULT_QUERY_LIMIT: i64 = 50;
 
@@ -31,6 +32,8 @@ pub struct QueryInput {
     pub filters: Option<Vec<Filter>>,
     /// Sort keys overriding the saved view's sort.
     pub sort: Option<Vec<SortKey>>,
+    /// Pinned items overriding the saved view's, at most fifty.
+    pub pinned: Option<Vec<Uuid>>,
     /// Matching, unpinned rows to skip.
     pub offset: Option<i64>,
     /// Matching, unpinned rows to return.
@@ -48,7 +51,7 @@ pub struct QueryAnswer {
     pub total: u64,
     /// Live pinned items in view order.
     pub pinned: Vec<Value>,
-    /// Saved conditions and sort keys dropped because their columns no longer fit.
+    /// Saved conditions, sort keys and chip settings dropped because their columns no longer fit.
     pub dropped: usize,
 }
 
@@ -87,120 +90,14 @@ fn invalid_view(column: Option<Uuid>) -> ListError {
     ListError::InvalidView { column }
 }
 
-fn condition_fits(kind: &ColumnKind, condition: &Condition) -> bool {
-    matches!(
-        (kind, condition),
-        (ColumnKind::Text { .. }, Condition::Contains { .. })
-            | (
-                ColumnKind::Number { .. } | ColumnKind::Currency { .. },
-                Condition::Range { .. }
-            )
-            | (
-                ColumnKind::Date { .. },
-                Condition::Between { .. } | Condition::Relative { .. }
-            )
-            | (ColumnKind::YesNo { .. }, Condition::Is { .. })
-            | (ColumnKind::Choice { .. }, Condition::AnyOf { .. })
-            | (
-                ColumnKind::Person { .. } | ColumnKind::Lookup { .. },
-                Condition::AnyOfIds { .. }
-            )
-    )
-}
-
-fn sortable(resolved: &ResolvedType, column: Uuid) -> bool {
-    resolved.field(column).is_some_and(|(field, group)| {
-        group.id == resolved.root.id
-            && !matches!(
-                field.column.kind,
-                ColumnKind::Choice { multiple: true, .. }
-                    | ColumnKind::Person { multiple: true, .. }
-            )
-    })
-}
-
-/// Whether a date range's given bounds can be queried; other conditions have no text bounds.
-fn bounds_parse(condition: &Condition) -> bool {
-    match condition {
-        Condition::Between { from, to } => [from, to]
-            .into_iter()
-            .flatten()
-            .all(|bound| records::check_between(bound)),
-        _ => true,
-    }
-}
-
-fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
-    bounds_parse(&filter.condition)
-        && resolved
-            .field(filter.column)
-            .is_some_and(|(field, _)| condition_fits(&field.column.kind, &filter.condition))
-}
-
-fn kanban_fits(resolved: &ResolvedType, view: &ViewRecord) -> bool {
-    view.kanban.as_ref().is_none_or(|kanban| {
-        resolved.field(kanban.column).is_some_and(|(field, group)| {
-            group.id == resolved.root.id
-                && matches!(
-                    field.column.kind,
-                    ColumnKind::Choice {
-                        multiple: false,
-                        ..
-                    }
-                )
-        })
-    })
-}
-
-/// Drops saved settings that no longer apply to a resolved content type.
-#[must_use]
-pub fn fit_view(view: &ViewRecord, resolved: &ResolvedType) -> (ViewRecord, usize) {
-    let mut fitted = view.clone();
-    fitted
-        .columns
-        .retain(|column| resolved.field(column.column).is_some());
-    let filters_before = fitted.filters.len();
-    fitted
-        .filters
-        .retain(|filter| filter_fits(resolved, filter));
-    let sort_before = fitted.sort.len();
-    fitted.sort.retain(|key| sortable(resolved, key.column));
-    if !kanban_fits(resolved, &fitted) {
-        fitted.kanban = None;
-        fitted.mode = ViewMode::Table;
-    }
-    let dropped = filters_before - fitted.filters.len() + sort_before - fitted.sort.len();
-    (fitted, dropped)
-}
-
 fn check_view(view: &ViewRecord, resolved: &ResolvedType) -> Result<(), ListError> {
-    view.check_shape().map_err(|_| invalid_view(None))?;
-    for column in &view.columns {
-        if resolved.field(column.column).is_none() {
-            return Err(invalid_view(Some(column.column)));
-        }
-    }
-    for filter in &view.filters {
-        if !filter_fits(resolved, filter) {
-            return Err(invalid_view(Some(filter.column)));
-        }
-    }
-    for key in &view.sort {
-        if !sortable(resolved, key.column) {
-            return Err(invalid_view(Some(key.column)));
-        }
-    }
-    if !kanban_fits(resolved, view) {
-        return Err(invalid_view(
-            view.kanban.as_ref().map(|kanban| kanban.column),
-        ));
-    }
-    Ok(())
+    table_core::check_view(view, resolved).map_err(invalid_view)
 }
 
 fn check_query_parts(
     filters: &[Filter],
     sort: &[SortKey],
+    pinned: &[Uuid],
     resolved: &ResolvedType,
 ) -> Result<(), ListError> {
     let shape = ViewRecord {
@@ -213,20 +110,12 @@ fn check_query_parts(
         page_size: 25,
         mode: ViewMode::Table,
         kanban: None,
-        pinned: Vec::new(),
+        pinned: pinned.to_vec(),
+        auto: false,
+        base: None,
+        chips: None,
     };
-    shape.check_shape().map_err(|_| invalid_view(None))?;
-    for filter in filters {
-        if !filter_fits(resolved, filter) {
-            return Err(invalid_view(Some(filter.column)));
-        }
-    }
-    for key in sort {
-        if !sortable(resolved, key.column) {
-            return Err(invalid_view(Some(key.column)));
-        }
-    }
-    Ok(())
+    check_view(&shape, resolved)
 }
 
 async fn list_context(
@@ -261,6 +150,20 @@ async fn read_list_record(
         .list_record(Arc::clone(state.checkpointer()), list)
         .await?;
     Ok((tip, (*record).clone()))
+}
+
+fn view_ids(record: &ListRecord) -> Vec<Uuid> {
+    record.views.iter().map(|view| view.id).collect()
+}
+
+/// The identifiers of the list's shared views. Personal views are saved often, so this does not
+/// copy the record, which can be megabytes.
+async fn shared_view_ids(state: &AppState, list: Uuid) -> Result<Vec<Uuid>, ListError> {
+    let (_, record) = state
+        .lists_cache()
+        .list_record(Arc::clone(state.checkpointer()), list)
+        .await?;
+    Ok(view_ids(&record))
 }
 
 async fn write_list_record(
@@ -317,16 +220,47 @@ async fn record_views_changed(
     Ok(())
 }
 
+/// The view as an ordinary one: not a copy, and not linked to a shared view.
+fn unlinked(view: ViewRecord) -> ViewRecord {
+    ViewRecord {
+        auto: false,
+        base: None,
+        parent: None,
+        ..view
+    }
+}
+
+/// Whether the view is an automatic copy of a shared view the list no longer has. `shared` holds
+/// the identifiers of those it has.
+fn is_orphaned_copy(view: &ViewRecord, shared: &[Uuid]) -> bool {
+    view.auto && view.parent.is_some_and(|parent| !shared.contains(&parent))
+}
+
+/// A stored personal view as people see it. Deleting a shared view frees the copies of it in a
+/// second step; a copy that step never reached reads as the ordinary view it should have become,
+/// and is stored as one when it is next saved.
+fn without_dead_link(view: ViewRecord, shared: &[Uuid]) -> ViewRecord {
+    if is_orphaned_copy(&view, shared) {
+        unlinked(view)
+    } else {
+        view
+    }
+}
+
 /// Reads shared and caller-owned personal views.
 pub async fn views(state: &AppState, actor: &User, list: Uuid) -> Result<ViewsAnswer, ListError> {
     let (_, access, _, _) = list_context(state, actor, list, Perms::VIEW).await?;
+    // Read before the shared views: the shared view of any copy found here existed by now, so if
+    // the record read next lacks it, it has been deleted.
+    let personal = state.db().personal_views(list, actor.id).await?;
     let (_, record) = read_list_record(state, list).await?;
-    let personal = state
-        .db()
-        .personal_views(list, actor.id)
-        .await?
+    let shared = view_ids(&record);
+    let personal = personal
         .into_iter()
-        .map(|(view, version)| PersonalView { view, version })
+        .map(|(view, version)| PersonalView {
+            view: without_dead_link(view, &shared),
+            version,
+        })
         .collect();
     Ok(ViewsAnswer {
         shared: record.views,
@@ -337,21 +271,69 @@ pub async fn views(state: &AppState, actor: &User, list: Uuid) -> Result<ViewsAn
     })
 }
 
-/// Creates or replaces one shared view on the list ref.
+/// What a shared-view save must find unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SharedViewCheck {
+    /// All the list's shared views, by their common version.
+    Version(u32),
+    /// Only the view being replaced, which must exist, by its fingerprint.
+    Base(String),
+}
+
+impl SharedViewCheck {
+    fn pass(&self, record: &ListRecord, id: Uuid) -> Result<(), ListError> {
+        match self {
+            Self::Version(version) if record.views_version == *version => Ok(()),
+            Self::Version(_) => Err(stale(record)),
+            Self::Base(base) => {
+                let unchanged = record
+                    .views
+                    .iter()
+                    .any(|shared| shared.id == id && shared.fingerprint() == *base);
+                if unchanged {
+                    Ok(())
+                } else {
+                    Err(ListError::SharedViewChanged {
+                        shared: record.views.clone(),
+                        default_view: record.default_view,
+                        views_version: record.views_version,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Creates or replaces one shared view on the list ref, if what `check` names is unchanged. The
+/// view is stored without the marks of an automatic copy.
+///
+/// Publishing over a base what is stored already succeeds without a write, however old the base:
+/// the caller may be repeating a publish that was stored but answered with a failure.
 pub async fn save_shared_view(
     state: &AppState,
     actor: &User,
     list: Uuid,
     id: Uuid,
-    mut view: ViewRecord,
-    version: u32,
+    view: ViewRecord,
+    check: SharedViewCheck,
 ) -> Result<SharedViewAnswer, ListError> {
     let _guard = locks::one(list).await;
     let (_, _, _, resolved) = list_context(state, actor, list, Perms::MANAGE_SITE).await?;
     let (tip, mut record) = read_list_record(state, list).await?;
-    if record.views_version != version {
-        return Err(stale(&record));
+    if matches!(check, SharedViewCheck::Base(_))
+        && let Some(stored) = record.views.iter().find(|stored| {
+            stored.id == id
+                && stored.name == view.name.trim()
+                && stored.fingerprint() == view.fingerprint()
+        })
+    {
+        return Ok(SharedViewAnswer {
+            view: stored.clone(),
+            views_version: record.views_version,
+        });
     }
+    check.pass(&record, id)?;
+    let mut view = unlinked(view);
     view.id = id;
     view.name = validate_node_name(&view.name)
         .map_err(|_| invalid_view(None))?
@@ -376,7 +358,8 @@ pub async fn save_shared_view(
     })
 }
 
-/// Deletes one shared view and clears it as the default and as personal parents.
+/// Deletes one shared view and clears it as the default and as personal parents. People's
+/// automatic copies of it become ordinary personal views.
 pub async fn delete_shared_view(
     state: &AppState,
     actor: &User,
@@ -436,12 +419,17 @@ fn personal_error(error: ViewWriteError) -> ListError {
         ViewWriteError::NotFound => AccessError::NotFound.into(),
         ViewWriteError::Changed(version) => ListError::ViewChanged(version),
         ViewWriteError::NameTaken => ListError::ViewNameTaken,
+        ViewWriteError::CopyExists { view, version } => ListError::CopyExists { view, version },
         ViewWriteError::InvalidName | ViewWriteError::TooMany => invalid_view(None),
         ViewWriteError::Db(error) => ListError::Db(error),
     }
 }
 
 /// Creates a server-identified personal view, or updates the path view when `version` is present.
+/// The answer holds the view as stored.
+///
+/// A create with `auto` set makes the caller's one automatic copy of its `parent`, or of All
+/// items without one. If that shared view no longer exists, it makes an ordinary view instead.
 pub async fn save_personal_view(
     state: &AppState,
     actor: &User,
@@ -450,6 +438,12 @@ pub async fn save_personal_view(
     mut view: ViewRecord,
     version: Option<i32>,
 ) -> Result<PersonalViewAnswer, ListError> {
+    // A new copy must not link to a shared view that is being deleted.
+    let _guard = if view.auto && version.is_none() {
+        Some(locks::one(list).await)
+    } else {
+        None
+    };
     let (_, _, _, resolved) = list_context(state, actor, list, Perms::VIEW).await?;
     view.id = if version.is_some() {
         path_id
@@ -460,11 +454,19 @@ pub async fn save_personal_view(
         .map_err(|_| invalid_view(None))?
         .to_owned();
     check_view(&view, &resolved)?;
-    let version = state
-        .db()
-        .save_personal_view(list, actor.id, &view, version)
-        .await
-        .map_err(personal_error)?;
+    let shared = shared_view_ids(state, list).await?;
+    let db = state.db();
+    let (view, version) = match version {
+        Some(version) => {
+            db.update_personal_view(list, actor.id, &view, version, &shared)
+                .await
+        }
+        None if is_orphaned_copy(&view, &shared) => {
+            db.save_detached_copy(list, actor.id, &view).await
+        }
+        None => db.create_personal_view(list, actor.id, &view).await,
+    }
+    .map_err(personal_error)?;
     Ok(PersonalViewAnswer { view, version })
 }
 
@@ -543,11 +545,12 @@ pub async fn run_query(
         .as_deref()
         .or_else(|| fitted.as_ref().map(|view| view.sort.as_slice()))
         .unwrap_or_default();
-    check_query_parts(filters, sort, &resolved)?;
-    let pinned = fitted
-        .as_ref()
-        .map(|view| view.pinned.as_slice())
+    let pinned = q
+        .pinned
+        .as_deref()
+        .or_else(|| fitted.as_ref().map(|view| view.pinned.as_slice()))
         .unwrap_or_default();
+    check_query_parts(filters, sort, pinned, &resolved)?;
     let limit = q.limit.unwrap_or_else(|| {
         fitted
             .as_ref()

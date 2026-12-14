@@ -14,13 +14,6 @@ const actualDate = (text) => {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day ? date : null;
 };
 
-const dateTime = (text) => {
-  const match = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(text);
-  if (!match || !actualDate(match[1])) return null;
-  const date = new Date(text);
-  return Number.isNaN(date.getTime()) ? null : date;
-};
-
 const zonedParts = (instant, timeZone) => Object.fromEntries(
   new Intl.DateTimeFormat('en-CA', {
     timeZone,
@@ -168,103 +161,5 @@ export function formatValue(column, value, locale, timeZone) {
       return names(value, 'shown');
     default:
       return String(value);
-  }
-}
-
-const decimalParts = (text) => {
-  const match = /^([+-]?)(\d*)(?:\.(\d*))?$/.exec(text);
-  if (!match || (!match[2] && !match[3])) return null;
-  const whole = match[2].replace(/^0+/, '') || '0';
-  const fraction = (match[3] ?? '').replace(/0+$/, '');
-  const zero = whole === '0' && fraction === '';
-  return { negative: match[1] === '-' && !zero, whole, fraction };
-};
-
-const canonicalDecimal = (parts, decimals) => {
-  const fraction = Number.isInteger(decimals)
-    ? parts.fraction.padEnd(decimals, '0')
-    : parts.fraction;
-  const unsigned = fraction ? `${parts.whole}.${fraction}` : parts.whole;
-  return parts.negative ? `-${unsigned}` : unsigned;
-};
-
-const compareDecimals = (left, right) => {
-  if (left.negative !== right.negative) return left.negative ? -1 : 1;
-  const width = Math.max(left.fraction.length, right.fraction.length);
-  const magnitude = left.whole.length - right.whole.length
-    || left.whole.localeCompare(right.whole)
-    || left.fraction.padEnd(width, '0').localeCompare(right.fraction.padEnd(width, '0'));
-  return left.negative ? -magnitude : magnitude;
-};
-
-const numberValue = (text, kind) => {
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) return { ok: false, reason: 'Enter a number.' };
-  const parts = decimalParts(text);
-  if (!parts) return { ok: false, reason: 'Enter a number.' };
-  if (Number.isInteger(kind.decimals) && parts.fraction.length > kind.decimals) {
-    return { ok: false, reason: `Use at most ${kind.decimals} decimal places.` };
-  }
-  if (!Number.isInteger(kind.decimals) && parts.fraction.length > 10) {
-    return { ok: false, reason: 'Enter no more than 10 digits after the decimal point.' };
-  }
-  const min = kind.min === null || kind.min === undefined ? null : decimalParts(String(kind.min));
-  const max = kind.max === null || kind.max === undefined ? null : decimalParts(String(kind.max));
-  if (min && compareDecimals(parts, min) < 0) return { ok: false, reason: `Enter ${kind.min} or more.` };
-  if (max && compareDecimals(parts, max) > 0) return { ok: false, reason: `Enter ${kind.max} or less.` };
-  if (kind.kind === 'currency') {
-    if (parts.whole.length > 15) return { ok: false, reason: 'Enter no more than 15 digits before the decimal point.' };
-  }
-  return { ok: true, value: canonicalDecimal(parts, kind.decimals) };
-};
-
-const selectedValues = (kind, input) => {
-  const allowed = new Set(kind.choices.map((choice) => choice.value));
-  const values = Array.isArray(input)
-    ? input.map(String)
-    : allowed.has(input) || !kind.multiple
-      ? [input]
-      : input.split(',').map((value) => value.trim()).filter(Boolean);
-  if (values.some((value) => !allowed.has(value))) return { ok: false, reason: 'Choose a value from the list.' };
-  return { ok: true, value: kind.multiple ? values : values[0] };
-};
-
-/** Parses one form value into its item-JSON representation, or gives a refusal reason. */
-export function parseInput(column, input) {
-  const kind = column.kind;
-  const text = typeof input === 'string' ? input : input == null ? '' : String(input);
-  if (kind.kind !== 'text' && text.trim() === '') return { ok: true, value: null };
-
-  switch (kind.kind) {
-    case 'text':
-      return [...text].length <= kind.max_length
-        ? { ok: true, value: text }
-        : { ok: false, reason: `Use ${kind.max_length} characters or fewer.` };
-    case 'number':
-    case 'currency':
-      return numberValue(text.trim(), kind);
-    case 'date': {
-      const value = text.trim();
-      if (kind.time) {
-        return dateTime(value) ? { ok: true, value } : { ok: false, reason: 'Enter a real date and time with its time zone.' };
-      }
-      return actualDate(value) ? { ok: true, value } : { ok: false, reason: 'Enter a real date as YYYY-MM-DD.' };
-    }
-    case 'yes_no': {
-      if (typeof input === 'boolean') return { ok: true, value: input };
-      const value = text.trim().toLowerCase();
-      if (['true', 'yes', '1'].includes(value)) return { ok: true, value: true };
-      if (['false', 'no', '0'].includes(value)) return { ok: true, value: false };
-      return { ok: false, reason: 'Choose yes or no.' };
-    }
-    case 'choice':
-      return selectedValues(kind, input);
-    case 'person':
-      if (input && typeof input === 'object') return { ok: true, value: structuredClone(input) };
-      return { ok: false, reason: 'Choose a person.' };
-    case 'lookup':
-      if (input && typeof input === 'object') return { ok: true, value: structuredClone(input) };
-      return { ok: false, reason: 'Choose an item.' };
-    default:
-      return { ok: false, reason: 'This column kind is not supported.' };
   }
 }

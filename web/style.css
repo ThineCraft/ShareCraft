@@ -2685,63 +2685,359 @@ html[data-motion=off] .toast-time{animation:none;display:none}
 }
 /* a leaning card is its own layer: one with its menu open stays above its neighbours */
 :is(.site-card,.library-card):has(.menu:not([hidden])){z-index:20}
-.list-head,.list-panel-head,.list-form-actions,.entry-actions,.pager{display:flex;align-items:center;gap:var(--space-2) var(--space-3)}
-.list-head{justify-content:space-between;align-items:flex-end;margin-bottom:var(--space-3)}
-.list-head h1,.list-panel-head h2{margin-bottom:var(--space-1)}
+.list-head{display:flex;align-items:flex-end;justify-content:space-between;gap:var(--space-2) var(--space-3);margin-bottom:var(--space-3)}
+.list-head h1{margin-bottom:var(--space-1)}
 .list-actions{justify-content:flex-end}
-.list-mode{display:inline-flex;align-items:center;gap:var(--space-1)}
-.list-mode button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}
-.list-kanban-picker{display:flex;flex-direction:row;align-items:center;gap:var(--space-2);margin:0}
-.list-kanban-picker select{min-width:150px}
 .list-workspace{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-4);align-items:start}
-.list-workspace:has(.list-side-panel:not([hidden])){grid-template-columns:minmax(0,1fr) minmax(340px,430px)}
 .list-table-panel{min-width:0}
 .list-scroll{border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--paper);box-shadow:var(--shadow-1)}
-.list-table{margin:0;min-width:540px}
-.list-table th,.list-table td{max-width:320px}
-.list-pin-column{white-space:nowrap}
-.list-pin-column button+button{margin-left:var(--space-1)}
-.list-table td[data-focus-kind=cell]:focus{outline:2px solid var(--accent-ink);outline-offset:-2px}
-.list-table td[data-editing=true]{min-width:180px;white-space:normal}
-.list-table td[data-editing=true] :is(input,select){width:100%}
-.list-item-open{display:block;width:100%;min-height:var(--control-sm);padding:0;border:0;background:transparent;color:var(--accent-ink);font-weight:600;text-align:left;overflow-wrap:anywhere}
-.list-item-open:hover{background:transparent;box-shadow:none;text-decoration:underline}
-.list-expanded-row>td{padding:var(--space-3);background:var(--sheet)}
+/* The list page's table (flex-table.js). Its layout is fixed: column-widths.js sets each column's
+   width, and the empty last column takes what is left. Only its own cells are styled, not those of the
+   tables inside its details rows. */
+table.flex-table{table-layout:fixed;min-width:100%;margin:0;border-collapse:separate;border-spacing:0}
+table.flex-table>thead>tr>*{vertical-align:bottom}
+table.flex-table>thead>tr:first-child>*{position:relative;padding-bottom:0;border-bottom:0}
+table.flex-table>*>tr>[data-key=space]{padding:0}
+table.flex-table>tbody>tr>[data-key=number]{white-space:nowrap}
+.row-buttons{display:flex}
+.row-buttons>button{flex:none}
+table.flex-table>tbody>tr.pinned>td:first-child{border-left:3px solid var(--accent-ink)}
+table.flex-table>tbody>tr:is(.just-changed,.open-row)>td{background:var(--soft)}
+table.flex-table>tbody>tr.details-row>td{padding:var(--space-3);background:var(--sheet)}
+table.flex-table>tbody>tr>td:focus-visible{outline-offset:-2px}
+[aria-busy=true]>.scroll>.flex-table{opacity:.6}
+/* the unseen copy that column-widths.js measures: every column as wide as its content on one line */
+.table-measure{position:absolute;width:0;height:0;overflow:hidden;visibility:hidden}
+.flex-table.measuring{table-layout:auto;width:max-content!important;min-width:0}
+.flex-table.measuring>*>tr>*{white-space:nowrap}
+/* a heading's edge lies over both columns it parts, so it can be taken on either side */
+.flex-table .resize{position:absolute;z-index:1;top:0;right:-5px;bottom:0;width:10px;cursor:col-resize;touch-action:none}
+.flex-table .resize::after{content:"";position:absolute;top:var(--space-2);bottom:0;left:4px;border-left:1px solid var(--line)}
+.flex-table .resize:is(:hover,:focus-visible)::after{border-left:2px solid var(--accent-ink)}
+.flex-table .resize:focus-visible{outline-offset:-2px}
+.flex-table .width-readout{position:absolute;top:var(--space-1);right:100%;padding:0 var(--space-2);border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--paper);color:var(--text);white-space:nowrap;font-variant-numeric:tabular-nums;pointer-events:none}
+/* at the top of their line, so that a sort's number beside its icon moves neither button nor row */
+:is(.flex-table,.item-card) .icon-button{vertical-align:top;gap:2px;min-width:var(--control-sm);min-height:var(--control-sm);padding:0;border-color:transparent;background:transparent;color:var(--muted)}
+:is(.flex-table,.item-card) .icon-button:hover{background:var(--soft);border-color:var(--line);color:var(--text);box-shadow:none}
+.flex-table .icon-button.active{color:var(--accent-ink)}
+.flex-table .icon-button.active[data-command=filter] .icon{fill:currentColor}
+.flex-table .icon-button[data-command=details][aria-expanded=true] .icon{transform:rotate(90deg)}
+:is(.flex-table,.item-card) .icon{width:18px;height:18px;flex:none}
+:is(.flex-table,.column-button) .sort-priority{font-size:var(--text-xs);line-height:1}
+/* nearer to the text than other links: on the band or an open row the accent alone can be too dark */
+.flex-table .link-button{min-width:var(--control-sm);min-height:var(--control-sm);padding:0;border:0;background:transparent;color:color-mix(in srgb,var(--accent-ink) 75%,var(--text))}
+.flex-table .link-button:is(:hover,:active){box-shadow:none;text-decoration:underline}
+/* in a narrow column the editor lies over the next cells */
+.cell-editor{position:relative;z-index:1;min-width:140px}
+.cell-editor :is(input,select){display:block;width:100%;min-height:var(--control-sm)}
+.cell-editor [aria-busy=true]{color:var(--muted)}
+.cell-reason{display:block;padding:var(--space-1);background:var(--paper);color:var(--stop-ink);font-size:var(--text-sm)}
+.choice-badge{display:inline-flex;align-items:center;gap:var(--space-1);max-width:100%;margin:0 var(--space-1) var(--space-1) 0;padding:0 var(--space-2);border:1px solid var(--line);border-radius:var(--radius-pill);color:var(--text);font-size:var(--text-sm);line-height:20px}
+.choice-mark{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none;forced-color-adjust:none}
+/* the view bar (flex-views.js). The room for the save state and its Retry is always kept, so the bar
+   looks the same whatever it says. */
+.view-bar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3);margin-bottom:var(--space-3)}
+.view-bar>.menu-wrap{min-width:0;max-width:100%}
+.view-picker{min-width:0;max-width:100%}
+.view-picker .view-title{max-width:40ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.view-picker .icon{width:18px;height:18px;flex:none}
+.view-menu{max-height:min(70vh,560px);overflow-y:auto}
+.view-menu .view-title{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.view-menu [role=menuitemradio]{gap:var(--space-2)}
+/* nearer to the text, as the chosen entry's background leaves the muted colour too little contrast */
+.view-menu .meta{color:color-mix(in srgb,var(--muted) 80%,var(--text))}
+/* the shadow of buttons would darken that background under it */
+.view-menu [role=menuitemradio]:is(:hover,:active){box-shadow:none}
+.mode-switch{display:inline-flex;flex-wrap:wrap;gap:var(--space-1)}
+.mode-switch button[aria-pressed=true]:is(*,:hover){background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.view-save{display:flex;align-items:center;gap:var(--space-2);min-height:var(--control-sm);margin-left:auto;color:var(--muted);font-size:var(--text-sm)}
+.view-save-text{min-width:9ch}
+.unseen{visibility:hidden}
+.view-note>.note,.view-note .row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3)}
+/* the view editor (view-dialogs.js) */
+.view-name{font-weight:600}
+.view-columns{margin:0;user-select:none}
+.view-columns .view-column{flex-wrap:nowrap;gap:var(--space-2);padding:0 var(--space-2);background:var(--paper)}
+/* the band is see-through, and a dragged row lies over others */
+.view-columns .view-column:nth-child(even){background:linear-gradient(var(--band),var(--band)),var(--paper)}
+.view-columns .choice-badge{margin:0}
+.mode-settings{margin-bottom:var(--space-3)}
+.mode-settings select{flex:1;min-width:0;max-width:100%}
+.view-columns .check{flex:1;min-width:0;min-height:var(--control)}
+.view-columns .check>input{flex:none}
+.view-columns .check>span{min-width:0}
+/* a switch, of a column in the view editor and of a yes/no field in the item panel: off is an outline
+   with the thumb on the left, on is filled with the thumb on the right. Its label is a target too */
+:is(.view-columns,.item-panel) .switch input{appearance:none;position:relative;width:36px;height:20px;margin:0;border:2px solid var(--muted);border-radius:var(--radius-pill);background:var(--paper);cursor:pointer;transition:background-color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease)}
+:is(.view-columns,.item-panel) .switch input::before{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--muted);transition:transform var(--dur-fast) var(--ease),background-color var(--dur-fast) var(--ease)}
+:is(.view-columns,.item-panel) .switch input:checked{border-color:var(--accent-ink);background:var(--accent-ink)}
+:is(.view-columns,.item-panel) .switch input:checked::before{background:var(--paper);transform:translateX(16px)}
+@media (forced-colors:active){
+ :is(.view-columns,.item-panel) .switch input{forced-color-adjust:none;border-color:ButtonText;background:ButtonFace}
+ :is(.view-columns,.item-panel) .switch input::before{background:ButtonText}
+ :is(.view-columns,.item-panel) .switch input:checked{border-color:Highlight;background:Highlight}
+ :is(.view-columns,.item-panel) .switch input:checked::before{background:HighlightText}
+ :is(.view-columns,.item-panel) .switch input:focus-visible{outline-color:CanvasText}
+}
+.view-editor-buttons>.danger{margin-right:auto}
+/* the editor scrolls as a whole, so its lists don't. Its buttons stay at the bottom, over a dragged row,
+   and what is scrolled into view stops above them */
+.list-view-dialog .view-columns{max-height:none;overflow:visible}
+.list-view-dialog:has(.view-editor-foot){padding-bottom:0;overflow-y:auto;scroll-padding:32px 0 112px}
+.view-editor-foot{position:sticky;bottom:0;z-index:2;padding-bottom:var(--space-4);background:var(--paper)}
+.view-editor-foot>.row.end{margin-top:0}
+.shell-sheet .view-editor-foot{padding-bottom:calc(var(--space-3) + env(safe-area-inset-bottom))}
+dialog button[aria-disabled=true]{opacity:.7;cursor:progress}
+/* items put in order by dragging (drag-order.js): the others make room, and the dragged one lies on top */
+:is(.list,.entry) .drag-handle{flex:none;min-width:var(--control);min-height:var(--control);padding:0;border-color:transparent;background:transparent;color:var(--muted);cursor:grab;touch-action:none}
+:is(.list,.entry) .drag-handle:hover{background:var(--soft);border-color:var(--line);color:var(--text);box-shadow:none}
+.drag-handle .icon{width:18px;height:18px}
+.reordering,:is(.list,.entries).reordering .drag-handle{cursor:grabbing}
+.reordering>:not(.dragged){transition:transform var(--dur-fast) var(--ease)}
+.reordering>.dragged{position:relative;z-index:1;box-shadow:var(--shadow-2)}
+@media (pointer:coarse),(max-width:760px){:is(.list,.entry) .drag-handle{min-width:var(--control-touch);min-height:var(--control-touch)}}
+@media (max-width:700px){
+ /* the name and "Edit view" share the first line, and the modes and the save state have their own */
+ .view-bar>.menu-wrap{flex:1 1 150px}
+ .view-picker{width:100%;justify-content:space-between}
+ .view-bar>:is(.mode-switch,.view-save){flex:0 0 100%;margin-left:0}
+}
+@media (forced-colors:active){.reordering>.dragged{outline:2px solid Highlight;outline-offset:-2px}}
+/* the filters of the open view (filter-strip.js) */
+.filter-strip{display:flex;align-items:flex-start;gap:var(--space-3);margin-bottom:var(--space-3)}
+.filter-strip>button{flex:none;margin-left:auto}
+.filter-chips{display:flex;flex-wrap:wrap;gap:var(--space-2);min-width:0}
+.filter-chip{gap:0;max-width:100%;padding:0}
+.filter-chip-open:is(*,:hover){display:block;min-width:0;max-width:40ch;min-height:var(--control-sm);padding:0 0 0 var(--space-3);border:0;border-radius:var(--radius-pill);background:transparent;box-shadow:none;color:var(--text);font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.filter-chip-open:hover{text-decoration:underline}
+.filter-chip .chip-remove{flex:none}
+/* the fields of the list page's dialogs (dialog-fields.js), and the filter dialogs (flex-filter.js).
+   The lines for a reason, the days and the search's state keep their height while empty, and the
+   matches theirs, so that nothing moves. */
+.dialog-field>label{display:block;margin-bottom:var(--space-1);color:var(--muted);font-size:var(--text-sm)}
+.dialog-line{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
+.dialog-line>input{flex:1;width:auto;min-width:80px}
+.filter-mode{display:flex;align-items:center;gap:var(--space-2);margin-bottom:var(--space-3)}
+:is(.dialog-reason,.filter-days,.filter-status){min-height:calc(var(--leading-tight) * 1em);margin:var(--space-1) 0 var(--space-2);font-size:var(--text-sm);line-height:var(--leading-tight)}
+.dialog-reason{color:var(--stop-ink)}
+.filter-all{min-height:var(--control-sm);padding:0 var(--space-2)}
+.filter-list{margin:0}
+.filter-list li{padding:0 var(--space-2)}
+.filter-list .check{flex:1;min-height:var(--control-sm)}
+.filter-list .check>span{min-width:0}
+.filter-list .check>input{flex:none}
+.filter-list .choice-badge{margin:0}
+.filter-matches{height:40vh}
+dialog:has(.filter-matches) input[type=search]{width:100%}
+/* the line above the items (flex-pager.js) */
+.flex-pager,.page-nav,.page-numbers{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
+.flex-pager{gap:var(--space-2) var(--space-4);margin-bottom:var(--space-3)}
+.flex-pager p{margin:0}
+.flex-pager label{display:flex;align-items:center;gap:var(--space-2)}
+.page-numbers{gap:var(--space-1)}
+/* why the items could not be read, above them (flex-table.js). Without a text it takes no room */
+.rows-problem{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3)}
+.rows-problem>p{margin:0}
+.rows-problem:has(>button:not([hidden])){margin-bottom:var(--space-3)}
+.page-numbers button[aria-current=page]:is(*,:hover){background:var(--accent);color:var(--on-accent)}
+.page-nav button[aria-disabled=true]:is(*,:hover){background:var(--band);border-color:var(--line);color:var(--muted);cursor:not-allowed}
+@media (pointer:coarse){.flex-table .resize{right:-12px;width:24px}.flex-table .resize::after{left:11px}}
+@media (forced-colors:active){
+ .flex-table .icon-button.active{border-color:CanvasText}
+ .page-numbers button[aria-current=page],.mode-switch button[aria-pressed=true]{border:3px solid Highlight}
+ .page-nav button[aria-disabled=true]:is(*,:hover){color:GrayText;border-color:GrayText}
+ table.flex-table>tbody>tr:is(.just-changed,.open-row)>td{outline:1px solid Highlight;outline-offset:-1px}
+}
+/* a menu many buttons share (shared-menu.js) lies at the one that opened it, outside what scrolls */
+.shared-menu-place{position:relative;height:0}
+.shared-menu:not(.as-sheet){width:max-content;max-height:320px;overflow-y:auto}
+/* chips and lanes (flex-cards.js), and the bar above them that sorts and filters (column-bar.js) */
+.column-buttons{display:flex;flex-wrap:wrap;gap:var(--space-1);margin-bottom:var(--space-3)}
+.column-button{gap:var(--space-1);max-width:100%;min-height:var(--control-sm);padding:2px var(--space-3);font-size:var(--text-sm)}
+.column-button.active{border-color:var(--accent-ink);color:var(--accent-ink)}
+.column-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.column-button .icon{width:16px;height:16px;flex:none}
+.mode-note p{margin:0 0 var(--space-2)}
+[aria-busy=true]>.items-area{opacity:.6}
+.item-chips{display:flex;flex-wrap:wrap;gap:var(--space-2);margin:0 0 var(--space-3);padding:0;list-style:none}
+.item-chips>li{min-width:0;max-width:100%}
+.item-chip:is(*,:hover){justify-content:flex-start;max-width:100%;padding:var(--space-1) var(--space-3);border-color:var(--line);border-radius:var(--radius-pill);background:var(--paper);color:var(--text);font-weight:400;text-align:left}
+.item-chip:hover{border-color:var(--muted)}
+.item-chip .icon{width:16px;height:16px;flex:none}
+.item-chip .choice-mark{width:12px;height:12px}
+.chip-text{min-width:0;max-width:40ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip-choice{flex:none;max-width:20ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:var(--text-sm)}
+/* the lanes scroll sideways. The padding leaves room for the ring of the lane a card is over */
+.lanes{display:flex;gap:var(--space-3);padding:var(--space-1) var(--space-1) var(--space-3);overflow-x:auto;overscroll-behavior-x:contain}
+.lane{box-sizing:border-box;flex:1 0 min(270px,80vw);max-width:360px;min-height:160px;padding:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--sheet)}
+.lane>h3{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);margin:0 0 var(--space-3);font-size:var(--text-md);line-height:var(--leading-tight)}
+.lane-name{display:inline-flex;align-items:center;gap:var(--space-2);min-width:0;overflow-wrap:anywhere}
+.lane-name>.choice-mark{width:12px;height:12px}
+.lane.drop-target{background:var(--soft);box-shadow:0 0 0 2px var(--accent-ink)}
+.lane-cards{display:flex;flex-direction:column;gap:var(--space-2);margin:0;padding:0;list-style:none}
+.lane-more{width:100%;margin-top:var(--space-2)}
+.item-card{box-sizing:border-box;padding:var(--space-2) var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper);color:var(--text);list-style:none;cursor:pointer}
+.item-card.pinned{border-left:3px solid var(--accent-ink)}
+.lanes.movable .item-card{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.item-card.dragging{opacity:.4;cursor:grabbing}
+.item-card :is(.card-open,.card-open:hover){justify-content:flex-start;width:100%;min-height:var(--control-sm);padding:0;border:0;background:transparent;box-shadow:none;color:var(--text);text-align:left;overflow-wrap:anywhere}
+.item-card .card-open:hover{text-decoration:underline}
+.card-values{margin:0;font-size:var(--text-sm)}
+.card-values>div{display:flex;align-items:baseline;gap:var(--space-2);margin-bottom:2px}
+.card-values dt{flex:none;max-width:45%;color:var(--muted);overflow-wrap:anywhere}
+.card-values dd{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;line-clamp:3;min-width:0;margin:0;overflow:hidden;overflow-wrap:anywhere}
+.card-values .choice-badge{margin-bottom:0}
+.card-buttons{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-1);margin-top:var(--space-1)}
+:is(.item-card,.item-chip):is(.just-changed,.open-row){background:var(--soft);border-color:var(--accent-ink)}
+/* the picture of a card that is dragged (card-drag.js) */
+.card-ghost{position:fixed;z-index:60;margin:0;pointer-events:none;box-shadow:var(--shadow-3)}
+@media (pointer:coarse){.column-button,.item-card .icon-button,.item-card [data-command=move]{min-width:var(--control-touch);min-height:var(--control-touch)}}
+@media (forced-colors:active){
+ .column-button.active{border:2px solid Highlight}
+ .lane.drop-target,:is(.item-card,.item-chip):is(.just-changed,.open-row),.card-ghost{outline:2px solid Highlight;outline-offset:-2px}
+}
+/* the panel in which items are made and edited (item-panel.js). It lies over the page at the right and
+   moves nothing under it: above the phone's bar, below the toasts. Its top stays while the rest
+   scrolls. */
+.item-panel{position:fixed;inset:0 0 0 auto;z-index:55;display:flex;flex-direction:column;box-sizing:border-box;width:min(440px,100vw);padding-top:env(safe-area-inset-top);border-left:1px solid var(--line);background:var(--paper);color:var(--text);box-shadow:var(--shadow-3);animation:panel-in var(--dur) var(--ease)}
+.item-panel.wide{width:min(880px,100vw)}
+@keyframes panel-in{from{transform:translateX(100%)}}
+.panel-top{display:flex;align-items:flex-start;gap:var(--space-1);padding:var(--space-3) var(--space-3) 0 var(--space-4)}
+.panel-names{flex:1;min-width:0}
+.panel-names h2{margin:0;color:var(--muted);font-size:var(--text-sm);font-weight:500;line-height:var(--leading-tight)}
+.panel-title{margin:2px 0 0;font-size:var(--text-lg);font-weight:600;line-height:var(--leading-tight);overflow-wrap:anywhere}
+.panel-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);padding:var(--space-3) var(--space-4);border-bottom:1px solid var(--line)}
+.item-panel .panel-message{margin:var(--space-2) var(--space-4) 0}
+.item-panel .conflict-note{margin:var(--space-2) var(--space-4) 0}
+.item-panel button[aria-disabled=true]{opacity:.7;cursor:progress}
+.panel-body{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:var(--space-4) var(--space-4) calc(var(--space-5) + env(safe-area-inset-bottom))}
+.panel-icon{flex:none;min-width:var(--control);min-height:var(--control);padding:0;border-color:transparent;background:transparent;color:var(--muted)}
+.panel-icon:hover{background:var(--soft);border-color:var(--line);color:var(--text);box-shadow:none}
+.item-panel .icon{width:18px;height:18px;flex:none}
+/* a form, and the fields of an entry: one column, or two in the wide panel */
+.form-scope{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-4) var(--space-5);align-items:start}
+.panel-field{min-width:0}
+.field-label{display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--space-1);margin-bottom:var(--space-1);color:var(--muted);font-size:var(--text-sm);overflow-wrap:anywhere}
+.panel-field>.switch{min-height:var(--control)}
+.panel-field>.switch>input{flex:none}
+.panel-field>.switch>.field-label{flex:1;margin:0;color:var(--text)}
+.field-required{color:var(--stop-ink)}
+.field-lock{display:inline-flex}
+.field-lock .icon{width:14px;height:14px}
+.field-value{overflow-wrap:anywhere;white-space:pre-wrap}
+.panel-field>.field-error{margin:var(--space-1) 0 0;color:var(--stop-ink);font-size:var(--text-sm)}
+.panel-field :is(input,textarea)[aria-invalid=true]{border-color:var(--stop-ink)}
+.panel-field input:not([type=checkbox]){box-sizing:border-box;width:100%}
+.control-line{display:flex;align-items:flex-start;gap:var(--space-2)}
+.control-line>:first-child{flex:1;min-width:0}
+.currency-code{align-self:center;color:var(--muted);font-size:var(--text-sm)}
+textarea.memo{box-sizing:border-box;width:auto;max-height:50vh;field-sizing:content}
+textarea.memo-large{box-sizing:border-box;min-height:50vh}
+dialog:has(.memo-large):not(.shell-sheet){max-width:min(800px,calc(100vw - 32px))}
+.panel-field>.menu-wrap{display:flex}
+.choice-button:is(*,:hover){flex:1;justify-content:space-between;min-width:0;padding:var(--space-1) var(--space-3);border-color:var(--line);background:var(--paper);color:var(--text);font-weight:400;text-align:left}
+.choice-button:hover{border-color:var(--muted)}
+.choice-button[aria-invalid=true]{border-color:var(--stop-ink)}
+.choice-shown{min-width:0;overflow-wrap:anywhere}
+.item-panel .choice-badge{margin-bottom:0}
+.no-value{color:var(--muted)}
+.choice-menu:not(.as-sheet){min-width:100%;max-width:100%;max-height:320px;overflow-y:auto}
+.choice-menu [role=menuitemradio]{white-space:normal;overflow-wrap:anywhere}
+.item-panel .choice-set{margin:0}
+/* the matches lie under their box, whatever its height */
+.item-panel .list-search-options{top:auto}
+.list-search-options>ul{margin:0;padding:0;list-style:none}
+.search-status{margin:0;padding:var(--space-1) var(--space-3);color:var(--muted);font-size:var(--text-sm)}
+.search-status:empty{padding:0}
+.picked-names{display:flex;flex-wrap:wrap;gap:var(--space-1);margin:var(--space-2) 0 0;padding:0;list-style:none}
+.picked-names li{display:flex;align-items:center;min-width:0;padding-left:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-pill);background:var(--sheet);overflow-wrap:anywhere}
+.picked-names .panel-icon{min-width:var(--control-sm);min-height:var(--control-sm);border-radius:var(--radius-pill)}
+/* groups and their entries */
+.entry-group{min-width:0}
+.form-scope>:is(.entry-group,.full){grid-column:1/-1}
+.entry-head{display:flex;align-items:center;gap:var(--space-2);min-height:var(--control)}
+.entry-head h3{flex:1;min-width:0;margin:0;font-size:var(--text-md);overflow-wrap:anywhere}
+.entry-label{flex:1;min-width:0;overflow-wrap:anywhere}
+.entries{display:flex;flex-direction:column;gap:var(--space-2)}
+.entry{padding:var(--space-2) var(--space-3) var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper)}
+.entry .entry{background:var(--sheet)}
+@media (min-width:701px){
+ .item-panel.wide .form-scope{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .phone-shell .item-panel{bottom:var(--tabbar-space)}
+}
+@media (max-width:700px){
+ .item-panel,.item-panel.wide{width:auto;left:0;border-left:0}
+ .panel-widen{display:none}
+ /* the line that says the connection is gone lies at the top, where the buttons are */
+ body:has(>.conn-banner:not([hidden])) .item-panel{padding-top:calc(var(--control-touch) + var(--space-4) + env(safe-area-inset-top))}
+}
+@media (forced-colors:active){
+ .item-panel{border-left:2px solid CanvasText}
+ .panel-field :is(input,textarea,button)[aria-invalid=true]{outline:2px solid Mark}
+}
+/* Printing the list page. Every rule names something only that page has, so others print as before. On
+   paper are the list's name and the items on screen: no toolbars, icons, pager or panel, nothing that
+   scrolls, and always the light colours, also where the person or the theme chose dark. */
+@media print{
+ .item-panel{display:none}
+ :root:has(.flex-table){color-scheme:light!important;background:Canvas}
+ /* a colour that changes gradually would still be the dark one when the sheet is drawn */
+ :root:has(.flex-table),:root:has(.flex-table) *,:root:has(.flex-table) *::before,:root:has(.flex-table) *::after{transition:none!important;animation:none!important}
+ :root:has(.flex-table) body{padding:0;background:Canvas}
+ body:has(.flex-table)>:not(.page),
+ .page:has(.flex-table) :is(.crumbs,.side,.side-open,.list-actions,[data-site-header],[data-chrome],[data-site-footer]),
+ .page:has(.flex-table) :is(#views-root,#filters-root,#pager-root,.column-bar,.mode-note),
+ .page:has(.flex-table) :is(.card-buttons,.lane-more,[data-command=refresh],.icon),
+ .flex-table :is([data-key=chevron],[data-key=commands],[data-key=space],.resize),
+ .flex-table>thead>tr:nth-child(2){display:none}
+ .page:has(.flex-table){max-width:none;padding:0}
+ /* a heading row is repeated on every sheet only outside boxes that lay out or scroll their content */
+ .page:has(.flex-table) :is(.ws,.side-main,.list-workspace,.lanes){display:block}
+ .page:has(.flex-table) :is(.list-scroll,.lanes){overflow:visible;margin:0;padding:0;border:0;border-radius:0}
+ /* the widths people gave the columns are for the screen. On paper the columns share the sheet */
+ table.flex-table{table-layout:auto;width:100%!important;min-width:0;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+ .flex-table>colgroup>col{width:auto!important}
+ .flex-table>thead{display:table-header-group}
+ table.flex-table>thead>tr:first-child>*{padding-bottom:var(--space-2);border-bottom:1px solid var(--line)}
+ .flex-table>tbody>tr{break-inside:avoid}
+ .flex-table>tbody>tr.details-row{break-inside:auto}
+ table.flex-table>tbody>tr:is(.just-changed,.open-row)>td{background:none}
+ .flex-table .link-button{display:inline;min-width:0;min-height:0;color:var(--text);font:inherit}
+ .flex-table .choice-badge{margin-bottom:0}
+ /* what gives way so that every column fits an upright sheet, about 700 pixels. Lines break between words
+    only, and in a number or amount not at all; text and lookups may break within a word, but keep room
+    for a short one. */
+ table.flex-table>*>tr>*{overflow-wrap:break-word}
+ .flex-table td:is([data-kind=text],[data-kind=lookup]){min-width:9ch;overflow-wrap:anywhere}
+ .flex-table td:is([data-kind=number],[data-kind=currency]){white-space:nowrap}
+ /* from seven columns (and the four around them that hold no value): smaller type and padding */
+ table.flex-table:has(>colgroup>col:nth-child(11))>*>tr>*{padding:var(--space-1);font-size:var(--text-xs)}
+ .flex-table:has(>colgroup>col:nth-child(11)) .choice-badge{padding:0 var(--space-1);font-size:var(--text-xs)}
+ .flex-table:has(>colgroup>col:nth-child(11)) td:is([data-kind=text],[data-kind=lookup]){min-width:6ch}
+ /* from ten columns text keeps no room, and from eight that are not text anything may break: better that
+    than cut off */
+ .flex-table:has(>colgroup>col:nth-child(14)) td:is([data-kind=text],[data-kind=lookup]){min-width:0}
+ table.flex-table:has(td:nth-child(8 of [data-kind]:not([data-kind=text],[data-kind=lookup])))>*>tr>*{overflow-wrap:anywhere;white-space:normal}
+ [aria-busy=true]>:is(.scroll>.flex-table,.items-area){opacity:1}
+ .items-area{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+ /* each lane under the one before, with its cards side by side */
+ .lane{max-width:none;min-height:0;margin-bottom:var(--space-4);padding:0;border:0;background:none}
+ .lane>h3{justify-content:flex-start;break-after:avoid}
+ .lane-cards{display:block;columns:3 180px;column-gap:var(--space-3)}
+ .item-card{margin-bottom:var(--space-2);break-inside:avoid}
+ .card-values dd{display:block}
+ .item-chips{display:block}
+ .item-chips>li{display:inline-block;margin:0 var(--space-2) var(--space-2) 0;break-inside:avoid}
+ :is(.chip-text,.chip-choice){max-width:none;white-space:normal;overflow-wrap:anywhere}
+ :is(.item-card,.item-chip):is(.just-changed,.open-row){background:var(--paper);border-color:var(--line)}
+}
 .list-expanded-content,.list-expanded-group,.list-nested-groups{display:flex;flex-direction:column;gap:var(--space-3)}
 .list-expanded-group{min-width:0;padding:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper)}
 .list-expanded-group h3{margin:0;font-size:var(--text-md)}
 .list-nested-table{min-width:360px;margin:0}
 .list-nested-groups .list-expanded-group{margin:0}
-.list-kanban-panel{min-width:0}
-.list-kanban-board{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(260px,320px);gap:var(--space-3);overflow-x:auto;padding:var(--space-1) var(--space-1) var(--space-3)}
-.list-kanban-lane{min-height:180px;padding:var(--space-3);border:1px solid var(--line);border-top:4px solid var(--lane-colour,var(--accent));border-radius:var(--radius-md);background:var(--sheet)}
-.list-kanban-lane.drag-over{background:var(--soft);box-shadow:0 0 0 2px var(--accent-ink)}
-.list-kanban-lane>h3{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);margin:0 0 var(--space-3);font-size:var(--text-lg)}
-.list-kanban-cards{display:flex;flex-direction:column;gap:var(--space-2)}
-.list-kanban-card{display:flex;flex-direction:column;gap:var(--space-2);padding:var(--space-3);cursor:grab}
-.list-kanban-card:focus{outline:2px solid var(--accent-ink);outline-offset:2px}
-.list-kanban-card[draggable=true]:active{cursor:grabbing}
-.list-kanban-open{padding:0;text-align:left;font-weight:700}
-.list-kanban-card p{margin:0}
-.list-card-move summary{color:var(--accent-ink);cursor:pointer}
-.list-card-move .toolbar{margin-top:var(--space-2)}
-.pager{justify-content:flex-end;margin-top:var(--space-3)}
-.list-side-panel{position:sticky;top:var(--space-2);max-height:calc(100dvh - var(--space-4));overflow:auto;padding:var(--space-4);border:1px solid var(--line);border-radius:var(--radius-lg);background:var(--paper);box-shadow:var(--shadow-2)}
-.list-panel-head{justify-content:space-between;align-items:flex-start;margin-bottom:var(--space-3);border-bottom:1px solid var(--line)}
-.list-panel-head h2{margin-top:0}
 .conflict-note{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);justify-content:space-between}
-.list-form-fields{display:flex;flex-direction:column;gap:var(--space-3)}
-.list-field-set{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:0 var(--space-3)}
-.list-field{max-width:none}
-.list-field>.list-search{width:100%}
 .field-error{margin-top:var(--space-1)}
-.list-group{min-width:0;margin:0;padding:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--sheet)}
-.list-group legend{max-width:100%;padding:0 var(--space-1);font-weight:600}
-.list-group legend button{margin-left:var(--space-2)}
-.list-entry{margin-top:var(--space-3);padding:var(--space-3);border:1px solid var(--line);border-radius:var(--radius-md);background:var(--paper)}
-.list-entry>.list-group{margin-top:var(--space-3)}
-.entry-actions{margin-bottom:var(--space-3)}
-.list-form-actions{position:sticky;bottom:calc(-1 * var(--space-4));z-index:2;margin:var(--space-4) calc(-1 * var(--space-4)) calc(-1 * var(--space-4));padding:var(--space-3) var(--space-4);border-top:1px solid var(--line);background:var(--paper)}
 .choice-set.compact{max-height:220px;overflow:auto;padding:var(--space-2);border:1px solid var(--line);border-radius:var(--radius-sm)}
 .switch input{width:36px;height:20px;accent-color:var(--accent)}
 .list-search{position:relative}
@@ -2758,16 +3054,5 @@ html[data-motion=off] .toast-time{animation:none;display:none}
 @media (max-width:700px){
  .list-head{align-items:flex-start;flex-direction:column}
  .list-actions{width:100%;justify-content:flex-start}
- .list-view-bar>.toolbar{align-items:flex-end}
- .list-kanban-picker{flex-basis:100%;align-items:flex-start;flex-direction:column}
- .list-kanban-picker select{width:100%}
- .list-kanban-board{grid-auto-columns:minmax(260px,85vw)}
- .list-workspace:has(.list-side-panel:not([hidden])){display:block}
- .list-side-panel{position:fixed;inset:0;z-index:80;max-height:none;padding:var(--space-3);border:0;border-radius:0;overflow:auto}
  body.list-panel-open{overflow:hidden}
- .list-form-actions{bottom:calc(-1 * var(--space-3));margin:var(--space-4) calc(-1 * var(--space-3)) calc(-1 * var(--space-3));padding:var(--space-3)}
- .entry-actions{flex-wrap:wrap}
- .entry-actions .spacer{display:none}
- .entry-actions strong{flex-basis:100%}
- .pager{justify-content:space-between}
 }

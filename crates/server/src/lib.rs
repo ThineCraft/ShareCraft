@@ -623,8 +623,10 @@ impl AppState {
 /// through carries the security headers (see [`security_headers`]); `/api` answers are never
 /// cached, and nothing under `/l/` or `/api/l/` is cached or sent as a referrer.
 pub fn router(state: AppState) -> Router {
+    // A `<file>.gz` copy beside a file, which `cargo xtask web` writes for the WebAssembly, goes
+    // to browsers that accept gzip; the answer keeps the file's own type.
     let files = Router::new()
-        .fallback_service(ServeDir::new(&state.config().web_dir))
+        .fallback_service(ServeDir::new(&state.config().web_dir).precompressed_gzip())
         .layer(middleware::from_fn(no_cache));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))

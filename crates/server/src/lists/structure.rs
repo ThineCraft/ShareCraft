@@ -3,47 +3,12 @@
 use std::collections::{HashMap, HashSet};
 
 use revisions::{ColumnRecord, FieldUse, GroupDef, Level, TypeChange, TypeRecord};
+pub use table_core::{ResolvedField, ResolvedGroup, ResolvedType};
+use table_core::{field_in, group_in};
 use uuid::Uuid;
 
 const MAX_FIELDS: usize = 200;
 const MAX_GROUP_DEPTH: usize = 5;
-
-/// A content type with every inherited change applied.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedType {
-    /// The requested type's identifier.
-    pub id: Uuid,
-    /// The requested type's structure version.
-    pub version: u32,
-    /// The requested type followed by each ancestor, with their current versions.
-    pub chain: Vec<(Uuid, u32)>,
-    /// The item itself, containing its fields and nested groups.
-    pub root: ResolvedGroup,
-}
-
-/// One item or named group in a resolved content-type tree.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedGroup {
-    /// The type or group's lasting identifier.
-    pub id: Uuid,
-    /// Display name.
-    pub name: String,
-    /// Whether an item may hold several entries of this group.
-    pub repeating: bool,
-    /// Fields directly in this group.
-    pub fields: Vec<ResolvedField>,
-    /// Groups directly in this group.
-    pub groups: Vec<ResolvedGroup>,
-}
-
-/// A column definition and the settings for this use of it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedField {
-    /// The reusable column definition.
-    pub column: ColumnRecord,
-    /// Settings belonging to this use in the content type.
-    pub uses: FieldUse,
-}
 
 /// A content type could not be resolved into a valid tree.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -126,20 +91,6 @@ fn broken_field(group: &ResolvedGroup, broken_columns: &HashSet<Uuid>) -> Option
                 .iter()
                 .find_map(|group| broken_field(group, broken_columns))
         })
-}
-
-impl ResolvedType {
-    /// Finds a resolved field and the group that directly contains it.
-    #[must_use]
-    pub fn field(&self, column: Uuid) -> Option<(&ResolvedField, &ResolvedGroup)> {
-        field_in(&self.root, column)
-    }
-
-    /// Finds the item root or a nested group by identifier.
-    #[must_use]
-    pub fn group(&self, id: Uuid) -> Option<&ResolvedGroup> {
-        group_in(&self.root, id)
-    }
 }
 
 /// Resolves one content type, applying ancestor and derived changes in order.
@@ -389,16 +340,6 @@ fn remove(group: &mut ResolvedGroup, id: Uuid) -> bool {
     group.groups.iter_mut().any(|child| remove(child, id))
 }
 
-fn field_in(group: &ResolvedGroup, column: Uuid) -> Option<(&ResolvedField, &ResolvedGroup)> {
-    if let Some(field) = group.fields.iter().find(|field| field.column.id == column) {
-        return Some((field, group));
-    }
-    group
-        .groups
-        .iter()
-        .find_map(|child| field_in(child, column))
-}
-
 fn field_in_mut(group: &mut ResolvedGroup, column: Uuid) -> Option<&mut ResolvedField> {
     if let Some(field) = group
         .fields
@@ -411,13 +352,6 @@ fn field_in_mut(group: &mut ResolvedGroup, column: Uuid) -> Option<&mut Resolved
         .groups
         .iter_mut()
         .find_map(|child| field_in_mut(child, column))
-}
-
-fn group_in(group: &ResolvedGroup, id: Uuid) -> Option<&ResolvedGroup> {
-    if group.id == id {
-        return Some(group);
-    }
-    group.groups.iter().find_map(|child| group_in(child, id))
 }
 
 fn group_in_mut(group: &mut ResolvedGroup, id: Uuid) -> Option<&mut ResolvedGroup> {

@@ -2,10 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use jiff::{Span, Timestamp, civil::Date, tz::TimeZone};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use revisions::{ColumnKind, Condition, Filter, RelativePeriod, SortKey};
 use serde_json::Value;
 use sqlx::{Postgres, QueryBuilder};
+use table_core::{
+    BoundValue as BetweenValue, condition_fits, count_bounds, parse_bound as parse_between_value,
+    period_bounds,
+};
 use uuid::Uuid;
 
 use crate::list_tables::{page_item, safe_column, safe_table};
@@ -56,45 +60,32 @@ pub enum QueryError {
     Db(#[from] DbError),
 }
 
+/// The viewer's date in `zone` at the instant `now`.
+fn zone_today(zone: &TimeZone, now: Timestamp) -> Date {
+    now.to_zoned(zone.clone()).date()
+}
+
 /// Returns the half-open calendar-date bounds for a relative period in `zone`.
 #[must_use]
 pub fn relative_bounds(period: RelativePeriod, zone: &TimeZone, now: Timestamp) -> (Date, Date) {
-    let today = now.to_zoned(zone.clone()).date();
-    let tomorrow = today.tomorrow().unwrap_or(Date::MAX);
-    let yesterday = today.yesterday().unwrap_or(Date::MIN);
-    let this_week = today
-        .checked_add(Span::new().days(-i64::from(today.weekday().to_monday_zero_offset())))
-        .unwrap_or(Date::MIN);
-    let next_week = this_week
-        .checked_add(Span::new().days(7))
-        .unwrap_or(Date::MAX);
-    let last_week = this_week
-        .checked_add(Span::new().days(-7))
-        .unwrap_or(Date::MIN);
-    let this_month = today.first_of_month();
-    let next_month = this_month
-        .checked_add(Span::new().months(1))
-        .unwrap_or(Date::MAX);
-    let last_month = this_month
-        .checked_add(Span::new().months(-1))
-        .unwrap_or(Date::MIN);
-    let this_year = today.first_of_year();
-    let next_year = this_year
-        .checked_add(Span::new().years(1))
-        .unwrap_or(Date::MAX);
-    let last_year = this_year
-        .checked_add(Span::new().years(-1))
-        .unwrap_or(Date::MIN);
+    period_bounds(period, zone_today(zone, now))
+}
 
-    match period {
-        RelativePeriod::Today => (today, tomorrow),
-        RelativePeriod::Yesterday => (yesterday, today),
-        RelativePeriod::ThisWeek => (this_week, next_week),
-        RelativePeriod::LastWeek => (last_week, this_week),
-        RelativePeriod::ThisMonth => (this_month, next_month),
-        RelativePeriod::LastMonth => (last_month, this_month),
-        RelativePeriod::ThisYear => (this_year, next_year),
-        RelativePeriod::LastYear => (last_year, this_year),
+/// The half-open calendar-date bounds of either relative condition, or `None` for any other.
+fn relative_dates(condition: &Condition, zone: &TimeZone, now: Timestamp) -> Option<(Date, Date)> {
+    match condition {
+        Condition::Relative { period } => Some(relative_bounds(*period, zone, now)),
+        Condition::RelativeCount {
+            direction,
+            count,
+            unit,
+        } => Some(count_bounds(
+            *direction,
+            *count,
+            *unit,
+            zone_today(zone, now),
+        )),
+        _ => None,
     }
 }
 
@@ -121,27 +112,6 @@ fn escape_like(text: &str) -> String {
     escaped
 }
 
-fn condition_fits(kind: &ColumnKind, condition: &Condition) -> bool {
-    matches!(
-        (kind, condition),
-        (ColumnKind::Text { .. }, Condition::Contains { .. })
-            | (
-                ColumnKind::Number { .. } | ColumnKind::Currency { .. },
-                Condition::Range { .. }
-            )
-            | (
-                ColumnKind::Date { .. },
-                Condition::Between { .. } | Condition::Relative { .. }
-            )
-            | (ColumnKind::YesNo { .. }, Condition::Is { .. })
-            | (ColumnKind::Choice { .. }, Condition::AnyOf { .. })
-            | (
-                ColumnKind::Person { .. } | ColumnKind::Lookup { .. },
-                Condition::AnyOfIds { .. }
-            )
-    )
-}
-
 fn generated_column(mapping: &ColumnMap, shown: bool) -> Result<String, QueryError> {
     let suffix = if shown { "_shown" } else { "" };
     let column = format!("c_{}{suffix}", mapping.column_no);
@@ -153,21 +123,6 @@ fn generated_column(mapping: &ColumnMap, shown: bool) -> Result<String, QueryErr
 
 fn push_column(query: &mut QueryBuilder<Postgres>, alias: &str, column: &str) {
     query.push(alias).push('.').push(column);
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BetweenValue {
-    Date(Date),
-    Timestamp(Timestamp),
-}
-
-fn parse_between_value(value: &str) -> Option<BetweenValue> {
-    if let Ok(date) = value.parse::<Date>()
-        && date.to_string() == value
-    {
-        return Some(BetweenValue::Date(date));
-    }
-    value.parse::<Timestamp>().map(BetweenValue::Timestamp).ok()
 }
 
 #[derive(Clone, Copy)]
@@ -200,19 +155,6 @@ fn normalize_between_bound(
             Some((if upper { " <= " } else { " >= " }, timestamp.to_string()))
         }
     }
-}
-
-/// Whether `value` can bound a date-range filter: a calendar date or an RFC 3339 instant, usable
-/// as either end on a date or a date-and-time column.
-#[must_use]
-pub fn check_between(value: &str) -> bool {
-    [BetweenColumn::Date, BetweenColumn::DateTime]
-        .into_iter()
-        .all(|column| {
-            [false, true].into_iter().all(|upper| {
-                normalize_between_bound(value, upper, column, &TimeZone::UTC).is_some()
-            })
-        })
 }
 
 fn push_condition(
@@ -274,8 +216,9 @@ fn push_condition(
                 item_query.zone,
             )?;
         }
-        ("date", Condition::Relative { period }) => {
-            let (start, end) = relative_bounds(*period, item_query.zone, item_query.now);
+        ("date", Condition::Relative { .. } | Condition::RelativeCount { .. }) => {
+            let (start, end) = relative_dates(&filter.condition, item_query.zone, item_query.now)
+                .ok_or(QueryError::DoesNotFit(filter.column))?;
             push_column(query, alias, &column);
             query
                 .push(" >= ")
@@ -284,8 +227,9 @@ fn push_condition(
             push_column(query, alias, &column);
             query.push(" < ").push_bind(end.to_string()).push("::date");
         }
-        ("timestamptz", Condition::Relative { period }) => {
-            let (start, end) = relative_bounds(*period, item_query.zone, item_query.now);
+        ("timestamptz", Condition::Relative { .. } | Condition::RelativeCount { .. }) => {
+            let (start, end) = relative_dates(&filter.condition, item_query.zone, item_query.now)
+                .ok_or(QueryError::DoesNotFit(filter.column))?;
             let start = start
                 .to_zoned(item_query.zone.clone())
                 .map_err(DbError::new)?
@@ -653,11 +597,11 @@ fn person_ids_sql(map: &ListMap, column: Uuid) -> Result<Option<String>, QueryEr
 #[allow(clippy::expect_used)]
 mod tests {
     use jiff::{Timestamp, civil::date, tz::TimeZone};
-    use revisions::{ColumnKind, Condition, RelativePeriod};
+    use revisions::RelativePeriod;
 
     use super::{
-        BetweenColumn, BetweenValue, condition_fits, escape_like, normalize_between_bound,
-        parse_between_value, relative_bounds,
+        BetweenColumn, BetweenValue, escape_like, normalize_between_bound, parse_between_value,
+        relative_bounds,
     };
 
     fn timestamp(value: &str) -> Timestamp {
@@ -834,14 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn between_bounds_are_checked_and_bound_without_annotations() {
-        assert!(super::check_between("2026-12-05"));
-        assert!(super::check_between("2026-12-05T23:30:00+13:00"));
-        assert!(!super::check_between("tomorrow"));
-        assert!(!super::check_between("2026-12-05T10:30:00"));
-        assert!(!super::check_between(""));
-        // jiff accepts a bracketed annotation, which PostgreSQL would refuse if bound as given.
-        assert!(super::check_between("2026-12-01T00:00:00Z[UTC]"));
+    fn between_bounds_bind_without_annotations() {
         assert_eq!(
             normalize_between_bound(
                 "2026-12-01T00:00:00Z[UTC]",
@@ -851,26 +788,5 @@ mod tests {
             ),
             Some((" >= ", "2026-12-01T00:00:00Z".into()))
         );
-    }
-
-    #[test]
-    fn condition_must_fit_the_column_kind() {
-        let text = ColumnKind::Text {
-            multiline: false,
-            max_length: 255,
-        };
-        let choice = ColumnKind::Choice {
-            choices: Vec::new(),
-            multiple: false,
-        };
-        let contains = Condition::Contains { text: "x".into() };
-        let any_of = Condition::AnyOf {
-            values: vec!["x".into()],
-        };
-
-        assert!(condition_fits(&text, &contains));
-        assert!(!condition_fits(&text, &any_of));
-        assert!(condition_fits(&choice, &any_of));
-        assert!(!condition_fits(&choice, &contains));
     }
 }

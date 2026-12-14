@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { contrast } from './look.js';
 
 const SOURCE = readFileSync(new URL('./style.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 
@@ -227,4 +228,124 @@ test('inside a paper page, a plain preview or card picture shows the plain colou
   assert.ok(plain, 'a rule giving plain previews and pictures the plain colours');
   const set = Object.fromEntries(plain.declarations);
   for (const token of ['--bg', '--paper', '--sheet', '--text', '--muted']) assert.equal(set[token], ROOT[token], token);
+});
+
+// The colours of text on the parts of the list page that have a background of their own, in every
+// built-in theme. The values are the ones in style.css, and the themes' are those the Rust code gives.
+const THEMES = JSON.parse(readFileSync(new URL('./look-vectors.json', import.meta.url), 'utf8')).built_in_themes;
+const PAPER_TOKENS = Object.fromEntries(RULES.find((rule) => rule.selector === '[data-page=paper]' && rule.at.length === 0).declarations);
+const ALL_ROOT = Object.fromEntries(
+  RULES.filter((rule) => rule.selector === ':root' && rule.at.length === 0).flatMap((rule) => rule.declarations),
+);
+
+/** The parts of `a,b(c,d)` between its outer commas. */
+function outerParts(text) {
+  const parts = [''];
+  let depth = 0;
+  for (const letter of text) {
+    if (letter === '(') depth += 1;
+    if (letter === ')') depth -= 1;
+    if (letter === ',' && depth === 0) parts.push('');
+    else parts[parts.length - 1] += letter;
+  }
+  return parts.map((part) => part.trim());
+}
+
+/** A colour of style.css as `{ r, g, b, a }`, with the tokens in `tokens`, in `mode` light or dark. */
+function colourOf(text, tokens, mode) {
+  const read = (part) => colourOf(part, tokens, mode);
+  if (text === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
+  if (/^#[0-9a-f]{3}$/i.test(text)) return read(text.replace(/[0-9a-f]/gi, '$&$&'));
+  if (/^#[0-9a-f]{6}$/i.test(text)) {
+    const [r, g, b] = [1, 3, 5].map((at) => Number.parseInt(text.slice(at, at + 2), 16));
+    return { r, g, b, a: 1 };
+  }
+  const black = /^rgb\(0 0 0\/(\.\d+)\)$/.exec(text);
+  if (black) return { r: 0, g: 0, b: 0, a: Number(black[1]) };
+  const [, name, inner] = /^([\w-]+)\((.*)\)$/.exec(text) ?? [];
+  if (name === 'var' && tokens[inner]) return read(tokens[inner]);
+  if (name === 'light-dark') return read(outerParts(inner)[mode === 'light' ? 0 : 1]);
+  if (name === 'color-mix') {
+    const [space, first, second] = outerParts(inner);
+    const [, one, percent] = /^(.*) (\d+)%$/.exec(first) ?? [];
+    assert.ok(space === 'in srgb' && one, `cannot read ${text}`);
+    const [from, to, share] = [read(one), read(second), Number(percent) / 100];
+    const a = from.a * share + to.a * (1 - share);
+    const part = (key) => (from[key] * from.a * share + to[key] * to.a * (1 - share)) / a;
+    return { r: part('r'), g: part('g'), b: part('b'), a };
+  }
+  throw new Error(`cannot read the colour ${text}`);
+}
+
+const over = (top, under) => Object.fromEntries(
+  ['r', 'g', 'b'].map((key) => [key, top[key] * top.a + under[key] * (1 - top.a)]),
+);
+
+/** What the last rule outside media queries with exactly this selector gives for `property`. */
+function declared(selector, property) {
+  const values = RULES.filter((rule) => rule.at.length === 0 && rule.selector === selector)
+    .flatMap((rule) => rule.declarations.filter(([name]) => name === property));
+  assert.ok(values.length, `${selector} { ${property} }`);
+  return values.at(-1)[1];
+}
+
+/** What the button `selector` has over its background in `state` (`:hover` or `:active`), as a list of
+    none or one colour: every button gets a shadow that fills it, unless its own rule takes that away. */
+function shade(selector, state) {
+  const own = RULES.filter((rule) => rule.at.length === 0
+    && [`${selector}${state}`, `${selector}:is(:hover,:active)`].includes(rule.selector))
+    .flatMap((rule) => rule.declarations.filter(([name]) => name === 'box-shadow'));
+  const value = own.at(-1)?.[1] ?? declared(`button${state},.button${state}`, 'box-shadow');
+  if (value === 'none') return [];
+  const [, colour] = /^inset 0 0 0 99px (.+)$/.exec(value) ?? [];
+  assert.ok(colour, `cannot read the shadow ${value}`);
+  return [colour];
+}
+
+/** The lowest contrast of `ink` on the backgrounds `layers`, the undermost first, and where that is. */
+function lowestContrast(ink, layers) {
+  const found = [];
+  for (const theme of THEMES) {
+    for (const [page, own] of [['plain', {}], ['paper', PAPER_TOKENS]]) {
+      for (const mode of ['light', 'dark']) {
+        const { accent, accent_ink: accentInk } = theme.resolved[mode];
+        const tokens = { ...ALL_ROOT, ...own, '--accent': accent, '--accent-ink': accentInk };
+        const ground = layers.reduce((under, layer) => over(colourOf(layer, tokens, mode), under), { r: 0, g: 0, b: 0 });
+        const ratio = contrast(over(colourOf(ink, tokens, mode), ground), ground);
+        found.push({ ratio, where: `${theme.name}, ${page}, ${mode}` });
+      }
+    }
+  }
+  assert.equal(found.length, 28);
+  return found.sort((one, other) => one.ratio - other.ratio)[0];
+}
+
+test('the number of a row reads on every row of the list table, in every built-in theme', () => {
+  const ink = declared('.flex-table .link-button', 'color');
+  const table = declared('.list-scroll', 'background');
+  const band = declared('table.banded tbody tr:nth-child(even)', 'background');
+  const open = declared('table.flex-table>tbody>tr:is(.just-changed,.open-row)>td', 'background');
+  // A row under the pointer looks like any other. When that changes, it belongs among the rows below.
+  assert.deepEqual(RULES.filter(({ selector }) => /(flex-table|banded)[^,]*tr[^,]*:hover/.test(selector)), []);
+  for (const [row, layers] of [['plain', [table]], ['banded', [table, band]], ['open', [table, open]], ['banded and open', [table, band, open]]]) {
+    for (const [state, over] of [['', []], ...[':hover', ':active'].map((each) => [each, shade('.flex-table .link-button', each)])]) {
+      const { ratio, where } = lowestContrast(ink, [...layers, ...over]);
+      assert.ok(ratio >= 4.5, `${row} row, button${state}: ${ratio.toFixed(2)} in ${where}`);
+    }
+  }
+});
+
+test('“(default)” reads in the view menu, also in the entry under the pointer or with the focus', () => {
+  const ink = declared('.view-menu .meta', 'color');
+  const menu = declared('.menu,.list .menu', 'background');
+  const chosen = declared('.menu [role=menuitemradio]:hover,.menu [role=menuitemradio]:focus', 'background');
+  const entries = [
+    ['plain', [menu]],
+    ['focused', [menu, chosen]],
+    ...[':hover', ':active'].map((state) => [state, [menu, chosen, ...shade('.view-menu [role=menuitemradio]', state)]]),
+  ];
+  for (const [entry, layers] of entries) {
+    const { ratio, where } = lowestContrast(ink, layers);
+    assert.ok(ratio >= 4.5, `${entry} entry: ${ratio.toFixed(2)} in ${where}`);
+  }
 });
