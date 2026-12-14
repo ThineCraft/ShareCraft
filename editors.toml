@@ -13,27 +13,27 @@ live_format = "gridcraft/1"
 
 [wordcraft]
 upstream = "https://github.com/storytold/wordcraft"
-base     = "2922fe566b575794f896077467cf92825ccba7c9"
+base     = "d7e82dd03fac450eab02ca8bd37d2ca13203079a"
 fork     = "https://github.com/ThineCraft/WordCraft"
 branch   = "sharecraft"
-commit   = "35551cebbaa854a9cfd9bf7da66a49505ec39ad2"
+commit   = "35c18be718eb12f472489e4fc7f5177f61b8a931"
 app      = "apps/wordcraft-web"
 checkout = "../WordCraft"
 
 [pdfcraft]
 upstream = "https://github.com/storytold/pdfcraft"
-base     = "a71b5124bc388e6b86ec0ee5ec16d31fa1955117"
+base     = "bab0eb014b0dbb480397b9c459fe5d934c607d10"
 fork     = "https://github.com/ThineCraft/PdfCraft"
 branch   = "sharecraft"
-commit   = "343edd8045970651a37bafaf78ac7a747cfdda2a"
+commit   = "fdb209ec99dddcc76872a21294d2d88fac2d76c0"
 app      = "apps/pdfcraft-web"
 checkout = "../PdfCraft"
 
 [solidcraft]
 upstream = "https://github.com/tangency-labs/solidcraft"
-base     = "f232e4a40c9d1d3088c758e393b7db43048eac22"
+base     = "bc4acd7dd48991aac9306fc55667ee30cda10864"
 fork     = "https://github.com/ThineCraft/SolidCraft"
 branch   = "sharecraft"
-commit   = "dd8724aeaa10d50de232d7be44864683fdfc508f"
+commit   = "68e424c3acbab1d2284b2a08a72bc27d5e6df0ca"
 app      = "apps/solidcraft-web"
 checkout = "../SolidCraft"
