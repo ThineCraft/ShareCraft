@@ -3,10 +3,10 @@
 
 [gridcraft]
 upstream = "https://github.com/storytold/gridcraft"
-base     = "e9addf52fe68847e6c1310fcfa5d42b7aa8b9650"
+base     = "4e8fe95d3d3bc2d2fce7e0d885d0035d6e4d200b"
 fork     = "https://github.com/ThineCraft/GridCraft"
 branch   = "sharecraft"
-commit   = "2f4ea5e0cbada0720e6867cd6aaefae035d9adbc"
+commit   = "3e01329d75f0ce2f2fa46d380d31271d398c8b74"
 app      = "apps/gridcraft-web"
 checkout = "../GridCraft"
 live_format = "gridcraft/1"
