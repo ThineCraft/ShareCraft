@@ -6142,7 +6142,7 @@ mod tests {
         let mut ann = join_as(&mut room, 1, 1, 11, "editor", FORMAT, None, None).await;
         // An editor of the previous protocol, and one with an unknown format.
         for (conn, protocol, format) in [
-            (2, 1, FORMAT),
+            (2, protocol::live::LIVE_PROTOCOL - 1, FORMAT),
             (3, protocol::live::LIVE_PROTOCOL, "gridcraft/2"),
         ] {
             let (tx, mut rx) = mpsc::channel(8);

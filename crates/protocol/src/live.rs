@@ -16,7 +16,11 @@ use crate::RemovedReason;
 ///
 /// 2: `Catchup` carries `compact`, and editors drop deleted row and column ids when they load
 /// such a base, so a version-1 editor would disagree with them about which ids exist.
-pub const LIVE_PROTOCOL: u32 = 2;
+///
+/// 3: GridCraft 0.20.0. No message changed, but it computes some automatic row heights
+/// differently and saves the same content as different bytes, so a room must not mix it with an
+/// earlier build.
+pub const LIVE_PROTOCOL: u32 = 3;
 /// The most bytes a change's content may hold.
 pub const MAX_PAYLOAD_BYTES: usize = 262_144;
 /// The longest format name, in characters.
@@ -958,7 +962,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&join).unwrap(),
             "{\"type\":\"live_join\",\"client\":\"00000000-0000-0000-0000-000000000001\",\
-             \"protocol\":2,\"format\":\"gridcraft/1\",\"resume\":null,\"seen\":12,\
+             \"protocol\":3,\"format\":\"gridcraft/1\",\"resume\":null,\"seen\":12,\
              \"can_checkpoint\":true,\"build\":\"desktop\",\"returning_through\":null}"
         );
 
@@ -1060,7 +1064,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&returning).unwrap(),
             "{\"type\":\"live_join\",\"client\":\"00000000-0000-0000-0000-000000000001\",\
-             \"protocol\":2,\"format\":\"gridcraft/1\",\"resume\":{\"session\":\
+             \"protocol\":3,\"format\":\"gridcraft/1\",\"resume\":{\"session\":\
              \"00000000-0000-0000-0000-000000000002\",\"participant\":3},\"seen\":12,\
              \"can_checkpoint\":false,\"build\":\"browser\",\"returning_through\":17}"
         );
@@ -1481,7 +1485,7 @@ mod tests {
     #[test]
     fn an_older_join_without_the_new_fields_is_read_with_defaults() {
         let old = "{\"type\":\"live_join\",\"client\":\"00000000-0000-0000-0000-000000000001\",\
-                   \"protocol\":2,\"format\":\"gridcraft/1\",\"resume\":null,\"seen\":null}";
+                   \"protocol\":3,\"format\":\"gridcraft/1\",\"resume\":null,\"seen\":null}";
         let join: LiveClientMsg = serde_json::from_str(old).unwrap();
         assert_eq!(
             join,
