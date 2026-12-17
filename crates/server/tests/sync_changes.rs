@@ -192,6 +192,12 @@ async fn create_rename_move_delete_revise_are_recorded() {
         .await
         .unwrap();
     assert_eq!(saved.status(), StatusCode::OK);
+    // The revision may reach the database a moment after the answer.
+    let mut tries = 0;
+    while w.rows_after(&w.library, seen).await.is_empty() && tries < 50 {
+        tries += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let rows = w.rows_after(&w.library, seen).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(
@@ -217,8 +223,12 @@ async fn create_rename_move_delete_revise_are_recorded() {
     // The reader's view: the newest row of each node, lowest number first.
     let db = w.server.records_db();
     let library = node(&w.library);
-    let changes = db.changes_after(library, 0, 100).await.unwrap();
-    let kinds: Vec<_> = changes.iter().map(|c| (c.node, c.what)).collect();
+    let (changes, bookmark) = db.changes_after(library, 0, 100).await.unwrap();
+    let kinds: Vec<_> = changes
+        .iter()
+        .filter(|c| [&a, &b, &file].iter().any(|id| node(id) == c.node))
+        .map(|c| (c.node, c.what))
+        .collect();
     assert_eq!(
         kinds,
         vec![
@@ -227,12 +237,231 @@ async fn create_rename_move_delete_revise_are_recorded() {
             (node(&file), ChangeKind::Deleted)
         ]
     );
-    assert!(changes.windows(2).all(|pair| pair[0].seq < pair[1].seq));
-    assert_eq!(db.latest_change(library).await.unwrap(), changes[2].seq);
+    assert!(
+        changes
+            .windows(2)
+            .all(|pair| (pair[0].xid, pair[0].seq) < (pair[1].xid, pair[1].seq))
+    );
+    // The bookmark is a horizon above every transaction read, and a read from it is empty.
+    assert!(changes.iter().all(|c| c.xid < bookmark));
+    assert!(db.latest_change(library).await.unwrap() >= bookmark);
     assert_eq!(db.change_floor(library).await.unwrap(), 0);
-    let paged = db.changes_after(library, changes[0].seq, 1).await.unwrap();
+    let (none, same) = db.changes_after(library, bookmark, 100).await.unwrap();
+    assert!(none.is_empty() && same >= bookmark);
+    // Paging by one row: each of A and B is a transaction of its own.
+    let first = changes.iter().position(|c| c.node == node(&a)).unwrap();
+    let (paged, next) = db
+        .changes_after(library, changes[first].xid, 1)
+        .await
+        .unwrap();
     assert_eq!(paged.len(), 1);
-    assert_eq!(paged[0].node, node(&b));
+    assert_eq!(paged[0].node, node(&a));
+    assert_eq!(next, paged[0].xid + 1);
+    let (rest, _) = db.changes_after(library, next, 100).await.unwrap();
+    assert_eq!(rest[0].node, node(&b));
+}
+
+/// The transaction number a change row was written in.
+async fn xid_of(w: &World, seq: i64) -> i64 {
+    sqlx::query_scalar("select xid::text::bigint from node_changes where seq = $1")
+        .bind(seq)
+        .fetch_one(w.server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn feed_waits_for_open_transactions() {
+    let w = world().await;
+    let db = w.server.records_db();
+    let library = node(&w.library);
+    let a = w.folder(&w.library, "A").await;
+    let b = w.folder(&w.library, "B").await;
+    let start = db.latest_change(library).await.unwrap();
+
+    // A transaction renames A and stays open; B is renamed and committed after it began.
+    let mut open = db.test_pool().begin().await.unwrap();
+    sqlx::query("update nodes set name = 'A open' where id = $1")
+        .bind(a.parse::<Uuid>().unwrap())
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    let open_xid: i64 = sqlx::query_scalar("select pg_current_xact_id()::text::bigint")
+        .fetch_one(&mut *open)
+        .await
+        .unwrap();
+    let (status, _) = w
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{b}"),
+            Some(json!({ "name": "B2" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The reader's horizon stops at the open transaction, so neither rename is passed over.
+    let (rows, horizon) = db.changes_after(library, start, 100).await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(horizon <= open_xid, "{horizon} {open_xid}");
+
+    open.commit().await.unwrap();
+    // Other transactions on the same database server (the horizon is server-wide) may hold the
+    // horizon back a moment, so read on from each bookmark until both renames have come.
+    let mut seen = Vec::new();
+    let mut bookmark = horizon;
+    for _ in 0..100 {
+        let (rows, next) = db.changes_after(library, bookmark, 100).await.unwrap();
+        seen.extend(rows.iter().map(|c| (c.node, c.what)));
+        bookmark = next;
+        if seen.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (node(&a), ChangeKind::Renamed),
+            (node(&b), ChangeKind::Renamed)
+        ]
+    );
+    assert!(bookmark > horizon);
+}
+
+#[tokio::test]
+async fn no_change_lost_across_concurrent_writers() {
+    let w = std::sync::Arc::new(world().await);
+    let second = w.library_two().await;
+    let libraries = [w.library.clone(), second];
+
+    let mut writers = Vec::new();
+    for writer in 0..4 {
+        let (w, libraries) = (w.clone(), libraries.clone());
+        writers.push(tokio::spawn(async move {
+            let mut made = Vec::new();
+            for step in 0..5 {
+                let which = (writer + step) % 2;
+                let id = w
+                    .folder(&libraries[which], &format!("w{writer}-{step}"))
+                    .await;
+                made.push((which, id));
+            }
+            made
+        }));
+    }
+
+    // Read from bookmark 0 while they write, in small pages, then once more when they are done.
+    let db = w.server.records_db();
+    let mut bookmarks = [0_i64; 2];
+    let mut counts: std::collections::HashMap<NodeId, u32> = std::collections::HashMap::new();
+    async fn drain(
+        db: &records::Db,
+        libraries: &[String; 2],
+        mut bookmarks: [i64; 2],
+    ) -> (Vec<NodeId>, [i64; 2]) {
+        let mut got = Vec::new();
+        for (which, library) in libraries.iter().enumerate() {
+            loop {
+                let (rows, next) = db
+                    .changes_after(node(library), bookmarks[which], 3)
+                    .await
+                    .unwrap();
+                got.extend(rows.iter().map(|c| c.node));
+                bookmarks[which] = next;
+                if rows.len() < 3 {
+                    break;
+                }
+            }
+        }
+        (got, bookmarks)
+    }
+    while !writers.iter().all(tokio::task::JoinHandle::is_finished) {
+        let (got, next) = drain(&db, &libraries, bookmarks).await;
+        bookmarks = next;
+        for id in got {
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    let mut made = Vec::new();
+    for writer in writers {
+        made.extend(writer.await.unwrap());
+    }
+    // Transactions of other tests on the same server may hold the horizon back for a moment, so
+    // keep reading from the bookmarks until every change has come.
+    for _ in 0..100 {
+        let (got, next) = drain(&db, &libraries, bookmarks).await;
+        bookmarks = next;
+        for id in got {
+            *counts.entry(id).or_default() += 1;
+        }
+        if made.iter().all(|(_, id)| counts.contains_key(&node(id))) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(made.len(), 20);
+    for (_, id) in &made {
+        assert_eq!(counts.get(&node(id)), Some(&1), "{id}");
+    }
+    assert!(counts.values().all(|n| *n == 1), "{counts:?}");
+}
+
+#[tokio::test]
+async fn group_membership_change_records_access() {
+    let w = world().await;
+    let vic = w.server.user("Vic").await;
+    let (status, groups) = w
+        .call(Method::GET, &format!("/api/sites/{}/groups", w.site), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{groups}");
+    let members = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["purpose"] == "members")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let folder = w.folder(&w.library, "For the group").await;
+    let (status, answer) = w
+        .call(
+            Method::PUT,
+            &format!("/api/nodes/{folder}/access"),
+            Some(json!({ "group": members, "role": "viewer" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let seen = w.rows(&w.library).await.len();
+
+    let (status, answer) = w
+        .call(
+            Method::POST,
+            &format!("/api/groups/{members}/members"),
+            Some(json!({ "email": vic.email })),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {answer}");
+    let rows = w.rows_after(&w.library, seen).await;
+    assert!(
+        rows.iter().any(|r| r.1 == folder && r.2 == "access"),
+        "{rows:?}"
+    );
+
+    let seen = w.rows(&w.library).await.len();
+    let (status, answer) = w
+        .call(
+            Method::DELETE,
+            &format!("/api/groups/{members}/members/{}", vic.id.0),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status} {answer}");
+    let rows = w.rows_after(&w.library, seen).await;
+    assert!(
+        rows.iter().any(|r| r.1 == folder && r.2 == "access"),
+        "{rows:?}"
+    );
 }
 
 #[tokio::test]
@@ -349,16 +578,18 @@ async fn sweep_keeps_newest_and_raises_floor() {
 
     let all = w.rows(&w.library).await;
     let y_deleted = all.iter().find(|r| r.1 == y && r.2 == "deleted").unwrap().0;
+    let y_xid = xid_of(&w, y_deleted).await;
+    let mine = |rows: Vec<(i64, String, String)>| -> Vec<(String, String)> {
+        rows.into_iter()
+            .filter(|r| [&x, &y, &z].contains(&&r.1))
+            .map(|r| (r.1, r.2))
+            .collect()
+    };
 
     // Today only the superseded rows go: X's creation, Y's creation. Nothing is old enough. (The
     // server's own hourly sweeper may have done it first, so the count is not asserted.)
     db.sweep_changes(OffsetDateTime::now_utc()).await.unwrap();
-    let today: Vec<_> = w
-        .rows(&w.library)
-        .await
-        .into_iter()
-        .map(|r| (r.1, r.2))
-        .collect();
+    let today = mine(w.rows(&w.library).await);
     assert_eq!(
         today,
         vec![
@@ -374,20 +605,14 @@ async fn sweep_keeps_newest_and_raises_floor() {
     let later = OffsetDateTime::now_utc() + Duration::days(31);
     let dropped = db.sweep_changes(later).await.unwrap();
     assert_eq!(dropped, 1);
-    assert_eq!(db.change_floor(library).await.unwrap(), y_deleted);
+    // The floor is one past the transaction of the dropped delete: a bookmark at or below that
+    // transaction needed the row.
+    assert_eq!(db.change_floor(library).await.unwrap(), y_xid + 1);
 
-    let kept: Vec<_> = w
-        .rows(&w.library)
-        .await
-        .into_iter()
-        .map(|r| (r.1, r.2))
-        .collect();
+    let kept = mine(w.rows(&w.library).await);
     assert_eq!(
         kept,
         vec![(x, "renamed".to_owned()), (z, "created".to_owned())]
     );
-    // The counter does not go back, whatever was dropped.
-    let last = w.rows(&w.library).await.last().unwrap().0;
-    assert_eq!(db.latest_change(library).await.unwrap(), last);
     assert_eq!(db.sweep_changes(later).await.unwrap(), 0);
 }

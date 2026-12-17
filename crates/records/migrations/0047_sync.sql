@@ -1,8 +1,13 @@
 -- The change list DriveCraft sync reads (design 5.3, D252 to D254). Every change to an item of a
--- document library gets a row with a number from one sequence; the newest row per node and
--- library is all a reader needs, so the sweeper may drop older ones. Rows for deleted items are
--- kept 30 days; when the sweeper drops one it raises the library's floor to that row's number,
--- and a bookmark below the floor must start again.
+-- document library gets a row; the newest row per node and library is all a reader needs, so
+-- the sweeper may drop older ones. Rows for deleted items are kept 30 days; when the sweeper
+-- drops one it raises the library's floor, and a bookmark below the floor must start again.
+--
+-- Readers order by the writing transaction (`xid`), not by `seq`: a sequence number is drawn
+-- before its transaction commits, so a reader could pass a number whose row commits later. A
+-- bookmark is instead a horizon, the oldest transaction still open (`pg_snapshot_xmin`): every
+-- transaction below it has finished, so every row below it is visible and final. `seq` still
+-- orders the rows of one node (writers of one node queue on its row), and is a folder's version.
 create sequence node_change_seq;
 
 create table node_changes (
@@ -11,9 +16,10 @@ create table node_changes (
   node_id uuid not null,
   what text not null check (
     what in ('created', 'renamed', 'moved', 'deleted', 'restored', 'revised', 'access')),
-  at timestamptz not null default now()
+  at timestamptz not null default now(),
+  xid xid8 not null default pg_current_xact_id()
 );
-create index node_changes_library on node_changes (library_id, seq);
+create index node_changes_library on node_changes (library_id, xid, seq);
 create index node_changes_node on node_changes (node_id, seq);
 
 create table change_floors (
@@ -22,7 +28,8 @@ create table change_floors (
 );
 
 -- The library of a node: the node itself if it is one, else its nearest ancestor that is.
--- Null for a site, and for anything not under a library.
+-- Null for a site, and for anything not under a library. It follows parents through deleted
+-- nodes too, so a node in the recycle bin is still in the library it was deleted from.
 create function node_library(start uuid) returns uuid
 language sql stable as $$
   with recursive up (id, parent_id, kind) as (
@@ -34,17 +41,13 @@ language sql stable as $$
   select id from up where kind = 'library' limit 1
 $$;
 
--- Writes the rows, one per (library, node) given. Takes a lock per library first (in a fixed
--- order, held to the end of the transaction), so that a library's numbers are handed out in
--- commit order: a reader that has seen number n has then seen every change below it.
+-- Writes the rows, one per (library, node) given. Takes no lock: readers order by transaction.
 create function record_node_changes(libs uuid[], ids uuid[], whats text[]) returns void
 language plpgsql as $$
 begin
   if libs is null then
     return;
   end if;
-  perform pg_advisory_xact_lock(hashtextextended('node_changes:' || l::text, 0))
-    from (select distinct l from unnest(libs) as l order by l) as s;
   insert into node_changes (library_id, node_id, what)
     select t.library_id, t.node_id, t.what
     from unnest(libs, ids, whats) as t (library_id, node_id, what)
@@ -52,7 +55,9 @@ begin
 end
 $$;
 
--- An access change on the scope nodes `scopes`, and on those only.
+-- An access change on the scope nodes `scopes`, and on those only. A site is not in a library,
+-- but what its people may do reaches every library of it, so for a site each of its libraries
+-- (as the scope node of its own root) is recorded.
 create function record_access_changes(scopes uuid[]) returns void
 language plpgsql as $$
 declare
@@ -61,8 +66,10 @@ declare
   whats text[];
 begin
   select array_agg(s.lib), array_agg(s.id), array_agg('access'::text) into libs, ids, whats
-  from (select n.id, node_library(n.id) as lib from nodes n
-        where n.id = any(scopes) and n.purged_at is null and n.kind <> 'site') s
+  from (select distinct n.id, node_library(n.id) as lib from nodes n
+        where n.purged_at is null
+          and ((n.id = any(scopes) and n.kind <> 'site')
+               or (n.kind = 'library' and n.parent_id = any(scopes)))) s
   where s.lib is not null;
   perform record_node_changes(libs, ids, whats);
 end
@@ -114,6 +121,8 @@ begin
     select id, new_lib, old_lib from changed
     where moved_up and old_lib is distinct from new_lib
   ),
+  -- The live nodes below a node that changed library. Deleted ones are left out: they are not
+  -- carried to the new library; if one is restored later it is recorded there, as restored.
   sub as (
     select r.id as root, n.id, r.new_lib, r.old_lib
     from roots r join nodes n on n.parent_id = r.id
@@ -197,3 +206,34 @@ create trigger assignments_changes_delete after delete on assignments
 create trigger assignments_changes_update after update on assignments
   referencing new table as new_rows
   for each statement execute function assignments_changes_after_insert();
+
+-- A person joining or leaving a group changes what they may see wherever the group holds an
+-- assignment: an access change of each of those scope nodes (a site's libraries, for a site).
+create function group_members_changes_after_insert() returns trigger
+language plpgsql as $$
+begin
+  perform record_access_changes((
+    select array_agg(distinct a.node_id) from assignments a
+    where a.principal_kind = 'group'
+      and a.principal_id in (select group_id from new_rows)));
+  return null;
+end
+$$;
+
+create function group_members_changes_after_delete() returns trigger
+language plpgsql as $$
+begin
+  perform record_access_changes((
+    select array_agg(distinct a.node_id) from assignments a
+    where a.principal_kind = 'group'
+      and a.principal_id in (select group_id from old_rows)));
+  return null;
+end
+$$;
+
+create trigger group_members_changes_insert after insert on group_members
+  referencing new table as new_rows
+  for each statement execute function group_members_changes_after_insert();
+create trigger group_members_changes_delete after delete on group_members
+  referencing old table as old_rows
+  for each statement execute function group_members_changes_after_delete();

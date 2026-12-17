@@ -69,8 +69,12 @@ impl ChangeKind {
 /// One row of the change list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangeRow {
-    /// The change number, from one sequence for the whole server.
+    /// The change number, from one sequence for the whole server. It orders the changes of one
+    /// node (and is a folder's version); it does not order changes of different nodes as
+    /// readers see them: that is `xid`.
     pub seq: i64,
+    /// The transaction that wrote the row, as the number readers' bookmarks are in.
+    pub xid: i64,
     /// The library the change is in.
     pub library: NodeId,
     /// The item it happened to.
@@ -82,41 +86,87 @@ pub struct ChangeRow {
 }
 
 impl Db {
-    /// The highest change number of `library`, or its floor if the sweeper has dropped every
-    /// row above it; 0 for a library nothing was ever recorded for.
-    pub async fn latest_change(&self, library: NodeId) -> Result<i64, DbError> {
-        let latest: i64 = sqlx::query_scalar(
-            "select greatest( \
-                 coalesce((select max(seq) from node_changes where library_id = $1), 0), \
-                 coalesce((select floor from change_floors where library_id = $1), 0))",
-        )
-        .bind(library.0)
-        .fetch_one(self.pool())
-        .await?;
-        Ok(latest)
+    /// The current horizon: the oldest transaction still open (or the next to start). Every
+    /// change of a transaction below it is recorded and visible, so it is the bookmark a full
+    /// listing of a library starts from: list, then read changes from it. The horizon is the
+    /// same for every library; `library` is kept for the call's meaning.
+    pub async fn latest_change(&self, _library: NodeId) -> Result<i64, DbError> {
+        let horizon: i64 =
+            sqlx::query_scalar("select pg_snapshot_xmin(pg_current_snapshot())::text::bigint")
+                .fetch_one(self.pool())
+                .await?;
+        Ok(horizon)
     }
 
-    /// The changes of `library` after change number `after`: the newest row of each node, with
-    /// the lowest numbers first, at most `limit` of them.
+    /// The changes of `library` since the bookmark `after` (a horizon: see [`Db::latest_change`]),
+    /// and the bookmark to read from next. The newest row of each node among the transactions
+    /// from `after` up to the horizon of this call, lowest transaction first, then by change
+    /// number; a transaction still open at the call is not read, so nothing is passed over.
+    ///
+    /// `limit` pages by transaction: once `limit` rows are read, the rest of the last row's
+    /// transaction is added to the page (so a page may be longer than `limit`) and the bookmark
+    /// is that transaction plus one. A page of `limit` rows or more may therefore have more
+    /// after it: read again from the returned bookmark. A shorter page reached the horizon, and
+    /// the bookmark is the horizon.
     pub async fn changes_after(
         &self,
         library: NodeId,
         after: i64,
         limit: u32,
-    ) -> Result<Vec<ChangeRow>, DbError> {
-        let rows = sqlx::query(
-            "select c.seq, c.library_id, c.node_id, c.what, c.at from node_changes c \
-             where c.library_id = $1 and c.seq > $2 \
-               and not exists (select 1 from node_changes n \
-                               where n.node_id = c.node_id and n.library_id = c.library_id \
-                                 and n.seq > c.seq) \
-             order by c.seq limit $3",
-        )
-        .bind(library.0)
-        .bind(after)
-        .bind(i64::from(limit))
-        .fetch_all(self.pool())
-        .await?;
+    ) -> Result<(Vec<ChangeRow>, i64), DbError> {
+        // One snapshot for the horizon and the rows, so no row below the horizon is missed.
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("set transaction isolation level repeatable read")
+            .execute(&mut *tx)
+            .await?;
+        let horizon: i64 =
+            sqlx::query_scalar("select pg_snapshot_xmin(pg_current_snapshot())::text::bigint")
+                .fetch_one(&mut *tx)
+                .await?;
+        let mut rows = read_changes(&mut tx, library, after, horizon, 0, i64::from(limit)).await?;
+        let mut bookmark = horizon;
+        if limit > 0 && rows.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+            if let Some(last) = rows.last().map(|row| (row.xid, row.seq)) {
+                let rest =
+                    read_changes(&mut tx, library, last.0, last.0 + 1, last.1, i64::MAX).await?;
+                rows.extend(rest);
+                bookmark = last.0 + 1;
+            }
+        }
+        tx.commit().await?;
+        Ok((rows, bookmark))
+    }
+}
+
+/// The newest rows of each node of `library` with a transaction in `from..to` (and, for the
+/// rest of a transaction, a change number above `after_seq`), by transaction and change number.
+async fn read_changes(
+    tx: &mut sqlx::PgConnection,
+    library: NodeId,
+    from: i64,
+    to: i64,
+    after_seq: i64,
+    limit: i64,
+) -> Result<Vec<ChangeRow>, DbError> {
+    let rows = sqlx::query(
+        "select c.seq, c.xid::text::bigint as xid, c.library_id, c.node_id, c.what, c.at \
+         from node_changes c \
+         where c.library_id = $1 \
+           and c.xid >= $2::bigint::text::xid8 and c.xid < $3::bigint::text::xid8 \
+           and c.seq > $4 \
+           and not exists (select 1 from node_changes n \
+                           where n.node_id = c.node_id and n.library_id = c.library_id \
+                             and n.seq > c.seq) \
+         order by c.xid, c.seq limit $5",
+    )
+    .bind(library.0)
+    .bind(from)
+    .bind(to)
+    .bind(after_seq)
+    .bind(limit)
+    .fetch_all(tx)
+    .await?;
+    {
         rows.iter()
             .map(|row| {
                 let what: String = row.try_get("what")?;
@@ -124,6 +174,7 @@ impl Db {
                     .ok_or_else(|| DbError::new(format!("unknown change kind {what}")))?;
                 Ok(ChangeRow {
                     seq: row.try_get("seq")?,
+                    xid: row.try_get("xid")?,
                     library: NodeId(row.try_get("library_id")?),
                     node: NodeId(row.try_get("node_id")?),
                     what,
@@ -132,9 +183,11 @@ impl Db {
             })
             .collect()
     }
+}
 
-    /// The library's floor: the highest change number the sweeper dropped that a bookmark could
-    /// still need. A bookmark below it must start again. 0 if nothing was dropped.
+impl Db {
+    /// The library's floor: the lowest bookmark (horizon) that can still be answered. A bookmark
+    /// below it must start again. 0 if the sweeper never dropped a row a bookmark could need.
     pub async fn change_floor(&self, library: NodeId) -> Result<i64, DbError> {
         let floor: Option<i64> =
             sqlx::query_scalar("select floor from change_floors where library_id = $1")
@@ -147,7 +200,7 @@ impl Db {
     /// Drops the rows no reader needs at `now`, and answers how many it dropped: first those a
     /// newer row of the same node and library supersedes; then the rows for deleted items, and
     /// for items that are purged, that are more than [`CHANGE_KEEP_DAYS`] days old, raising
-    /// each library's floor to the highest number dropped that way.
+    /// each library's floor to one past the highest transaction of a row dropped that way.
     pub async fn sweep_changes(&self, now: OffsetDateTime) -> Result<u64, DbError> {
         let mut tx = self.pool().begin().await?;
         let superseded = sqlx::query(
@@ -165,10 +218,10 @@ impl Db {
                    and (c.what = 'deleted' \
                         or exists (select 1 from nodes n \
                                    where n.id = c.node_id and n.purged_at is not null)) \
-                 returning c.library_id, c.seq), \
+                 returning c.library_id, c.xid::text::bigint as xid), \
              raised as ( \
                  insert into change_floors (library_id, floor) \
-                 select library_id, max(seq) from gone group by library_id \
+                 select library_id, max(xid) + 1 from gone group by library_id \
                  on conflict (library_id) do update \
                      set floor = greatest(change_floors.floor, excluded.floor) \
                  returning 1) \
