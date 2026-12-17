@@ -4,6 +4,10 @@
 //! 5.1). The device key is accepted on `/api/sync/` paths only because only these routes ask
 //! for a [`SyncCaller`] (and, later, the upload routes).
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
@@ -18,12 +22,100 @@ use crate::api::ApiError;
 pub(crate) use crate::sync_runs::RunTag;
 
 /// The organisation-wide setting that switches desktop sync on or off. Unset means on.
-pub(crate) const DESKTOP_SYNC: &str = "desktop_sync";
+pub(crate) const DESKTOP_SYNC: &str = records::DESKTOP_SYNC;
+
+/// How many requests a second one PC's key may make on average (D262).
+const REFILL_PER_SECOND: f64 = 20.0;
+
+/// The most requests one PC's key may make at once after a quiet time (D262).
+const BURST: f64 = 100.0;
+
+/// How long a key's bucket may sit idle before it is dropped. By then it has long been full
+/// again, so dropping it changes nothing for the PC.
+const IDLE_BUCKET: Duration = Duration::from_secs(600);
+
+/// How often, at most, the idle buckets are looked for.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// One key's allowance: how many requests it may make now, as of `at`.
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+/// The buckets and when idle ones were last dropped.
+struct Buckets {
+    by_key: HashMap<Uuid, Bucket>,
+    swept: Instant,
+}
+
+/// The pacing of the sync interface: a token bucket per device key, kept in memory (D262). A
+/// key may make 20 requests a second on average and up to 100 at once; one over that is
+/// refused with `429` and a `Retry-After`. Buckets idle for ten minutes are dropped, looked
+/// for once a minute at most, so the map holds only keys used lately.
+pub(crate) struct Pacing {
+    buckets: Mutex<Buckets>,
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Pacing {
+            buckets: Mutex::new(Buckets {
+                by_key: HashMap::new(),
+                swept: Instant::now(),
+            }),
+        }
+    }
+}
+
+impl Pacing {
+    /// Counts one request of `key` at `now`: `Ok` when it may go on, else `Err` with the whole
+    /// seconds to wait (at least one) before the key has a request's worth again.
+    pub(crate) fn take(&self, key: Uuid, now: Instant) -> Result<(), u64> {
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if now.saturating_duration_since(buckets.swept) >= SWEEP_EVERY {
+            buckets
+                .by_key
+                .retain(|_, b| now.saturating_duration_since(b.at) < IDLE_BUCKET);
+            buckets.swept = now;
+        }
+        let bucket = buckets.by_key.entry(key).or_insert(Bucket {
+            tokens: BURST,
+            at: now,
+        });
+        let gained = now.saturating_duration_since(bucket.at).as_secs_f64() * REFILL_PER_SECOND;
+        bucket.tokens = (bucket.tokens + gained).min(BURST);
+        bucket.at = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            return Ok(());
+        }
+        // A refused request does not count against the key, so a PC that backs off as told is
+        // served as soon as the wait is over: a request's worth comes back within a twentieth
+        // of a second, which `Retry-After` (whole seconds) rounds up to one.
+        Err(1)
+    }
+
+    /// How many keys have a bucket now.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_key
+            .len()
+    }
+}
 
 /// A caller holding a device key that works. Rejects with `401 {"error":"not_signed_in"}` when
 /// there is no key in `Authorization: Bearer`, or it is unknown, removed, expired, or belongs to
 /// a disabled account, and with `403 {"error":"sync_off"}` while desktop sync is switched off.
-/// Asking for it counts as a use of the key (see [`Db::device_key`]).
+/// Asking for it counts as a use of the key (see [`Db::device_key`]), and as a request against
+/// the key's pacing: over it the answer is `429 {"error":"too_many_requests"}` with
+/// `Retry-After` (D262).
 pub(crate) struct SyncCaller {
     /// The person the key signs in as.
     pub user: UserId,
@@ -66,12 +158,18 @@ impl FromRequestParts<AppState> for SyncCaller {
         }
         let key = bearer_key(&parts.headers).ok_or(ApiError::NotSignedIn)?;
         match state.db().device_key(key, OffsetDateTime::now_utc()).await {
-            Ok(Some(found)) => Ok(SyncCaller {
-                run: run_of(&parts.headers, found.user, &found.device)?,
-                user: found.user,
-                key: found.id,
-                device: found.device,
-            }),
+            Ok(Some(found)) => {
+                state
+                    .pacing()
+                    .take(found.id, Instant::now())
+                    .map_err(ApiError::Paced)?;
+                Ok(SyncCaller {
+                    run: run_of(&parts.headers, found.user, &found.device)?,
+                    user: found.user,
+                    key: found.id,
+                    device: found.device,
+                })
+            }
             Ok(None) => Err(ApiError::NotSignedIn),
             Err(e) => Err(ApiError::unavailable(&e)),
         }
@@ -198,5 +296,44 @@ mod tests {
         assert_eq!(bearer_key(&headers), None);
         headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer "));
         assert_eq!(bearer_key(&headers), None);
+    }
+
+    #[test]
+    fn a_key_gets_a_burst_of_100_then_twenty_a_second() {
+        let pacing = Pacing::default();
+        let key = Uuid::new_v4();
+        let start = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(pacing.take(key, start), Ok(()));
+        }
+        assert_eq!(pacing.take(key, start), Err(1));
+        // Another key has its own bucket.
+        assert_eq!(pacing.take(Uuid::new_v4(), start), Ok(()));
+        // Half a second brings back ten requests, no more.
+        let later = start + Duration::from_millis(500);
+        for _ in 0..10 {
+            assert_eq!(pacing.take(key, later), Ok(()));
+        }
+        assert_eq!(pacing.take(key, later), Err(1));
+    }
+
+    #[test]
+    fn idle_buckets_are_dropped_at_most_once_a_minute() {
+        let pacing = Pacing::default();
+        let start = Instant::now();
+        for _ in 0..50 {
+            pacing.take(Uuid::new_v4(), start).unwrap();
+        }
+        assert_eq!(pacing.len(), 50);
+        // Eleven minutes on, one call drops all that sat idle, and keeps its own.
+        let later = start + Duration::from_secs(660);
+        pacing.take(Uuid::new_v4(), later).unwrap();
+        assert_eq!(pacing.len(), 1);
+        // Within the minute that follows, an idle bucket is not looked for again.
+        let soon = later + Duration::from_secs(30);
+        for _ in 0..5 {
+            pacing.take(Uuid::new_v4(), soon).unwrap();
+        }
+        assert_eq!(pacing.len(), 6);
     }
 }

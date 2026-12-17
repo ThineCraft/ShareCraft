@@ -974,6 +974,9 @@ pub(crate) enum ApiError {
     /// 403 `sync_off`: an administrator switched desktop sync off; every `/api/sync/` call but
     /// `GET /api/sync/v1/server` is refused.
     SyncOff,
+    /// 429 `too_many_requests` with `Retry-After` of this many whole seconds (at least one): the
+    /// PC's key made more requests than its pacing allows (D262).
+    Paced(u64),
     /// 400 `invalid_code`: the one-time code is unknown, used, older than two minutes, for
     /// another verifier, or for a disabled account; never told apart.
     InvalidCode,
@@ -1233,6 +1236,7 @@ impl ApiError {
             ApiError::StructurePending => (StatusCode::SERVICE_UNAVAILABLE, "structure_pending"),
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
             ApiError::SyncOff => (StatusCode::FORBIDDEN, "sync_off"),
+            ApiError::Paced(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests"),
             ApiError::InvalidCode => (StatusCode::BAD_REQUEST, "invalid_code"),
             ApiError::InvalidRedirect => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_redirect"),
             ApiError::StartAgain => (StatusCode::GONE, "start_again"),
@@ -1533,7 +1537,12 @@ fn after_sign_out(state: &AppState, session: SessionId) {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
+        let wait = match &self {
+            ApiError::Paced(seconds) => Some((*seconds).max(1)),
+            _ => None,
+        };
         let body = match self {
+            ApiError::Paced(seconds) => json!({ "error": code, "retry_after": seconds.max(1) }),
             ApiError::InvalidStructure(Some(field)) => {
                 json!({ "error": code, "column": field })
             }
@@ -1812,7 +1821,13 @@ impl IntoResponse for ApiError {
             }),
             _ => json!({ "error": code }),
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(seconds) = wait {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
     }
 }
 

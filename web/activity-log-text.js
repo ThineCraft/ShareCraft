@@ -197,6 +197,7 @@ export function syncCounts(detail) {
 const SETTING_NAMES = {
   anyone_links: 'whether links for anyone are allowed',
   anyone_link_max_days: 'the longest a link for anyone may last',
+  desktop_sync: 'whether desktop sync (DriveCraft) is allowed',
   blocked_file_types: 'the blocked file types',
   scanner_url: 'the malware scanner',
   default_language: 'the default language',

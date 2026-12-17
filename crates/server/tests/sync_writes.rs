@@ -177,7 +177,10 @@ impl World {
         let response = reqwest::Client::new()
             .put(self.server.url(&format!("/api/uploads/{id}")))
             .bearer_auth(key)
-            .header(CONTENT_RANGE, format!("bytes 0-{}/{}", content.len() - 1, content.len()))
+            .header(
+                CONTENT_RANGE,
+                format!("bytes 0-{}/{}", content.len() - 1, content.len()),
+            )
             .body(content.to_vec())
             .send()
             .await
@@ -317,7 +320,11 @@ async fn upload_with_device_key_and_modified_time() {
     // The events carry the PC's name.
     let doc = DocId(id.parse().unwrap());
     let events = common::wait_events(&w.server.records_db(), doc, |events| {
-        events.iter().filter(|e| e.kind == "upload.completed").count() >= 3
+        events
+            .iter()
+            .filter(|e| e.kind == "upload.completed")
+            .count()
+            >= 3
     })
     .await;
     for event in events.iter().filter(|e| e.kind == "upload.completed") {
@@ -357,7 +364,13 @@ async fn device_key_and_cookie_do_not_mix_on_uploads() {
         .await
         .unwrap();
     assert_eq!(bad_key.status(), StatusCode::UNAUTHORIZED);
-    let ok = w.start(&key, json!({ "parent": w.library, "name": "a.pdf" }), &content).await;
+    let ok = w
+        .start(
+            &key,
+            json!({ "parent": w.library, "name": "a.pdf" }),
+            &content,
+        )
+        .await;
     assert_eq!(ok.status(), StatusCode::CREATED);
 
     // The browser's own uploads are as they were.
@@ -372,14 +385,22 @@ async fn device_key_and_cookie_do_not_mix_on_uploads() {
     assert_eq!(browser.status(), StatusCode::CREATED);
 
     // Desktop sync off refuses a key's uploads, not the browser's.
-    sqlx::query(
-        "insert into settings (key, value) values ('desktop_sync', 'false'::jsonb) \
-         on conflict (key) do update set value = excluded.value",
-    )
-    .execute(w.server.records_db().test_pool())
-    .await
-    .unwrap();
-    let off = w.start(&key, json!({ "parent": w.library, "name": "b.pdf" }), &content).await;
+    let switched = w
+        .server
+        .http(Some(&w.root))
+        .put(w.server.url("/api/settings/sharing"))
+        .json(&json!({ "desktop_sync": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switched.status(), StatusCode::OK);
+    let off = w
+        .start(
+            &key,
+            json!({ "parent": w.library, "name": "b.pdf" }),
+            &content,
+        )
+        .await;
     assert_eq!(off.status(), StatusCode::FORBIDDEN);
     assert_eq!(off.json::<Value>().await.unwrap()["error"], "sync_off");
     let browser = w
@@ -435,7 +456,9 @@ async fn stale_base_is_name_or_version_conflict() {
         .to_owned();
     w.send(&key, &slow_id, &slow).await;
     let overtaking = bytes(9_000, 5);
-    let (status, body) = w.upload_version(&key, &id, &second, &overtaking, None).await;
+    let (status, body) = w
+        .upload_version(&key, &id, &second, &overtaking, None)
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let third = body["revision"].as_str().unwrap().to_owned();
     let (status, body) = w.finish(&key, &slow_id).await;
@@ -492,7 +515,11 @@ async fn two_new_files_same_name_one_wins() {
     let mut sessions = Vec::new();
     for (key, content) in [(&key_one, &a), (&key_two, &b)] {
         let started = w
-            .start(key, json!({ "parent": w.library, "name": "Same.pdf" }), content)
+            .start(
+                key,
+                json!({ "parent": w.library, "name": "Same.pdf" }),
+                content,
+            )
             .await;
         assert_eq!(started.status(), StatusCode::CREATED);
         let id = started.json::<Value>().await.unwrap()["id"]
@@ -513,12 +540,21 @@ async fn two_new_files_same_name_one_wins() {
         [StatusCode::CREATED, StatusCode::CONFLICT],
         "{first:?} {second:?}"
     );
-    let lost = if first.0 == StatusCode::CONFLICT { &first.1 } else { &second.1 };
+    let lost = if first.0 == StatusCode::CONFLICT {
+        &first.1
+    } else {
+        &second.1
+    };
     assert_eq!(lost["error"], "name_taken", "{lost}");
 
     // One file of that name.
     let (_, page) = w
-        .lib(&key_one, Method::GET, &format!("items/{}/children", w.library), None)
+        .lib(
+            &key_one,
+            Method::GET,
+            &format!("items/{}/children", w.library),
+            None,
+        )
         .await;
     let named = page["items"]
         .as_array()
@@ -611,8 +647,16 @@ async fn folder_create_returns_existing() {
     assert_eq!(body["error"], "wrong_place");
 
     // The event carries the PC.
-    let created = w.server.records_db().events_of_kind("node.created").await.unwrap();
-    assert!(created.iter().any(|e| e.detail["device"] == DEVICE), "{created:?}");
+    let created = w
+        .server
+        .records_db()
+        .events_of_kind("node.created")
+        .await
+        .unwrap();
+    assert!(
+        created.iter().any(|e| e.detail["device"] == DEVICE),
+        "{created:?}"
+    );
 }
 
 #[tokio::test]
@@ -677,7 +721,10 @@ async fn move_rename_delete_check_version() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{both}");
-    assert_eq!((both["parent"].as_str(), both["name"].as_str()), (Some(w.library.as_str()), Some("three.pdf")));
+    assert_eq!(
+        (both["parent"].as_str(), both["name"].as_str()),
+        (Some(w.library.as_str()), Some("three.pdf"))
+    );
 
     // The same checks and errors as the browser's: a taken name, an unknown parent, a file as
     // the parent, nothing asked, an extension changed.
@@ -714,7 +761,12 @@ async fn move_rename_delete_check_version() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (status, body) = w
-        .lib(&key, Method::PATCH, &path, Some(json!({ "version": version })))
+        .lib(
+            &key,
+            Method::PATCH,
+            &path,
+            Some(json!({ "version": version })),
+        )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     let (status, body) = w
@@ -806,7 +858,12 @@ async fn delete_goes_to_bin() {
     let bookmark = listing["bookmark"].as_str().unwrap().to_owned();
 
     let (status, _) = w
-        .lib(&key, Method::DELETE, &format!("items/{id}?version={version}"), None)
+        .lib(
+            &key,
+            Method::DELETE,
+            &format!("items/{id}?version={version}"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(w.item(&key, &id).await.0, StatusCode::NOT_FOUND);
@@ -818,7 +875,12 @@ async fn delete_goes_to_bin() {
     assert_eq!(status, StatusCode::OK, "{bin}");
     assert!(bin.to_string().contains("inside.pdf"), "{bin}");
     let (_, changes) = w
-        .lib(&key, Method::GET, &format!("changes?after={bookmark}"), None)
+        .lib(
+            &key,
+            Method::GET,
+            &format!("changes?after={bookmark}"),
+            None,
+        )
         .await;
     assert!(
         changes["items"]
@@ -835,7 +897,12 @@ async fn delete_goes_to_bin() {
         .unwrap()
         .to_owned();
     let (status, _) = w
-        .lib(&key, Method::DELETE, &format!("items/{dir}?version={dir_version}"), None)
+        .lib(
+            &key,
+            Method::DELETE,
+            &format!("items/{dir}?version={dir_version}"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(w.item(&key, &dir).await.0, StatusCode::NOT_FOUND);
@@ -867,7 +934,10 @@ async fn read_only_library_refuses_writes() {
     w.server
         .records_db()
         .connect_source(&NewSource {
-            library: library.parse::<Uuid>().map(collab_core::ids::NodeId).unwrap(),
+            library: library
+                .parse::<Uuid>()
+                .map(collab_core::ids::NodeId)
+                .unwrap(),
             kind: SourceKind::Github,
             owner: "octo".to_owned(),
             repo: "handbook".to_owned(),
@@ -895,7 +965,11 @@ async fn read_only_library_refuses_writes() {
 
     let content = bytes(100, 1);
     let started = w
-        .start(&key, json!({ "parent": library, "name": "a.pdf" }), &content)
+        .start(
+            &key,
+            json!({ "parent": library, "name": "a.pdf" }),
+            &content,
+        )
         .await;
     assert_eq!(started.status(), StatusCode::CONFLICT);
     assert_eq!(
@@ -920,7 +994,11 @@ async fn blocked_type_and_quota_as_in_browser() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let by_key = w
-        .start(&key, json!({ "parent": w.library, "name": "setup.exe" }), &content)
+        .start(
+            &key,
+            json!({ "parent": w.library, "name": "setup.exe" }),
+            &content,
+        )
         .await;
     let key_status = by_key.status();
     let key_body: Value = by_key.json().await.unwrap();
@@ -950,10 +1028,17 @@ async fn blocked_type_and_quota_as_in_browser() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let over = w
-        .start(&key, json!({ "parent": w.library, "name": "big.pdf" }), &content)
+        .start(
+            &key,
+            json!({ "parent": w.library, "name": "big.pdf" }),
+            &content,
+        )
         .await;
     assert_eq!(over.status(), StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(over.json::<Value>().await.unwrap()["error"], "quota_exceeded");
+    assert_eq!(
+        over.json::<Value>().await.unwrap()["error"],
+        "quota_exceeded"
+    );
 }
 
 #[tokio::test]
@@ -976,7 +1061,9 @@ async fn permissions_owner_sees_all_others_only_theirs() {
     let ids = json!({ "ids": [folder, w.library] });
 
     // The owner sees every assignment on the scope, Ann's among them.
-    let (status, body) = w.lib(&root_key, Method::POST, "permissions", Some(ids.clone())).await;
+    let (status, body) = w
+        .lib(&root_key, Method::POST, "permissions", Some(ids.clone()))
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let results = body["results"].as_array().unwrap();
     assert_eq!(results.len(), 2);
@@ -993,7 +1080,9 @@ async fn permissions_owner_sees_all_others_only_theirs() {
     }
 
     // Ann sees only her own.
-    let (status, body) = w.lib(&ann_key, Method::POST, "permissions", Some(ids)).await;
+    let (status, body) = w
+        .lib(&ann_key, Method::POST, "permissions", Some(ids))
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     for result in body["results"].as_array().unwrap() {
         let list = result["permissions"].as_array().unwrap();
@@ -1005,13 +1094,20 @@ async fn permissions_owner_sees_all_others_only_theirs() {
 
     // An item Ann cannot open answers exactly as one that is not there.
     let (status, hidden_site) = w
-        .call(Method::POST, "/api/sites", Some(json!({ "name": "Secret" })))
+        .call(
+            Method::POST,
+            "/api/sites",
+            Some(json!({ "name": "Secret" })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED);
     let (_, page) = w
         .call(
             Method::GET,
-            &format!("/api/nodes/{}/children", hidden_site["id"].as_str().unwrap()),
+            &format!(
+                "/api/nodes/{}/children",
+                hidden_site["id"].as_str().unwrap()
+            ),
             None,
         )
         .await;
@@ -1038,12 +1134,22 @@ async fn permissions_owner_sees_all_others_only_theirs() {
     // At most twenty at a time.
     let many: Vec<String> = (0..21).map(|_| Uuid::new_v4().to_string()).collect();
     let (status, _) = w
-        .lib(&ann_key, Method::POST, "permissions", Some(json!({ "ids": many })))
+        .lib(
+            &ann_key,
+            Method::POST,
+            "permissions",
+            Some(json!({ "ids": many })),
+        )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let twenty: Vec<String> = many.into_iter().take(20).collect();
     let (status, body) = w
-        .lib(&ann_key, Method::POST, "permissions", Some(json!({ "ids": twenty })))
+        .lib(
+            &ann_key,
+            Method::POST,
+            "permissions",
+            Some(json!({ "ids": twenty })),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }

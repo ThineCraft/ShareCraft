@@ -272,7 +272,11 @@ async fn key_works_only_on_sync_paths() {
 
     let (status, me) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
     assert_eq!(status, StatusCode::OK, "{me}");
-    for path in ["/api/sites", "/api/me", "/api/docs/00000000-0000-0000-0000-000000000000"] {
+    for path in [
+        "/api/sites",
+        "/api/me",
+        "/api/docs/00000000-0000-0000-0000-000000000000",
+    ] {
         let (status, body) = sync(&server, Method::GET, path, Some(&key), None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {body}");
         assert_eq!(body["error"], "not_signed_in", "{path}");
@@ -433,7 +437,7 @@ async fn sync_off_refuses_all_but_server() {
     let ann = server.user("ann").await;
     let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
     let (code, verifier) = code_for(&server, &ann, "Another PC").await;
-    let pool = server.records_db().test_pool().clone();
+    let root = server.admin("root").await;
 
     // Unset means on.
     let (status, body) = sync(&server, Method::GET, "/api/sync/v1/server", None, None).await;
@@ -443,20 +447,23 @@ async fn sync_off_refuses_all_but_server() {
     assert_eq!(body["sync"], true);
     assert_eq!(body["connect"], "/connect-device");
 
-    let set = |value: &'static str| {
-        let pool = pool.clone();
+    let set = |on: bool| {
+        let server = &server;
+        let root = &root;
         async move {
-            sqlx::query(
-                "insert into settings (key, value) values ('desktop_sync', $1::jsonb) \
-                 on conflict (key) do update set value = excluded.value",
+            let (status, body) = browser(
+                server,
+                root,
+                Method::PUT,
+                "/api/settings/sharing",
+                Some(json!({ "desktop_sync": on })),
             )
-            .bind(value)
-            .execute(&pool)
-            .await
-            .unwrap();
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["desktop_sync"], on);
         }
     };
-    set("false").await;
+    set(false).await;
     let (status, body) = sync(&server, Method::GET, "/api/sync/v1/server", None, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["sync"], false);
@@ -476,7 +483,7 @@ async fn sync_off_refuses_all_but_server() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "sync_off");
 
-    set("true").await;
+    set(true).await;
     let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // The code was not spent while sync was off.
@@ -489,6 +496,165 @@ async fn sync_off_refuses_all_but_server() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn setting_off_then_on() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let put = |body: Value| {
+        browser(
+            &server,
+            &root,
+            Method::PUT,
+            "/api/settings/sharing",
+            Some(body),
+        )
+    };
+
+    // Unset reads as on.
+    let (status, body) = browser(&server, &root, Method::GET, "/api/settings/sharing", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["desktop_sync"], true);
+
+    // Only a JSON boolean is stored.
+    for bad in [json!("false"), json!(0), json!(1), json!([]), json!({})] {
+        let (status, body) = put(json!({ "desktop_sync": bad })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad} {body}");
+        assert_eq!(body["error"], "invalid_request");
+    }
+    let (status, _) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Someone who is not an administrator cannot change it.
+    let (status, _) = browser(
+        &server,
+        &ann,
+        Method::PUT,
+        "/api/settings/sharing",
+        Some(json!({ "desktop_sync": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = put(json!({ "desktop_sync": false })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["desktop_sync"], false);
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "sync_off");
+    // Stored as a boolean, whatever the caller sent.
+    let stored = server.records_db().setting("desktop_sync").await.unwrap();
+    assert_eq!(stored, Some(json!(false)));
+
+    // On again: the same key works, nobody was signed out.
+    let (status, body) = put(json!({ "desktop_sync": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["desktop_sync"], true);
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn burst_over_100_gets_429_with_retry_after() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (other, _) = key_for(&server, &ann, "Ann's desktop").await;
+
+    // 150 at once: the first 100 are the key's burst; a few more come through as it refills.
+    let url = server.url("/api/sync/v1/me");
+    let mut sent = tokio::task::JoinSet::new();
+    for _ in 0..150 {
+        let (url, key) = (url.clone(), key.clone());
+        sent.spawn(async move {
+            reqwest::Client::new()
+                .get(url)
+                .bearer_auth(key)
+                .timeout(common::TIMEOUT)
+                .send()
+                .await
+                .unwrap()
+        });
+    }
+    let (mut served, mut refused) = (0, 0);
+    while let Some(response) = sent.join_next().await {
+        let response = response.unwrap();
+        match response.status() {
+            StatusCode::OK => served += 1,
+            StatusCode::TOO_MANY_REQUESTS => {
+                refused += 1;
+                let wait: u64 = response
+                    .headers()
+                    .get("retry-after")
+                    .expect("Retry-After")
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(wait >= 1);
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(body["error"], "too_many_requests", "{body}");
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert!(served >= 100, "served {served}");
+    assert!(refused >= 20, "refused {refused}");
+
+    // The pacing is the key's own: another PC of the same person is not held back.
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&other), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A PC that waits as told is served again.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn using_a_key_is_written_once_a_minute() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let db = server.records_db();
+    let (key, id) = key_for(&server, &ann, "Ann's laptop").await;
+    let now = OffsetDateTime::now_utc();
+
+    db.device_key(&key, now).await.unwrap().unwrap();
+    let written = |db: &records::Db| {
+        let pool = db.test_pool().clone();
+        async move {
+            sqlx::query_as::<_, (OffsetDateTime, OffsetDateTime)>(
+                "select last_used_at, expires_at from device_keys where id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let first = written(&db).await;
+
+    // Ten seconds on, the key is checked and works, and nothing is written.
+    let found = db
+        .device_key(&key, now + Duration::seconds(10))
+        .await
+        .unwrap();
+    assert!(found.is_some());
+    assert_eq!(written(&db).await, first);
+
+    // Over a minute on, the use is written, and the expiry moves with it.
+    db.device_key(&key, now + Duration::seconds(90))
+        .await
+        .unwrap()
+        .unwrap();
+    let second = written(&db).await;
+    assert!(
+        second.0 > first.0 && second.1 > first.1,
+        "{first:?} {second:?}"
+    );
 }
 
 #[tokio::test]

@@ -11,12 +11,12 @@ use axum::response::{IntoResponse, Response};
 use collab_core::ids::{NodeId, UserId};
 use records::{
     ANYONE_LINK_MAX_DAYS, ANYONE_LINKS, AccessError, DEFAULT_LANGUAGE, DEFAULT_TIME_ZONE,
-    EndpointRefusal, GraphLibrary, GraphTenant, IpRange, NewEvent, NewGraphLibrary, NewGraphTenant,
-    PathRefusal, RegionalDefaults, S3_BYTES_DOWN, S3_ENDPOINTS, S3_LIST_REQUESTS, S3_READ_REQUESTS,
-    S3Endpoint, SCANNER_MAX_BYTES, SCANNER_TIMEOUT_SECONDS, SCANNER_TOO_LARGE, SCANNER_UNAVAILABLE,
-    SCANNER_URL, SHARE_CACHE_MAX_BYTES, SHARE_LIST_SECONDS, SHARE_ROOTS, SOURCE_MAX_FILES,
-    ScannerSettings, SharePath, SharingSettings, usable_here, valid_root, valid_scanner_setting,
-    validate_language, validate_time_zone,
+    DESKTOP_SYNC, EndpointRefusal, GraphLibrary, GraphTenant, IpRange, NewEvent, NewGraphLibrary,
+    NewGraphTenant, PathRefusal, RegionalDefaults, S3_BYTES_DOWN, S3_ENDPOINTS, S3_LIST_REQUESTS,
+    S3_READ_REQUESTS, S3Endpoint, SCANNER_MAX_BYTES, SCANNER_TIMEOUT_SECONDS, SCANNER_TOO_LARGE,
+    SCANNER_UNAVAILABLE, SCANNER_URL, SHARE_CACHE_MAX_BYTES, SHARE_LIST_SECONDS, SHARE_ROOTS,
+    SOURCE_MAX_FILES, ScannerSettings, SharePath, SharingSettings, usable_here, valid_root,
+    valid_scanner_setting, validate_language, validate_time_zone,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -849,13 +849,16 @@ pub(crate) const SHARE_TURN_WAIT: Duration = Duration::from_secs(10);
 pub(crate) struct SharingOut {
     anyone_links: bool,
     anyone_link_max_days: i64,
+    /// Whether DriveCraft may sync libraries to computers; on until switched off.
+    desktop_sync: bool,
 }
 
-impl From<SharingSettings> for SharingOut {
-    fn from(settings: SharingSettings) -> Self {
+impl SharingOut {
+    fn new(settings: SharingSettings, desktop_sync: bool) -> Self {
         SharingOut {
             anyone_links: settings.anyone_links,
             anyone_link_max_days: settings.anyone_link_max_days,
+            desktop_sync,
         }
     }
 }
@@ -875,11 +878,18 @@ pub(crate) async fn show(
     if !manages {
         return Err(ApiError::Forbidden);
     }
-    let settings = db
+    sharing_out(&state).await.map(Json)
+}
+
+/// The sharing settings and the desktop sync switch, as answered.
+async fn sharing_out(state: &AppState) -> Result<SharingOut, ApiError> {
+    let settings = state
+        .db()
         .sharing_settings()
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
-    Ok(Json(settings.into()))
+    let desktop_sync = crate::sync::sync_enabled(state.db()).await?;
+    Ok(SharingOut::new(settings, desktop_sync))
 }
 
 /// The body of `PUT /api/settings/sharing`: the settings to change, at least one.
@@ -889,12 +899,15 @@ pub(crate) struct SharingChange {
     anyone_links: Option<Value>,
     /// An integer from 1 to 365.
     anyone_link_max_days: Option<Value>,
+    /// A boolean: whether DriveCraft may sync libraries to computers.
+    desktop_sync: Option<Value>,
 }
 
-/// `PUT /api/settings/sharing {anyone_links?, anyone_link_max_days?}`: changes the settings
-/// given, for administrators (`403` otherwise); `422 invalid_request` for a value of the wrong
-/// type or out of range, or none given. Answers the settings as they then are. Switching
-/// anyone links off stops every anyone link at once.
+/// `PUT /api/settings/sharing {anyone_links?, anyone_link_max_days?, desktop_sync?}`: changes
+/// the settings given, for administrators (`403` otherwise); `422 invalid_request` for a value
+/// of the wrong type or out of range (`desktop_sync` only as a JSON boolean), or none given.
+/// Answers the settings as they then are. Switching anyone links off stops every anyone link at
+/// once; switching `desktop_sync` off stops every computer's sync at once and signs none out.
 pub(crate) async fn change(
     State(state): State<AppState>,
     signed: Signed,
@@ -907,6 +920,7 @@ pub(crate) async fn change(
     let changes: Vec<(&str, Value)> = [
         (ANYONE_LINKS, change.anyone_links),
         (ANYONE_LINK_MAX_DAYS, change.anyone_link_max_days),
+        (DESKTOP_SYNC, change.desktop_sync),
     ]
     .into_iter()
     .filter_map(|(key, value)| value.map(|value| (key, value)))
@@ -914,7 +928,7 @@ pub(crate) async fn change(
     // Checked here as well as by the records layer, so that a bad second value never leaves
     // the first one changed.
     let acceptable = |key: &str, value: &Value| match key {
-        ANYONE_LINKS => value.is_boolean(),
+        ANYONE_LINKS | DESKTOP_SYNC => value.is_boolean(),
         _ => value
             .as_i64()
             .is_some_and(|days| (1..=MAX_DAYS_LIMIT).contains(&days)),
@@ -927,11 +941,7 @@ pub(crate) async fn change(
     for (key, value) in changes {
         db.set_setting(actor, key, value).await?;
     }
-    let settings = db
-        .sharing_settings()
-        .await
-        .map_err(|e| ApiError::unavailable(&e))?;
-    Ok(Json(settings.into()))
+    sharing_out(&state).await.map(Json)
 }
 
 /// `GET /api/settings/regional`.

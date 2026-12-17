@@ -128,7 +128,7 @@ pub use scans::{
     ScannerUrl, clean_detail, retry_after, valid_scanner_setting,
 };
 pub use scopes::{ChildSort, Crumb, Cursor, Listed, NodeAccess, SortBy};
-pub use settings::{ANYONE_LINK_MAX_DAYS, ANYONE_LINKS, SharingSettings};
+pub use settings::{ANYONE_LINK_MAX_DAYS, ANYONE_LINKS, DESKTOP_SYNC, SharingSettings};
 pub use share_paths::{
     PathRefusal, SHARE_CACHE_MAX_BYTES, SHARE_LIST_SECONDS, SHARE_ROOTS, ShareLogin, SharePath,
     ShareSettings, approved_root, hidden_by_default, reserved_name, usable_here, usable_on,
@@ -158,8 +158,8 @@ pub use sources::{
 pub use storage_admin::{ConnectedLibrary, WaitingChange};
 pub use sync::{
     CHANGE_KEEP_DAYS, ChangeKind, ChangeRow, DEVICE_CODE_PREFIX, DEVICE_CODE_SECONDS,
-    DEVICE_KEY_DAYS, DEVICE_KEY_PREFIX, DeviceKey, ExternalFacts, SyncLibraryFacts,
-    SyncNodeFacts, is_loopback_redirect, pkce_challenge,
+    DEVICE_KEY_DAYS, DEVICE_KEY_PREFIX, DeviceKey, ExternalFacts, SyncLibraryFacts, SyncNodeFacts,
+    is_loopback_redirect, pkce_challenge,
 };
 pub use templates::{
     MAX_PACKAGE_BYTES, MAX_TEMPLATE_DEPTH, MAX_TEMPLATE_FOLDERS, MAX_TEMPLATE_LIBRARIES,

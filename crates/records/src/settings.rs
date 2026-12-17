@@ -27,6 +27,10 @@ pub const ANYONE_LINKS: &str = "anyone_links";
 /// The longest an anyone link may last, in days (an integer from 1 to 365; 30 by default).
 pub const ANYONE_LINK_MAX_DAYS: &str = "anyone_link_max_days";
 
+/// Whether desktop sync (DriveCraft) is allowed: a boolean, on when it was never set. It is
+/// stored only as a JSON boolean.
+pub const DESKTOP_SYNC: &str = "desktop_sync";
+
 const MAX_DAYS_LIMIT: i64 = 365;
 
 /// The sharing settings, as read together.
@@ -46,7 +50,7 @@ fn validate(key: &str, value: &Value) -> Result<(), AccessError> {
     let fits = match key {
         DEFAULT_LANGUAGE => validate_language(text()).is_ok(),
         DEFAULT_TIME_ZONE => validate_time_zone(text()).is_ok(),
-        ANYONE_LINKS => value.is_boolean(),
+        ANYONE_LINKS | DESKTOP_SYNC => value.is_boolean(),
         BLOCKED_FILE_TYPES => valid_blocked_types(value),
         key if SCANNER_SETTINGS.contains(&key) => valid_scanner_setting(key, value),
         SOURCE_MAX_FILES | SOURCE_MAX_BYTES => value.as_i64().is_some_and(|n| n >= 1),

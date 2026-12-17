@@ -292,6 +292,7 @@ async function showHistory() {
 function show(settings) {
   $('anyone-links').checked = settings.anyone_links;
   $('max-days').value = String(settings.anyone_link_max_days);
+  $('desktop-sync').checked = settings.desktop_sync !== false;
 }
 
 function note(text, isError) {
@@ -313,6 +314,7 @@ $('settings').addEventListener('submit', async (event) => {
   const result = await api('PUT', '/settings/sharing', {
     anyone_links: $('anyone-links').checked,
     anyone_link_max_days: days,
+    desktop_sync: $('desktop-sync').checked,
   });
   if (result.ok) show(result.data);
   note(result.ok ? 'Saved.' : messageFor(result.error), !result.ok);

@@ -7,6 +7,7 @@
 export const ADMIN_SETTINGS = Object.freeze([
   { key: 'anyone-links', label: 'Links for anyone', section: 'Sharing settings', href: '/sharing.html#anyone-links', keywords: 'public anonymous share link guests external' },
   { key: 'max-days', label: 'Longest a link for anyone may last', section: 'Sharing settings', href: '/sharing.html#max-days', keywords: 'expiry expire days link lifetime' },
+  { key: 'desktop-sync', label: 'Desktop sync (DriveCraft)', section: 'Sharing settings', href: '/sharing.html#desktop-sync', keywords: 'drivecraft sync computers pc switch off on devices keys' },
   { key: 'regional', label: 'Default language and time zone', section: 'Sharing settings', href: '/sharing.html#regional', keywords: 'locale region timezone clock date format' },
   { key: 'blocked', label: 'Blocked file types', section: 'File safety', href: '/sharing.html#files', keywords: 'exe extensions forbidden uploads dangerous' },
   { key: 'scanner', label: 'Malware scanner', section: 'File safety', href: '/sharing.html#scanner', keywords: 'virus antivirus icap scan av threats' },

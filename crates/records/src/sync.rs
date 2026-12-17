@@ -607,8 +607,10 @@ impl Db {
 
     /// The key `key` as a caller, if it is a device key that is not removed and not expired at
     /// `now`, of an enabled account. Using it counts as use: it notes `now` as the last use and
-    /// moves the expiry to [`DEVICE_KEY_DAYS`] days after `now`. A key of a disabled account is
-    /// refused for as long as the account is disabled, and works again when it is enabled.
+    /// moves the expiry to [`DEVICE_KEY_DAYS`] days after `now`, but writes that at most once a
+    /// minute per key (the key is checked on every call), so a PC calling many times a second
+    /// does not write many times a second. A key of a disabled account is refused for as long
+    /// as the account is disabled, and works again when it is enabled.
     pub async fn device_key(
         &self,
         key: &str,
@@ -618,13 +620,23 @@ impl Db {
             return Ok(None);
         }
         let row = sqlx::query(
-            "update device_keys k \
-             set last_used_at = $2::timestamptz, \
-                 expires_at = $2::timestamptz + make_interval(days => $3) \
-             from users u \
-             where k.key_hash = $1 and k.removed_at is null and k.expires_at > $2::timestamptz \
-               and u.id = k.user_id and u.disabled_at is null \
-             returning k.id, k.user_id, k.device, k.created_at, k.last_used_at",
+            "with found as ( \
+                 select k.id, k.user_id, k.device, k.created_at, k.last_used_at \
+                 from device_keys k join users u on u.id = k.user_id \
+                 where k.key_hash = $1 and k.removed_at is null \
+                   and k.expires_at > $2::timestamptz and u.disabled_at is null), \
+             touched as ( \
+                 update device_keys \
+                 set last_used_at = $2::timestamptz, \
+                     expires_at = $2::timestamptz + make_interval(days => $3) \
+                 where id in (select id from found \
+                              where last_used_at is null \
+                                 or last_used_at < $2::timestamptz - interval '1 minute') \
+                 returning id) \
+             select f.id, f.user_id, f.device, f.created_at, \
+                    case when t.id is null then f.last_used_at else $2::timestamptz end \
+                        as last_used_at \
+             from found f left join touched t on t.id = f.id",
         )
         .bind(secret_hash(key))
         .bind(now)

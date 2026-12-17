@@ -165,6 +165,8 @@ struct Shared {
     link_throttle: Throttle,
     /// Failed webhook authentication, separately from anyone-link guesses.
     webhook_throttle: Throttle,
+    /// The pacing of the sync interface, per device key.
+    pacing: sync::Pacing,
     /// Webhook bodies being read or handled.
     webhook_turns: Arc<tokio::sync::Semaphore>,
     /// The password checks that may run at once.
@@ -261,6 +263,7 @@ impl AppState {
                 address_throttle: Throttle::new(MAX_ADDRESS_FAILURES),
                 link_throttle: Throttle::new(MAX_LINK_MISSES),
                 webhook_throttle: Throttle::new(MAX_LINK_MISSES),
+                pacing: sync::Pacing::default(),
                 webhook_turns: Arc::new(tokio::sync::Semaphore::new(webhooks::MAX_IN_FLIGHT)),
                 password_checks: PasswordChecks::default(),
                 next_conn: AtomicU64::new(1),
@@ -466,6 +469,10 @@ impl AppState {
 
     fn events(&self) -> &EventSink {
         &self.shared.events
+    }
+
+    pub(crate) fn pacing(&self) -> &sync::Pacing {
+        &self.shared.pacing
     }
 
     fn throttle(&self) -> &Throttle {
