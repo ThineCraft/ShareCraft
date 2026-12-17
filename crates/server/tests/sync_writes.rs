@@ -351,7 +351,13 @@ async fn modified_time_lands_on_this_uploads_revision() {
     // A new file: its first revision has the time as soon as the upload finishes.
     let first = bytes(5_000, 1);
     let (status, body) = w
-        .upload_new(&key, &w.library, "a.pdf", &first, Some("2020-01-02T03:04:05Z"))
+        .upload_new(
+            &key,
+            &w.library,
+            "a.pdf",
+            &first,
+            Some("2020-01-02T03:04:05Z"),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = body["id"].as_str().unwrap().to_owned();

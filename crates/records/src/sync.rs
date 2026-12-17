@@ -131,13 +131,12 @@ impl Db {
         let limit = limit.max(1);
         let mut rows = read_changes(&mut tx, library, after, horizon, 0, i64::from(limit)).await?;
         let mut bookmark = horizon;
-        if rows.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
-            if let Some(last) = rows.last().map(|row| (row.xid, row.seq)) {
-                let rest =
-                    read_changes(&mut tx, library, last.0, last.0 + 1, last.1, i64::MAX).await?;
-                rows.extend(rest);
-                bookmark = last.0 + 1;
-            }
+        if rows.len() >= usize::try_from(limit).unwrap_or(usize::MAX)
+            && let Some(last) = rows.last().map(|row| (row.xid, row.seq))
+        {
+            let rest = read_changes(&mut tx, library, last.0, last.0 + 1, last.1, i64::MAX).await?;
+            rows.extend(rest);
+            bookmark = last.0 + 1;
         }
         tx.commit().await?;
         Ok((rows, bookmark))
@@ -449,7 +448,7 @@ fn base64url(bytes: &[u8]) -> String {
 /// The PKCE challenge (method S256) of `verifier`: `base64url(sha256(verifier))`.
 #[must_use]
 pub fn pkce_challenge(verifier: &str) -> String {
-    base64url(&Sha256::digest(verifier.as_bytes()).to_vec())
+    base64url(&Sha256::digest(verifier.as_bytes()))
 }
 
 /// Whether two byte strings are equal, taking the same time whatever they hold.

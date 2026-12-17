@@ -764,10 +764,10 @@ fn split_by_sync_run(run: Vec<&QueueEntry>) -> Vec<Vec<&QueueEntry>> {
 /// [`split_by_sync_run`] with `id_of` naming the run of an entry. Queue order is kept, as an
 /// entry may depend on an earlier one of another run (a folder made or renamed by one, a file
 /// written into it by the other): each stretch of entries of one run, or of no run, is a commit.
-fn cut_by_run<'a>(
-    run: Vec<&'a QueueEntry>,
+fn cut_by_run(
+    run: Vec<&QueueEntry>,
     id_of: impl Fn(&QueueEntry) -> Option<Uuid>,
-) -> Vec<Vec<&'a QueueEntry>> {
+) -> Vec<Vec<&QueueEntry>> {
     let mut out: Vec<Vec<&QueueEntry>> = Vec::new();
     let mut last = None;
     for entry in run {

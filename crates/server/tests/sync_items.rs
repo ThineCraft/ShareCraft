@@ -371,9 +371,10 @@ async fn native_file_item_carries_sha256() {
     let client = reqwest::Client::new();
     let changes = |query: String| {
         let client = client.clone();
-        let url = w
-            .server
-            .url(&format!("/api/sync/v1/libraries/{}/changes{query}", w.library));
+        let url = w.server.url(&format!(
+            "/api/sync/v1/libraries/{}/changes{query}",
+            w.library
+        ));
         let key = key.clone();
         async move {
             let answer = client.get(url).bearer_auth(key).send().await.unwrap();
