@@ -803,6 +803,63 @@ async fn folder_create_returns_existing() {
 }
 
 #[tokio::test]
+async fn read_only_folder_create_does_not_reveal_names() {
+    let w = world().await;
+    let vic = w.server.user("Vic").await;
+    // Vic may only view the site; the folder `Board-only` is closed to Vic, `Shown` is open.
+    let (status, body) = w
+        .call(
+            Method::PUT,
+            &format!("/api/nodes/{}/access", w.site),
+            Some(json!({ "email": vic.email, "role": "viewer" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let hidden = w.folder(&w.library, "Board-only").await;
+    w.folder(&w.library, "Shown").await;
+    let (status, body) = w
+        .call(
+            Method::DELETE,
+            &format!("/api/nodes/{hidden}/access/user/{}", vic.id.0),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let key = w.key_for(&vic).await;
+
+    // A name a hidden folder has and one nothing has answer alike: forbidden, as Vic may add
+    // nothing here.
+    let mut answers = Vec::new();
+    for name in ["Board-only", "board-only", "Nothing-by-this-name"] {
+        let (status, body) = w
+            .lib(
+                &key,
+                Method::POST,
+                &format!("items/{}/folders", w.library),
+                Some(json!({ "name": name })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {body}");
+        answers.push(body);
+    }
+    assert!(
+        answers.windows(2).all(|pair| pair[0] == pair[1]),
+        "{answers:?}"
+    );
+    // A folder that is open to Vic is still answered as the one there.
+    let (status, body) = w
+        .lib(
+            &key,
+            Method::POST,
+            &format!("items/{}/folders", w.library),
+            Some(json!({ "name": "Shown" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "Shown");
+}
+
+#[tokio::test]
 async fn move_rename_delete_check_version() {
     let w = world().await;
     let key = w.key_for(&w.root).await;

@@ -498,8 +498,11 @@ async fn open_folder(
     Ok(())
 }
 
-/// The folder named `name` in `parent`, as the item `user` sees, if there is one; `409
-/// name_taken` when a file, or something they may not open, has the name.
+/// The folder named `name` in `parent`, as the item `user` sees, if there is one that is open to
+/// them. Anything else with the name (a file, or something they may not open) is not answered
+/// here: the caller goes on to make the folder, which checks the permission first and then says
+/// `name_taken` as the browser does, so the name of a hidden item is not told to someone who may
+/// not add anything.
 async fn existing_folder(
     state: &AppState,
     user: UserId,
@@ -517,7 +520,7 @@ async fn existing_folder(
     };
     match open_item(state, user, library, found.id).await {
         Ok(present) if present.kind == "folder" => Ok(Some(SyncItem::Present(Box::new(present)))),
-        Ok(_) | Err(ApiError::NotFound) => Err(ApiError::NameTaken),
+        Ok(_) | Err(ApiError::NotFound) => Ok(None),
         Err(e) => Err(e),
     }
 }
