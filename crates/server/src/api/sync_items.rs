@@ -1,9 +1,13 @@
 //! The items of the sync interface and the change list that carries them (design 5.3, D252 to
 //! D254): what DriveCraft polls to learn what changed in a library.
 //!
-//! The rule everything here follows: an item the caller may not open now is never named. It is
-//! answered as the bare `{id, removed: true, no_access: true}` (D254), whatever happened to it,
-//! so a move out of sight, a lost permission and a rename of something hidden all look alike.
+//! The rule everything here follows (D254): an item the caller has no access to, at or below, is
+//! never named. Whatever happened to it (a move out of sight, a lost permission, a rename), it is
+//! answered as the bare `{id, removed: true, no_access: true}`. An item that is deleted, purged
+//! or now in another library is the bare `{id, removed: true}`. A folder the caller may not open
+//! but has access below is an ordinary folder item (as ShareCraft's own listings show it), so
+//! the parents of what they can open are always delivered; its contents are named only if open
+//! to them.
 
 use base64::Engine as _;
 use collab_core::ids::{DocId, NodeId, UserId};
@@ -171,8 +175,19 @@ pub(crate) async fn item_for(
     .await
 }
 
-/// [`item_for`] with the node's facts read already, and, if the caller knows it, whether `user`
-/// may open the node (`viewable`).
+/// How far `user` reaches a node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// They may open it.
+    Open,
+    /// A folder they may not open but have access below (as ShareCraft's own listings show it).
+    Limited,
+    /// Neither.
+    Nothing,
+}
+
+/// [`item_for`] with the node's facts read already, and, if the caller knows it, how far `user`
+/// reaches the node (`reach`).
 async fn make(
     state: &AppState,
     user: UserId,
@@ -180,7 +195,7 @@ async fn make(
     node: NodeId,
     facts: Option<&SyncNodeFacts>,
     row: Option<&ChangeRow>,
-    viewable: Option<bool>,
+    reach: Option<Reach>,
 ) -> Result<SyncItem, ApiError> {
     let Some(facts) = facts else {
         return Ok(gone(node, false));
@@ -193,16 +208,28 @@ async fn make(
     if !matches!(facts.kind, NodeKind::Document | NodeKind::Folder) && !is_root {
         return Ok(gone(node, false));
     }
-    let viewable = match viewable {
-        Some(viewable) => viewable,
-        None => state
-            .db()
-            .effective_access(user, node)
-            .await
-            .map_err(|e| ApiError::unavailable(&e))?
-            .is_some_and(|access| access.can_view()),
+    let reach = match reach {
+        Some(reach) => reach,
+        None => {
+            let db = state.db();
+            let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+            if db
+                .effective_access(user, node)
+                .await
+                .map_err(unavailable)?
+                .is_some_and(|access| access.can_view())
+            {
+                Reach::Open
+            } else if facts.kind == NodeKind::Folder
+                && db.path(user, node).await.map_err(unavailable)?.is_some()
+            {
+                Reach::Limited
+            } else {
+                Reach::Nothing
+            }
+        }
     };
-    if !viewable {
+    if reach == Reach::Nothing {
         return Ok(gone(node, true));
     }
     let file = facts.kind == NodeKind::Document;
@@ -210,7 +237,13 @@ async fn make(
     let changed = row.map_or(facts.seq, |row| Some(row.seq));
     Ok(SyncItem::Present(Box::new(Present {
         id: node,
-        parent: facts.parent.unwrap_or(node),
+        // The library itself, as the root of its listing, is its own parent (the doc comment of
+        // `Present::parent`); the site above it is never named.
+        parent: if is_root {
+            node
+        } else {
+            facts.parent.unwrap_or(node)
+        },
         name: facts.name.clone(),
         kind: if file { "file" } else { "folder" },
         size: if file {
@@ -262,11 +295,7 @@ pub(crate) async fn changes(
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     // A live document library the caller can open itself; limited access (only somewhere below)
     // is not opening it. Anything else is not there, for them.
-    if db
-        .sync_library_facts(library)
-        .await
-        .map_err(unavailable)?
-        .is_none()
+    if !db.is_sync_library(library).await.map_err(unavailable)?
         || !db
             .effective_access(user, library)
             .await
@@ -357,10 +386,19 @@ async fn list_page(
                 node.name.clone(),
                 node.id,
             ));
-            // A folder only on the way to something the caller can open (limited access) is not
-            // an item: it is not named, but what is below it is still listed.
-            let viewable = child.role.as_ref().is_some_and(|access| access.can_view());
-            if viewable && matches!(node.kind, NodeKind::Document | NodeKind::Folder) {
+            // What `children` shows is open to the caller, or (a folder with no access of its
+            // own to the caller) on the way to something that is: limited access. Both are
+            // items, so every item's parent has been delivered before it.
+            let reach = if child.role.as_ref().is_some_and(|access| access.can_view()) {
+                Some(Reach::Open)
+            } else if node.kind == NodeKind::Folder {
+                Some(Reach::Limited)
+            } else {
+                None
+            };
+            if let Some(reach) = reach
+                && matches!(node.kind, NodeKind::Document | NodeKind::Folder)
+            {
                 items.push(
                     make(
                         state,
@@ -369,7 +407,7 @@ async fn list_page(
                         node.id,
                         facts.get(&node.id),
                         None,
-                        Some(true),
+                        Some(reach),
                     )
                     .await?,
                 );

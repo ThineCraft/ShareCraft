@@ -1193,6 +1193,70 @@ async fn access_given_is_relist() {
 }
 
 #[tokio::test]
+async fn limited_path_folder_is_listed_and_parents_resolve() {
+    let w = world().await;
+    let vic = w.server.user("Vic").await;
+    w.grant(&w.site, &vic, "viewer").await;
+    // P1 and P2 (inside it) are closed to Vic; only the file deep inside is shared to Vic.
+    let p1 = w.folder(&w.library, "P1").await;
+    let p2 = w.folder(&p1, "P2").await;
+    let shared = w.file(&p2, "shared.xlsx").await;
+    w.file(&p1, "secret1.xlsx").await;
+    w.file(&p2, "secret2.xlsx").await;
+    let other = w.folder(&w.library, "Elsewhere").await;
+    w.file(&other, "elsewhere.xlsx").await;
+    w.unshare(&p1, &vic).await;
+    w.unshare(&other, &vic).await;
+    w.grant(&shared, &vic, "viewer").await;
+    let key = w.key_for(&vic).await;
+
+    let listing = list_all(&w, &key, &w.library).await;
+    let position = |id: &str| {
+        listing
+            .items
+            .iter()
+            .position(|item| item["id"] == id)
+            .unwrap_or_else(|| panic!("{id} not delivered: {:?}", listing.items))
+    };
+    assert!(position(&p1) < position(&p2) && position(&p2) < position(&shared));
+    assert_eq!(item(&listing.items, &p1)["kind"], "folder");
+    assert_eq!(item(&listing.items, &p1)["name"], "P1");
+    assert_eq!(item(&listing.items, &p2)["parent"], p1.as_str());
+    assert_eq!(item(&listing.items, &shared)["parent"], p2.as_str());
+    // Every parent is the library or an item delivered before.
+    let mut seen = std::collections::HashSet::from([w.library.clone()]);
+    for item in &listing.items {
+        assert!(seen.contains(item["parent"].as_str().unwrap()), "{item}");
+        seen.insert(item["id"].as_str().unwrap().to_owned());
+    }
+    // Nothing else in those folders, or beside them, is named.
+    for name in ["secret1", "secret2", "Elsewhere", "elsewhere"] {
+        assert!(!listing.raw.contains(name), "{name} in {}", listing.raw);
+    }
+    assert_eq!(count(&listing.items, &other), 0);
+
+    // On the change path a path folder is a folder item with its name, not a hidden one.
+    let (status, _) = w
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{p1}"),
+            Some(json!({ "name": "P1b" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (items, _, raw) = read_until(&w, &key, &w.library, listing.bookmark, |items| {
+        count(items, &p1) > 0
+    })
+    .await;
+    assert_eq!(item(&items, &p1)["name"], "P1b");
+    assert_eq!(item(&items, &p1)["kind"], "folder");
+    assert_eq!(item(&items, &p1)["no_access"], false);
+    for name in ["secret1", "secret2", "Elsewhere", "elsewhere"] {
+        assert!(!raw.contains(name), "{name} in {raw}");
+    }
+}
+
+#[tokio::test]
 async fn old_bookmark_answers_start_again() {
     let w = world().await;
     let key = w.key_for(&w.root).await;

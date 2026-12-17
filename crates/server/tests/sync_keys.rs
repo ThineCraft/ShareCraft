@@ -595,8 +595,14 @@ async fn codes_refuse_non_loopback_redirects() {
     // A missing name or challenge is a plain bad request.
     let mut nameless = code_request(REDIRECT);
     nameless["device"] = json!("  ");
-    let (status, body) =
-        browser(&server, &ann, Method::POST, "/api/devices/codes", Some(nameless)).await;
+    let (status, body) = browser(
+        &server,
+        &ann,
+        Method::POST,
+        "/api/devices/codes",
+        Some(nameless),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
@@ -665,7 +671,10 @@ async fn connect_page_is_served_at_its_advertised_address() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let content_type = response.headers()["content-type"].to_str().unwrap().to_owned();
+    let content_type = response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     assert!(content_type.starts_with("text/html"), "{content_type}");
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert!(response.text().await.unwrap().contains("connect-device.js"));
@@ -680,7 +689,14 @@ async fn person_lists_and_removes_own_devices() {
     let (_, desktop) = key_for(&server, &ann, "Ann's desktop").await;
     let (_, bobs) = key_for(&server, &bob, "Bob's PC").await;
     // Using the laptop's key gives it a last-used time; the desktop's is still empty.
-    let (status, _) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&laptop_key), None).await;
+    let (status, _) = sync(
+        &server,
+        Method::GET,
+        "/api/sync/v1/me",
+        Some(&laptop_key),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
 
     let (status, body) = browser(&server, &ann, Method::GET, "/api/me/devices", None).await;
@@ -707,7 +723,15 @@ async fn person_lists_and_removes_own_devices() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(server.records_db().device_keys_of(bob.id).await.unwrap().len(), 1);
+    assert_eq!(
+        server
+            .records_db()
+            .device_keys_of(bob.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     let (status, body) = browser(
         &server,
@@ -718,7 +742,14 @@ async fn person_lists_and_removes_own_devices() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let (status, _) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&laptop_key), None).await;
+    let (status, _) = sync(
+        &server,
+        Method::GET,
+        "/api/sync/v1/me",
+        Some(&laptop_key),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, body) = browser(
         &server,
@@ -976,7 +1007,10 @@ async fn libraries_lists_only_what_the_caller_opens() {
     assert_eq!(read_write["kind"], "github");
     assert_eq!(read_write["read_only"], false);
     for each in [read_only, read_write] {
-        assert!(each["size"].is_number() && each["files"].is_number(), "{each}");
+        assert!(
+            each["size"].is_number() && each["files"].is_number(),
+            "{each}"
+        );
     }
 
     // The administrator opens everything, in order of site name.

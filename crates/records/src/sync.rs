@@ -662,6 +662,19 @@ pub struct SyncLibraryFacts {
 }
 
 impl Db {
+    /// Whether `library` is a live document library (not an image, template or asset library):
+    /// the check of [`Db::sync_library_facts`] alone, without counting what it holds.
+    pub async fn is_sync_library(&self, library: NodeId) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            "select exists (select 1 from nodes n left join libraries l on l.id = n.id \
+                            where n.id = $1 and n.kind = 'library' and n.deleted_at is null \
+                              and coalesce(l.kind, 'document') = 'document')",
+        )
+        .bind(library.0)
+        .fetch_one(self.pool())
+        .await?)
+    }
+
     /// The facts of the library `library`, if it is a live document library (not an image,
     /// template or asset library, which are not synced); `None` otherwise.
     pub async fn sync_library_facts(
