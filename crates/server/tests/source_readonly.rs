@@ -763,7 +763,7 @@ fn matching(body: &str, open: usize) -> usize {
     panic!("unbalanced parentheses in the router source")
 }
 
-/// The HTTP methods a route's method router names (`get(ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦).post(ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦)`), in order.
+/// The HTTP methods a route's method router names (`get(Ã¢â‚¬Â¦).post(Ã¢â‚¬Â¦)`), in order.
 fn methods(text: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
     for (word, method) in [
