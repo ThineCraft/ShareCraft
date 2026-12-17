@@ -261,6 +261,10 @@ pub struct SyncNodeFacts {
     pub library: Option<NodeId>,
     /// A file's current revision; `None` for a folder or a file never saved.
     pub revision: Option<String>,
+    /// The checksum (lower-case hex) of that revision's content, from the content store; `None`
+    /// for a folder, a file never saved, and a version saved before the store existed (its
+    /// bytes are inline in Git, with no checksum kept).
+    pub sha256: Option<String>,
     /// The size of that revision, if known.
     pub size: Option<i64>,
     /// When the current revision was made.
@@ -306,6 +310,9 @@ impl Db {
             "select n.id, n.kind, n.parent_id, n.name, n.unique_scope, n.created_at, \
                     (n.deleted_at is not null) as deleted, node_library(n.id) as library, \
                     d.revision, r.size, d.revised_at, \
+                    (select b.sha256 from blob_refs b \
+                      where b.doc_id = n.id and b.revision = d.revision and not b.pending \
+                      limit 1) as stored_sha, \
                     coalesce(r.modified_at, d.revised_at) as modified_at, \
                     (select max(c.seq) from node_changes c where c.node_id = n.id) as seq, \
                     (i.node_id is not null or w.node_id is not null) as external, \
@@ -371,6 +378,7 @@ impl Db {
                     deleted: row.try_get("deleted")?,
                     library: row.try_get::<Option<Uuid>, _>("library")?.map(NodeId),
                     revision: row.try_get("revision")?,
+                    sha256: row.try_get("stored_sha")?,
                     size: row.try_get("size")?,
                     revised_at: row.try_get("revised_at")?,
                     modified_at: row.try_get("modified_at")?,

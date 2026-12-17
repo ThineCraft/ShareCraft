@@ -351,6 +351,69 @@ async fn download_resumes_with_range_and_carries_version_and_sha() {
 }
 
 #[tokio::test]
+async fn native_file_item_carries_sha256() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    let file = w.file(&w.library, "notes.xlsx").await;
+    let bytes = "checksummed bytes";
+    let item = save(&w, &key, &file, bytes).await;
+    let sha = revisions::hex(&Sha256::digest(bytes.as_bytes()));
+
+    // The item read, the download's header, the folder listing and the change list agree.
+    assert_eq!(item["sha256"], sha.as_str(), "{item}");
+    let download = w.get(&key, &format!("{file}/content")).await;
+    assert_eq!(download.headers()["x-sha256"], sha.as_str());
+
+    let (_, text) = w.read(&key, &format!("{}/children", w.library)).await;
+    let page: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(page["items"][0]["sha256"], sha.as_str(), "{text}");
+
+    let client = reqwest::Client::new();
+    let changes = |query: String| {
+        let client = client.clone();
+        let url = w
+            .server
+            .url(&format!("/api/sync/v1/libraries/{}/changes{query}", w.library));
+        let key = key.clone();
+        async move {
+            let answer = client.get(url).bearer_auth(key).send().await.unwrap();
+            assert_eq!(answer.status(), StatusCode::OK);
+            answer.json::<Value>().await.unwrap()
+        }
+    };
+    let listing = changes(String::new()).await;
+    let listed = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == file.as_str())
+        .unwrap_or_else(|| panic!("the file is not in {listing}"));
+    assert_eq!(listed["sha256"], sha.as_str(), "{listing}");
+
+    // A change read: a bookmark from before a second file is saved, then that file's change.
+    let bookmark = listing["bookmark"].as_str().unwrap().to_owned();
+    let other = w.file(&w.library, "other.xlsx").await;
+    let bytes2 = "second bytes, longer";
+    save(&w, &key, &other, bytes2).await;
+    let sha2 = revisions::hex(&Sha256::digest(bytes2.as_bytes()));
+    let mut seen = Value::Null;
+    for _ in 0..50 {
+        let read = changes(format!("?after={bookmark}")).await;
+        let found = read["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|item| item["id"] == other.as_str() && item["size"] == bytes2.len());
+        if let Some(found) = found {
+            seen = found.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen["sha256"], sha2.as_str(), "{seen}");
+}
+
+#[tokio::test]
 async fn items_not_open_are_not_found() {
     let w = world().await;
     let vic = w.server.user("Vic").await;

@@ -56,8 +56,9 @@ pub(crate) struct Present {
     modified: String,
     /// A file's current revision; a folder's newest change number.
     version: String,
-    /// The content checksum (lower-case hex); absent for a connected file the content store
-    /// has not read yet.
+    /// The content checksum (lower-case hex), as a download's `X-Sha256`; absent for a connected
+    /// file the content store has not read yet, a file never saved, a version saved before the
+    /// content store existed, and a folder.
     sha256: Option<String>,
     /// The item does not inherit its permissions.
     own_permissions: bool,
@@ -281,8 +282,13 @@ async fn make(
         } else {
             changed.unwrap_or(0).to_string()
         },
-        // Absent until the content store has it: the first download fills it (D260).
-        sha256: external.and_then(|external| external.sha256.clone()),
+        // A file of a connected library: absent until the content store has it, the first
+        // download fills it (D260). Any other file: its current revision's stored content.
+        sha256: match external {
+            Some(external) => external.sha256.clone(),
+            None if file => facts.sha256.clone(),
+            None => None,
+        },
         own_permissions: facts.unique_scope,
         removed: false,
         no_access: false,
