@@ -278,7 +278,7 @@ async fn two_runs_of_one_person_name_their_own_device() {
 }
 
 #[tokio::test]
-async fn interleaved_runs_are_one_commit_each() {
+async fn interleaved_runs_keep_queue_order_one_commit_per_stretch() {
     let env = Env::new().await;
     let desk = key_named(&env, &env.admin, "Desk PC").await;
     let lap = key_named(&env, &env.admin, "Laptop").await;
@@ -292,17 +292,21 @@ async fn interleaved_runs_are_one_commit_each() {
     assert_eq!(end(&env, &lap, &run_b).await, StatusCode::NO_CONTENT);
     assert_eq!(env.send_at(Duration::ZERO).await, 4);
     let commits = env.fake.commits_on("main");
-    assert_eq!(commits.len(), before + 2, "two commits, not four");
-    assert!(
-        commits[1]
-            .message
-            .starts_with("DriveCraft: 2 changes from Desk PC\n")
-    );
-    assert!(
-        commits[0]
-            .message
-            .starts_with("DriveCraft: 2 changes from Laptop\n")
-    );
+    // Queue order is kept (a later change may depend on an earlier one of the other run), so each
+    // stretch of one run is a commit; the newest is first.
+    assert_eq!(commits.len(), before + 4);
+    for (commit, device) in commits
+        .iter()
+        .zip(["Laptop", "Desk PC", "Laptop", "Desk PC"])
+    {
+        assert!(
+            commit
+                .message
+                .starts_with(&format!("DriveCraft: 1 change from {device}\n")),
+            "{}",
+            commit.message
+        );
+    }
 }
 
 #[tokio::test]

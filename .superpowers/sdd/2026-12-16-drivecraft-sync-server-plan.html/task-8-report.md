@@ -79,3 +79,17 @@ Command: `cargo xtask test -j 3 -p server --test sync_github --test github_write
 lib 586 passed; github_writes 30 passed; sync_github 8 passed; sync_writes 11 passed
 ```
 These tests were written together with the code (no separate RED run this round).
+
+---
+
+# Fix round 3
+
+## Changes
+`github_queue.rs` `cut_by_run` is back to consecutive stretches: queue order is kept and each stretch of entries of one run (or of none) is a commit, so a change that depends on an earlier one of another run (a folder made or renamed, then a file written into it) is never reordered. Interleaved runs give more commits (accepted). Rounds 1-2 are otherwise unchanged.
+
+## Tests
+Unit `interleaved_runs_keep_queue_order` (a1 b1 a2 b2 is four groups in queue order; two consecutive entries of one run stay one group). Integration `interleaved_runs_keep_queue_order_one_commit_per_stretch` (four commits, each `DriveCraft: 1 change from <its own PC>`, newest first Laptop, Desk PC, Laptop, Desk PC).
+Command: `cargo xtask test -j 3 -p server --test sync_github --test github_writes --lib -- --test-threads=3`
+```
+lib 586 passed; github_writes 30 passed; sync_github 8 passed
+```
