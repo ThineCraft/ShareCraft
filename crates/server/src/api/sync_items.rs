@@ -186,37 +186,6 @@ async fn is_live(state: &AppState, doc: NodeId) -> bool {
     }
 }
 
-/// `node` as `user` sees it now, for the change `row` if the item is read for one.
-///
-/// Gone when it is deleted or purged, or is now in another library than the row's. A bare
-/// `no_access` id when `user` may not open it now (no access, or none that includes viewing).
-/// Otherwise its current name, parent, kind, size, version and flags; `relist` for an `Access`
-/// change on a folder.
-// The routes for one item (Task 5) read it this way; the change list reads many with `make`.
-#[allow(dead_code)]
-pub(crate) async fn item_for(
-    state: &AppState,
-    user: UserId,
-    node: NodeId,
-    row: Option<&ChangeRow>,
-) -> Result<SyncItem, ApiError> {
-    let facts = state
-        .db()
-        .sync_node_facts(&[node])
-        .await
-        .map_err(|e| ApiError::unavailable(&e))?;
-    make(
-        state,
-        user,
-        row.map(|row| row.library),
-        node,
-        facts.get(&node),
-        row,
-        None,
-    )
-    .await
-}
-
 /// How far `user` reaches a node.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reach {
@@ -228,8 +197,12 @@ enum Reach {
     Nothing,
 }
 
-/// [`item_for`] with the node's facts read already, and, if the caller knows it, how far `user`
-/// reaches the node (`reach`).
+/// `node` as `user` sees it now, for the change `row` if the item is read for one, from the facts
+/// of the node read already, and, if the caller knows it, how far `user` reaches it (`reach`).
+///
+/// Gone when it is deleted or purged, or is now in another library than the row's. A bare
+/// `no_access` id when `user` may not open it now. Otherwise its current name, parent, kind,
+/// size, version and flags; `relist` for a folder whose access changed.
 async fn make(
     state: &AppState,
     user: UserId,
