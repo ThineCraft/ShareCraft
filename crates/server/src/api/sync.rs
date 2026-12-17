@@ -3,6 +3,7 @@
 //! libraries the person can open. Every route but `server` and `keys` asks for a
 //! [`SyncCaller`], so a session cookie opens none of them.
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::header::RANGE;
 use axum::http::{HeaderMap, StatusCode};
@@ -15,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::content::query_of;
 use super::nodes::rfc3339;
 use super::sync_items;
 use super::{ApiError, JsonBody, parse_id, to_completion};
@@ -143,8 +145,9 @@ async fn item_remove(
     State(state): State<AppState>,
     caller: SyncCaller,
     Path((library, id)): Path<(String, String)>,
-    Query(query): Query<VersionQuery>,
+    query: Result<Query<VersionQuery>, QueryRejection>,
 ) -> Result<StatusCode, ApiError> {
+    let query = query_of(query)?;
     let (library, node) = (NodeId(parse_id(&library)?), NodeId(parse_id(&id)?));
     with_device(
         Some(caller.device),
@@ -184,8 +187,9 @@ async fn item_children(
     State(state): State<AppState>,
     caller: SyncCaller,
     Path((library, id)): Path<(String, String)>,
-    Query(query): Query<PageQuery>,
+    query: Result<Query<PageQuery>, QueryRejection>,
 ) -> Result<Json<sync_items::ItemPage>, ApiError> {
+    let query = query_of(query)?;
     sync_items::children_of(
         &state,
         caller.user,
@@ -203,8 +207,9 @@ async fn item_child(
     State(state): State<AppState>,
     caller: SyncCaller,
     Path((library, id)): Path<(String, String)>,
-    Query(query): Query<NameQuery>,
+    query: Result<Query<NameQuery>, QueryRejection>,
 ) -> Result<Json<sync_items::SyncItem>, ApiError> {
+    let query = query_of(query)?;
     sync_items::child_named(
         &state,
         caller.user,
@@ -246,8 +251,9 @@ async fn changes(
     State(state): State<AppState>,
     caller: SyncCaller,
     Path(id): Path<String>,
-    Query(query): Query<ChangesQuery>,
+    query: Result<Query<ChangesQuery>, QueryRejection>,
 ) -> Result<Json<sync_items::ChangePage>, ApiError> {
+    let query = query_of(query)?;
     let library = NodeId(parse_id(&id)?);
     sync_items::changes(
         &state,
@@ -518,8 +524,9 @@ struct Candidate {
 async fn libraries(
     State(state): State<AppState>,
     caller: SyncCaller,
-    Query(query): Query<LibraryQuery>,
+    query: Result<Query<LibraryQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let query = query_of(query)?;
     let db = state.db();
     let unavailable = |e: records::DbError| ApiError::unavailable(&e);
     let mut found = Vec::new();
