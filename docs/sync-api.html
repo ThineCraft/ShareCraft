@@ -144,7 +144,7 @@ pre code{background:none;padding:0}
 <ul class="band">
 <li><strong>A bookmark is an opaque string.</strong> Keep it exactly as given and pass it back unchanged. Inside it is a point in the server&rsquo;s own transaction order, not a change count, so do not compare or compute with it. One that is not a bookmark answers <code>422 invalid_request</code>.</li>
 <li><strong>A listing misses nothing.</strong> The server fixes the bookmark when the listing starts and answers it on the last page. A change made to any item while the listing ran, including one already sent, arrives on the first bookmark read.</li>
-<li><strong>Read again until <code>items</code> is empty.</strong> A bookmark read answers <code>bookmark</code> only, never <code>next</code>. It may hold fewer items than exist, and a page may hold more than 500 because it always finishes the last transaction it reaches. Keep the new bookmark and read again from it until <code>items</code> comes back empty; then you are up to date. Do this on every check.</li>
+<li><strong>Read again until <code>items</code> is empty.</strong> A bookmark read answers <code>bookmark</code> only, never <code>next</code>. It holds at most 500 items, even when one change of the server touched more than that: the bookmark then points into the middle of it, and the next read goes on from there. Keep the new bookmark and read again from it until <code>items</code> comes back empty; then you are up to date. Do this on every check.</li>
 <li><strong>A bookmark read can lag.</strong> While other database work is still open, an item that was changed a moment ago may not be in the answer yet. Nothing is lost: it arrives on a later read from the bookmark you were given.</li>
 <li><strong>The floor.</strong> Only deleted and purged items age out of the list after 30 days; a lost-access row is kept until a newer row supersedes it. A bookmark older than the library&rsquo;s floor answers <code>410 {"error":"start_again"}</code>. Throw away what you hold for that library and list it afresh. A client that checks at least once every 30 days never sees this.</li>
 <li><strong>The same item may come twice</strong> in a row of pages, or again after a retry. Apply each item as the state it is now; applying one twice does no harm.</li>
@@ -167,7 +167,7 @@ pre code{background:none;padding:0}
 <tr><td><code>version</code> (files)</td><td>A file&rsquo;s version is its revision id: rename and move do not change it, so <code>stale_version</code> on a file detects content changes only. It is the empty string before the first revision.</td></tr>
 <tr><td><code>own_permissions</code></td><td>The item does not inherit its permissions.</td></tr>
 <tr><td><code>removed</code>, <code>no_access</code></td><td><code>false</code> on an item that is here.</td></tr>
-<tr><td><code>relist</code></td><td>Permissions changed on this folder: list it again with <code>&hellip;/children</code> (D254).</td></tr>
+<tr><td><code>relist</code></td><td>Permissions changed on this folder since your last read, even if it was renamed or moved after: list it again with <code>&hellip;/children</code> (D254).</td></tr>
 <tr><td><code>live</code></td><td>The file is being edited in ShareCraft now: someone holds its editing seat or a live session is open (D256).</td></tr>
 <tr><td><code>unavailable</code></td><td><code>null</code>, or the reason a connected file cannot be read now (D259), such as <code>offline</code>; see section 7.</td></tr>
 </tbody></table></div>

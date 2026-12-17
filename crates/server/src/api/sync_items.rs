@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use base64::Engine as _;
 use collab_core::ids::{DocId, NodeId, UserId};
 use records::{
-    ChangeKind, ChangeRow, Cursor, Listed, NodeKind, PrincipalView, SyncNodeFacts, User,
+    ChangeKind, ChangePos, ChangeRow, Cursor, Listed, NodeKind, PrincipalView, SyncNodeFacts, User,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,7 +27,7 @@ use crate::file_room::{SaveReply, check_upload};
 use crate::room::Link;
 
 /// How many rows one page of the change list reads, and how many items one page of a full
-/// listing holds. A page of changes may hold more: it always finishes the last row's transaction.
+/// listing holds.
 pub(crate) const PAGE: u32 = 500;
 /// The most frames a page token may hold: the deepest folder nesting a listing follows.
 const MAX_DEPTH: usize = 256;
@@ -104,10 +104,44 @@ pub(crate) struct ChangePage {
     bookmark: Option<String>,
 }
 
-/// What a bookmark holds: the horizon (see [`records::Db::changes_after`]) to read from.
+/// What a bookmark holds: the horizon (see [`records::Db::changes_after`]) to read from, and,
+/// when a page ended inside a transaction, where in it; `since` is where the run of pages began.
 #[derive(Serialize, Deserialize)]
 struct Bookmark {
     at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<i64>,
+}
+
+impl Bookmark {
+    /// The bookmark that is exactly the horizon `at`.
+    fn at(at: i64) -> Bookmark {
+        Bookmark {
+            at,
+            seq: None,
+            since: None,
+        }
+    }
+
+    fn pos(&self) -> ChangePos {
+        ChangePos {
+            at: self.at,
+            seq: self.seq,
+            since: self.since.unwrap_or(self.at).min(self.at),
+        }
+    }
+}
+
+impl From<ChangePos> for Bookmark {
+    fn from(pos: ChangePos) -> Bookmark {
+        Bookmark {
+            at: pos.at,
+            seq: pos.seq,
+            since: (pos.seq.is_some()).then_some(pos.since),
+        }
+    }
 }
 
 /// Where a full listing stands: the horizon it started at, and the folders it is inside.
@@ -241,7 +275,7 @@ async fn make(
         return Ok(gone(node, true));
     }
     let file = facts.kind == NodeKind::Document;
-    let relist = !file && row.is_some_and(|row| row.what == ChangeKind::Access);
+    let relist = !file && row.is_some_and(|row| row.access || row.what == ChangeKind::Access);
     let changed = row.map_or(facts.seq, |row| Some(row.seq));
     // A file of a connected library: what its source (or its queued write) holds is its size,
     // version and checksum, as a download will carry them (D258 to D260).
@@ -720,8 +754,8 @@ pub(crate) async fn file_name(
 ///
 /// With `after` (a bookmark), the changes since it: `410 start_again` below the library's floor;
 /// otherwise every changed item once, newest state, and always `bookmark` (never `next`): the
-/// client reads again from it until `items` is empty. A page may hold more than [`PAGE`] items,
-/// as it finishes a transaction.
+/// client reads again from it until `items` is empty. A page holds at most [`PAGE`] items, even
+/// when one transaction changed more; the bookmark then points into that transaction.
 pub(crate) async fn changes(
     state: &AppState,
     user: UserId,
@@ -757,8 +791,8 @@ pub(crate) async fn changes(
         }];
         return list_page(state, user, library, at, top).await;
     };
-    let from = decode::<Bookmark>(after)?.at;
-    if from < db.change_floor(library).await.map_err(unavailable)? {
+    let from = decode::<Bookmark>(after)?.pos();
+    if from.at < db.change_floor(library).await.map_err(unavailable)? {
         return Err(ApiError::StartAgain);
     }
     let (rows, bookmark) = db
@@ -785,7 +819,7 @@ pub(crate) async fn changes(
     Ok(ChangePage {
         items,
         next: None,
-        bookmark: Some(encode(&Bookmark { at: bookmark })?),
+        bookmark: Some(encode(&Bookmark::from(bookmark))?),
     })
 }
 
@@ -866,7 +900,7 @@ async fn list_page(
         Ok(ChangePage {
             items,
             next: None,
-            bookmark: Some(encode(&Bookmark { at })?),
+            bookmark: Some(encode(&Bookmark::at(at))?),
         })
     } else {
         Ok(ChangePage {

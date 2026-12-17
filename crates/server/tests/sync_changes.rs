@@ -223,7 +223,15 @@ async fn create_rename_move_delete_revise_are_recorded() {
     // The reader's view: the newest row of each node, lowest number first.
     let db = w.server.records_db();
     let library = node(&w.library);
-    let (changes, bookmark) = db.changes_after(library, 0, 100).await.unwrap();
+    // (Other tests' open transactions can hold the server-wide horizon back a moment.)
+    let (mut changes, mut bookmark) = db.changes_after(library, 0, 100).await.unwrap();
+    for _ in 0..100 {
+        if changes.iter().any(|c| c.node == node(&file)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        (changes, bookmark) = db.changes_after(library, 0, 100).await.unwrap();
+    }
     let kinds: Vec<_> = changes
         .iter()
         .filter(|c| [&a, &b, &file].iter().any(|id| node(id) == c.node))
@@ -243,11 +251,11 @@ async fn create_rename_move_delete_revise_are_recorded() {
             .all(|pair| (pair[0].xid, pair[0].seq) < (pair[1].xid, pair[1].seq))
     );
     // The bookmark is a horizon above every transaction read, and a read from it is empty.
-    assert!(changes.iter().all(|c| c.xid < bookmark));
-    assert!(db.latest_change(library).await.unwrap() >= bookmark);
+    assert!(changes.iter().all(|c| c.xid < bookmark.at));
+    assert!(db.latest_change(library).await.unwrap() >= bookmark.at);
     assert_eq!(db.change_floor(library).await.unwrap(), 0);
     let (none, same) = db.changes_after(library, bookmark, 100).await.unwrap();
-    assert!(none.is_empty() && same >= bookmark);
+    assert!(none.is_empty() && same.at >= bookmark.at);
     // Paging by one row: each of A and B is a transaction of its own.
     let first = changes.iter().position(|c| c.node == node(&a)).unwrap();
     let (paged, next) = db
@@ -256,7 +264,7 @@ async fn create_rename_move_delete_revise_are_recorded() {
         .unwrap();
     assert_eq!(paged.len(), 1);
     assert_eq!(paged[0].node, node(&a));
-    assert_eq!(next, paged[0].xid + 1);
+    assert_eq!((next.at, next.seq), (paged[0].xid, Some(paged[0].seq)));
     let (rest, _) = db.changes_after(library, next, 100).await.unwrap();
     assert_eq!(rest[0].node, node(&b));
 }
@@ -307,7 +315,7 @@ async fn feed_waits_for_open_transactions() {
             .all(|c| c.node != node(&a) && c.node != node(&b)),
         "{rows:?}"
     );
-    assert!(horizon <= open_xid, "{horizon} {open_xid}");
+    assert!(horizon.at <= open_xid, "{horizon:?} {open_xid}");
 
     open.commit().await.unwrap();
     // Other transactions on the same database server (the horizon is server-wide) may hold the
@@ -330,7 +338,7 @@ async fn feed_waits_for_open_transactions() {
             (node(&b), ChangeKind::Renamed)
         ]
     );
-    assert!(bookmark > horizon);
+    assert!(bookmark.at > horizon.at);
 }
 
 /// A row whose change number is lower but whose transaction is newer (and commits last) must
@@ -382,18 +390,18 @@ async fn lower_number_from_newer_transaction_is_not_hidden() {
     older.commit().await.unwrap();
 
     // The reader passes the committed row and stops at the open transaction.
-    let mut bookmark = start;
+    let mut bookmark = records::ChangePos::from(start);
     let mut first = Vec::new();
     for _ in 0..100 {
         let (rows, next) = db.changes_after(library, bookmark, 100).await.unwrap();
         first.extend(rows.iter().map(|c| (c.node, c.what)));
         bookmark = next;
-        if bookmark > older_xid {
+        if bookmark.at > older_xid {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert!(bookmark > older_xid);
+    assert!(bookmark.at > older_xid);
     assert!(
         first.contains(&(node(&a), ChangeKind::Renamed)),
         "{first:?}"
@@ -447,13 +455,13 @@ async fn no_change_lost_across_concurrent_writers() {
 
     // Read from bookmark 0 while they write, in small pages, then once more when they are done.
     let db = w.server.records_db();
-    let mut bookmarks = [0_i64; 2];
+    let mut bookmarks = [records::ChangePos::from(0); 2];
     let mut counts: std::collections::HashMap<NodeId, u32> = std::collections::HashMap::new();
     async fn drain(
         db: &records::Db,
         libraries: &[String; 2],
-        mut bookmarks: [i64; 2],
-    ) -> (Vec<NodeId>, [i64; 2]) {
+        mut bookmarks: [records::ChangePos; 2],
+    ) -> (Vec<NodeId>, [records::ChangePos; 2]) {
         let mut got = Vec::new();
         for (which, library) in libraries.iter().enumerate() {
             loop {
@@ -1190,6 +1198,93 @@ async fn access_given_is_relist() {
     assert_eq!(count(&again.items, &p.secret), 1);
     assert_eq!(count(&again.items, &p.salary), 1);
     assert_eq!(item(&again.items, &p.salary)["parent"], p.secret.as_str());
+}
+
+#[tokio::test]
+async fn access_then_rename_still_relists() {
+    let p = private_world().await;
+    let w = &p.w;
+    let listing = list_all(w, &p.vic_key, &w.library).await;
+    assert_eq!(count(&listing.items, &p.secret), 0);
+
+    // Access is given and the folder renamed before Vic's next read: the newest row is the
+    // rename, but the folder still has to be listed again.
+    w.grant(&p.secret, &p.vic, "viewer").await;
+    let (status, answer) = w
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{}", p.secret),
+            Some(json!({ "name": "Board-renamed" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (items, _, _) = read_until(w, &p.vic_key, &w.library, listing.bookmark, |items| {
+        count(items, &p.secret) > 0
+    })
+    .await;
+    let folder = item(&items, &p.secret);
+    assert_eq!(folder["relist"], true, "{folder}");
+    assert_eq!(folder["kind"], "folder");
+    assert_eq!(folder["removed"], false);
+
+    // The access row survives a sweep while a rename is the newest row, and goes when a newer
+    // access row replaces it.
+    let db = w.server.records_db();
+    db.sweep_changes(OffsetDateTime::now_utc()).await.unwrap();
+    let kinds: Vec<String> = w
+        .rows(&w.library)
+        .await
+        .into_iter()
+        .filter(|r| r.1 == p.secret)
+        .map(|r| r.2)
+        .collect();
+    assert!(kinds.contains(&"access".to_owned()), "{kinds:?}");
+    w.unshare(&p.secret, &p.vic).await;
+    db.sweep_changes(OffsetDateTime::now_utc()).await.unwrap();
+    let kinds: Vec<String> = w
+        .rows(&w.library)
+        .await
+        .into_iter()
+        .filter(|r| r.1 == p.secret)
+        .map(|r| r.2)
+        .collect();
+    assert_eq!(kinds.iter().filter(|k| *k == "access").count(), 1, "{kinds:?}");
+}
+
+#[tokio::test]
+async fn one_big_transaction_pages_at_500() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    let listing = list_all(&w, &key, &w.library).await;
+
+    // One statement makes 1,203 files.
+    let names: Vec<String> = (0..1203).map(|n| format!("big{n:04}.txt")).collect();
+    let made = w.add_files(&w.library, &names).await;
+
+    let mut bookmark = listing.bookmark;
+    let mut sizes = Vec::new();
+    let mut ids = Vec::new();
+    for _ in 0..100 {
+        let (status, text) = w
+            .sync(&key, &w.library, &format!("?after={bookmark}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        let items = body["items"].as_array().unwrap();
+        if !items.is_empty() {
+            sizes.push(items.len());
+        }
+        ids.extend(items.iter().map(|i| i["id"].as_str().unwrap().to_owned()));
+        bookmark = body["bookmark"].as_str().unwrap().to_owned();
+        if ids.len() >= made.len() && items.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(sizes, vec![500, 500, 203]);
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), 1203, "each change once");
+    assert!(made.iter().all(|id| unique.contains(id)));
 }
 
 #[tokio::test]

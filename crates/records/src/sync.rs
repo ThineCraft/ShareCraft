@@ -3,7 +3,9 @@
 //! sequence; the functions here read them and sweep the old ones.
 //!
 //! Only the newest row per node (and library) matters to a reader, so the sweeper drops rows a
-//! newer row supersedes at any time. Rows for deleted items, and for items that are purged, are
+//! newer row supersedes at any time, except an `access` row, which stays until a newer `access`
+//! row replaces it: a reader whose window holds an access change and a later rename must still
+//! learn that the access changed. Rows for deleted items, and for items that are purged, are
 //! kept [`CHANGE_KEEP_DAYS`] days; when the sweeper drops one it raises the library's floor to
 //! that row's number, and a bookmark below the floor can no longer be answered.
 
@@ -87,6 +89,40 @@ pub struct ChangeRow {
     pub what: ChangeKind,
     /// When.
     pub at: OffsetDateTime,
+    /// Whether the node's own access changed in the window the read covers (from where the
+    /// read run began, not only this page), whatever its newest row says: an access change
+    /// followed by a rename is still a reason to list the folder again.
+    pub access: bool,
+}
+
+/// Where a read of the change list stands: a bookmark. Opaque to a client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangePos {
+    /// The transaction to read from (a horizon, see [`Db::latest_change`]).
+    pub at: i64,
+    /// Set in the middle of a transaction (a page ended inside it): the last change number
+    /// served of transaction `at`; the next read goes on above it.
+    pub seq: Option<i64>,
+    /// The horizon the run of pages began at: access changes since it ask for a new listing.
+    pub since: i64,
+}
+
+impl ChangePos {
+    /// The bookmark that is exactly the horizon `at`.
+    #[must_use]
+    pub fn at_horizon(at: i64) -> ChangePos {
+        ChangePos {
+            at,
+            seq: None,
+            since: at,
+        }
+    }
+}
+
+impl From<i64> for ChangePos {
+    fn from(at: i64) -> ChangePos {
+        ChangePos::at_horizon(at)
+    }
 }
 
 impl Db {
@@ -107,17 +143,18 @@ impl Db {
     /// from `after` up to the horizon of this call, lowest transaction first, then by change
     /// number; a transaction still open at the call is not read, so nothing is passed over.
     ///
-    /// `limit` pages by transaction: once `limit` rows are read, the rest of the last row's
-    /// transaction is added to the page (so a page may be longer than `limit`) and the bookmark
-    /// is that transaction plus one. A page of `limit` rows or more may therefore have more
-    /// after it: read again from the returned bookmark. A shorter page reached the horizon, and
-    /// the bookmark is the horizon.
+    /// A page holds at most `limit` rows, even in the middle of one big transaction: the
+    /// bookmark then names the transaction and the last change number served, and the next read
+    /// goes on above it. A page of `limit` rows may therefore have more after it: read again
+    /// from the returned bookmark. A shorter page reached the horizon, and the bookmark is the
+    /// horizon.
     pub async fn changes_after(
         &self,
         library: NodeId,
-        after: i64,
+        after: impl Into<ChangePos>,
         limit: u32,
-    ) -> Result<(Vec<ChangeRow>, i64), DbError> {
+    ) -> Result<(Vec<ChangeRow>, ChangePos), DbError> {
+        let after: ChangePos = after.into();
         // One snapshot for the horizon and the rows, so no row below the horizon is missed.
         let mut tx = self.pool().begin().await?;
         sqlx::query("set transaction isolation level repeatable read")
@@ -129,45 +166,51 @@ impl Db {
                 .await?;
         // A page holds at least one row, or a `limit` of 0 would skip everything.
         let limit = limit.max(1);
-        let mut rows = read_changes(&mut tx, library, after, horizon, 0, i64::from(limit)).await?;
-        let mut bookmark = horizon;
-        if rows.len() >= usize::try_from(limit).unwrap_or(usize::MAX)
-            && let Some(last) = rows.last().map(|row| (row.xid, row.seq))
-        {
-            let rest = read_changes(&mut tx, library, last.0, last.0 + 1, last.1, i64::MAX).await?;
-            rows.extend(rest);
-            bookmark = last.0 + 1;
-        }
+        let rows = read_changes(&mut tx, library, after, horizon, i64::from(limit)).await?;
+        let next = match rows.last() {
+            Some(last) if rows.len() >= usize::try_from(limit).unwrap_or(usize::MAX) => ChangePos {
+                at: last.xid,
+                seq: Some(last.seq),
+                since: after.since,
+            },
+            _ => ChangePos::at_horizon(horizon),
+        };
         tx.commit().await?;
-        Ok((rows, bookmark))
+        Ok((rows, next))
     }
 }
 
-/// The newest rows of each node of `library` with a transaction in `from..to` (and, for the
-/// rest of a transaction, a change number above `after_seq`), by transaction and change number.
+/// The newest rows of each node of `library` from the position `from` up to the horizon `to`
+/// (transactions from `from.at`, and in `from.at` itself only change numbers above `from.seq`),
+/// by transaction and change number, and whether the node's access changed since `from.since`.
 async fn read_changes(
     tx: &mut sqlx::PgConnection,
     library: NodeId,
-    from: i64,
+    from: ChangePos,
     to: i64,
-    after_seq: i64,
     limit: i64,
 ) -> Result<Vec<ChangeRow>, DbError> {
     let rows = sqlx::query(
-        "select c.seq, c.xid::text::bigint as xid, c.library_id, c.node_id, c.what, c.at \
+        "select c.seq, c.xid::text::bigint as xid, c.library_id, c.node_id, c.what, c.at, \
+                exists (select 1 from node_changes a \
+                        where a.node_id = c.node_id and a.library_id = c.library_id \
+                          and a.what = 'access' \
+                          and a.xid >= $5::bigint::text::xid8 \
+                          and a.xid < $3::bigint::text::xid8) as access \
          from node_changes c \
          where c.library_id = $1 \
            and c.xid >= $2::bigint::text::xid8 and c.xid < $3::bigint::text::xid8 \
-           and c.seq > $4 \
+           and (c.xid > $2::bigint::text::xid8 or c.seq > $4) \
            and not exists (select 1 from node_changes n \
                            where n.node_id = c.node_id and n.library_id = c.library_id \
                              and (n.xid > c.xid or (n.xid = c.xid and n.seq > c.seq))) \
-         order by c.xid, c.seq limit $5",
+         order by c.xid, c.seq limit $6",
     )
     .bind(library.0)
-    .bind(from)
+    .bind(from.at)
     .bind(to)
-    .bind(after_seq)
+    .bind(from.seq.unwrap_or(-1))
+    .bind(from.since)
     .bind(limit)
     .fetch_all(tx)
     .await?;
@@ -184,6 +227,7 @@ async fn read_changes(
                     node: NodeId(row.try_get("node_id")?),
                     what,
                     at: row.try_get("at")?,
+                    access: row.try_get("access")?,
                 })
             })
             .collect()
@@ -212,7 +256,8 @@ impl Db {
             "delete from node_changes c where exists ( \
                  select 1 from node_changes n \
                  where n.node_id = c.node_id and n.library_id = c.library_id \
-                   and (n.xid > c.xid or (n.xid = c.xid and n.seq > c.seq)))",
+                   and (n.xid > c.xid or (n.xid = c.xid and n.seq > c.seq)) \
+                   and (c.what <> 'access' or n.what = 'access'))",
         )
         .execute(&mut *tx)
         .await?

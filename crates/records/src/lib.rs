@@ -157,7 +157,7 @@ pub use sources::{
 };
 pub use storage_admin::{ConnectedLibrary, WaitingChange};
 pub use sync::{
-    CHANGE_KEEP_DAYS, ChangeKind, ChangeRow, DEVICE_CODE_PREFIX, DEVICE_CODE_SECONDS,
+    CHANGE_KEEP_DAYS, ChangeKind, ChangePos, ChangeRow, DEVICE_CODE_PREFIX, DEVICE_CODE_SECONDS,
     DEVICE_KEY_DAYS, DEVICE_KEY_PREFIX, DeviceKey, ExternalFacts, SyncLibraryFacts, SyncNodeFacts,
     is_loopback_redirect, pkce_challenge,
 };
