@@ -56,7 +56,8 @@ pub(crate) struct Present {
     modified: String,
     /// A file's current revision; a folder's newest change number.
     version: String,
-    /// Not yet known (Task 7).
+    /// The content checksum (lower-case hex); absent for a connected file the content store
+    /// has not read yet.
     sha256: Option<String>,
     /// The item does not inherit its permissions.
     own_permissions: bool,
@@ -66,7 +67,7 @@ pub(crate) struct Present {
     relist: bool,
     /// The file is in a live editing session, or someone holds its editing seat.
     live: bool,
-    /// Why the content cannot be read now (Task 7).
+    /// Why the content cannot be read now: the reason the library page shows (D259).
     unavailable: Option<String>,
 }
 
@@ -241,6 +242,18 @@ async fn make(
     let file = facts.kind == NodeKind::Document;
     let relist = !file && row.is_some_and(|row| row.what == ChangeKind::Access);
     let changed = row.map_or(facts.seq, |row| Some(row.seq));
+    // A file of a connected library: what its source (or its queued write) holds is its size,
+    // version and checksum, as a download will carry them (D258 to D260).
+    let external = facts.external.as_ref().filter(|_| file);
+    let size = match external {
+        Some(external) => u64::try_from(external.size).unwrap_or(0),
+        None if file => u64::try_from(facts.size.unwrap_or(0)).unwrap_or(0),
+        None => 0,
+    };
+    let modified_at = match external {
+        Some(external) => external.modified_at.or(facts.modified_at),
+        None => facts.modified_at,
+    };
     Ok(SyncItem::Present(Box::new(Present {
         id: node,
         // The library itself, as the root of its listing, is its own parent (the doc comment of
@@ -252,30 +265,30 @@ async fn make(
         },
         name: facts.name.clone(),
         kind: if file { "file" } else { "folder" },
-        size: if file {
-            u64::try_from(facts.size.unwrap_or(0)).unwrap_or(0)
-        } else {
-            0
-        },
+        size,
         // A file's modified time is the one its uploader sent, else the time of its revision.
         modified: rfc3339(Some(if file {
-            facts.modified_at.unwrap_or(facts.created_at)
+            modified_at.unwrap_or(facts.created_at)
         } else {
             row.map_or(facts.created_at, |row| row.at)
         }))
         .unwrap_or_default(),
         version: if file {
-            facts.revision.clone().unwrap_or_default()
+            external
+                .and_then(|external| external.revision.clone())
+                .or_else(|| facts.revision.clone())
+                .unwrap_or_default()
         } else {
             changed.unwrap_or(0).to_string()
         },
-        sha256: None,
+        // Absent until the content store has it: the first download fills it (D260).
+        sha256: external.and_then(|external| external.sha256.clone()),
         own_permissions: facts.unique_scope,
         removed: false,
         no_access: false,
         relist,
         live: file && is_live(state, node).await,
-        unavailable: None,
+        unavailable: external.and_then(|external| external.unavailable.clone()),
     })))
 }
 
@@ -488,8 +501,7 @@ pub(crate) async fn create_folder(
         return Ok((StatusCode::OK, found));
     }
     let actor = actor_of(state, user).await?;
-    match super::nodes::create_node(state, actor, parent, NodeKind::Folder, name.to_owned()).await
-    {
+    match super::nodes::create_node(state, actor, parent, NodeKind::Folder, name.to_owned()).await {
         Ok(node) => Ok((
             StatusCode::CREATED,
             item(state, user, library, node.id).await?,

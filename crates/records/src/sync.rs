@@ -272,6 +272,26 @@ pub struct SyncNodeFacts {
     pub created_at: OffsetDateTime,
     /// The number of the newest change recorded for the node, in any library.
     pub seq: Option<i64>,
+    /// What the source holds of a file of a connected library, whose content ShareCraft keeps
+    /// no revision of (D258 to D260); `None` for any other node.
+    pub external: Option<ExternalFacts>,
+}
+
+/// A file of a connected library as its source and the write queue have it now. A queued write
+/// is what a read answers (see `external::materialise`), so it wins over the source's item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalFacts {
+    /// The revision a download of the file carries (`X-Version`).
+    pub revision: Option<String>,
+    /// The bytes of that revision.
+    pub size: i64,
+    /// When the source says the file last changed.
+    pub modified_at: Option<OffsetDateTime>,
+    /// The checksum of that revision, once the content store has it (never before a first
+    /// read, D260).
+    pub sha256: Option<String>,
+    /// Why the source cannot supply the file now (the word the library page shows).
+    pub unavailable: Option<String>,
 }
 
 impl Db {
@@ -287,9 +307,20 @@ impl Db {
                     (n.deleted_at is not null) as deleted, node_library(n.id) as library, \
                     d.revision, r.size, d.revised_at, \
                     coalesce(r.modified_at, d.revised_at) as modified_at, \
-                    (select max(c.seq) from node_changes c where c.node_id = n.id) as seq \
+                    (select max(c.seq) from node_changes c where c.node_id = n.id) as seq, \
+                    (i.node_id is not null or w.node_id is not null) as external, \
+                    i.revision as item_revision, i.size as item_size, \
+                    i.modified_at as item_modified, i.content_sha256 as item_sha, \
+                    i.unavailable as item_unavailable, \
+                    w.revision as write_revision, w.size as write_size, w.sha256 as write_sha \
              from nodes n left join documents d on d.id = n.id \
                   left join revisions r on r.revision = d.revision \
+                  left join (source_items i join library_sources s on s.library_id = i.library_id \
+                       and (s.kind in ('share', 's3', 'sharepoint') \
+                            or (s.kind = 'github' and s.mode = 'read_write' \
+                                and i.revision is not null and i.content_sha256 is not null))) \
+                       on i.node_id = n.id \
+                  left join source_writes w on w.node_id = n.id \
              where n.id = any($1) and n.purged_at is null",
         )
         .bind(&ids)
@@ -301,9 +332,37 @@ impl Db {
             let kind = NodeKind::parse(&kind)
                 .ok_or_else(|| DbError::new(format!("unknown node kind {kind}")))?;
             let id = NodeId(row.try_get("id")?);
+            let external = if row.try_get::<bool, _>("external")? {
+                // A queued write is what is read; else the source's item.
+                let write_revision: Option<String> = row.try_get("write_revision")?;
+                let queued = write_revision.is_some();
+                let size: Option<i64> = if queued {
+                    row.try_get("write_size")?
+                } else {
+                    row.try_get("item_size")?
+                };
+                Some(ExternalFacts {
+                    revision: if queued {
+                        write_revision
+                    } else {
+                        row.try_get("item_revision")?
+                    },
+                    size: size.unwrap_or(0),
+                    modified_at: row.try_get("item_modified")?,
+                    sha256: if queued {
+                        row.try_get("write_sha")?
+                    } else {
+                        row.try_get("item_sha")?
+                    },
+                    unavailable: row.try_get("item_unavailable")?,
+                })
+            } else {
+                None
+            };
             found.insert(
                 id,
                 SyncNodeFacts {
+                    external,
                     id,
                     kind,
                     parent: row.try_get::<Option<Uuid>, _>("parent_id")?.map(NodeId),
@@ -735,7 +794,9 @@ impl Db {
         Ok(Some(SyncLibraryFacts {
             kind,
             read_only: mode != "read_write",
-            on_demand: kind != "github",
+            // A share, a bucket and SharePoint are read when a file is asked for; a GitHub
+            // library's files are held in the content store (see `external::materialise`).
+            on_demand: matches!(kind, "share" | "s3" | "sharepoint"),
             size: row.try_get("source_bytes")?,
             files: row.try_get("source_files")?,
         }))

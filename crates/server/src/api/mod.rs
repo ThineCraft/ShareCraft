@@ -986,6 +986,10 @@ pub(crate) enum ApiError {
     /// 409 `stale_version`: the item changed since the `version` a sync write names, so nothing
     /// was done.
     StaleVersion,
+    /// 503 `unavailable` with the `reason` (the library page's word for it): a download of the
+    /// sync interface that the source of a connected library cannot supply now, or that the
+    /// malware scanner holds (D259).
+    SyncUnavailable(&'static str),
     /// 503: the database failed.
     Unavailable,
 }
@@ -1233,7 +1237,9 @@ impl ApiError {
             ApiError::InvalidRedirect => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_redirect"),
             ApiError::StartAgain => (StatusCode::GONE, "start_again"),
             ApiError::StaleVersion => (StatusCode::CONFLICT, "stale_version"),
-            ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            ApiError::Unavailable | ApiError::SyncUnavailable(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+            }
         }
     }
 }
@@ -1415,7 +1421,12 @@ pub(crate) async fn to_completion<T: Send + 'static>(
     change: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
     // The PC of a sync request is still the one that made the change, in its own task.
-    match tokio::spawn(crate::sync::with_device(crate::sync::current_device(), change)).await {
+    match tokio::spawn(crate::sync::with_device(
+        crate::sync::current_device(),
+        change,
+    ))
+    .await
+    {
         Ok(result) => result,
         Err(e) => {
             eprintln!("sharecraft-server: a change did not finish: {e}");
@@ -1603,6 +1614,7 @@ impl IntoResponse for ApiError {
                 "message": source_file_too_large_message(limit),
             }),
             ApiError::Held(scan) => json!({ "error": code, "scan": scan }),
+            ApiError::SyncUnavailable(reason) => json!({ "error": code, "reason": reason }),
             ApiError::TooMany(limit) => json!({ "error": code, "limit": limit }),
             ApiError::DiscardHasDependents(count) => json!({ "error": code, "count": count }),
             ApiError::DiscardIncomplete { undone, left } => json!({

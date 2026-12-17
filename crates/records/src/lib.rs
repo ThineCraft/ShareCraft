@@ -158,8 +158,8 @@ pub use sources::{
 pub use storage_admin::{ConnectedLibrary, WaitingChange};
 pub use sync::{
     CHANGE_KEEP_DAYS, ChangeKind, ChangeRow, DEVICE_CODE_PREFIX, DEVICE_CODE_SECONDS,
-    DEVICE_KEY_DAYS, DEVICE_KEY_PREFIX, DeviceKey, SyncLibraryFacts, SyncNodeFacts,
-    is_loopback_redirect, pkce_challenge,
+    DEVICE_KEY_DAYS, DEVICE_KEY_PREFIX, DeviceKey, ExternalFacts, SyncLibraryFacts,
+    SyncNodeFacts, is_loopback_redirect, pkce_challenge,
 };
 pub use templates::{
     MAX_PACKAGE_BYTES, MAX_TEMPLATE_DEPTH, MAX_TEMPLATE_FOLDERS, MAX_TEMPLATE_LIBRARIES,

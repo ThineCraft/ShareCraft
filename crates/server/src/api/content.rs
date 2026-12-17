@@ -439,7 +439,12 @@ pub(crate) async fn sync_download(
     name: &str,
     range: Option<&HeaderValue>,
 ) -> Result<Response, ApiError> {
-    let current = current_content(state, doc).await?;
+    let current = current_content(state, doc).await.map_err(|e| match e {
+        // The sync interface names the reason alone: no sentence, no kind of source.
+        ApiError::SourceUnavailable(reason, _) => ApiError::SyncUnavailable(reason),
+        ApiError::Held(_) => ApiError::SyncUnavailable("held"),
+        other => other,
+    })?;
     let (version, sha256) = match &current {
         Current::Stored(stored) => (
             Some(stored.revision.to_string()),
