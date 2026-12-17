@@ -156,7 +156,11 @@ pub use sources::{
     Versioning, external_tag, external_tag_parts, new_external_revision, object_tag,
 };
 pub use storage_admin::{ConnectedLibrary, WaitingChange};
-pub use sync::{CHANGE_KEEP_DAYS, ChangeKind, ChangeRow};
+pub use sync::{
+    CHANGE_KEEP_DAYS, ChangeKind, ChangeRow, DEVICE_CODE_PREFIX, DEVICE_CODE_SECONDS,
+    DEVICE_KEY_DAYS, DEVICE_KEY_PREFIX, DeviceKey, SyncLibraryFacts, is_loopback_redirect,
+    pkce_challenge,
+};
 pub use templates::{
     MAX_PACKAGE_BYTES, MAX_TEMPLATE_DEPTH, MAX_TEMPLATE_FOLDERS, MAX_TEMPLATE_LIBRARIES,
     check_template_size, validate_template_body, validate_template_description,

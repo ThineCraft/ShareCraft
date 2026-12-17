@@ -29,6 +29,7 @@ mod settings;
 pub(crate) mod setup_command;
 mod sites;
 mod sources;
+mod sync;
 mod templates;
 pub(crate) mod uploads;
 
@@ -438,6 +439,7 @@ pub(crate) fn router() -> Router<AppState> {
             get(settings::scanner).put(settings::change_scanner),
         )
         .nest("/l", crate::links::api_router())
+        .nest("/sync/v1", sync::router())
         .route("/nodes/{id}/inheritance/preview", get(explorer::preview))
         .route("/explorer/{root}", get(explorer::breaks))
         .route("/explorer/{root}/counts", get(explorer::counts))
@@ -523,13 +525,27 @@ async fn require_same_origin(request: Request, next: Next) -> Response {
     // The setup script posts its answer from PowerShell, which sends no `Origin`, and it has no
     // cookie session: the one-time code in the path is the proof, so a page on another site
     // gains nothing by sending this request. Exactly this route is exempt.
-    let origin_needed = request.method() != Method::GET && !is_setup_script_post(&request);
+    // DriveCraft is not a browser and sends no `Origin`; its calls carry a bearer key, and a
+    // session cookie is never accepted on `/api/sync/`, so a page on another site gains
+    // nothing by sending one. Exactly those routes are exempt too.
+    let origin_needed = request.method() != Method::GET
+        && !is_setup_script_post(&request)
+        && !is_sync_path(&request);
     if !SameOrigin::of(request.extensions())
         || (origin_needed && !request.headers().contains_key(ORIGIN))
     {
         return ApiError::Forbidden.into_response();
     }
     next.run(request).await
+}
+
+/// Whether the request is for a route of the sync interface (`/api/sync/`), as the router sees
+/// it (the `/api` prefix may or may not be stripped).
+fn is_sync_path(request: &Request) -> bool {
+    let path = request.uri().path();
+    path.strip_prefix("/api")
+        .unwrap_or(path)
+        .starts_with("/sync/")
 }
 
 /// `POST /api/microsoft365/setup-script/{code}`, as the router sees it (nested under `/api`, so
@@ -934,6 +950,12 @@ pub(crate) enum ApiError {
     StructurePending,
     /// 422: changing a column's kind is deferred to the conversion plan.
     KindChange,
+    /// 403 `sync_off`: an administrator switched desktop sync off; every `/api/sync/` call but
+    /// `GET /api/sync/v1/server` is refused.
+    SyncOff,
+    /// 400 `invalid_code`: the one-time code is unknown, used, older than two minutes, for
+    /// another verifier, or for a disabled account; never told apart.
+    InvalidCode,
     /// 503: the database failed.
     Unavailable,
 }
@@ -1176,6 +1198,8 @@ impl ApiError {
             ApiError::TypeBroken => (StatusCode::SERVICE_UNAVAILABLE, "type_broken"),
             ApiError::StructurePending => (StatusCode::SERVICE_UNAVAILABLE, "structure_pending"),
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
+            ApiError::SyncOff => (StatusCode::FORBIDDEN, "sync_off"),
+            ApiError::InvalidCode => (StatusCode::BAD_REQUEST, "invalid_code"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }

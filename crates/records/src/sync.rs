@@ -7,10 +7,13 @@
 //! kept [`CHANGE_KEEP_DAYS`] days; when the sweeper drops one it raises the library's floor to
 //! that row's number, and a bookmark below the floor can no longer be answered.
 
-use collab_core::ids::NodeId;
+use collab_core::ids::{NodeId, UserId};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
+use crate::events::{NewEvent, record};
 use crate::{Db, DbError};
 
 /// How many days the rows for deleted and purged items are kept.
@@ -235,5 +238,397 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(superseded + u64::try_from(aged).unwrap_or(0))
+    }
+}
+
+/// How many days after its last use a device key stops working (D249).
+pub const DEVICE_KEY_DAYS: i64 = 90;
+/// How many seconds a one-time code can be redeemed after it is made.
+pub const DEVICE_CODE_SECONDS: i64 = 120;
+/// What every device key starts with, so a person (or a secret scanner) can tell what it is.
+pub const DEVICE_KEY_PREFIX: &str = "scd_";
+/// What every one-time code starts with.
+pub const DEVICE_CODE_PREFIX: &str = "scc_";
+/// The longest device name kept, in characters.
+const MAX_DEVICE_NAME: usize = 100;
+/// The longest PKCE challenge or redirect accepted.
+const MAX_TEXT: usize = 512;
+
+/// One PC's key, as the person sees it. Never holds the key itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceKey {
+    /// The key's id, which names it in lists and in `Remove`.
+    pub id: Uuid,
+    /// The person it signs in as.
+    pub user: UserId,
+    /// The PC's name, as the person saw it when allowing the PC.
+    pub device: String,
+    /// When the key was made.
+    pub created_at: OffsetDateTime,
+    /// When it was last used; `None` if never.
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
+fn device_key_from_row(row: &sqlx::postgres::PgRow) -> Result<DeviceKey, sqlx::Error> {
+    Ok(DeviceKey {
+        id: row.try_get("id")?,
+        user: UserId(row.try_get("user_id")?),
+        device: row.try_get("device")?,
+        created_at: row.try_get("created_at")?,
+        last_used_at: row.try_get("last_used_at")?,
+    })
+}
+
+/// `bytes` as base64url without padding.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let byte = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let group = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for k in 0..=chunk.len() {
+            let index = usize::try_from((group >> (18 - 6 * k)) & 63).unwrap_or(0);
+            out.push(char::from(ALPHABET.get(index).copied().unwrap_or(b'A')));
+        }
+    }
+    out
+}
+
+/// The PKCE challenge (method S256) of `verifier`: `base64url(sha256(verifier))`.
+#[must_use]
+pub fn pkce_challenge(verifier: &str) -> String {
+    base64url(&Sha256::digest(verifier.as_bytes()).to_vec())
+}
+
+/// Whether two byte strings are equal, taking the same time whatever they hold.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+/// A fresh secret: `prefix` and 32 random bytes as base64url.
+fn new_secret(prefix: &str) -> Result<String, DbError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| DbError::new(format!("no random bytes: {e}")))?;
+    Ok(format!("{prefix}{}", base64url(&bytes)))
+}
+
+fn secret_hash(secret: &str) -> Vec<u8> {
+    Sha256::digest(secret.as_bytes()).to_vec()
+}
+
+/// Whether `redirect` is an address DriveCraft listens on: `http://127.0.0.1` or `http://[::1]`,
+/// with any port, and nothing that could make a browser go elsewhere (no user name, no
+/// backslash, no space).
+#[must_use]
+pub fn is_loopback_redirect(redirect: &str) -> bool {
+    let Some(rest) = redirect.strip_prefix("http://") else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if tail.contains(['\\', ' ']) || authority.contains('@') {
+        return false;
+    }
+    let port = if let Some(port) = authority.strip_prefix("127.0.0.1") {
+        port
+    } else if let Some(port) = authority.strip_prefix("[::1]") {
+        port
+    } else {
+        return false;
+    };
+    match port.strip_prefix(':') {
+        None => port.is_empty(),
+        Some(digits) => {
+            !digits.is_empty()
+                && digits.len() <= 5
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && digits.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n))
+        }
+    }
+}
+
+impl Db {
+    /// Makes a one-time code that lets the PC `device` of `user` ask for its key: valid
+    /// [`DEVICE_CODE_SECONDS`] seconds, used once, only with the verifier whose S256 challenge is
+    /// `challenge`. The code is answered here and kept only as a hash. `redirect` must be a
+    /// loopback address ([`is_loopback_redirect`]; the page that asks checks it first and
+    /// answers 400): any other is refused as a failure.
+    pub async fn add_device_code(
+        &self,
+        user: UserId,
+        device: &str,
+        challenge: &str,
+        redirect: &str,
+    ) -> Result<String, DbError> {
+        let device = device.trim();
+        if device.is_empty()
+            || device.chars().count() > MAX_DEVICE_NAME
+            || challenge.is_empty()
+            || challenge.len() > MAX_TEXT
+            || redirect.len() > MAX_TEXT
+            || !is_loopback_redirect(redirect)
+        {
+            return Err(DbError::new("not a device code request"));
+        }
+        let code = new_secret(DEVICE_CODE_PREFIX)?;
+        let mut tx = self.pool().begin().await?;
+        // Codes are good for two minutes; a day-old row is only clutter.
+        sqlx::query("delete from device_codes where created_at < now() - interval '1 day'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "insert into device_codes (code_hash, user_id, device, challenge, redirect) \
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(secret_hash(&code))
+        .bind(user.0)
+        .bind(device)
+        .bind(challenge)
+        .bind(redirect)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(code)
+    }
+
+    /// Spends `code` for a device key, if the code is unused, under two minutes old, and
+    /// `verifier` is the one it was asked for with, and the account is enabled. The key is
+    /// answered in clear here, once; only its hash is kept. Records `device.added`. A code that
+    /// fails the verifier is spent too, so a wrong guess cannot be followed by another.
+    pub async fn redeem_device_code(
+        &self,
+        code: &str,
+        verifier: &str,
+    ) -> Result<Option<(DeviceKey, String)>, DbError> {
+        if !code.starts_with(DEVICE_CODE_PREFIX) || code.len() > MAX_TEXT {
+            return Ok(None);
+        }
+        let mut tx = self.pool().begin().await?;
+        let spent = sqlx::query(
+            "update device_codes set used_at = now() \
+             where code_hash = $1 and used_at is null \
+               and created_at > now() - $2::int * interval '1 second' \
+             returning user_id, device, challenge",
+        )
+        .bind(secret_hash(code))
+        .bind(i32::try_from(DEVICE_CODE_SECONDS).unwrap_or(120))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(spent) = spent else {
+            return Ok(None);
+        };
+        let user = UserId(spent.try_get("user_id")?);
+        let device: String = spent.try_get("device")?;
+        let challenge: String = spent.try_get("challenge")?;
+        if !same_bytes(pkce_challenge(verifier).as_bytes(), challenge.as_bytes()) {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let key = new_secret(DEVICE_KEY_PREFIX)?;
+        // Sharing the account's row lock makes a concurrent disable finish first (no key) or
+        // wait, as a session's sign-in does.
+        let made = sqlx::query(
+            "insert into device_keys (id, user_id, key_hash, device, expires_at) \
+             select $1::uuid, u.id, $2::bytea, $4::text, now() + make_interval(days => $5) \
+             from users u where u.id = $3 and u.disabled_at is null for share of u \
+             returning id, user_id, device, created_at, last_used_at",
+        )
+        .bind(Uuid::new_v4())
+        .bind(secret_hash(&key))
+        .bind(user.0)
+        .bind(&device)
+        .bind(i32::try_from(DEVICE_KEY_DAYS).unwrap_or(90))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(made) = made else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let made = device_key_from_row(&made)?;
+        record(
+            &mut tx,
+            NewEvent {
+                kind: "device.added",
+                actor: Some(user),
+                subject: Some(user),
+                document: None,
+                node: None,
+                detail: serde_json::json!({ "device": device }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some((made, key)))
+    }
+
+    /// The key `key` as a caller, if it is a device key that is not removed and not expired at
+    /// `now`, of an enabled account. Using it counts as use: it notes `now` as the last use and
+    /// moves the expiry to [`DEVICE_KEY_DAYS`] days after `now`. A key of a disabled account is
+    /// refused for as long as the account is disabled, and works again when it is enabled.
+    pub async fn device_key(
+        &self,
+        key: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<DeviceKey>, DbError> {
+        if !key.starts_with(DEVICE_KEY_PREFIX) || key.len() > MAX_TEXT {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "update device_keys k \
+             set last_used_at = $2::timestamptz, \
+                 expires_at = $2::timestamptz + make_interval(days => $3) \
+             from users u \
+             where k.key_hash = $1 and k.removed_at is null and k.expires_at > $2::timestamptz \
+               and u.id = k.user_id and u.disabled_at is null \
+             returning k.id, k.user_id, k.device, k.created_at, k.last_used_at",
+        )
+        .bind(secret_hash(key))
+        .bind(now)
+        .bind(i32::try_from(DEVICE_KEY_DAYS).unwrap_or(90))
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.as_ref().map(device_key_from_row).transpose()?)
+    }
+
+    /// The keys of `user` that are not removed and not expired, oldest first.
+    pub async fn device_keys_of(&self, user: UserId) -> Result<Vec<DeviceKey>, DbError> {
+        let rows = sqlx::query(
+            "select id, user_id, device, created_at, last_used_at from device_keys \
+             where user_id = $1 and removed_at is null and expires_at > now() \
+             order by created_at, id",
+        )
+        .bind(user.0)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(device_key_from_row)
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(DbError::from)
+    }
+
+    /// Removes the key `id` of `user`, so it is refused from now on; whether there was such a
+    /// key still in use. Records `device.removed`.
+    pub async fn remove_device_key(&self, user: UserId, id: Uuid) -> Result<bool, DbError> {
+        let mut tx = self.pool().begin().await?;
+        let device: Option<String> = sqlx::query_scalar(
+            "update device_keys set removed_at = now() \
+             where id = $1 and user_id = $2 and removed_at is null returning device",
+        )
+        .bind(id)
+        .bind(user.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(device) = device else {
+            return Ok(false);
+        };
+        record(
+            &mut tx,
+            NewEvent {
+                kind: "device.removed",
+                actor: Some(user),
+                subject: Some(user),
+                document: None,
+                node: None,
+                detail: serde_json::json!({ "device": device }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// The organisation groups `user` belongs to (the ones with a name, not a site's own
+    /// groups), by name: id and name.
+    pub async fn named_groups_of(&self, user: UserId) -> Result<Vec<(Uuid, String)>, DbError> {
+        let rows = sqlx::query(
+            "select g.id, g.name from group_members m join groups g on g.id = m.group_id \
+             where m.user_id = $1 and g.name is not null order by lower(g.name), g.id",
+        )
+        .bind(user.0)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("id")?, row.try_get("name")?)))
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(DbError::from)
+    }
+}
+
+/// What DriveCraft is told about a document library besides its names (D258).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncLibraryFacts {
+    /// `sharecraft` for an ordinary library, else the kind of source it is connected to:
+    /// `github`, `share`, `s3` or `sharepoint`.
+    pub kind: &'static str,
+    /// Whether nothing can be written to it from here.
+    pub read_only: bool,
+    /// Whether its content is read from the source when asked for.
+    pub on_demand: bool,
+    /// The bytes its files hold.
+    pub size: i64,
+    /// How many files it holds.
+    pub files: i64,
+}
+
+impl Db {
+    /// The facts of the library `library`, if it is a live document library (not an image,
+    /// template or asset library, which are not synced); `None` otherwise.
+    pub async fn sync_library_facts(
+        &self,
+        library: NodeId,
+    ) -> Result<Option<SyncLibraryFacts>, DbError> {
+        let row = sqlx::query(
+            "select s.kind as source_kind, s.mode, s.files as source_files, \
+                    s.bytes as source_bytes \
+             from nodes n left join libraries l on l.id = n.id \
+                  left join library_sources s on s.library_id = n.id \
+             where n.id = $1 and n.kind = 'library' and n.deleted_at is null \
+               and coalesce(l.kind, 'document') = 'document'",
+        )
+        .bind(library.0)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let source: Option<String> = row.try_get("source_kind")?;
+        let Some(source) = source else {
+            let (files, size): (i64, i64) = sqlx::query_as(
+                "with recursive down(id, kind) as ( \
+                     select id, kind from nodes where parent_id = $1 and deleted_at is null \
+                     union all \
+                     select n.id, n.kind from nodes n join down d on n.parent_id = d.id \
+                     where n.deleted_at is null) \
+                 select count(*), coalesce(sum(r.size), 0)::bigint \
+                 from down d join documents doc on doc.id = d.id \
+                      left join revisions r on r.revision = doc.revision \
+                 where d.kind = 'document'",
+            )
+            .bind(library.0)
+            .fetch_one(self.pool())
+            .await?;
+            return Ok(Some(SyncLibraryFacts {
+                kind: "sharecraft",
+                read_only: false,
+                on_demand: false,
+                size,
+                files,
+            }));
+        };
+        let mode: String = row.try_get("mode")?;
+        let kind = match source.as_str() {
+            "github" => "github",
+            "share" => "share",
+            "s3" => "s3",
+            "sharepoint" => "sharepoint",
+            other => return Err(DbError::new(format!("unknown source kind {other}"))),
+        };
+        Ok(Some(SyncLibraryFacts {
+            kind,
+            read_only: mode != "read_write",
+            on_demand: kind != "github",
+            size: row.try_get("source_bytes")?,
+            files: row.try_get("source_files")?,
+        }))
     }
 }
