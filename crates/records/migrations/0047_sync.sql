@@ -7,7 +7,9 @@
 -- before its transaction commits, so a reader could pass a number whose row commits later. A
 -- bookmark is instead a horizon, the oldest transaction still open (`pg_snapshot_xmin`): every
 -- transaction below it has finished, so every row below it is visible and final. `seq` still
--- orders the rows of one node (writers of one node queue on its row), and is a folder's version.
+-- breaks ties between rows of one transaction, and is a folder's version. The newer of two rows of a
+-- node is the one with the higher (xid, seq): access rows take no lock on the node, so their seq
+-- may be out of step with their transaction's order.
 create sequence node_change_seq;
 
 create table node_changes (

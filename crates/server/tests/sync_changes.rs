@@ -301,7 +301,12 @@ async fn feed_waits_for_open_transactions() {
 
     // The reader's horizon stops at the open transaction, so neither rename is passed over.
     let (rows, horizon) = db.changes_after(library, start, 100).await.unwrap();
-    assert!(rows.is_empty(), "{rows:?}");
+    // (Other tests' changes on the same server may be among the rows; the renames are not.)
+    assert!(
+        rows.iter()
+            .all(|c| c.node != node(&a) && c.node != node(&b)),
+        "{rows:?}"
+    );
     assert!(horizon <= open_xid, "{horizon} {open_xid}");
 
     open.commit().await.unwrap();
@@ -326,6 +331,96 @@ async fn feed_waits_for_open_transactions() {
         ]
     );
     assert!(bookmark > horizon);
+}
+
+/// A row whose change number is lower but whose transaction is newer (and commits last) must
+/// not be hidden by a row of the same node with a higher number from an older transaction.
+#[tokio::test]
+async fn lower_number_from_newer_transaction_is_not_hidden() {
+    let w = world().await;
+    let db = w.server.records_db();
+    let library = node(&w.library);
+    let a = w.folder(&w.library, "A").await;
+    let a_id = a.parse::<Uuid>().unwrap();
+    let start = db.latest_change(library).await.unwrap();
+
+    // Transaction `older` gets its transaction number first; `newer` gets a higher one and then
+    // draws the lower change number; `older` then records its row (a higher change number) and
+    // commits first.
+    let pool = db.test_pool();
+    let mut older = pool.begin().await.unwrap();
+    let older_xid: i64 = sqlx::query_scalar("select pg_current_xact_id()::text::bigint")
+        .fetch_one(&mut *older)
+        .await
+        .unwrap();
+    let mut newer = pool.begin().await.unwrap();
+    sqlx::query("insert into node_changes (library_id, node_id, what) values ($1, $2, 'access')")
+        .bind(w.library.parse::<Uuid>().unwrap())
+        .bind(a_id)
+        .execute(&mut *newer)
+        .await
+        .unwrap();
+    sqlx::query("insert into node_changes (library_id, node_id, what) values ($1, $2, 'renamed')")
+        .bind(w.library.parse::<Uuid>().unwrap())
+        .bind(a_id)
+        .execute(&mut *older)
+        .await
+        .unwrap();
+    let (low, high): (i64, i64) = (
+        sqlx::query_scalar("select seq from node_changes where what = 'access' and node_id = $1")
+            .bind(a_id)
+            .fetch_one(&mut *newer)
+            .await
+            .unwrap(),
+        sqlx::query_scalar("select seq from node_changes where what = 'renamed' and node_id = $1")
+            .bind(a_id)
+            .fetch_one(&mut *older)
+            .await
+            .unwrap(),
+    );
+    assert!(low < high);
+    older.commit().await.unwrap();
+
+    // The reader passes the committed row and stops at the open transaction.
+    let mut bookmark = start;
+    let mut first = Vec::new();
+    for _ in 0..100 {
+        let (rows, next) = db.changes_after(library, bookmark, 100).await.unwrap();
+        first.extend(rows.iter().map(|c| (c.node, c.what)));
+        bookmark = next;
+        if bookmark > older_xid {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(bookmark > older_xid);
+    assert!(
+        first.contains(&(node(&a), ChangeKind::Renamed)),
+        "{first:?}"
+    );
+
+    newer.commit().await.unwrap();
+    let mut later = Vec::new();
+    for _ in 0..100 {
+        let (rows, next) = db.changes_after(library, bookmark, 100).await.unwrap();
+        later.extend(rows.iter().map(|c| (c.node, c.what)));
+        bookmark = next;
+        if !later.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(later.contains(&(node(&a), ChangeKind::Access)), "{later:?}");
+    // And a sweep keeps the newer transaction's row.
+    db.sweep_changes(OffsetDateTime::now_utc()).await.unwrap();
+    let kept: Vec<_> = w
+        .rows(&w.library)
+        .await
+        .into_iter()
+        .filter(|r| r.1 == a)
+        .map(|r| r.2)
+        .collect();
+    assert_eq!(kept, vec!["access".to_owned()]);
 }
 
 #[tokio::test]

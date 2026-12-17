@@ -123,9 +123,11 @@ impl Db {
             sqlx::query_scalar("select pg_snapshot_xmin(pg_current_snapshot())::text::bigint")
                 .fetch_one(&mut *tx)
                 .await?;
+        // A page holds at least one row, or a `limit` of 0 would skip everything.
+        let limit = limit.max(1);
         let mut rows = read_changes(&mut tx, library, after, horizon, 0, i64::from(limit)).await?;
         let mut bookmark = horizon;
-        if limit > 0 && rows.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+        if rows.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
             if let Some(last) = rows.last().map(|row| (row.xid, row.seq)) {
                 let rest =
                     read_changes(&mut tx, library, last.0, last.0 + 1, last.1, i64::MAX).await?;
@@ -156,7 +158,7 @@ async fn read_changes(
            and c.seq > $4 \
            and not exists (select 1 from node_changes n \
                            where n.node_id = c.node_id and n.library_id = c.library_id \
-                             and n.seq > c.seq) \
+                             and (n.xid > c.xid or (n.xid = c.xid and n.seq > c.seq))) \
          order by c.xid, c.seq limit $5",
     )
     .bind(library.0)
@@ -206,7 +208,8 @@ impl Db {
         let superseded = sqlx::query(
             "delete from node_changes c where exists ( \
                  select 1 from node_changes n \
-                 where n.node_id = c.node_id and n.library_id = c.library_id and n.seq > c.seq)",
+                 where n.node_id = c.node_id and n.library_id = c.library_id \
+                   and (n.xid > c.xid or (n.xid = c.xid and n.seq > c.seq)))",
         )
         .execute(&mut *tx)
         .await?
