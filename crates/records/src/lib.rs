@@ -43,6 +43,7 @@ mod sites;
 mod source_writes;
 mod sources;
 mod storage_admin;
+mod sync;
 mod templates;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -155,6 +156,7 @@ pub use sources::{
     Versioning, external_tag, external_tag_parts, new_external_revision, object_tag,
 };
 pub use storage_admin::{ConnectedLibrary, WaitingChange};
+pub use sync::{CHANGE_KEEP_DAYS, ChangeKind, ChangeRow};
 pub use templates::{
     MAX_PACKAGE_BYTES, MAX_TEMPLATE_DEPTH, MAX_TEMPLATE_FOLDERS, MAX_TEMPLATE_LIBRARIES,
     check_template_size, validate_template_body, validate_template_description,

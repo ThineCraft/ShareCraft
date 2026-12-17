@@ -39,6 +39,8 @@ use crate::auth::{MaybeSigned, Signed};
 
 /// How often the sweeper revokes expired links.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// How often the change list is swept.
+const CHANGES_SWEEP_EVERY: time::Duration = time::Duration::hours(1);
 
 /// The routes under `/api/l`, to be nested there in the API's router (so that they pass its
 /// same-origin guard). Unknown paths below it answer `404 link_not_found`.
@@ -412,6 +414,16 @@ pub async fn sweep_once(state: &AppState, now: OffsetDateTime) -> usize {
     revoked
 }
 
+/// Drops the change list rows nobody needs at `now` (see [`records::Db::sweep_changes`]). A
+/// database failure is logged and skipped: the next sweep tries again.
+async fn sweep_changes(state: &AppState, now: OffsetDateTime) {
+    match state.db().sweep_changes(now).await {
+        Ok(0) => {}
+        Ok(dropped) => println!("sharecraft-server: dropped {dropped} old change record(s)"),
+        Err(e) => eprintln!("sharecraft-server: old change records could not be dropped: {e}"),
+    }
+}
+
 /// The running expiry sweeper; dropping it stops it.
 pub(crate) struct Sweeper(JoinHandle<()>);
 
@@ -426,9 +438,16 @@ pub(crate) fn start_sweeper(state: AppState) -> Sweeper {
     Sweeper(tokio::spawn(async move {
         let mut every = tokio::time::interval(SWEEP_EVERY);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut changes_swept: Option<OffsetDateTime> = None;
         loop {
             every.tick().await;
-            sweep_once(&state, OffsetDateTime::now_utc()).await;
+            let now = OffsetDateTime::now_utc();
+            sweep_once(&state, now).await;
+            // The change list DriveCraft sync reads is swept hourly, not every minute.
+            if changes_swept.is_none_or(|last| now - last >= CHANGES_SWEEP_EVERY) {
+                changes_swept = Some(now);
+                sweep_changes(&state, now).await;
+            }
         }
     }))
 }
