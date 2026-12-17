@@ -1288,7 +1288,11 @@ async fn access_then_rename_still_relists() {
         .filter(|r| r.1 == p.secret)
         .map(|r| r.2)
         .collect();
-    assert_eq!(kinds.iter().filter(|k| *k == "access").count(), 1, "{kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "access").count(),
+        1,
+        "{kinds:?}"
+    );
 }
 
 #[tokio::test]

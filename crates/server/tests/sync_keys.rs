@@ -343,7 +343,10 @@ async fn no_sync_route_accepts_the_session_cookie() {
         (Method::POST, format!("/runs/{id}/end")),
         (Method::POST, format!("/libraries/{id}/permissions")),
         (Method::GET, format!("/libraries/{id}/items/{id}/children")),
-        (Method::GET, format!("/libraries/{id}/items/{id}/child?name=x")),
+        (
+            Method::GET,
+            format!("/libraries/{id}/items/{id}/child?name=x"),
+        ),
         (Method::GET, format!("/libraries/{id}/items/{id}/content")),
     ];
     for (method, tail) in routes {
