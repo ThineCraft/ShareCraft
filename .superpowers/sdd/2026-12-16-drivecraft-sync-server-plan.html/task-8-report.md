@@ -63,3 +63,19 @@ GREEN: `cargo xtask test -j 3 -p server --test sync_github --test github_writes 
 ```
 lib 584 passed; github_writes 30 passed; sync_github 7 passed; sync_writes 11 passed
 ```
+
+---
+
+# Fix round 2
+
+## Changes
+1. `sync_runs.rs` rebuilt as one `Registry` (runs by person then id, notes by (library, node)) behind one mutex; every call is O(1). Each run keeps the set of keys noted for it, so replacing or forgetting a note touches only that run; a person's cap (64) scans only that person's runs; a sweep of runs older than 24 h (dropping their notes) runs at most once a minute, not per touch. No scan of the notes map is ever made, and only one mutex exists.
+2. `github_queue.rs`: `cut_by_run` groups a person's entries by run id (first appearance order), so interleaved a1 b1 a2 b2 are two commits; if one item has entries of two runs, queue order is kept (each stretch of one run is a commit).
+
+## Tests
+Unit (sync_runs, on a local `Registry`, so they cannot disturb each other): `a_hundred_thousand_touches_and_notes_stay_fast_and_expired_notes_are_dropped` (100,000 touches and 100,000 notes under 2 s; a later touch sweeps the run and leaves no notes); the earlier ones now use local registries. Unit (github_queue): `interleaved_runs_are_a_commit_each_unless_they_share_an_item`. Integration: `interleaved_runs_are_one_commit_each` (a1 b1 a2 b2, both ended: 4 sent, 2 commits, Desk PC's then Laptop's).
+Command: `cargo xtask test -j 3 -p server --test sync_github --test github_writes --test sync_writes --lib -- --test-threads=3`
+```
+lib 586 passed; github_writes 30 passed; sync_github 8 passed; sync_writes 11 passed
+```
+These tests were written together with the code (no separate RED run this round).

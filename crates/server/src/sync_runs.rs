@@ -11,8 +11,11 @@
 //! the request being served (or forgets an older note when there is none), so a browser edit, or
 //! a write of another PC, made while a run is open is never held for it. Runs and notes are kept
 //! in memory: after a restart, writes made before it go by the queue's usual window.
+//!
+//! Every call is constant time: each run keeps the keys it has noted, and the registry is swept
+//! (finished runs forgotten with their notes) at most once a minute, never per call.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use collab_core::ids::{NodeId, UserId};
@@ -35,6 +38,12 @@ const KEEP: time::Duration = time::Duration::DAY;
 /// The most runs one person has at once; the oldest are forgotten past it.
 const MOST_PER_PERSON: usize = 64;
 
+/// How often the registry is swept of runs gone past [`KEEP`].
+const SWEEP_EVERY: time::Duration = time::Duration::minutes(1);
+
+/// A noted item: (library, node).
+type Key = (Uuid, Uuid);
+
 /// One run of one person.
 struct Run {
     /// The PC the run's writes come from.
@@ -45,6 +54,8 @@ struct Run {
     last_write: OffsetDateTime,
     /// When the run was ended, if it was.
     ended: Option<OffsetDateTime>,
+    /// The items noted for it.
+    keys: HashSet<Key>,
 }
 
 impl Run {
@@ -59,21 +70,134 @@ impl Run {
     }
 }
 
-/// The runs by (person, run id).
-static RUNS: LazyLock<Mutex<HashMap<(Uuid, Uuid), Run>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The run of each queued item's latest change, by (library, node): (person, run id). Taken after
-/// [`RUNS`] when both are.
-static TAGS: LazyLock<Mutex<HashMap<(Uuid, Uuid), (Uuid, Uuid)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn runs() -> MutexGuard<'static, HashMap<(Uuid, Uuid), Run>> {
-    RUNS.lock().unwrap_or_else(PoisonError::into_inner)
+/// The runs and the notes of which run each item's latest change belongs to.
+#[derive(Default)]
+struct Registry {
+    /// Runs by person, then run id.
+    runs: HashMap<Uuid, HashMap<Uuid, Run>>,
+    /// The run of each item's latest change: (person, run id).
+    notes: HashMap<Key, (Uuid, Uuid)>,
+    /// When the registry was last swept.
+    swept: Option<OffsetDateTime>,
 }
 
-fn tags() -> MutexGuard<'static, HashMap<(Uuid, Uuid), (Uuid, Uuid)>> {
-    TAGS.lock().unwrap_or_else(PoisonError::into_inner)
+impl Registry {
+    /// Notes that a write of `tag`'s run is going on at `now`.
+    fn touch(&mut self, tag: &RunTag, now: OffsetDateTime) {
+        self.sweep_if_due(now);
+        let mine = self.runs.entry(tag.user.0).or_default();
+        let run = mine.entry(tag.id).or_insert_with(|| Run {
+            device: tag.device.clone(),
+            started: now,
+            last_write: now,
+            ended: None,
+            keys: HashSet::new(),
+        });
+        run.last_write = now;
+        // One person's runs are bounded, whatever ids they send.
+        if mine.len() > MOST_PER_PERSON
+            && let Some(oldest) = mine
+                .iter()
+                .filter(|(id, _)| **id != tag.id)
+                .min_by_key(|(_, run)| run.last_write)
+                .map(|(id, _)| *id)
+            && let Some(gone) = mine.remove(&oldest)
+        {
+            for key in gone.keys {
+                self.notes.remove(&key);
+            }
+        }
+    }
+
+    /// Forgets the runs gone past [`KEEP`] and their notes, if a minute has passed since the last
+    /// sweep.
+    fn sweep_if_due(&mut self, now: OffsetDateTime) {
+        if self.swept.is_some_and(|at| now - at < SWEEP_EVERY) {
+            return;
+        }
+        self.swept = Some(now);
+        let notes = &mut self.notes;
+        self.runs.retain(|_, mine| {
+            mine.retain(|_, run| {
+                let keep = now - run.last_write < KEEP;
+                if !keep {
+                    for key in &run.keys {
+                        notes.remove(key);
+                    }
+                }
+                keep
+            });
+            !mine.is_empty()
+        });
+    }
+
+    /// A change to the item `key` is queued by a request of `current`'s run, if it has one:
+    /// the item belongs to that run from now; otherwise to none.
+    fn note(&mut self, key: Key, current: Option<(Uuid, Uuid)>) {
+        if let Some((user, id)) = self.notes.remove(&key)
+            && let Some(run) = self.runs.get_mut(&user).and_then(|mine| mine.get_mut(&id))
+        {
+            run.keys.remove(&key);
+        }
+        if let Some((user, id)) = current
+            && let Some(run) = self.runs.get_mut(&user).and_then(|mine| mine.get_mut(&id))
+        {
+            run.keys.insert(key);
+            self.notes.insert(key, (user, id));
+        }
+    }
+
+    fn end(&mut self, user: Uuid, id: Uuid, now: OffsetDateTime) {
+        if let Some(run) = self.runs.get_mut(&user).and_then(|mine| mine.get_mut(&id))
+            && run.ended.is_none()
+        {
+            run.ended = Some(now);
+        }
+    }
+
+    /// The run `entry` belongs to, as (person, run id) with a look at the run: noted by the
+    /// request that queued it, by the same person, within the run's span. Never for a write with
+    /// no note.
+    fn run_of<T>(&self, entry: &QueueEntry, look: impl FnOnce(&Run) -> T) -> Option<T> {
+        let (user, id) = *self.notes.get(&(entry.library.0, entry.node.0))?;
+        if user != entry.by.0 {
+            return None;
+        }
+        let run = self.runs.get(&user)?.get(&id)?;
+        run.covers(entry.made_at).then(|| look(run))
+    }
+
+    fn holds(&self, entry: &QueueEntry, now: OffsetDateTime) -> bool {
+        self.run_of(entry, |run| run.open(now)).unwrap_or(false)
+    }
+
+    fn finished(&self, entry: &QueueEntry) -> bool {
+        self.run_of(entry, |run| run.ended.is_some())
+            .unwrap_or(false)
+    }
+
+    fn id_of(&self, entry: &QueueEntry) -> Option<Uuid> {
+        let (user, id) = *self.notes.get(&(entry.library.0, entry.node.0))?;
+        (user == entry.by.0 && self.runs.get(&user)?.contains_key(&id)).then_some(id)
+    }
+
+    fn device_of(&self, entries: &[&QueueEntry]) -> Option<String> {
+        let mut device: Option<String> = None;
+        for entry in entries {
+            let found = self.run_of(entry, |run| run.device.clone())?;
+            match &device {
+                Some(seen) if *seen != found => return None,
+                _ => device = Some(found),
+            }
+        }
+        device
+    }
+}
+
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+
+fn registry() -> MutexGuard<'static, Registry> {
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The run a request belongs to: the person's, the PC's name and the run's id.
@@ -91,31 +215,7 @@ tokio::task_local! {
 
 /// Notes that a write of `tag`'s run is going on now.
 pub(crate) fn touch(tag: &RunTag) {
-    touch_at(tag, OffsetDateTime::now_utc());
-}
-
-fn touch_at(tag: &RunTag, now: OffsetDateTime) {
-    let mut all = runs();
-    all.retain(|_, run| now - run.last_write < KEEP);
-    tags().retain(|_, (user, run)| all.contains_key(&(*user, *run)));
-    let run = all.entry((tag.user.0, tag.id)).or_insert_with(|| Run {
-        device: tag.device.clone(),
-        started: now,
-        last_write: now,
-        ended: None,
-    });
-    run.last_write = now;
-    // One person's runs are bounded, whatever ids they send.
-    let mine: Vec<(Uuid, OffsetDateTime)> = all
-        .iter()
-        .filter(|((user, _), _)| *user == tag.user.0)
-        .map(|((_, id), run)| (*id, run.last_write))
-        .collect();
-    if mine.len() > MOST_PER_PERSON
-        && let Some((oldest, _)) = mine.into_iter().min_by_key(|(_, at)| *at)
-    {
-        all.remove(&(tag.user.0, oldest));
-    }
+    registry().touch(tag, OffsetDateTime::now_utc());
 }
 
 /// Runs `work` as a request of `tag`'s run, if there is one: what it queues is noted for the run
@@ -147,71 +247,35 @@ pub(crate) async fn around<F: std::future::Future>(tag: Option<RunTag>, work: F)
 /// A change to `node` of `library` is being queued: it belongs to the run of the request being
 /// served, if there is one; otherwise the item is no run's (an older note is forgotten).
 pub(crate) fn tag_entry(library: NodeId, node: NodeId) {
-    let key = (library.0, node.0);
-    match current() {
-        Some(tag) => {
-            tags().insert(key, (tag.user.0, tag.id));
-        }
-        None => {
-            tags().remove(&key);
-        }
-    }
+    let current = current().map(|tag| (tag.user.0, tag.id));
+    registry().note((library.0, node.0), current);
 }
 
 /// Ends the run `id` of `user`, if they have one; nothing happens for any other.
 pub(crate) fn end(user: UserId, id: Uuid) {
-    if let Some(run) = runs().get_mut(&(user.0, id))
-        && run.ended.is_none()
-    {
-        run.ended = Some(OffsetDateTime::now_utc());
-    }
-}
-
-/// The run `entry` belongs to, as (person, run id) and a look at the run: noted by the request
-/// that queued it, by the same person, within the run's span. Never for a write with no note.
-fn run_of<T>(
-    runs: &HashMap<(Uuid, Uuid), Run>,
-    entry: &QueueEntry,
-    look: impl FnOnce(&Run) -> T,
-) -> Option<T> {
-    let (user, id) = *tags().get(&(entry.library.0, entry.node.0))?;
-    if user != entry.by.0 {
-        return None;
-    }
-    let run = runs.get(&(user, id))?;
-    run.covers(entry.made_at).then(|| look(run))
+    registry().end(user.0, id, OffsetDateTime::now_utc());
 }
 
 /// Whether `entry` waits for its run at `now`: it belongs to a run that is open.
 pub(crate) fn holds(entry: &QueueEntry, now: OffsetDateTime) -> bool {
-    run_of(&runs(), entry, |run| run.open(now)).unwrap_or(false)
+    registry().holds(entry, now)
 }
 
 /// Whether `entry` belongs to a run that was ended: it goes at the next turn, without the quiet
 /// time.
 pub(crate) fn finished(entry: &QueueEntry) -> bool {
-    run_of(&runs(), entry, |run| run.ended.is_some()).unwrap_or(false)
+    registry().finished(entry)
 }
 
 /// The run `entry` belongs to, if any: what the commits of one person are cut by.
 pub(crate) fn id_of(entry: &QueueEntry) -> Option<Uuid> {
-    let (user, id) = *tags().get(&(entry.library.0, entry.node.0))?;
-    (user == entry.by.0 && runs().contains_key(&(user, id))).then_some(id)
+    registry().id_of(entry)
 }
 
 /// The PC every one of `entries` was written by, if each belongs to a run and they are runs of
 /// one PC: the commit of them is the run's.
 pub(crate) fn device_of(entries: &[&QueueEntry]) -> Option<String> {
-    let all = runs();
-    let mut device: Option<String> = None;
-    for entry in entries {
-        let found = run_of(&all, entry, |run| run.device.clone())?;
-        match &device {
-            Some(seen) if *seen != found => return None,
-            _ => device = Some(found),
-        }
-    }
-    device
+    registry().device_of(entries)
 }
 
 #[cfg(test)]
@@ -251,73 +315,93 @@ mod tests {
         }
     }
 
+    fn key(library: u128, node: u128) -> Key {
+        (Uuid::from_u128(library), Uuid::from_u128(node))
+    }
+
     /// Notes a change of the node as `tag`'s request would.
-    async fn queued(tag: &RunTag, library: u128, node: u128) {
-        with_run(Some(tag.clone()), async {
-            tag_entry(
-                NodeId(Uuid::from_u128(library)),
-                NodeId(Uuid::from_u128(node)),
-            );
-        })
-        .await;
+    fn queued(reg: &mut Registry, tag: &RunTag, library: u128, node: u128) {
+        reg.note(key(library, node), Some((tag.user.0, tag.id)));
     }
 
-    #[tokio::test]
-    async fn a_run_holds_until_it_ends_or_goes_quiet() {
+    #[test]
+    fn a_run_holds_until_it_ends_or_goes_quiet() {
+        let mut reg = Registry::default();
         let a = tag(101, 1);
-        touch(&a);
-        queued(&a, 1, 11).await;
         let now = OffsetDateTime::now_utc();
+        reg.touch(&a, now);
+        queued(&mut reg, &a, 1, 11);
         let e = entry(a.user, 1, 11, now);
-        assert!(holds(&e, now));
-        assert!(holds(&e, now + time::Duration::seconds(119)));
-        assert!(!holds(&e, now + time::Duration::seconds(121)));
-        end(a.user, a.id);
-        assert!(!holds(&e, now));
-        assert!(finished(&e));
-        assert_eq!(device_of(&[&e]).as_deref(), Some("PC"));
+        assert!(reg.holds(&e, now));
+        assert!(reg.holds(&e, now + time::Duration::seconds(119)));
+        assert!(!reg.holds(&e, now + time::Duration::seconds(121)));
+        reg.end(a.user.0, a.id, now);
+        assert!(!reg.holds(&e, now));
+        assert!(reg.finished(&e));
+        assert_eq!(reg.device_of(&[&e]).as_deref(), Some("PC"));
     }
 
-    #[tokio::test]
-    async fn run_held_at_most_thirty_minutes() {
+    #[test]
+    fn run_held_at_most_thirty_minutes() {
+        let mut reg = Registry::default();
         let a = tag(104, 4);
         let start = OffsetDateTime::now_utc();
         // A write every 119 s for 40 minutes: each keeps the quiet time from ending.
         for n in 0..=20 {
-            touch_at(&a, start + time::Duration::seconds(119 * n));
+            reg.touch(&a, start + time::Duration::seconds(119 * n));
         }
-        queued(&a, 4, 44).await;
+        queued(&mut reg, &a, 4, 44);
         let e = entry(a.user, 4, 44, start + time::Duration::seconds(119 * 20));
-        let last = start + time::Duration::seconds(119 * 20);
-        assert!(holds(&e, start + time::Duration::minutes(29)));
-        assert!(!holds(&e, start + time::Duration::minutes(31)));
-        assert!(last > start + time::Duration::minutes(31), "still writing");
+        assert!(reg.holds(&e, start + time::Duration::minutes(29)));
+        assert!(!reg.holds(&e, start + time::Duration::minutes(31)));
     }
 
-    #[tokio::test]
-    async fn another_person_cannot_end_a_run() {
+    #[test]
+    fn another_person_cannot_end_a_run() {
+        let mut reg = Registry::default();
         let a = tag(102, 2);
-        touch(&a);
-        queued(&a, 2, 22).await;
         let now = OffsetDateTime::now_utc();
+        reg.touch(&a, now);
+        queued(&mut reg, &a, 2, 22);
         let e = entry(a.user, 2, 22, now);
-        end(UserId(Uuid::from_u128(103)), a.id);
-        assert!(holds(&e, now));
-        assert!(!finished(&e));
+        reg.end(Uuid::from_u128(103), a.id, now);
+        assert!(reg.holds(&e, now));
+        assert!(!reg.finished(&e));
         // A write of another person to the same node is not the run's.
-        assert!(!holds(
-            &entry(UserId(Uuid::from_u128(103)), 2, 22, now),
-            now
-        ));
+        assert!(!reg.holds(&entry(UserId(Uuid::from_u128(103)), 2, 22, now), now));
     }
 
-    #[tokio::test]
-    async fn a_change_with_no_run_forgets_the_note() {
+    #[test]
+    fn a_change_with_no_run_forgets_the_note() {
+        let mut reg = Registry::default();
         let a = tag(105, 5);
-        touch(&a);
-        queued(&a, 5, 55).await;
-        tag_entry(NodeId(Uuid::from_u128(5)), NodeId(Uuid::from_u128(55)));
         let now = OffsetDateTime::now_utc();
-        assert!(!holds(&entry(a.user, 5, 55, now), now));
+        reg.touch(&a, now);
+        queued(&mut reg, &a, 5, 55);
+        reg.note(key(5, 55), None);
+        assert!(!reg.holds(&entry(a.user, 5, 55, now), now));
+        assert!(reg.runs[&a.user.0][&a.id].keys.is_empty());
+    }
+
+    #[test]
+    fn a_hundred_thousand_touches_and_notes_stay_fast_and_expired_notes_are_dropped() {
+        let mut reg = Registry::default();
+        let a = tag(106, 6);
+        let start = OffsetDateTime::now_utc();
+        let began = std::time::Instant::now();
+        for n in 0..100_000_u128 {
+            reg.touch(&a, start);
+            queued(&mut reg, &a, 6, n);
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(reg.notes.len(), 100_000);
+        // Long after: the next touch (of another run) sweeps the finished one and its notes.
+        reg.touch(&tag(107, 7), start + KEEP + time::Duration::minutes(2));
+        assert!(reg.notes.is_empty(), "{} notes left", reg.notes.len());
+        assert!(!reg.runs.contains_key(&a.user.0));
     }
 }

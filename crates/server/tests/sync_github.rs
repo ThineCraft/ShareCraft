@@ -278,6 +278,34 @@ async fn two_runs_of_one_person_name_their_own_device() {
 }
 
 #[tokio::test]
+async fn interleaved_runs_are_one_commit_each() {
+    let env = Env::new().await;
+    let desk = key_named(&env, &env.admin, "Desk PC").await;
+    let lap = key_named(&env, &env.admin, "Laptop").await;
+    let (run_a, run_b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let before = env.commits();
+    upload(&env, &desk, Some(&run_a), "a1.txt", b"a1").await;
+    upload(&env, &lap, Some(&run_b), "b1.txt", b"b1").await;
+    upload(&env, &desk, Some(&run_a), "a2.txt", b"a2").await;
+    upload(&env, &lap, Some(&run_b), "b2.txt", b"b2").await;
+    assert_eq!(end(&env, &desk, &run_a).await, StatusCode::NO_CONTENT);
+    assert_eq!(end(&env, &lap, &run_b).await, StatusCode::NO_CONTENT);
+    assert_eq!(env.send_at(Duration::ZERO).await, 4);
+    let commits = env.fake.commits_on("main");
+    assert_eq!(commits.len(), before + 2, "two commits, not four");
+    assert!(
+        commits[1]
+            .message
+            .starts_with("DriveCraft: 2 changes from Desk PC\n")
+    );
+    assert!(
+        commits[0]
+            .message
+            .starts_with("DriveCraft: 2 changes from Laptop\n")
+    );
+}
+
+#[tokio::test]
 async fn a_bad_run_id_is_refused() {
     let env = Env::new().await;
     let key = key_for(&env, &env.admin).await;

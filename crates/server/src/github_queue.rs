@@ -756,17 +756,40 @@ async fn ready(
     Some((ready, acted))
 }
 
-/// `run` (the entries of one person, in queue order) cut into commits by sync run: each stretch
-/// of entries of one DriveCraft run, and each stretch of entries with none, is a commit of its own
-/// (D261).
+/// `run` (the entries of one person, in queue order) cut into commits by sync run (D261).
 fn split_by_sync_run(run: Vec<&QueueEntry>) -> Vec<Vec<&QueueEntry>> {
+    cut_by_run(run, crate::sync_runs::id_of)
+}
+
+/// [`split_by_sync_run`] with `id_of` naming the run of an entry. Each run, and the entries of no
+/// run, make a commit of their own, in order of first appearance, even when their entries are
+/// interleaved in the queue, unless one item has entries of two runs (one may depend on the
+/// other): then each stretch of one run in queue order is a commit.
+fn cut_by_run<'a>(
+    run: Vec<&'a QueueEntry>,
+    id_of: impl Fn(&QueueEntry) -> Option<Uuid>,
+) -> Vec<Vec<&'a QueueEntry>> {
+    let ids: Vec<Option<Uuid>> = run.iter().map(|entry| id_of(entry)).collect();
+    let mut owner: HashMap<NodeId, Option<Uuid>> = HashMap::new();
+    let shared = run
+        .iter()
+        .zip(&ids)
+        .any(|(entry, id)| *owner.entry(entry.node).or_insert(*id) != *id);
     let mut out: Vec<Vec<&QueueEntry>> = Vec::new();
+    let mut places: HashMap<Option<Uuid>, usize> = HashMap::new();
     let mut last = None;
-    for entry in run {
-        let id = crate::sync_runs::id_of(entry);
-        match out.last_mut() {
-            Some(group) if last == Some(id) => group.push(entry),
-            _ => out.push(vec![entry]),
+    for (entry, id) in run.into_iter().zip(ids) {
+        let at = if shared {
+            (last == Some(id)).then(|| out.len().saturating_sub(1))
+        } else {
+            places.get(&id).copied()
+        };
+        match at.and_then(|at| out.get_mut(at)) {
+            Some(group) => group.push(entry),
+            None => {
+                places.insert(id, out.len());
+                out.push(vec![entry]);
+            }
         }
         last = Some(id);
     }
@@ -2168,6 +2191,28 @@ mod tests {
                 next_try_at: None,
             },
         }
+    }
+
+    #[test]
+    fn interleaved_runs_are_a_commit_each_unless_they_share_an_item() {
+        let now = OffsetDateTime::now_utc();
+        let (a, b) = (Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2)));
+        let id_of = |e: &QueueEntry| if e.seq % 2 == 1 { a } else { b };
+        let entries: Vec<QueueEntry> = (1..=4).map(|seq| entry(seq, now)).collect();
+        let seqs = |groups: &[Vec<&QueueEntry>]| -> Vec<Vec<i64>> {
+            groups
+                .iter()
+                .map(|g| g.iter().map(|e| e.seq).collect())
+                .collect()
+        };
+        // a1 b1 a2 b2 on four items: two commits.
+        let groups = cut_by_run(entries.iter().collect(), id_of);
+        assert_eq!(seqs(&groups), vec![vec![1, 3], vec![2, 4]]);
+        // The fourth entry is about the first one's item: queue order is kept.
+        let mut same = entries.clone();
+        same[3].node = same[0].node;
+        let groups = cut_by_run(same.iter().collect(), id_of);
+        assert_eq!(seqs(&groups), vec![vec![1], vec![2], vec![3], vec![4]]);
     }
 
     #[test]
