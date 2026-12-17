@@ -419,10 +419,15 @@ async fn start_session(state: AppState, user: User, body: StartBody) -> Result<R
     }
     // When the file was last modified where it came from: an RFC 3339 time.
     let modified = match body.modified.as_deref() {
-        Some(text) => Some(
-            OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-                .map_err(|_| ApiError::InvalidRequest)?,
-        ),
+        Some(text) => {
+            let at = OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| ApiError::InvalidRequest)?;
+            // Any past time is fine; a clock that is a little ahead is allowed for.
+            if at > OffsetDateTime::now_utc() + MODIFIED_AHEAD {
+                return Err(ApiError::InvalidRequest);
+            }
+            Some(at)
+        }
         None => None,
     };
     if body.size > state.config().max_file_bytes {
@@ -1237,12 +1242,14 @@ async fn finish_new_file(
     // A version written was counted with its commit.
     release_unless_external(state, session, reservation).await;
     Ok(match created? {
-        Created::Done { doc, mut body } => {
-            if let (Some(at), false) = (session.modified, external)
-                && let Ok(Some(document)) = state.db().document(doc).await
-                && let Some(revision) = document.revision
-            {
-                stamp_modified(state, doc, &revision, at).await;
+        Created::Done {
+            doc,
+            revision,
+            mut body,
+        } => {
+            // The revision this upload made, not whatever is current by now.
+            if let (Some(at), Some(revision), false) = (session.modified, revision, external) {
+                stamp_modified(state, doc, &revision.to_string(), at).await;
             }
             completed(state, user, doc, session, false);
             add_renamed(&mut body, renamed.as_deref(), &name);
@@ -1313,29 +1320,17 @@ async fn save_upload(
     Ok(save_answer(reply))
 }
 
-/// How many times, and how far apart, a revision not recorded yet is looked for to give it its
-/// modified time: its row is written by the document's recorder just after the save answers.
-const STAMP_ATTEMPTS: u32 = 100;
-const STAMP_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// How far ahead of the server's clock a `modified` time may be: a day.
+const MODIFIED_AHEAD: time::Duration = time::Duration::days(1);
 
-/// Keeps `at` (when the uploader's file was last modified) as the modified time of `revision` of
-/// `doc`, once the revision is recorded. A failure is logged: the version is saved, and the time
-/// of saving is what the change list then reports.
+/// Keeps `at` (when the uploader's file was last modified) as the modified time of `revision`,
+/// the one this upload made, of `doc`. It is written at once, whether or not the document's
+/// recorder has written the revision's row yet. A failure is logged: the version is saved, and
+/// the time of saving is what the change list then reports.
 async fn stamp_modified(state: &AppState, doc: DocId, revision: &str, at: OffsetDateTime) {
-    for _ in 0..STAMP_ATTEMPTS {
-        match state.db().set_revision_modified(doc, revision, at).await {
-            Ok(true) => return,
-            Ok(false) => tokio::time::sleep(STAMP_WAIT).await,
-            Err(e) => {
-                eprintln!("sharecraft-server: database failure: {e}");
-                return;
-            }
-        }
+    if let Err(e) = state.db().set_revision_modified(doc, revision, at).await {
+        eprintln!("sharecraft-server: database failure: {e}");
     }
-    eprintln!(
-        "sharecraft-server: revision {revision} of document {} was never recorded to take its modified time",
-        doc.0
-    );
 }
 
 /// Records `upload.completed` for the session that made `doc`, or a new version of it.

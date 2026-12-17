@@ -313,7 +313,7 @@ impl Db {
                     (select b.sha256 from blob_refs b \
                       where b.doc_id = n.id and b.revision = d.revision and not b.pending \
                       limit 1) as stored_sha, \
-                    coalesce(r.modified_at, d.revised_at) as modified_at, \
+                    coalesce(m.modified_at, d.revised_at) as modified_at, \
                     (select max(c.seq) from node_changes c where c.node_id = n.id) as seq, \
                     (i.node_id is not null or w.node_id is not null) as external, \
                     i.revision as item_revision, i.size as item_size, \
@@ -322,6 +322,8 @@ impl Db {
                     w.revision as write_revision, w.size as write_size, w.sha256 as write_sha \
              from nodes n left join documents d on d.id = n.id \
                   left join revisions r on r.revision = d.revision \
+                  left join revision_modified m on m.document_id = n.id \
+                       and m.revision = d.revision \
                   left join (source_items i join library_sources s on s.library_id = i.library_id \
                        and (s.kind in ('share', 's3', 'sharepoint') \
                             or (s.kind = 'github' and s.mode = 'read_write' \

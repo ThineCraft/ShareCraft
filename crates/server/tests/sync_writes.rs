@@ -332,6 +332,143 @@ async fn upload_with_device_key_and_modified_time() {
     }
 }
 
+/// `now` moved by `by`, as RFC 3339 text.
+fn from_now(by: time::Duration) -> String {
+    (time::OffsetDateTime::now_utc() + by)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn modified_time_lands_on_this_uploads_revision() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    let db = w.server.records_db();
+    let at = |text: &str| {
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).unwrap()
+    };
+
+    // A new file: its first revision has the time as soon as the upload finishes.
+    let first = bytes(5_000, 1);
+    let (status, body) = w
+        .upload_new(&key, &w.library, "a.pdf", &first, Some("2020-01-02T03:04:05Z"))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    let doc = DocId(id.parse().unwrap());
+    let one = db.document(doc).await.unwrap().unwrap().revision.unwrap();
+    assert_eq!(
+        db.revision_modified(doc, &one).await.unwrap(),
+        Some(at("2020-01-02T03:04:05Z"))
+    );
+
+    // A new version: the time belongs to the revision the finish answers, with no wait for the
+    // recorder, and the first revision keeps its own.
+    let more = bytes(6_000, 2);
+    let (status, body) = w
+        .upload_version(&key, &id, &one, &more, Some("2021-06-07T08:09:10Z"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let two = body["revision"].as_str().unwrap().to_owned();
+    assert_ne!(one, two);
+    assert_eq!(
+        db.revision_modified(doc, &two).await.unwrap(),
+        Some(at("2021-06-07T08:09:10Z"))
+    );
+    assert_eq!(
+        db.revision_modified(doc, &one).await.unwrap(),
+        Some(at("2020-01-02T03:04:05Z"))
+    );
+
+    // A later version sent without a time gets none of its own, and shows its save time.
+    let last = bytes(7_000, 3);
+    let (status, body) = w.upload_version(&key, &id, &two, &last, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let three = body["revision"].as_str().unwrap().to_owned();
+    assert_eq!(db.revision_modified(doc, &three).await.unwrap(), None);
+    let item = w.item_of_size(&key, &id, last.len()).await;
+    assert_ne!(item["modified"], "2021-06-07T08:09:10Z", "{item}");
+}
+
+#[tokio::test]
+async fn first_version_of_a_file_without_one_is_sent_with_no_base() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    // A file made empty in the browser has no revision: its `version` reads "".
+    let (status, made) = w
+        .call(
+            Method::POST,
+            "/api/docs",
+            Some(json!({ "parent": w.library, "name": "empty.xlsx", "editor": "gridcraft" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_owned();
+    let (_, item) = w.item(&key, &id).await;
+    assert_eq!(item["version"], "", "{item}");
+    let content = bytes(300, 1);
+
+    // `base: ""` is no revision id: refused, nothing started.
+    let refused = w
+        .start(&key, json!({ "doc": id, "base": "" }), &content)
+        .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["error"], "bad_request", "{body}");
+
+    // Without `base` the upload is accepted and makes the file's first version.
+    let started = w.start(&key, json!({ "doc": id }), &content).await;
+    assert_eq!(started.status(), StatusCode::CREATED);
+    let session = started.json::<Value>().await.unwrap();
+    assert!(session["base"].is_null(), "{session}");
+    let upload = session["id"].as_str().unwrap().to_owned();
+    w.send(&key, &upload, &content).await;
+    let (status, body) = w.finish(&key, &upload).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let item = w.item_of_size(&key, &id, content.len()).await;
+    assert_eq!(item["version"], body["revision"], "{item}");
+}
+
+#[tokio::test]
+async fn modified_time_in_the_far_future_is_refused() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    let content = bytes(100, 1);
+
+    // More than a day ahead: refused, for a new file and for a new version alike.
+    for text in [
+        from_now(time::Duration::days(2)),
+        "9999-01-01T00:00:00Z".to_owned(),
+    ] {
+        let refused = w
+            .start(
+                &key,
+                json!({ "parent": w.library, "name": "x.pdf", "modified": text }),
+                &content,
+            )
+            .await;
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        let body: Value = refused.json().await.unwrap();
+        assert_eq!(body["error"], "invalid_request", "{body}");
+    }
+
+    // Hours ahead (a PC whose clock is a little fast) and any past time are fine.
+    for text in [
+        from_now(time::Duration::hours(12)),
+        from_now(-time::Duration::days(3650)),
+        "1970-01-01T00:00:00Z".to_owned(),
+    ] {
+        let started = w
+            .start(
+                &key,
+                json!({ "parent": w.library, "name": "y.pdf", "modified": text }),
+                &content,
+            )
+            .await;
+        assert_eq!(started.status(), StatusCode::CREATED, "{text}");
+    }
+}
+
 #[tokio::test]
 async fn device_key_and_cookie_do_not_mix_on_uploads() {
     let w = world().await;

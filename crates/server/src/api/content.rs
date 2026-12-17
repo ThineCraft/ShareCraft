@@ -1636,8 +1636,13 @@ pub(crate) async fn create_blank_external(
 
 /// What [`create_uploaded`] made.
 pub(crate) enum Created {
-    /// The document `doc`, with its first revision; `body` describes it.
-    Done { doc: DocId, body: Value },
+    /// The document `doc`, with its first revision `revision` (none for a file staged for a
+    /// source, which has no revision of its own, and for a folder); `body` describes it.
+    Done {
+        doc: DocId,
+        revision: Option<RevisionId>,
+        body: Value,
+    },
     /// The document was made but its content could not be stored: the answer to give.
     Failed(Response),
 }
@@ -1750,7 +1755,11 @@ pub(crate) async fn create_uploaded(
         "editor": document.editor,
         "access": access,
     });
-    Ok(Created::Done { doc: id, body })
+    Ok(Created::Done {
+        doc: id,
+        revision: Some(revision),
+        body,
+    })
 }
 
 /// The `Content-Disposition` of a download of the file `name`: an attachment, with an ASCII

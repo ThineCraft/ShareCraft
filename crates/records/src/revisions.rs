@@ -231,14 +231,6 @@ impl Db {
                     .await?;
             }
         }
-        // Git does not hold the modified times an uploader sent: they are kept across the rebuild.
-        let modified: Vec<(String, OffsetDateTime)> = sqlx::query_as(
-            "select revision, modified_at from revisions \
-             where document_id = $1 and modified_at is not null",
-        )
-        .bind(doc.0)
-        .fetch_all(&mut *tx)
-        .await?;
         sqlx::query("delete from revisions where document_id = $1")
             .bind(doc.0)
             .execute(&mut *tx)
@@ -247,16 +239,6 @@ impl Db {
         for (position, r) in (1..).zip(history) {
             insert(&mut tx, r, position, parent).await?;
             parent = Some(&r.revision);
-        }
-        for (revision, at) in &modified {
-            sqlx::query(
-                "update revisions set modified_at = $3 where document_id = $1 and revision = $2",
-            )
-            .bind(doc.0)
-            .bind(revision)
-            .bind(at)
-            .execute(&mut *tx)
-            .await?;
         }
         match history.last() {
             Some(newest) => set_current(&mut tx, newest).await?,
@@ -274,23 +256,41 @@ impl Db {
     }
 
     /// Keeps `at` as the modified time of `revision` of `doc` (the time its content was last
-    /// modified where it came from, which the change list reports). Whether the revision is
-    /// recorded yet: `false` changes nothing.
+    /// modified where it came from, which the change list reports). It is kept apart from the
+    /// revision index, so it can be set before the recorder has written the revision's row, and
+    /// survives the index being rebuilt from Git, which does not hold it.
     pub async fn set_revision_modified(
         &self,
         doc: DocId,
         revision: &str,
         at: OffsetDateTime,
-    ) -> Result<bool, DbError> {
-        let done = sqlx::query(
-            "update revisions set modified_at = $3 where document_id = $1 and revision = $2",
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "insert into revision_modified (document_id, revision, modified_at) \
+             values ($1, $2, $3) \
+             on conflict (document_id, revision) do update set modified_at = excluded.modified_at",
         )
         .bind(doc.0)
         .bind(revision)
         .bind(at)
         .execute(self.pool())
         .await?;
-        Ok(done.rows_affected() > 0)
+        Ok(())
+    }
+
+    /// The modified time kept for `revision` of `doc`, if one was sent with it.
+    pub async fn revision_modified(
+        &self,
+        doc: DocId,
+        revision: &str,
+    ) -> Result<Option<OffsetDateTime>, DbError> {
+        Ok(sqlx::query_scalar(
+            "select modified_at from revision_modified where document_id = $1 and revision = $2",
+        )
+        .bind(doc.0)
+        .bind(revision)
+        .fetch_optional(self.pool())
+        .await?)
     }
 
     /// `doc`'s recorded revisions, oldest first.

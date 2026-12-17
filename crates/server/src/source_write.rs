@@ -643,7 +643,11 @@ pub(crate) async fn create_staged(
         "access": access,
         "saving": true,
     });
-    Ok(Created::Done { doc: id, body })
+    Ok(Created::Done {
+        doc: id,
+        revision: None,
+        body,
+    })
 }
 
 /// The library of `parent` and the library-relative path of the folder `parent` is (empty, or
@@ -3428,6 +3432,7 @@ async fn across_make(
 ) -> Result<Created, ApiError> {
     let folder_made = |id: NodeId| Created::Done {
         doc: DocId(id.0),
+        revision: None,
         body: Value::Null,
     };
     let Some(file) = &item.file else {
