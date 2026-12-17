@@ -598,6 +598,22 @@ const ROUTES: &[(&str, Decision)] = &[
         "POST /hooks/github/{library}",
         Allowed("only wakes the sync worker, which keeps the library in step with its branch"),
     ),
+    // The device keys of DriveCraft (sync.rs): they name a person's PCs, never a node.
+    ("GET /connect-device", Read),
+    (
+        "POST /api/devices/codes",
+        Allowed("makes a one-time code for a PC to ask for its key; no library is touched"),
+    ),
+    ("GET /api/me/devices", Read),
+    (
+        "DELETE /api/me/devices/{id}",
+        Allowed("removes one of the person's own PC keys; no library is touched"),
+    ),
+    ("GET /api/users/{id}/devices", Read),
+    (
+        "DELETE /api/users/{id}/devices/{key}",
+        Allowed("an administrator removes a PC key; no library is touched"),
+    ),
 ];
 
 /// The routers nested or merged into the server's, besides the routes above, as the source
@@ -609,6 +625,14 @@ const MOUNTS: &[&str] = &[
     "nest(\"/api\",api::router().layer(middleware::from_fn_with_state(state.clone(),library_events::announce_changes,)),)",
     "merge(editors::router(state.clone()))",
     "fallback_service(files)",
+    // api/mod.rs: the DriveCraft sync interface, `/api/sync/v1` (api/sync.rs). Not parsed here.
+    // Its routes that change nodes (PATCH and DELETE item, folders, and the uploads of the
+    // upload routes) go through the same tree and node functions as the browser's, and are
+    // shown to refuse a read-only connected library by `read_only_library_refuses_writes` in
+    // tests/sync_writes.rs (folder create, upload start, item PATCH and DELETE) and by the
+    // connected-library writes of tests/sync_sources.rs (S3 write queue). Its read routes
+    // change nothing; `POST /runs/{id}/end` and `POST /keys` touch no library.
+    "nest(\"/sync/v1\",sync::router())",
     // api/mod.rs: the link routes, parsed from links.rs.
     "nest(\"/l\",crate::links::api_router())",
     // editors.rs: an installed editor's static files, read only.
@@ -739,7 +763,7 @@ fn matching(body: &str, open: usize) -> usize {
     panic!("unbalanced parentheses in the router source")
 }
 
-/// The HTTP methods a route's method router names (`get(Ã¢â‚¬Â¦).post(Ã¢â‚¬Â¦)`), in order.
+/// The HTTP methods a route's method router names (`get(ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦).post(ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦)`), in order.
 fn methods(text: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
     for (word, method) in [
@@ -818,7 +842,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 225, "the number of registered routes changed");
+    assert_eq!(routes.len(), 231, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

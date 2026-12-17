@@ -1163,6 +1163,51 @@ async fn read_only_library_refuses_writes() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "source_read_only");
 
+    // An item that is there (a connected library holds what its source does, so it is put in
+    // the database directly) is neither renamed nor deleted.
+    let kept = Uuid::new_v4().to_string();
+    sqlx::query(
+        "insert into nodes (id, kind, parent_id, site_id, name, created_by, created_at) \
+         values ($1, 'folder', $2, $3, 'Kept', $4, now())",
+    )
+    .bind(kept.parse::<Uuid>().unwrap())
+    .bind(library.parse::<Uuid>().unwrap())
+    .bind(w.site.parse::<Uuid>().unwrap())
+    .bind(w.root.id.0)
+    .execute(w.server.records_db().test_pool())
+    .await
+    .unwrap();
+    let item = w
+        .sync(
+            &key,
+            Method::GET,
+            &format!("/api/sync/v1/libraries/{library}/items/{kept}"),
+            None,
+        )
+        .await
+        .1;
+    let version = item["version"].as_str().unwrap().to_owned();
+    let (status, body) = w
+        .sync(
+            &key,
+            Method::PATCH,
+            &format!("/api/sync/v1/libraries/{library}/items/{kept}"),
+            Some(json!({ "name": "Renamed", "version": version })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "source_read_only");
+    let (status, body) = w
+        .sync(
+            &key,
+            Method::DELETE,
+            &format!("/api/sync/v1/libraries/{library}/items/{kept}?version={version}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "source_read_only");
+
     let content = bytes(100, 1);
     let started = w
         .start(
