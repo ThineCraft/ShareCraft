@@ -31,6 +31,14 @@ function itemTitle(detail) {
   return detail?.title ? `“${detail.title}”` : 'an item';
 }
 
+/** A computer a person connected for sync: "the computer “Ann's laptop”", or 'a computer' (`article`
+ * false: "computer “Ann's laptop”", or 'computer', for a sentence that supplies its own article). */
+function deviceText(detail, article = true) {
+  const name = detail?.device ? ` “${detail.device}”` : '';
+  if (!article) return `computer${name}`;
+  return name ? `the computer${name}` : 'a computer';
+}
+
 /**
  * A plain sentence for `event` ({ kind, actor, subject, node, detail }): who did what, to whom or
  * to which item. Kinds without their own sentence say what happened in words made from the kind.
@@ -69,6 +77,13 @@ export function eventSentence(event) {
       return `${actor} set a new password for ${subject}`;
     case 'user.signed_out':
       return `${actor} signed ${subject} out everywhere`;
+    case 'device.added':
+      return `${actor} connected ${deviceText(detail)}`;
+    case 'device.removed':
+      // The person's own computer, or an administrator removing someone else's.
+      return event.actor?.id && event.subject?.id && event.actor.id !== event.subject.id
+        ? `${actor} removed ${subject}’s ${deviceText(detail, false)}`
+        : `${actor} removed their ${deviceText(detail, false)}`;
     case 'group.member_added':
       return `${actor} added ${subject} to a group`;
     case 'group.member_removed':

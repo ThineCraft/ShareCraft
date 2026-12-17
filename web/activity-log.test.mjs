@@ -52,6 +52,16 @@ test('eventSentence: people, sign-ins, settings and a fallback', () => {
   assert.equal(settingName(undefined), 'a setting');
 });
 
+test('eventSentence: computers connected for sync and removed again', () => {
+  const pc = { device: "Ann's laptop" };
+  assert.equal(eventSentence({ kind: 'device.added', actor: ann, subject: ann, detail: pc }), 'Ann connected the computer “Ann\'s laptop”');
+  assert.equal(eventSentence({ kind: 'device.added', actor: ann, subject: ann, detail: {} }), 'Ann connected a computer');
+  // Their own computer, and an administrator removing someone else's.
+  assert.equal(eventSentence({ kind: 'device.removed', actor: ann, subject: ann, detail: pc }), 'Ann removed their computer “Ann\'s laptop”');
+  assert.equal(eventSentence({ kind: 'device.removed', actor: bob, subject: ann, detail: pc }), 'Bob removed Ann’s computer “Ann\'s laptop”');
+  assert.equal(eventSentence({ kind: 'device.removed', actor: bob, subject: ann, detail: {} }), 'Bob removed Ann’s computer');
+});
+
 test('eventTone marks lock-outs and refusals', () => {
   assert.equal(eventTone('sign_in.locked'), 'stop');
   assert.equal(eventTone('sign_in.failed'), 'warn');
