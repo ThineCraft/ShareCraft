@@ -240,7 +240,7 @@ fn test(args: impl Iterator<Item = OsString>) -> Result<()> {
 
 /// Runs the scale tests in `crates/server/tests/scale.rs`, which are ignored by `cargo test`:
 /// in a debug build, as their thresholds assume, one at a time so their times do not mix,
-/// with their output shown.
+/// with their output shown. Then the ignored test of the change list in `sync_changes.rs`.
 fn scale() -> Result<()> {
     let root = workspace_root()?;
     load_env(&root)?;
@@ -250,6 +250,18 @@ fn scale() -> Result<()> {
         "server",
         "--test",
         "scale",
+        "--",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]))?;
+    // The change list of a library of 100,000 files (`crates/server/tests/sync_changes.rs`).
+    run(cargo(&root).args([
+        "test",
+        "-p",
+        "server",
+        "--test",
+        "sync_changes",
         "--",
         "--ignored",
         "--nocapture",

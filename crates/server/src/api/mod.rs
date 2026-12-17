@@ -30,6 +30,7 @@ pub(crate) mod setup_command;
 mod sites;
 mod sources;
 mod sync;
+mod sync_items;
 mod templates;
 pub(crate) mod uploads;
 
@@ -966,6 +967,9 @@ pub(crate) enum ApiError {
     /// 422 `invalid_redirect`: the address a PC asked to be sent back to is not a loopback
     /// address, so no one-time code is made for it.
     InvalidRedirect,
+    /// 410 `start_again`: the bookmark is older than the library's change list reaches (or is not
+    /// one), so the library must be listed afresh.
+    StartAgain,
     /// 503: the database failed.
     Unavailable,
 }
@@ -1210,9 +1214,8 @@ impl ApiError {
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
             ApiError::SyncOff => (StatusCode::FORBIDDEN, "sync_off"),
             ApiError::InvalidCode => (StatusCode::BAD_REQUEST, "invalid_code"),
-            ApiError::InvalidRedirect => {
-                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_redirect")
-            }
+            ApiError::InvalidRedirect => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_redirect"),
+            ApiError::StartAgain => (StatusCode::GONE, "start_again"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }

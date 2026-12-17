@@ -14,6 +14,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::events::{NewEvent, record};
+use crate::tree::NodeKind;
 use crate::{Db, DbError};
 
 /// How many days the rows for deleted and purged items are kept.
@@ -241,6 +242,83 @@ impl Db {
     }
 }
 
+/// What an item of the change list is made of, as the database holds it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncNodeFacts {
+    /// The node.
+    pub id: NodeId,
+    /// What it is.
+    pub kind: NodeKind,
+    /// Its parent; `None` for a site.
+    pub parent: Option<NodeId>,
+    /// Its name.
+    pub name: String,
+    /// Whether it has its own permissions (is a scope).
+    pub unique_scope: bool,
+    /// Whether it is in the recycle bin itself.
+    pub deleted: bool,
+    /// The library it is in now (itself, for a library); `None` outside any.
+    pub library: Option<NodeId>,
+    /// A file's current revision; `None` for a folder or a file never saved.
+    pub revision: Option<String>,
+    /// The size of that revision, if known.
+    pub size: Option<i64>,
+    /// When the current revision was made.
+    pub revised_at: Option<OffsetDateTime>,
+    /// When the node was made.
+    pub created_at: OffsetDateTime,
+    /// The number of the newest change recorded for the node, in any library.
+    pub seq: Option<i64>,
+}
+
+impl Db {
+    /// The current facts of the nodes `ids`, in one read. A node that is gone for good is left
+    /// out. Whoever may see it is the caller's to check.
+    pub async fn sync_node_facts(
+        &self,
+        ids: &[NodeId],
+    ) -> Result<std::collections::HashMap<NodeId, SyncNodeFacts>, DbError> {
+        let ids: Vec<Uuid> = ids.iter().map(|id| id.0).collect();
+        let rows = sqlx::query(
+            "select n.id, n.kind, n.parent_id, n.name, n.unique_scope, n.created_at, \
+                    (n.deleted_at is not null) as deleted, node_library(n.id) as library, \
+                    d.revision, r.size, d.revised_at, \
+                    (select max(c.seq) from node_changes c where c.node_id = n.id) as seq \
+             from nodes n left join documents d on d.id = n.id \
+                  left join revisions r on r.revision = d.revision \
+             where n.id = any($1) and n.purged_at is null",
+        )
+        .bind(&ids)
+        .fetch_all(self.pool())
+        .await?;
+        let mut found = std::collections::HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let kind: String = row.try_get("kind")?;
+            let kind = NodeKind::parse(&kind)
+                .ok_or_else(|| DbError::new(format!("unknown node kind {kind}")))?;
+            let id = NodeId(row.try_get("id")?);
+            found.insert(
+                id,
+                SyncNodeFacts {
+                    id,
+                    kind,
+                    parent: row.try_get::<Option<Uuid>, _>("parent_id")?.map(NodeId),
+                    name: row.try_get("name")?,
+                    unique_scope: row.try_get("unique_scope")?,
+                    deleted: row.try_get("deleted")?,
+                    library: row.try_get::<Option<Uuid>, _>("library")?.map(NodeId),
+                    revision: row.try_get("revision")?,
+                    size: row.try_get("size")?,
+                    revised_at: row.try_get("revised_at")?,
+                    created_at: row.try_get("created_at")?,
+                    seq: row.try_get("seq")?,
+                },
+            );
+        }
+        Ok(found)
+    }
+}
+
 /// How many days after its last use a device key stops working (D249).
 pub const DEVICE_KEY_DAYS: i64 = 90;
 /// How many seconds a one-time code can be redeemed after it is made.
@@ -342,7 +420,9 @@ pub fn is_loopback_redirect(redirect: &str) -> bool {
             !digits.is_empty()
                 && digits.len() <= 5
                 && digits.bytes().all(|b| b.is_ascii_digit())
-                && digits.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n))
+                && digits
+                    .parse::<u32>()
+                    .is_ok_and(|n| (1..=65535).contains(&n))
         }
     }
 }

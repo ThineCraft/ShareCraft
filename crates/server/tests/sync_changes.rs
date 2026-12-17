@@ -711,3 +711,577 @@ async fn sweep_keeps_newest_and_raises_floor() {
     );
     assert_eq!(db.sweep_changes(later).await.unwrap(), 0);
 }
+
+// ---- The change list over HTTP, as DriveCraft reads it (design 5.3, D252 to D254). ----
+
+const REDIRECT: &str = "http://127.0.0.1:50321/";
+
+impl World {
+    /// Gives `user` the role `role` on `node`.
+    async fn grant(&self, node: &str, user: &TestUser, role: &str) {
+        let (status, body) = self
+            .call(
+                Method::PUT,
+                &format!("/api/nodes/{node}/access"),
+                Some(json!({ "email": user.email, "role": role })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    /// Removes `user`'s own assignment on `node` (breaking its inheritance first).
+    async fn unshare(&self, node: &str, user: &TestUser) {
+        let (status, body) = self
+            .call(
+                Method::DELETE,
+                &format!("/api/nodes/{node}/access/user/{}", user.id.0),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    /// The key of `user`'s PC, signed in as DriveCraft does.
+    async fn key_for(&self, user: &TestUser) -> String {
+        let verifier = format!("verifier-{}", Uuid::new_v4().simple());
+        let code = self
+            .server
+            .records_db()
+            .add_device_code(
+                user.id,
+                "Test PC",
+                &records::pkce_challenge(&verifier),
+                REDIRECT,
+            )
+            .await
+            .unwrap();
+        let answer = reqwest::Client::new()
+            .post(self.server.url("/api/sync/v1/keys"))
+            .json(&json!({ "code": code, "verifier": verifier }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body: Value = answer.json().await.unwrap();
+        body["key"].as_str().unwrap().to_owned()
+    }
+
+    /// `GET /api/sync/v1/libraries/{library}/changes{query}` with `key`: status and body text.
+    async fn sync(&self, key: &str, library: &str, query: &str) -> (StatusCode, String) {
+        let answer = reqwest::Client::builder()
+            .timeout(common::TIMEOUT)
+            .build()
+            .unwrap()
+            .get(
+                self.server
+                    .url(&format!("/api/sync/v1/libraries/{library}/changes{query}")),
+            )
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        (answer.status(), answer.text().await.unwrap())
+    }
+
+    /// Makes `names` files in `parent` straight in the database (fast, for the big libraries).
+    async fn add_files(&self, parent: &str, names: &[String]) -> Vec<String> {
+        let ids: Vec<Uuid> = names.iter().map(|_| Uuid::new_v4()).collect();
+        let pool = self.server.records_db().test_pool().clone();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "insert into nodes (id, kind, parent_id, site_id, name, created_by, created_at) \
+             select t.id, 'document', $3, $4, t.name, $5, now() \
+             from unnest($1::uuid[], $2::text[]) as t(id, name)",
+        )
+        .bind(&ids)
+        .bind(names)
+        .bind(parent.parse::<Uuid>().unwrap())
+        .bind(self.site.parse::<Uuid>().unwrap())
+        .bind(self.root.id.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into documents (id, name, created_by, created_at, editor) \
+             select t.id, t.name, $3, now(), 'text' \
+             from unnest($1::uuid[], $2::text[]) as t(id, name)",
+        )
+        .bind(&ids)
+        .bind(names)
+        .bind(self.root.id.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        ids.iter().map(ToString::to_string).collect()
+    }
+}
+
+/// Everything a full listing answered.
+struct Listing {
+    items: Vec<Value>,
+    /// How many items each page held.
+    pages: Vec<usize>,
+    bookmark: String,
+    /// The text of every answer, for checking what was never said.
+    raw: String,
+}
+
+/// Lists the library as `key` does: from the top, page after page, until the bookmark.
+async fn list_all(w: &World, key: &str, library: &str) -> Listing {
+    let mut listing = Listing {
+        items: Vec::new(),
+        pages: Vec::new(),
+        bookmark: String::new(),
+        raw: String::new(),
+    };
+    let mut query = String::new();
+    loop {
+        let (status, text) = w.sync(key, library, &query).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        let items = body["items"].as_array().unwrap();
+        listing.pages.push(items.len());
+        listing.items.extend(items.iter().cloned());
+        listing.raw.push_str(&text);
+        match (body["next"].as_str(), body["bookmark"].as_str()) {
+            (Some(next), None) => query = format!("?page={next}"),
+            (None, Some(bookmark)) => {
+                bookmark.clone_into(&mut listing.bookmark);
+                return listing;
+            }
+            other => panic!("exactly one of next and bookmark: {other:?} {text}"),
+        }
+    }
+}
+
+/// How often `id` is among `items`.
+fn count(items: &[Value], id: &str) -> usize {
+    items.iter().filter(|item| item["id"] == id).count()
+}
+
+/// The item for `id`.
+fn item<'a>(items: &'a [Value], id: &str) -> &'a Value {
+    items
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap_or_else(|| panic!("no item {id} in {items:?}"))
+}
+
+/// Reads the changes from `bookmark`, and again from each answer's bookmark, until `done` is
+/// satisfied by everything read so far: other tests' open transactions can hold the horizon back
+/// for a moment, so a change may come a read or two late. Answers every read's `bookmark` only
+/// (never `next`). Returns the items, the bookmark to go on from and the text of every answer.
+async fn read_until(
+    w: &World,
+    key: &str,
+    library: &str,
+    mut bookmark: String,
+    done: impl Fn(&[Value]) -> bool,
+) -> (Vec<Value>, String, String) {
+    let mut all = Vec::new();
+    let mut raw = String::new();
+    for _ in 0..100 {
+        let (status, text) = w.sync(key, library, &format!("?after={bookmark}")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert!(body["next"].is_null(), "{text}");
+        all.extend(body["items"].as_array().unwrap().iter().cloned());
+        raw.push_str(&text);
+        bookmark = body["bookmark"].as_str().unwrap().to_owned();
+        if done(&all) {
+            return (all, bookmark, raw);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the changes never came: {all:?}");
+}
+
+/// A library of 1,203 items: folders A, B and C, one file in A and 1,199 below the library.
+/// Answers the file inside A and the ids of those at the top, in name order.
+async fn big_library(w: &World) -> (String, Vec<String>) {
+    let a = w.folder(&w.library, "A").await;
+    w.folder(&w.library, "B").await;
+    w.folder(&w.library, "C").await;
+    let inside = w.file(&a, "inside.xlsx").await;
+    let names: Vec<String> = (0..1199).map(|n| format!("f{n:04}.txt")).collect();
+    let top = w.add_files(&w.library, &names).await;
+    (inside, top)
+}
+
+#[tokio::test]
+async fn first_listing_pages_and_ends_with_a_bookmark() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    let (inside, top) = big_library(&w).await;
+
+    let listing = list_all(&w, &key, &w.library).await;
+    assert_eq!(listing.pages, vec![500, 500, 203]);
+    assert_eq!(listing.items.len(), 1203);
+    // Every item once, and every parent (the library at the top) listed before its contents.
+    let mut seen = std::collections::HashSet::from([w.library.clone()]);
+    for item in &listing.items {
+        let id = item["id"].as_str().unwrap().to_owned();
+        assert!(
+            seen.contains(item["parent"].as_str().unwrap()),
+            "parent after child: {item}"
+        );
+        assert!(seen.insert(id), "twice: {item}");
+        assert_eq!(item["removed"], false);
+        assert_eq!(item["no_access"], false);
+    }
+    assert_eq!(
+        item(&listing.items, &inside)["parent"],
+        listing.items[0]["id"]
+    );
+    assert_eq!(listing.items[0]["kind"], "folder");
+    assert_eq!(listing.items[0]["name"], "A");
+    assert_eq!(item(&listing.items, &top[0])["kind"], "file");
+    assert!(!listing.bookmark.is_empty());
+
+    // A first listing that is not past the end, and a library nobody may open.
+    let stranger = w.server.user("Stranger").await;
+    let other = w.key_for(&stranger).await;
+    let (status, text) = w.sync(&other, &w.library, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+    let (status, _) = w.sync(&other, &w.library, "?page=!!").await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn listing_misses_nothing_changed_during_it() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    // (The file in folder A is a real one, made through the routes, so it can be renamed.)
+    let (inside, _) = big_library(&w).await;
+
+    // Page 1 is read; then an item on it is renamed and one is added.
+    let (status, text) = w.sync(&key, &w.library, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let first: Value = serde_json::from_str(&text).unwrap();
+    let on_first_page = inside;
+    assert_eq!(count(first["items"].as_array().unwrap(), &on_first_page), 1);
+    let (status, answer) = w
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{on_first_page}"),
+            Some(json!({ "name": "renamed-during.xlsx" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let added = w.file(&w.library, "added-during.xlsx").await;
+
+    // The listing is finished from its token.
+    let mut next = first["next"].as_str().unwrap().to_owned();
+    let bookmark = loop {
+        let (status, text) = w.sync(&key, &w.library, &format!("?page={next}")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        match body["next"].as_str() {
+            Some(token) => token.clone_into(&mut next),
+            None => break body["bookmark"].as_str().unwrap().to_owned(),
+        }
+    };
+
+    // Both are in the next bookmark reads, each once.
+    let (items, _, _) = read_until(&w, &key, &w.library, bookmark, |items| {
+        count(items, &on_first_page) > 0 && count(items, &added) > 0
+    })
+    .await;
+    assert_eq!(count(&items, &on_first_page), 1, "{items:?}");
+    assert_eq!(count(&items, &added), 1, "{items:?}");
+    assert_eq!(item(&items, &on_first_page)["name"], "renamed-during.xlsx");
+    assert_eq!(item(&items, &added)["name"], "added-during.xlsx");
+}
+
+#[tokio::test]
+async fn bookmark_read_reports_each_change_once() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    let a = w.folder(&w.library, "A").await;
+    let sheet = w.file(&a, "sheet.xlsx").await;
+    let listing = list_all(&w, &key, &w.library).await;
+    assert_eq!(count(&listing.items, &sheet), 1);
+
+    // A folder is made, the file renamed twice and a file deleted.
+    let x = w.folder(&w.library, "X").await;
+    let doomed = w.file(&a, "doomed.xlsx").await;
+    for name in ["first.xlsx", "second.xlsx"] {
+        let (status, _) = w
+            .call(
+                Method::PATCH,
+                &format!("/api/nodes/{sheet}"),
+                Some(json!({ "name": name })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _) = w
+        .call(Method::DELETE, &format!("/api/nodes/{doomed}"), None)
+        .await;
+    assert!(status.is_success());
+
+    let (items, bookmark, _) = read_until(&w, &key, &w.library, listing.bookmark, |items| {
+        [&x, &sheet, &doomed].iter().all(|id| count(items, id) > 0)
+    })
+    .await;
+    assert_eq!(count(&items, &x), 1);
+    assert_eq!(
+        count(&items, &sheet),
+        1,
+        "the newest state, once: {items:?}"
+    );
+    assert_eq!(item(&items, &sheet)["name"], "second.xlsx");
+    assert_eq!(item(&items, &sheet)["parent"], a.as_str());
+    assert_eq!(item(&items, &sheet)["kind"], "file");
+    assert_eq!(item(&items, &x)["kind"], "folder");
+    assert_eq!(item(&items, &x)["parent"], w.library.as_str());
+    // A deleted item is a bare id: no name.
+    assert_eq!(
+        item(&items, &doomed),
+        &json!({ "id": doomed, "removed": true })
+    );
+
+    // From the new bookmark none of it comes again.
+    let (status, text) = w
+        .sync(&key, &w.library, &format!("?after={bookmark}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let again: Value = serde_json::from_str(&text).unwrap();
+    let again = again["items"].as_array().unwrap();
+    assert!(
+        [&x, &sheet, &doomed].iter().all(|id| count(again, id) == 0),
+        "{again:?}"
+    );
+}
+
+/// Vic may view the site; its folder `Secret` has permissions of its own that leave Vic out, and
+/// holds `salary.xlsx`; folder `Open` holds `plans.xlsx`.
+struct Private {
+    w: World,
+    vic: TestUser,
+    vic_key: String,
+    open: String,
+    secret: String,
+    salary: String,
+    plans: String,
+}
+
+async fn private_world() -> Private {
+    let w = world().await;
+    let vic = w.server.user("Vic").await;
+    w.grant(&w.site, &vic, "viewer").await;
+    let open = w.folder(&w.library, "Open").await;
+    let plans = w.file(&open, "plans.xlsx").await;
+    let secret = w.folder(&w.library, "Board-only").await;
+    let salary = w.file(&secret, "salary-2026.xlsx").await;
+    w.unshare(&secret, &vic).await;
+    let vic_key = w.key_for(&vic).await;
+    Private {
+        w,
+        vic,
+        vic_key,
+        open,
+        secret,
+        salary,
+        plans,
+    }
+}
+
+#[tokio::test]
+async fn move_out_of_sight_is_removed() {
+    let p = private_world().await;
+    let w = &p.w;
+    let listing = list_all(w, &p.vic_key, &w.library).await;
+    assert_eq!(count(&listing.items, &p.plans), 1);
+    assert_eq!(count(&listing.items, &p.open), 1);
+
+    // The file goes into the folder Vic may not open.
+    let (status, answer) = w
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{}", p.plans),
+            Some(json!({ "parent": p.secret })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    let (items, _, raw) = read_until(w, &p.vic_key, &w.library, listing.bookmark, |items| {
+        count(items, &p.plans) > 0
+    })
+    .await;
+    // Removed, with nothing else: not its new parent, not its name.
+    assert_eq!(
+        item(&items, &p.plans),
+        &json!({ "id": p.plans, "removed": true, "no_access": true })
+    );
+    // (The folder's own id may be said, as a bare removed id; its name never is.)
+    for secret in ["Board-only", "plans.xlsx"] {
+        assert!(!raw.contains(secret), "{secret} in {raw}");
+    }
+}
+
+#[tokio::test]
+async fn hidden_items_never_named() {
+    let p = private_world().await;
+    let w = &p.w;
+    let listing = list_all(w, &p.vic_key, &w.library).await;
+    // Absent from the listing, whole.
+    assert_eq!(count(&listing.items, &p.secret), 0);
+    assert_eq!(count(&listing.items, &p.salary), 0);
+    assert_eq!(count(&listing.items, &p.open), 1);
+    let mut said = listing.raw.clone();
+
+    // Renamed, a new one made beside it, and the folder renamed: nothing names any of it.
+    for (node, name) in [
+        (&p.salary, "salary-final.xlsx"),
+        (&p.secret, "Board-only-2"),
+    ] {
+        let (status, answer) = w
+            .call(
+                Method::PATCH,
+                &format!("/api/nodes/{node}"),
+                Some(json!({ "name": name })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    let extra = w.file(&p.secret, "also-hidden.xlsx").await;
+    let (items, _, raw) = read_until(w, &p.vic_key, &w.library, listing.bookmark, |items| {
+        count(items, &p.salary) > 0 && count(items, &extra) > 0 && count(items, &p.secret) > 0
+    })
+    .await;
+    said.push_str(&raw);
+    // Each is at most a bare removed id.
+    for id in [&p.salary, &extra, &p.secret] {
+        assert_eq!(
+            item(&items, id),
+            &json!({ "id": id, "removed": true, "no_access": true })
+        );
+    }
+    // The raw text of every answer: no name of the hidden folder or of anything in it, old or
+    // new. (Their ids may be said, as bare removed items.)
+    for name in ["salary", "Board-only", "also-hidden"] {
+        assert!(!said.contains(name), "{name} in {said}");
+    }
+}
+
+#[tokio::test]
+async fn access_given_is_relist() {
+    let p = private_world().await;
+    let w = &p.w;
+    let listing = list_all(w, &p.vic_key, &w.library).await;
+    assert_eq!(count(&listing.items, &p.secret), 0);
+
+    w.grant(&p.secret, &p.vic, "viewer").await;
+    let (items, _, _) = read_until(w, &p.vic_key, &w.library, listing.bookmark, |items| {
+        count(items, &p.secret) > 0
+    })
+    .await;
+    let folder = item(&items, &p.secret);
+    assert_eq!(folder["relist"], true, "{folder}");
+    assert_eq!(folder["kind"], "folder");
+    assert_eq!(folder["name"], "Board-only");
+    assert_eq!(folder["own_permissions"], true);
+    assert_eq!(folder["removed"], false);
+
+    // Listed afresh, the folder and what it holds are there; the change does not show again.
+    let again = list_all(w, &p.vic_key, &w.library).await;
+    assert_eq!(count(&again.items, &p.secret), 1);
+    assert_eq!(count(&again.items, &p.salary), 1);
+    assert_eq!(item(&again.items, &p.salary)["parent"], p.secret.as_str());
+}
+
+#[tokio::test]
+async fn old_bookmark_answers_start_again() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    let db = w.server.records_db();
+    let listing = list_all(&w, &key, &w.library).await;
+
+    // A folder is made and deleted, and the sweeper drops its delete thirty-one days on: the
+    // library's floor passes the bookmark.
+    let y = w.folder(&w.library, "Y").await;
+    let (status, _) = w
+        .call(Method::DELETE, &format!("/api/nodes/{y}"), None)
+        .await;
+    assert!(status.is_success());
+    let later = OffsetDateTime::now_utc() + Duration::days(31);
+    db.sweep_changes(later).await.unwrap();
+    assert!(db.change_floor(node(&w.library)).await.unwrap() > 0);
+
+    let (status, text) = w
+        .sync(&key, &w.library, &format!("?after={}", listing.bookmark))
+        .await;
+    assert_eq!(status, StatusCode::GONE, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "error": "start_again" })
+    );
+}
+
+#[tokio::test]
+async fn live_file_is_marked() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    let file = w.file(&w.library, "live.xlsx").await;
+    let idle = w.file(&w.library, "idle.xlsx").await;
+    let before = list_all(&w, &key, &w.library).await;
+    assert_eq!(item(&before.items, &file)["live"], false);
+
+    // Someone holds the editing seat: the file is live.
+    let doc = DocId(file.parse().unwrap());
+    let seat = FileClient::connect_as(&w.server, doc, &w.root).await;
+    assert!(seat.token().is_some());
+    let during = list_all(&w, &key, &w.library).await;
+    assert_eq!(item(&during.items, &file)["live"], true);
+    assert_eq!(item(&during.items, &idle)["live"], false);
+
+    // A change read says so too.
+    let (status, _) = w
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{file}"),
+            Some(json!({ "name": "live2.xlsx" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (items, _, _) = read_until(&w, &key, &w.library, during.bookmark, |items| {
+        count(items, &file) > 0
+    })
+    .await;
+    assert_eq!(item(&items, &file)["live"], true);
+    drop(seat);
+}
+
+/// A library of 100,000 files lists in pages of 500. Slow: run with `cargo xtask scale`.
+#[tokio::test]
+#[ignore = "takes minutes; run with `cargo xtask scale`"]
+async fn scale_100k_lists_in_pages() {
+    let w = world().await;
+    let key = w.key_for(&w.root).await;
+    for chunk in 0..10 {
+        let names: Vec<String> = (0..10_000)
+            .map(|n| format!("file-{:06}.txt", chunk * 10_000 + n))
+            .collect();
+        w.add_files(&w.library, &names).await;
+    }
+    let started = std::time::Instant::now();
+    let listing = list_all(&w, &key, &w.library).await;
+    println!(
+        "scale: first listing of 100,000 files in {} pages: {} ms",
+        listing.pages.len(),
+        started.elapsed().as_millis()
+    );
+    assert_eq!(listing.items.len(), 100_000);
+    assert_eq!(listing.pages.len(), 200);
+    assert!(listing.pages.iter().all(|pages| *pages == 500));
+    let ids: std::collections::HashSet<_> = listing
+        .items
+        .iter()
+        .map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(ids.len(), 100_000);
+    // The bookmark can be read from.
+    read_until(&w, &key, &w.library, listing.bookmark, |_| true).await;
+}

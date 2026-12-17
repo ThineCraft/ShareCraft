@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::nodes::rfc3339;
+use super::sync_items;
 use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
@@ -35,6 +36,37 @@ pub(super) fn router() -> Router<AppState> {
         .route("/keys", post(keys))
         .route("/me", get(me))
         .route("/libraries", get(libraries))
+        .route("/libraries/{id}/changes", get(changes))
+}
+
+/// The query of `GET /libraries/{id}/changes`.
+#[derive(Deserialize)]
+struct ChangesQuery {
+    /// A bookmark: read the changes since it.
+    after: Option<String>,
+    /// The `next` of the page before, while a full listing goes on.
+    page: Option<String>,
+}
+
+/// `GET /libraries/{id}/changes?after=&page=`: what changed in a library (D252 to D254). See
+/// [`sync_items::changes`]. `404` for a library that is not a document library the person can
+/// open, `410 start_again` for a bookmark the library's change list no longer reaches back to.
+async fn changes(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    Path(id): Path<String>,
+    Query(query): Query<ChangesQuery>,
+) -> Result<Json<sync_items::ChangePage>, ApiError> {
+    let library = NodeId(parse_id(&id)?);
+    sync_items::changes(
+        &state,
+        caller.user,
+        library,
+        query.after.as_deref(),
+        query.page.as_deref(),
+    )
+    .await
+    .map(Json)
 }
 
 /// `GET /server`: what this server is, which interface versions it offers, whether sync is on,
@@ -335,11 +367,16 @@ async fn libraries(
         }
     }
     found.sort_by(|a, b| {
-        (a.site_name.to_lowercase(), a.name.to_lowercase(), a.library.0).cmp(&(
-            b.site_name.to_lowercase(),
-            b.name.to_lowercase(),
-            b.library.0,
-        ))
+        (
+            a.site_name.to_lowercase(),
+            a.name.to_lowercase(),
+            a.library.0,
+        )
+            .cmp(&(
+                b.site_name.to_lowercase(),
+                b.name.to_lowercase(),
+                b.library.0,
+            ))
     });
     // The page starts after the library `after` names; one that has gone starts at the top.
     let start = query
