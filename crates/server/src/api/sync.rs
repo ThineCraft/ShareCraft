@@ -547,7 +547,7 @@ async fn libraries(
                         role: access
                             .roles
                             .first()
-                            .map_or_else(String::new, |role| role.name.clone()),
+                            .map_or_else(String::new, |role| role.id.clone()),
                     });
                 }
             }
