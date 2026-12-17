@@ -440,6 +440,13 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .nest("/l", crate::links::api_router())
         .nest("/sync/v1", sync::router())
+        // The browser's side of signing in a PC (design 5.1): these use the session cookie and
+        // the normal Origin rule, so they are not under `/sync/`.
+        .route("/devices/codes", post(sync::make_code))
+        .route("/me/devices", get(sync::my_devices))
+        .route("/me/devices/{id}", delete(sync::remove_my_device))
+        .route("/users/{id}/devices", get(sync::devices_of))
+        .route("/users/{id}/devices/{key}", delete(sync::remove_device_of))
         .route("/nodes/{id}/inheritance/preview", get(explorer::preview))
         .route("/explorer/{root}", get(explorer::breaks))
         .route("/explorer/{root}/counts", get(explorer::counts))
@@ -956,6 +963,9 @@ pub(crate) enum ApiError {
     /// 400 `invalid_code`: the one-time code is unknown, used, older than two minutes, for
     /// another verifier, or for a disabled account; never told apart.
     InvalidCode,
+    /// 422 `invalid_redirect`: the address a PC asked to be sent back to is not a loopback
+    /// address, so no one-time code is made for it.
+    InvalidRedirect,
     /// 503: the database failed.
     Unavailable,
 }
@@ -1200,6 +1210,9 @@ impl ApiError {
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
             ApiError::SyncOff => (StatusCode::FORBIDDEN, "sync_off"),
             ApiError::InvalidCode => (StatusCode::BAD_REQUEST, "invalid_code"),
+            ApiError::InvalidRedirect => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_redirect")
+            }
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }

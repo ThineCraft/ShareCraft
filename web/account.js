@@ -168,6 +168,8 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
   );
   const people = el('li', { role: 'none', hidden: !me.is_admin }, el('a', { role: 'menuitem', href: '/admin.html' }, 'Admin centre'));
   const brandItem = el('li', { role: 'none', hidden: !me.is_admin }, el('a', { role: 'menuitem', href: '/brand-centre.html' }, 'Brand centre'));
+  // The PCs DriveCraft is signed in on, with Remove for each (computers.html).
+  const computers = el('li', { role: 'none' }, el('a', { role: 'menuitem', href: '/computers.html' }, 'Computers'));
   const radios = APPEARANCE_CHOICES.map(({ value, label }) => {
     const radio = el('button', { type: 'button', role: 'menuitemradio', 'aria-checked': 'false', 'data-appearance': value }, el('span', { class: 'radio-dot', 'aria-hidden': 'true' }), label);
     radio.addEventListener('click', () => {
@@ -226,6 +228,7 @@ export function setupAccountMenu(bar, me, { brandManager = Promise.resolve(false
     separator(),
     people,
     brandItem,
+    computers,
     el('li', { role: 'none', class: 'menu-label', id: 'appearance-label', 'aria-hidden': 'true' }, 'Appearance'),
     el('li', { role: 'none' }, el('ul', { role: 'group', class: 'menu-group', 'aria-label': 'Appearance' }, ...radios)),
     el('li', { role: 'none', class: 'menu-label', id: 'motion-label', 'aria-hidden': 'true' }, 'Motion'),

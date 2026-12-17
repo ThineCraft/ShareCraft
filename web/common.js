@@ -24,6 +24,8 @@ const MESSAGES = {
   https_required:
     'This address must be opened with https://. Ask your administrator to check the proxy settings.',
   not_signed_in: 'You are not signed in.',
+  invalid_redirect: 'DriveCraft asked to be sent somewhere it may not be. Nothing was allowed. Start again from DriveCraft.',
+  sync_off: 'An administrator has turned DriveCraft sync off for this server.',
   no_such_user: 'No account has that email address.',
   last_owner: 'There must be at least one owner. Make someone else an owner first.',
   last_manager:

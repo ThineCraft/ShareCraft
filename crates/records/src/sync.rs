@@ -509,6 +509,17 @@ impl Db {
     /// Removes the key `id` of `user`, so it is refused from now on; whether there was such a
     /// key still in use. Records `device.removed`.
     pub async fn remove_device_key(&self, user: UserId, id: Uuid) -> Result<bool, DbError> {
+        self.remove_device_key_by(user, user, id).await
+    }
+
+    /// Like [`Db::remove_device_key`], for `actor` removing a key of `user`: an administrator
+    /// removing someone's PC. The record names both.
+    pub async fn remove_device_key_by(
+        &self,
+        actor: UserId,
+        user: UserId,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         let device: Option<String> = sqlx::query_scalar(
             "update device_keys set removed_at = now() \
@@ -525,7 +536,7 @@ impl Db {
             &mut tx,
             NewEvent {
                 kind: "device.removed",
-                actor: Some(user),
+                actor: Some(actor),
                 subject: Some(user),
                 document: None,
                 node: None,

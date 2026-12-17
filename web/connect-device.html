@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta name="referrer" content="no-referrer">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShareCraft &mdash; Allow DriveCraft</title>
+<script src="./appearance.js"></script>
+<link rel="stylesheet" href="./style.css">
+<link rel="icon" href="/favicon.svg">
+</head>
+<body>
+<div class="page">
+ <nav class="topbar" aria-label="Account">
+  <a class="wordmark" href="/" aria-label="ShareCraft, all sites"><span class="wordmark-word">ShareCraft</span></a>
+  <span class="spacer"></span>
+ </nav>
+ <main class="stack">
+  <h1 id="heading">Allow DriveCraft?</h1>
+  <p id="body" class="meta"></p>
+  <p id="status" role="status" aria-live="polite" class="meta"></p>
+  <p id="error" role="alert" class="msg"></p>
+  <!-- Two plain buttons, no form: nothing is sent until the person clicks Allow, and nothing
+       leaves for the PC until the server has answered. -->
+  <div class="row" id="choices" hidden>
+   <button type="button" id="allow">Allow</button>
+   <button type="button" id="cancel" class="plain">Cancel</button>
+  </div>
+ </main>
+</div>
+<script type="module" src="./connect-device.js"></script>
+</body>
+</html>

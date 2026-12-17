@@ -3,7 +3,8 @@
 // done to (the same actions as their row's menu) and their recent activity from the event log,
 // with a link to all of it in the Activity log. One sheet, refilled for each person.
 
-import { api, h, messageFor } from './common.js';
+import { api, h, messageFor, seg } from './common.js';
+import { showComputers } from './computers-table.js';
 import { eventSentence, eventTone } from './activity-log-text.js';
 import { agoText, lastSeenText } from './people-view.js';
 
@@ -50,6 +51,10 @@ export async function openPersonSheet({ person, avatar, actions = [], me }) {
     return button;
   }));
   const activity = h('ol', { class: 'sheet-activity', 'aria-busy': 'true' }, h('li', { class: 'meta' }, 'Loading…'));
+  // The PCs DriveCraft is signed in on as this person; an administrator may remove any of them.
+  const computers = h('div', { class: 'sheet-computers' });
+  const computersError = h('p', { role: 'alert', class: 'msg' });
+  showComputers({ into: computers, base: `/users/${seg(person.id)}/devices`, error: computersError });
   const more = h('a', { href: `/activity-log.html?person=${encodeURIComponent(person.id)}&days=` }, 'All of their activity');
   dialog.replaceChildren(
     h('header', { class: 'sheet-head' }, avatar, h('div', { class: 'sheet-title' },
@@ -57,6 +62,9 @@ export async function openPersonSheet({ person, avatar, actions = [], me }) {
     marks,
     facts,
     buttons,
+    h('h3', {}, 'Computers'),
+    computers,
+    computersError,
     h('h3', {}, 'Recent activity'),
     activity,
     h('p', {}, more),

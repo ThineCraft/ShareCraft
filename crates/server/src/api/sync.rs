@@ -3,18 +3,25 @@
 //! libraries the person can open. Every route but `server` and `keys` asks for a
 //! [`SyncCaller`], so a session cookie opens none of them.
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use collab_core::ids::NodeId;
-use records::NodeKind;
+use collab_core::ids::{NodeId, UserId};
+use records::{DeviceKey, NodeKind, is_loopback_redirect};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{ApiError, JsonBody};
+use super::nodes::rfc3339;
+use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
+use crate::auth::Signed;
 use crate::sync::{SyncCaller, sync_enabled};
+
+/// The longest device name, challenge or state a page may send, as the records layer keeps them.
+const MAX_DEVICE_NAME: usize = 100;
+const MAX_TEXT: usize = 512;
 
 /// How many libraries one page of `GET /libraries` holds at most.
 const LIBRARY_PAGE: usize = 100;
@@ -67,6 +74,177 @@ async fn keys(
         Ok(Some((made, key))) => Ok(Json(json!({ "key": key, "id": made.id }))),
         Ok(None) => Err(ApiError::InvalidCode),
         Err(e) => Err(ApiError::unavailable(&e)),
+    }
+}
+
+/// The body of `POST /api/devices/codes`. No `Debug`: nothing here is worth logging.
+#[derive(Deserialize)]
+pub(super) struct NewCode {
+    /// Where DriveCraft listens: a loopback address.
+    redirect: String,
+    /// The PKCE challenge of the verifier DriveCraft keeps.
+    challenge: String,
+    /// The PC's name.
+    device: String,
+    /// What DriveCraft asked to have handed back unchanged.
+    #[serde(default)]
+    state: String,
+}
+
+/// `text` as a query value: everything but letters, digits and `-._~` as `%XX`.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `redirect` with `code` and `state` added to its query (any fragment is dropped; DriveCraft's
+/// own page never reads one).
+fn redirect_with_code(redirect: &str, code: &str, state: &str) -> String {
+    let base = redirect.split('#').next().unwrap_or(redirect);
+    let joiner = if base.contains('?') { '&' } else { '?' };
+    let mut location = format!("{base}{joiner}code={}", percent_encode(code));
+    if !state.is_empty() {
+        location.push_str("&state=");
+        location.push_str(&percent_encode(state));
+    }
+    location
+}
+
+/// `POST /api/devices/codes`: the person at the Allow page said yes. Makes the one-time code for
+/// their PC and answers `{location}`, the loopback address with the code and the state added,
+/// which the page opens. `422 invalid_redirect` for any address but `http://127.0.0.1` or
+/// `http://[::1]`; `403 sync_off` while sync is off. A session cookie only: a device key is no
+/// session.
+pub(super) async fn make_code(
+    State(state): State<AppState>,
+    signed: Signed,
+    JsonBody(body): JsonBody<NewCode>,
+) -> Result<Json<Value>, ApiError> {
+    if !is_loopback_redirect(&body.redirect) || body.redirect.len() > MAX_TEXT {
+        return Err(ApiError::InvalidRedirect);
+    }
+    let device = body.device.trim();
+    if device.is_empty()
+        || device.chars().count() > MAX_DEVICE_NAME
+        || body.challenge.is_empty()
+        || body.challenge.len() > MAX_TEXT
+        || body.state.len() > MAX_TEXT
+    {
+        return Err(ApiError::BadRequest);
+    }
+    if !sync_enabled(state.db()).await? {
+        return Err(ApiError::SyncOff);
+    }
+    let code = state
+        .db()
+        .add_device_code(
+            signed.session.user.id,
+            device,
+            &body.challenge,
+            &body.redirect,
+        )
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    Ok(Json(json!({
+        "location": redirect_with_code(&body.redirect, &code, &body.state),
+    })))
+}
+
+/// One PC, as the Computers page shows it. Never the key.
+fn device_json(key: &DeviceKey) -> Value {
+    json!({
+        "id": key.id,
+        "device": key.device,
+        "created_at": rfc3339(Some(key.created_at)),
+        "last_used_at": rfc3339(key.last_used_at),
+    })
+}
+
+/// `GET /api/me/devices`: the signed-in person's PCs, oldest first.
+pub(super) async fn my_devices(
+    State(state): State<AppState>,
+    signed: Signed,
+) -> Result<Json<Value>, ApiError> {
+    devices_json(&state, signed.session.user.id).await
+}
+
+/// `GET /api/users/{id}/devices`: the PCs of any person. Administrators only.
+pub(super) async fn devices_of(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&signed)?;
+    devices_json(&state, UserId(parse_id(&id)?)).await
+}
+
+async fn devices_json(state: &AppState, user: UserId) -> Result<Json<Value>, ApiError> {
+    let keys = state
+        .db()
+        .device_keys_of(user)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    Ok(Json(Value::Array(keys.iter().map(device_json).collect())))
+}
+
+/// `DELETE /api/me/devices/{id}`: removes one of the signed-in person's PCs, so its key is
+/// refused from now on. `404` if they have no such PC.
+pub(super) async fn remove_my_device(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let user = signed.session.user.id;
+    remove(state, user, user, parse_id(&id)?).await
+}
+
+/// `DELETE /api/users/{id}/devices/{key}`: removes a PC of any person. Administrators only;
+/// the record names the administrator.
+pub(super) async fn remove_device_of(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path((id, key)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&signed)?;
+    let user = UserId(parse_id(&id)?);
+    remove(state, signed.session.user.id, user, parse_id(&key)?).await
+}
+
+async fn remove(
+    state: AppState,
+    actor: UserId,
+    user: UserId,
+    key: Uuid,
+) -> Result<StatusCode, ApiError> {
+    // On its own task: a key removed is removed even if the request is cancelled.
+    let removed = to_completion(async move {
+        state
+            .db()
+            .remove_device_key_by(actor, user, key)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))
+    })
+    .await?;
+    if removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+/// Refuses everyone but administrators.
+fn require_admin(signed: &Signed) -> Result<(), ApiError> {
+    if signed.session.user.is_admin {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden)
     }
 }
 

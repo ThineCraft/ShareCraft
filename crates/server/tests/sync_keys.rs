@@ -12,7 +12,7 @@
 mod common;
 
 use collab_core::ids::NodeId;
-use common::{Site, TestUser, spawn_server};
+use common::{Site, TestUser, spawn_server, spawn_server_config};
 use records::{NewSource, SourceKind, SourceMode, pkce_challenge};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -502,6 +502,318 @@ async fn me_names_the_person_and_their_groups() {
     assert_eq!(
         me["groups"],
         json!([{ "id": group.id.0.to_string(), "name": "Designers" }])
+    );
+}
+
+/// What `POST /api/devices/codes` takes, for `redirect`.
+fn code_request(redirect: &str) -> Value {
+    json!({
+        "redirect": redirect,
+        "challenge": pkce_challenge("a-verifier"),
+        "device": "Ann's laptop",
+        "state": "s t&a=te",
+    })
+}
+
+#[tokio::test]
+async fn codes_refuse_non_loopback_redirects() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    for bad in [
+        "https://evil.example/",
+        "http://192.168.1.2/",
+        "http://localhost.evil/",
+        "http://127.0.0.1.evil.test/",
+        "http://127.0.0.1@evil.test/",
+        "",
+    ] {
+        let (status, body) = browser(
+            &server,
+            &ann,
+            Method::POST,
+            "/api/devices/codes",
+            Some(code_request(bad)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad} {body}");
+        assert_eq!(body["error"], "invalid_redirect", "{bad}");
+    }
+    // Nothing was made for any of them.
+    let made: i64 = sqlx::query_scalar("select count(*) from device_codes")
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap();
+    assert_eq!(made, 0);
+
+    for good in ["http://127.0.0.1:53111/", "http://[::1]:53111/"] {
+        let (status, body) = browser(
+            &server,
+            &ann,
+            Method::POST,
+            "/api/devices/codes",
+            Some(code_request(good)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{good} {body}");
+        let location = body["location"].as_str().unwrap();
+        let rest = location.strip_prefix(good).unwrap();
+        // The state is returned as given, percent-encoded; the code is the one-time code.
+        let rest = rest.strip_prefix('?').unwrap();
+        let (code, state) = rest.split_once("&state=").unwrap();
+        assert!(code.starts_with("code=scc_"), "{location}");
+        assert_eq!(state, "s%20t%26a%3Dte", "{location}");
+        // And the code works for the verifier it was asked for.
+        let (status, keys) = sync(
+            &server,
+            Method::POST,
+            "/api/sync/v1/keys",
+            None,
+            Some(json!({ "code": &code["code=".len()..], "verifier": "a-verifier" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{keys}");
+    }
+
+    // A redirect that already has a query gets the code added to it.
+    let (status, body) = browser(
+        &server,
+        &ann,
+        Method::POST,
+        "/api/devices/codes",
+        Some(code_request("http://127.0.0.1:53111/cb?x=1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["location"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:53111/cb?x=1&code=scc_"),
+        "{body}"
+    );
+
+    // A missing name or challenge is a plain bad request.
+    let mut nameless = code_request(REDIRECT);
+    nameless["device"] = json!("  ");
+    let (status, body) =
+        browser(&server, &ann, Method::POST, "/api/devices/codes", Some(nameless)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn codes_need_same_origin() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let post = |origin: Option<&'static str>, cookie: bool| {
+        let mut request = reqwest::Client::new()
+            .post(server.url("/api/devices/codes"))
+            .json(&code_request(REDIRECT));
+        if let Some(origin) = origin {
+            request = request.header("Origin", origin);
+        }
+        if cookie {
+            request = request.header("Cookie", ann.cookie.clone());
+        }
+        request
+    };
+    // No Origin at all, and another site's Origin, are refused before anything is made.
+    for origin in [None, Some("https://evil.example")] {
+        let response = post(origin, true).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin:?}");
+    }
+    let made: i64 = sqlx::query_scalar("select count(*) from device_codes")
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap();
+    assert_eq!(made, 0);
+    // Same origin but no session: not signed in.
+    let own = server.origin();
+    let response = reqwest::Client::new()
+        .post(server.url("/api/devices/codes"))
+        .header("Origin", own)
+        .json(&code_request(REDIRECT))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // A device key is not a session: it cannot ask for a code either.
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let response = reqwest::Client::new()
+        .post(server.url("/api/devices/codes"))
+        .header("Origin", server.origin())
+        .bearer_auth(key)
+        .json(&code_request(REDIRECT))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn connect_page_is_served_at_its_advertised_address() {
+    let server = spawn_server_config(|c| {
+        c.web_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    })
+    .await;
+    let (_, body) = sync(&server, Method::GET, "/api/sync/v1/server", None, None).await;
+    let address = body["connect"].as_str().unwrap();
+    let response = reqwest::Client::new()
+        .get(server.url(&format!(
+            "{address}?redirect=http://127.0.0.1:53111/&challenge=c&state=s&device=PC"
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response.headers()["content-type"].to_str().unwrap().to_owned();
+    assert!(content_type.starts_with("text/html"), "{content_type}");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(response.text().await.unwrap().contains("connect-device.js"));
+}
+
+#[tokio::test]
+async fn person_lists_and_removes_own_devices() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let bob = server.user("bob").await;
+    let (laptop_key, laptop) = key_for(&server, &ann, "Ann's laptop").await;
+    let (_, desktop) = key_for(&server, &ann, "Ann's desktop").await;
+    let (_, bobs) = key_for(&server, &bob, "Bob's PC").await;
+    // Using the laptop's key gives it a last-used time; the desktop's is still empty.
+    let (status, _) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&laptop_key), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = browser(&server, &ann, Method::GET, "/api/me/devices", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed = body.as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{body}");
+    assert_eq!(listed[0]["id"], laptop.to_string());
+    assert_eq!(listed[0]["device"], "Ann's laptop");
+    assert!(listed[0]["created_at"].is_string(), "{body}");
+    assert!(listed[0]["last_used_at"].is_string(), "{body}");
+    assert_eq!(listed[1]["id"], desktop.to_string());
+    assert_eq!(listed[1]["last_used_at"], Value::Null);
+    // Never the key, or its hash.
+    assert!(!body.to_string().contains("scd_"), "{body}");
+    assert!(!body.to_string().contains("Bob's PC"), "{body}");
+
+    // Nobody removes another person's PC through their own list: it is simply not there.
+    let (status, body) = browser(
+        &server,
+        &ann,
+        Method::DELETE,
+        &format!("/api/me/devices/{bobs}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(server.records_db().device_keys_of(bob.id).await.unwrap().len(), 1);
+
+    let (status, body) = browser(
+        &server,
+        &ann,
+        Method::DELETE,
+        &format!("/api/me/devices/{laptop}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&laptop_key), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = browser(
+        &server,
+        &ann,
+        Method::DELETE,
+        &format!("/api/me/devices/{laptop}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (_, body) = browser(&server, &ann, Method::GET, "/api/me/devices", None).await;
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+
+    // A change needs the page's own Origin.
+    let response = reqwest::Client::new()
+        .delete(server.url(&format!("/api/me/devices/{desktop}")))
+        .header("Cookie", ann.cookie.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_removes_anyones_device_others_cannot() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let ann = server.user("ann").await;
+    let bob = server.user("bob").await;
+    let (key, id) = key_for(&server, &ann, "Ann's laptop").await;
+    let their = format!("/api/users/{}/devices", ann.id.0);
+
+    // A plain person sees and removes nothing of anyone else's, whatever the answer says.
+    let (status, body) = browser(&server, &bob, Method::GET, &their, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = browser(
+        &server,
+        &bob,
+        Method::DELETE,
+        &format!("{their}/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Not even their own, by this route.
+    let (status, _) = browser(
+        &server,
+        &ann,
+        Method::GET,
+        &format!("/api/users/{}/devices", ann.id.0),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = browser(&server, &root, Method::GET, &their, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body[0]["id"], id.to_string());
+
+    // A key that is not that person's is not found, even for an administrator.
+    let (status, body) = browser(
+        &server,
+        &root,
+        Method::DELETE,
+        &format!("/api/users/{}/devices/{id}", bob.id.0),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = browser(
+        &server,
+        &root,
+        Method::DELETE,
+        &format!("{their}/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // The record says who did it, and to whom.
+    let events = server
+        .records_db()
+        .events_of_kind("device.removed")
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|e| e.actor == Some(root.id)
+            && e.subject == Some(ann.id)
+            && e.detail["device"] == "Ann's laptop"),
+        "{events:?}"
     );
 }
 

@@ -640,6 +640,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/ws/docs/{doc_id}", get(ws::upgrade))
         .route("/l/{token}", get(links::page))
+        .route("/connect-device", get(connect_device_page))
         .route(
             "/hooks/github/{library}",
             post(webhooks::github).layer(DefaultBodyLimit::max(webhooks::MAX_BODY)),
@@ -653,6 +654,26 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(middleware::from_fn_with_state(state.clone(), source))
         .with_state(state)
+}
+
+/// `GET /connect-device`: the page where a signed-in person allows DriveCraft on a PC
+/// (`connect-device.html` from the web folder). It is the address `GET /api/sync/v1/server`
+/// names. Its address holds DriveCraft's challenge and state, so it is never cached or sent on
+/// as a referrer. Changes nothing: only the Allow button there makes a code.
+async fn connect_device_page(State(state): State<AppState>) -> Response {
+    let path = state.config().web_dir.join("connect-device.html");
+    match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
+        Ok(Ok(bytes)) => (
+            [
+                (CONTENT_TYPE, "text/html; charset=utf-8"),
+                (CACHE_CONTROL, "no-store"),
+                (REFERRER_POLICY, "no-referrer"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// Works out where a request came from ([`deployment::Source`]) and whether it passes the origin
