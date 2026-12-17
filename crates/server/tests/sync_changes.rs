@@ -279,6 +279,25 @@ async fn xid_of(w: &World, seq: i64) -> i64 {
 }
 
 #[tokio::test]
+async fn delete_and_purge_in_one_statement_is_recorded() {
+    let w = world().await;
+    let a = w.folder(&w.library, "A").await;
+    let seen = w.rows(&w.library).await.len();
+    sqlx::query(
+        "update nodes set deleted_at = now(), deleted_with = id, purged_at = now() where id = $1",
+    )
+    .bind(a.parse::<Uuid>().unwrap())
+    .execute(w.server.records_db().test_pool())
+    .await
+    .unwrap();
+    let rows = w.rows_after(&w.library, seen).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].2.as_str()),
+        (a.as_str(), "deleted")
+    );
+}
+#[tokio::test]
 async fn feed_waits_for_open_transactions() {
     let w = world().await;
     let db = w.server.records_db();
@@ -575,6 +594,8 @@ async fn move_between_libraries_records_both() {
     let inside = w.file(&folder, "inside.xlsx").await;
     let before_one = w.rows(&w.library).await.len();
     let before_two = w.rows(&second).await.len();
+    let key = w.key_for(&w.root).await;
+    let listing = list_all(&w, &key, &second).await;
 
     let (status, answer) = w
         .call(
@@ -595,6 +616,25 @@ async fn move_between_libraries_records_both() {
         assert_eq!(nodes, expected, "{which}: {rows:?}");
         assert!(rows.iter().all(|r| r.2 == "moved"), "{which}: {rows:?}");
     }
+
+    // The folder's version is the same on the change list and on the item route, whichever
+    // library's row of the move was numbered last.
+    let (items, _, _) = read_until(&w, &key, &second, listing.bookmark, |items| {
+        count(items, &folder) > 0
+    })
+    .await;
+    let answer = reqwest::Client::new()
+        .get(
+            w.server
+                .url(&format!("/api/sync/v1/libraries/{second}/items/{folder}")),
+        )
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let one: Value = answer.json().await.unwrap();
+    assert_eq!(one["version"], item(&items, &folder)["version"], "{one}");
 }
 
 #[tokio::test]

@@ -318,7 +318,7 @@ pub struct SyncNodeFacts {
     pub modified_at: Option<OffsetDateTime>,
     /// When the node was made.
     pub created_at: OffsetDateTime,
-    /// The number of the newest change recorded for the node, in any library.
+    /// The number of the newest change recorded for the node in the library it is in now.
     pub seq: Option<i64>,
     /// What the source holds of a file of a connected library, whose content ShareCraft keeps
     /// no revision of (D258 to D260); `None` for any other node.
@@ -358,7 +358,8 @@ impl Db {
                       where b.doc_id = n.id and b.revision = d.revision and not b.pending \
                       limit 1) as stored_sha, \
                     coalesce(m.modified_at, d.revised_at) as modified_at, \
-                    (select max(c.seq) from node_changes c where c.node_id = n.id) as seq, \
+                    (select max(c.seq) from node_changes c \
+                      where c.node_id = n.id and c.library_id = node_library(n.id)) as seq, \
                     (i.node_id is not null or w.node_id is not null) as external, \
                     i.revision as item_revision, i.size as item_size, \
                     i.modified_at as item_modified, i.content_sha256 as item_sha, \

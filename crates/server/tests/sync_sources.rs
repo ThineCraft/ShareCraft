@@ -498,6 +498,29 @@ async fn unavailable_source_marks_items_and_download_503() {
 }
 
 #[tokio::test]
+async fn source_item_reinserted_is_a_change() {
+    let env = Env::new().await;
+    let (library, _fake) = env
+        .share_library(&[("a.txt", b"hello"), ("b.txt", b"world")])
+        .await;
+    let (items, bookmark) = env.listing(library).await;
+    let a = items.iter().find(|item| item["name"] == "a.txt").unwrap();
+    let a_id = a["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+
+    // A source path that changes deletes the item's row and inserts another: no update.
+    let mut tx = env.db().test_pool().begin().await.unwrap();
+    for sql in [
+        "create temp table moved on commit drop as select * from source_items where node_id = $1",
+        "delete from source_items where node_id = $1",
+        "insert into source_items select * from moved where node_id = $1",
+    ] {
+        sqlx::query(sql).bind(a_id).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (changed, _) = env.changes(library, &bookmark, "a.txt").await;
+    assert!(changed.iter().any(|item| item["name"] == "a.txt"));
+}
+#[tokio::test]
 async fn sha_absent_then_filled_after_download() {
     let env = Env::new().await;
     let (library, _fake) = env.share_library(&[("a.txt", b"hello")]).await;
