@@ -30,7 +30,6 @@ pub(crate) struct SyncCaller {
     #[allow(dead_code)]
     pub key: Uuid,
     /// The PC's name.
-    #[allow(dead_code)]
     pub device: String,
 }
 
@@ -52,6 +51,80 @@ impl FromRequestParts<AppState> for SyncCaller {
             Err(e) => Err(ApiError::unavailable(&e)),
         }
     }
+}
+
+tokio::task_local! {
+    /// The name of the PC whose request is being served, while a write of the sync interface (or
+    /// an upload with a device key) runs: the events it records carry it (see [`tag`]).
+    static DEVICE: String;
+}
+
+/// Runs `work` as a request of the PC named `device`, if there is one: events recorded by it
+/// carry `{device}` in their detail.
+pub(crate) async fn with_device<F: std::future::Future>(device: Option<String>, work: F) -> F::Output {
+    match device {
+        Some(device) => DEVICE.scope(device, work).await,
+        None => work.await,
+    }
+}
+
+/// The name of the PC whose request is being served, if one is.
+pub(crate) fn current_device() -> Option<String> {
+    DEVICE.try_with(Clone::clone).ok()
+}
+
+/// `detail` of an event, with the name of the PC whose request is being served added as
+/// `device` when one is (design 5.6: writes are recorded with the device name).
+pub(crate) fn tag(mut detail: serde_json::Value) -> serde_json::Value {
+    if let (Some(device), Some(fields)) = (current_device(), detail.as_object_mut()) {
+        fields.insert("device".to_owned(), serde_json::Value::String(device));
+    }
+    detail
+}
+
+/// Who is calling `/api/uploads`: the person of a session cookie, or the person of a device key.
+///
+/// A request that carries `Authorization: Bearer` is a device-key request: its cookies are never
+/// read, and the key must work (`401 not_signed_in` otherwise, never a fall back to the cookie)
+/// while desktop sync is on (`403 sync_off`). A request with no such header is a browser's, and
+/// goes through the session as ever (the `Origin` rule of the API still holds for it).
+pub(crate) struct UploadCaller {
+    /// The person.
+    pub user: records::User,
+    /// The PC's name, for a device key.
+    pub device: Option<String>,
+}
+
+impl FromRequestParts<AppState> for UploadCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if !has_bearer(&parts.headers) {
+            let signed = crate::auth::Signed::from_request_parts(parts, state).await?;
+            return Ok(UploadCaller {
+                user: signed.session.user,
+                device: None,
+            });
+        }
+        let caller = SyncCaller::from_request_parts(parts, state).await?;
+        match state.db().user(caller.user).await {
+            Ok(Some(user)) => Ok(UploadCaller {
+                user,
+                device: Some(caller.device),
+            }),
+            Ok(None) => Err(ApiError::NotSignedIn),
+            Err(e) => Err(ApiError::unavailable(&e)),
+        }
+    }
+}
+
+/// Whether the request names a device key: it has an `Authorization: Bearer` header.
+pub(crate) fn has_bearer(headers: &HeaderMap) -> bool {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
 }
 
 /// Whether desktop sync is on: the `desktop_sync` setting, on when it is not set.

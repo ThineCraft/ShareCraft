@@ -72,12 +72,12 @@ use uuid::Uuid;
 
 use super::content::{Created, create_uploaded, discard, query_of, save_answer};
 use super::{ApiError, JsonBody, parse_id, to_completion};
-use crate::auth::Signed;
 use crate::blobs::{ChannelReader, Held, release};
 use crate::file_room::{FileLink, SaveReply, check_upload, upload_version};
 use crate::source_write::{
     Place, SavesTo, Store, create_staged, external_path, saves_to, writable_place, write_limit,
 };
+use crate::sync::{UploadCaller, with_device};
 use crate::{AppState, tree};
 
 /// A session that has received nothing for this long is swept.
@@ -164,6 +164,10 @@ pub(crate) struct StartBody {
     base: Option<String>,
     /// For a new file, what to do if its name is taken at the finish.
     on_conflict: Option<String>,
+    /// When the file was last modified where it came from (RFC 3339): kept as the modified
+    /// time of the version it makes, which the sync interface reports. The time of saving when
+    /// absent.
+    modified: Option<String>,
 }
 
 /// Query of `POST /api/uploads/{id}/finish`.
@@ -397,13 +401,29 @@ pub(crate) async fn store_version(
 /// `{id, name, size, received, parent, doc, base, on_conflict, renamed}`.
 pub(crate) async fn start(
     State(state): State<AppState>,
-    signed: Signed,
+    caller: UploadCaller,
     JsonBody(body): JsonBody<StartBody>,
 ) -> Result<Response, ApiError> {
-    let user = signed.session.user;
+    with_device(caller.device, start_session(state, caller.user, body)).await
+}
+
+/// [`start`] for `user`.
+async fn start_session(
+    state: AppState,
+    user: User,
+    body: StartBody,
+) -> Result<Response, ApiError> {
     if body.size == 0 {
         return Err(ApiError::InvalidRequest);
     }
+    // When the file was last modified where it came from: an RFC 3339 time.
+    let modified = match body.modified.as_deref() {
+        Some(text) => Some(
+            OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| ApiError::InvalidRequest)?,
+        ),
+        None => None,
+    };
     if body.size > state.config().max_file_bytes {
         // Into a bucket the limit is said in words; an ordinary place answers as before.
         if let Some(Ok(Place::External(store))) = place_asked(&state, user.id, &body).await {
@@ -493,6 +513,7 @@ pub(crate) async fn start(
             on_conflict: on_conflict.filter(|_| matches!(target, UploadTarget::NewFile { .. })),
             // The bytes will live in the bucket: no quota is checked or reserved for them.
             external,
+            modified,
         })
         .await
         .map_err(|e| match e {
@@ -683,21 +704,21 @@ pub(crate) async fn abandon_session(state: &AppState, id: Uuid) -> Result<(), Ap
 /// `GET /api/uploads/{id}`: the session, with how many bytes were received.
 pub(crate) async fn show(
     State(state): State<AppState>,
-    signed: Signed,
+    caller: UploadCaller,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
-    let session = owned(&state, parse_id(&id)?, &signed.session.user).await?;
+    let session = owned(&state, parse_id(&id)?, &caller.user).await?;
     Ok(Json(describe(&session)).into_response())
 }
 
 /// `DELETE /api/uploads/{id}`: abandons the session and removes its part file. `204`.
 pub(crate) async fn abandon(
     State(state): State<AppState>,
-    signed: Signed,
+    caller: UploadCaller,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
-    let user = signed.session.user;
+    let user = caller.user;
     owned(&state, id, &user).await?;
     to_completion(async move {
         let turn = state.uploads().turn(id);
@@ -786,13 +807,13 @@ fn chunk_range(text: &str) -> Option<ChunkRange> {
 /// away.
 pub(crate) async fn chunk(
     State(state): State<AppState>,
-    signed: Signed,
+    caller: UploadCaller,
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
     request: Request,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
-    let user = signed.session.user;
+    let user = caller.user;
     let session = owned(&state, id, &user).await?;
     refuse_archived(&state, &session).await?;
     refuse_connected(&state, &session).await?;
@@ -1004,13 +1025,26 @@ fn hash_prefix(file: &mut File, length: u64) -> std::io::Result<Sha256> {
 /// is erased unless something else names it. Runs to the end even if the caller goes away.
 pub(crate) async fn finish(
     State(state): State<AppState>,
-    signed: Signed,
+    caller: UploadCaller,
     UrlPath(id): UrlPath<String>,
     query: Result<Query<FinishQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
     let choice = conflict_choice(query_of(query)?.on_conflict.as_deref())?;
-    let user = signed.session.user;
+    with_device(
+        caller.device,
+        finish_session(state, caller.user, id, choice),
+    )
+    .await
+}
+
+/// [`finish`] for `user`, the choice made.
+async fn finish_session(
+    state: AppState,
+    user: User,
+    id: Uuid,
+    choice: Option<NameConflict>,
+) -> Result<Response, ApiError> {
     let session = owned(&state, id, &user).await?;
     refuse_archived(&state, &session).await?;
     let place = refuse_connected(&state, &session).await?;
@@ -1199,6 +1233,12 @@ async fn finish_new_file(
     release_unless_external(state, session, reservation).await;
     Ok(match created? {
         Created::Done { doc, mut body } => {
+            if let (Some(at), false) = (session.modified, external)
+                && let Ok(Some(document)) = state.db().document(doc).await
+                && let Some(revision) = document.revision
+            {
+                stamp_modified(state, doc, &revision, at).await;
+            }
             completed(state, user, doc, session, false);
             add_renamed(&mut body, renamed.as_deref(), &name);
             (StatusCode::CREATED, Json(body)).into_response()
@@ -1249,7 +1289,10 @@ async fn save_upload(
     let reply = store_version(state, user, doc, name, base, held).await;
     // A version written was counted with its commit.
     release_unless_external(state, session, reservation).await;
-    if matches!(reply, SaveReply::Saved(_)) {
+    if let SaveReply::Saved(revision) = &reply {
+        if let (Some(at), false) = (session.modified, external) {
+            stamp_modified(state, doc, &revision.to_string(), at).await;
+        }
         if external {
             if let Err(e) = state
                 .db()
@@ -1265,6 +1308,28 @@ async fn save_upload(
     Ok(save_answer(reply))
 }
 
+/// How many times, and how far apart, a revision not recorded yet is looked for to give it its
+/// modified time: its row is written by the document's recorder just after the save answers.
+const STAMP_ATTEMPTS: u32 = 100;
+const STAMP_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Keeps `at` (when the uploader's file was last modified) as the modified time of `revision` of
+/// `doc`, once the revision is recorded. A failure is logged: the version is saved, and the time
+/// of saving is what the change list then reports.
+async fn stamp_modified(state: &AppState, doc: DocId, revision: &str, at: OffsetDateTime) {
+    for _ in 0..STAMP_ATTEMPTS {
+        match state.db().set_revision_modified(doc, revision, at).await {
+            Ok(true) => return,
+            Ok(false) => tokio::time::sleep(STAMP_WAIT).await,
+            Err(e) => {
+                eprintln!("sharecraft-server: database failure: {e}");
+                return;
+            }
+        }
+    }
+    eprintln!("sharecraft-server: revision {revision} of document {} was never recorded to take its modified time", doc.0);
+}
+
 /// Records `upload.completed` for the session that made `doc`, or a new version of it.
 fn completed(state: &AppState, user: &User, doc: DocId, session: &UploadSession, version: bool) {
     state.events().emit(NewEvent {
@@ -1273,11 +1338,12 @@ fn completed(state: &AppState, user: &User, doc: DocId, session: &UploadSession,
         subject: None,
         document: Some(doc),
         node: Some(doc.into()),
-        detail: json!({
+        // A PC's upload says which one.
+        detail: crate::sync::tag(json!({
             "upload": session.id.to_string(),
             "bytes": session.size,
             "new_version": version,
-        }),
+        })),
     });
 }
 

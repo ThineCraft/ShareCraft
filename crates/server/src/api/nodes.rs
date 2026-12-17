@@ -1033,48 +1033,59 @@ pub(crate) async fn create(
     let parent = node_id(&id)?;
     let kind: NodeKind =
         serde_json::from_value(Value::String(new.kind)).map_err(|_| ApiError::InvalidRequest)?;
-    let actor = signed.session.user;
+    let node = create_node(&state, signed.session.user, parent, kind, new.name).await?;
+    Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response())
+}
+
+/// Creates a library (in a site) or a folder (in a library or folder) named `name` in `parent`
+/// for `actor`, as `POST /api/nodes/{id}/children` does; the sync interface makes its folders
+/// the same way.
+pub(crate) async fn create_node(
+    state: &AppState,
+    actor: User,
+    parent: NodeId,
+    kind: NodeKind,
+    name: String,
+) -> Result<Node, ApiError> {
+    let state = state.clone();
     match writable_place(state.db(), actor.id, parent).await? {
         Place::Ordinary => {}
         // A folder goes to the store as a marker; nothing else is made there.
         Place::External(Store::S3(target)) if kind == NodeKind::Folder => {
-            let node = to_completion(async move {
-                create_folder(&state, &actor, target.library, parent, &new.name).await
+            return to_completion(async move {
+                create_folder(&state, &actor, target.library, parent, &name).await
             })
-            .await?;
-            return Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response());
+            .await;
         }
         // In SharePoint a folder is made here at once and its create queued.
         Place::External(Store::Queued(target)) if kind == NodeKind::Folder => {
-            let node = to_completion(async move {
+            return to_completion(async move {
                 crate::sharepoint_write::create_folder(
                     &state,
                     &actor,
                     target.library,
                     parent,
-                    &new.name,
+                    &name,
                 )
                 .await
             })
-            .await?;
-            return Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response());
+            .await;
         }
         Place::External(Store::Queued(_)) => {
             return Err(ApiError::SharePointActionUnavailable);
         }
         Place::External(_) => return Err(ApiError::SourceActionUnavailable),
     }
-    let node = to_completion(async move {
+    to_completion(async move {
         let op = TreeOp::Create {
             parent: Some(parent),
             kind,
-            name: new.name,
+            name,
             id: NodeId(Uuid::new_v4()),
         };
         Ok(tree::apply(&state, &actor, op).await?.node)
     })
-    .await?;
-    Ok((StatusCode::CREATED, Json(NodeOut::from(node))).into_response())
+    .await
 }
 
 /// The body of `PATCH /api/nodes/{id}`.
@@ -1105,10 +1116,24 @@ pub(crate) async fn change(
 ) -> Result<Json<NodeOut>, ApiError> {
     let id = node_id(&id)?;
     let parent = change.parent.as_deref().map(node_id).transpose()?;
-    if change.name.is_none() && parent.is_none() {
+    change_node(state, signed.session.user, id, change.name, parent)
+        .await
+        .map(Json)
+}
+
+/// Renames the node `id`, moves it into `parent`, or both, for `actor` (see [`change`], which
+/// is this for a request); `422 invalid_request` when neither is asked. The sync interface
+/// changes its items the same way.
+pub(crate) async fn change_node(
+    state: AppState,
+    actor: User,
+    id: NodeId,
+    name: Option<String>,
+    parent: Option<NodeId>,
+) -> Result<NodeOut, ApiError> {
+    if name.is_none() && parent.is_none() {
         return Err(ApiError::InvalidRequest);
     }
-    let actor = signed.session.user;
     // Both the item and where it would go: nothing is renamed if the move would be refused.
     let route = match parent {
         Some(parent) => move_route(state.db(), actor.id, id, parent).await?,
@@ -1120,20 +1145,18 @@ pub(crate) async fn change(
             // The name asked for is the copy's.
             let hub_state = state.clone();
             let copied =
-                to_completion(
-                    async move { move_across(&state, &actor, id, parent, change.name).await },
-                )
-                .await?;
+                to_completion(async move { move_across(&state, &actor, id, parent, name).await })
+                    .await?;
             hub_state
                 .library_events()
                 .announce(hub_state.db(), vec![parent]);
-            return Ok(Json(copied.node));
+            return Ok(copied.node);
         }
         (MoveRoute::Across, None) => return Err(ApiError::InvalidRequest),
     };
     let (node, left_behind) = to_completion(async move {
         if let Some(store) = in_bucket {
-            let name = change.name.as_deref();
+            let name = name.as_deref();
             let done = match store {
                 InStore::S3 => rename_or_move(&state, &actor, id, name, parent).await?,
                 InStore::Queued => {
@@ -1150,7 +1173,7 @@ pub(crate) async fn change(
             return Ok((node, done.left_behind));
         }
         let mut node = None;
-        if let Some(name) = change.name {
+        if let Some(name) = name {
             let renamed = tree::apply(&state, &actor, TreeOp::Rename { id, name })
                 .await
                 .map_err(|e| match e {
@@ -1171,7 +1194,7 @@ pub(crate) async fn change(
     .await?;
     let mut out = NodeOut::from(node);
     out.left_behind = (left_behind > 0).then_some(left_behind);
-    Ok(Json(out))
+    Ok(out)
 }
 
 /// Moves `id` into `parent` for `actor`, then rechecks the open documents below it whatever

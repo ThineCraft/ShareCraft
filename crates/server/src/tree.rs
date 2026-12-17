@@ -1831,7 +1831,7 @@ async fn commit(
         .db()
         .apply_nodes(NodeChange {
             rows: &rows,
-            events: plan.events,
+            events: tag_events(plan.events),
             actor: actor_id,
             needs_admin: plan.needs_admin,
             needs: &plan.needs,
@@ -3733,6 +3733,15 @@ async fn store_copied(
     }
     record_events(db, &contents.events).await;
     Ok(())
+}
+
+/// `events` as recorded for the request being served: those of a PC's sync write carry its name
+/// (see [`crate::sync::tag`]).
+fn tag_events(mut events: Vec<NewEvent>) -> Vec<NewEvent> {
+    for event in &mut events {
+        event.detail = crate::sync::tag(std::mem::take(&mut event.detail));
+    }
+    events
 }
 
 /// Records `events` on their own, logging a failure.

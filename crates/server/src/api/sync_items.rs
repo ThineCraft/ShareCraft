@@ -9,13 +9,19 @@
 //! the parents of what they can open are always delivered; its contents are named only if open
 //! to them.
 
+use std::collections::HashMap;
+
+use axum::http::StatusCode;
 use base64::Engine as _;
 use collab_core::ids::{DocId, NodeId, UserId};
-use records::{ChangeKind, ChangeRow, Cursor, Listed, NodeKind, SyncNodeFacts};
+use records::{
+    ChangeKind, ChangeRow, Cursor, Listed, NodeKind, PrincipalView, SyncNodeFacts, User,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use super::ApiError;
 use super::nodes::rfc3339;
+use super::{ApiError, parse_id, to_completion};
 use crate::AppState;
 use crate::file_room::{SaveReply, check_upload};
 use crate::room::Link;
@@ -251,9 +257,9 @@ async fn make(
         } else {
             0
         },
-        // The time of the current revision; Task 6 switches it to the revision's modified time.
+        // A file's modified time is the one its uploader sent, else the time of its revision.
         modified: rfc3339(Some(if file {
-            facts.revised_at.unwrap_or(facts.created_at)
+            facts.modified_at.unwrap_or(facts.created_at)
         } else {
             row.map_or(facts.created_at, |row| row.at)
         }))
@@ -412,6 +418,263 @@ pub(crate) async fn child_named(
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
     item(state, user, library, child.id).await
+}
+
+/// The account of `user`, for the checks and events of a write.
+async fn actor_of(state: &AppState, user: UserId) -> Result<User, ApiError> {
+    state
+        .db()
+        .user(user)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotSignedIn)
+}
+
+/// Succeeds if `folder` is a folder `user` may open in `library`, or the library itself; `404`
+/// for what they may not open, `wrong_place` for a file.
+async fn open_folder(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    folder: NodeId,
+) -> Result<(), ApiError> {
+    let found = open_item(state, user, library, folder).await?;
+    if found.kind != "folder" && folder != library {
+        return Err(ApiError::WrongPlace);
+    }
+    Ok(())
+}
+
+/// The folder named `name` in `parent`, as the item `user` sees, if there is one; `409
+/// name_taken` when a file, or something they may not open, has the name.
+async fn existing_folder(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    parent: NodeId,
+    name: &str,
+) -> Result<Option<SyncItem>, ApiError> {
+    let Some(found) = state
+        .db()
+        .live_child_named(parent, name)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+    else {
+        return Ok(None);
+    };
+    match open_item(state, user, library, found.id).await {
+        Ok(present) if present.kind == "folder" => Ok(Some(SyncItem::Present(Box::new(present)))),
+        Ok(_) | Err(ApiError::NotFound) => Err(ApiError::NameTaken),
+        Err(e) => Err(e),
+    }
+}
+
+/// `POST /libraries/{library}/items/{parent}/folders {name}`: the folder named `name` in
+/// `parent`, made if there is none (`201`), as it is if there is one (`200`); `409 name_taken`
+/// when a file has the name. Made as `POST /api/nodes/{id}/children` makes a folder: the same
+/// checks (`add` on the parent, the library's connection to a source) and errors.
+pub(crate) async fn create_folder(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    parent: NodeId,
+    name: &str,
+) -> Result<(StatusCode, SyncItem), ApiError> {
+    open_folder(state, user, library, parent).await?;
+    let name = name.trim();
+    if !name.is_empty()
+        && let Some(found) = existing_folder(state, user, library, parent, name).await?
+    {
+        return Ok((StatusCode::OK, found));
+    }
+    let actor = actor_of(state, user).await?;
+    match super::nodes::create_node(state, actor, parent, NodeKind::Folder, name.to_owned()).await
+    {
+        Ok(node) => Ok((
+            StatusCode::CREATED,
+            item(state, user, library, node.id).await?,
+        )),
+        // Made by someone else meanwhile: the one that won is the answer.
+        Err(ApiError::NameTaken) => existing_folder(state, user, library, parent, name)
+            .await?
+            .map(|found| (StatusCode::OK, found))
+            .ok_or(ApiError::NameTaken),
+        Err(e) => Err(e),
+    }
+}
+
+/// The body of `PATCH /libraries/{library}/items/{id}`.
+#[derive(Deserialize)]
+pub(crate) struct ChangeBody {
+    /// The library or folder to move the item into.
+    parent: Option<String>,
+    /// The item's new name.
+    name: Option<String>,
+    /// The `version` of the item the change was decided from.
+    version: String,
+}
+
+/// Succeeds if `version` is the version `present` has now: otherwise `409 stale_version`.
+fn judge_version(present: &Present, version: &str) -> Result<(), ApiError> {
+    if present.version != version {
+        return Err(ApiError::StaleVersion);
+    }
+    Ok(())
+}
+
+/// `PATCH /libraries/{library}/items/{id} {parent?, name?, version}`: renames the item, moves it
+/// into `parent` (a folder or the library, open to `user`), or both, as `PATCH /api/nodes/{id}`
+/// does (the same checks and errors), unless the item changed since `version` (`409
+/// stale_version`, nothing done). The item as it is then.
+pub(crate) async fn change(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    node: NodeId,
+    body: ChangeBody,
+) -> Result<SyncItem, ApiError> {
+    let present = open_item(state, user, library, node).await?;
+    if node == library {
+        return Err(ApiError::Forbidden);
+    }
+    judge_version(&present, &body.version)?;
+    let parent = match &body.parent {
+        Some(parent) => {
+            let parent = NodeId(parse_id(parent)?);
+            open_folder(state, user, library, parent).await?;
+            Some(parent)
+        }
+        None => None,
+    };
+    let actor = actor_of(state, user).await?;
+    super::nodes::change_node(state.clone(), actor, node, body.name, parent).await?;
+    item(state, user, library, node).await
+}
+
+/// `DELETE /libraries/{library}/items/{id}?version=`: the item (with everything in a folder) to
+/// the recycle bin, as `DELETE /api/nodes/{id}` does (the same checks and errors), unless it
+/// changed since `version` (`409 stale_version`, nothing done).
+pub(crate) async fn remove(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    node: NodeId,
+    version: Option<&str>,
+) -> Result<(), ApiError> {
+    let present = open_item(state, user, library, node).await?;
+    if node == library {
+        return Err(ApiError::Forbidden);
+    }
+    judge_version(&present, version.ok_or(ApiError::InvalidRequest)?)?;
+    let actor = actor_of(state, user).await?;
+    let state = state.clone();
+    to_completion(async move { super::nodes::delete_checked(&state, &actor, node).await }).await
+}
+
+/// How many items one `POST /permissions` may ask about.
+const MAX_PERMISSIONS: usize = 20;
+
+/// The body of `POST /libraries/{library}/permissions`.
+#[derive(Deserialize)]
+pub(crate) struct PermissionsBody {
+    ids: Vec<String>,
+}
+
+/// `POST /libraries/{library}/permissions {ids}`: for each of at most [`MAX_PERMISSIONS`] items,
+/// who has which roles there, as far as `user` may see: a person who manages access to the item
+/// sees every assignment on the scope it takes its access from; anyone else only their own. An
+/// item `user` may not open, or that is not there, answers `{id, error: "not_found"}`, the same
+/// for both (D254).
+pub(crate) async fn permissions(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    body: PermissionsBody,
+) -> Result<Value, ApiError> {
+    if body.ids.len() > MAX_PERMISSIONS {
+        return Err(ApiError::InvalidRequest);
+    }
+    let mut results = Vec::with_capacity(body.ids.len());
+    for text in &body.ids {
+        let node = match parse_id(text) {
+            Ok(id) => NodeId(id),
+            Err(_) => {
+                results.push(json!({ "id": text, "error": "not_found" }));
+                continue;
+            }
+        };
+        match open_item(state, user, library, node).await {
+            Ok(_) => results.push(json!({
+                "id": text,
+                "permissions": permissions_on(state, user, node).await?,
+            })),
+            Err(ApiError::NotFound) => {
+                results.push(json!({ "id": text, "error": "not_found" }));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(json!({ "results": results }))
+}
+
+/// The assignments `user` may see on `node`: all of them on the scope it takes its access from
+/// if they manage access to it, otherwise their own.
+async fn permissions_on(
+    state: &AppState,
+    user: UserId,
+    node: NodeId,
+) -> Result<Vec<Value>, ApiError> {
+    let db = state.db();
+    let held = db
+        .effective_access(user, node)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let Some(held) = held else {
+        // A folder they reach only through something below it: nothing is theirs there.
+        return Ok(Vec::new());
+    };
+    if !held.can_manage_access() {
+        let me = actor_of(state, user).await?;
+        return Ok(vec![json!({
+            "kind": "user",
+            "id": me.id.0.to_string(),
+            "name": me.name,
+            "email": me.email,
+            "roles": held.roles.iter().map(|role| role.id.clone()).collect::<Vec<_>>(),
+        })]);
+    }
+    let access = db.access(user, node).await?;
+    let emails: HashMap<UserId, String> = access
+        .grants
+        .iter()
+        .map(|grant| (grant.user.id, grant.user.email.clone()))
+        .collect();
+    Ok(access
+        .assignments
+        .iter()
+        .map(|view| {
+            let (kind, id, name, email) = match &view.principal {
+                PrincipalView::User(person) => (
+                    "user",
+                    person.id.0.to_string(),
+                    Some(person.name.clone()),
+                    emails.get(&person.id).cloned(),
+                ),
+                PrincipalView::Group { id, name, .. } => {
+                    ("group", id.0.to_string(), Some(name.clone()), None)
+                }
+                PrincipalView::HiddenGroup(id) => ("group", id.0.to_string(), None, None),
+                PrincipalView::Link { link, .. } => ("link", link.to_string(), None, None),
+            };
+            json!({
+                "kind": kind,
+                "id": id,
+                "name": name,
+                "email": email,
+                "roles": [view.role.id.clone()],
+            })
+        })
+        .collect())
 }
 
 /// The name of the file `node` of `library`, if `user` may open it: `404` for a folder, and for

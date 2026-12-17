@@ -1001,6 +1001,7 @@ fn external_upload(f: &Fixture, size: u64, external: bool) -> NewUpload<'static>
         base: None,
         on_conflict: None,
         external,
+        modified: None,
     }
 }
 

@@ -536,9 +536,13 @@ async fn require_same_origin(request: Request, next: Next) -> Response {
     // DriveCraft is not a browser and sends no `Origin`; its calls carry a bearer key, and a
     // session cookie is never accepted on `/api/sync/`, so a page on another site gains
     // nothing by sending one. Exactly those routes are exempt too.
+    // The upload routes take a device key too: a request that names one with `Authorization:
+    // Bearer` never has its cookies read (see `crate::sync::UploadCaller`), so it needs no
+    // `Origin` either. A request with no such header goes through the session and this rule.
     let origin_needed = request.method() != Method::GET
         && !is_setup_script_post(&request)
-        && !is_sync_path(&request);
+        && !is_sync_path(&request)
+        && !is_device_key_upload(&request);
     if !SameOrigin::of(request.extensions())
         || (origin_needed && !request.headers().contains_key(ORIGIN))
     {
@@ -554,6 +558,15 @@ fn is_sync_path(request: &Request) -> bool {
     path.strip_prefix("/api")
         .unwrap_or(path)
         .starts_with("/sync/")
+}
+
+/// Whether the request is for an upload route (`/api/uploads`, `/api/uploads/{id}` or
+/// `/api/uploads/{id}/finish`) and names a device key (carries `Authorization: Bearer`).
+fn is_device_key_upload(request: &Request) -> bool {
+    let path = request.uri().path();
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    (path == "/uploads" || path.starts_with("/uploads/"))
+        && crate::sync::has_bearer(request.headers())
 }
 
 /// `POST /api/microsoft365/setup-script/{code}`, as the router sees it (nested under `/api`, so
@@ -970,6 +983,9 @@ pub(crate) enum ApiError {
     /// 410 `start_again`: the bookmark is older than the library's change list reaches (or is not
     /// one), so the library must be listed afresh.
     StartAgain,
+    /// 409 `stale_version`: the item changed since the `version` a sync write names, so nothing
+    /// was done.
+    StaleVersion,
     /// 503: the database failed.
     Unavailable,
 }
@@ -1216,6 +1232,7 @@ impl ApiError {
             ApiError::InvalidCode => (StatusCode::BAD_REQUEST, "invalid_code"),
             ApiError::InvalidRedirect => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_redirect"),
             ApiError::StartAgain => (StatusCode::GONE, "start_again"),
+            ApiError::StaleVersion => (StatusCode::CONFLICT, "stale_version"),
             ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }
@@ -1397,7 +1414,8 @@ fn parse_id(text: &str) -> Result<Uuid, ApiError> {
 pub(crate) async fn to_completion<T: Send + 'static>(
     change: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
-    match tokio::spawn(change).await {
+    // The PC of a sync request is still the one that made the change, in its own task.
+    match tokio::spawn(crate::sync::with_device(crate::sync::current_device(), change)).await {
         Ok(result) => result,
         Err(e) => {
             eprintln!("sharecraft-server: a change did not finish: {e}");

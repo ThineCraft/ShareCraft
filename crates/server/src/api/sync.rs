@@ -20,7 +20,7 @@ use super::sync_items;
 use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
-use crate::sync::{SyncCaller, sync_enabled};
+use crate::sync::{SyncCaller, sync_enabled, with_device};
 
 /// The longest device name, challenge or state a page may send, as the records layer keeps them.
 const MAX_DEVICE_NAME: usize = 100;
@@ -39,7 +39,15 @@ pub(super) fn router() -> Router<AppState> {
         .route("/me", get(me))
         .route("/libraries", get(libraries))
         .route("/libraries/{id}/changes", get(changes))
-        .route("/libraries/{library}/items/{id}", get(item))
+        .route(
+            "/libraries/{library}/items/{id}",
+            get(item).patch(item_change).delete(item_remove),
+        )
+        .route(
+            "/libraries/{library}/items/{id}/folders",
+            post(item_folder),
+        )
+        .route("/libraries/{library}/permissions", post(permissions))
         .route(
             "/libraries/{library}/items/{id}/children",
             get(item_children),
@@ -76,6 +84,82 @@ async fn item(
     )
     .await
     .map(Json)
+}
+
+/// The body of `POST /libraries/{library}/items/{id}/folders`.
+#[derive(Deserialize)]
+struct NewFolder {
+    name: String,
+}
+
+/// `POST /libraries/{library}/items/{id}/folders {name}`: the folder of that name in the folder,
+/// made if there is none (`201`), else as it is (`200`). `409 name_taken` for a file's name.
+async fn item_folder(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    Path((library, id)): Path<(String, String)>,
+    JsonBody(body): JsonBody<NewFolder>,
+) -> Result<(StatusCode, Json<sync_items::SyncItem>), ApiError> {
+    let (library, parent) = (NodeId(parse_id(&library)?), NodeId(parse_id(&id)?));
+    let (status, made) = with_device(
+        Some(caller.device),
+        sync_items::create_folder(&state, caller.user, library, parent, &body.name),
+    )
+    .await?;
+    Ok((status, Json(made)))
+}
+
+/// `PATCH /libraries/{library}/items/{id} {parent?, name?, version}`: moves and renames; `409
+/// stale_version` when the item changed since `version`.
+async fn item_change(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    Path((library, id)): Path<(String, String)>,
+    JsonBody(body): JsonBody<sync_items::ChangeBody>,
+) -> Result<Json<sync_items::SyncItem>, ApiError> {
+    let (library, node) = (NodeId(parse_id(&library)?), NodeId(parse_id(&id)?));
+    with_device(
+        Some(caller.device),
+        sync_items::change(&state, caller.user, library, node, body),
+    )
+    .await
+    .map(Json)
+}
+
+/// The query of `DELETE /libraries/{library}/items/{id}`.
+#[derive(Deserialize)]
+struct VersionQuery {
+    version: Option<String>,
+}
+
+/// `DELETE /libraries/{library}/items/{id}?version=`: to the recycle bin; `409 stale_version`
+/// when the item changed since `version`. `204`.
+async fn item_remove(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    Path((library, id)): Path<(String, String)>,
+    Query(query): Query<VersionQuery>,
+) -> Result<StatusCode, ApiError> {
+    let (library, node) = (NodeId(parse_id(&library)?), NodeId(parse_id(&id)?));
+    with_device(
+        Some(caller.device),
+        sync_items::remove(&state, caller.user, library, node, query.version.as_deref()),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /libraries/{library}/permissions {ids}`: who has which roles on each of at most 20
+/// items, as far as the person may see.
+async fn permissions(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    Path(library): Path<String>,
+    JsonBody(body): JsonBody<sync_items::PermissionsBody>,
+) -> Result<Json<Value>, ApiError> {
+    sync_items::permissions(&state, caller.user, NodeId(parse_id(&library)?), body)
+        .await
+        .map(Json)
 }
 
 /// `GET /libraries/{library}/items/{id}/children?page=`: one page of a folder's contents.

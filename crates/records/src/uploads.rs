@@ -89,6 +89,9 @@ pub struct UploadSession {
     /// Whether the file goes to a store outside the site (a bucket): such a session checks and
     /// reserves no quota.
     pub external: bool,
+    /// When the file was last modified on the uploader's PC, if it said (design 5.4): kept as
+    /// the modified time of the revision the upload makes.
+    pub modified: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
     /// When the session started or last received a chunk.
     pub touched_at: OffsetDateTime,
@@ -108,6 +111,8 @@ pub struct NewUpload<'a> {
     pub on_conflict: Option<NameConflict>,
     /// The file goes to a store outside the site: no quota is checked and nothing is reserved.
     pub external: bool,
+    /// When the file was last modified on the uploader's PC, if it said.
+    pub modified: Option<OffsetDateTime>,
 }
 
 /// Why an upload session was not started.
@@ -138,7 +143,7 @@ fn bytes_of(value: i64) -> u64 {
 macro_rules! columns {
     () => {
         "id, owner, site_id, parent_id, doc_id, name, size, sha256, received, base_revision, \
-         on_conflict, external, created_at, touched_at"
+         on_conflict, external, modified_at, created_at, touched_at"
     };
 }
 
@@ -179,6 +184,7 @@ fn session_from_row(row: &PgRow) -> Result<UploadSession, sqlx::Error> {
         base: row.try_get("base_revision")?,
         on_conflict,
         external: row.try_get("external")?,
+        modified: row.try_get("modified_at")?,
         created_at: row.try_get("created_at")?,
         touched_at: row.try_get("touched_at")?,
     })
@@ -224,8 +230,8 @@ impl Db {
         let row = sqlx::query(concat!(
             "insert into upload_sessions \
                  (id, owner, site_id, parent_id, doc_id, name, size, sha256, base_revision, \
-                  on_conflict, external) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning ",
+                  on_conflict, external, modified_at) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning ",
             columns!()
         ))
         .bind(new.id)
@@ -239,6 +245,7 @@ impl Db {
         .bind(new.base)
         .bind(new.on_conflict.map(NameConflict::as_str))
         .bind(new.external)
+        .bind(new.modified)
         .fetch_one(&mut *tx)
         .await
         .map_err(DbError::from)?;

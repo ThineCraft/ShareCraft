@@ -265,6 +265,9 @@ pub struct SyncNodeFacts {
     pub size: Option<i64>,
     /// When the current revision was made.
     pub revised_at: Option<OffsetDateTime>,
+    /// When the content of that revision was last modified: the time its uploader sent, else
+    /// `revised_at`.
+    pub modified_at: Option<OffsetDateTime>,
     /// When the node was made.
     pub created_at: OffsetDateTime,
     /// The number of the newest change recorded for the node, in any library.
@@ -283,6 +286,7 @@ impl Db {
             "select n.id, n.kind, n.parent_id, n.name, n.unique_scope, n.created_at, \
                     (n.deleted_at is not null) as deleted, node_library(n.id) as library, \
                     d.revision, r.size, d.revised_at, \
+                    coalesce(r.modified_at, d.revised_at) as modified_at, \
                     (select max(c.seq) from node_changes c where c.node_id = n.id) as seq \
              from nodes n left join documents d on d.id = n.id \
                   left join revisions r on r.revision = d.revision \
@@ -310,6 +314,7 @@ impl Db {
                     revision: row.try_get("revision")?,
                     size: row.try_get("size")?,
                     revised_at: row.try_get("revised_at")?,
+                    modified_at: row.try_get("modified_at")?,
                     created_at: row.try_get("created_at")?,
                     seq: row.try_get("seq")?,
                 },

@@ -231,6 +231,14 @@ impl Db {
                     .await?;
             }
         }
+        // Git does not hold the modified times an uploader sent: they are kept across the rebuild.
+        let modified: Vec<(String, OffsetDateTime)> = sqlx::query_as(
+            "select revision, modified_at from revisions \
+             where document_id = $1 and modified_at is not null",
+        )
+        .bind(doc.0)
+        .fetch_all(&mut *tx)
+        .await?;
         sqlx::query("delete from revisions where document_id = $1")
             .bind(doc.0)
             .execute(&mut *tx)
@@ -239,6 +247,16 @@ impl Db {
         for (position, r) in (1..).zip(history) {
             insert(&mut tx, r, position, parent).await?;
             parent = Some(&r.revision);
+        }
+        for (revision, at) in &modified {
+            sqlx::query(
+                "update revisions set modified_at = $3 where document_id = $1 and revision = $2",
+            )
+            .bind(doc.0)
+            .bind(revision)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
         }
         match history.last() {
             Some(newest) => set_current(&mut tx, newest).await?,
@@ -253,6 +271,26 @@ impl Db {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Keeps `at` as the modified time of `revision` of `doc` (the time its content was last
+    /// modified where it came from, which the change list reports). Whether the revision is
+    /// recorded yet: `false` changes nothing.
+    pub async fn set_revision_modified(
+        &self,
+        doc: DocId,
+        revision: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "update revisions set modified_at = $3 where document_id = $1 and revision = $2",
+        )
+        .bind(doc.0)
+        .bind(revision)
+        .bind(at)
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// `doc`'s recorded revisions, oldest first.

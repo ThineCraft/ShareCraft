@@ -272,15 +272,22 @@ async fn key_works_only_on_sync_paths() {
 
     let (status, me) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
     assert_eq!(status, StatusCode::OK, "{me}");
-    for path in [
-        "/api/sites",
-        "/api/me",
-        "/api/uploads/00000000-0000-0000-0000-000000000000",
-    ] {
+    for path in ["/api/sites", "/api/me", "/api/docs/00000000-0000-0000-0000-000000000000"] {
         let (status, body) = sync(&server, Method::GET, path, Some(&key), None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {body}");
         assert_eq!(body["error"], "not_signed_in", "{path}");
     }
+    // The upload routes take a device key too (design 5.4): the key is accepted there, and the
+    // session it asks for is not there.
+    let (status, body) = sync(
+        &server,
+        Method::GET,
+        "/api/uploads/00000000-0000-0000-0000-000000000000",
+        Some(&key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     // Not as a cookie either.
     let response = server
         .http(None)

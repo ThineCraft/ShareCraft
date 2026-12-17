@@ -66,6 +66,7 @@ fn upload<'a>(owner: UserId, site: NodeId, parent: NodeId, size: u64) -> NewUplo
         base: None,
         on_conflict: None,
         external: false,
+        modified: None,
     }
 }
 
