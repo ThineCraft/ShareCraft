@@ -203,6 +203,7 @@ async fn read_changes(
            and (c.xid > $2::bigint::text::xid8 or c.seq > $4) \
            and not exists (select 1 from node_changes n \
                            where n.node_id = c.node_id and n.library_id = c.library_id \
+                             and n.xid < $3::bigint::text::xid8 \
                              and (n.xid > c.xid or (n.xid = c.xid and n.seq > c.seq))) \
          order by c.xid, c.seq limit $6",
     )
@@ -358,8 +359,9 @@ impl Db {
                       where b.doc_id = n.id and b.revision = d.revision and not b.pending \
                       limit 1) as stored_sha, \
                     coalesce(m.modified_at, d.revised_at) as modified_at, \
-                    (select max(c.seq) from node_changes c \
-                      where c.node_id = n.id and c.library_id = node_library(n.id)) as seq, \
+                    (select c.seq from node_changes c \
+                      where c.node_id = n.id and c.library_id = node_library(n.id) \
+                      order by c.xid desc, c.seq desc limit 1) as seq, \
                     (i.node_id is not null or w.node_id is not null) as external, \
                     i.revision as item_revision, i.size as item_size, \
                     i.modified_at as item_modified, i.content_sha256 as item_sha, \

@@ -325,12 +325,20 @@ async fn cookie_refused_on_sync_paths() {
 
 /// `/api/sync/` is exempt from the `Origin` check, because only a bearer key opens its routes.
 /// So no route of it may take the session cookie: every route the router lists, called with a
-/// valid cookie and the site's `Origin` and no key, is refused (the two that need no sign-in
+/// valid cookie and the site's `Origin` and no key, is refused (the list is kept by hand, and a count of the router's `.route(` calls fails the test when a route is added) (the two that need no sign-in
 /// answer without one, and do not read the cookie).
 #[tokio::test]
 async fn no_sync_route_accepts_the_session_cookie() {
     let server = spawn_server().await;
     let ann = server.user("ann").await;
+    // The routes are listed by hand below; this fails when one is added to the router (or taken
+    // away) without the list being looked at.
+    let router = include_str!("../src/api/sync.rs");
+    let declared = router.matches(".route(").count();
+    assert_eq!(
+        declared, 12,
+        "a route was added to api/sync.rs: add it to the list below"
+    );
     let id = "00000000-0000-0000-0000-000000000001";
     let routes = [
         (Method::GET, "/me".to_owned()),
@@ -361,6 +369,8 @@ async fn no_sync_route_accepts_the_session_cookie() {
     }
 }
 
+/// The other three query routes (`changes`, `children`, `DELETE ?version`) take only optional
+/// text, which any query string satisfies, so they have no rejection to answer.
 #[tokio::test]
 async fn a_query_that_does_not_parse_answers_json() {
     let server = spawn_server().await;

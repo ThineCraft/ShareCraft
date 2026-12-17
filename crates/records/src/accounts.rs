@@ -614,9 +614,10 @@ impl Db {
     }
 
     /// Sets a new password for an account on an administrator's word, ending every session it
-    /// has and removing every device key (`device.removed` for each), recorded as `user.password_set` (the password is never recorded). `WeakPassword` for
-    /// a password out of the rule, `NotFound` for no such account. `actor` must be an enabled
-    /// administrator. Answers the sessions ended.
+    /// has and removing every device key (`device.removed` for each), recorded as
+    /// `user.password_set` (the password is never recorded). `WeakPassword` for a password out
+    /// of the rule, `NotFound` for no such account. `actor` must be an enabled administrator.
+    /// Answers the sessions ended.
     pub async fn set_password(
         &self,
         actor: UserId,
@@ -655,8 +656,8 @@ impl Db {
     }
 
     /// Ends every session of an account on an administrator's word, and removes its device
-    /// keys (`device.removed` for each), recorded as `user.signed_out`. `NotFound` for no such account; `actor` must be an enabled
-    /// administrator. Answers the sessions ended.
+    /// keys (`device.removed` for each), recorded as `user.signed_out`. `NotFound` for no such
+    /// account; `actor` must be an enabled administrator. Answers the sessions ended.
     pub async fn sign_out_everywhere(
         &self,
         actor: UserId,

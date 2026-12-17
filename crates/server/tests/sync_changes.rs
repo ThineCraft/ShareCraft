@@ -617,8 +617,31 @@ async fn move_between_libraries_records_both() {
         assert!(rows.iter().all(|r| r.2 == "moved"), "{which}: {rows:?}");
     }
 
-    // The folder's version is the same on the change list and on the item route, whichever
-    // library's row of the move was numbered last.
+    // The folder's version is the newest change of the library it is in now, even when the
+    // old library's row of the move was numbered last (made so here, whatever order the trigger
+    // numbered them in).
+    sqlx::query("insert into node_changes (library_id, node_id, what) values ($1, $2, 'moved')")
+        .bind(w.library.parse::<Uuid>().unwrap())
+        .bind(folder.parse::<Uuid>().unwrap())
+        .execute(w.server.records_db().test_pool())
+        .await
+        .unwrap();
+    let newest_in_two: i64 = sqlx::query_scalar(
+        "select max(seq) from node_changes where library_id = $1 and node_id = $2",
+    )
+    .bind(second.parse::<Uuid>().unwrap())
+    .bind(folder.parse::<Uuid>().unwrap())
+    .fetch_one(w.server.records_db().test_pool())
+    .await
+    .unwrap();
+    let facts = w
+        .server
+        .records_db()
+        .sync_node_facts(&[node(&folder)])
+        .await
+        .unwrap();
+    assert_eq!(facts[&node(&folder)].seq, Some(newest_in_two));
+    // And the item route and the change list agree.
     let (items, _, _) = read_until(&w, &key, &second, listing.bookmark, |items| {
         count(items, &folder) > 0
     })
@@ -1293,6 +1316,66 @@ async fn access_then_rename_still_relists() {
         1,
         "{kinds:?}"
     );
+}
+
+/// The access row and the rename that supersedes it sit on either side of the horizon (another
+/// transaction is open between them): the access row is served, as a relist, on the read the
+/// horizon passes it, and the later rename does not hide it.
+#[tokio::test]
+async fn access_below_the_horizon_is_served_while_a_later_rename_waits() {
+    let p = private_world().await;
+    let w = &p.w;
+    let db = w.server.records_db();
+    let library = node(&w.library);
+    let start = db.latest_change(library).await.unwrap();
+    w.grant(&p.secret, &p.vic, "viewer").await;
+
+    // A transaction that starts after the grant stays open; the rename commits above it.
+    let mut open = db.test_pool().begin().await.unwrap();
+    let _: i64 = sqlx::query_scalar("select pg_current_xact_id()::text::bigint")
+        .fetch_one(&mut *open)
+        .await
+        .unwrap();
+    let (status, answer) = w
+        .call(
+            Method::PATCH,
+            &format!("/api/nodes/{}", p.secret),
+            Some(json!({ "name": "Board-renamed" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    // (Other tests' open transactions may hold the horizon below the grant for a while.)
+    let mut pos = records::ChangePos::from(start);
+    let mut first = None;
+    for _ in 0..100 {
+        let (rows, next) = db.changes_after(library, pos, 100).await.unwrap();
+        pos = next;
+        if let Some(row) = rows.iter().find(|row| row.node == node(&p.secret)) {
+            first = Some(row.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let first = first.expect("the folder never came");
+    assert!(first.access, "{first:?}");
+    assert_eq!(first.what, ChangeKind::Access, "{first:?}");
+    open.commit().await.unwrap();
+    // The rename comes on a later read.
+    let mut renamed = false;
+    for _ in 0..100 {
+        let (rows, next) = db.changes_after(library, pos, 100).await.unwrap();
+        pos = next;
+        if rows
+            .iter()
+            .any(|row| row.node == node(&p.secret) && row.what == ChangeKind::Renamed)
+        {
+            renamed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(renamed);
 }
 
 #[tokio::test]
