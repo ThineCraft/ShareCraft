@@ -1421,9 +1421,10 @@ pub(crate) async fn to_completion<T: Send + 'static>(
     change: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
     // The PC of a sync request is still the one that made the change, in its own task.
-    match tokio::spawn(crate::sync::with_device(
-        crate::sync::current_device(),
-        change,
+    // Likewise its sync run, which the queued changes are noted for.
+    match tokio::spawn(crate::sync_runs::with_run(
+        crate::sync_runs::current(),
+        crate::sync::with_device(crate::sync::current_device(), change),
     ))
     .await
     {

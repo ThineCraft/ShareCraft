@@ -244,6 +244,7 @@ pub(crate) async fn create_folder(
         size: 0,
         remote_id: None,
     };
+    crate::sync_runs::tag_entry(library, node.id);
     let queued = match db.upsert_source_items(library, &[item]).await {
         Ok(()) => db
             .queue_op(&NewOp {
@@ -367,6 +368,7 @@ pub(crate) async fn rename_or_move(
         move_rows(db, library, &from, &join(&repo, &new_name), folder).await;
     }
     let remote = tracked.as_ref().and_then(|row| row.remote_id.clone());
+    crate::sync_runs::tag_entry(library, node);
     let queued = match remote {
         Some(_) => db
             .queue_op(&NewOp {
@@ -813,6 +815,9 @@ pub(crate) async fn delete(
             now,
         });
     }
+    for op in &deletes {
+        crate::sync_runs::tag_entry(library, op.node);
+    }
     crate::api::nodes::delete_one(state, actor, node).await?;
     // From here no save of the deleted items is staged; one made since the marks were taken is
     // seen by the fence, in the transaction that would withdraw it.
@@ -1150,6 +1155,7 @@ async fn restore_with(
             by: actor.id,
             now,
         };
+        crate::sync_runs::tag_entry(library, member.id);
         let queued = if is_alive && (member.id == entry || deletes.contains_key(&member.id)) {
             // SharePoint has it where it was: put it where it now is.
             db.queue_op(&op(OpKind::Rename)).await.map(|_| ())

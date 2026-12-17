@@ -200,9 +200,10 @@ pub(crate) fn run_message(
     covered: &[(String, String)],
 ) -> String {
     let device = device.replace(['\n', '\r'], " ");
+    let n = lines.len().max(1);
     let subject = clip(format!(
-        "DriveCraft: {} changes from {}",
-        lines.len().max(1),
+        "DriveCraft: {n} {} from {}",
+        if n == 1 { "change" } else { "changes" },
         device.trim()
     ));
     titled(subject, person, lines, covered)

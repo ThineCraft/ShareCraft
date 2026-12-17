@@ -26,15 +26,20 @@ use uuid::Uuid;
 const REDIRECT: &str = "http://127.0.0.1:50321/";
 const DEVICE: &str = "Test PC";
 
-/// The key of a PC of `user`, signed in as DriveCraft does.
+/// The key of the PC "Test PC" of `user`, signed in as DriveCraft does.
 async fn key_for(env: &Env, user: &TestUser) -> String {
+    key_named(env, user, DEVICE).await
+}
+
+/// The key of the PC `device` of `user`.
+async fn key_named(env: &Env, user: &TestUser, device: &str) -> String {
     let verifier = format!("verifier-{}", Uuid::new_v4().simple());
     let code = env
         .server
         .records_db()
         .add_device_code(
             user.id,
-            DEVICE,
+            device,
             &records::pkce_challenge(&verifier),
             REDIRECT,
         )
@@ -203,6 +208,73 @@ async fn a_run_belongs_to_the_person_who_began_it() {
     assert_eq!(commits.len(), before + 1);
     assert_eq!(commits[0].author_name, "Ada Admin");
     assert_eq!(env.queued().await, 1, "Bob's waits for his own run");
+}
+
+#[tokio::test]
+async fn browser_edit_during_a_run_commits_on_its_own() {
+    let env = Env::new().await;
+    let key = key_for(&env, &env.admin).await;
+    let run = Uuid::new_v4().to_string();
+    let before = env.commits();
+    upload(&env, &key, Some(&run), "run.txt", b"run").await;
+    // The same person edits in the browser while the run is open.
+    env.upload(env.library, "browser.txt", b"browser").await;
+    assert_eq!(env.send_at(ms(900)).await, 1, "only the browser edit goes");
+    let commits = env.fake.commits_on("main");
+    assert_eq!(commits.len(), before + 1);
+    assert!(
+        commits[0].message.starts_with("Upload browser.txt\n\n"),
+        "{}",
+        commits[0].message
+    );
+    assert!(env.fake.file_at("main", "run.txt").is_none());
+    assert_eq!(end(&env, &key, &run).await, StatusCode::NO_CONTENT);
+    assert_eq!(env.send_at(Duration::ZERO).await, 1);
+    let commits = env.fake.commits_on("main");
+    assert_eq!(commits.len(), before + 2);
+    assert!(
+        commits[0]
+            .message
+            .starts_with("DriveCraft: 1 change from Test PC\n"),
+        "{}",
+        commits[0].message
+    );
+}
+
+#[tokio::test]
+async fn two_runs_of_one_person_name_their_own_device() {
+    let env = Env::new().await;
+    let desk = key_named(&env, &env.admin, "Desk PC").await;
+    let lap = key_named(&env, &env.admin, "Laptop").await;
+    let (run_a, run_b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let before = env.commits();
+    upload(&env, &desk, Some(&run_a), "a1.txt", b"a1").await;
+    upload(&env, &lap, Some(&run_b), "b1.txt", b"b1").await;
+    upload(&env, &desk, Some(&run_a), "a2.txt", b"a2").await;
+    upload(&env, &lap, Some(&run_b), "b2.txt", b"b2").await;
+    assert_eq!(end(&env, &desk, &run_a).await, StatusCode::NO_CONTENT);
+    // B is still open: only A goes, as one commit.
+    assert_eq!(env.send_at(Duration::ZERO).await, 2);
+    let commits = env.fake.commits_on("main");
+    assert_eq!(commits.len(), before + 1);
+    assert!(
+        commits[0]
+            .message
+            .starts_with("DriveCraft: 2 changes from Desk PC\n"),
+        "{}",
+        commits[0].message
+    );
+    assert_eq!(end(&env, &lap, &run_b).await, StatusCode::NO_CONTENT);
+    assert_eq!(env.send_at(Duration::ZERO).await, 2);
+    let commits = env.fake.commits_on("main");
+    assert_eq!(commits.len(), before + 2);
+    assert!(
+        commits[0]
+            .message
+            .starts_with("DriveCraft: 2 changes from Laptop\n"),
+        "{}",
+        commits[0].message
+    );
 }
 
 #[tokio::test]

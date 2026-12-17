@@ -518,6 +518,8 @@ pub(crate) async fn stage(state: &AppState, s: &StageRequest<'_>) -> Result<Stri
     }
     let now = OffsetDateTime::now_utc();
     db.pin_cached(&s.blob, now).await.map_err(|e| failed(&e))?;
+    // Noted before the change is queued, so the sender never sees it unnoted (D261).
+    crate::sync_runs::tag_entry(s.library, s.node);
     let revision = db
         .stage_write(&NewPendingWrite {
             node: s.node,

@@ -707,7 +707,7 @@ async fn ready(
         }
         // A write of a DriveCraft sync run waits for its run to end, or to be quiet for two
         // minutes (D261), unless someone asked to update now.
-        let hold = (!asked && crate::sync_runs::holds(entry.by, entry.made_at, now))
+        let hold = (!asked && crate::sync_runs::holds(entry, now))
             || match &entry.what {
                 Queued::Content(write) => {
                     if write_queue::stuck(entry)
@@ -754,6 +754,23 @@ async fn ready(
         .filter(|entry| !held.contains(&entry.seq))
         .collect();
     Some((ready, acted))
+}
+
+/// `run` (the entries of one person, in queue order) cut into commits by sync run: each stretch
+/// of entries of one DriveCraft run, and each stretch of entries with none, is a commit of its own
+/// (D261).
+fn split_by_sync_run(run: Vec<&QueueEntry>) -> Vec<Vec<&QueueEntry>> {
+    let mut out: Vec<Vec<&QueueEntry>> = Vec::new();
+    let mut last = None;
+    for entry in run {
+        let id = crate::sync_runs::id_of(entry);
+        match out.last_mut() {
+            Some(group) if last == Some(id) => group.push(entry),
+            _ => out.push(vec![entry]),
+        }
+        last = Some(id);
+    }
+    out
 }
 
 /// A content change read for planning.
@@ -867,9 +884,9 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
     };
     // A sync run that was ended goes at once, without the quiet time (D261).
     let flush = asked
-        || ready.iter().any(|entry| {
-            room_due(state, entry, now) || crate::sync_runs::finished(entry.by, entry.made_at)
-        });
+        || ready
+            .iter()
+            .any(|entry| room_due(state, entry, now) || crate::sync_runs::finished(entry));
     if ready.is_empty() || !(probing || window_due(&ready, now, state.config(), flush)) {
         return acted;
     }
@@ -1394,7 +1411,10 @@ async fn send(
     let taken = kept.as_slice();
     // Plan every run first: a content missing fails its entry, and the turn ends.
     let mut plans: Vec<(UserId, Planned, Vec<Save>)> = Vec::new();
-    for run in runs_by_person(taken) {
+    for run in runs_by_person(taken)
+        .into_iter()
+        .flat_map(split_by_sync_run)
+    {
         let (steps, saves) = match steps_of(state, &run).await {
             Ok(found) => found,
             Err((seq, why)) => {
@@ -1470,12 +1490,11 @@ async fn send(
         };
         let editors = room_editors(state, saves, *by).await;
         // The writes of one DriveCraft sync run are named for it (D261).
-        let times: Vec<OffsetDateTime> = taken
+        let written: Vec<&QueueEntry> = taken
             .iter()
             .filter(|entry| planned.seqs.contains(&entry.seq))
-            .map(|entry| entry.made_at)
             .collect();
-        let text = match crate::sync_runs::device_of(*by, &times) {
+        let text = match crate::sync_runs::device_of(&written) {
             Some(device) => run_message(&name, &device, &planned.lines, &covered),
             None => message(&name, &planned.lines, &covered),
         };
