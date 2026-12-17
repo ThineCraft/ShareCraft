@@ -163,7 +163,7 @@ pre code{background:none;padding:0}
 <tr><td><code>size</code></td><td>Bytes; <code>0</code> for a folder.</td></tr>
 <tr><td><code>modified</code></td><td>A file&rsquo;s modified time: for a ShareCraft library the one the uploader sent in <code>modified</code>, else the time it was saved; a connected library reports the source&rsquo;s own time (a sent <code>modified</code> is ignored there). For a folder it is only a record time and says nothing reliable; do not compare it.</td></tr>
 <tr><td><code>version</code></td><td>A file&rsquo;s current revision id; a folder&rsquo;s newest change number, as text. Send it back as <code>version</code> in <code>PATCH</code> and <code>DELETE</code>, and as <code>base</code> in an upload.</td></tr>
-<tr><td><code>sha256</code></td><td>The content checksum, 64 lower-case hex digits. Present for every ShareCraft file (taken from the stored content). <code>null</code> for a folder, and for a file in a connected library until it has been read through ShareCraft (D260): the first download computes it and the change list carries it from then on. A download&rsquo;s <code>X-Sha256</code> header carries it too.</td></tr>
+<tr><td><code>sha256</code></td><td>The content checksum, 64 lower-case hex digits. Present for every ShareCraft file that has a version (taken from the stored content). <code>null</code> before a file&rsquo;s first version, for a folder, and for a file in a connected library until it has been read through ShareCraft (D260): the first download computes it and the change list carries it from then on. A download&rsquo;s <code>X-Sha256</code> header carries it too.</td></tr>
 <tr><td><code>version</code> (files)</td><td>A file&rsquo;s version is its revision id: rename and move do not change it, so <code>stale_version</code> on a file detects content changes only. It is the empty string before the first revision.</td></tr>
 <tr><td><code>own_permissions</code></td><td>The item does not inherit its permissions.</td></tr>
 <tr><td><code>removed</code>, <code>no_access</code></td><td><code>false</code> on an item that is here.</td></tr>
@@ -189,7 +189,7 @@ pre code{background:none;padding:0}
 <caption>Item reads</caption>
 <thead><tr><th>Call</th><th>Answer</th><th>Errors</th></tr></thead>
 <tbody>
-<tr><td><code>GET /libraries/{library}/items/{id}</code></td><td>The item. Passing the library id as <code>{id}</code> reads the library itself.</td><td><code>404 not_found</code> for an item the person cannot open, that is deleted, that is in another library, or never existed. <code>422 invalid_request</code> for an id that is not a UUID.</td></tr>
+<tr><td><code>GET /libraries/{library}/items/{id}</code></td><td>The item. Passing the library id as <code>{id}</code> reads the library itself.</td><td><code>404 not_found</code> for an item the person cannot open, that is deleted, that is in another library, or never existed. <code>422 invalid_request</code> for an id that is not a UUID (except inside the <code>ids</code> list of <code>/permissions</code>, where each bad id answers <code>not_found</code>).</td></tr>
 <tr><td><code>GET /libraries/{library}/items/{id}/children?page=</code></td><td><code>{items, next}</code>: up to 500 children a page (folders first, then files, by name), what the person can open plus folders with something open below them. <code>next</code> is the <code>page</code> of the following request, or <code>null</code>.</td><td><code>404 not_found</code> for a folder the person cannot reach, and for a file. <code>422 invalid_request</code> for a bad <code>page</code>.</td></tr>
 <tr><td><code>GET /libraries/{library}/items/{id}/child?name=</code></td><td>The one item of that name in the folder (case ignored, as sibling names are unique).</td><td><code>404 not_found</code> if none, or the person cannot open it.</td></tr>
 </tbody></table></div>
@@ -228,7 +228,7 @@ pre code{background:none;padding:0}
 <thead><tr><th>Answer</th><th>When</th><th>What DriveCraft does</th></tr></thead>
 <tbody>
 <tr><td><code>409 {"current": "&lt;revision&gt;"}</code></td><td>The new version&rsquo;s <code>base</code> is no longer the file&rsquo;s current revision. Answered at the start, or at the finish if the file moved on meanwhile (the session then ends).</td><td>A conflict: the server&rsquo;s version stays in place, the PC&rsquo;s copy is kept beside it with a note. Nothing is merged.</td></tr>
-<tr><td><code>409 {"error":"name_taken","suggested":"&hellip;"}</code></td><td>A new file&rsquo;s name is taken (compared without regard to case). Of two PCs sending the same new name at once, one wins and the other gets this.</td><td>A conflict; <code>suggested</code> is a free name. With <code>on_conflict</code> the server decides at once.</td></tr>
+<tr><td><code>409 {"error":"name_taken","suggested":"&hellip;"}</code></td><td>A new file&rsquo;s name is taken (compared without regard to case). Of two PCs sending the same new name at once, one wins and the other gets this.</td><td>A conflict; <code>suggested</code> is a free name. This is always answered at the finish, never at the start (a taken name is ignored when the session starts). If <code>on_conflict</code> was given, at the start or as <code>?on_conflict=</code> on the finish (the finish one wins), the server settles it at the finish instead of refusing: <code>replace</code> saves a new version, <code>keep_both</code> takes the suggested name, <code>skip</code> makes nothing.</td></tr>
 <tr><td><code>409 {"error":"being_edited"}</code></td><td>The file is in a live editing session or someone holds its editing seat. Nothing is stored.</td><td>Hold the change on the PC, list it in Problems as &ldquo;being edited in ShareCraft&rdquo;, and try again on a later run, until the change list shows <code>live</code> false. If the session saved a newer version meanwhile, the retry meets a stale base and becomes an ordinary conflict.</td></tr>
 <tr><td><code>409 {"error":"incomplete","received":n}</code></td><td>Finish was called before every byte arrived.</td><td>Send the rest.</td></tr>
 <tr><td><code>422 checksum_mismatch</code></td><td>The bytes are not the declared SHA-256. The session ends.</td><td>Start again.</td></tr>
@@ -270,7 +270,16 @@ pre code{background:none;padding:0}
 <tr><td>400</td><td><code>bad_request</code></td><td>A JSON body that is malformed or incomplete.</td></tr>
 <tr><td>415</td><td><code>not_json</code></td><td>A body that is not JSON.</td></tr>
 <tr><td>413</td><td><code>too_large</code></td><td>An oversized body.</td></tr>
-<tr><td>422</td><td><code>invalid_request</code></td><td>An id, bookmark, page token or run id that is not valid.</td></tr>
+<tr><td>422</td><td><code>invalid_request</code></td><td>An id, bookmark, page token or run id that is not valid, except inside the <code>ids</code> list of <code>/permissions</code>, where each bad id answers <code>not_found</code>.</td></tr>
+<tr><td>400</td><td><code>invalid_range</code>, <code>incomplete_chunk</code></td><td>A bad <code>Content-Range</code>; a chunk whose body broke off. Both carry <code>received</code>: resume from it.</td></tr>
+<tr><td>400</td><td><code>text_document</code></td><td>A new version for a plain-text document, which uploads do not replace.</td></tr>
+<tr><td>403</td><td><code>archived</code></td><td>The library is archived.</td></tr>
+<tr><td>409</td><td><code>source_action_unavailable</code></td><td>The connected source cannot do this write.</td></tr>
+<tr><td>413</td><td><code>source_file_too_large</code></td><td>Over the connected source&rsquo;s write limit; carries <code>limit</code> and <code>message</code>.</td></tr>
+<tr><td>416</td><td>(no name)</td><td>A download range that cannot be satisfied.</td></tr>
+<tr><td>503</td><td><code>busy</code></td><td>The file is momentarily busy; try again.</td></tr>
+<tr><td>404</td><td><code>not_found</code></td><td>Also for another person&rsquo;s upload session.</td></tr>
+<tr><td>204</td><td>(no error)</td><td>A download of a file with no version yet: no body, and no <code>X-Version</code> or <code>X-Sha256</code>.</td></tr>
 <tr><td>422</td><td><code>invalid_redirect</code></td><td>The redirect is not a loopback address.</td></tr>
 <tr><td>429</td><td><code>too_many_requests</code></td><td>Pacing (section 1); <code>Retry-After</code> says how long. <code>too_many_uploads</code> is a separate limit on open upload sessions.</td></tr>
 <tr><td>503</td><td><code>unavailable</code></td><td>The database failed, or (with a <code>reason</code>) a connected source cannot supply a download (section 7).</td></tr>
