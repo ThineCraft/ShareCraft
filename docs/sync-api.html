@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShareCraft sync interface, v1</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:22px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:560px}
+caption{text-align:left;font-weight:600;padding:0 0 6px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{font-family:Consolas,Menlo,monospace;font-size:.85em;background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;margin:0 0 14px}
+pre code{background:none;padding:0}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>ShareCraft sync interface, v1</h1>
+<p class="sub">How a program such as DriveCraft keeps a PC folder in step with a ShareCraft library. This page describes what the server does as built on the branch <code>drivecraft-sync</code> (design and decisions D246 to D268 in <a href="https://github.com/ThineCraft/ShareCraft/blob/main/scope.html">scope.html</a>, SC-23). Where the first design and the code differ, this page follows the code.</p>
+
+<div class="note"><p><strong>The short version.</strong> Sign in once per PC with a browser page to get a device key. Ask for the list of libraries. For each library read the change list: the first read lists everything, later reads give what changed since a bookmark. Download with <code>GET &hellip;/content</code>, send files with the resumable upload routes, and move, rename, delete and make folders with the item routes. A device key works only on <code>/api/sync/</code> paths and on <code>/api/uploads</code>.</p></div>
+
+<h2>1. Conventions</h2>
+<ul class="band">
+<li><strong>Paths.</strong> Every sync route starts <code>/api/sync/v1/</code>. The upload routes keep their path, <code>/api/uploads</code>, and also accept a device key. The only browser page is <code>/connect-device</code>. A later incompatible change would be <code>/v2/</code>, with <code>v1</code> kept for at least 12 months after that (D265).</li>
+<li><strong>Sign-in.</strong> Send <code>Authorization: Bearer &lt;device key&gt;</code>. A session cookie is never accepted on <code>/api/sync/</code>. On <code>/api/uploads</code> a request that carries a <code>Bearer</code> header is a device-key request and its cookies are never read; a request with no such header is a browser&rsquo;s.</li>
+<li><strong>Bodies and times.</strong> JSON, UTF-8. Times are RFC 3339. Ids are UUIDs and never change when an item is renamed or moved. A library&rsquo;s id is the id of the root of its tree.</li>
+<li><strong>Errors.</strong> A refused call answers an HTTP status and a JSON body <code>{"error": "<i>name</i>"}</code>, sometimes with more fields. The names are the ones the browser routes already use, plus <code>start_again</code>, <code>sync_off</code>, <code>stale_version</code> and <code>invalid_code</code>. Section 11 lists them all.</li>
+<li><strong>What a person cannot open is never named.</strong> An item the person may not open answers <code>404 not_found</code> on a read, exactly as an id that never existed (the two cannot be told apart). On the change list it appears only as <code>{id, removed, no_access}</code> (section 6).</li>
+<li><strong>Pacing.</strong> Each device key may make 20 requests a second on average, in bursts of up to 100. Over that the answer is <code>429 {"error":"too_many_requests","retry_after":1}</code> with a <code>Retry-After</code> header in whole seconds (at least 1). A refused request is not counted, so waiting as told is enough. A transfer counts once, however many bytes.</li>
+<li><strong>Switch.</strong> An administrator can switch desktop sync off for the whole organisation (setting <code>desktop_sync</code>, on by default; section 10). While it is off every <code>/api/sync/</code> call except <code>GET /api/sync/v1/server</code> answers <code>403 {"error":"sync_off"}</code>, and so does <code>/api/uploads</code> with a device key. No key is withdrawn: they work again when sync is switched back on.</li>
+</ul>
+
+<h2>2. Every route</h2>
+<p>The route list of the whole interface, in the order of this page. <code>{library}</code> and <code>{id}</code> are UUIDs.</p>
+<div class="scroll"><table>
+<caption>Sync routes (device key)</caption>
+<thead><tr><th>Route</th><th>What it does</th><th>Section</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/sync/v1/server</code></td><td>What the server is, which versions it offers, whether sync is on, where to sign in. No key needed.</td><td>3</td></tr>
+<tr><td><code>POST /api/sync/v1/keys</code></td><td>Spends a one-time code and the PKCE verifier for the device key. No key needed.</td><td>3</td></tr>
+<tr><td><code>GET /api/sync/v1/me</code></td><td>Who the key signs in as.</td><td>4</td></tr>
+<tr><td><code>GET /api/sync/v1/libraries</code></td><td>The document libraries the person can open.</td><td>4</td></tr>
+<tr><td><code>GET /api/sync/v1/libraries/{id}/changes</code></td><td>The change list: a full listing, or what changed since a bookmark.</td><td>5</td></tr>
+<tr><td><code>GET /api/sync/v1/libraries/{library}/items/{id}</code></td><td>One item.</td><td>6</td></tr>
+<tr><td><code>GET /api/sync/v1/libraries/{library}/items/{id}/children</code></td><td>One folder&rsquo;s contents, a page at a time.</td><td>6</td></tr>
+<tr><td><code>GET /api/sync/v1/libraries/{library}/items/{id}/child?name=</code></td><td>The child of a folder with a given name.</td><td>6</td></tr>
+<tr><td><code>GET /api/sync/v1/libraries/{library}/items/{id}/content</code></td><td>A file&rsquo;s bytes, with byte ranges.</td><td>7</td></tr>
+<tr><td><code>POST /api/sync/v1/libraries/{library}/items/{id}/folders</code></td><td>Makes a folder, or returns the one that is there.</td><td>8</td></tr>
+<tr><td><code>PATCH /api/sync/v1/libraries/{library}/items/{id}</code></td><td>Renames and moves.</td><td>8</td></tr>
+<tr><td><code>DELETE /api/sync/v1/libraries/{library}/items/{id}?version=</code></td><td>Moves an item to the recycle bin.</td><td>8</td></tr>
+<tr><td><code>POST /api/sync/v1/libraries/{library}/permissions</code></td><td>Who has which role on up to 20 items.</td><td>8</td></tr>
+<tr><td><code>POST /api/sync/v1/runs/{id}/end</code></td><td>Ends a sync run.</td><td>9</td></tr>
+</tbody></table></div>
+<div class="scroll"><table>
+<caption>Upload routes (device key or browser session)</caption>
+<thead><tr><th>Route</th><th>What it does</th><th>Section</th></tr></thead>
+<tbody>
+<tr><td><code>POST /api/uploads</code></td><td>Starts an upload: a new file or a new version.</td><td>8</td></tr>
+<tr><td><code>PUT /api/uploads/{id}</code></td><td>Sends one chunk.</td><td>8</td></tr>
+<tr><td><code>GET /api/uploads/{id}</code></td><td>How many bytes arrived.</td><td>8</td></tr>
+<tr><td><code>POST /api/uploads/{id}/finish</code></td><td>Checks the bytes and makes the file or version.</td><td>8</td></tr>
+<tr><td><code>DELETE /api/uploads/{id}</code></td><td>Abandons the upload.</td><td>8</td></tr>
+</tbody></table></div>
+<div class="scroll"><table>
+<caption>Browser routes (session cookie, not for DriveCraft to call)</caption>
+<thead><tr><th>Route</th><th>What it does</th><th>Section</th></tr></thead>
+<tbody>
+<tr><td><code>GET /connect-device</code></td><td>The Allow page.</td><td>3</td></tr>
+<tr><td><code>POST /api/devices/codes</code></td><td>The Allow button: makes the one-time code.</td><td>3</td></tr>
+<tr><td><code>GET /api/me/devices</code></td><td>The signed-in person&rsquo;s PCs (the Computers page).</td><td>10</td></tr>
+<tr><td><code>DELETE /api/me/devices/{id}</code></td><td>Removes one of their PCs.</td><td>10</td></tr>
+<tr><td><code>GET /api/users/{id}/devices</code></td><td>Any person&rsquo;s PCs (administrators).</td><td>10</td></tr>
+<tr><td><code>DELETE /api/users/{id}/devices/{key}</code></td><td>Removes a PC of any person (administrators).</td><td>10</td></tr>
+<tr><td><code>GET</code> and <code>PUT /api/settings/sharing</code></td><td>Holds the <code>desktop_sync</code> switch (administrators change it).</td><td>10</td></tr>
+</tbody></table></div>
+
+<h2>3. Signing in a PC (D249)</h2>
+<ol class="band">
+<li><strong>Check the server.</strong> <code>GET /api/sync/v1/server</code> needs no key and works while sync is off. It answers <code>{"name":"ShareCraft","versions":["v1"],"sync":true,"connect":"/connect-device"}</code>. A name of <code>ShareCraft</code> confirms the address is a ShareCraft server. <code>connect</code> is the path of the Allow page on that server.</li>
+<li><strong>Listen on loopback.</strong> DriveCraft listens on <code>http://127.0.0.1:&lt;port&gt;/</code> (or <code>http://[::1]:&lt;port&gt;/</code>), makes a random PKCE verifier and its challenge, <code>base64url(SHA-256(verifier))</code> without padding (method S256), and a random <code>state</code>.</li>
+<li><strong>Open the browser</strong> at <code>&lt;server&gt;/connect-device?redirect=&lt;loopback address&gt;&amp;challenge=&lt;challenge&gt;&amp;state=&lt;state&gt;&amp;device=&lt;PC name&gt;</code>, each value percent-encoded. A person who is not signed in goes through the normal sign-in and comes back to this same address. The page says &ldquo;Allow DriveCraft on <i>PC name</i>?&rdquo; with Allow and Cancel. An address with no loopback redirect, no challenge or no device name shows &ldquo;This is not a request from DriveCraft&rdquo; and nothing is sent.</li>
+<li><strong>Allow</strong> makes the page call <code>POST /api/devices/codes</code> (session cookie, same origin) and then send the browser to the loopback address with <code>code=&lt;one-time code&gt;</code> and <code>state=&lt;state&gt;</code> added to its query. The code is valid for 2 minutes and works once. <strong>Cancel</strong> sends the browser to the loopback address with <code>error=cancelled</code> and the <code>state</code>, and makes no code. DriveCraft must check that the returned <code>state</code> is its own.</li>
+<li><strong>Exchange</strong> the code: <code>POST /api/sync/v1/keys {"code":"&hellip;","verifier":"&hellip;"}</code> answers <code>{"key":"scd_&hellip;","id":"&lt;uuid&gt;"}</code>. The key is shown in this answer only. It is stored on the server as a SHA-256 hash, like a session. Keep it as a secret on the PC and send it as <code>Authorization: Bearer</code> from then on.</li>
+</ol>
+<div class="scroll"><table>
+<caption>The sign-in calls</caption>
+<thead><tr><th>Call</th><th>Request</th><th>Answer</th><th>Errors</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/sync/v1/server</code></td><td>None.</td><td><code>{name, versions, sync, connect}</code></td><td>None.</td></tr>
+<tr><td><code>POST /api/devices/codes</code> (browser page only)</td><td><code>{redirect, challenge, device, state?}</code>. The redirect must be <code>http://127.0.0.1</code> or <code>http://[::1]</code> with any port. The device name is at most 100 characters; the redirect, challenge and state at most 512.</td><td><code>{"location": "&lt;redirect&gt;?code=&hellip;&amp;state=&hellip;"}</code>, which the page opens.</td><td><code>422 invalid_redirect</code> for any other address; <code>400 bad_request</code> for an empty or over-long field; <code>401 not_signed_in</code> without a session; <code>403 sync_off</code>.</td></tr>
+<tr><td><code>POST /api/sync/v1/keys</code></td><td><code>{code, verifier}</code></td><td><code>{key, id}</code></td><td><code>400 invalid_code</code> for a code that is unknown, already used, over 2 minutes old, asked for with another verifier, or whose account is disabled (never told apart; a wrong verifier also uses the code up, so start again); <code>403 sync_off</code>.</td></tr>
+</tbody></table></div>
+<p><strong>The key.</strong> It expires 90 days after it was last used; each use moves the expiry on (the stored last-used time is written at most once a minute). A key that expired, was removed, or belongs to a disabled account is refused with <code>401 {"error":"not_signed_in"}</code>. Disabling an account stops its keys at once; enabling it again brings them back. Adding and removing a key are recorded as events with the PC&rsquo;s name. A PC whose key is refused goes through the steps above again.</p>
+
+<h2>4. Who you are and what you can list</h2>
+<div class="scroll"><table>
+<caption>Identity and libraries</caption>
+<thead><tr><th>Call</th><th>Request</th><th>Answer</th><th>Errors</th></tr></thead>
+<tbody>
+<tr><td><code>GET /me</code></td><td>None.</td><td><code>{id, name, email, groups: [{id, name}]}</code>, the organisation groups the person belongs to.</td><td><code>401</code>, <code>403 sync_off</code>, <code>429</code>.</td></tr>
+<tr><td><code>GET /libraries?after=</code></td><td><code>after</code> is the <code>next</code> of the page before.</td><td><code>{libraries: [&hellip;], next}</code>. Up to 100 libraries a page, ordered by site name, then library name. <code>next</code> is a library id to pass as <code>after</code>, or <code>null</code> on the last page. Each library: <code>{id, site: {id, name}, name, kind, read_only, on_demand, size, files, role}</code>.</td><td><code>401</code>, <code>403 sync_off</code>, <code>429</code>.</td></tr>
+</tbody></table></div>
+<div class="scroll"><table>
+<caption>The fields of a library (D258)</caption>
+<thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>id</code></td><td>The library&rsquo;s id; the <code>{library}</code> of every other route, and the id of its root.</td></tr>
+<tr><td><code>kind</code></td><td>What the library is stored in: ShareCraft itself, or a connected GitHub repository, file share, S3 bucket or SharePoint library.</td></tr>
+<tr><td><code>read_only</code></td><td>Writes are refused (<code>409 source_read_only</code>). Do not queue uploads for it.</td></tr>
+<tr><td><code>on_demand</code></td><td>The content is fetched from its source when first read, so a first sync reads everything from the source and can be slow. Show <code>size</code> and ask before the first sync.</td></tr>
+<tr><td><code>size</code>, <code>files</code></td><td>Total bytes and number of files, as the server knows them.</td></tr>
+<tr><td><code>role</code></td><td>The name of the person&rsquo;s role on the library, for display. It is a name, not a role id (the roles of section 8 are ids).</td></tr>
+</tbody></table></div>
+<p>Only document libraries are listed. Image, template and asset libraries and lists are left out (D267). A library the person may not open is never named. Having access only to something inside a library is not opening it: that library is not listed.</p>
+
+<h2>5. The change list (D252 to D254)</h2>
+<p><code>GET /api/sync/v1/libraries/{id}/changes</code> is how a client learns what is in a library and what changed. It answers <code>{items, next, bookmark}</code>; exactly one of <code>next</code> and <code>bookmark</code> is a string and the other is <code>null</code>. <code>404 not_found</code> for a library that is not a document library the person can open.</p>
+<div class="scroll"><table>
+<caption>The three ways to call it</caption>
+<thead><tr><th>Call</th><th>When</th><th>Answer</th></tr></thead>
+<tbody>
+<tr><td><code>changes</code></td><td>The first time, or after <code>start_again</code>.</td><td>The first page of a full listing, with <code>next</code>. Folders come before what is inside them. A page holds at most 500 items.</td></tr>
+<tr><td><code>changes?page=&lt;next&gt;</code></td><td>While <code>next</code> is set.</td><td>The following page of the listing. The last page answers <code>bookmark</code> instead of <code>next</code>.</td></tr>
+<tr><td><code>changes?after=&lt;bookmark&gt;</code></td><td>Every later check.</td><td>The items that changed since the bookmark, once each, as they are now, and always a new <code>bookmark</code> (never <code>next</code>).</td></tr>
+</tbody></table></div>
+<h3>Bookmark rules</h3>
+<ul class="band">
+<li><strong>A bookmark is an opaque string.</strong> Keep it exactly as given and pass it back unchanged. Inside it is a point in the server&rsquo;s own transaction order, not a change count, so do not compare or compute with it. One that is not a bookmark answers <code>422 invalid_request</code>.</li>
+<li><strong>A listing misses nothing.</strong> The server fixes the bookmark when the listing starts and answers it on the last page. A change made to any item while the listing ran, including one already sent, arrives on the first bookmark read.</li>
+<li><strong>Read again until <code>items</code> is empty.</strong> A bookmark read answers <code>bookmark</code> only, never <code>next</code>. It may hold fewer items than exist, and a page may hold more than 500 because it always finishes the last transaction it reaches. Keep the new bookmark and read again from it until <code>items</code> comes back empty; then you are up to date. Do this on every check.</li>
+<li><strong>A bookmark read can lag.</strong> While other database work is still open, an item that was changed a moment ago may not be in the answer yet. Nothing is lost: it arrives on a later read from the bookmark you were given.</li>
+<li><strong>The floor.</strong> Deleted items and items someone lost access to are kept in the list for 30 days. A bookmark older than the library&rsquo;s floor answers <code>410 {"error":"start_again"}</code>. Throw away what you hold for that library and list it afresh. A client that checks at least once every 30 days never sees this.</li>
+<li><strong>The same item may come twice</strong> in a row of pages, or again after a retry. Apply each item as the state it is now; applying one twice does no harm.</li>
+</ul>
+
+<h2>6. Items</h2>
+<p>A change list, <code>GET &hellip;/items/{id}</code>, <code>&hellip;/children</code> and <code>&hellip;/child</code> all return the same item. A file or folder the person can open is:</p>
+<div class="scroll"><table>
+<caption>An item</caption>
+<thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>id</code></td><td>The item&rsquo;s id (D250). It survives rename and move.</td></tr>
+<tr><td><code>parent</code></td><td>The parent&rsquo;s id. For an item at the top of the library it is the library&rsquo;s own id.</td></tr>
+<tr><td><code>name</code></td><td>The current name.</td></tr>
+<tr><td><code>kind</code></td><td><code>file</code> or <code>folder</code>.</td></tr>
+<tr><td><code>size</code></td><td>Bytes; <code>0</code> for a folder.</td></tr>
+<tr><td><code>modified</code></td><td>A file&rsquo;s modified time: the one the uploader sent in <code>modified</code>, else the time it was saved. For a folder it is only a record time and says nothing reliable; do not compare it.</td></tr>
+<tr><td><code>version</code></td><td>A file&rsquo;s current revision id; a folder&rsquo;s newest change number, as text. Send it back as <code>version</code> in <code>PATCH</code> and <code>DELETE</code>, and as <code>base</code> in an upload.</td></tr>
+<tr><td><code>sha256</code></td><td>The content checksum, 64 lower-case hex digits. <code>null</code> for a file in a connected library that has not been read through ShareCraft yet (D260); the first download computes it, and the change list carries it from then on.</td></tr>
+<tr><td><code>own_permissions</code></td><td>The item does not inherit its permissions.</td></tr>
+<tr><td><code>removed</code>, <code>no_access</code></td><td><code>false</code> on an item that is here.</td></tr>
+<tr><td><code>relist</code></td><td>Permissions changed on this folder: list it again with <code>&hellip;/children</code> (D254).</td></tr>
+<tr><td><code>live</code></td><td>The file is being edited in ShareCraft now: someone holds its editing seat or a live session is open (D256).</td></tr>
+<tr><td><code>unavailable</code></td><td><code>null</code>, or the reason a connected file cannot be read now (D259), such as <code>offline</code>; see section 7.</td></tr>
+</tbody></table></div>
+<h3>Items that are gone</h3>
+<div class="scroll"><table>
+<caption>The two bare answers</caption>
+<thead><tr><th>Answer</th><th>Meaning</th><th>What the client does</th></tr></thead>
+<tbody>
+<tr><td><code>{"id": "&hellip;", "removed": true}</code></td><td>Deleted, purged, or now in another library.</td><td>A real deletion: handle it as a delete.</td></tr>
+<tr><td><code>{"id": "&hellip;", "removed": true, "no_access": true}</code></td><td>The person may no longer open it (permission lost, or moved somewhere they cannot see). It may still exist for others.</td><td>Lost access (D268): remove the unchanged local copy; keep a file with unsent changes, stop syncing it and list it in Problems.</td></tr>
+</tbody></table></div>
+<p>A change list never gives a hidden item&rsquo;s new name or new parent: a file moved from a folder the person can open into one they cannot arrives as <code>removed</code> with <code>no_access</code>.</p>
+<h3>Folders the person reaches only through something below</h3>
+<p>If a person has access to a file deep inside a folder but not to the folder itself, the folders on the way are listed as ordinary folder items (name and parent), as ShareCraft&rsquo;s own pages show them. Writes into such a folder are refused by the server. Access can also be given to a file whose parent folder the client has never been sent. When an item arrives whose <code>parent</code> the client does not hold, fetch the parent with <code>GET &hellip;/items/{parent}</code> and go up the chain until the client holds a parent, then place the item. When the parent is the library id, the item is at the top.</p>
+<h3>Reading items</h3>
+<div class="scroll"><table>
+<caption>Item reads</caption>
+<thead><tr><th>Call</th><th>Answer</th><th>Errors</th></tr></thead>
+<tbody>
+<tr><td><code>GET /libraries/{library}/items/{id}</code></td><td>The item. Passing the library id as <code>{id}</code> reads the library itself.</td><td><code>404 not_found</code> for an item the person cannot open, that is deleted, that is in another library, or never existed. <code>422 invalid_request</code> for an id that is not a UUID.</td></tr>
+<tr><td><code>GET /libraries/{library}/items/{id}/children?page=</code></td><td><code>{items, next}</code>: up to 500 children a page (folders first, then files, by name), what the person can open plus folders with something open below them. <code>next</code> is the <code>page</code> of the following request, or <code>null</code>.</td><td><code>404 not_found</code> for a folder the person cannot reach, and for a file. <code>422 invalid_request</code> for a bad <code>page</code>.</td></tr>
+<tr><td><code>GET /libraries/{library}/items/{id}/child?name=</code></td><td>The one item of that name in the folder (case ignored, as sibling names are unique).</td><td><code>404 not_found</code> if none, or the person cannot open it.</td></tr>
+</tbody></table></div>
+
+<h2>7. Downloads</h2>
+<p><code>GET /libraries/{library}/items/{id}/content</code> sends the file&rsquo;s current bytes. Send <code>Range: bytes=&hellip;</code> to read part of it or to resume (the answer is then <code>206</code>). The headers carry <code>X-Version</code>, the revision sent, and <code>X-Sha256</code>, the checksum of the whole file even for a range. For a connected library the server reads the file from its source while it sends it, and a file of an on-demand library takes as long as the source does.</p>
+<ul class="band">
+<li><strong>Errors.</strong> <code>404 not_found</code> for a folder and for anything the person cannot open.</li>
+<li><strong>Cannot be read now (D259).</strong> <code>503 {"error":"unavailable","reason":"&hellip;"}</code>. The reason is one of <code>offline</code> (the source cannot be reached), <code>denied</code>, <code>gone</code>, <code>changing</code>, <code>locked</code>, <code>too_large</code>, <code>not_approved</code>, <code>archived</code>, <code>budget</code>, <code>flagged</code>, or <code>held</code> (the malware scanner holds the file). The change list shows the same word as <code>unavailable</code>. Keep the local copy, list the file in Problems, and try again later. Never delete a local file because a source was unavailable.</li>
+<li><strong>A file in a live session</strong> (<code>live</code> true) downloads as normal.</li>
+</ul>
+
+<h2>8. Changing things</h2>
+<p>Every write checks the same permissions, file policies (blocked types, size limit, quota) and names as the browser, and answers with the same error names. Every write is recorded as an event with the PC&rsquo;s name. A library that is <code>read_only</code> answers <code>409 {"error":"source_read_only"}</code> to all of them. In a connected library a write is accepted when it is queued for the source, as from the browser; if the source then refuses it, the change list shows the item as the source has it.</p>
+<div class="scroll"><table>
+<caption>Item writes</caption>
+<thead><tr><th>Call</th><th>Request</th><th>Answer</th><th>Errors</th></tr></thead>
+<tbody>
+<tr><td><code>POST /libraries/{library}/items/{id}/folders</code></td><td><code>{name}</code>. <code>{id}</code> is the parent folder or the library.</td><td>The folder as an item: <code>201</code> if it was made, <code>200</code> if a folder of that name was already there (that is not an error).</td><td><code>409 name_taken</code> when a file, or something the person cannot open, has the name. <code>404 not_found</code> for a parent the person cannot open. <code>400 wrong_place</code> for a file as parent. Other name errors as the browser.</td></tr>
+<tr><td><code>PATCH /libraries/{library}/items/{id}</code></td><td><code>{parent?, name?, version}</code>. <code>parent</code> is the id of the folder or library to move into; <code>name</code> is the new name; <code>version</code> is required.</td><td>The item as it is then.</td><td><code>409 stale_version</code> when the item changed since <code>version</code>; nothing is done. <code>409 name_taken</code> and the other errors of <code>PATCH /api/nodes/{id}</code>. <code>403 forbidden</code> for the library itself.</td></tr>
+<tr><td><code>DELETE /libraries/{library}/items/{id}?version=</code></td><td><code>version</code> is required.</td><td><code>204</code>. The item, with everything inside a folder, goes to the recycle bin (D257).</td><td><code>409 stale_version</code>; <code>422 invalid_request</code> without <code>version</code>; <code>403 forbidden</code> for the library itself.</td></tr>
+<tr><td><code>POST /libraries/{library}/permissions</code></td><td><code>{ids: [&hellip;]}</code>, at most 20.</td><td><code>{results: [&hellip;]}</code>, one per id, in order. Each is <code>{id, permissions: [&hellip;]}</code> or, for an item that is not there or not open to the person, <code>{id, error: "not_found"}</code> (the same for both). A permission is <code>{kind, id, name, email, roles}</code> with <code>kind</code> <code>user</code>, <code>group</code> or <code>link</code> and <code>roles</code> a list of <b>role ids</b>. A person who manages access to the item sees every assignment that gives it its access; anyone else sees only their own. A folder reached only through something below shows an empty list.</td><td><code>422 invalid_request</code> for more than 20 ids.</td></tr>
+</tbody></table></div>
+<p>The version check on <code>PATCH</code> and <code>DELETE</code> is made when the request arrives. A change landing between that check and the write is possible but recoverable, since deleted items are in the recycle bin. A folder&rsquo;s version may not change when something is added to it, so a delete of a folder with a current version can bin a child the client has not seen yet; the next change list shows it as removed.</p>
+<h3>Uploads (D255, D256)</h3>
+<p>Uploads use the resumable upload session routes, with a device key in place of a cookie. A session is its owner&rsquo;s alone.</p>
+<ol class="band">
+<li><strong>Start:</strong> <code>POST /api/uploads</code> with <code>{size, sha256}</code> and either <code>{parent, name}</code> (a new file in that folder or library) or <code>{doc, base}</code> (a new version of the file <code>doc</code>, made from the revision <code>base</code>, which is the <code>version</code> the client last saw). Optional: <code>modified</code> (RFC 3339, when the file was last changed on the PC; kept as the version&rsquo;s modified time and reported by the change list, otherwise the time of saving is used) and <code>on_conflict</code> (<code>replace</code>, <code>keep_both</code> or <code>skip</code>) for a new file whose name turns out to be taken. <code>size</code> must be above zero. Answer <code>201 {id, name, size, received, parent, doc, base, on_conflict}</code>.</li>
+<li><strong>Send:</strong> <code>PUT /api/uploads/{id}</code> with the bytes of one chunk and <code>Content-Range: bytes &lt;start&gt;-&lt;end&gt;/&lt;size&gt;</code>. <code>start</code> must be the number of bytes received so far; otherwise <code>409 {"error":"wrong_offset","expected":n}</code>. <code>GET /api/uploads/{id}</code> says how many bytes arrived, which is how a broken transfer resumes.</li>
+<li><strong>Finish:</strong> <code>POST /api/uploads/{id}/finish[?on_conflict=]</code>. For a new file the answer is <code>201</code> with the new file (it carries its <code>id</code>); for a new version <code>200 {"revision":"&hellip;","changed":true}</code> (<code>changed</code> is false if the bytes equal the current version). Read the item afterwards for its new <code>version</code>.</li>
+<li><strong>Abandon:</strong> <code>DELETE /api/uploads/{id}</code>.</li>
+</ol>
+<div class="scroll"><table>
+<caption>Upload errors DriveCraft should treat specially</caption>
+<thead><tr><th>Answer</th><th>When</th><th>What DriveCraft does</th></tr></thead>
+<tbody>
+<tr><td><code>409 {"current": "&lt;revision&gt;"}</code></td><td>The new version&rsquo;s <code>base</code> is no longer the file&rsquo;s current revision. Answered at the start, or at the finish if the file moved on meanwhile (the session then ends).</td><td>A conflict: the server&rsquo;s version stays in place, the PC&rsquo;s copy is kept beside it with a note. Nothing is merged.</td></tr>
+<tr><td><code>409 {"error":"name_taken","suggested":"&hellip;"}</code></td><td>A new file&rsquo;s name is taken (compared without regard to case). Of two PCs sending the same new name at once, one wins and the other gets this.</td><td>A conflict; <code>suggested</code> is a free name. With <code>on_conflict</code> the server decides at once.</td></tr>
+<tr><td><code>409 {"error":"being_edited"}</code></td><td>The file is in a live editing session or someone holds its editing seat. Nothing is stored.</td><td>Hold the change on the PC, list it in Problems as &ldquo;being edited in ShareCraft&rdquo;, and try again on a later run, until the change list shows <code>live</code> false. If the session saved a newer version meanwhile, the retry meets a stale base and becomes an ordinary conflict.</td></tr>
+<tr><td><code>409 {"error":"incomplete","received":n}</code></td><td>Finish was called before every byte arrived.</td><td>Send the rest.</td></tr>
+<tr><td><code>422 checksum_mismatch</code></td><td>The bytes are not the declared SHA-256. The session ends.</td><td>Start again.</td></tr>
+<tr><td><code>409 source_read_only</code>, <code>422 blocked_file_type</code> (<code>extension</code>), <code>413 file_too_large</code> (<code>limit</code>), <code>413 too_large</code>, <code>507 quota_exceeded</code>, <code>429 too_many_uploads</code></td><td>Policy, size, quota and session-count limits, as for the browser.</td><td>Report in Problems.</td></tr>
+</tbody></table></div>
+<p>Checksums are SHA-256 (D251). A device key sends the <code>X-Sync-Run</code> header on the start and finish of an upload as on any write (section 9).</p>
+
+<h2>9. Sync runs and GitHub commits (D261)</h2>
+<p>Send <code>X-Sync-Run: &lt;a UUID the client makes&gt;</code> on every write request of one sync run (the item writes and the start and finish of uploads), and call <code>POST /api/sync/v1/runs/{id}/end</code> when the run is over. A value that is not a UUID answers <code>422 invalid_request</code>. The end call answers <code>204</code> always, also for a run that was never begun. A run belongs to the person and the id together, so another person&rsquo;s run with the same id is a different run.</p>
+<p>It matters only for a GitHub library. There the writes of one run become one commit instead of one commit per file. The server makes the commit when the run ends, or 2 minutes after the run&rsquo;s last write, or 30 minutes after its first write, whichever is first. The commit message is <code>DriveCraft: 1 change from &lt;PC name&gt;</code>, or <code>DriveCraft: &lt;n&gt; changes from &lt;PC name&gt;</code>. Writes that carry no run id, a browser edit made meanwhile, or a write of another PC are not held for the run. Runs are kept in memory: a server restart only loses the grouping, never a write, and the writes then go by the queue&rsquo;s usual window.</p>
+
+<h2>10. Browser pages, keys and the switch</h2>
+<div class="scroll"><table>
+<caption>Computers and the switch</caption>
+<thead><tr><th>Route</th><th>Who</th><th>What</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/me/devices</code></td><td>Any signed-in person</td><td>Their PCs, oldest first: <code>[{id, device, created_at, last_used_at}]</code>. Never the key.</td></tr>
+<tr><td><code>DELETE /api/me/devices/{id}</code></td><td>Any signed-in person</td><td>Removes one of their PCs; its key is refused from then on. <code>204</code>, or <code>404</code> if they have no such PC.</td></tr>
+<tr><td><code>GET /api/users/{id}/devices</code>, <code>DELETE /api/users/{id}/devices/{key}</code></td><td>Administrators</td><td>The same for any account. <code>403 forbidden</code> for anyone else. The event names the administrator.</td></tr>
+<tr><td><code>GET /api/settings/sharing</code>, <code>PUT /api/settings/sharing {desktop_sync}</code></td><td>Administrators change it</td><td><code>desktop_sync</code> is a JSON boolean, on by default. Off refuses every <code>/api/sync/</code> call but <code>GET /server</code> with <code>403 sync_off</code> and signs no key out. The switch is on the General panel of the sharing settings page.</td></tr>
+</tbody></table></div>
+
+<h2>11. Errors</h2>
+<div class="scroll"><table>
+<caption>Error names, as the sync routes answer them</caption>
+<thead><tr><th>Status</th><th><code>error</code></th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>400</td><td><code>invalid_code</code></td><td>The one-time code cannot be used (section 3).</td></tr>
+<tr><td>400</td><td><code>bad_request</code>, <code>wrong_place</code></td><td>A field is missing or too long; a file used as a folder.</td></tr>
+<tr><td>401</td><td><code>not_signed_in</code></td><td>No key, or a key that is unknown, removed, expired, or of a disabled account.</td></tr>
+<tr><td>403</td><td><code>sync_off</code></td><td>An administrator switched desktop sync off.</td></tr>
+<tr><td>403</td><td><code>forbidden</code></td><td>The person has no right to do this (for example, renaming the library itself).</td></tr>
+<tr><td>404</td><td><code>not_found</code></td><td>Not there, or not open to the person; the two look alike.</td></tr>
+<tr><td>409</td><td><code>stale_version</code></td><td>The item changed since the <code>version</code> sent.</td></tr>
+<tr><td>409</td><td><code>name_taken</code>, <code>being_edited</code>, <code>source_read_only</code>, <code>incomplete</code>, <code>wrong_offset</code></td><td>As in section 8.</td></tr>
+<tr><td>409</td><td>(no name) <code>{"current": &hellip;}</code></td><td>A new version&rsquo;s base is stale.</td></tr>
+<tr><td>410</td><td><code>start_again</code></td><td>The bookmark is older than the library&rsquo;s floor (section 5).</td></tr>
+<tr><td>413, 422, 507</td><td><code>file_too_large</code>, <code>too_large</code>, <code>blocked_file_type</code>, <code>checksum_mismatch</code>, <code>quota_exceeded</code></td><td>Policy and size limits (section 8).</td></tr>
+<tr><td>422</td><td><code>invalid_request</code></td><td>An id, bookmark, page token, run id or body that is not valid.</td></tr>
+<tr><td>422</td><td><code>invalid_redirect</code></td><td>The redirect is not a loopback address.</td></tr>
+<tr><td>429</td><td><code>too_many_requests</code></td><td>Pacing (section 1); <code>Retry-After</code> says how long. <code>too_many_uploads</code> is a separate limit on open upload sessions.</td></tr>
+<tr><td>503</td><td><code>unavailable</code></td><td>The database failed, or (with a <code>reason</code>) a connected source cannot supply a download (section 7).</td></tr>
+</tbody></table></div>
+
+<h2>12. A worked example</h2>
+<p>Ids are shortened. The library is <code>L1</code>; the key is in every request as <code>Authorization: Bearer scd_&hellip;</code>.</p>
+<h3>A first listing</h3>
+<pre><code>GET /api/sync/v1/libraries/L1/changes
+
+200 {"items": [
+  {"id":"F1","parent":"L1","name":"Plans","kind":"folder","size":0,"modified":"2026-12-16T09:00:00Z",
+   "version":"41","sha256":null,"own_permissions":false,"removed":false,"no_access":false,
+   "relist":false,"live":false,"unavailable":null},
+  {"id":"D1","parent":"F1","name":"Site.pdf","kind":"file","size":5000,"modified":"2026-12-15T16:20:00Z",
+   "version":"rev-a","sha256":"9f2c&hellip;","own_permissions":false,"removed":false,"no_access":false,
+   "relist":false,"live":false,"unavailable":null}
+  /* &hellip; up to 500 items */ ],
+ "next": "eyJhdCI6&hellip;", "bookmark": null}
+
+GET /api/sync/v1/libraries/L1/changes?page=eyJhdCI6&hellip;
+
+200 {"items": [ /* the rest */ ], "next": null, "bookmark": "eyJhdCI6MTIz&hellip;"}</code></pre>
+<p>The client now holds the whole library and the bookmark <code>B1</code>.</p>
+<h3>A change</h3>
+<p>Someone renames <code>Site.pdf</code> to <code>Survey.pdf</code> in the browser. At the next check:</p>
+<pre><code>GET /api/sync/v1/libraries/L1/changes?after=B1
+
+200 {"items": [
+  {"id":"D1","parent":"F1","name":"Survey.pdf","kind":"file","size":5000,"version":"rev-a", /* &hellip; */ }],
+ "next": null, "bookmark": "B2"}
+
+GET /api/sync/v1/libraries/L1/changes?after=B2
+
+200 {"items": [], "next": null, "bookmark": "B3"}</code></pre>
+<p>The second read is empty, so the client is up to date and keeps <code>B3</code> for the next check. The rename moves the local file; the id <code>D1</code> never changed. Had the person also lost access to a file <code>D9</code>, it would have come in the first answer as <code>{"id":"D9","removed":true,"no_access":true}</code>.</p>
+<h3>An upload with a stale base</h3>
+<p>The PC last saw <code>Survey.pdf</code> at <code>rev-a</code> and edited it. Meanwhile another person saved <code>rev-b</code>.</p>
+<pre><code>POST /api/uploads
+{"doc":"D1","base":"rev-a","size":6000,"sha256":"c41d&hellip;","modified":"2026-12-17T08:30:00Z"}
+
+409 {"current":"rev-b"}</code></pre>
+<p>Nothing was stored. DriveCraft downloads the server&rsquo;s <code>rev-b</code> into place and keeps the PC&rsquo;s file beside it with a note (D255). Had the PC&rsquo;s base been current, the answer would be <code>201 {"id":"U1", "doc":"D1", "base":"rev-b", "received":0, &hellip;}</code>, then <code>PUT /api/uploads/U1</code> with <code>Content-Range: bytes 0-5999/6000</code>, then <code>POST /api/uploads/U1/finish</code> answering <code>200 {"revision":"rev-c","changed":true}</code>.</p>
+<h3>A held upload</h3>
+<p>The PC edits <code>Survey.pdf</code> again, from <code>rev-c</code>, while a person has the file open in the editor in ShareCraft. The change list showed <code>"live": true</code> for it.</p>
+<pre><code>POST /api/uploads
+{"doc":"D1","base":"rev-c","size":6500,"sha256":"7be0&hellip;"}
+
+409 {"error":"being_edited"}</code></pre>
+<p>Nothing was stored. DriveCraft keeps the change on the PC and lists it in Problems as &ldquo;being edited in ShareCraft&rdquo;. On later runs it tries again; once the change list shows <code>live</code> false the upload goes through. If the editing session saved a newer version, the retry meets a stale base (<code>409 {"current":"rev-d"}</code>) and becomes an ordinary conflict as above.</p>
+
+<p class="sub" style="margin-top:32px">Part of the DriveCraft sync work, SC-23. Last checked against the code on 17 December 2026.</p>
+</main>
+</body>
+</html>
