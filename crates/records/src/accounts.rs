@@ -338,6 +338,38 @@ async fn end_sessions(conn: &mut PgConnection, id: UserId) -> Result<Vec<Session
     .await?;
     Ok(ended.into_iter().map(SessionId).collect())
 }
+
+/// Removes every device key of `id` on `conn` (a PC of DriveCraft signs in again with a new
+/// one), recording `device.removed` for each as removing it on the Computers page does, with
+/// `actor` as who did it. Answers how many keys it removed.
+async fn remove_device_keys(
+    conn: &mut PgConnection,
+    actor: UserId,
+    id: UserId,
+) -> Result<usize, sqlx::Error> {
+    let devices: Vec<String> = sqlx::query_scalar(
+        "update device_keys set removed_at = now() \
+         where user_id = $1 and removed_at is null returning device",
+    )
+    .bind(id.0)
+    .fetch_all(&mut *conn)
+    .await?;
+    for device in &devices {
+        record(
+            &mut *conn,
+            NewEvent {
+                kind: "device.removed",
+                actor: Some(actor),
+                subject: Some(id),
+                document: None,
+                node: None,
+                detail: json!({ "device": device }),
+            },
+        )
+        .await?;
+    }
+    Ok(devices.len())
+}
 async fn require_admin(conn: &mut PgConnection, actor: UserId) -> Result<(), AccountError> {
     let allowed: Option<bool> =
         sqlx::query_scalar("select is_admin and disabled_at is null from users where id = $1")
@@ -582,7 +614,7 @@ impl Db {
     }
 
     /// Sets a new password for an account on an administrator's word, ending every session it
-    /// has, recorded as `user.password_set` (the password is never recorded). `WeakPassword` for
+    /// has and removing every device key (`device.removed` for each), recorded as `user.password_set` (the password is never recorded). `WeakPassword` for
     /// a password out of the rule, `NotFound` for no such account. `actor` must be an enabled
     /// administrator. Answers the sessions ended.
     pub async fn set_password(
@@ -605,6 +637,7 @@ impl Db {
             return Err(AccountError::NotFound);
         }
         let ended = end_sessions(&mut tx, id).await?;
+        remove_device_keys(&mut tx, actor, id).await?;
         record(
             &mut tx,
             NewEvent {
@@ -621,8 +654,8 @@ impl Db {
         Ok(ended)
     }
 
-    /// Ends every session of an account on an administrator's word, recorded as
-    /// `user.signed_out`. `NotFound` for no such account; `actor` must be an enabled
+    /// Ends every session of an account on an administrator's word, and removes its device
+    /// keys (`device.removed` for each), recorded as `user.signed_out`. `NotFound` for no such account; `actor` must be an enabled
     /// administrator. Answers the sessions ended.
     pub async fn sign_out_everywhere(
         &self,
@@ -639,6 +672,7 @@ impl Db {
             return Err(AccountError::NotFound);
         }
         let ended = end_sessions(&mut tx, id).await?;
+        remove_device_keys(&mut tx, actor, id).await?;
         record(
             &mut tx,
             NewEvent {

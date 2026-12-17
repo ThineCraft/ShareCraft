@@ -323,6 +323,57 @@ async fn cookie_refused_on_sync_paths() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// `/api/sync/` is exempt from the `Origin` check, because only a bearer key opens its routes.
+/// So no route of it may take the session cookie: every route the router lists, called with a
+/// valid cookie and the site's `Origin` and no key, is refused (the two that need no sign-in
+/// answer without one, and do not read the cookie).
+#[tokio::test]
+async fn no_sync_route_accepts_the_session_cookie() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let id = "00000000-0000-0000-0000-000000000001";
+    let routes = [
+        (Method::GET, "/me".to_owned()),
+        (Method::GET, "/libraries".to_owned()),
+        (Method::GET, format!("/libraries/{id}/changes")),
+        (Method::GET, format!("/libraries/{id}/items/{id}")),
+        (Method::PATCH, format!("/libraries/{id}/items/{id}")),
+        (Method::DELETE, format!("/libraries/{id}/items/{id}")),
+        (Method::POST, format!("/libraries/{id}/items/{id}/folders")),
+        (Method::POST, format!("/runs/{id}/end")),
+        (Method::POST, format!("/libraries/{id}/permissions")),
+        (Method::GET, format!("/libraries/{id}/items/{id}/children")),
+        (Method::GET, format!("/libraries/{id}/items/{id}/child?name=x")),
+        (Method::GET, format!("/libraries/{id}/items/{id}/content")),
+    ];
+    for (method, tail) in routes {
+        let path = format!("/api/sync/v1{tail}");
+        let body = (method != Method::GET).then(|| json!({ "name": "x", "version": "1" }));
+        let (status, answer) = browser(&server, &ann, method.clone(), &path, body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_query_that_does_not_parse_answers_json() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let id = "00000000-0000-0000-0000-000000000001";
+    for path in [
+        "/api/sync/v1/libraries?after=not-an-id".to_owned(),
+        format!("/api/sync/v1/libraries/{id}/items/{id}/child"),
+    ] {
+        let (status, body) = sync(&server, Method::GET, &path, Some(&key), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
+        assert_eq!(body["error"], "bad_request", "{path} {body}");
+    }
+}
+
 #[tokio::test]
 async fn removed_key_refused() {
     let server = spawn_server().await;
@@ -564,13 +615,16 @@ async fn burst_over_100_gets_429_with_retry_after() {
     let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
     let (other, _) = key_for(&server, &ann, "Ann's desktop").await;
 
-    // 150 at once: the first 100 are the key's burst; a few more come through as it refills.
+    // 400 at once: the first 100 are the key's burst; the bucket refills at 20 a second, so
+    // all of these can be served only if they take 15 seconds, which they do not. (The exact
+    // rates are tested without a clock in `server::sync`.)
     let url = server.url("/api/sync/v1/me");
+    let client = reqwest::Client::new();
     let mut sent = tokio::task::JoinSet::new();
-    for _ in 0..150 {
-        let (url, key) = (url.clone(), key.clone());
+    for _ in 0..400 {
+        let (url, key, client) = (url.clone(), key.clone(), client.clone());
         sent.spawn(async move {
-            reqwest::Client::new()
+            client
                 .get(url)
                 .bearer_auth(key)
                 .timeout(common::TIMEOUT)
@@ -602,7 +656,6 @@ async fn burst_over_100_gets_429_with_retry_after() {
         }
     }
     assert!(served >= 100, "served {served}");
-    // How many of the rest are refused depends on how fast they arrive.
     assert!(refused >= 1, "refused {refused}");
 
     // The pacing is the key's own: another PC of the same person is not held back.
@@ -1018,6 +1071,72 @@ async fn admin_removes_anyones_device_others_cannot() {
         events.iter().any(|e| e.actor == Some(root.id)
             && e.subject == Some(ann.id)
             && e.detail["device"] == "Ann's laptop"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn sign_out_everywhere_and_a_password_reset_remove_device_keys() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let ann = server.user("ann").await;
+    let bob = server.user("bob").await;
+
+    // Signing a person out everywhere ends their PCs' keys too, each recorded as removed.
+    let (laptop, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (desktop, _) = key_for(&server, &ann, "Ann's desktop").await;
+    let (bobs, _) = key_for(&server, &bob, "Bob's PC").await;
+    let (status, body) = browser(
+        &server,
+        &root,
+        Method::POST,
+        &format!("/api/admin/users/{}/sign-out", ann.id.0),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for key in [&laptop, &desktop] {
+        let (status, _) = sync(&server, Method::GET, "/api/sync/v1/me", Some(key), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // Someone else's key is untouched.
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&bobs), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = server
+        .records_db()
+        .events_of_kind("device.removed")
+        .await
+        .unwrap();
+    for device in ["Ann's laptop", "Ann's desktop"] {
+        assert!(
+            events.iter().any(|e| e.actor == Some(root.id)
+                && e.subject == Some(ann.id)
+                && e.detail["device"] == device),
+            "{device}: {events:?}"
+        );
+    }
+
+    // So does a password reset.
+    let (status, body) = browser(
+        &server,
+        &root,
+        Method::POST,
+        &format!("/api/admin/users/{}/password", bob.id.0),
+        Some(json!({ "password": "a brand new password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&bobs), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let events = server
+        .records_db()
+        .events_of_kind("device.removed")
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|e| e.actor == Some(root.id)
+            && e.subject == Some(bob.id)
+            && e.detail["device"] == "Bob's PC"),
         "{events:?}"
     );
 }
