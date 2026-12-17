@@ -74,6 +74,7 @@ pub mod source_switch;
 pub mod source_sync;
 pub mod source_write;
 mod sync;
+mod sync_runs;
 pub mod templates;
 pub mod tree;
 mod webhooks;

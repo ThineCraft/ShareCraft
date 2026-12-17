@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::ApiError;
+pub(crate) use crate::sync_runs::RunTag;
 
 /// The organisation-wide setting that switches desktop sync on or off. Unset means on.
 pub(crate) const DESKTOP_SYNC: &str = "desktop_sync";
@@ -31,6 +32,29 @@ pub(crate) struct SyncCaller {
     pub key: Uuid,
     /// The PC's name.
     pub device: String,
+    /// The sync run the request belongs to, from `X-Sync-Run` (D261).
+    pub run: Option<RunTag>,
+}
+
+/// The header that tags a write with its sync run.
+const RUN_HEADER: &str = "x-sync-run";
+
+/// The run named by `X-Sync-Run`, if the request has the header: `422 invalid_request` for a
+/// value that is not a UUID.
+fn run_of(headers: &HeaderMap, user: UserId, device: &str) -> Result<Option<RunTag>, ApiError> {
+    let Some(value) = headers.get(RUN_HEADER) else {
+        return Ok(None);
+    };
+    let id = value
+        .to_str()
+        .ok()
+        .and_then(|text| Uuid::parse_str(text.trim()).ok())
+        .ok_or(ApiError::InvalidRequest)?;
+    Ok(Some(RunTag {
+        user,
+        device: device.to_owned(),
+        id,
+    }))
 }
 
 impl FromRequestParts<AppState> for SyncCaller {
@@ -43,6 +67,7 @@ impl FromRequestParts<AppState> for SyncCaller {
         let key = bearer_key(&parts.headers).ok_or(ApiError::NotSignedIn)?;
         match state.db().device_key(key, OffsetDateTime::now_utc()).await {
             Ok(Some(found)) => Ok(SyncCaller {
+                run: run_of(&parts.headers, found.user, &found.device)?,
                 user: found.user,
                 key: found.id,
                 device: found.device,
@@ -61,7 +86,10 @@ tokio::task_local! {
 
 /// Runs `work` as a request of the PC named `device`, if there is one: events recorded by it
 /// carry `{device}` in their detail.
-pub(crate) async fn with_device<F: std::future::Future>(device: Option<String>, work: F) -> F::Output {
+pub(crate) async fn with_device<F: std::future::Future>(
+    device: Option<String>,
+    work: F,
+) -> F::Output {
     match device {
         Some(device) => DEVICE.scope(device, work).await,
         None => work.await,
@@ -93,6 +121,8 @@ pub(crate) struct UploadCaller {
     pub user: records::User,
     /// The PC's name, for a device key.
     pub device: Option<String>,
+    /// The sync run of a device key's request (`X-Sync-Run`); a browser's has none.
+    pub run: Option<RunTag>,
 }
 
 impl FromRequestParts<AppState> for UploadCaller {
@@ -104,6 +134,7 @@ impl FromRequestParts<AppState> for UploadCaller {
             return Ok(UploadCaller {
                 user: signed.session.user,
                 device: None,
+                run: None,
             });
         }
         let caller = SyncCaller::from_request_parts(parts, state).await?;
@@ -111,6 +142,7 @@ impl FromRequestParts<AppState> for UploadCaller {
             Ok(Some(user)) => Ok(UploadCaller {
                 user,
                 device: Some(caller.device),
+                run: caller.run,
             }),
             Ok(None) => Err(ApiError::NotSignedIn),
             Err(e) => Err(ApiError::unavailable(&e)),

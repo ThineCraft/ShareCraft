@@ -21,6 +21,7 @@ use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::sync::{SyncCaller, sync_enabled, with_device};
+use crate::sync_runs::around;
 
 /// The longest device name, challenge or state a page may send, as the records layer keeps them.
 const MAX_DEVICE_NAME: usize = 100;
@@ -43,10 +44,8 @@ pub(super) fn router() -> Router<AppState> {
             "/libraries/{library}/items/{id}",
             get(item).patch(item_change).delete(item_remove),
         )
-        .route(
-            "/libraries/{library}/items/{id}/folders",
-            post(item_folder),
-        )
+        .route("/libraries/{library}/items/{id}/folders", post(item_folder))
+        .route("/runs/{id}/end", post(run_end))
         .route("/libraries/{library}/permissions", post(permissions))
         .route(
             "/libraries/{library}/items/{id}/children",
@@ -103,7 +102,10 @@ async fn item_folder(
     let (library, parent) = (NodeId(parse_id(&library)?), NodeId(parse_id(&id)?));
     let (status, made) = with_device(
         Some(caller.device),
-        sync_items::create_folder(&state, caller.user, library, parent, &body.name),
+        around(
+            caller.run,
+            sync_items::create_folder(&state, caller.user, library, parent, &body.name),
+        ),
     )
     .await?;
     Ok((status, Json(made)))
@@ -120,7 +122,10 @@ async fn item_change(
     let (library, node) = (NodeId(parse_id(&library)?), NodeId(parse_id(&id)?));
     with_device(
         Some(caller.device),
-        sync_items::change(&state, caller.user, library, node, body),
+        around(
+            caller.run,
+            sync_items::change(&state, caller.user, library, node, body),
+        ),
     )
     .await
     .map(Json)
@@ -143,9 +148,21 @@ async fn item_remove(
     let (library, node) = (NodeId(parse_id(&library)?), NodeId(parse_id(&id)?));
     with_device(
         Some(caller.device),
-        sync_items::remove(&state, caller.user, library, node, query.version.as_deref()),
+        around(
+            caller.run,
+            sync_items::remove(&state, caller.user, library, node, query.version.as_deref()),
+        ),
     )
     .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /runs/{id}/end`: the sync run `id` of the caller is over (D261): its writes waiting for
+/// a GitHub commit go together at the next turn. `204` always, also for a run the caller never
+/// began (the id is the client's, so another person's run is never ended by it, and never
+/// revealed).
+async fn run_end(caller: SyncCaller, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    crate::sync_runs::end(caller.user, parse_id(&id)?);
     Ok(StatusCode::NO_CONTENT)
 }
 

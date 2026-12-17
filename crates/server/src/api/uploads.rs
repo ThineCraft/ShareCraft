@@ -78,6 +78,7 @@ use crate::source_write::{
     Place, SavesTo, Store, create_staged, external_path, saves_to, writable_place, write_limit,
 };
 use crate::sync::{UploadCaller, with_device};
+use crate::sync_runs::{around, touch};
 use crate::{AppState, tree};
 
 /// A session that has received nothing for this long is swept.
@@ -404,15 +405,15 @@ pub(crate) async fn start(
     caller: UploadCaller,
     JsonBody(body): JsonBody<StartBody>,
 ) -> Result<Response, ApiError> {
-    with_device(caller.device, start_session(state, caller.user, body)).await
+    with_device(
+        caller.device,
+        around(caller.run, start_session(state, caller.user, body)),
+    )
+    .await
 }
 
 /// [`start`] for `user`.
-async fn start_session(
-    state: AppState,
-    user: User,
-    body: StartBody,
-) -> Result<Response, ApiError> {
+async fn start_session(state: AppState, user: User, body: StartBody) -> Result<Response, ApiError> {
     if body.size == 0 {
         return Err(ApiError::InvalidRequest);
     }
@@ -813,6 +814,10 @@ pub(crate) async fn chunk(
     request: Request,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
+    // A chunk is part of the run's write (a long upload keeps its run open).
+    if let Some(run) = &caller.run {
+        touch(run);
+    }
     let user = caller.user;
     let session = owned(&state, id, &user).await?;
     refuse_archived(&state, &session).await?;
@@ -1033,7 +1038,7 @@ pub(crate) async fn finish(
     let choice = conflict_choice(query_of(query)?.on_conflict.as_deref())?;
     with_device(
         caller.device,
-        finish_session(state, caller.user, id, choice),
+        around(caller.run, finish_session(state, caller.user, id, choice)),
     )
     .await
 }
@@ -1327,7 +1332,10 @@ async fn stamp_modified(state: &AppState, doc: DocId, revision: &str, at: Offset
             }
         }
     }
-    eprintln!("sharecraft-server: revision {revision} of document {} was never recorded to take its modified time", doc.0);
+    eprintln!(
+        "sharecraft-server: revision {revision} of document {} was never recorded to take its modified time",
+        doc.0
+    );
 }
 
 /// Records `upload.completed` for the session that made `doc`, or a new version of it.

@@ -28,7 +28,8 @@ use crate::config::Config;
 use crate::github::{GithubError, Head, RepoRef, git_blob_id};
 use crate::github_commit::{
     BranchTree, GithubDisposition, ItemAt, Planned, Step, View, author_email, github_disposition,
-    in_folder, inline_text, message, pace, plan_steps, runs_by_person, with_co_authors,
+    in_folder, inline_text, message, pace, plan_steps, run_message, runs_by_person,
+    with_co_authors,
 };
 use crate::secrets::Secret;
 use crate::write_queue::{self, Gate, QueueKind};
@@ -704,40 +705,45 @@ async fn ready(
         if held.contains(&entry.seq) {
             continue;
         }
-        let hold = match &entry.what {
-            Queued::Content(write) => {
-                if write_queue::stuck(entry)
-                    || write.next_try_at.is_some_and(|at| at > now)
-                    || (!asked && room_holds(state, entry.node, write, now))
-                {
-                    true
-                } else {
-                    match db.availability(&write.blob.sha256).await {
-                        Ok(None) => false,
-                        Ok(Some(ScanState::Infected)) => {
-                            if let Err(e) = db.drop_entries(&[entry.seq]).await {
-                                eprintln!(
-                                    "sharecraft-server: cannot withdraw an infected change: {e}"
-                                );
+        // A write of a DriveCraft sync run waits for its run to end, or to be quiet for two
+        // minutes (D261), unless someone asked to update now.
+        let hold = (!asked && crate::sync_runs::holds(entry.by, entry.made_at, now))
+            || match &entry.what {
+                Queued::Content(write) => {
+                    if write_queue::stuck(entry)
+                        || write.next_try_at.is_some_and(|at| at > now)
+                        || (!asked && room_holds(state, entry.node, write, now))
+                    {
+                        true
+                    } else {
+                        match db.availability(&write.blob.sha256).await {
+                            Ok(None) => false,
+                            Ok(Some(ScanState::Infected)) => {
+                                if let Err(e) = db.drop_entries(&[entry.seq]).await {
+                                    eprintln!(
+                                        "sharecraft-server: cannot withdraw an infected change: {e}"
+                                    );
+                                }
+                                acted += 1;
+                                true
                             }
-                            acted += 1;
-                            true
-                        }
-                        Ok(Some(ScanState::TooLarge)) => {
-                            if let Err(e) = db.fail_entry(entry.seq, SCAN_TOO_LARGE).await {
-                                eprintln!("sharecraft-server: cannot record a failed change: {e}");
+                            Ok(Some(ScanState::TooLarge)) => {
+                                if let Err(e) = db.fail_entry(entry.seq, SCAN_TOO_LARGE).await {
+                                    eprintln!(
+                                        "sharecraft-server: cannot record a failed change: {e}"
+                                    );
+                                }
+                                acted += 1;
+                                true
                             }
-                            acted += 1;
-                            true
+                            Ok(Some(_)) | Err(_) => true,
                         }
-                        Ok(Some(_)) | Err(_) => true,
                     }
                 }
-            }
-            Queued::Op { next_try_at, .. } => {
-                write_queue::stuck(entry) || next_try_at.is_some_and(|at| at > now)
-            }
-        };
+                Queued::Op { next_try_at, .. } => {
+                    write_queue::stuck(entry) || next_try_at.is_some_and(|at| at > now)
+                }
+            };
         if hold {
             held.insert(entry.seq);
             held.extend(write_queue::dependents(&sorted, entry.seq, &below));
@@ -859,7 +865,11 @@ pub(crate) async fn send_library(state: &AppState, library: NodeId, now: OffsetD
         }
         return 0;
     };
-    let flush = asked || ready.iter().any(|entry| room_due(state, entry, now));
+    // A sync run that was ended goes at once, without the quiet time (D261).
+    let flush = asked
+        || ready.iter().any(|entry| {
+            room_due(state, entry, now) || crate::sync_runs::finished(entry.by, entry.made_at)
+        });
     if ready.is_empty() || !(probing || window_due(&ready, now, state.config(), flush)) {
         return acted;
     }
@@ -1459,7 +1469,17 @@ async fn send(
             }
         };
         let editors = room_editors(state, saves, *by).await;
-        let text = with_co_authors(message(&name, &planned.lines, &covered), &editors);
+        // The writes of one DriveCraft sync run are named for it (D261).
+        let times: Vec<OffsetDateTime> = taken
+            .iter()
+            .filter(|entry| planned.seqs.contains(&entry.seq))
+            .map(|entry| entry.made_at)
+            .collect();
+        let text = match crate::sync_runs::device_of(*by, &times) {
+            Some(device) => run_message(&name, &device, &planned.lines, &covered),
+            None => message(&name, &planned.lines, &covered),
+        };
+        let text = with_co_authors(text, &editors);
         let email = author_email(*by);
         paced(state, library, &conn, now).await?;
         let commit = match github

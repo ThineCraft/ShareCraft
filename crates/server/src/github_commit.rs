@@ -170,6 +170,11 @@ fn subject_of(lines: &[String]) -> String {
             }
         }
     };
+    clip(subject)
+}
+
+/// `subject` cut to [`SUBJECT_MAX`] characters.
+fn clip(subject: String) -> String {
     if subject.chars().count() <= SUBJECT_MAX {
         subject
     } else {
@@ -183,7 +188,29 @@ fn subject_of(lines: &[String]) -> String {
 /// lists every change when there are several, and each file whose outside version this one
 /// covers (`(path, "a1b2c3d by Name")`); then the trailers.
 pub(crate) fn message(person: &str, lines: &[String], covered: &[(String, String)]) -> String {
-    let mut text = subject_of(lines);
+    titled(subject_of(lines), person, lines, covered)
+}
+
+/// The message of a commit of one DriveCraft sync run (D261): `DriveCraft: <n> changes from
+/// <device>`, the body and trailers as [`message`]'s.
+pub(crate) fn run_message(
+    person: &str,
+    device: &str,
+    lines: &[String],
+    covered: &[(String, String)],
+) -> String {
+    let device = device.replace(['\n', '\r'], " ");
+    let subject = clip(format!(
+        "DriveCraft: {} changes from {}",
+        lines.len().max(1),
+        device.trim()
+    ));
+    titled(subject, person, lines, covered)
+}
+
+/// A commit message with the first line `subject`.
+fn titled(subject: String, person: &str, lines: &[String], covered: &[(String, String)]) -> String {
+    let mut text = subject;
     let mut body: Vec<String> = Vec::new();
     if lines.len() > 1 {
         body.extend(lines.iter().cloned());
