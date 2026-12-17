@@ -429,6 +429,39 @@ pub(crate) async fn download(
     Ok(answer)
 }
 
+/// The download of `doc`'s current bytes for the sync interface: [`download`] after its access
+/// checks (the caller has made them), with `X-Version` (the revision sent) and `X-Sha256` (the
+/// checksum of the whole file, also for a byte range) added. A connected library's file is
+/// read from its source as it is sent, and its errors are those of [`current_content`].
+pub(crate) async fn sync_download(
+    state: &AppState,
+    doc: DocId,
+    name: &str,
+    range: Option<&HeaderValue>,
+) -> Result<Response, ApiError> {
+    let current = current_content(state, doc).await?;
+    let (version, sha256) = match &current {
+        Current::Stored(stored) => (
+            Some(stored.revision.to_string()),
+            Some(match &stored.content {
+                Content::Blob(blob) => blob.hex(),
+                Content::Inline(bytes) => BlobRef::of(bytes).hex(),
+            }),
+        ),
+        Current::External(ready) => (Some(ready.revision.clone()), Some(ready.blob.hex())),
+        Current::None => (None, None),
+    };
+    let mut answer = file_answer(state, name, current, range).await?;
+    for (header, value) in [("x-version", version), ("x-sha256", sha256)] {
+        if let Some(value) = value {
+            answer
+                .headers_mut()
+                .insert(HeaderName::from_static(header), header_value(&value)?);
+        }
+    }
+    Ok(answer)
+}
+
 /// `GET /api/docs/{id}/live-base?at={seq}`: opaque identity data for the room's current base.
 /// The base is plain-file data only when no verified checkpoint exists. For a file of a
 /// read-and-write SharePoint or GitHub library, the held current bytes are first brought into the

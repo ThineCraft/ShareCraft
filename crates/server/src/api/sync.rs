@@ -4,10 +4,12 @@
 //! [`SyncCaller`], so a session cookie opens none of them.
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::header::RANGE;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use collab_core::ids::{NodeId, UserId};
+use collab_core::ids::{DocId, NodeId, UserId};
 use records::{DeviceKey, NodeKind, is_loopback_redirect};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +39,94 @@ pub(super) fn router() -> Router<AppState> {
         .route("/me", get(me))
         .route("/libraries", get(libraries))
         .route("/libraries/{id}/changes", get(changes))
+        .route("/libraries/{library}/items/{id}", get(item))
+        .route(
+            "/libraries/{library}/items/{id}/children",
+            get(item_children),
+        )
+        .route("/libraries/{library}/items/{id}/child", get(item_child))
+        .route("/libraries/{library}/items/{id}/content", get(item_content))
+}
+
+/// The query of `GET /libraries/{library}/items/{id}/children`.
+#[derive(Deserialize)]
+struct PageQuery {
+    /// The `next` of the page before.
+    page: Option<String>,
+}
+
+/// The query of `GET /libraries/{library}/items/{id}/child`.
+#[derive(Deserialize)]
+struct NameQuery {
+    name: String,
+}
+
+/// `GET /libraries/{library}/items/{id}`: one item as the person sees it. `404` for anything
+/// not open to them, as for an id that does not exist.
+async fn item(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    Path((library, id)): Path<(String, String)>,
+) -> Result<Json<sync_items::SyncItem>, ApiError> {
+    sync_items::item(
+        &state,
+        caller.user,
+        NodeId(parse_id(&library)?),
+        NodeId(parse_id(&id)?),
+    )
+    .await
+    .map(Json)
+}
+
+/// `GET /libraries/{library}/items/{id}/children?page=`: one page of a folder's contents.
+async fn item_children(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    Path((library, id)): Path<(String, String)>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<sync_items::ItemPage>, ApiError> {
+    sync_items::children_of(
+        &state,
+        caller.user,
+        NodeId(parse_id(&library)?),
+        NodeId(parse_id(&id)?),
+        query.page.as_deref(),
+    )
+    .await
+    .map(Json)
+}
+
+/// `GET /libraries/{library}/items/{id}/child?name=`: the child of a folder with that name
+/// (case ignored), or `404`.
+async fn item_child(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    Path((library, id)): Path<(String, String)>,
+    Query(query): Query<NameQuery>,
+) -> Result<Json<sync_items::SyncItem>, ApiError> {
+    sync_items::child_named(
+        &state,
+        caller.user,
+        NodeId(parse_id(&library)?),
+        NodeId(parse_id(&id)?),
+        &query.name,
+    )
+    .await
+    .map(Json)
+}
+
+/// `GET /libraries/{library}/items/{id}/content`: the file's bytes (a byte range if asked), with
+/// `X-Version` and `X-Sha256`. `404` for a folder or anything not open to the person.
+async fn item_content(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    Path((library, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let node = NodeId(parse_id(&id)?);
+    let name =
+        sync_items::file_name(&state, caller.user, NodeId(parse_id(&library)?), node).await?;
+    super::content::sync_download(&state, DocId(node.0), &name, headers.get(RANGE)).await
 }
 
 /// The query of `GET /libraries/{id}/changes`.

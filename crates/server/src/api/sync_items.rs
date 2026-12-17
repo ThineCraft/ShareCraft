@@ -11,7 +11,7 @@
 
 use base64::Engine as _;
 use collab_core::ids::{DocId, NodeId, UserId};
-use records::{ChangeKind, ChangeRow, Cursor, NodeKind, SyncNodeFacts};
+use records::{ChangeKind, ChangeRow, Cursor, Listed, NodeKind, SyncNodeFacts};
 use serde::{Deserialize, Serialize};
 
 use super::ApiError;
@@ -273,6 +273,163 @@ async fn make(
     })))
 }
 
+/// How far the caller reaches a child that `children` listed for them: open to them, or (a
+/// folder with no access of its own to them) on the way to something that is. `None` for what
+/// they may not open, which no answer names.
+fn listed_reach(child: &Listed) -> Option<Reach> {
+    if child.role.as_ref().is_some_and(|access| access.can_view()) {
+        Some(Reach::Open)
+    } else if child.node.kind == NodeKind::Folder {
+        Some(Reach::Limited)
+    } else {
+        None
+    }
+}
+
+/// One item of a library as `user` sees it, for the routes that read a single item: `404` for
+/// anything that is not an item of `library` open to them (removed, in another library, or
+/// closed to them), exactly as for an id nobody ever made, so the two cannot be told apart
+/// (D254). A folder they reach only through something below it is a folder item.
+async fn open_item(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    node: NodeId,
+) -> Result<Present, ApiError> {
+    let db = state.db();
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    if !db.is_sync_library(library).await.map_err(unavailable)? {
+        return Err(ApiError::NotFound);
+    }
+    let facts = db.sync_node_facts(&[node]).await.map_err(unavailable)?;
+    match make(
+        state,
+        user,
+        Some(library),
+        node,
+        facts.get(&node),
+        None,
+        None,
+    )
+    .await?
+    {
+        SyncItem::Present(present) => Ok(*present),
+        SyncItem::Gone(_) => Err(ApiError::NotFound),
+    }
+}
+
+/// `GET /libraries/{library}/items/{id}`: the item, as `user` sees it now.
+pub(crate) async fn item(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    node: NodeId,
+) -> Result<SyncItem, ApiError> {
+    open_item(state, user, library, node)
+        .await
+        .map(|present| SyncItem::Present(Box::new(present)))
+}
+
+/// The answer to `GET /libraries/{library}/items/{id}/children`.
+#[derive(Serialize)]
+pub(crate) struct ItemPage {
+    items: Vec<SyncItem>,
+    /// The `page` of the request that continues the listing; none on the last page.
+    next: Option<String>,
+}
+
+/// `GET /libraries/{library}/items/{id}/children?page=`: one page of the children of a folder
+/// (or the library) that `user` may see, as `Db::children` shows them: what is open to them, and
+/// folders with something open to them below. `404` for a folder they cannot reach at all.
+pub(crate) async fn children_of(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    folder: NodeId,
+    page: Option<&str>,
+) -> Result<ItemPage, ApiError> {
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    let parent = open_item(state, user, library, folder).await?;
+    if parent.kind != "folder" && folder != library {
+        return Err(ApiError::NotFound);
+    }
+    let after = match page {
+        Some(page) => Some(decode::<Cursor>(page)?),
+        None => None,
+    };
+    let db = state.db();
+    let Some((children, next)) = db
+        .children(user, folder, after.as_ref(), PAGE)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Err(ApiError::NotFound);
+    };
+    let ids: Vec<NodeId> = children.iter().map(|child| child.node.id).collect();
+    let facts = db.sync_node_facts(&ids).await.map_err(unavailable)?;
+    let mut items = Vec::with_capacity(children.len());
+    for child in &children {
+        if let Some(reach) = listed_reach(child)
+            && matches!(child.node.kind, NodeKind::Document | NodeKind::Folder)
+        {
+            items.push(
+                make(
+                    state,
+                    user,
+                    Some(library),
+                    child.node.id,
+                    facts.get(&child.node.id),
+                    None,
+                    Some(reach),
+                )
+                .await?,
+            );
+        }
+    }
+    Ok(ItemPage {
+        items,
+        next: next.as_ref().map(encode).transpose()?,
+    })
+}
+
+/// `GET /libraries/{library}/items/{id}/child?name=`: the child of the folder named `name`
+/// (case ignored, as sibling names are unique), if `user` may see it; `404` otherwise.
+pub(crate) async fn child_named(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    folder: NodeId,
+    name: &str,
+) -> Result<SyncItem, ApiError> {
+    let parent = open_item(state, user, library, folder).await?;
+    if parent.kind != "folder" && folder != library {
+        return Err(ApiError::NotFound);
+    }
+    let child = state
+        .db()
+        .live_child_named(folder, name)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    item(state, user, library, child.id).await
+}
+
+/// The name of the file `node` of `library`, if `user` may open it: `404` for a folder, and for
+/// everything [`item`] answers `404`. For the routes that send its bytes.
+pub(crate) async fn file_name(
+    state: &AppState,
+    user: UserId,
+    library: NodeId,
+    node: NodeId,
+) -> Result<String, ApiError> {
+    let present = open_item(state, user, library, node).await?;
+    if present.kind == "file" {
+        Ok(present.name)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
 /// `GET /libraries/{library}/changes`, for `user`.
 ///
 /// With `page` the full listing goes on from that token. Without `after` a listing starts: the
@@ -389,14 +546,7 @@ async fn list_page(
             // What `children` shows is open to the caller, or (a folder with no access of its
             // own to the caller) on the way to something that is: limited access. Both are
             // items, so every item's parent has been delivered before it.
-            let reach = if child.role.as_ref().is_some_and(|access| access.can_view()) {
-                Some(Reach::Open)
-            } else if node.kind == NodeKind::Folder {
-                Some(Reach::Limited)
-            } else {
-                None
-            };
-            if let Some(reach) = reach
+            if let Some(reach) = listed_reach(child)
                 && matches!(node.kind, NodeKind::Document | NodeKind::Folder)
             {
                 items.push(
