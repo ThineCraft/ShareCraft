@@ -350,15 +350,14 @@ test('a cleaned name is reported to the person', async () => {
   assert.equal(outcome.name, 'a_b.xlsx');
 });
 
-test('a wrong checksum, an empty file and too many open uploads are each explained', async () => {
+test('a wrong checksum and too many open uploads are each explained, and an empty file is uploaded', async () => {
   let server = stubServer({ finish: () => json(422, { error: 'checksum_mismatch' }) });
   let [outcome] = await queueFor(server).run([fileOf('x.pdf', 5)]);
   assert.match(outcome.message, /changed while it was being sent|did not arrive intact/);
   server = stubServer();
   [outcome] = await queueFor(server).run([fileOf('empty.pdf', 0)]);
-  assert.equal(outcome.status, 'failed');
-  assert.match(outcome.message, /empty/i);
-  assert.equal(server.log.length, 0);
+  assert.equal(outcome.status, 'done');
+  assert.equal(server.log.some((r) => r.method === 'PUT'), false);
   server = stubServer({ start: () => json(429, { error: 'too_many_uploads' }) });
   [outcome] = await queueFor(server).run([fileOf('x.pdf', 5)]);
   assert.match(outcome.message, /too many/i);
@@ -405,6 +404,22 @@ test('dropped folders are recreated, reusing one that already exists', async () 
     ['create', 'photos-id', '2026'],
   ]);
   assert.equal(JSON.parse(server.log[0].body).parent, 'id-2026');
+});
+
+test('an empty file inside a dropped folder is uploaded into it, with the checksum of nothing', async () => {
+  const server = stubServer();
+  const original = server.fetch;
+  const fetch = async (url, init = {}) => {
+    if (url === '/api/nodes/lib/children' && init.method === 'POST') return json(201, { id: 'dir', name: 'D' });
+    return original(url, init);
+  };
+  const queue = new UploadQueue({ fetch, hash: quickHash, sleep: noSleep, parent: 'lib', site: 's' });
+  const [outcome] = await queue.run([fileOf('empty.txt', 0, ['D'])]);
+  assert.equal(outcome.status, 'done');
+  const start = JSON.parse(server.log.find((r) => r.url === '/api/uploads' && r.method === 'POST').body);
+  assert.equal(start.parent, 'dir');
+  assert.equal(start.size, 0);
+  assert.equal(server.log.some((r) => r.method === 'PUT'), false);
 });
 
 test('the same folder is made once for many files', async () => {

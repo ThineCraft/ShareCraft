@@ -332,7 +332,6 @@ export class UploadQueue {
 
   async #one(outcome) {
     const { file } = outcome;
-    if (file.size === 0) throw new Stop(`“${file.name}” is empty. Empty files cannot be uploaded.`);
     let id = file.resumeId;
     let cleaned = null;
     if (id) {
