@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open in desktop, one installer, Save As to ShareCraft: design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Open in desktop, one installer, Save As to ShareCraft: design</h1>
+<p class="sub">Design, 18 December 2026. Branch <code>open-in-desktop</code>, from ShareCraft <code>main</code> at <code>c748acf</code>. Step 3 of the owner&rsquo;s order (launch and install prompts), after DriveCraft sync with ShareCraft (<code>plans/2026-12-16-drivecraft-sync-design.html</code>, D246&ndash;D268). Decisions D405 to D432. <em>Owner</em> marks a decision the owner made in conversation on the date given; <em>Claude&rsquo;s call</em> marks one the owner has not ruled on and can change while reading.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> Clicking a file in ShareCraft still opens it in the browser editor. A new <b>Open in desktop</b> action hands the file to DriveCraft through a <code>drivecraft:</code> link; DriveCraft brings the file down (from the synced folder if the library is synced, otherwise into its own &ldquo;opened from ShareCraft&rdquo; folder, which it keeps in step with the server), then opens it in our desktop GridCraft, WordCraft, PdfCraft or SolidCraft, or in the Windows default app for other kinds of file. If nothing answers the link, ShareCraft offers <b>one installer</b> that puts DriveCraft and the four apps on the PC, like Office. Inside the four apps, File &rsaquo; Save As and File &rsaquo; Open become an <b>Office-style screen</b> that lists This PC, Recent and the ShareCraft sites and libraries the person can reach, through DriveCraft&rsquo;s existing sign-in. Desktop co-authoring is the next step (step 4) and builds on this.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> ShareCraft is meant to replace SharePoint and OneDrive, and the owner wants it to behave like Office with SharePoint: work in the browser by default, open in the desktop app when you want to, and save from the desktop app straight into a site. The sync design (D246&ndash;D268) left room for this as a later project (its section 11).</p>
+<h3>Goals</h3>
+<ul class="band">
+<li>From any file in ShareCraft, one action opens it in a desktop app on this PC, with edits going back to ShareCraft as new versions.</li>
+<li>Without the desktop apps, the same action offers one installer, and after installing, the same click works.</li>
+<li>In the four Craft desktop apps, Save As and Open list ShareCraft sites, libraries and folders, the way Office lists SharePoint sites, without a second sign-in.</li>
+<li>The four forks&rsquo; desktop builds become fit to hand out (<code>editors.html</code> section 09).</li>
+<li>Nothing needs administrator rights (memory rule: Windows features must not need per-machine admin work).</li>
+</ul>
+<h3>Not in this project</h3>
+<ul class="band">
+<li>Desktop co-authoring (step 4, GridCraft first; step 5 the other three). This project only leaves room for it (section 9).</li>
+<li>ShareCraft inside the Windows file dialog or Explorer as a cloud provider (Approach B, rejected).</li>
+<li>Save As to ShareCraft from Excel, Word or other non-Craft apps. They can still open files through Open in desktop and save in place.</li>
+<li>macOS and Linux. Windows only, like DriveCraft&rsquo;s installer today.</li>
+<li>Phones and tablets: the action is hidden there.</li>
+</ul>
+<h3>Must not happen (anti-goals)</h3>
+<ul class="band">
+<li>A web page, ours or anyone&rsquo;s, must never get DriveCraft to run a program. A link that names an executable kind of file never launches it (D420).</li>
+<li>A save from the desktop must never overwrite a newer version on the server silently; it becomes a conflict copy, as in sync (D266 rules carry over).</li>
+<li>No ShareCraft key or password reaches the desktop apps; they only talk to DriveCraft (D423).</li>
+<li>The fork desktop apps must not present themselves as the upstream projects&rsquo; products.</li>
+</ul>
+
+<h2>2. Decisions the owner made</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Decision</th><th>Made</th></tr></thead>
+<tbody>
+<tr><td>D405</td><td>When launched from the browser, DriveCraft pulls the file down first, then the desktop app opens it. Without DriveCraft installed, ShareCraft prompts to install it. The desktop apps must co-author too (in step 4).</td><td>Owner, 14 Dec</td></tr>
+<tr><td>D406</td><td>Clicking a file in ShareCraft keeps opening the browser editor. A separate &ldquo;Open in desktop&rdquo; action prompts to open (through DriveCraft) or install.</td><td>Owner, 18 Dec</td></tr>
+<tr><td>D407</td><td>The app that opens is our own GridCraft, WordCraft, PdfCraft or SolidCraft, since co-authoring is expected once connected and saving must reach ShareCraft like Office desktop apps.</td><td>Owner, 18 Dec</td></tr>
+<tr><td>D408</td><td>Save As lists ShareCraft sites, like Office lists SharePoint sites, not only synced folders.</td><td>Owner, 18 Dec</td></tr>
+<tr><td>D409</td><td>One installer for everything (DriveCraft and the four apps), like Office.</td><td>Owner, 18 Dec</td></tr>
+<tr><td>D410</td><td>Save As is an Office-style screen inside our apps (Approach A below).</td><td>Owner, 18 Dec</td></tr>
+</tbody></table></div>
+
+<h2>3. Approaches considered</h2>
+<h3>How ShareCraft appears in Save As (D410)</h3>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>Trade-off</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td>A. Office-style Save As and Open screen inside our apps, one shared piece used by all four</td><td>Looks like Office, the same in every app, all of it ours. Excel and other apps do not see ShareCraft in their own Save As.</td><td>Chosen by the owner</td></tr>
+<tr><td>B. Register ShareCraft with Windows as a cloud storage provider (like OneDrive) so every app&rsquo;s file dialog shows it</td><td>Works in every app, but it is deep Windows shell work, the kind the owner&rsquo;s rule leaves for Zoron OS, and hard to make reliable.</td><td>Rejected</td></tr>
+<tr><td>C. A &ldquo;Save to ShareCraft&hellip;&rdquo; menu item with a small picker</td><td>Cheapest; does not feel like Office.</td><td>Rejected</td></tr>
+</tbody></table></div>
+<h3>How people get the desktop apps (D409)</h3>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>Trade-off</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td>One installer with DriveCraft and all four apps</td><td>One prompt, Save As works in every app at once; bigger download, every app updated together.</td><td>Chosen by the owner</td></tr>
+<tr><td>DriveCraft first, each app offered the first time its kind of file is opened</td><td>Smaller downloads; a second prompt the first time.</td><td>Rejected</td></tr>
+</tbody></table></div>
+<h3>How the browser reaches DriveCraft (one sensible way)</h3>
+<p>A <code>drivecraft:</code> link registered for the current user (Claude&rsquo;s call, D411). A web page cannot see what is installed, so the page tries the link and falls back to the install offer. A local web server that the page calls instead was dropped: browsers now block public pages from calling local addresses without extra permission prompts, and it would leave a listening port open on every PC.</p>
+
+<h2>4. What the person sees</h2>
+<h3>In ShareCraft</h3>
+<pre>Report.xlsx                       [Open]  [Open in desktop]  [&hellip;]
+
+  Opening in GridCraft on this PC&hellip;
+  (if nothing happens after a few seconds:)
+
+  The ThineCraft desktop apps are not on this PC.
+  [Install the desktop apps]   [I have them, try again]   [Cancel]
+  One installer: DriveCraft and GridCraft, WordCraft, PdfCraft, SolidCraft.
+</pre>
+<ul class="band">
+<li><b>D412 (Claude&rsquo;s call).</b> &ldquo;Open in desktop&rdquo; appears beside the existing open action on a file&rsquo;s row menu and in the browser editor&rsquo;s toolbar, for files only, not folders. It is hidden on phones and tablets, and hidden when an administrator has turned desktop sync off (the existing <code>desktop_sync</code> setting, which already stops every computer&rsquo;s sync).</li>
+<li><b>D413 (Claude&rsquo;s call).</b> The page navigates to the link, then waits about 3 seconds. If the page lost focus (the browser handed the link to a program, or asked the person to allow it), it shows nothing more. If not, it shows the install offer. &ldquo;I have them, try again&rdquo; repeats the link. This cannot be perfect from inside a browser; the wording allows for the case where the person declined the browser&rsquo;s own &ldquo;open DriveCraft?&rdquo; question.</li>
+<li><b>D414 (Claude&rsquo;s call).</b> The install button links to the latest release of the one installer on GitHub (the owner&rsquo;s rule: installers come from GitHub releases; no Microsoft Store). The address is a ShareCraft setting with that default, so an organisation can host its own copy.</li>
+<li>A file the person may only read opens read-only on the desktop, and the app says so in its title bar (section 6).</li>
+</ul>
+<h3>On the PC</h3>
+<ul class="band">
+<li>If DriveCraft is not signed in to that server, it shows its usual sign-in first (the Allow page), then carries on with the same file.</li>
+<li>If the library is synced, the app opens the synced copy; if that file has not come down yet, DriveCraft fetches it first.</li>
+<li>If not, DriveCraft puts the file in its &ldquo;Opened from ShareCraft&rdquo; folder and keeps it in step (section 5.3). The person is not asked to sync the library.</li>
+<li>The app opens the file. Ctrl+S saves it on the PC as usual; DriveCraft sends it to ShareCraft as a new version.</li>
+</ul>
+
+<h2>5. DriveCraft</h2>
+<h3>5.1 The link</h3>
+<pre>drivecraft:open?server=https%3A%2F%2Fshare.shawnklewis.com&amp;library=&lt;library id&gt;&amp;item=&lt;item id&gt;&amp;name=Report.xlsx</pre>
+<ul class="band">
+<li><b>D411 (Claude&rsquo;s call).</b> DriveCraft registers <code>drivecraft:</code> under <code>HKCU\Software\Classes</code> when installed, and puts it back on each start if it is missing; the uninstaller removes it with the other things DriveCraft gives back. No admin rights.</li>
+<li><b>D415 (Claude&rsquo;s call).</b> The link carries only ids and the display name. DriveCraft looks the item up on the server with its own key (<code>GET</code> item by id, already in the sync interface) and trusts only what the server says: the real name, size, version, the person&rsquo;s rights. <code>name</code> is used only to show &ldquo;Opening Report.xlsx&hellip;&rdquo; while the lookup runs.</li>
+<li><b>D416 (Claude&rsquo;s call).</b> The link is accepted only for a server DriveCraft is already signed in to, or, for a new server, after DriveCraft shows the address and the person chooses to sign in. A link can therefore only open a file that the signed-in person can already read on that server.</li>
+<li>The link reaches a running DriveCraft through its existing single-instance handling; if DriveCraft is not running, Windows starts it with the link.</li>
+<li>Version handshake: a link whose verb DriveCraft does not know (a later <code>drivecraft:join</code>, say) gets a plain &ldquo;update DriveCraft&rdquo; message, never a guess.</li>
+</ul>
+<h3>5.2 Which app opens the file</h3>
+<ul class="band">
+<li><b>D417 (Claude&rsquo;s call).</b> One table in DriveCraft maps a file kind to an app, from the same list ShareCraft uses for its browser editors (<code>crates/records/src/documents.rs</code>: GridCraft <code>.xlsx</code>, WordCraft <code>.docx</code>, PdfCraft <code>.pdf</code>, SolidCraft its own files). It is the one place that changes when an app gains a kind of file.</li>
+<li><b>D418 (Claude&rsquo;s call).</b> A Craft app is started by its installed path (known from the installer), with the file as its argument. Other kinds open with the Windows default app for the file.</li>
+<li><b>D419 (Claude&rsquo;s call).</b> The installer adds the four apps to Windows&rsquo; &ldquo;Open with&rdquo; list for their kinds, but does not take over the default app (Excel stays Excel&rsquo;s if the person has Office). Opening from ShareCraft always uses the Craft app for a Craft kind.</li>
+<li><b>D420 (Claude&rsquo;s call, security).</b> DriveCraft never launches a file whose kind can run code: programs, scripts, installers, shortcuts and the like (<code>.exe .msi .bat .cmd .ps1 .vbs .js .jse .wsf .hta .scr .com .lnk .url .reg .cpl .jar</code> and any kind Windows marks as unsafe to open). It brings such a file down and shows it selected in File Explorer instead, with a line saying why.</li>
+</ul>
+<h3>5.3 Files opened without syncing their library</h3>
+<ul class="band">
+<li><b>D421 (Claude&rsquo;s call).</b> They go in <code>%USERPROFILE%\ShareCraft opened files\&lt;server&gt;\&lt;site&gt;\&lt;library&gt;\&lt;path&gt;</code>, recorded in DriveCraft&rsquo;s catalog as single-file entries tied to that server and library. They are kept in step like synced files: a save on the PC uploads with the stored version as <code>base</code>; a newer server version comes down when the file is not open; a clash keeps both as &ldquo;(local copy)&rdquo;, as sync does.</li>
+<li><b>D422 (Claude&rsquo;s call).</b> An opened file that has not been opened or changed for 30 days and has nothing unsent is removed from the PC (it stays in ShareCraft). Files with unsent changes are never removed. The DriveCraft window lists opened files with &ldquo;Remove from this PC&rdquo;.</li>
+<li>Lost access, a removed computer and the whole-library 404 follow the sync rules already built (D268, Task 6 ruling): nothing with unsent changes is deleted.</li>
+</ul>
+<h3>5.4 The local channel for the apps</h3>
+<ul class="band">
+<li><b>D423 (Claude&rsquo;s call).</b> DriveCraft opens a named pipe for the signed-in Windows user only (its security set to that user). The apps send small JSON requests over it; DriveCraft answers with its own key. No key, password or token crosses the pipe.</li>
+<li>Requests: list signed-in servers; list sites and libraries the person can write to (and read, for Open); list a folder; recent locations; save a local file to a ShareCraft location (new file or new version, with the rules above); fetch a ShareCraft file for Open; &ldquo;where is this path in ShareCraft?&rdquo; (for the title bar); upload progress and result.</li>
+<li>If DriveCraft is not running, an app starts it (installed path) and waits for the pipe for up to 10 seconds, then shows &ldquo;DriveCraft is not running&rdquo; on the ShareCraft side of the screen while This PC keeps working.</li>
+<li>The requests and answers are written down in DriveCraft&rsquo;s docs, with a version number, so an app built for an older DriveCraft gets a clear refusal rather than a wrong answer.</li>
+</ul>
+
+<h2>6. The Save As and Open screen in the apps</h2>
+<pre>&larr;  Save As
+  This PC                 Report.xlsx            [ Excel workbook (.xlsx) v ]   [Save]
+  Recent
+  ShareCraft              share.shawnklewis.com &rsaquo; Sync Trial &rsaquo; Documents &rsaquo; 2026
+     share.shawnklewis.com    Budgets/
+       Sync Trial             Old/
+       Marketing              Q4 plan.xlsx
+  Browse&hellip;  (Windows dialog)
+</pre>
+<ul class="band">
+<li><b>D424 (Claude&rsquo;s call).</b> One shared piece, a Rust crate built on the toolkit all four apps already use (egui), lives in the DriveCraft repository (no new repository) and is pulled in by each fork at a pinned commit. It draws both screens and speaks the pipe.</li>
+<li><b>D425 (Claude&rsquo;s call).</b> The same screen serves File &rsaquo; Open, listing the same places; opening a ShareCraft file asks DriveCraft to fetch it (section 5.3) and then opens the local copy. Office does both; doing only Save As would leave a gap the person notices at once.</li>
+<li>&ldquo;This PC&rdquo; and &ldquo;Browse&hellip;&rdquo; open the Windows dialog the apps use today, so nothing is lost for local files.</li>
+<li>Recent: the last 20 ShareCraft locations used from any of the four apps, kept by DriveCraft (Claude&rsquo;s call).</li>
+<li>Saving into a library that is synced on this PC writes the file into the synced folder and lets sync carry it; saving anywhere else goes through DriveCraft&rsquo;s upload (D426, Claude&rsquo;s call). Either way the screen waits until ShareCraft has the file, or shows the problem.</li>
+<li>A name already in that folder asks &ldquo;Replace&rdquo; or &ldquo;Keep both&rdquo;, like the Windows dialog.</li>
+<li>The title bar shows where the document lives, e.g. &ldquo;Report.xlsx &mdash; ShareCraft &rsaquo; Sync Trial &rsaquo; Documents&rdquo;, and &ldquo;(read-only)&rdquo; when the person may not change it. Save on a read-only file offers Save As instead.</li>
+<li>Each app keeps its own Save As choices (file kinds, export options); the screen only chooses the place and name.</li>
+</ul>
+
+<h2>7. Desktop builds fit to hand out, and the one installer</h2>
+<h3>7.1 The four forks (<code>editors.html</code> section 09)</h3>
+<ul class="band">
+<li>Help links, issue reporters and update checks point at ThineCraft&rsquo;s fork repositories, or are turned off where there is nothing of ours to point at.</li>
+<li>The apps&rsquo; own installers and packaging ids change to ThineCraft ones (for example <code>io.thinecraft.gridcraft</code>), and they install into ThineCraft folders, not &ldquo;ArtCraft&rdquo; ones.</li>
+<li>Credit and licence text that must stay, stays (as recorded in <code>editors.html</code>).</li>
+<li>Each app gets a per-app check that its desktop build opens, edits and saves a file, using the fork&rsquo;s existing tests plus one opened-from-ShareCraft case.</li>
+</ul>
+<h3>7.2 The one installer</h3>
+<ul class="band">
+<li><b>D427 (Claude&rsquo;s call).</b> Built by a GitHub workflow in the DriveCraft repository, started by hand like DriveCraft&rsquo;s installer today. It checks out the four forks at commits pinned in one file, builds them and DriveCraft, and packs one current-user installer with a statement of origin (as today). It is not code-signed until the owner chooses a certificate.</li>
+<li><b>D428 (Claude&rsquo;s call).</b> One version number for the whole set; DriveCraft&rsquo;s update check covers it. The apps&rsquo; own update checks are turned off in this build.</li>
+<li>Uninstalling removes all five programs and everything they registered (link, Open with entries, pipe), and leaves the person&rsquo;s files, catalog and sign-ins, as DriveCraft&rsquo;s uninstaller does today.</li>
+<li>The existing DriveCraft-only installer is replaced by this one.</li>
+</ul>
+
+<h2>8. ShareCraft server</h2>
+<ul class="band">
+<li>The sync interface already has what DriveCraft needs: item by id, download, upload with <code>base</code>, library and folder listings, and the person&rsquo;s rights. No new server interface is expected (<b>D429</b>, Claude&rsquo;s call); if the plan finds a gap, it is added to <code>docs/sync-api.html</code> in the same change.</li>
+<li>New in the web pages: the Open in desktop action, the install offer, and the installer address setting (D414) in the Admin centre beside <code>desktop_sync</code>.</li>
+<li>The three server gaps the DriveCraft work found are needed here and come first (<b>D430</b>, Claude&rsquo;s call): empty files cannot be uploaded (<code>uploads.rs</code>, a new empty document saved from an app would fail), a computer cannot remove its own key, and the Computers page never updates &ldquo;Last used&rdquo;.</li>
+</ul>
+
+<h2>9. Room left for co-authoring (step 4)</h2>
+<ul class="band">
+<li>Opening from ShareCraft will later ask the server whether a live room is open for the file; the link and the pipe carry enough (server, library, item) for the app to join it with the device key&rsquo;s person, as the co-authoring approach (D20) expects.</li>
+<li>Until then, a file being edited live in the browser opens on the desktop as a normal copy; saving it is held by the server (409 being edited) and DriveCraft shows its existing &ldquo;being edited&rdquo; problem. <b>D431 (Claude&rsquo;s call):</b> the Open in desktop action warns first when the file is being edited live: &ldquo;Others are editing this in the browser. Changes you make on the desktop will wait until they finish.&rdquo;</li>
+</ul>
+
+<h2>10. How it will be built (order)</h2>
+<ol class="band">
+<li>ShareCraft server gaps (D430).</li>
+<li>DriveCraft: the link, opened files, the app table; ShareCraft: the action and the install offer. Usable at once with the Windows default apps.</li>
+<li>The four forks&rsquo; desktop builds fit to hand out, and the one installer.</li>
+<li>The pipe, the shared Save As and Open screen, and each fork using it.</li>
+</ol>
+<p><b>D432 (Claude&rsquo;s call).</b> Each numbered part is its own plan and its own branch, merged when its tests pass, so the owner can try part 2 before part 4 exists.</p>
+
+<h2>11. Testing</h2>
+<ul class="band">
+<li>Automated: link parsing and refusal cases (unknown verb, unknown server, executable kinds); opened-file keeping in step against the ShareCraft stand-in and the real local server; pipe requests and the version refusal; the screen&rsquo;s logic without drawing; the installer workflow on GitHub.</li>
+<li>By hand on this PC: install the one installer through WMI (the Claude app redirects AppData); from a browser on the local server, Open in desktop for a synced and an unsynced file in each app; save, Save As into a site, Open from a site; uninstall.</li>
+<li>On melli only after the owner&rsquo;s yes.</li>
+</ul>
+
+<h2>12. Settled after a builder&rsquo;s read</h2>
+<p>A reviewer read this design as if planning from it. Their questions and the answers:</p>
+<div class="scroll"><table>
+<thead><tr><th>Question</th><th>Answer</th></tr></thead>
+<tbody>
+<tr><td>Which kinds of library does Open in desktop cover?</td><td>All of them. The owner decided on 16 December that every library kind syncs through ShareCraft&rsquo;s sync interface (native, SharePoint, file share, S3, GitHub), and the interface already serves them all. Libraries the person may only read open read-only. The action is hidden only where desktop sync is off.</td></tr>
+<tr><td>Can anyone download the installer from GitHub, and can one workflow check out the four forks?</td><td>Yes. DriveCraft, the four forks and ShareCraft are public repositories (checked 18 December), so the release download needs no sign-in and the workflow checks the forks out without extra keys.</td></tr>
+<tr><td>New packaging, or extend DriveCraft&rsquo;s?</td><td>Extend it (Claude&rsquo;s call): DriveCraft&rsquo;s Tauri build already makes a current-user NSIS installer with hooks. The four apps go in as extra files, and the link, Open with entries and their removal go in the same hooks.</td></tr>
+<tr><td>Does D420 call a Windows check, or use a fixed list?</td><td>A fixed list only (Claude&rsquo;s call), so its behaviour is the same on every PC and testable. A kind not on the list and not a Craft kind opens with its Windows default app.</td></tr>
+<tr><td>How are opened files kept in step without syncing their library?</td><td>On each DriveCraft run, DriveCraft reads that library&rsquo;s change list, which the interface already provides, and picks out only its opened files; nothing else of the library comes down (Claude&rsquo;s call). It is not live, and it doesn&rsquo;t need to be: a newer version only replaces a file that isn&rsquo;t open and has nothing unsent. The catalog gains single-file entries; no server change.</td></tr>
+<tr><td>Do the forks take a file as their argument and run as one copy? What are SolidCraft&rsquo;s kinds?</td><td>To be checked per fork in part 3&rsquo;s plan. Where an app lacks either, adding it is part of that fork&rsquo;s work. SolidCraft&rsquo;s kinds come from the same list ShareCraft uses for its browser editor.</td></tr>
+<tr><td>Which parts get planned now?</td><td>One plan per part (D432), starting with parts 1 and 2. Part 4 gets its own design detail when its plan is written.</td></tr>
+<tr><td>What happens right after a fresh install?</td><td>A link for a server DriveCraft has never signed in to shows the server&rsquo;s address and offers to sign in (D416), then opens the file. So &ldquo;I have them, try again&rdquo; works on the first try after installing.</td></tr>
+</tbody></table></div>
+
+<h2>13. Left to the builder</h2>
+<ul class="band">
+<li>Exact pipe message names and fields, as long as DriveCraft&rsquo;s docs record them.</li>
+<li>The exact wait before the install offer (about 3 seconds) and how focus loss is detected in each browser.</li>
+<li>How each fork wires its File menu to the shared screen, within each app&rsquo;s own structure.</li>
+<li>The exact list of executable kinds, as long as it includes D420&rsquo;s.</li>
+<li>Installer name and Start-menu folder (suggested: &ldquo;ThineCraft&rdquo;).</li>
+</ul>
+</main>
+</body>
+</html>
