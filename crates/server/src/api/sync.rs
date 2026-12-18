@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::RANGE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use collab_core::ids::{DocId, NodeId, UserId};
 use records::{DeviceKey, NodeKind, is_loopback_redirect};
@@ -39,6 +39,7 @@ pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/server", get(server))
         .route("/keys", post(keys))
+        .route("/keys/current", delete(remove_this_key))
         .route("/me", get(me))
         .route("/libraries", get(libraries))
         .route("/libraries/{id}/changes", get(changes))
@@ -466,6 +467,15 @@ async fn remove(
     } else {
         Err(ApiError::NotFound)
     }
+}
+
+/// `DELETE /keys/current`: a PC signing out removes its own key, the same way the Computers page
+/// does (same query, same record). Every later call with the key is `401`.
+pub(crate) async fn remove_this_key(
+    caller: SyncCaller,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiError> {
+    remove(state, caller.user, caller.user, caller.key).await
 }
 
 /// Refuses everyone but administrators.

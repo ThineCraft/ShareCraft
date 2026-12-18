@@ -336,12 +336,13 @@ async fn no_sync_route_accepts_the_session_cookie() {
     let router = include_str!("../src/api/sync.rs");
     let declared = router.matches(".route(").count();
     assert_eq!(
-        declared, 12,
+        declared, 13,
         "a route was added to api/sync.rs: add it to the list below"
     );
     let id = "00000000-0000-0000-0000-000000000001";
     let routes = [
         (Method::GET, "/me".to_owned()),
+        (Method::DELETE, "/keys/current".to_owned()),
         (Method::GET, "/libraries".to_owned()),
         (Method::GET, format!("/libraries/{id}/changes")),
         (Method::GET, format!("/libraries/{id}/items/{id}")),
@@ -385,6 +386,86 @@ async fn a_query_that_does_not_parse_answers_json() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
         assert_eq!(body["error"], "bad_request", "{path} {body}");
     }
+}
+
+const OWN_KEY: &str = "/api/sync/v1/keys/current";
+
+#[tokio::test]
+async fn device_removes_its_own_key() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn own_removal_leaves_other_computers() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (a, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (b, b_id) = key_for(&server, &ann, "Ann's desktop").await;
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&a), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&b), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = browser(&server, &ann, Method::GET, "/api/me/devices", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed = body.as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0]["id"], b_id.to_string());
+}
+
+#[tokio::test]
+async fn removed_key_refused_for_uploads() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let id = "00000000-0000-0000-0000-000000000001";
+    let (status, body) = sync(
+        &server,
+        Method::POST,
+        "/api/uploads",
+        Some(&key),
+        Some(json!({ "parent": id, "name": "x.txt", "size": 1, "sha256": "0".repeat(64) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn removing_own_key_twice() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (status, _) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn own_removal_is_logged() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (status, _) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let events = server
+        .records_db()
+        .events_of_kind("device.removed")
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|e| e.actor == Some(ann.id)
+            && e.subject == Some(ann.id)
+            && e.detail["device"] == "Ann's laptop"),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]

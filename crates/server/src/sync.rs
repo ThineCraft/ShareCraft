@@ -120,7 +120,6 @@ pub(crate) struct SyncCaller {
     /// The person the key signs in as.
     pub user: UserId,
     /// The key's id.
-    #[allow(dead_code)]
     pub key: Uuid,
     /// The PC's name.
     pub device: String,
