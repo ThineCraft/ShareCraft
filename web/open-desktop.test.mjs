@@ -63,11 +63,13 @@ test('can_open_checks_both_ids', () => {
 });
 
 test('availability_keeps_only_a_real_answer', async () => {
-  forgetDesktopAnswer();
+  let clock = 0;
+  forgetDesktopAnswer(() => clock);
   const answers = [() => { throw new TypeError('down'); }, () => ({ ok: true, status: 200, json: async () => ({ enabled: true, installer_url: 'https://x.example' }) })];
   let calls = 0;
   globalThis.fetch = async () => answers[Math.min(calls++, 1)]();
   assert.equal(await desktopAvailable(), false); // failed: counts as unavailable
+  clock += 30000;
   assert.equal(await desktopAvailable(), true);  // asked again, answered
   assert.equal(await desktopAvailable(), true);  // kept
   assert.equal(calls >= 2, true);
@@ -94,4 +96,26 @@ test('second_open_while_busy_does_nothing', async () => {
   await openFromClick({ ...target, item: 'bad!' }); // refused, no throw
   assert.equal(sets.length, 2);
   delete globalThis.location; delete globalThis.window; delete globalThis.document;
+});
+test('availability_asks_once_and_waits_after_a_failure', async () => {
+  let clock = 1000;
+  forgetDesktopAnswer(() => clock);
+  let calls = 0;
+  let fail = true;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (fail) throw new TypeError('down');
+    return { ok: true, status: 200, json: async () => ({ enabled: true, installer_url: 'https://x.example' }) };
+  };
+  const five = await Promise.all([1, 2, 3, 4, 5].map(() => desktopAvailable()));
+  assert.deepEqual(five, [false, false, false, false, false]);
+  assert.equal(calls, 1);
+  assert.equal(await desktopAvailable(), false);
+  assert.equal(calls, 1); // within 30 s: not asked again
+  clock += 30000;
+  fail = false;
+  assert.equal(await desktopAvailable(), true);
+  assert.equal(calls, 2);
+  forgetDesktopAnswer();
+  delete globalThis.fetch;
 });

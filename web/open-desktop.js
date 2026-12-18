@@ -42,21 +42,35 @@ export function shouldOfferInstall({ blurred, hidden }) {
   return !blurred && !hidden;
 }
 
-let answer = null; // the server's /api/desktop answer, kept once it has come (never a failure)
+const RETRY_AFTER = 30000; // after a failed ask, wait this long before asking again
+let answer = null;  // the server's /api/desktop answer, kept once it has come (never a failure)
+let pending = null; // the one ask in flight, shared by every caller
+let failedAt = -Infinity;
+let now = () => Date.now();
 
-/** Forgets the kept answer (tests). */
-export function forgetDesktopAnswer() {
+/** Forgets what was kept (tests), and sets the clock they use. */
+export function forgetDesktopAnswer(clock = () => Date.now()) {
   answer = null;
+  pending = null;
+  failedAt = -Infinity;
+  now = clock;
 }
 
-async function desktopInfo() {
-  if (answer) return answer;
-  const got = await api('GET', '/desktop');
-  if (!got.ok || typeof got.data?.enabled !== 'boolean') return null; // not kept: asked again next time
-  answer = got.data;
-  return answer;
+function desktopInfo() {
+  if (answer) return Promise.resolve(answer);
+  if (pending) return pending;
+  if (now() - failedAt < RETRY_AFTER) return Promise.resolve(null);
+  pending = api('GET', '/desktop').then((got) => {
+    pending = null;
+    if (!got.ok || typeof got.data?.enabled !== 'boolean') {
+      failedAt = now(); // not kept as an answer
+      return null;
+    }
+    answer = got.data;
+    return answer;
+  });
+  return pending;
 }
-
 /** Whether this window offers Open in desktop: a wide, fine-pointer window and the server has it on. A failed ask counts as no this time. */
 export async function desktopAvailable() {
   const match = (query) => globalThis.matchMedia?.(query).matches === true;
