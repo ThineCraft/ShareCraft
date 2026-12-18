@@ -1328,3 +1328,32 @@ async fn a_folder_move_is_recorded_whole_or_not_at_all() {
     assert_eq!(env.remote(q1).await.as_deref(), Some("Archive/q1.txt"));
     assert_eq!(env.remote(q2).await.as_deref(), Some("Archive/deep/q2.txt"));
 }
+
+/// An empty file uploaded as a session and finished at once reaches the share with 0 bytes.
+#[tokio::test]
+async fn empty_file_to_file_share() {
+    let env = Env::new(&[]).await;
+    let (status, started) = env
+        .call(
+            Method::POST,
+            "/api/uploads",
+            Some(json!({
+                "parent": env.library.0.to_string(),
+                "name": "empty.txt",
+                "size": 0,
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["id"].as_str().unwrap().to_owned();
+    let (status, done) = env
+        .call(Method::POST, &format!("/api/uploads/{id}/finish"), None)
+        .await;
+    assert!(status.is_success(), "{status} {done}");
+    let node = NodeId(done["id"].as_str().unwrap().parse().unwrap());
+    send_all(&env.state, later(31)).await;
+    assert_eq!(env.queued().await, 0);
+    assert_eq!(env.fake.bytes("empty.txt").as_deref(), Some(b"".as_slice()));
+    assert!(env.download(node).await.is_empty());
+}

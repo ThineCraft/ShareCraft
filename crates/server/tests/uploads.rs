@@ -919,3 +919,153 @@ async fn stalled_chunk_is_cut_off_and_resumable() {
     let doc = created_doc(finish(&server, &ann, &id).await).await;
     assert_eq!(download(&server, &ann, doc).await.0, content);
 }
+
+/// An empty file: the session starts with size 0 and the SHA-256 of nothing, finishes at once
+/// with no chunks, and the document reads back as 0 bytes.
+#[tokio::test]
+async fn empty_file_upload_creates_document() {
+    let server = spawn_server().await;
+    let ann = server.user("Ann").await;
+    let home = server.home_of(&ann).await;
+    let response = start_raw(
+        &server,
+        &ann,
+        json!({
+            "parent": home.0.to_string(),
+            "name": "Empty.docx",
+            "size": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = response.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let doc = created_doc(finish(&server, &ann, &id).await).await;
+    let (content, _) = download(&server, &ann, doc).await;
+    assert!(content.is_empty());
+    assert_eq!(
+        show(&server, &ann, &id).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// An empty upload as a new version of a document that has content.
+#[tokio::test]
+async fn empty_file_as_new_version() {
+    let server = spawn_server().await;
+    let ann = server.user("Ann").await;
+    let home = server.home_of(&ann).await;
+    let doc = upload_whole(&server, &ann, home, "Notes.txt", b"some words").await;
+    let (_, base) = download(&server, &ann, doc).await;
+    let response = start_version(&server, &ann, doc, Some(&base), b"").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = response.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = finish(&server, &ann, &id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    let revision = body["revision"].as_str().unwrap().to_owned();
+    assert_ne!(revision, base);
+    assert_eq!(download(&server, &ann, doc).await, (Vec::new(), revision));
+}
+
+/// After an empty version, a 5-byte version made from it is saved.
+#[tokio::test]
+async fn empty_then_non_empty_version() {
+    let server = spawn_server().await;
+    let ann = server.user("Ann").await;
+    let home = server.home_of(&ann).await;
+    let doc = upload_whole(&server, &ann, home, "Notes.txt", b"some words").await;
+    let (_, base) = download(&server, &ann, doc).await;
+    let response = start_version(&server, &ann, doc, Some(&base), b"").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = response.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = finish(&server, &ann, &id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let empty_revision = response.json::<Value>().await.unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let response = start_version(&server, &ann, doc, Some(&empty_revision), b"hello").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = response.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    put_all(&server, &ann, &id, b"hello", 0, 5).await;
+    let response = finish(&server, &ann, &id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let revision = response.json::<Value>().await.unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        download(&server, &ann, doc).await,
+        (b"hello".to_vec(), revision)
+    );
+}
+
+/// An empty upload that claims the checksum of other bytes is refused at the finish.
+#[tokio::test]
+async fn empty_upload_with_wrong_sha_refused() {
+    let server = spawn_server().await;
+    let ann = server.user("Ann").await;
+    let home = server.home_of(&ann).await;
+    let response = start_raw(
+        &server,
+        &ann,
+        json!({
+            "parent": home.0.to_string(),
+            "name": "Empty.txt",
+            "size": 0,
+            "sha256": sha_hex(b"x"),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = response.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = finish(&server, &ann, &id).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        "checksum_mismatch"
+    );
+    assert_eq!(items_in(&server, home).await, 0);
+}
+
+/// A size-0 session takes no chunk: every range is refused.
+#[tokio::test]
+async fn chunk_to_empty_session_refused() {
+    let server = spawn_server().await;
+    let ann = server.user("Ann").await;
+    let home = server.home_of(&ann).await;
+    let id = start_file(&server, &ann, home, "Empty.txt", b"").await;
+    for range in ["bytes 0-0/0", "bytes 0-4/0", "bytes */0"] {
+        let response = server
+            .http(Some(&ann))
+            .put(server.url(&format!("/api/uploads/{id}")))
+            .header(CONTENT_RANGE, range)
+            .body(vec![1u8; 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{range}");
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"],
+            "invalid_range"
+        );
+    }
+    assert_eq!(received(&server, &ann, &id).await, 0);
+}

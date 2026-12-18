@@ -1128,3 +1128,47 @@ async fn a_failed_bucket_lookup_opens_no_session_and_commits_nothing_to_git() {
         .expect("staged once the lookup works");
     assert!(staged.base_tag.is_some());
 }
+
+/// An empty file started as an upload session and finished at once is written to the bucket as
+/// one plain `PUT` of 0 bytes, never a multipart upload.
+#[tokio::test]
+async fn empty_file_to_s3() {
+    let env = Env::new().await;
+    let library = env.library("Empty", "read_write").await;
+    let (status, started) = env
+        .call(
+            &env.owner,
+            Method::POST,
+            "/api/uploads",
+            Some(json!({
+                "parent": library.0.to_string(),
+                "name": "empty.txt",
+                "size": 0,
+                "sha256": sha_hex(b""),
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["id"].as_str().unwrap().to_owned();
+    let (status, done) = env
+        .call(
+            &env.owner,
+            Method::POST,
+            &format!("/api/uploads/{id}/finish"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{done}");
+    let node = id_of(&done);
+
+    assert_eq!(env.write(OffsetDateTime::now_utc()).await, 1);
+    let stored = env.object("empty.txt").expect("written");
+    assert!(stored.bytes.is_empty());
+    assert_eq!(
+        env.writes_of("empty.txt"),
+        [("PUT".into(), "absent".into())]
+    );
+    let (status, bytes) = env.download(node).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.is_empty());
+}

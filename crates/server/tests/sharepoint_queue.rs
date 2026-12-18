@@ -895,3 +895,37 @@ fn a_taken_name_is_adopted_only_when_it_is_ours() {
         Adopt::No
     );
 }
+
+/// An empty file uploaded as a session and finished at once is created in SharePoint with 0
+/// bytes.
+#[tokio::test]
+async fn empty_file_to_sharepoint() {
+    let env = Env::new().await;
+    env.sync().await;
+    let (status, started) = call(
+        &env.server,
+        &env.admin,
+        Method::POST,
+        "/api/uploads",
+        Some(json!({
+            "parent": env.library.0.to_string(),
+            "name": "empty.docx",
+            "size": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["id"].as_str().unwrap().to_owned();
+    let (status, done) = call(
+        &env.server,
+        &env.admin,
+        Method::POST,
+        &format!("/api/uploads/{id}/finish"),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status} {done}");
+    assert_eq!(send_due(&env.state, OffsetDateTime::now_utc()).await, 1);
+    assert_eq!(env.content("empty.docx"), Some(Vec::new()));
+}
