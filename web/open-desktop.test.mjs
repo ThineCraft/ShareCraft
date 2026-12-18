@@ -1,6 +1,6 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import { desktopLink, shouldOfferInstall } from './open-desktop.js';
+import { canOpenInDesktop, desktopAvailable, desktopLink, forgetDesktopAnswer, openFromClick, openInDesktop, setNotifier, shouldOfferInstall } from './open-desktop.js';
 
 const ids = { origin: 'https://share.example.org', library: 'lib_1-A', item: '0a1b2c3d-0000-4000-8000-000000000001' };
 
@@ -46,4 +46,52 @@ test('offer_only_without_blur', () => {
   assert.equal(shouldOfferInstall({ blurred: true, hidden: false }), false);
   assert.equal(shouldOfferInstall({ blurred: false, hidden: true }), false);
   assert.equal(shouldOfferInstall({ blurred: true, hidden: true }), false);
+});
+
+test('link_replaces_lone_surrogates', () => {
+  const link = desktopLink({ ...ids, name: 'a\uD800b\uDC00c.txt' });
+  assert.doesNotThrow(() => decodeURIComponent(link));
+  assert.equal(new URLSearchParams(link.slice('drivecraft:open?'.length)).get('name'), 'a\uFFFDb\uFFFDc.txt');
+});
+
+test('can_open_checks_both_ids', () => {
+  assert.equal(canOpenInDesktop('lib_1', ids.item), true);
+  assert.equal(canOpenInDesktop('lib!', ids.item), false);
+  assert.equal(canOpenInDesktop('lib', 'it!em'), false);
+  assert.equal(canOpenInDesktop('', ids.item), false);
+  assert.equal(canOpenInDesktop(undefined, ids.item), false);
+});
+
+test('availability_keeps_only_a_real_answer', async () => {
+  forgetDesktopAnswer();
+  const answers = [() => { throw new TypeError('down'); }, () => ({ ok: true, status: 200, json: async () => ({ enabled: true, installer_url: 'https://x.example' }) })];
+  let calls = 0;
+  globalThis.fetch = async () => answers[Math.min(calls++, 1)]();
+  assert.equal(await desktopAvailable(), false); // failed: counts as unavailable
+  assert.equal(await desktopAvailable(), true);  // asked again, answered
+  assert.equal(await desktopAvailable(), true);  // kept
+  assert.equal(calls >= 2, true);
+  const after = calls;
+  await desktopAvailable();
+  assert.equal(calls, after);
+  forgetDesktopAnswer();
+  delete globalThis.fetch;
+});
+
+test('second_open_while_busy_does_nothing', async () => {
+  const sets = [];
+  setNotifier(() => {});
+  globalThis.location = { origin: 'https://share.example.org', set href(v) { sets.push(v); } };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.document = { hidden: true, addEventListener() {}, removeEventListener() {} };
+  const target = { library: 'lib', item: 'doc1', name: 'f.txt', live: false };
+  const first = openInDesktop(target, { wait: 30 });
+  await openInDesktop(target, { wait: 30 });
+  assert.equal(sets.length, 1);
+  await first;
+  await openInDesktop(target, { wait: 1 }); // free again
+  assert.equal(sets.length, 2);
+  await openFromClick({ ...target, item: 'bad!' }); // refused, no throw
+  assert.equal(sets.length, 2);
+  delete globalThis.location; delete globalThis.window; delete globalThis.document;
 });
