@@ -805,6 +805,75 @@ async fn using_a_key_is_written_once_a_minute() {
     );
 }
 
+/// Every kind of call a computer makes moves its "Last used" on. The server has no clock to
+/// move, so the last use is put back five minutes before each call, and the Computers list
+/// (`GET /api/me/devices`, as the person) must show the call's time to the minute, and must not
+/// be cached by the browser.
+#[tokio::test]
+async fn last_used_moves_on_for_every_kind_of_call() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, id) = key_for(&server, &ann, "Ann's laptop").await;
+    let pool = server.records_db().test_pool().clone();
+    let zero = "00000000-0000-0000-0000-000000000001";
+    let calls = [
+        (Method::GET, "/api/sync/v1/me".to_owned(), None),
+        (Method::GET, "/api/sync/v1/libraries".to_owned(), None),
+        (
+            Method::GET,
+            format!("/api/sync/v1/libraries/{zero}/changes"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/sync/v1/libraries/{zero}/items/{zero}/content"),
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/uploads".to_owned(),
+            Some(json!({ "parent": zero, "name": "x.txt", "size": 1, "sha256": "0".repeat(64) })),
+        ),
+    ];
+    for (method, path, body) in calls {
+        sqlx::query(
+            "update device_keys set last_used_at = now() - interval '5 minutes' where id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = OffsetDateTime::now_utc();
+        let (status, answer) = sync(&server, method.clone(), &path, Some(&key), body).await;
+        assert_ne!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path}: {answer}"
+        );
+
+        let response = server
+            .http(Some(&ann))
+            .get(server.url("/api/me/devices"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["cache-control"],
+            "no-store",
+            "{method} {path}"
+        );
+        let listed: Value = response.json().await.unwrap();
+        let shown = listed[0]["last_used_at"].as_str().unwrap();
+        let shown =
+            OffsetDateTime::parse(shown, &time::format_description::well_known::Rfc3339).unwrap();
+        assert!(
+            shown >= before - Duration::seconds(1) && shown <= OffsetDateTime::now_utc(),
+            "{method} {path}: last used {shown}, call at {before}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn me_names_the_person_and_their_groups() {
     let server = spawn_server().await;
