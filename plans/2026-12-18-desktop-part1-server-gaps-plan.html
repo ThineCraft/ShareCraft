@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open in desktop, part 1: ShareCraft server gaps — plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+</style>
+</head>
+<body>
+<main>
+<h1>Open in desktop, part 1: ShareCraft server gaps &mdash; plan</h1>
+<p class="sub">Plan, 18 December 2026. ShareCraft branch <code>open-in-desktop</code>, worktree <code>H:\Source\repos\ThineCraft\ShareCraft-desktop</code>.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry this plan out task by task. Steps use checkbox (<code>- [ ]</code>) syntax for tracking.</p>
+</div>
+
+<p><b>Goal:</b> close the three server gaps that DriveCraft found and that the later parts need: empty files can be uploaded, a computer can remove its own key, and the Computers page&rsquo;s &ldquo;Last used&rdquo; is right.</p>
+<p><b>Architecture:</b> small changes in the existing upload session code (<code>crates/server/src/api/uploads.rs</code>), one new route in the sync interface (<code>crates/server/src/api/sync.rs</code>), and a found-then-fixed defect behind &ldquo;Last used&rdquo;.</p>
+<p><b>Tech stack:</b> Rust (axum, sqlx, PostgreSQL), plain JS pages in <code>web/</code> tested with <code>node --test</code>.</p>
+<p><b>Spec:</b> <code>plans/2026-12-18-open-in-desktop-design.html</code>, section 8 and D430.</p>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Never use the Bash tool or Monitor; PowerShell only. Helpers are told the same.</li>
+<li>Builds and logs go on J: (<code>$env:CARGO_TARGET_DIR='J:\cargo-target\sharecraft-desktop'</code>). If J: is missing, stop and say so; never fall back to C:.</li>
+<li>Locally run only targeted tests: <code>cargo test -p server --test &lt;file&gt; -- --test-threads=3</code>; the full run is GitHub&rsquo;s <code>check.yml</code>.</li>
+<li>Never print <code>.env</code>, database URLs or passwords.</li>
+<li>Commit on <code>open-in-desktop</code> with the footer <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. No push, merge or deploy without the owner&rsquo;s yes.</li>
+<li>Documents are HTML with banded rows. Interface changes are recorded in <code>docs/sync-api.html</code> in the same commit.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ol class="band">
+<li>An empty file into every library kind (native, file share, S3, GitHub, SharePoint): it is created, reads back as 0 bytes, and a later non-empty version works. S3 multipart cannot take an empty part. Pinned by Task 1&rsquo;s per-kind tests.</li>
+<li>An empty upload that claims a wrong SHA-256 is refused, like any other checksum mismatch. Task 1.</li>
+<li>A key that removed itself is refused on its very next call, including <code>/api/uploads</code> (the separate <code>UploadCaller</code> path). Task 2.</li>
+<li>Removing one&rsquo;s own key does not touch the person&rsquo;s other computers. Task 2.</li>
+<li>&ldquo;Last used&rdquo; moves on for a computer that only uploads or only downloads, not just one that lists changes. Task 3.</li>
+</ol>
+
+<h2>Task 1: empty files can be uploaded</h2>
+<p><b>Files:</b> modify <code>crates/server/src/api/uploads.rs</code> (<code>start_session</code> :416-419, <code>chunk_range</code> :785, <code>finish_session</code> :1052-1103), the storage writers that a 0-byte file reaches (find them from <code>save_upload</code> :1292 and the <code>Place::External</code> path :1308-1317); tests in <code>crates/server/tests/uploads.rs</code> and <code>crates/server/tests/s3_uploads.rs</code>; <code>docs/sync-api.html</code> (uploads section).</p>
+<p><b>Interfaces:</b> produces no new names. Behaviour: <code>POST /api/uploads</code> with <code>size: 0</code> and <code>sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"</code> starts a session; <code>finish</code> may be called at once with no chunks.</p>
+<ul>
+<li>- [ ] <b>Step 1: write the failing tests</b> in <code>tests/uploads.rs</code>, using the existing helpers <code>start_raw</code>, <code>start_file</code>, <code>finish</code>:
+<pre>empty_file_upload_creates_document      // start(size 0, sha of empty) -> 201; finish -> document of size 0; GET content -> 0 bytes
+empty_file_as_new_version               // existing doc with content; upload size 0 with base = current revision -> new revision, content 0 bytes
+empty_then_non_empty_version            // after an empty version, a 5-byte version with the right base succeeds
+empty_upload_with_wrong_sha_refused     // size 0, sha256 of "x" -> finish answers the existing checksum_mismatch error
+chunk_to_empty_session_refused          // PUT /api/uploads/{id} with any Content-Range on a size-0 session -> the existing range error</pre>
+and one per external kind, beside the existing tests for that kind (<code>tests/s3_uploads.rs</code> for S3; the file-share, GitHub and SharePoint upload test files the writers&rsquo; existing tests use): <code>empty_file_to_&lt;kind&gt;</code> &mdash; the object/file exists at the source with 0 bytes.</li>
+<li>- [ ] <b>Step 2: run them and see them fail</b>: <code>cargo test -p server --test uploads -- --test-threads=3</code>. Expected: the start is refused with <code>invalid_request</code> (422).</li>
+<li>- [ ] <b>Step 3: allow size 0</b>. Remove the refusal at :417-419. A size-0 session is complete as soon as it starts (<code>received == size == 0</code>), so <code>finish_session</code>&rsquo;s <code>received &lt; size</code> check already passes; the SHA-256 of the empty input is compared as for any file. Leave <code>chunk_range</code> refusing every range on a size-0 session. In each external writer, write an empty object with a single plain write, never a multipart upload with zero parts.</li>
+<li>- [ ] <b>Step 4: run the tests</b> (all files above). Expected: PASS, and the earlier tests in those files still pass.</li>
+<li>- [ ] <b>Step 5: record it</b> in <code>docs/sync-api.html</code>: &ldquo;size may be 0; finish at once with no chunks&rdquo;.</li>
+<li>- [ ] <b>Step 6: commit</b> &ldquo;Uploads: empty files can be uploaded to every library kind&rdquo;.</li>
+</ul>
+
+<h2>Task 2: a computer can remove its own key</h2>
+<p><b>Files:</b> modify <code>crates/server/src/api/sync.rs</code> (router :38-58, add a handler beside <code>remove_my_device</code> :428), <code>crates/records/src/sync.rs</code> if a remove-by-key-id query does not already exist (reuse the one <code>DELETE /api/me/devices/{id}</code> uses); tests <code>crates/server/tests/sync_keys.rs</code>; <code>docs/sync-api.html</code>.</p>
+<p><b>Interfaces:</b> produces <code>DELETE /api/sync/v1/keys/current</code>, authenticated by the device key itself (<code>SyncCaller</code>), answering <code>204</code>. Handler <code>pub(crate) async fn remove_this_key(caller: SyncCaller, State(state): State&lt;AppState&gt;) -&gt; Result&lt;StatusCode, ApiError&gt;</code>. DriveCraft&rsquo;s logout (part 2, Task 6) calls it.</p>
+<ul>
+<li>- [ ] <b>Step 1: write the failing tests</b> in <code>tests/sync_keys.rs</code>:
+<pre>device_removes_its_own_key          // DELETE /api/sync/v1/keys/current with key A -> 204; GET /api/sync/v1/me with A -> 401
+own_removal_leaves_other_computers  // keys A and B for one person; A removes itself; B still answers 200 on /me; /api/me/devices lists only B
+removed_key_refused_for_uploads     // after A removes itself, POST /api/uploads with A -> 401
+removing_own_key_twice              // second DELETE with A -> 401 (the key no longer exists)
+own_removal_is_logged               // the activity log has the same entry as removal from the Computers page</pre></li>
+<li>- [ ] <b>Step 2: update the guard</b> <code>no_sync_route_accepts_the_session_cookie</code> (:331): the <code>.route(</code> count goes from 12 to 13 and the new route is added to its list, with a check that a session cookie alone gets 401 there. <code>tests/source_readonly.rs</code> needs no change (sync routes are mounted as one <code>nest</code>); run it to confirm.</li>
+<li>- [ ] <b>Step 3: run and see them fail</b>: <code>cargo test -p server --test sync_keys -- --test-threads=3</code>. Expected: 404/405 on the new route, count 12 != 13.</li>
+<li>- [ ] <b>Step 4: implement</b> <code>remove_this_key</code>: mark <code>caller.key</code> removed with the same query and activity entry as <code>remove_my_device</code>, so both ways of removing behave alike.</li>
+<li>- [ ] <b>Step 5: run</b> <code>sync_keys</code> and <code>source_readonly</code>. Expected: PASS.</li>
+<li>- [ ] <b>Step 6: record it</b> in <code>docs/sync-api.html</code> next to the key routes: &ldquo;a computer signing out removes its own key; afterwards every call with it is 401&rdquo;.</li>
+<li>- [ ] <b>Step 7: commit</b> &ldquo;Sync interface: a computer can remove its own key&rdquo;.</li>
+</ul>
+
+<h2>Task 3: &ldquo;Last used&rdquo; on the Computers page</h2>
+<p><b>What is known:</b> in the 17 December trial, after many syncs over more than an hour, the Computers page showed &ldquo;Last used&rdquo; equal to &ldquo;Added&rdquo;. Yet <code>Db::device_key</code> (<code>crates/records/src/sync.rs:671-696</code>) writes <code>last_used_at</code> at most once a minute, the test <code>using_a_key_is_written_once_a_minute</code> (<code>tests/sync_keys.rs:685</code>) passes, and <code>web/computers-table.js:51</code> shows <code>last_used_at</code> with minutes. So the cause is elsewhere and must be found before anything changes (superpowers:systematic-debugging).</p>
+<p><b>Files:</b> to be found. Likely candidates, in order: (a) a call path that authenticates a device key without <code>Db::device_key</code> &mdash; <code>UploadCaller</code> (<code>api/mod.rs:545</code>, <code>is_device_key_upload</code> :565) or downloads; (b) <code>GET /api/me/devices</code> being cached by the browser or the server (look at its response headers); (c) the trial&rsquo;s runs all landing inside one minute of a write that was then never repeated because the value compared is not the one written.</p>
+<ul>
+<li>- [ ] <b>Step 1: reproduce in a test</b> in <code>tests/sync_keys.rs</code>: <code>last_used_moves_on_for_every_kind_of_call</code> &mdash; with the server&rsquo;s clock moved forward between calls (use the clock the existing once-a-minute test uses), call each of <code>/api/sync/v1/me</code>, a change list, an item download and <code>POST /api/uploads</code> with the key, then read <code>GET /api/me/devices</code> as the person: <code>last_used_at</code> equals the time of the latest call, to the minute.</li>
+<li>- [ ] <b>Step 2: run it.</b> If it fails, the failing call kind is the cause: make that path go through <code>Db::device_key</code> (or the same update). If it passes, check (b): <code>GET /api/me/devices</code> must answer <code>Cache-Control: no-store</code>; add the assertion to the same test and fix the header if missing. If both pass, reproduce by hand on the demo server (launch entry <code>sharecraft-drivecraft</code>, port 8800) with the DriveCraft CLI from <code>J:\cargo-target\drivecraft\debug\drivecraft.exe</code> and record what was found in the commit message.</li>
+<li>- [ ] <b>Step 3: commit</b> &ldquo;Computers: Last used moves on for every call a computer makes&rdquo; (or, if nothing was wrong on the server, &ldquo;Computers: pin Last used for every call kind&rdquo; with the finding).</li>
+</ul>
+
+<h2>Finish</h2>
+<ul class="band">
+<li>Run the touched test files once more together; push only with the owner&rsquo;s yes, then let <code>check.yml</code> run the full suite.</li>
+</ul>
+</main>
+</body>
+</html>
