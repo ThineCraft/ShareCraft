@@ -42,6 +42,7 @@ import {
 } from './common.js';
 import { forgetOpened, rememberOpened } from './start.js';
 import { sharePointFileNote } from './sharepoint.js';
+import { desktopAvailable, openInDesktop } from './open-desktop.js';
 import { fileWaitingText as queuedWaitingText, queueTexts } from './write-queue.js';
 import { activityPanel } from './activity.js';
 import { historyPanel, historyRows, restoresHere, restoreVersion, versionBar, versionId } from './history.js';
@@ -81,6 +82,7 @@ const statusPill = frameBox.querySelector('.status');
 const statusText = $('status');
 const saveButton = $('save');
 const downloadLink = $('download');
+const desktopButton = $('open-desktop');
 const downloadNoteLine = $('download-note');
 const accessLink = $('access-link');
 const banner = $('banner');
@@ -854,9 +856,19 @@ function showSharePointNote() {
   box.hidden = parts.length === 0;
 }
 
+// Open in desktop: DriveCraft opens the file. "Live" is the room's own state: other people are editing it here.
+desktopButton.addEventListener('click', () => {
+  const library = writeLibrary();
+  if (!library || !docId) return;
+  openInDesktop({ library, item: docId, name: doc.name, live: liveMode && !onlyEditor(livePeople, true) });
+});
+
 // The bar's Download link fetches the revision this page knows; there is none before a save.
 function showDownload() {
   downloadLink.hidden = removed || !knownRevision;
+  // Open in desktop needs a stored file and a wide window; the server may have it off.
+  desktopButton.hidden = true;
+  if (!downloadLink.hidden) desktopAvailable().then((ok) => { desktopButton.hidden = !ok || downloadLink.hidden; });
   if (knownRevision && !removed) downloadLink.href = contentUrl(knownRevision);
   else downloadLink.removeAttribute('href');
   // A live document's stored file can be behind what everyone sees (G5 Task 5's mark).
