@@ -95,7 +95,8 @@ const clientId = crypto.randomUUID(); // this page load's connection
 let me = null;
 let docId = '';
 let doc = null;             // { id, name, editor, access, revision } from the server
-let path = [];              // the breadcrumb path as it was when the page loaded
+let libraryKindAsk = null;  // the one ask for the library's kind (see libraryKind)
+let path = [];               // the breadcrumb path as it was when the page loaded
 let folder = null;          // the step above the file in its breadcrumb, where closing goes
 let socket = null;
 let inSession = false;      // this page opened the file's session (its room)
@@ -341,7 +342,6 @@ function writeLibrary() {
 }
 
 // The kind of the library this file is in, asked once ('document' when it cannot be told).
-let libraryKindAsk = null;
 function libraryKind() {
   const id = writeLibrary();
   if (!id) return Promise.resolve(undefined);
