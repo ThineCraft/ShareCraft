@@ -190,7 +190,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <ul class="band">
 <li>The sync interface already has what DriveCraft needs: item by id, download, upload with <code>base</code>, library and folder listings, and the person&rsquo;s rights. No new server interface is expected (<b>D429</b>, Claude&rsquo;s call); if the plan finds a gap, it is added to <code>docs/sync-api.html</code> in the same change.</li>
 <li>New in the web pages: the Open in desktop action, the install offer, and the installer address setting (D414) in the Admin centre beside <code>desktop_sync</code>.</li>
-<li>The three server gaps the DriveCraft work found are needed here and come first (<b>D430</b>, Claude&rsquo;s call): empty files cannot be uploaded (<code>uploads.rs</code>, a new empty document saved from an app would fail), a computer cannot remove its own key, and the Computers page never updates &ldquo;Last used&rdquo;.</li>
+<li>The three server gaps the DriveCraft work found are needed here and come first (<b>D430</b>, Claude&rsquo;s call): empty files cannot be uploaded (<code>uploads.rs</code>, a new empty document saved from an app would fail), a computer cannot remove its own key, and the Computers page never updates &ldquo;Last used&rdquo;. Found 18 Dec: no server fault; the 17 Dec trial&rsquo;s key was used only in its first minute, so Added and Last used read the same. Part 2&rsquo;s hands-on check runs longer than a minute and checks the page.</li>
 </ul>
 
 <h2>9. Room left for co-authoring (step 4)</h2>
