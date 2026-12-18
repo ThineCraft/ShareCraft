@@ -1203,7 +1203,7 @@ async fn sharing_settings() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         settings,
-        json!({ "anyone_links": false, "anyone_link_max_days": 30, "desktop_sync": true })
+        json!({ "anyone_links": false, "anyone_link_max_days": 30, "desktop_sync": true, "desktop_installer_url": "" })
     );
     let (status, _) = get(&server, Some(&nobody), "/api/settings/sharing").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -1236,7 +1236,7 @@ async fn sharing_settings() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         settings,
-        json!({ "anyone_links": true, "anyone_link_max_days": 7, "desktop_sync": true })
+        json!({ "anyone_links": true, "anyone_link_max_days": 7, "desktop_sync": true, "desktop_installer_url": "" })
     );
     for bad in [
         json!({}),
@@ -1255,7 +1255,7 @@ async fn sharing_settings() {
     let (_, settings) = get(&server, Some(&admin), "/api/settings/sharing").await;
     assert_eq!(
         settings,
-        json!({ "anyone_links": true, "anyone_link_max_days": 7, "desktop_sync": true })
+        json!({ "anyone_links": true, "anyone_link_max_days": 7, "desktop_sync": true, "desktop_installer_url": "" })
     );
     // The new maximum applies to new links.
     let place = home(&server, &ann).await;

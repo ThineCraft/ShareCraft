@@ -38,6 +38,11 @@
   </div>
   <label class="check"><input type="checkbox" id="desktop-sync" aria-describedby="desktop-sync-note"> Desktop sync (DriveCraft)</label>
   <p id="desktop-sync-note" class="note">Lets people sync libraries to their computers with DriveCraft. Turning it off stops every computer at once; it signs none out.</p>
+  <div class="field">
+   <label for="desktop-installer-url">Desktop apps installer address</label>
+   <input type="url" id="desktop-installer-url" autocomplete="off" maxlength="500" size="50" placeholder="https://github.com/ThineCraft/DriveCraft/releases/latest" aria-describedby="desktop-installer-url-note">
+   <small id="desktop-installer-url-note" class="meta">Where &ldquo;Install DriveCraft&rdquo; sends people. It must start with https://. Leave it blank to use the ThineCraft release on GitHub.</small>
+  </div>
   <div><button type="submit">Save</button></div>
  </form>
  <section id="regional" aria-labelledby="regional-heading" hidden>

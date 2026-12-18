@@ -293,6 +293,7 @@ function show(settings) {
   $('anyone-links').checked = settings.anyone_links;
   $('max-days').value = String(settings.anyone_link_max_days);
   $('desktop-sync').checked = settings.desktop_sync !== false;
+  $('desktop-installer-url').value = settings.desktop_installer_url || '';
 }
 
 function note(text, isError) {
@@ -311,10 +312,15 @@ $('settings').addEventListener('submit', async (event) => {
   const typed = $('max-days').value.trim();
   const days = /^[0-9]{1,3}$/.test(typed) ? Number(typed) : 0;
   if (days < 1 || days > 365) return note('Enter a whole number of days from 1 to 365.', true);
+  const installer = $('desktop-installer-url').value.trim();
+  if (installer && (!installer.startsWith('https://') || installer.length > 500)) {
+    return note('The installer address must start with https:// and be at most 500 characters, or be left blank.', true);
+  }
   const result = await api('PUT', '/settings/sharing', {
     anyone_links: $('anyone-links').checked,
     anyone_link_max_days: days,
     desktop_sync: $('desktop-sync').checked,
+    desktop_installer_url: installer,
   });
   if (result.ok) show(result.data);
   note(result.ok ? 'Saved.' : messageFor(result.error), !result.ok);

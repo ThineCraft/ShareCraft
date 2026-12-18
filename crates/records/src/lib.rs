@@ -128,7 +128,10 @@ pub use scans::{
     ScannerUrl, clean_detail, retry_after, valid_scanner_setting,
 };
 pub use scopes::{ChildSort, Crumb, Cursor, Listed, NodeAccess, SortBy};
-pub use settings::{ANYONE_LINK_MAX_DAYS, ANYONE_LINKS, DESKTOP_SYNC, SharingSettings};
+pub use settings::{
+    ANYONE_LINK_MAX_DAYS, ANYONE_LINKS, DESKTOP_INSTALLER_URL, DESKTOP_SYNC,
+    INSTALLER_URL_MAX_CHARS, SharingSettings,
+};
 pub use share_paths::{
     PathRefusal, SHARE_CACHE_MAX_BYTES, SHARE_LIST_SECONDS, SHARE_ROOTS, ShareLogin, SharePath,
     ShareSettings, approved_root, hidden_by_default, reserved_name, usable_here, usable_on,

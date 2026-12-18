@@ -11,7 +11,8 @@ use axum::response::{IntoResponse, Response};
 use collab_core::ids::{NodeId, UserId};
 use records::{
     ANYONE_LINK_MAX_DAYS, ANYONE_LINKS, AccessError, DEFAULT_LANGUAGE, DEFAULT_TIME_ZONE,
-    DESKTOP_SYNC, EndpointRefusal, GraphLibrary, GraphTenant, IpRange, NewEvent, NewGraphLibrary,
+    DESKTOP_INSTALLER_URL, DESKTOP_SYNC, EndpointRefusal, GraphLibrary, GraphTenant,
+    INSTALLER_URL_MAX_CHARS, IpRange, NewEvent, NewGraphLibrary,
     NewGraphTenant, PathRefusal, RegionalDefaults, S3_BYTES_DOWN, S3_ENDPOINTS, S3_LIST_REQUESTS,
     S3_READ_REQUESTS, S3Endpoint, SCANNER_MAX_BYTES, SCANNER_TIMEOUT_SECONDS, SCANNER_TOO_LARGE,
     SCANNER_UNAVAILABLE, SCANNER_URL, SHARE_CACHE_MAX_BYTES, SHARE_LIST_SECONDS, SHARE_ROOTS,
@@ -851,16 +852,88 @@ pub(crate) struct SharingOut {
     anyone_link_max_days: i64,
     /// Whether DriveCraft may sync libraries to computers; on until switched off.
     desktop_sync: bool,
+    /// Where the DriveCraft installer is downloaded from; `""` for the default.
+    desktop_installer_url: String,
 }
 
 impl SharingOut {
-    fn new(settings: SharingSettings, desktop_sync: bool) -> Self {
+    fn new(settings: SharingSettings, desktop_sync: bool, desktop_installer_url: String) -> Self {
         SharingOut {
             anyone_links: settings.anyone_links,
             anyone_link_max_days: settings.anyone_link_max_days,
             desktop_sync,
+            desktop_installer_url,
         }
     }
+}
+
+/// Where "Install DriveCraft" points when the administrator has not said otherwise.
+const DEFAULT_INSTALLER_URL: &str = "https://github.com/ThineCraft/DriveCraft/releases/latest";
+
+/// The stored installer address; `""` when none is set.
+async fn stored_installer_url(state: &AppState) -> Result<String, ApiError> {
+    let value = state
+        .db()
+        .setting(DESKTOP_INSTALLER_URL)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    Ok(value
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default())
+}
+
+/// Whether `text` may be stored as the installer address: empty (the default), or an `https://`
+/// address of at most 500 characters that a URL parser reads as one with a host and no user
+/// name or password. It is later put into a link by page script, so besides the parse it allows
+/// printable ASCII only, without the characters that end an attribute or a tag.
+fn valid_installer_url(text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    if text.chars().count() > INSTALLER_URL_MAX_CHARS || !text.starts_with("https://") {
+        return false;
+    }
+    let plain = |c: char| {
+        c.is_ascii_graphic()
+            && !matches!(
+                c,
+                '"' | '\'' | '<' | '>' | '\\' | '`' | '^' | '{' | '}' | '|'
+            )
+    };
+    if !text.chars().all(plain) {
+        return false;
+    }
+    reqwest::Url::parse(text).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str().is_some_and(|host| !host.is_empty())
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+/// `GET /api/desktop`.
+#[derive(Serialize)]
+pub(crate) struct DesktopOut {
+    enabled: bool,
+    installer_url: String,
+}
+
+/// `GET /api/desktop`: whether pages offer "Open in desktop" (desktop sync is on) and where
+/// "Install DriveCraft" points (the administrator's address, else the ThineCraft release); for
+/// anyone signed in.
+pub(crate) async fn desktop(
+    State(state): State<AppState>,
+    _signed: Signed,
+) -> Result<Json<DesktopOut>, ApiError> {
+    let enabled = crate::sync::sync_enabled(state.db()).await?;
+    let mut installer_url = stored_installer_url(&state).await?;
+    if installer_url.is_empty() {
+        DEFAULT_INSTALLER_URL.clone_into(&mut installer_url);
+    }
+    Ok(Json(DesktopOut {
+        enabled,
+        installer_url,
+    }))
 }
 
 /// `GET /api/settings/sharing`: the sharing settings, for anyone who manages access somewhere
@@ -889,7 +962,8 @@ async fn sharing_out(state: &AppState) -> Result<SharingOut, ApiError> {
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
     let desktop_sync = crate::sync::sync_enabled(state.db()).await?;
-    Ok(SharingOut::new(settings, desktop_sync))
+    let installer_url = stored_installer_url(state).await?;
+    Ok(SharingOut::new(settings, desktop_sync, installer_url))
 }
 
 /// The body of `PUT /api/settings/sharing`: the settings to change, at least one.
@@ -901,9 +975,12 @@ pub(crate) struct SharingChange {
     anyone_link_max_days: Option<Value>,
     /// A boolean: whether DriveCraft may sync libraries to computers.
     desktop_sync: Option<Value>,
+    /// A string: an `https://` address, or `""` for the default.
+    desktop_installer_url: Option<Value>,
 }
 
-/// `PUT /api/settings/sharing {anyone_links?, anyone_link_max_days?, desktop_sync?}`: changes
+/// `PUT /api/settings/sharing {anyone_links?, anyone_link_max_days?, desktop_sync?,
+/// desktop_installer_url?}` (an `https://` address or `""`): changes
 /// the settings given, for administrators (`403` otherwise); `422 invalid_request` for a value
 /// of the wrong type or out of range (`desktop_sync` only as a JSON boolean), or none given.
 /// Answers the settings as they then are. Switching anyone links off stops every anyone link at
@@ -921,6 +998,7 @@ pub(crate) async fn change(
         (ANYONE_LINKS, change.anyone_links),
         (ANYONE_LINK_MAX_DAYS, change.anyone_link_max_days),
         (DESKTOP_SYNC, change.desktop_sync),
+        (DESKTOP_INSTALLER_URL, change.desktop_installer_url),
     ]
     .into_iter()
     .filter_map(|(key, value)| value.map(|value| (key, value)))
@@ -929,6 +1007,7 @@ pub(crate) async fn change(
     // the first one changed.
     let acceptable = |key: &str, value: &Value| match key {
         ANYONE_LINKS | DESKTOP_SYNC => value.is_boolean(),
+        DESKTOP_INSTALLER_URL => value.as_str().is_some_and(valid_installer_url),
         _ => value
             .as_i64()
             .is_some_and(|days| (1..=MAX_DAYS_LIMIT).contains(&days)),
