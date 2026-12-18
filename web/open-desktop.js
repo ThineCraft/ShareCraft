@@ -14,6 +14,15 @@ export function canOpenInDesktop(library, item) {
   return ID.test(String(library ?? '')) && ID.test(String(item ?? ''));
 }
 
+/**
+ * Whether a file is offered Open in desktop: its library is a document library (a missing
+ * kind counts as one) and both ids are ones DriveCraft accepts. Images, templates and assets
+ * are not opened on the desktop.
+ */
+export function offerFor({ kind, library, item }) {
+  return (kind ?? 'document') === 'document' && canOpenInDesktop(library, item);
+}
+
 /** The link DriveCraft's parser accepts. The name is shortened (never the ids) to fit LINK_LIMIT. */
 export function desktopLink({ origin, library, item, name }) {
   if (!canOpenInDesktop(library, item)) throw new Error('not a library or item id');
@@ -60,15 +69,22 @@ function desktopInfo() {
   if (answer) return Promise.resolve(answer);
   if (pending) return pending;
   if (now() - failedAt < RETRY_AFTER) return Promise.resolve(null);
-  pending = api('GET', '/desktop').then((got) => {
-    pending = null;
-    if (!got.ok || typeof got.data?.enabled !== 'boolean') {
-      failedAt = now(); // not kept as an answer
+  pending = api('GET', '/desktop')
+    .then((got) => {
+      pending = null;
+      if (!got.ok || typeof got.data?.enabled !== 'boolean') {
+        failedAt = now(); // not kept as an answer
+        return null;
+      }
+      answer = got.data;
+      return answer;
+    })
+    .catch(() => {
+      // A request that threw: not kept as an answer, and not asked again for a while.
+      pending = null;
+      failedAt = now();
       return null;
-    }
-    answer = got.data;
-    return answer;
-  });
+    });
   return pending;
 }
 /** Whether this window offers Open in desktop: a wide, fine-pointer window and the server has it on. A failed ask counts as no this time. */

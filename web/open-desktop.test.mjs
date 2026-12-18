@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canOpenInDesktop, desktopAvailable, desktopLink, forgetDesktopAnswer, openFromClick, openInDesktop, setNotifier, shouldOfferInstall } from './open-desktop.js';
+import { canOpenInDesktop, desktopAvailable, desktopLink, forgetDesktopAnswer, offerFor, openFromClick, openInDesktop, setNotifier, shouldOfferInstall } from './open-desktop.js';
 
 const ids = { origin: 'https://share.example.org', library: 'lib_1-A', item: '0a1b2c3d-0000-4000-8000-000000000001' };
 
@@ -60,6 +60,17 @@ test('can_open_checks_both_ids', () => {
   assert.equal(canOpenInDesktop('lib', 'it!em'), false);
   assert.equal(canOpenInDesktop('', ids.item), false);
   assert.equal(canOpenInDesktop(undefined, ids.item), false);
+});
+
+test('offer_only_in_document_libraries', () => {
+  assert.equal(offerFor({ kind: 'document', library: 'lib_1', item: ids.item }), true);
+  assert.equal(offerFor({ kind: undefined, library: 'lib_1', item: ids.item }), true, 'a missing kind counts as document');
+  assert.equal(offerFor({ kind: null, library: 'lib_1', item: ids.item }), true);
+  for (const kind of ['image', 'template', 'asset', 'list']) {
+    assert.equal(offerFor({ kind, library: 'lib_1', item: ids.item }), false, kind);
+  }
+  assert.equal(offerFor({ kind: 'document', library: 'lib!', item: ids.item }), false);
+  assert.equal(offerFor({ kind: 'document', library: 'lib_1', item: '' }), false);
 });
 
 test('availability_keeps_only_a_real_answer', async () => {

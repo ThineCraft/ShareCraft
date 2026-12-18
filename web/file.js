@@ -42,7 +42,7 @@ import {
 } from './common.js';
 import { forgetOpened, rememberOpened } from './start.js';
 import { sharePointFileNote } from './sharepoint.js';
-import { canOpenInDesktop, desktopAvailable, openFromClick } from './open-desktop.js';
+import { desktopAvailable, offerFor, openFromClick } from './open-desktop.js';
 import { fileWaitingText as queuedWaitingText, queueTexts } from './write-queue.js';
 import { activityPanel } from './activity.js';
 import { historyPanel, historyRows, restoresHere, restoreVersion, versionBar, versionId } from './history.js';
@@ -338,6 +338,15 @@ async function readWrites(doneText) {
 
 function writeLibrary() {
   return path.find((step) => step.kind === 'library')?.id;
+}
+
+// The kind of the library this file is in, asked once ('document' when it cannot be told).
+let libraryKindAsk = null;
+function libraryKind() {
+  const id = writeLibrary();
+  if (!id) return Promise.resolve(undefined);
+  libraryKindAsk ??= api('GET', `/libraries/${seg(id)}`).then((got) => (got.ok ? got.data?.kind : undefined), () => undefined);
+  return libraryKindAsk;
 }
 
 async function retryWrite() {
@@ -866,7 +875,11 @@ function showDownload() {
   downloadLink.hidden = removed || !knownRevision;
   // Open in desktop needs a stored file and a wide window; the server may have it off.
   if (downloadLink.hidden) desktopButton.hidden = true;
-  else desktopAvailable().then((ok) => { desktopButton.hidden = !(ok && !downloadLink.hidden && canOpenInDesktop(writeLibrary(), docId)); });
+  else {
+    Promise.all([desktopAvailable(), libraryKind()]).then(([ok, kind]) => {
+      desktopButton.hidden = !(ok && !downloadLink.hidden && offerFor({ kind, library: writeLibrary(), item: docId }));
+    });
+  }
   if (knownRevision && !removed) downloadLink.href = contentUrl(knownRevision);
   else downloadLink.removeAttribute('href');
   // A live document's stored file can be behind what everyone sees (G5 Task 5's mark).

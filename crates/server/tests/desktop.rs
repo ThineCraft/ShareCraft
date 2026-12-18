@@ -121,6 +121,27 @@ async fn desktop_state_follows_settings() {
 }
 
 #[tokio::test]
+async fn a_stored_unsafe_installer_url_is_never_handed_to_pages() {
+    let server = spawn_server().await;
+    let ann = server.user("Ann").await;
+    let admin = server.admin("Admin").await;
+    // The records layer only checks the scheme and length; this value passes it but not the
+    // server's own check, so pages get the default instead.
+    server
+        .records_db()
+        .set_setting(
+            admin.id,
+            "desktop_installer_url",
+            json!("https://example.org/\"onmouseover=\"x"),
+        )
+        .await
+        .unwrap();
+    let (status, body) = call(&server, Some(&ann), Method::GET, "/api/desktop", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "enabled": true, "installer_url": DEFAULT_URL }));
+}
+
+#[tokio::test]
 async fn installer_url_must_be_https() {
     let server = spawn_server().await;
     let admin = server.admin("Admin").await;
@@ -250,7 +271,7 @@ async fn doc_id_is_sync_item_id() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{doc}");
-    let doc_id = doc["id"].as_str().unwrap_or(&created_id).to_owned();
+    let doc_id = doc["id"].as_str().unwrap().to_owned();
     assert_eq!(doc_id, created_id);
 
     // And that id names the same file to the sync interface.

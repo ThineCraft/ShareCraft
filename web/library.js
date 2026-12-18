@@ -86,7 +86,7 @@ import {
   unavailableMarkFor,
 } from './source-panel.js';
 import { sharePointHiddenLines } from './sharepoint.js';
-import { canOpenInDesktop, desktopAvailable, openFromClick } from './open-desktop.js';
+import { desktopAvailable, offerFor, openFromClick } from './open-desktop.js';
 import { queuedKind, queueTexts } from './write-queue.js';
 
 const BULK_MAX = 500;
@@ -1098,7 +1098,7 @@ function sharingMarks(item) {
 function actionsMenu(item) {
   const entries = [
     'details',
-    ...(item.kind === 'document' && canOpenInDesktop(libraryStep.id, item.id) ? ['desktop'] : []),
+    ...(item.kind === 'document' && offerFor({ kind: library?.kind, library: libraryStep?.id, item: item.id }) ? ['desktop'] : []),
     ...rowMenu(item).filter((entry) => (entry === 'copy' ? copyOk() : structureOk() || !['rename', 'move', 'delete'].includes(entry))),
   ];
   const button = h(

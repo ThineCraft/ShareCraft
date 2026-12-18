@@ -927,7 +927,9 @@ pub(crate) async fn desktop(
 ) -> Result<Json<DesktopOut>, ApiError> {
     let enabled = crate::sync::sync_enabled(state.db()).await?;
     let mut installer_url = stored_installer_url(&state).await?;
-    if installer_url.is_empty() {
+    // A stored value the page could not safely use (written before the server's stricter check,
+    // or by another path) is the same as none.
+    if installer_url.is_empty() || !valid_installer_url(&installer_url) {
         DEFAULT_INSTALLER_URL.clone_into(&mut installer_url);
     }
     Ok(Json(DesktopOut {
