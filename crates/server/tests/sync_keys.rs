@@ -878,7 +878,12 @@ async fn last_used_moves_on_for_every_kind_of_call() {
     let pool = server.records_db().test_pool().clone();
     let zero = "00000000-0000-0000-0000-000000000001";
     let calls = [
-        (Method::GET, "/api/sync/v1/me".to_owned(), None, StatusCode::OK),
+        (
+            Method::GET,
+            "/api/sync/v1/me".to_owned(),
+            None,
+            StatusCode::OK,
+        ),
         (
             Method::GET,
             "/api/sync/v1/libraries".to_owned(),

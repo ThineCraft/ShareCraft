@@ -41,11 +41,7 @@ async fn call(
     (status, body)
 }
 
-async fn put_sharing(
-    server: &TestServer,
-    admin: &TestUser,
-    body: Value,
-) -> (StatusCode, Value) {
+async fn put_sharing(server: &TestServer, admin: &TestUser, body: Value) -> (StatusCode, Value) {
     call(
         server,
         Some(admin),
@@ -62,7 +58,10 @@ async fn desktop_state_defaults() {
     let ann = server.user("Ann").await;
     let (status, body) = call(&server, Some(&ann), Method::GET, "/api/desktop", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "enabled": true, "installer_url": DEFAULT_URL }));
+    assert_eq!(
+        body,
+        json!({ "enabled": true, "installer_url": DEFAULT_URL })
+    );
 }
 
 #[tokio::test]
@@ -106,7 +105,10 @@ async fn desktop_state_follows_settings() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(out["desktop_installer_url"], "");
     let (_, body) = call(&server, Some(&ann), Method::GET, "/api/desktop", None).await;
-    assert_eq!(body, json!({ "enabled": false, "installer_url": DEFAULT_URL }));
+    assert_eq!(
+        body,
+        json!({ "enabled": false, "installer_url": DEFAULT_URL })
+    );
 
     // Only administrators change it.
     let (status, _) = call(
@@ -138,7 +140,10 @@ async fn a_stored_unsafe_installer_url_is_never_handed_to_pages() {
         .unwrap();
     let (status, body) = call(&server, Some(&ann), Method::GET, "/api/desktop", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "enabled": true, "installer_url": DEFAULT_URL }));
+    assert_eq!(
+        body,
+        json!({ "enabled": true, "installer_url": DEFAULT_URL })
+    );
 }
 
 #[tokio::test]
@@ -173,11 +178,7 @@ async fn installer_url_must_be_https() {
     for value in bad {
         let (status, body) =
             put_sharing(&server, &admin, json!({ "desktop_installer_url": value })).await;
-        assert_eq!(
-            status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{value}: {body}"
-        );
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}: {body}");
     }
     // Nothing of a refused change was kept, even beside a good one.
     let (status, _) = put_sharing(
@@ -213,7 +214,12 @@ async fn key_for(server: &TestServer, user: &TestUser) -> String {
     let verifier = format!("verifier-{}", Uuid::new_v4().simple());
     let code = server
         .records_db()
-        .add_device_code(user.id, "Test PC", &records::pkce_challenge(&verifier), REDIRECT)
+        .add_device_code(
+            user.id,
+            "Test PC",
+            &records::pkce_challenge(&verifier),
+            REDIRECT,
+        )
         .await
         .unwrap();
     let answer = reqwest::Client::new()
@@ -277,9 +283,7 @@ async fn doc_id_is_sync_item_id() {
     // And that id names the same file to the sync interface.
     let key = key_for(&server, &root).await;
     let answer = reqwest::Client::new()
-        .get(server.url(&format!(
-            "/api/sync/v1/libraries/{library}/items/{doc_id}"
-        )))
+        .get(server.url(&format!("/api/sync/v1/libraries/{library}/items/{doc_id}")))
         .bearer_auth(&key)
         .send()
         .await
