@@ -764,7 +764,7 @@ pub async fn change_type(
         edit.replaced = Some(planned.replaced);
         if before.parent.is_some() {
             let mut changes = before.changes.clone();
-            structure_edit::apply_derived(&mut changes, &before_resolved, planned.ops);
+            structure_edit::apply_derived(&mut changes, &before_resolved, planned.ops)?;
             edit.changes = Some(changes);
         } else {
             let (mut fields, mut groups) = (before.fields.clone(), before.groups.clone());
@@ -818,8 +818,27 @@ pub async fn change_type(
     if flip_unsupported(&before_resolved.root, &changed_resolved.root) {
         return Err(ListError::KindChange);
     }
+    let flipped = repeating_flips(&before_resolved.root, &changed_resolved.root);
+    // A group inherited from the parent type is switched in the parent type, not here.
+    if !flipped.is_empty()
+        && let Some(parent) = record.parent
+    {
+        let parent_resolved = resolve(parent, &types, &columns)?;
+        if flipped.iter().any(|group| parent_resolved.group(*group).is_some()) {
+            return Err(ListError::KindChange);
+        }
+    }
     for descendant in descendants_of(record.id, &types) {
-        resolve(descendant, &types, &columns)?;
+        let resolved = resolve(descendant, &types, &columns)?;
+        // A type that derives from this one has the group too: it must have no groups of its own
+        // there, or its lists could not be switched.
+        if flipped.iter().any(|group| {
+            resolved
+                .group(*group)
+                .is_some_and(|found| !found.groups.is_empty())
+        }) {
+            return Err(ListError::KindChange);
+        }
     }
     let expected_tip = schema_tip(state).await?;
     let revision = write_both(
@@ -972,7 +991,7 @@ pub(super) async fn save_as_new_type(
         changed: None,
         replaced: Vec::new(),
     };
-    structure_edit::apply_derived(&mut record.changes, &before_resolved, planned.ops);
+    structure_edit::apply_derived(&mut record.changes, &before_resolved, planned.ops)?;
     normalize_type_changes(&mut record, &[], &types, &columns)?;
     refuse_replaced_uses(&record, None, &columns)?;
     let had_replacements = !planned.replaced.is_empty();
@@ -990,6 +1009,11 @@ pub(super) async fn save_as_new_type(
     validate_parent_level(&record, &types)?;
     types.insert(record.id, record.clone());
     let after_resolved = resolve_for_save(record.id, &types, &columns)?;
+    // Every group of the new type but the ones its edits add is inherited from the list's current
+    // type: a switch there is made in that type.
+    if repeating_changed(&before_resolved.root, &after_resolved.root) {
+        return Err(ListError::KindChange);
+    }
 
     let list_record = state
         .lists_cache()

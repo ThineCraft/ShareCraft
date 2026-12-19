@@ -54,7 +54,7 @@ const KIND_LABELS = Object.freeze({
 });
 const TYPE_ERRORS = Object.freeze({
   invalid_structure: 'The structure is not valid. Check for duplicate fields, missing parents, and the five-level group limit.',
-  kind_change_not_yet: 'A group can be made repeating or single only when it is directly in the item and has no groups of its own.',
+  kind_change_not_yet: 'A group can be made repeating or single only when it is directly in the item, has no groups of its own (in any type that builds on this one) and belongs to this type, not to its parent type.',
   forbidden: 'You no longer have permission to change content types at this level.',
 });
 const COLUMN_ERRORS = Object.freeze({

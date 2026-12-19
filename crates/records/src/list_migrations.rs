@@ -648,7 +648,8 @@ impl Db {
     }
 
     /// Failed column migrations whose new column was never switched in and still has an index
-    /// (one that `drop_migration_index` could not drop when the migration failed).
+    /// (one that `drop_migration_index` could not drop when the migration failed). Failed group
+    /// flips are swept by `failed_flips_with_leftovers`.
     pub async fn failed_migrations_with_index(&self) -> Result<Vec<ActiveMigration>, DbError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {MIGRATION_COLUMNS} from list_migrations m \

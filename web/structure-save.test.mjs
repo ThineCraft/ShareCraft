@@ -38,6 +38,27 @@ test('save_dialog_counts_text', () => {
   );
 });
 
+test('save_dialog_counts_text_for_groups_made_single', () => {
+  const groups = (patch) => [{ group: 'g1', name: 'Details', extra: 2, counted: true, sample: [], ...patch }];
+  assert.match(
+    countsText(check({ conversions: [], groups: groups({}) })),
+    /2 items have more than one entry in Details; only the first stays, and the others are flagged\.$/,
+  );
+  assert.match(
+    countsText(check({ conversions: [], groups: groups({ extra: 1 }) })),
+    /1 item has more than one entry in Details; /,
+  );
+  assert.match(
+    countsText(check({ conversions: [], groups: groups({ counted: false }) })),
+    /^3 lists and 1,200 items use it\. At least 2 items have more than one entry in Details;.* The rest were not counted\.$/,
+  );
+  assert.equal(countsText(check({ conversions: [], groups: groups({ extra: 0 }) })), '3 lists and 1,200 items use it.');
+  assert.deepEqual(
+    sampleRows(check({ conversions: [], groups: groups({ sample: [{ item: 'i2', list: 'l1', title: 'Desk', value: 3 }] }) })),
+    [{ list: 'l1', item: 'i2', title: 'Desk', column: 'Details', value: 3 }],
+  );
+});
+
 test('save_dialog_greys_update_with_reason', () => {
   const open = saveDialogModel(check(), { siteName: 'Sales' });
   assert.equal(open.newType.name, 'Invoices (Sales)');

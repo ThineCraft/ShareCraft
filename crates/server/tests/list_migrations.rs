@@ -3274,3 +3274,336 @@ async fn flip_with_nested_group_is_refused() {
     assert_eq!(stored.version, 1);
     assert!(!stored.groups[0].repeating);
 }
+
+// ---- Fix round 1 for switching a group ----
+
+#[tokio::test]
+async fn an_abandoned_flip_does_not_block_the_next_one() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let w = flip_world(&server, false, &[vec!["alpha"], vec!["beta"], vec![]]).await;
+    let state = server.app_state().await;
+
+    // The flip starts, then the type asks for the group single again: the flip is given up.
+    let (status, body) = set_repeating(&server, &w, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(group_migration_state(&server, w.list).await, "copying");
+    let (status, body) = set_repeating(&server, &w, 2, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    finish(&state).await;
+    assert_eq!(group_migration_state(&server, w.list).await, "failed");
+    assert_eq!(group_table(&server, &w).await, None);
+
+    // Asked for again, a new flip starts and completes.
+    let (status, body) = set_repeating(&server, &w, 3, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(group_migration_state(&server, w.list).await, "copying");
+    finish(&state).await;
+    assert_eq!(group_migration_state(&server, w.list).await, "done");
+    let found = entries(&server, &w).await;
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|entry| entry.2 == 0));
+}
+
+#[tokio::test]
+async fn the_sweep_drops_what_a_failed_flip_left() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = flip_world(&server, false, &[vec!["alpha"], vec!["beta"]]).await;
+    let state = server.app_state().await;
+    let pool = server.records_db().test_pool().clone();
+    let (status, body) = set_repeating(&server, &w, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let table: String = sqlx::query_scalar(
+        "select target ->> 'table' from list_migrations where list_id = $1 and kind = 'group'",
+    )
+    .bind(w.list)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let exists = async || -> i64 {
+        sqlx::query_scalar(
+            "select count(*) from information_schema.tables \
+             where table_schema = current_schema() and table_name = $1",
+        )
+        .bind(&table)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(exists().await, 1);
+
+    // The flip fails (its rule cannot be read as it is), so the drop that comes with the failure
+    // cannot run either: the new table stays.
+    let rule: Value =
+        sqlx::query_scalar("select rule from list_migrations where list_id = $1 and kind = 'group'")
+            .bind(w.list)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut broken = rule.clone();
+    broken.as_object_mut().unwrap().remove("group_no");
+    sqlx::query("update list_migrations set rule = $2 where list_id = $1 and kind = 'group'")
+        .bind(w.list)
+        .bind(&broken)
+        .execute(&pool)
+        .await
+        .unwrap();
+    advance(&state).await.unwrap();
+    assert_eq!(group_migration_state(&server, w.list).await, "failed");
+    assert_eq!(exists().await, 1, "the drop at failure could not run");
+
+    // With the rule readable again, a later tick sweeps the leftover.
+    sqlx::query("update list_migrations set rule = $2 where list_id = $1 and kind = 'group'")
+        .bind(w.list)
+        .bind(&rule)
+        .execute(&pool)
+        .await
+        .unwrap();
+    advance(&state).await.unwrap();
+    assert_eq!(exists().await, 0);
+    // The list is still served as it was.
+    assert_eq!(group_table(&server, &w).await, None);
+    let item = get_flip_item(&server, &w, w.items[0]).await;
+    assert_eq!(
+        item["item"]["groups"][w.group.to_string()][0]["values"][w.note.to_string()],
+        "alpha",
+        "{item}"
+    );
+}
+
+#[tokio::test]
+async fn an_item_saved_during_the_copy_with_an_empty_group_rebuilds_the_same() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let w = flip_world(&server, false, &[vec!["alpha"], vec!["beta"], vec!["gamma"]]).await;
+    let state = server.app_state().await;
+    let (status, body) = set_repeating(&server, &w, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // During the copy: a new item whose group is empty, and one that has a value.
+    let mut late = Vec::new();
+    for (title, entries) in [
+        ("Empty", json!([{ "values": {}, "groups": {} }])),
+        ("Full", json!([{ "values": { (w.note.to_string()): "delta" }, "groups": {} }])),
+    ] {
+        let (status, saved) = call(
+            &server,
+            &w.root,
+            Method::POST,
+            &format!("/api/lists/{}/items", w.list),
+            Some(json!({
+                "values": { (w.title.to_string()): title },
+                "groups": { (w.group.to_string()): entries },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        late.push(Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap());
+    }
+    finish(&state).await;
+    let before = entries(&server, &w).await;
+    assert_eq!(before.len(), 4, "{before:?}");
+    assert!(before.iter().all(|entry| entry.1 != late[0]));
+    let read = |item: Value| item["item"]["groups"][w.group.to_string()].clone();
+    assert_eq!(read(get_flip_item(&server, &w, late[0]).await), json!([]));
+
+    // Lose the tables and rebuild from Git: the same entries, and the API read agrees.
+    let table = item_table(&server, w.list).await;
+    let group = group_table(&server, &w).await.unwrap();
+    for name in [&group, &table] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("drop table if exists {name} cascade")))
+            .execute(server.records_db().test_pool())
+            .await
+            .unwrap();
+    }
+    server::lists::reconcile::repair_list(&state, w.list)
+        .await
+        .unwrap();
+    assert_eq!(entries(&server, &w).await, before);
+    assert_eq!(read(get_flip_item(&server, &w, late[0]).await), json!([]));
+    assert_eq!(
+        read(get_flip_item(&server, &w, late[1]).await)[0]["values"][w.note.to_string()],
+        "delta"
+    );
+}
+
+/// A derived type of `base` with a group of its own under the group `under`.
+async fn derive_with_child_group(server: &Site, w: &FlipWorld, base: Uuid, under: Uuid) -> Uuid {
+    let derived = Uuid::new_v4();
+    let (status, body) = call(
+        server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": derived,
+            "name": "Tickets with parts",
+            "description": "",
+            "parent": base,
+            "fields": [],
+            "groups": [],
+            "changes": [{
+                "change": "add_group",
+                "under": under,
+                "group": {
+                    "id": Uuid::new_v4(),
+                    "name": "Parts",
+                    "repeating": false,
+                    "fields": [],
+                    "groups": [],
+                },
+            }],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    derived
+}
+
+#[tokio::test]
+async fn a_flip_is_refused_when_a_derived_type_has_groups_inside_the_group() {
+    let server = spawn_server().await;
+    let w = flip_world(&server, false, &[vec!["alpha"]]).await;
+    derive_with_child_group(&server, &w, w.content_type, w.group).await;
+
+    let (status, body) = set_repeating(&server, &w, 1, true).await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "kind_change_not_yet");
+    assert_eq!(group_migration_count(&server, w.list).await, 0);
+}
+
+async fn group_migration_count(server: &Site, list: Uuid) -> i64 {
+    sqlx::query_scalar("select count(*) from list_migrations where list_id = $1 and kind = 'group'")
+        .bind(list)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_inherited_group_is_not_flipped_from_a_derived_type() {
+    let server = spawn_server_config_without_workers(|_| {}).await;
+    let w = flip_world(&server, false, &[vec!["alpha"]]).await;
+    // A second list, of a type derived from the first with a field of its own.
+    let derived = Uuid::new_v4();
+    let extra = Uuid::new_v4();
+    new_column(&server, &w.root, extra, "Extra", text_kind()).await;
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": derived,
+            "name": "Tickets plus",
+            "description": "",
+            "parent": w.content_type,
+            "fields": [],
+            "groups": [],
+            "changes": [{ "change": "add_field", "under": null, "field": field(extra) }],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let site: String = sqlx::query_scalar("select site::text from lists where id = $1")
+        .bind(w.list)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap();
+    let (status, list) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/sites/{site}/lists"),
+        Some(json!({ "name": "Plus", "type": derived, "description": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{list}");
+    let list = list["id"].as_str().unwrap().to_owned();
+    let edits = json!([{ "edit": "set_repeating", "group": w.group, "repeating": true }]);
+
+    // The check, the update of the derived type and a new type all refuse.
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{list}/structure/check"),
+        Some(json!({ "type_version": 1, "edits": edits })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "kind_change_not_yet");
+    for save in [json!({ "update_type": {} }), json!({ "new_type": { "name": "Mine" } })] {
+        let (status, body) = call(
+            &server,
+            &w.root,
+            Method::PUT,
+            &format!("/api/lists/{list}/structure"),
+            Some(json!({ "type_version": 1, "edits": edits, "save": save })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "kind_change_not_yet");
+    }
+    assert_eq!(group_migration_count(&server, w.list).await, 0);
+}
+
+#[tokio::test]
+async fn a_view_filtering_on_a_flipped_group_drops_the_clause_and_says_so() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = flip_world(&server, false, &[vec!["alpha"], vec!["beta"]]).await;
+    let state = server.app_state().await;
+    let view_id = Uuid::new_v4();
+    let view = json!({
+        "id": view_id,
+        "name": "Notes",
+        "parent": null,
+        "columns": [{ "column": w.title, "width": null }],
+        "filters": [{ "column": w.note, "condition": { "op": "contains", "text": "al" } }],
+        "sort": [],
+        "page_size": 25,
+        "mode": "table",
+        "kanban": null,
+        "pinned": [],
+    });
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/views/personal/{view_id}", w.list),
+        Some(json!({ "view": view })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = set_repeating(&server, &w, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    finish(&state).await;
+
+    let (status, after) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/views", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    let shown = &after["personal"][0]["view"];
+    assert_eq!(shown["filters"], json!([]), "{after}");
+    let dropped = after["dropped"].as_array().unwrap();
+    assert_eq!(dropped.len(), 1, "{after}");
+    assert_eq!(dropped[0]["column"], json!(w.note));
+    assert_eq!(dropped[0]["kind"], "filter");
+
+    // A query by the view loads, with the dropped clause counted.
+    let (status, answer) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/query", w.list),
+        Some(json!({ "view": shown["id"], "offset": 0, "limit": 25, "tz": "UTC" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["total"], 2, "{answer}");
+    assert_eq!(answer["dropped"], 1, "{answer}");
+}

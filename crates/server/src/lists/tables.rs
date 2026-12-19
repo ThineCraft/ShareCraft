@@ -417,9 +417,10 @@ fn without_flips(resolved: &ResolvedType, map: &ListMap) -> (ResolvedType, Vec<W
 /// Whether a group migration that has not ended moves this column.
 fn flipping(active: &[ActiveMigration], column: Uuid) -> bool {
     active.iter().any(|migration| {
-        migration
-            .flip()
-            .is_some_and(|spec| spec.fields.iter().any(|field| field.column == column))
+        migration.error.as_deref() != Some(super::migrate::ABANDONED)
+            && migration
+                .flip()
+                .is_some_and(|spec| spec.fields.iter().any(|field| field.column == column))
     })
 }
 
@@ -774,10 +775,12 @@ fn start_flip(
     next_column: &mut i32,
     next_group: &mut i32,
 ) -> Option<StructureStep> {
-    if active
-        .iter()
-        .any(|migration| migration.kind == "group" && migration.old_id == flip.group)
-    {
+    // An abandoned flip (the type asked for the other way again) no longer holds its group.
+    if active.iter().any(|migration| {
+        migration.kind == "group"
+            && migration.old_id == flip.group
+            && migration.error.as_deref() != Some(super::migrate::ABANDONED)
+    }) {
         return None;
     }
     let now = map.groups.get(&flip.group)?;

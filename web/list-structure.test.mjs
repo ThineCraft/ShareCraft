@@ -56,6 +56,17 @@ test('edits_from_tree_changes: nothing changed, nothing sent; a removed column d
   assert.deepEqual(editsFromTreeChanges({ original: original(), edited, kinds }), [{ edit: 'remove', id: B }]);
 });
 
+test('edits_from_tree_changes: a group switched between single and repeating is one set_repeating edit', () => {
+  const edited = original();
+  edited.groups[0].repeating = true;
+  assert.deepEqual(editsFromTreeChanges({ original: original(), edited }), [
+    { edit: 'set_repeating', group: G, repeating: true },
+  ]);
+  // Switched back to what it was: nothing to send.
+  edited.groups[0].repeating = false;
+  assert.deepEqual(editsFromTreeChanges({ original: original(), edited }), []);
+});
+
 test('fromResolved reads the uses of a resolved root', () => {
   const root = { fields: [{ column: { id: A }, uses: use(A) }], groups: [{ id: G, name: 'Delivery', repeating: false, fields: [{ column: { id: C }, uses: use(C) }], groups: [] }] };
   assert.deepEqual(fromResolved(root), { fields: [use(A)], groups: [{ id: G, name: 'Delivery', repeating: false, fields: [use(C)], groups: [] }] });

@@ -22,10 +22,10 @@ use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
 use super::{
-    ActiveMigration, BatchOutcome, Flag, FlagReason, LOCK_TIMEOUT, MigrationState, NewMigration,
-    RowScope, flag_on, list_table,
+    ActiveMigration, BatchOutcome, Flag, FlagReason, LOCK_TIMEOUT, MIGRATION_COLUMNS,
+    MigrationState, NewMigration, RowScope, flag_on, list_table, migration_from_row,
 };
-use crate::list_tables::{safe_column, safe_table};
+use crate::list_tables::{group_table, safe_column, safe_table};
 use crate::{Db, DbError, item_table};
 
 /// The id of the one entry a group gets when it becomes repeating: a name-based (version 5) UUID
@@ -114,7 +114,7 @@ fn safe_pg_type(value: &str) -> bool {
 /// The tables of a flip: the item table and the group table.
 fn tables(table_no: i32, spec: &FlipSpec) -> Result<(String, String), DbError> {
     let item = item_table(table_no);
-    let group = format!("{item}_g_{}", spec.group_no);
+    let group = group_table(table_no, spec.group_no);
     if !safe_table(&item) || !safe_table(&group) {
         return Err(unsafe_location());
     }
@@ -539,6 +539,40 @@ impl Db {
         Ok(true)
     }
 
+    /// Failed flips whose new places were never switched in and still exist: the group table they
+    /// made, or their new item-table columns (what `drop_group_flip_new` could not drop when the
+    /// flip failed). A flip that switched has its new places mapped and is not listed.
+    ///
+    /// # Errors
+    /// The database error.
+    pub async fn failed_flips_with_leftovers(&self) -> Result<Vec<ActiveMigration>, DbError> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {MIGRATION_COLUMNS} from list_migrations m \
+             where kind = 'group' and state = 'failed' and ( \
+                 ((m.rule ->> 'to_repeating')::boolean \
+                   and exists (select 1 from information_schema.tables t \
+                               where t.table_schema = current_schema() \
+                                 and t.table_name = m.target ->> 'table') \
+                   and not exists (select 1 from list_group_map g \
+                                   where g.list_id = m.list_id \
+                                     and g.physical = m.target ->> 'table')) \
+                 or (not (m.rule ->> 'to_repeating')::boolean \
+                   and exists (select 1 from jsonb_array_elements(m.rule -> 'fields') f \
+                               where exists (select 1 from information_schema.columns ic \
+                                             where ic.table_schema = current_schema() \
+                                               and ic.table_name = m.target ->> 'table' \
+                                               and ic.column_name = 'c_' || (f ->> 'to')) \
+                                 and not exists (select 1 from list_column_map c \
+                                                 where c.list_id = m.list_id \
+                                                   and c.column_id = (f ->> 'column')::uuid \
+                                                   and c.physical = 'c_' || (f ->> 'to'))))) \
+             limit 20"
+        )))
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(migration_from_row).collect()
+    }
+
     /// The list's finished flips, oldest first.
     ///
     /// # Errors
@@ -577,7 +611,7 @@ impl Db {
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<(Uuid, i64)>, DbError> {
-        let table = format!("{}_g_{group_no}", item_table(table_no));
+        let table = group_table(table_no, group_no);
         if !safe_table(&table) {
             return Err(unsafe_location());
         }
@@ -783,4 +817,27 @@ async fn flip_to_single(
     }
     flag_on(tx, migration.list_id, item, &flags).await?;
     u64::try_from(flags.len()).map_err(DbError::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Computed apart from this code (SHA-1 of the group's 16 bytes then the item's, with the
+    /// version and variant bits of RFC 4122 version 5 set).
+    #[test]
+    fn entry_id_is_the_version_5_uuid_of_the_item_in_the_group() {
+        let group = Uuid::from_u128(0x6ba7_b810_9dad_11d1_80b4_00c0_4fd4_30c8);
+        let item = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001);
+        let id = entry_id(item, group);
+        assert_eq!(id.to_string(), "f3f9a9a6-022e-5461-978c-35495ce5a74a");
+        assert_eq!(id.get_version_num(), 5);
+
+        let group = Uuid::from_u128(0x1111_1111_2222_4333_8444_5555_5555_5555);
+        let item = Uuid::from_u128(0xaaaa_aaaa_bbbb_4ccc_8ddd_eeee_eeee_eeee);
+        assert_eq!(
+            entry_id(item, group).to_string(),
+            "8b8b5a35-5d42-569e-9278-086cddb4197c"
+        );
+    }
 }

@@ -740,6 +740,20 @@ pub async fn check_limited(
     let snapshot = SchemaSnapshot::read(state).await?;
     validate(&resolved, &snapshot, &input.edits)?;
     let record = schema::type_record(state, row.content_type).await?;
+    // A group of the parent type is switched in the parent type: saved here, it would be refused.
+    if let Some(parent) = record.parent
+        && input
+            .edits
+            .iter()
+            .any(|edit| matches!(edit, ListEdit::SetRepeating { .. }))
+    {
+        let parent = schema::resolved(state, parent).await?;
+        if input.edits.iter().any(|edit| {
+            matches!(edit, ListEdit::SetRepeating { group, .. } if parent.group(*group).is_some())
+        }) {
+            return Err(ListError::KindChange);
+        }
+    }
     let (can_update, reason) = match schema::authorize(state, actor, &record.level).await {
         Ok(()) => (true, None),
         Err(ListError::Access(
@@ -1293,7 +1307,14 @@ fn container_of(resolved: &ResolvedType, column: Uuid) -> Option<Uuid> {
 /// Makes the steps in a derived type's changes. A field or group the type added itself is
 /// changed or taken out of its own changes; an inherited one gets a change of its own. A
 /// replaced field is taken out and the new one added in the same group.
-pub(super) fn apply_derived(changes: &mut Vec<TypeChange>, before: &ResolvedType, ops: Vec<Op>) {
+///
+/// # Errors
+/// Returns `KindChange` for a switch of a group the type inherits: it belongs to the parent type.
+pub(super) fn apply_derived(
+    changes: &mut Vec<TypeChange>,
+    before: &ResolvedType,
+    ops: Vec<Op>,
+) -> Result<(), ListError> {
     for op in ops {
         match op {
             Op::Add { under, field } => changes.push(TypeChange::AddField { under, field }),
@@ -1353,72 +1374,29 @@ pub(super) fn apply_derived(changes: &mut Vec<TypeChange>, before: &ResolvedType
                 }
             }
             Op::SetRepeating { group, repeating } => {
-                set_repeating_derived(changes, before, group, repeating);
+                if !set_repeating_derived(changes, group, repeating) {
+                    return Err(ListError::KindChange);
+                }
             }
         }
     }
+    Ok(())
 }
 
-/// A group the type added itself (or one inside such a group) is switched where it is added. An
-/// inherited group is taken out and added again, with the same id and the fields it has now, so
-/// the list keeps its data and the type's changes stay in the form they are written in.
-fn set_repeating_derived(
-    changes: &mut Vec<TypeChange>,
-    before: &ResolvedType,
-    group: Uuid,
-    repeating: bool,
-) {
+/// A group the type added itself (or one inside such a group) is switched where it is added.
+/// An inherited group is never switched from a derived type: it belongs to the parent type.
+/// Says whether the group was one the type added.
+fn set_repeating_derived(changes: &mut [TypeChange], group: Uuid, repeating: bool) -> bool {
     for change in changes.iter_mut() {
         if let TypeChange::AddGroup { group: own, .. } = change
             && let Some(found) = find_group(std::slice::from_mut(own), group)
         {
             found.repeating = repeating;
-            return;
+            return true;
         }
     }
-    let Some(known) = before.group(group) else {
-        return;
-    };
-    let mut rebuilt = GroupDef {
-        id: known.id,
-        name: known.name.clone(),
-        repeating,
-        fields: known.fields.iter().map(|field| field.uses.clone()).collect(),
-        groups: Vec::new(),
-    };
-    // What the type changed in the group before is in the rebuilt group already, but a change of
-    // this edit is not: fold the changes in, then take them out.
-    let mut kept = Vec::with_capacity(changes.len());
-    for change in changes.drain(..) {
-        match change {
-            TypeChange::AddField {
-                under: Some(under),
-                field,
-            } if under == group => match rebuilt
-                .fields
-                .iter_mut()
-                .find(|slot| slot.column == field.column)
-            {
-                Some(slot) => *slot = field,
-                None => rebuilt.fields.push(field),
-            },
-            TypeChange::ChangeUse { column, field } => {
-                match rebuilt.fields.iter_mut().find(|slot| slot.column == column) {
-                    Some(slot) => *slot = field,
-                    None => kept.push(TypeChange::ChangeUse { column, field }),
-                }
-            }
-            other => kept.push(other),
-        }
-    }
-    *changes = kept;
-    changes.push(TypeChange::Remove { id: group });
-    changes.push(TypeChange::AddGroup {
-        under: None,
-        group: rebuilt,
-    });
+    false
 }
-
 /// How a list's edits are saved.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]

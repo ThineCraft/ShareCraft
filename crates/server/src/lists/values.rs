@@ -77,11 +77,30 @@ impl CheckedItem {
             .iter()
             .filter(|migration| migration.kind == "group" && migration.writes_both())
         {
-            if migration.flip().is_some_and(|spec| spec.to_repeating)
-                && let Some(Value::Array(entries)) =
-                    self.item.groups.get_mut(&migration.old_id.to_string())
-                && let Some(Value::Object(entry)) = entries.first_mut()
-            {
+            let Some(spec) = migration.flip().filter(|spec| spec.to_repeating) else {
+                continue;
+            };
+            let Some(Value::Array(entries)) =
+                self.item.groups.get_mut(&migration.old_id.to_string())
+            else {
+                continue;
+            };
+            // The copy gives an item one entry only when it has a value in the group's fields:
+            // Git holds the same, an entry with the id the copy gives or none.
+            let any = entries
+                .first()
+                .and_then(|entry| entry.get("values"))
+                .and_then(Value::as_object)
+                .is_some_and(|values| {
+                    spec.fields.iter().any(|field| {
+                        values
+                            .get(&field.column.to_string())
+                            .is_some_and(|value| !value.is_null())
+                    })
+                });
+            if !any {
+                entries.clear();
+            } else if let Some(Value::Object(entry)) = entries.first_mut() {
                 entry.insert(
                     "id".into(),
                     Value::String(flip_entry_id(id, migration.old_id).to_string()),
@@ -325,7 +344,7 @@ fn flip_write(
             _ => Vec::new(),
         };
         dual_groups.push(DualGroup {
-            table: format!("lt_{table_no}_g_{}", spec.group_no),
+            table: records::group_table(*table_no, spec.group_no),
             rows,
         });
     } else {

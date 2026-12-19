@@ -761,10 +761,11 @@ async fn fail(state: &AppState, migration: &ActiveMigration, error: &str) -> Res
     db.set_migration_state(migration.id, MigrationState::Failed, Some(error))
         .await?;
     announce(state, migration, MigrationState::Failed).await?;
-    // No index of the new column stays behind a migration that will never switch it in. This is
-    // best effort and comes after the announcement: one that cannot be dropped now (a lock held
-    // on the table) is left for `sweep_failed_indexes` on a later tick. A rule migration has no
-    // new column: the indexes on its column are the column's own and stay.
+    // Nothing the migration made stays behind when it will never switch: the index of the new
+    // column, or a group flip's new table or columns. This is best effort and comes after the
+    // announcement: one that cannot be dropped now (a lock held on the table) is left for
+    // `sweep_failed_indexes` on a later tick. A rule migration makes nothing: the indexes on its
+    // column are the column's own and stay.
     if current.state != MigrationState::Dropping {
         let dropped = match migration.kind.as_str() {
             "rule" => Ok(()),
@@ -782,9 +783,23 @@ async fn fail(state: &AppState, migration: &ActiveMigration, error: &str) -> Res
     Ok(())
 }
 
-/// Drops indexes left on the new column of failed migrations that never switched it in.
+/// Drops what failed migrations that never switched left behind: indexes on a new column, and a
+/// failed group flip's new table or columns.
 async fn sweep_failed_indexes(state: &AppState) {
     let db = state.db();
+    match db.failed_flips_with_leftovers().await {
+        Ok(left) => {
+            for migration in left {
+                if let Err(error) = db.drop_group_flip_new(&migration).await {
+                    eprintln!(
+                        "sharecraft-server: what failed group flip {} made stays for now: {error}",
+                        migration.id
+                    );
+                }
+            }
+        }
+        Err(error) => eprintln!("sharecraft-server: group flip sweep failed: {error}"),
+    }
     let left = match db.failed_migrations_with_index().await {
         Ok(left) => left,
         Err(error) => {

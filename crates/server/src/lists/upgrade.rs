@@ -106,10 +106,17 @@ fn upgrade_repeating_groups(resolved: &ResolvedType, flips: &[GroupFlip], item: 
         let [entry] = entries.as_mut_slice() else {
             continue;
         };
+        // Empty as the copy sees it: no value in any field of the group.
         let empty = entry
             .get("values")
             .and_then(Value::as_object)
-            .is_none_or(|values| values.values().all(Value::is_null));
+            .is_none_or(|values| {
+                group.fields.iter().all(|field| {
+                    values
+                        .get(&field.column.id.to_string())
+                        .is_none_or(Value::is_null)
+                })
+            });
         if empty {
             entries.clear();
         } else if let Some(entry) = entry.as_object_mut() {

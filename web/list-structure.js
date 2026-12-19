@@ -93,7 +93,7 @@ export function refusalText(result) {
     case 'no_conversion':
       return 'The values of one of the columns can’t be converted to that kind.';
     case 'kind_change_not_yet':
-      return 'A group can be made repeating or single only when it is directly in the item and has no groups of its own.';
+      return 'A group can be made repeating or single only when it is directly in the item, has no groups of its own (in any type that builds on this one) and belongs to this type, not to its parent type.';
     case 'name_taken':
       return 'A type with that name exists already. Choose another name.';
     case 'forbidden':
@@ -236,7 +236,7 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
   function toggleRepeating(id) {
     const group = groupAt(edited, id);
     if (group) group.repeating = !group.repeating;
-    draw(epeating +id);
+    draw(`repeating ${id}`);
   }
 
   function children(node, nested) {
@@ -245,9 +245,9 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
       ...node.groups.map((group) => h('li', { class: 'nav-item' },
         h('div', { class: 'row' }, h('span', { class: 'grow' }, h('strong', {}, group.name), h('br'),
           h('small', {}, group.repeating ? 'Repeating group' : 'Group'),
-          flipText(group) ? h('small', { class: 'row-pending' },  · +flipText(group)) : null), h('span', { class: 'actions' },
+          flipText(group) ? h('small', { class: 'row-pending' }, ` · ${flipText(group)}`) : null), h('span', { class: 'actions' },
           nested || group.groups.length > 0 ? null : button(group.repeating ? 'Make single' : 'Make repeating',
-            ${group.repeating ? 'Make single' : 'Make repeating'}: , () => toggleRepeating(group.id), 'plain small', epeating +group.id),
+            `${group.repeating ? 'Make single' : 'Make repeating'}: ${group.name}`, () => toggleRepeating(group.id), 'plain small', `repeating ${group.id}`),
           button('Add field', `Add a field to ${group.name}`, () => addFieldTo(group.id), 'plain small', `add-field ${group.id}`),
           button('Add group', `Add a group to ${group.name}`, () => addGroupTo(group.id), 'plain small', `add-group ${group.id}`),
           button('Remove', `Remove ${group.name}`, () => removeNode(group.id), 'ghost danger small', `remove ${group.id}`))),

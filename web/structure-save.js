@@ -55,8 +55,8 @@ export function countsText(check, language = 'en') {
   for (const group of check.groups ?? []) {
     if (group.extra === 0) continue;
     const many = plural(group.extra, 'item', 'items', language);
-    const sentence = ${many}  more than one entry in ; only the first stays, and the others are flagged.;
-    sentences.push(group.counted ? sentence : At least  The rest were not counted.);
+    const sentence = `${many} ${group.extra === 1 ? 'has' : 'have'} more than one entry in ${group.name}; only the first stays, and the others are flagged.`;
+    sentences.push(group.counted ? sentence : `At least ${sentence} The rest were not counted.`);
   }
   return sentences.join(' ');
 }

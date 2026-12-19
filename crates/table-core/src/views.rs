@@ -352,16 +352,56 @@ fn follow_replacements(resolved: &ResolvedType, column: Uuid) -> Uuid {
 ///
 /// The stored view is not changed; the caller writes this one back only when the view is next
 /// saved.
+///
+/// A filter or sort key on a field of a repeating group is dropped and reported too (a group that
+/// was single when the view was made may have become repeating: its fields are then in a table of
+/// their own, which a view does not filter or sort on).
 #[must_use]
 pub fn upgrade_view(
     view: &ViewRecord,
     resolved: &ResolvedType,
 ) -> (ViewRecord, Vec<DroppedFilter>) {
-    let mut upgraded = view.clone();
     let mut dropped = Vec::new();
-    if resolved.replaced.is_empty() {
-        return (upgraded, dropped);
-    }
+    let mut upgraded = if resolved.replaced.is_empty() {
+        view.clone()
+    } else {
+        follow_replaced(view, resolved, &mut dropped)
+    };
+    let in_repeating = |column: Uuid| {
+        resolved
+            .field(column)
+            .is_some_and(|(_, group)| group.repeating)
+    };
+    upgraded.filters.retain(|filter| {
+        let keep = !in_repeating(filter.column);
+        if !keep {
+            dropped.push(DroppedFilter {
+                column: filter.column,
+                kind: Dropped::Filter,
+            });
+        }
+        keep
+    });
+    upgraded.sort.retain(|key| {
+        let keep = !in_repeating(key.column);
+        if !keep {
+            dropped.push(DroppedFilter {
+                column: key.column,
+                kind: Dropped::Sort,
+            });
+        }
+        keep
+    });
+    (upgraded, dropped)
+}
+
+/// [`upgrade_view`]'s part for columns the type has replaced.
+fn follow_replaced(
+    view: &ViewRecord,
+    resolved: &ResolvedType,
+    dropped: &mut Vec<DroppedFilter>,
+) -> ViewRecord {
+    let mut upgraded = view.clone();
     let mut shown = HashSet::new();
     upgraded.columns = view
         .columns
@@ -414,7 +454,7 @@ pub fn upgrade_view(
             .colour
             .map(|colour| follow_replacements(resolved, colour));
     }
-    (upgraded, dropped)
+    upgraded
 }
 fn all_different<T: Eq + std::hash::Hash>(mut values: impl Iterator<Item = T>) -> bool {
     let mut seen = HashSet::new();
