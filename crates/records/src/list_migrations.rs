@@ -1,0 +1,1198 @@
+//! Database side of type changes: column migrations copied in batches, item flags, and the
+//! structure jobs that run a type update list by list.
+//!
+//! Every write to an item table runs with `set local lock_timeout = '2s'`, so a copy or a flag
+//! never queues behind (or in front of) a schema change for longer than that.
+//!
+//! Migrations here read and write item tables (`lt_<n>`). A source or target in a repeating
+//! group's table is refused for now; the group migration (plan 3, part D) extends it.
+
+use serde_json::Value;
+use sqlx::{PgConnection, Postgres, QueryBuilder, Row, Transaction};
+use uuid::Uuid;
+
+use crate::list_tables::{safe_column, safe_table};
+use crate::{Db, DbError, SqlValue, item_table};
+
+/// Where a migration is in its life. The strings are the `state` column's check values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationState {
+    /// Rows are being converted into the new column.
+    Copying,
+    /// The new column's index is being built.
+    Indexing,
+    /// The type, views and map are being switched to the new column.
+    Switching,
+    /// The old column is being dropped.
+    Dropping,
+    /// Finished.
+    Done,
+    /// Stopped with an error; see the row's `error`.
+    Failed,
+}
+
+impl MigrationState {
+    /// The stored text.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Copying => "copying",
+            Self::Indexing => "indexing",
+            Self::Switching => "switching",
+            Self::Dropping => "dropping",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, DbError> {
+        Ok(match value {
+            "copying" => Self::Copying,
+            "indexing" => Self::Indexing,
+            "switching" => Self::Switching,
+            "dropping" => Self::Dropping,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            other => return Err(DbError::new(format!("unknown migration state {other:?}"))),
+        })
+    }
+}
+
+/// One migration row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveMigration {
+    /// The migration's identifier.
+    pub id: Uuid,
+    /// The list being migrated.
+    pub list_id: Uuid,
+    /// The structure job it belongs to, if any.
+    pub job_id: Option<Uuid>,
+    /// `column`, `group` or `rule`.
+    pub kind: String,
+    /// The replaced column (or group); for a `rule` row, the column the rule is on.
+    pub old_id: Uuid,
+    /// The replacing column (or group); equal to `old_id` for a `rule` row.
+    pub new_id: Uuid,
+    /// A serialized `table_core::convert::ConvertRule`, or `{"rule_kind": ...}` for `rule` rows.
+    pub rule: Value,
+    /// `{table, physical, group_id}` of the values being read.
+    pub source: Value,
+    /// `{table, physical, group_id}` of the values being written.
+    pub target: Value,
+    /// Where the migration is.
+    pub state: MigrationState,
+    /// The last row id the copy has finished with.
+    pub last_id: Option<Uuid>,
+    /// Rows the copy has finished with: written plus skipped.
+    pub copied: i64,
+    /// Rows flagged `unconverted` so far.
+    pub unconverted: i64,
+    /// Rows to copy, counted when the migration started.
+    pub total: i64,
+    /// Why it failed, when it did.
+    pub error: Option<String>,
+}
+
+/// A migration to start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewMigration {
+    /// The new migration's identifier.
+    pub id: Uuid,
+    /// The list being migrated.
+    pub list: Uuid,
+    /// The structure job it belongs to, if any.
+    pub job: Option<Uuid>,
+    /// `column`, `group` or `rule`.
+    pub kind: String,
+    /// The replaced column or group.
+    pub old_id: Uuid,
+    /// The replacing column or group.
+    pub new_id: Uuid,
+    /// A serialized conversion rule.
+    pub rule: Value,
+    /// `{table, physical, group_id}` of the values being read.
+    pub source: Value,
+    /// `{table, physical, group_id}` of the values being written.
+    pub target: Value,
+    /// Rows to copy.
+    pub total: i64,
+}
+
+/// What the copy decided for one row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BatchValue {
+    /// A converted value, bound with the same rules as an item save.
+    Value(SqlValue),
+    /// The old value was empty; the new one is empty too.
+    Empty,
+    /// The old value has no conversion. The new column is left empty, the row is flagged
+    /// `unconverted` and `old` is kept with the flag.
+    Unconvertible {
+        /// The old value as JSON.
+        old: Value,
+    },
+}
+
+/// One row of a batch: the id and version it was read with, and what to write.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchRow {
+    /// The item's id.
+    pub id: Uuid,
+    /// The version the row had when it was read; the row is skipped if it has changed.
+    pub version: String,
+    /// What to write into the target column.
+    pub value: BatchValue,
+}
+
+/// What one batch did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchOutcome {
+    /// Rows written.
+    pub written: u64,
+    /// Rows saved since they were read, which a save has already written to both columns.
+    pub skipped: u64,
+    /// Written rows that were flagged `unconverted`.
+    pub unconverted: u64,
+}
+
+/// Why an item is flagged. The strings are the `reason` column's check values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlagReason {
+    /// The old value could not be converted.
+    Unconverted,
+    /// The field is required and empty.
+    Required,
+    /// The field is unique and the value is already used.
+    Unique,
+}
+
+impl FlagReason {
+    /// The stored text.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconverted => "unconverted",
+            Self::Required => "required",
+            Self::Unique => "unique",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, DbError> {
+        Ok(match value {
+            "unconverted" => Self::Unconverted,
+            "required" => Self::Required,
+            "unique" => Self::Unique,
+            other => return Err(DbError::new(format!("unknown flag reason {other:?}"))),
+        })
+    }
+}
+
+/// One flag on one item and column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Flag {
+    /// The flagged item.
+    pub item: Uuid,
+    /// The column the flag is about.
+    pub column: Uuid,
+    /// Why it is flagged.
+    pub reason: FlagReason,
+    /// For `unconverted`, the old value as JSON.
+    pub old_value: Option<Value>,
+}
+
+/// A list's place in a structure job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobListState {
+    /// Not started.
+    Waiting,
+    /// Being copied now.
+    Running,
+    /// Finished.
+    Done,
+    /// Stopped with an error; the next list starts.
+    Failed,
+}
+
+impl JobListState {
+    /// The stored text.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, DbError> {
+        Ok(match value {
+            "waiting" => Self::Waiting,
+            "running" => Self::Running,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            other => return Err(DbError::new(format!("unknown job list state {other:?}"))),
+        })
+    }
+}
+
+/// One list of a job, with the counts of its migrations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobListProgress {
+    /// The list.
+    pub list: Uuid,
+    /// Its order in the job, from zero.
+    pub position: i32,
+    /// Where it is.
+    pub state: JobListState,
+    /// Why it failed, when it did.
+    pub error: Option<String>,
+    /// Rows copied across the list's migrations in this job.
+    pub copied: i64,
+    /// Rows to copy across the list's migrations in this job.
+    pub total: i64,
+}
+
+/// The newest structure job of a type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobProgress {
+    /// The job.
+    pub job: Uuid,
+    /// The type version the job brings its lists to.
+    pub type_version: i32,
+    /// Whether every list has finished (done or failed).
+    pub finished: bool,
+    /// Its lists in running order.
+    pub lists: Vec<JobListProgress>,
+}
+
+/// The next list a job is waiting to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextJobList {
+    /// The job.
+    pub job: Uuid,
+    /// The list.
+    pub list: Uuid,
+}
+
+const LOCK_TIMEOUT: &str = "set local lock_timeout = '2s'";
+
+const MIGRATION_COLUMNS: &str = "id, list_id, job_id, kind, old_id, new_id, rule, source, target, \
+    state, last_id, copied, unconverted, total, error";
+
+fn migration_from_row(row: &sqlx::postgres::PgRow) -> Result<ActiveMigration, DbError> {
+    let state: String = row.try_get("state")?;
+    Ok(ActiveMigration {
+        id: row.try_get("id")?,
+        list_id: row.try_get("list_id")?,
+        job_id: row.try_get("job_id")?,
+        kind: row.try_get("kind")?,
+        old_id: row.try_get("old_id")?,
+        new_id: row.try_get("new_id")?,
+        rule: row.try_get("rule")?,
+        source: row.try_get("source")?,
+        target: row.try_get("target")?,
+        state: MigrationState::parse(&state)?,
+        last_id: row.try_get("last_id")?,
+        copied: row.try_get("copied")?,
+        unconverted: row.try_get("unconverted")?,
+        total: row.try_get("total")?,
+        error: row.try_get("error")?,
+    })
+}
+
+/// A validated `{table, physical, group_id}`.
+struct Location {
+    table: String,
+    physical: String,
+}
+
+fn location(value: &Value) -> Result<Location, DbError> {
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    let table = text("table").ok_or_else(|| DbError::new("migration location has no table"))?;
+    let physical =
+        text("physical").ok_or_else(|| DbError::new("migration location has no column"))?;
+    if !safe_table(&table) || !safe_column(&physical) || physical.ends_with("_shown") {
+        return Err(DbError::new("unsafe generated migration location"));
+    }
+    if table.contains("_g_") {
+        return Err(DbError::new(
+            "migrations in repeating group tables are not supported yet",
+        ));
+    }
+    Ok(Location { table, physical })
+}
+
+fn push_value(query: &mut QueryBuilder<Postgres>, value: &SqlValue) {
+    match value {
+        SqlValue::Null => query.push("null"),
+        SqlValue::Text(value) => query.push_bind(value.clone()),
+        SqlValue::Decimal(value) => query.push_bind(value.clone()).push("::numeric"),
+        SqlValue::Date(value) => query.push_bind(value.clone()).push("::date"),
+        SqlValue::DateTime(value) => query.push_bind(value.clone()).push("::timestamptz"),
+        SqlValue::Bool(value) => query.push_bind(*value),
+        SqlValue::Uuid(value) => query.push_bind(*value),
+        SqlValue::TextArray(value) => query.push_bind(value.clone()),
+        SqlValue::UuidArray(value) => query.push_bind(value.clone()),
+    };
+}
+
+async fn list_table(conn: &mut PgConnection, list: Uuid) -> Result<String, DbError> {
+    let table_no: Option<i32> = sqlx::query_scalar("select table_no from lists where id = $1")
+        .bind(list)
+        .fetch_optional(&mut *conn)
+        .await?;
+    table_no
+        .map(item_table)
+        .ok_or_else(|| DbError::new("unknown list"))
+}
+
+/// Upserts flags and raises the item rows' `unconverted` marker, inside the caller's transaction.
+async fn flag_on(
+    conn: &mut PgConnection,
+    list: Uuid,
+    table: &str,
+    flags: &[Flag],
+) -> Result<(), DbError> {
+    for flag in flags {
+        sqlx::query(
+            "insert into list_item_flags (list_id, item_id, column_id, reason, old_value) \
+             values ($1, $2, $3, $4, $5) \
+             on conflict (list_id, item_id, column_id) do update set \
+                 reason = excluded.reason, old_value = excluded.old_value, flagged_at = now()",
+        )
+        .bind(list)
+        .bind(flag.item)
+        .bind(flag.column)
+        .bind(flag.reason.as_str())
+        .bind(&flag.old_value)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update {table} set unconverted = true where id = $1"
+        )))
+        .bind(flag.item)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+impl Db {
+    /// The list's migrations that are not done or failed, oldest first.
+    pub async fn active_migrations(&self, list: Uuid) -> Result<Vec<ActiveMigration>, DbError> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {MIGRATION_COLUMNS} from list_migrations \
+             where list_id = $1 and state not in ('done', 'failed') \
+             order by created_at, id"
+        )))
+        .bind(list)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(migration_from_row).collect()
+    }
+
+    /// Starts a migration in the caller's transaction, in state `copying`.
+    ///
+    /// Returns false, changing nothing, when the column already has an unfinished migration.
+    pub async fn start_migration_on(
+        tx: &mut Transaction<'_, Postgres>,
+        migration: &NewMigration,
+    ) -> Result<bool, DbError> {
+        let inserted = sqlx::query(
+            "insert into list_migrations \
+                 (id, list_id, job_id, kind, old_id, new_id, rule, source, target, state, total) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'copying', $10) \
+             on conflict (list_id, old_id) where state not in ('done', 'failed') do nothing",
+        )
+        .bind(migration.id)
+        .bind(migration.list)
+        .bind(migration.job)
+        .bind(&migration.kind)
+        .bind(migration.old_id)
+        .bind(migration.new_id)
+        .bind(&migration.rule)
+        .bind(&migration.source)
+        .bind(&migration.target)
+        .bind(migration.total)
+        .execute(&mut **tx)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
+    }
+
+    /// Reads up to `limit` rows after `after`, in id order: `(id, version, source value)`.
+    ///
+    /// Rows in the list's bin are included. The value is JSON, `None` when the cell is empty;
+    /// decimals come as JSON strings so that no digit is lost.
+    pub async fn migration_batch(
+        &self,
+        migration: &ActiveMigration,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<(Uuid, String, Option<Value>)>, DbError> {
+        let source = location(&migration.source)?;
+        let (table, physical) = (&source.table, &source.physical);
+        let rows: Vec<(Uuid, String, Option<Value>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select id, version, \
+                     case when pg_typeof({physical})::text like 'numeric%' \
+                          then to_jsonb({physical}::text) else to_jsonb({physical}) end \
+                 from {table} where ($1::uuid is null or id > $1) order by id limit $2"
+            )))
+            .bind(after)
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await?;
+        Ok(rows)
+    }
+
+    /// Writes one converted batch in one transaction.
+    ///
+    /// A row is written only while its version is still the one it was read with; otherwise it
+    /// was saved since (the save wrote both columns) and is skipped. An unconvertible row gets an
+    /// `unconverted` flag holding its old value, and its item row's `unconverted` marker is
+    /// raised, in the same transaction. The migration row then advances: `last_id` to the
+    /// greatest id of the batch, `copied` by the rows handled (written plus skipped) and
+    /// `unconverted` by the flags added.
+    ///
+    /// Fails if the migration is no longer `copying`.
+    pub async fn write_migration_batch(
+        &self,
+        migration: &ActiveMigration,
+        rows: &[BatchRow],
+    ) -> Result<BatchOutcome, DbError> {
+        let mut outcome = BatchOutcome::default();
+        let Some(last) = rows.iter().map(|row| row.id).max() else {
+            return Ok(outcome);
+        };
+        let target = location(&migration.target)?;
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+        let state: Option<String> =
+            sqlx::query_scalar("select state from list_migrations where id = $1 for update")
+                .bind(migration.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if state.as_deref() != Some(MigrationState::Copying.as_str()) {
+            return Err(DbError::new("migration is not copying"));
+        }
+        for row in rows {
+            let mut update = QueryBuilder::<Postgres>::new(format!(
+                "update {} set {} = ",
+                target.table, target.physical
+            ));
+            match &row.value {
+                BatchValue::Value(value) => push_value(&mut update, value),
+                BatchValue::Empty | BatchValue::Unconvertible { .. } => {
+                    update.push("null");
+                }
+            }
+            update.push(" where id = ").push_bind(row.id);
+            update.push(" and version = ").push_bind(&row.version);
+            let changed = update.build().execute(&mut *tx).await?.rows_affected();
+            if changed == 0 {
+                outcome.skipped += 1;
+                continue;
+            }
+            outcome.written += 1;
+            if let BatchValue::Unconvertible { old } = &row.value {
+                let flag = Flag {
+                    item: row.id,
+                    column: migration.new_id,
+                    reason: FlagReason::Unconverted,
+                    old_value: Some(old.clone()),
+                };
+                flag_on(&mut tx, migration.list_id, &target.table, &[flag]).await?;
+                outcome.unconverted += 1;
+            }
+        }
+        sqlx::query(
+            "update list_migrations set last_id = $2, copied = copied + $3, \
+                 unconverted = unconverted + $4, updated_at = now() where id = $1",
+        )
+        .bind(migration.id)
+        .bind(last)
+        .bind(i64::try_from(outcome.written + outcome.skipped).map_err(DbError::new)?)
+        .bind(i64::try_from(outcome.unconverted).map_err(DbError::new)?)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Moves a migration to a new state, with the error when it failed.
+    pub async fn set_migration_state(
+        &self,
+        id: Uuid,
+        state: MigrationState,
+        error: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "update list_migrations set state = $2, error = $3, updated_at = now() where id = $1",
+        )
+        .bind(id)
+        .bind(state.as_str())
+        .bind(error)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Flags items in the caller's transaction and raises their rows' `unconverted` marker.
+    /// A flag already there for the same item and column is replaced.
+    pub async fn flag_items_on(
+        tx: &mut Transaction<'_, Postgres>,
+        list: Uuid,
+        flags: &[Flag],
+    ) -> Result<(), DbError> {
+        if flags.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(LOCK_TIMEOUT).execute(&mut **tx).await?;
+        let table = list_table(tx, list).await?;
+        flag_on(tx, list, &table, flags).await
+    }
+
+    /// Clears an item's flags on the named columns in the caller's transaction, and lowers the
+    /// row's `unconverted` marker when none remain. Returns how many flags were cleared.
+    pub async fn clear_flags_on(
+        tx: &mut Transaction<'_, Postgres>,
+        list: Uuid,
+        item: Uuid,
+        columns: &[Uuid],
+    ) -> Result<u64, DbError> {
+        sqlx::query(LOCK_TIMEOUT).execute(&mut **tx).await?;
+        let table = list_table(tx, list).await?;
+        let cleared = sqlx::query(
+            "delete from list_item_flags \
+             where list_id = $1 and item_id = $2 and column_id = any($3)",
+        )
+        .bind(list)
+        .bind(item)
+        .bind(columns)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if cleared > 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "update {table} set unconverted = exists \
+                     (select 1 from list_item_flags where list_id = $1 and item_id = $2) \
+                 where id = $2"
+            )))
+            .bind(list)
+            .bind(item)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(cleared)
+    }
+
+    /// An item's flags.
+    pub async fn flags(&self, list: Uuid, item: Uuid) -> Result<Vec<Flag>, DbError> {
+        let rows: Vec<(Uuid, String, Option<Value>)> = sqlx::query_as(
+            "select column_id, reason, old_value from list_item_flags \
+             where list_id = $1 and item_id = $2 order by flagged_at, column_id",
+        )
+        .bind(list)
+        .bind(item)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter()
+            .map(|(column, reason, old_value)| {
+                Ok(Flag {
+                    item,
+                    column,
+                    reason: FlagReason::parse(&reason)?,
+                    old_value,
+                })
+            })
+            .collect()
+    }
+
+    /// How many items of a list carry at least one flag.
+    pub async fn flagged_count(&self, list: Uuid) -> Result<i64, DbError> {
+        sqlx::query_scalar("select count(distinct item_id) from list_item_flags where list_id = $1")
+            .bind(list)
+            .fetch_one(self.pool())
+            .await
+            .map_err(DbError::from)
+    }
+
+    /// Creates a structure job for a type version over the given lists, in running order.
+    pub async fn create_job(
+        &self,
+        type_id: Uuid,
+        type_version: i32,
+        started_by: Option<Uuid>,
+        lists: &[Uuid],
+    ) -> Result<Uuid, DbError> {
+        let job = Uuid::new_v4();
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(
+            "insert into structure_jobs (id, type_id, type_version, started_by) \
+             values ($1, $2, $3, $4)",
+        )
+        .bind(job)
+        .bind(type_id)
+        .bind(type_version)
+        .bind(started_by)
+        .execute(&mut *tx)
+        .await?;
+        for (position, list) in lists.iter().enumerate() {
+            sqlx::query(
+                "insert into structure_job_lists (job_id, list_id, position, state) \
+                 values ($1, $2, $3, 'waiting')",
+            )
+            .bind(job)
+            .bind(list)
+            .bind(i32::try_from(position).map_err(DbError::new)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if lists.is_empty() {
+            sqlx::query("update structure_jobs set finished_at = now() where id = $1")
+                .bind(job)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(job)
+    }
+
+    /// The newest job of a type, with each list's state and migration counts.
+    pub async fn job_progress(&self, type_id: Uuid) -> Result<Option<JobProgress>, DbError> {
+        let job: Option<(Uuid, i32, bool)> = sqlx::query_as(
+            "select id, type_version, finished_at is not null from structure_jobs \
+             where type_id = $1 order by created_at desc, id desc limit 1",
+        )
+        .bind(type_id)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some((job, type_version, finished)) = job else {
+            return Ok(None);
+        };
+        let rows: Vec<(Uuid, i32, String, Option<String>, i64, i64)> = sqlx::query_as(
+            "select jl.list_id, jl.position, jl.state, jl.error, \
+                 coalesce(sum(m.copied), 0)::bigint, coalesce(sum(m.total), 0)::bigint \
+             from structure_job_lists jl \
+             left join list_migrations m on m.job_id = jl.job_id and m.list_id = jl.list_id \
+             where jl.job_id = $1 \
+             group by jl.list_id, jl.position, jl.state, jl.error \
+             order by jl.position",
+        )
+        .bind(job)
+        .fetch_all(self.pool())
+        .await?;
+        let lists = rows
+            .into_iter()
+            .map(|(list, position, state, error, copied, total)| {
+                Ok(JobListProgress {
+                    list,
+                    position,
+                    state: JobListState::parse(&state)?,
+                    error,
+                    copied,
+                    total,
+                })
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        Ok(Some(JobProgress {
+            job,
+            type_version,
+            finished,
+            lists,
+        }))
+    }
+
+    /// The next waiting list to run: the oldest job's lowest position, skipping any job that
+    /// already has a running list (a job copies one list at a time). Nothing is claimed; the
+    /// single worker marks the list running with [`Db::set_job_list_state`].
+    pub async fn next_job_list(&self) -> Result<Option<NextJobList>, DbError> {
+        let next: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "select jl.job_id, jl.list_id from structure_job_lists jl \
+             join structure_jobs j on j.id = jl.job_id \
+             where jl.state = 'waiting' and not exists \
+                 (select 1 from structure_job_lists r \
+                  where r.job_id = jl.job_id and r.state = 'running') \
+             order by j.created_at, j.id, jl.position limit 1",
+        )
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(next.map(|(job, list)| NextJobList { job, list }))
+    }
+
+    /// Sets a job list's state (and error), and stamps the job finished once none of its lists
+    /// is waiting or running.
+    pub async fn set_job_list_state(
+        &self,
+        job: Uuid,
+        list: Uuid,
+        state: JobListState,
+        error: Option<&str>,
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(
+            "update structure_job_lists set state = $3, error = $4 \
+             where job_id = $1 and list_id = $2",
+        )
+        .bind(job)
+        .bind(list)
+        .bind(state.as_str())
+        .bind(error)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "update structure_jobs set finished_at = case when exists \
+                 (select 1 from structure_job_lists \
+                  where job_id = $1 and state in ('waiting', 'running')) \
+                 then null else coalesce(finished_at, now()) end \
+             where id = $1",
+        )
+        .bind(job)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
+mod tests {
+    use revisions::ColumnKind;
+    use serde_json::json;
+    use sqlx::Row;
+    use uuid::Uuid;
+
+    use crate::test_support::TestDb;
+    use crate::{ColumnMap, StructureStep, item_table};
+
+    use super::{
+        BatchRow, BatchValue, Flag, FlagReason, JobListState, MigrationState, NewMigration,
+        SqlValue,
+    };
+
+    struct Fixture {
+        test: TestDb,
+        list: Uuid,
+        table: String,
+        type_id: Uuid,
+        old: Uuid,
+        new: Uuid,
+    }
+
+    /// A list whose item table has a text column `c_1` (old) and a numeric column `c_2` (new).
+    async fn fixture() -> Fixture {
+        let test = TestDb::create().await;
+        let site = Uuid::new_v4();
+        let list = Uuid::new_v4();
+        let type_id = Uuid::new_v4();
+        sqlx::query(
+            "insert into nodes (id, kind, site_id, parent_id, name, created_at) \
+             values ($1, 'site', $1, null, 'Site', now()), \
+                    ($2, 'list', $1, $1, 'List', now())",
+        )
+        .bind(site)
+        .bind(list)
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert nodes");
+        sqlx::query(
+            "insert into content_types \
+                 (id, level_site, name, description, version, record, created_at, created_by) \
+             values ($1, null, 'Type', '', 1, '{}'::jsonb, '', '{}'::jsonb)",
+        )
+        .bind(type_id)
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert type");
+        let table_no: i32 = sqlx::query_scalar(
+            "insert into lists (id, site, content_type) values ($1, $2, $3) returning table_no",
+        )
+        .bind(list)
+        .bind(site)
+        .bind(type_id)
+        .fetch_one(test.db.test_pool())
+        .await
+        .expect("insert list");
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, kind) in [
+            (
+                old,
+                ColumnKind::Text {
+                    multiline: false,
+                    max_length: 255,
+                },
+            ),
+            (
+                new,
+                ColumnKind::Number {
+                    decimals: None,
+                    min: None,
+                    max: None,
+                },
+            ),
+        ] {
+            sqlx::query(
+                "insert into list_columns_def \
+                     (id, name, description, grp, kind, created_at, created_by) \
+                 values ($1, 'C', '', '', $2, '', '{}'::jsonb)",
+            )
+            .bind(id)
+            .bind(serde_json::to_value(kind).expect("serialize kind"))
+            .execute(test.db.test_pool())
+            .await
+            .expect("insert column definition");
+        }
+        let map = |column, number, pg_type: &str| ColumnMap {
+            column,
+            group: None,
+            column_no: number,
+            pg_type: pg_type.into(),
+            indexed: false,
+            unique: false,
+        };
+        test.db
+            .apply_steps(
+                list,
+                0,
+                &[
+                    StructureStep::create_item_table(table_no),
+                    StructureStep::add_column(table_no, None, map(old, 1, "text"), false),
+                    StructureStep::add_column(table_no, None, map(new, 2, "numeric"), false),
+                ],
+            )
+            .await
+            .expect("create tables");
+        Fixture {
+            test,
+            list,
+            table: item_table(table_no),
+            type_id,
+            old,
+            new,
+        }
+    }
+
+    impl Fixture {
+        async fn item(&self, version: &str, old: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "insert into {} (id, version, type_version, created_at, created_by, \
+                     modified_at, modified_by, c_1) \
+                 values ($1, $2, 1, now(), $3, now(), $3, $4)",
+                self.table
+            )))
+            .bind(id)
+            .bind(version)
+            .bind(Uuid::new_v4())
+            .bind(old)
+            .execute(self.test.db.test_pool())
+            .await
+            .expect("insert item");
+            id
+        }
+
+        fn new_migration(&self, kind: &str, old: Uuid, new: Uuid) -> NewMigration {
+            NewMigration {
+                id: Uuid::new_v4(),
+                list: self.list,
+                job: None,
+                kind: kind.into(),
+                old_id: old,
+                new_id: new,
+                rule: json!({"rule": "plain"}),
+                source: json!({"table": self.table, "physical": "c_1", "group_id": null}),
+                target: json!({"table": self.table, "physical": "c_2", "group_id": null}),
+                total: 3,
+            }
+        }
+
+        async fn start(&self, kind: &str, old: Uuid, new: Uuid) -> bool {
+            let mut tx = self.test.db.test_pool().begin().await.expect("begin");
+            let started =
+                crate::Db::start_migration_on(&mut tx, &self.new_migration(kind, old, new))
+                    .await
+                    .expect("start migration");
+            tx.commit().await.expect("commit");
+            started
+        }
+
+        async fn unconverted(&self, item: Uuid) -> bool {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "select unconverted from {} where id = $1",
+                self.table
+            )))
+            .bind(item)
+            .fetch_one(self.test.db.test_pool())
+            .await
+            .expect("read marker")
+        }
+    }
+
+    #[tokio::test]
+    async fn one_active_migration_per_column() {
+        let fx = fixture().await;
+        assert!(fx.start("column", fx.old, fx.new).await);
+        assert!(!fx.start("column", fx.old, Uuid::new_v4()).await);
+        // A rule row on the same column is one more migration of it.
+        assert!(!fx.start("rule", fx.old, fx.old).await);
+        // Another column is unaffected, and a rule row is a valid kind.
+        let other = Uuid::new_v4();
+        assert!(fx.start("rule", other, other).await);
+        assert_eq!(
+            fx.test
+                .db
+                .active_migrations(fx.list)
+                .await
+                .expect("active")
+                .len(),
+            2
+        );
+        // Once the first is done, the column may be migrated again.
+        let first = fx.test.db.active_migrations(fx.list).await.expect("active")[0].id;
+        fx.test
+            .db
+            .set_migration_state(first, MigrationState::Done, None)
+            .await
+            .expect("finish");
+        assert!(fx.start("column", fx.old, Uuid::new_v4()).await);
+    }
+
+    #[tokio::test]
+    async fn batch_skips_rows_saved_since_read() {
+        let fx = fixture().await;
+        let (a, b, c) = (
+            fx.item("v1", "1").await,
+            fx.item("v1", "oops").await,
+            fx.item("v1", "3").await,
+        );
+        fx.start("column", fx.old, fx.new).await;
+        let migration = fx.test.db.active_migrations(fx.list).await.expect("active")[0].clone();
+        let mut read = fx
+            .test
+            .db
+            .migration_batch(&migration, None, 10)
+            .await
+            .expect("read");
+        read.sort_by_key(|(id, _, _)| *id);
+        assert_eq!(read.len(), 3);
+        assert!(
+            read.iter().any(|(id, version, value)| *id == a
+                && version == "v1"
+                && *value == Some(json!("1")))
+        );
+        // c is saved after it was read.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update {} set version = 'v2', c_1 = '30', c_2 = 30 where id = $1",
+            fx.table
+        )))
+        .bind(c)
+        .execute(fx.test.db.test_pool())
+        .await
+        .expect("save c");
+        let rows: Vec<BatchRow> = read
+            .iter()
+            .map(|(id, version, _)| BatchRow {
+                id: *id,
+                version: version.clone(),
+                value: if *id == b {
+                    BatchValue::Unconvertible { old: json!("oops") }
+                } else {
+                    BatchValue::Value(SqlValue::Decimal("99".into()))
+                },
+            })
+            .collect();
+        let outcome = fx
+            .test
+            .db
+            .write_migration_batch(&migration, &rows)
+            .await
+            .expect("write");
+        assert_eq!(
+            (outcome.written, outcome.skipped, outcome.unconverted),
+            (2, 1, 1)
+        );
+
+        let value = |item| {
+            let table = fx.table.clone();
+            let pool = fx.test.db.test_pool().clone();
+            async move {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "select c_2::text from {table} where id = $1"
+                )))
+                .bind(item)
+                .fetch_one(&pool)
+                .await
+                .expect("read value")
+                .get::<Option<String>, _>(0)
+            }
+        };
+        assert_eq!(value(a).await.as_deref(), Some("99"));
+        assert_eq!(value(b).await, None);
+        // The save's value wins over the copy's.
+        assert_eq!(value(c).await.as_deref(), Some("30"));
+
+        let flags = fx.test.db.flags(fx.list, b).await.expect("flags");
+        assert_eq!(
+            flags,
+            vec![Flag {
+                item: b,
+                column: fx.new,
+                reason: FlagReason::Unconverted,
+                old_value: Some(json!("oops")),
+            }]
+        );
+        assert!(fx.unconverted(b).await);
+        assert!(!fx.unconverted(a).await);
+        assert_eq!(fx.test.db.flagged_count(fx.list).await.expect("count"), 1);
+
+        let after = fx.test.db.active_migrations(fx.list).await.expect("active")[0].clone();
+        assert_eq!((after.copied, after.unconverted), (3, 1));
+        assert_eq!(after.last_id, read.iter().map(|(id, _, _)| *id).max());
+        // The next page starts after it.
+        assert!(
+            fx.test
+                .db
+                .migration_batch(&after, after.last_id, 10)
+                .await
+                .expect("next page")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn flags_keep_the_row_flag_in_step() {
+        let fx = fixture().await;
+        let item = fx.item("v1", "x").await;
+        let other = Uuid::new_v4();
+        let flag = |column, reason| Flag {
+            item,
+            column,
+            reason,
+            old_value: None,
+        };
+        let mut tx = fx.test.db.test_pool().begin().await.expect("begin");
+        crate::Db::flag_items_on(
+            &mut tx,
+            fx.list,
+            &[
+                flag(fx.new, FlagReason::Required),
+                flag(other, FlagReason::Unique),
+            ],
+        )
+        .await
+        .expect("flag");
+        tx.commit().await.expect("commit");
+        assert!(fx.unconverted(item).await);
+        assert_eq!(
+            fx.test.db.flags(fx.list, item).await.expect("flags").len(),
+            2
+        );
+
+        // One flag cleared: the row stays flagged.
+        let mut tx = fx.test.db.test_pool().begin().await.expect("begin");
+        let cleared = crate::Db::clear_flags_on(&mut tx, fx.list, item, &[fx.new])
+            .await
+            .expect("clear");
+        assert_eq!(cleared, 1);
+        tx.commit().await.expect("commit");
+        assert!(fx.unconverted(item).await);
+
+        // The last one cleared: the row is unflagged, and a rolled-back clear changes nothing.
+        let mut tx = fx.test.db.test_pool().begin().await.expect("begin");
+        crate::Db::clear_flags_on(&mut tx, fx.list, item, &[other])
+            .await
+            .expect("clear");
+        tx.rollback().await.expect("rollback");
+        assert!(fx.unconverted(item).await);
+        let mut tx = fx.test.db.test_pool().begin().await.expect("begin");
+        crate::Db::clear_flags_on(&mut tx, fx.list, item, &[other])
+            .await
+            .expect("clear");
+        tx.commit().await.expect("commit");
+        assert!(!fx.unconverted(item).await);
+        assert_eq!(fx.test.db.flagged_count(fx.list).await.expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn job_lists_run_in_position_order() {
+        let fx = fixture().await;
+        let lists = [fx.list, Uuid::new_v4(), Uuid::new_v4()];
+        // Two more real lists so the foreign keys hold.
+        for list in &lists[1..] {
+            sqlx::query(
+                "insert into nodes (id, kind, site_id, parent_id, name, created_at) \
+                 select $1, 'list', site_id, site_id, left($1::text, 8), now() from nodes where id = $2",
+            )
+            .bind(list)
+            .bind(fx.list)
+            .execute(fx.test.db.test_pool())
+            .await
+            .expect("insert node");
+            sqlx::query(
+                "insert into lists (id, site, content_type) \
+                 select $1, site, content_type from lists where id = $2",
+            )
+            .bind(list)
+            .bind(fx.list)
+            .execute(fx.test.db.test_pool())
+            .await
+            .expect("insert list");
+        }
+        assert!(fx.test.db.next_job_list().await.expect("none").is_none());
+        let job = fx
+            .test
+            .db
+            .create_job(fx.type_id, 2, None, &lists)
+            .await
+            .expect("create job");
+        let db = &fx.test.db;
+        for (index, list) in lists.iter().enumerate() {
+            let next = db.next_job_list().await.expect("next").expect("a list");
+            assert_eq!((next.job, next.list), (job, *list), "position {index}");
+            db.set_job_list_state(job, *list, JobListState::Running, None)
+                .await
+                .expect("run");
+            // One list runs at a time.
+            assert!(db.next_job_list().await.expect("blocked").is_none());
+            let progress = db
+                .job_progress(fx.type_id)
+                .await
+                .expect("progress")
+                .expect("job");
+            assert!(!progress.finished);
+            let state = if index == 1 {
+                JobListState::Failed
+            } else {
+                JobListState::Done
+            };
+            let error = (index == 1).then_some("lock timeout");
+            db.set_job_list_state(job, *list, state, error)
+                .await
+                .expect("finish list");
+        }
+        assert!(db.next_job_list().await.expect("none left").is_none());
+        let progress = db
+            .job_progress(fx.type_id)
+            .await
+            .expect("progress")
+            .expect("job");
+        assert!(progress.finished);
+        assert_eq!(progress.type_version, 2);
+        let states: Vec<_> = progress
+            .lists
+            .iter()
+            .map(|l| (l.position, l.state))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                (0, JobListState::Done),
+                (1, JobListState::Failed),
+                (2, JobListState::Done)
+            ]
+        );
+        assert_eq!(progress.lists[1].error.as_deref(), Some("lock timeout"));
+    }
+}

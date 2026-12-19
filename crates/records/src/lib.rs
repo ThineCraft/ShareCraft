@@ -21,6 +21,7 @@ mod groups;
 mod insights;
 mod libraries;
 mod links;
+mod list_migrations;
 mod list_query;
 mod list_schema;
 mod list_tables;
@@ -89,6 +90,10 @@ pub use libraries::{
     is_extension, validate_library_fields, validate_library_settings,
 };
 pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
+pub use list_migrations::{
+    ActiveMigration, BatchOutcome, BatchRow, BatchValue, Flag, FlagReason, JobListProgress,
+    JobListState, JobProgress, MigrationState, NewMigration, NextJobList,
+};
 pub use list_query::{
     ItemQuery, QueryError, QueryResult, query_now, query_time_zone, relative_bounds,
 };
