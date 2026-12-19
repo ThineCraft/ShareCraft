@@ -55,7 +55,7 @@ const TYPE_ERRORS = Object.freeze({
 });
 const COLUMN_ERRORS = Object.freeze({
   invalid_structure: 'Check the name and the settings for this kind, then try again.',
-  kind_change_not_yet: 'The kind and its saved settings cannot be changed yet.',
+  no_conversion: 'Values of that kind cannot be turned into the new kind.',
   forbidden: 'You no longer have permission to change columns at this level.',
 });
 const MISSING_SITE = 'This site does not exist, or you do not have access to it.';

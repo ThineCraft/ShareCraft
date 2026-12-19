@@ -800,6 +800,86 @@ pub async fn check_limited(
     }))
 }
 
+/// Works out what changing a shared column's kind in the gallery would do, for
+/// `POST /api/columns/{id}/check`: how many types, lists and live items it reaches, and how many
+/// values cannot be converted (with the first sample items from lists the caller can see).
+///
+/// # Errors
+/// Returns `Forbidden` without the column's owner level, `NoConversion` when no rule links the two
+/// kinds, `InvalidRequest` for a column that was replaced already, or a Git or database failure.
+pub async fn check_column(
+    state: &AppState,
+    actor: &User,
+    column: Uuid,
+    kind: ColumnKind,
+    renames: BTreeMap<String, Option<String>>,
+) -> Result<Value, ListError> {
+    check_column_limited(state, actor, column, kind, renames, CHECK_LIMIT).await
+}
+
+/// [`check_column`] with another most-rows limit, for tests that cannot make millions of rows.
+///
+/// # Errors
+/// As [`check_column`].
+pub async fn check_column_limited(
+    state: &AppState,
+    actor: &User,
+    column: Uuid,
+    kind: ColumnKind,
+    renames: BTreeMap<String, Option<String>>,
+    limit: u64,
+) -> Result<Value, ListError> {
+    let Some(plan) = schema::plan_column_kind(state, actor, column, kind, &renames).await? else {
+        return Ok(json!({
+            "in_place": true,
+            "types": 0,
+            "lists": 0,
+            "items": 0,
+            "unconvertible": 0,
+            "counted": true,
+            "sample": [],
+        }));
+    };
+    let mut reaches: Vec<Reach> = Vec::new();
+    let mut seen = HashSet::new();
+    for type_id in &plan.introducers {
+        for reach in reached(state, *type_id).await? {
+            if seen.insert(reach.list) {
+                reaches.push(reach);
+            }
+        }
+    }
+    for reach in &mut reaches {
+        reach.visible = tree::visible(state.db(), actor, NodeId(reach.list))
+            .await
+            .is_ok_and(|(node, _)| !node.deleted);
+    }
+    let items = live_items(state, &reaches).await?;
+    let mut budget = Budget {
+        seen: 0,
+        limit,
+        spent: false,
+    };
+    let (hits, counted) = count_unconvertible(
+        state,
+        &reaches,
+        plan.old.id,
+        &plan.old.kind,
+        &plan.rule,
+        &mut budget,
+    )
+    .await?;
+    Ok(json!({
+        "in_place": false,
+        "types": plan.updated.len(),
+        "lists": reaches.len(),
+        "items": items,
+        "unconvertible": hits.count,
+        "counted": counted,
+        "sample": sample_json(state, &reaches, &hits.sample).await?,
+    }))
+}
+
 /// One step of a list's edits, in the form types are written in.
 pub(super) enum Op {
     Add {
@@ -831,6 +911,27 @@ pub(super) struct Planned {
     pub ops: Vec<Op>,
     /// One for each kind change; the rule is made later from the two columns' kinds.
     pub replaced: Vec<NewReplacement>,
+}
+
+/// The use of a field once the column `new` replaces its column: the same use, with the default
+/// following the values: kept when it converts to a value, dropped when it is empty or does not
+/// fit. A default of null (emptied on purpose) stays.
+pub(super) fn replacement_field(
+    old: &FieldUse,
+    new: Uuid,
+    rule: &table_core::convert::ConvertRule,
+) -> FieldUse {
+    let mut field = old.clone();
+    field.column = new;
+    field.default = match old.default.as_ref() {
+        Some(Value::Null) => Some(Value::Null),
+        Some(default) => match convert(rule, default) {
+            Converted::Value(value) => Some(value),
+            Converted::Empty | Converted::Unconvertible => None,
+        },
+        None => None,
+    };
+    field
 }
 
 /// Turns the edits into steps, once, for a new derived type and for an update of the type alike.
@@ -948,18 +1049,7 @@ pub(super) fn plan(
                 schema::validate_column(&record)?;
                 let rule = rule_for(&old.column.kind, kind, choice_renames)
                     .map_err(|_| ListError::NoConversion)?;
-                let mut field = old.uses.clone();
-                field.column = id;
-                // The default follows the values: kept when it converts to a value, dropped when
-                // it is empty or does not fit. A default of null (emptied on purpose) stays.
-                field.default = match old.uses.default.as_ref() {
-                    Some(Value::Null) => Some(Value::Null),
-                    Some(default) => match convert(&rule, default) {
-                        Converted::Value(value) => Some(value),
-                        Converted::Empty | Converted::Unconvertible => None,
-                    },
-                    None => None,
-                };
+                let field = replacement_field(&old.uses, id, &rule);
                 planned.columns.push(record);
                 planned.ops.push(Op::Replace {
                     old: *column,

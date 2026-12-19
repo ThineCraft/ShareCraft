@@ -146,6 +146,10 @@ pub(crate) fn router() -> Router<AppState> {
             patch(list_schema::change_column).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
         )
         .route(
+            "/columns/{id}/check",
+            post(list_schema::check_column).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route(
             "/types",
             get(list_schema::types)
                 .post(list_schema::create_type)

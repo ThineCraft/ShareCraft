@@ -122,7 +122,7 @@ fn column_from_row(row: &PgRow) -> Result<ColumnRow, sqlx::Error> {
                 .try_get::<Option<Value>, _>("changed_at")?
                 .map(decode)
                 .transpose()?,
-            replaced_by: None,
+            replaced_by: row.try_get("replaced_by")?,
         },
     })
 }
@@ -154,12 +154,14 @@ const LIST_COLUMNS: &str = "id, site, content_type, database, table_no, next_col
 async fn upsert_column_on(conn: &mut PgConnection, record: &ColumnRecord) -> Result<(), DbError> {
     sqlx::query(
         "insert into list_columns_def \
-             (id, level_site, name, description, grp, kind, created_at, created_by, changed_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             (id, level_site, name, description, grp, kind, created_at, created_by, changed_at, \
+              replaced_by) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          on conflict (id) do update set level_site = excluded.level_site, \
              name = excluded.name, description = excluded.description, grp = excluded.grp, \
              kind = excluded.kind, created_at = excluded.created_at, \
-             created_by = excluded.created_by, changed_at = excluded.changed_at",
+             created_by = excluded.created_by, changed_at = excluded.changed_at, \
+             replaced_by = excluded.replaced_by",
     )
     .bind(record.id)
     .bind(level_site(&record.level))
@@ -170,6 +172,7 @@ async fn upsert_column_on(conn: &mut PgConnection, record: &ColumnRecord) -> Res
     .bind(&record.created.at)
     .bind(json(&record.created.by)?)
     .bind(record.changed.as_ref().map(json).transpose()?)
+    .bind(record.replaced_by)
     .execute(conn)
     .await?;
     Ok(())
@@ -464,7 +467,7 @@ impl Db {
     pub async fn columns(&self, site: Option<Uuid>) -> Result<Vec<ColumnRow>, DbError> {
         let rows = sqlx::query(
             "select id, level_site, name, description, grp, kind, created_at, created_by, \
-                    changed_at from list_columns_def \
+                    changed_at, replaced_by from list_columns_def \
              where level_site is null or level_site = $1 \
              order by lower(name), id",
         )
@@ -497,7 +500,7 @@ impl Db {
     pub async fn column(&self, id: Uuid) -> Result<Option<ColumnRow>, DbError> {
         let row = sqlx::query(
             "select id, level_site, name, description, grp, kind, created_at, created_by, \
-                    changed_at from list_columns_def where id = $1",
+                    changed_at, replaced_by from list_columns_def where id = $1",
         )
         .bind(id)
         .fetch_optional(self.pool())

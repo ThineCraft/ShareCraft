@@ -1,5 +1,7 @@
 //! HTTP routes for reusable columns and content types.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -14,7 +16,8 @@ use uuid::Uuid;
 use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
-use crate::lists::schema::{self, ColumnEdit, NewColumn, NewType, TypeEdit};
+use crate::lists::schema::{self, ColumnChange, ColumnEdit, NewColumn, NewType, TypeEdit};
+use crate::lists::structure_edit;
 use crate::tree;
 
 /// The optional site selecting site-level definitions; absent selects organisation definitions.
@@ -24,20 +27,36 @@ pub(crate) struct LevelQuery {
     site: Option<String>,
 }
 
+/// The query of `GET /api/columns`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ColumnsQuery {
+    site: Option<String>,
+    /// `1` also lists the columns a kind change replaced.
+    replaced: Option<String>,
+}
+
 /// `GET /api/columns?site=<id>`: organisation columns, plus that site's columns when selected.
+/// A column that a kind change replaced is left out unless `replaced=1`.
 pub(crate) async fn columns(
     State(state): State<AppState>,
     signed: Signed,
-    Query(query): Query<LevelQuery>,
+    Query(query): Query<ColumnsQuery>,
 ) -> Result<Json<Vec<revisions::ColumnRecord>>, ApiError> {
     let site = query.site.as_deref().map(parse_id).transpose()?;
+    let with_replaced = query.replaced.as_deref() == Some("1");
     authorize_read(&state, &signed.session.user, site).await?;
     let rows = state
         .db()
         .columns(site)
         .await
         .map_err(|error| ApiError::unavailable(&error))?;
-    Ok(Json(rows.into_iter().map(|row| row.record).collect()))
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| row.record)
+            .filter(|record| with_replaced || record.replaced_by.is_none())
+            .collect(),
+    ))
 }
 
 /// The body of `POST /api/columns`.
@@ -88,19 +107,27 @@ pub(crate) struct ColumnEditBody {
     description: Option<String>,
     group: Option<String>,
     kind: Option<ColumnKind>,
+    /// Between choice kinds, the new name of each renamed choice, or `null` for a removed one.
+    #[serde(default)]
+    choice_renames: BTreeMap<String, Option<String>>,
 }
 
-/// `PATCH /api/columns/{id}`: changes the supported display settings of one column.
+/// `PATCH /api/columns/{id}`: changes one column.
+///
+/// A change that keeps every old value answers the changed column. A kind change that does not
+/// makes a new column that replaces this one in every type that uses it, and answers
+/// `{column, replaced, job, jobs}`: the new column, the id of the old one, the first job that
+/// converts the types' lists (or `null`) and all of the jobs.
 pub(crate) async fn change_column(
     State(state): State<AppState>,
     signed: Signed,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<ColumnEditBody>,
-) -> Result<Json<revisions::ColumnRecord>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let id = parse_id(&id)?;
     let actor = signed.session.user;
     to_completion(async move {
-        schema::change_column(
+        let changed = schema::change_column(
             &state,
             &actor,
             id,
@@ -109,11 +136,55 @@ pub(crate) async fn change_column(
                 description: body.description,
                 group: body.group,
                 kind: body.kind,
+                choice_renames: body.choice_renames,
             },
         )
         .await
-        .map(Json)
-        .map_err(ApiError::from)
+        .map_err(ApiError::from)?;
+        let answer = match changed {
+            ColumnChange::InPlace(record) => serde_json::to_value(&record),
+            ColumnChange::Replaced {
+                column,
+                replaced,
+                jobs,
+            } => serde_json::to_value(&column).map(|column| {
+                json!({
+                    "column": column,
+                    "replaced": replaced,
+                    "job": jobs.first(),
+                    "jobs": jobs,
+                })
+            }),
+        };
+        answer.map(Json).map_err(|_| ApiError::InvalidRequest)
+    })
+    .await
+}
+
+/// The body of `POST /api/columns/{id}/check`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ColumnCheckBody {
+    kind: ColumnKind,
+    #[serde(default)]
+    choice_renames: BTreeMap<String, Option<String>>,
+}
+
+/// `POST /api/columns/{id}/check`: what changing the column's kind would do, without doing it:
+/// `{types, lists, items, unconvertible, counted, sample}`. Needs the column's owner level.
+pub(crate) async fn check_column(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody<ColumnCheckBody>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    let actor = signed.session.user;
+    to_completion(async move {
+        structure_edit::check_column(&state, &actor, id, body.kind, body.choice_renames)
+            .await
+            .map(Json)
+            .map_err(ApiError::from)
     })
     .await
 }

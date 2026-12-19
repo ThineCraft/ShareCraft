@@ -12,6 +12,7 @@ use revisions::{
 use serde::Deserialize;
 use serde_json::json;
 use table_core::DecimalParts;
+use table_core::convert::{ConvertRule, in_place, rule_for};
 use uuid::Uuid;
 
 use super::structure::{resolve_for_save, resolve_for_serving};
@@ -44,8 +45,27 @@ pub struct ColumnEdit {
     pub description: Option<String>,
     /// A replacement gallery group.
     pub group: Option<String>,
-    /// Replacement settings. The value kind itself cannot change yet.
+    /// A replacement kind or settings. A change that keeps every old value stays in place; any
+    /// other makes a new column that replaces this one in every type that uses it.
     pub kind: Option<ColumnKind>,
+    /// Between choice kinds, the new name of each renamed choice, or `null` for a removed one.
+    pub choice_renames: BTreeMap<String, Option<String>>,
+}
+
+/// What a change to a shared column did.
+#[derive(Clone, Debug)]
+pub enum ColumnChange {
+    /// The column was edited where it stands.
+    InPlace(ColumnRecord),
+    /// A new column replaced it in every type that used it.
+    Replaced {
+        /// The new column.
+        column: ColumnRecord,
+        /// The column that was replaced.
+        replaced: Uuid,
+        /// The jobs that convert the types' lists, one for each type that introduced the column.
+        jobs: Vec<Uuid>,
+    },
 }
 
 /// The fields supplied when a content type is created.
@@ -185,20 +205,34 @@ pub async fn create_column(
     Ok(record)
 }
 
-/// Changes a reusable column. Kind conversions and narrowing settings are deferred.
+/// Changes a reusable column.
+///
+/// A kind change that keeps every old value (see `table_core::convert::in_place`) is made where
+/// the column stands. Any other makes a new column with the old one's name, group and description
+/// that replaces it, in one schema commit, in every type that uses it; one job for each type
+/// that introduced the column converts that type's lists.
 ///
 /// # Errors
-/// Returns an access, kind-change, Git, or database failure.
+/// Returns an access failure (the column's owner level, and the right to manage every type that
+/// uses the column, are checked before anything is written), `NoConversion` when no rule links
+/// the two kinds, or a structure, Git, or database failure.
 pub async fn change_column(
     state: &AppState,
     actor: &User,
     id: Uuid,
     edit: ColumnEdit,
-) -> Result<ColumnRecord, ListError> {
-    let _turn = state.tree_lock().lock().await;
-    let (columns, _) = read_schema(state).await?;
+) -> Result<ColumnChange, ListError> {
+    let turn = state.tree_lock().lock().await;
+    let (columns, types) = read_schema(state).await?;
     let before = columns.get(&id).cloned().ok_or(AccessError::NotFound)?;
     authorize(state, actor, &before.level).await?;
+    let replacing = edit
+        .kind
+        .as_ref()
+        .is_some_and(|kind| !in_place(&before.kind, kind));
+    if replacing {
+        return replace_column(state, actor, turn, (columns, types), before, edit).await;
+    }
     let mut record = before.clone();
     if let Some(name) = edit.name {
         record.name = name;
@@ -210,9 +244,6 @@ pub async fn change_column(
         record.group = group;
     }
     if let Some(kind) = edit.kind {
-        if !allowed_kind_edit(&record.kind, &kind) {
-            return Err(ListError::KindChange);
-        }
         record.kind = kind;
     }
     let author = author_of(actor);
@@ -258,7 +289,354 @@ pub async fn change_column(
         }
         return Err(error.into());
     }
-    Ok(record)
+    Ok(ColumnChange::InPlace(record))
+}
+
+/// Every type that uses a column, rewritten to use its replacement, and the new column.
+pub(super) struct GalleryPlan {
+    /// The column being replaced, marked as replaced.
+    pub old: ColumnRecord,
+    /// The column that takes its place.
+    pub new: ColumnRecord,
+    /// The rule that converts the old column's values.
+    pub rule: ConvertRule,
+    /// The types that hold the column in their own record, as they were.
+    pub before: Vec<TypeRecord>,
+    /// The same types, at their next version.
+    pub updated: Vec<TypeRecord>,
+    /// The types that bring the column in (it is not inherited): each holds a replacement, and
+    /// its lists, with those of the types derived from it, are converted by one job.
+    pub introducers: Vec<Uuid>,
+}
+
+type ColumnMap = HashMap<Uuid, ColumnRecord>;
+type TypeMap = HashMap<Uuid, TypeRecord>;
+
+/// Swaps the field of `old` for the field of `new` in these fields and groups, converting the
+/// default; whether there was one.
+fn swap_in_fields(
+    fields: &mut [FieldUse],
+    groups: &mut [GroupDef],
+    (old, new): (Uuid, Uuid),
+    rule: &ConvertRule,
+) -> bool {
+    let mut found = false;
+    for field in fields.iter_mut().filter(|field| field.column == old) {
+        *field = structure_edit::replacement_field(field, new, rule);
+        found = true;
+    }
+    for group in groups.iter_mut() {
+        found |= swap_in_fields(&mut group.fields, &mut group.groups, (old, new), rule);
+    }
+    found
+}
+
+/// Swaps the column in a derived type's own changes; whether it was named there.
+fn swap_in_changes(changes: &mut [TypeChange], pair: (Uuid, Uuid), rule: &ConvertRule) -> bool {
+    let mut found = false;
+    for change in changes.iter_mut() {
+        match change {
+            TypeChange::AddField { field, .. } if field.column == pair.0 => {
+                *field = structure_edit::replacement_field(field, pair.1, rule);
+                found = true;
+            }
+            TypeChange::AddGroup { group, .. } => {
+                found |= swap_in_fields(&mut group.fields, &mut group.groups, pair, rule);
+            }
+            TypeChange::ChangeUse { column, field } if *column == pair.0 => {
+                *column = pair.1;
+                *field = structure_edit::replacement_field(field, pair.1, rule);
+                found = true;
+            }
+            TypeChange::Remove { id } if *id == pair.0 => {
+                *id = pair.1;
+                found = true;
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Plans the replacement of `old` by `new`, which holds the new kind, in every type that names it.
+///
+/// A type that names the column in its own record (its fields, or its changes) is rewritten to
+/// name the new column, and its version goes up. One that also brings the column in (it is not
+/// inherited) holds the replacement, built here with the rule between the two kinds.
+fn plan_kind_change(
+    columns: &ColumnMap,
+    types: &TypeMap,
+    old: &ColumnRecord,
+    new: ColumnRecord,
+    renames: &BTreeMap<String, Option<String>>,
+    author: &Author,
+) -> Result<GalleryPlan, ListError> {
+    validate_column(&new)?;
+    let rule = rule_for(&old.kind, &new.kind, renames).map_err(|_| ListError::NoConversion)?;
+    let mut closed = old.clone();
+    closed.replaced_by = Some(new.id);
+    closed.changed = Some(stamp(author));
+    let mut after_columns = columns.clone();
+    after_columns.insert(new.id, new.clone());
+    after_columns.insert(closed.id, closed.clone());
+    let mut named: Vec<&TypeRecord> = types.values().collect();
+    named.sort_by_cached_key(|record| (record.name.to_lowercase(), record.id));
+    let mut after_types = types.clone();
+    let (mut before, mut updated, mut introducers) = (Vec::new(), Vec::new(), Vec::new());
+    for record in named {
+        let mut next = record.clone();
+        let pair = (old.id, new.id);
+        let mut found = swap_in_fields(&mut next.fields, &mut next.groups, pair, &rule);
+        found |= swap_in_changes(&mut next.changes, pair, &rule);
+        if !found {
+            continue;
+        }
+        let before_resolved = resolve(record.id, types, columns)?;
+        let introduces = before_resolved.field(old.id).is_some()
+            && match record.parent {
+                None => true,
+                Some(parent) => resolve(parent, types, columns)?.field(old.id).is_none(),
+            };
+        next.version = next.version.checked_add(1).ok_or(ListError::TypeChanged)?;
+        next.changed = Some(stamp(author));
+        if introduces {
+            let requested = NewReplacement {
+                old: old.id,
+                new: new.id,
+                renames: renames.clone(),
+            };
+            let replacement = checked_replacement(
+                &requested,
+                &after_columns,
+                &before_resolved,
+                &next.replaced,
+                next.version,
+            )?;
+            next.replaced.push(replacement);
+            introducers.push(next.id);
+        }
+        validate_type(&next)?;
+        after_types.insert(next.id, next.clone());
+        before.push(record.clone());
+        updated.push(next);
+    }
+    for record in &updated {
+        resolve_for_save(record.id, &after_types, &after_columns)?;
+        for descendant in descendants_of(record.id, &after_types) {
+            resolve(descendant, &after_types, &after_columns)?;
+        }
+    }
+    Ok(GalleryPlan {
+        old: closed,
+        new,
+        rule,
+        before,
+        updated,
+        introducers,
+    })
+}
+
+/// Reads the schema and plans a kind change of one gallery column; `None` when the new kind keeps
+/// every old value (the change is made in place).
+///
+/// # Errors
+/// Returns `NotFound` for an unknown column, `Forbidden` without the column's owner level,
+/// `InvalidRequest` for a column replaced already, `NoConversion`, or a structure or Git failure.
+pub(super) async fn plan_column_kind(
+    state: &AppState,
+    actor: &User,
+    id: Uuid,
+    kind: ColumnKind,
+    renames: &BTreeMap<String, Option<String>>,
+) -> Result<Option<GalleryPlan>, ListError> {
+    let (columns, types) = read_schema(state).await?;
+    let old = columns.get(&id).cloned().ok_or(AccessError::NotFound)?;
+    authorize(state, actor, &old.level).await?;
+    if in_place(&old.kind, &kind) {
+        return Ok(None);
+    }
+    if old.replaced_by.is_some() {
+        return Err(ListError::InvalidRequest);
+    }
+    let author = author_of(actor);
+    let new = ColumnRecord {
+        id: Uuid::new_v4(),
+        kind,
+        created: stamp(&author),
+        changed: None,
+        replaced_by: None,
+        ..old.clone()
+    };
+    plan_kind_change(&columns, &types, &old, new, renames, &author).map(Some)
+}
+
+/// Makes the replacement of a column the edit changes the kind of. The tree turn is held until
+/// the change is committed.
+async fn replace_column(
+    state: &AppState,
+    actor: &User,
+    turn: tokio::sync::MutexGuard<'_, ()>,
+    (columns, types): (ColumnMap, TypeMap),
+    before: ColumnRecord,
+    edit: ColumnEdit,
+) -> Result<ColumnChange, ListError> {
+    let Some(kind) = edit.kind else {
+        return Err(ListError::InvalidRequest);
+    };
+    if before.replaced_by.is_some() {
+        return Err(ListError::InvalidRequest);
+    }
+    let author = author_of(actor);
+    let new = ColumnRecord {
+        id: Uuid::new_v4(),
+        name: edit.name.unwrap_or_else(|| before.name.clone()),
+        description: edit
+            .description
+            .unwrap_or_else(|| before.description.clone()),
+        group: edit.group.unwrap_or_else(|| before.group.clone()),
+        kind,
+        created: stamp(&author),
+        changed: None,
+        replaced_by: None,
+        level: before.level.clone(),
+        schema: before.schema,
+    };
+    let plan = plan_kind_change(
+        &columns,
+        &types,
+        &before,
+        new,
+        &edit.choice_renames,
+        &author,
+    )?;
+    // The caller must manage every type that is rewritten, before anything is written.
+    for record in &plan.updated {
+        authorize(state, actor, &record.level).await?;
+    }
+    let expected_tip = schema_tip(state).await?;
+    let mut written = vec![plan.old.clone(), plan.new.clone()];
+    written.sort_by_key(|record| record.id);
+    let revision = write_both(
+        state,
+        author.clone(),
+        format!("Change the kind of column {}", plan.new.name),
+        expected_tip,
+        (written.clone(), plan.updated.clone()),
+        (Vec::new(), Vec::new()),
+    )
+    .await?;
+    // As in `change_type`: the jobs and their waiting list rows are made before the new type
+    // versions are committed to the database, where structure runs read them. A job for a type
+    // with no list is not made. One job for each type, because a job belongs to one type.
+    let mut jobs = Vec::new();
+    for id in &plan.introducers {
+        if let Some(record) = plan.updated.iter().find(|record| record.id == *id)
+            && let Some(job) = start_job(state, actor, record).await
+        {
+            jobs.push(job);
+        }
+    }
+    let applied = state
+        .db()
+        .apply_schema_change(
+            &written,
+            &plan.updated,
+            actor.id,
+            &plan.old.level,
+            NewEvent {
+                kind: "column.replaced",
+                actor: Some(actor.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": plan.old.id, "replaced_by": plan.new.id }),
+            },
+            &revision.to_string(),
+        )
+        .await;
+    if let Err(error) = applied {
+        if take_back_after_apply_failure(&error) {
+            for job in &jobs {
+                if let Err(delete_error) = state.db().delete_job(*job).await {
+                    eprintln!("sharecraft-server: job {job} could not be deleted: {delete_error}");
+                }
+            }
+            take_back_replacement(state, author, revision, &plan).await;
+        } else {
+            eprintln!(
+                "sharecraft-server: column replacement {} may or may not be in the database: \
+                 {error}",
+                plan.old.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
+        return Err(error.into());
+    }
+    if !jobs.is_empty() {
+        claim_first_turns(state).await;
+    }
+    drop(turn);
+    for record in &plan.updated {
+        if let Err(error) = super::tables::apply_to_lists(state, record.id).await {
+            eprintln!(
+                "sharecraft-server: the kind change of column {} committed, but one or more lists \
+                 of type {} remain pending: {error}",
+                plan.old.id, record.id
+            );
+        }
+    }
+    Ok(ColumnChange::Replaced {
+        replaced: plan.old.id,
+        column: plan.new,
+        jobs,
+    })
+}
+
+/// Puts the types and the old column back as they were, and removes the new column, after the
+/// database refused a replacement. The types come back one version higher than the failed
+/// write, as `take_back_type` does.
+async fn take_back_replacement(
+    state: &AppState,
+    author: Author,
+    expected_tip: RevisionId,
+    plan: &GalleryPlan,
+) {
+    let mut restored = Vec::new();
+    for (before, written) in plan.before.iter().zip(&plan.updated) {
+        let Some(version) = written.version.checked_add(1) else {
+            eprintln!("sharecraft-server: could not take back a content-type version overflow");
+            mark_schema_out_of_step(state).await;
+            return;
+        };
+        let mut record = before.clone();
+        record.version = version;
+        record.changed = Some(stamp(&author));
+        restored.push(record);
+    }
+    let old = ColumnRecord {
+        replaced_by: None,
+        ..plan.old.clone()
+    };
+    let result = write_both(
+        state,
+        author,
+        format!("Undo: Change the kind of column {}", plan.new.name),
+        Some(expected_tip),
+        (vec![old], restored.clone()),
+        (vec![plan.new.id], Vec::new()),
+    )
+    .await;
+    match result {
+        Ok(revision) => {
+            for record in &restored {
+                mirror_restored_type(state, record, &revision).await;
+            }
+        }
+        Err(error) => {
+            eprintln!("sharecraft-server: could not take back a column replacement: {error}");
+            mark_schema_out_of_step(state).await;
+        }
+    }
 }
 
 /// Creates a content type after resolving it with every current definition.
@@ -1040,39 +1418,6 @@ pub(crate) async fn authorize(
             tree::require(&access, Perms::MANAGE_SITE)?;
             Ok(())
         }
-    }
-}
-
-fn allowed_kind_edit(before: &ColumnKind, after: &ColumnKind) -> bool {
-    match (before, after) {
-        (
-            ColumnKind::Text {
-                multiline: old_multiline,
-                max_length: old_max,
-            },
-            ColumnKind::Text {
-                multiline: new_multiline,
-                max_length: new_max,
-            },
-        ) => old_multiline == new_multiline && new_max >= old_max,
-        (
-            ColumnKind::Choice {
-                choices: old_choices,
-                multiple: old_multiple,
-            },
-            ColumnKind::Choice {
-                choices: new_choices,
-                multiple: new_multiple,
-            },
-        ) => {
-            old_multiple == new_multiple
-                && new_choices.len() >= old_choices.len()
-                && old_choices
-                    .iter()
-                    .zip(new_choices)
-                    .all(|(old, new)| old.value == new.value)
-        }
-        _ => before == after,
     }
 }
 
