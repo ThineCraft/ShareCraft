@@ -1863,17 +1863,16 @@ fn moved_groups(before: &super::ResolvedGroup, after: &super::ResolvedGroup) -> 
         if was_place == now_place || was_in == now_in {
             continue;
         }
-        // One side is the item itself, the other a repeating group directly under it that holds
-        // the field itself.
-        // (A derived type's root is not its parent's: each side is its own tree's item.)
-        let (group, item_side, group_side, into) = match (was_place, now_place) {
-            (None, Some(group)) => (*group, *was_in == before.id, *now_in, true),
-            (Some(group), None) => (*group, *now_in == after.id, *was_in, false),
+        // One side is the item table (the item itself, or a single group in it: one place), the
+        // other a repeating group directly under the item that holds the field itself.
+        let (group, group_side, into) = match (was_place, now_place) {
+            (None, Some(group)) => (*group, *now_in, true),
+            (Some(group), None) => (*group, *was_in, false),
             _ => return None,
         };
         // A group the change adds holds nothing to move out of, and takes values in.
         let before_ok = plain(before, group).unwrap_or(into);
-        if !item_side || group_side != group || plain(after, group) != Some(true) || !before_ok {
+        if group_side != group || plain(after, group) != Some(true) || !before_ok {
             return None;
         }
         if !touched.contains(&group) {

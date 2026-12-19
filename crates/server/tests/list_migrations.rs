@@ -4102,30 +4102,143 @@ async fn move_out_of_repeating_flags_differing_entries() {
     assert_eq!(marked(&server, &table).await, 2);
 }
 
-#[tokio::test]
-async fn move_into_single_group_is_metadata_only() {
-    let server = spawn_server_config_without_workers(|_| {}).await;
-    // A single group "Lines" and a note at the item level.
-    let w = move_world(&server, false, false, &[("kept", vec![]), ("", vec![])]).await;
-    let table = item_table(&server, w.list).await;
-    let before = physical(&server, w.list, w.note).await.unwrap();
-
-    let (status, body) = call(
-        &server,
+/// Changes the type of a move world: the note at the item level or in the group, the group
+/// repeating or single, the note read-only or not.
+async fn retype(
+    server: &Site,
+    w: &MoveWorld,
+    version: u32,
+    note_in_group: bool,
+    repeating: bool,
+    read_only: bool,
+) -> (StatusCode, Value) {
+    let mut note = field(w.note);
+    note["read_only"] = json!(read_only);
+    let mut fields = vec![field(w.title)];
+    let mut group_fields = vec![field(w.line)];
+    if note_in_group {
+        group_fields.push(note);
+    } else {
+        fields.push(note);
+    }
+    call(
+        server,
         &w.root,
         Method::PUT,
         &format!("/api/types/{}", w.content_type),
         Some(json!({
-            "version": 1,
-            "fields": [field(w.title)],
-            "groups": [lines(w.group, w.line, w.note, false, true)],
+            "version": version,
+            "fields": fields,
+            "groups": [{
+                "id": w.group,
+                "name": "Lines",
+                "repeating": repeating,
+                "fields": group_fields,
+                "groups": [],
+            }],
+        })),
+    )
+    .await
+}
+
+async fn get_move_item(server: &Site, w: &MoveWorld, item: Uuid) -> Value {
+    let (status, body) = call(
+        server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// Saves the item as the page does (what it was read as), after `change`.
+async fn put_whole(
+    server: &Site,
+    w: &MoveWorld,
+    item: Uuid,
+    change: impl FnOnce(&mut Value),
+) -> (StatusCode, Value) {
+    let got = get_move_item(server, w, item).await;
+    let mut body = json!({
+        "values": got["item"]["values"],
+        "groups": got["item"]["groups"],
+        "version": got["version"],
+    });
+    change(&mut body);
+    call(
+        server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(body),
+    )
+    .await
+}
+
+/// Changes the title of the item only.
+async fn patch_title(server: &Site, w: &MoveWorld, item: Uuid, title: &str) {
+    let got = get_move_item(server, w, item).await;
+    let (status, body) = call(
+        server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": got["version"],
+            "values": { (w.title.to_string()): title },
         })),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Where the API shows the note of the item: in the item's values, or in the first entry of the
+/// group.
+fn shown_note(read: &Value, w: &MoveWorld, in_group: bool) -> Value {
+    if in_group {
+        read["item"]["groups"][w.group.to_string()][0]["values"][w.note.to_string()].clone()
+    } else {
+        read["item"]["values"][w.note.to_string()].clone()
+    }
+}
+
+async fn lose_item_table_and_repair(server: &Site, w: &MoveWorld) {
+    let state = server.app_state().await;
+    let table = item_table(server, w.list).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop table if exists {table} cascade"
+    )))
+    .execute(server.records_db().test_pool())
+    .await
+    .unwrap();
+    server::lists::reconcile::repair_list(&state, w.list)
+        .await
+        .unwrap();
+}
+
+/// A field moved between the item and a single group, or the other way: one table, so nothing is
+/// copied. Git still holds the value under the old container; every read, save and rebuild must
+/// find it where the field is now.
+async fn metadata_move_keeps_values(into: bool) {
+    let server = spawn_server_config_without_workers(|_| {}).await;
+    let rows: Vec<(&str, Vec<&str>)> = if into {
+        vec![("kept", vec![]), ("other", vec![]), ("", vec![])]
+    } else {
+        vec![("", vec!["kept"]), ("", vec!["other"]), ("", vec![])]
+    };
+    let w = move_world(&server, !into, false, &rows).await;
+    let table = item_table(&server, w.list).await;
+    let column = physical(&server, w.list, w.note).await.unwrap();
+    let before = column_values(&server, &table, &column).await;
+    assert_eq!(before[&w.items[0]].as_deref(), Some("kept"));
+
+    let (status, body) = retype(&server, &w, 1, into, false, false).await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
     // No migration, no new column: the value stays where it is.
-    assert_eq!(group_migration_count(&server, w.list).await, 0);
     let migrations: i64 =
         sqlx::query_scalar("select count(*) from list_migrations where list_id = $1")
             .bind(w.list)
@@ -4133,9 +4246,564 @@ async fn move_into_single_group_is_metadata_only() {
             .await
             .unwrap();
     assert_eq!(migrations, 0);
-    assert_eq!(physical(&server, w.list, w.note).await.unwrap(), before);
-    let values = column_values(&server, &table, &before).await;
-    assert_eq!(values[&w.items[0]].as_deref(), Some("kept"));
+    assert_eq!(physical(&server, w.list, w.note).await.unwrap(), column);
+    assert_eq!(column_values(&server, &table, &column).await, before);
+    // The API shows it where the field is now.
+    let read = get_move_item(&server, &w, w.items[0]).await;
+    assert_eq!(shown_note(&read, &w, into), json!("kept"), "{read}");
+    // The page saves the item as it read it: the value stays.
+    let (status, saved) = put_whole(&server, &w, w.items[0], |_| {}).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(column_values(&server, &table, &column).await, before);
+    assert_eq!(shown_note(&saved, &w, into), json!("kept"), "{saved}");
+    // So does a save of another field only.
+    patch_title(&server, &w, w.items[1], "Changed").await;
+    assert_eq!(column_values(&server, &table, &column).await, before);
+    // A rebuild from Git (item 1 was changed and item 0 saved, so Git holds both ways) gives the
+    // same table, and the same read.
+    lose_item_table_and_repair(&server, &w).await;
+    let (table, column) = (
+        item_table(&server, w.list).await,
+        physical(&server, w.list, w.note).await.unwrap(),
+    );
+    assert_eq!(column_values(&server, &table, &column).await, before);
+    for (item, shown) in [(0, "kept"), (1, "other")] {
+        let read = get_move_item(&server, &w, w.items[item]).await;
+        assert_eq!(shown_note(&read, &w, into), json!(shown), "{read}");
+    }
+}
+
+#[tokio::test]
+async fn move_into_single_group_is_metadata_only() {
+    metadata_move_keeps_values(true).await;
+}
+
+#[tokio::test]
+async fn move_out_of_single_group_is_metadata_only() {
+    metadata_move_keeps_values(false).await;
+}
+
+#[tokio::test]
+async fn a_rebuild_of_an_item_never_saved_after_a_metadata_move_finds_its_value() {
+    // Item 2 is never saved after the move: only Git (old container) and the table hold it.
+    let server = spawn_server_config_without_workers(|_| {}).await;
+    let w = move_world(
+        &server,
+        false,
+        false,
+        &[("kept", vec![]), ("", vec![]), ("never saved", vec![])],
+    )
+    .await;
+    let table = item_table(&server, w.list).await;
+    let column = physical(&server, w.list, w.note).await.unwrap();
+    let before = column_values(&server, &table, &column).await;
+    let (status, body) = retype(&server, &w, 1, true, false, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    lose_item_table_and_repair(&server, &w).await;
+
+    let (table, column) = (
+        item_table(&server, w.list).await,
+        physical(&server, w.list, w.note).await.unwrap(),
+    );
+    assert_eq!(column_values(&server, &table, &column).await, before);
+    let read = get_move_item(&server, &w, w.items[2]).await;
+    assert_eq!(shown_note(&read, &w, true), json!("never saved"), "{read}");
+}
+
+/// A read-only field that moved keeps its value on the next save of the item, whatever else the
+/// save changes (the save reads the item as it is now, not as Git holds it).
+async fn read_only_field_survives_a_move(into: bool) {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let rows: Vec<(&str, Vec<&str>)> = if into {
+        vec![("first", vec!["", ""]), ("alone", vec![]), ("", vec![])]
+    } else {
+        vec![("", vec!["one", "two"]), ("", vec!["solo"]), ("", vec![])]
+    };
+    let w = move_world(&server, !into, true, &rows).await;
+    let state = server.app_state().await;
+    // The note is read-only where it is; then it moves.
+    let (status, body) = retype(&server, &w, 1, !into, true, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = retype(&server, &w, 2, into, true, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    finish(&state).await;
+    assert_eq!(group_migration_state(&server, w.list).await, "done");
+
+    // A save of the title only, and a save of the whole item as the page makes it.
+    patch_title(&server, &w, w.items[0], "Patched").await;
+    let (status, saved) = put_whole(&server, &w, w.items[1], |body| {
+        body["values"][w.title.to_string()] = json!("Whole");
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    let (first, second) = if into {
+        ("first", "alone")
+    } else {
+        ("one", "solo")
+    };
+    for (item, text) in [(0, first), (1, second)] {
+        let read = get_move_item(&server, &w, w.items[item]).await;
+        assert_eq!(shown_note(&read, &w, into), json!(text), "{read}");
+    }
+    if into {
+        let found = group_notes(&server, &w).await;
+        let of = |item: Uuid| -> Vec<Option<String>> {
+            found
+                .iter()
+                .filter(|(at, ..)| *at == item)
+                .map(|(.., note)| note.clone())
+                .collect()
+        };
+        assert_eq!(of(w.items[0]), [Some("first".to_owned()), None]);
+        assert_eq!(of(w.items[1]), [Some("alone".to_owned())]);
+    } else {
+        let table = item_table(&server, w.list).await;
+        let column = physical(&server, w.list, w.note).await.unwrap();
+        let values = column_values(&server, &table, &column).await;
+        assert_eq!(values[&w.items[0]].as_deref(), Some("one"));
+        assert_eq!(values[&w.items[1]].as_deref(), Some("solo"));
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_field_moved_into_a_repeating_group_keeps_its_value_on_save() {
+    read_only_field_survives_a_move(true).await;
+}
+
+#[tokio::test]
+async fn a_read_only_field_moved_out_of_a_repeating_group_keeps_its_value_on_save() {
+    read_only_field_survives_a_move(false).await;
+}
+
+/// Makes the save of an item fail its check against the migrations it was made with: a trigger on
+/// the item table switches the list's group migration (to dropping) in the save's own transaction,
+/// as a switch that lands between the save reading the migrations and writing would.
+async fn switch_during_the_next_save(server: &Site, w: &MoveWorld) {
+    let table = item_table(server, w.list).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create function move_race_{table}() returns trigger language plpgsql as $$ \
+         begin update list_migrations set state = 'dropping' \
+         where list_id = '{}' and kind = 'group'; return new; end $$",
+        w.list
+    )))
+    .execute(server.records_db().test_pool())
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create trigger move_race_{table} before insert or update on {table} \
+         for each row execute function move_race_{table}()"
+    )))
+    .execute(server.records_db().test_pool())
+    .await
+    .unwrap();
+}
+
+/// A save during the copy of a move (the list still serves the old shape) writes the value to both
+/// shapes; a save that a switch overtakes is refused, and taken back.
+async fn saves_during_the_copy(into: bool) {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let rows: Vec<(&str, Vec<&str>)> = if into {
+        vec![("first", vec!["", ""]), ("", vec![]), ("kept", vec![])]
+    } else {
+        vec![("", vec!["one", "two"]), ("", vec![]), ("", vec!["kept"])]
+    };
+    let w = move_world(&server, !into, true, &rows).await;
+    let state = server.app_state().await;
+    let (status, body) = retype(&server, &w, 1, into, true, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(group_migration_state(&server, w.list).await, "copying");
+
+    let new_item = |title: &str, note: Option<&str>, entries: Vec<&str>| {
+        let entries: Vec<Value> = entries
+            .iter()
+            .enumerate()
+            .map(|(at, text)| {
+                let mut values = json!({ (w.line.to_string()): format!("N{at}") });
+                if into {
+                    // (the old shape: the note is not in the entries)
+                    let _ = text;
+                } else if !text.is_empty() {
+                    values[w.note.to_string()] = json!(text);
+                }
+                json!({ "values": values, "groups": {} })
+            })
+            .collect();
+        let mut values = json!({ (w.title.to_string()): title });
+        if let (true, Some(note)) = (into, note) {
+            values[w.note.to_string()] = json!(note);
+        }
+        json!({ "values": values, "groups": { (w.group.to_string()): entries } })
+    };
+    // A new item during the copy: with no entry and a value (into), with entries (out).
+    let mut late = Vec::new();
+    let made = if into {
+        vec![
+            new_item("No entry", Some("late"), vec![]),
+            new_item("With entry", Some("with"), vec!["x"]),
+            new_item("No value", None, vec![]),
+        ]
+    } else {
+        vec![
+            new_item("Two", None, vec!["a", "b"]),
+            new_item("One", None, vec!["solo2"]),
+            new_item("None", None, vec![]),
+        ]
+    };
+    for body in made {
+        let (status, saved) = call(
+            &server,
+            &w.root,
+            Method::POST,
+            &format!("/api/lists/{}/items", w.list),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        late.push(Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap());
+    }
+    // An old item changed during the copy.
+    let (status, saved) = put_whole(&server, &w, w.items[0], |body| {
+        if into {
+            body["values"][w.note.to_string()] = json!("changed");
+        } else {
+            body["groups"][w.group.to_string()][0]["values"][w.note.to_string()] = json!("uno");
+            body["groups"][w.group.to_string()][1]["values"][w.note.to_string()] = json!("dos");
+        }
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    finish(&state).await;
+    assert_eq!(group_migration_state(&server, w.list).await, "done");
+
+    if into {
+        let found = group_notes(&server, &w).await;
+        let notes = |item: Uuid| -> Vec<Option<String>> {
+            found
+                .iter()
+                .filter(|(at, ..)| *at == item)
+                .map(|(.., note)| note.clone())
+                .collect()
+        };
+        assert_eq!(notes(w.items[0]), [Some("changed".to_owned()), None]);
+        assert_eq!(notes(late[0]), [Some("late".to_owned())]);
+        assert_eq!(notes(late[1]), [Some("with".to_owned())]);
+        assert_eq!(notes(late[2]), Vec::<Option<String>>::new());
+        // The entry made for the item with none has the id the copy would give it.
+        let group = sqlx::query_scalar::<_, String>(
+            "select physical from list_group_map where list_id = $1 and group_id = $2",
+        )
+        .bind(w.list)
+        .bind(w.group)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap();
+        let made: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select id from {group} where item_id = $1"
+        )))
+        .bind(late[0])
+        .fetch_all(server.records_db().test_pool())
+        .await
+        .unwrap();
+        assert_eq!(made, [records::flip_entry_id(late[0], w.group)]);
+    } else {
+        let table = item_table(&server, w.list).await;
+        let column = physical(&server, w.list, w.note).await.unwrap();
+        let values = column_values(&server, &table, &column).await;
+        assert_eq!(values[&w.items[0]].as_deref(), Some("uno"));
+        assert_eq!(values[&late[0]].as_deref(), Some("a"));
+        assert_eq!(values[&late[1]].as_deref(), Some("solo2"));
+        assert_eq!(values[&late[2]], None);
+        // The item whose other entry differs is flagged, as the copy flags one.
+        let found = flags(&server, w.list).await;
+        let flagged: Vec<(Uuid, Option<Value>)> = found
+            .iter()
+            .filter(|(_, column, ..)| *column == w.note)
+            .map(|(item, _, _, old)| (*item, old.clone()))
+            .collect();
+        assert!(
+            flagged.contains(&(w.items[0], Some(json!(["dos"])))),
+            "{found:?}"
+        );
+        assert!(
+            flagged.contains(&(late[0], Some(json!(["b"])))),
+            "{found:?}"
+        );
+        assert_eq!(flagged.len(), 2, "{found:?}");
+    }
+}
+
+#[tokio::test]
+async fn saves_during_the_copy_of_a_move_into_a_group_write_both_shapes() {
+    saves_during_the_copy(true).await;
+}
+
+#[tokio::test]
+async fn saves_during_the_copy_of_a_move_out_of_a_group_write_both_shapes() {
+    saves_during_the_copy(false).await;
+}
+
+async fn a_save_overtaken_by_the_switch_is_refused(into: bool) {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let rows: Vec<(&str, Vec<&str>)> = if into {
+        vec![("first", vec![""])]
+    } else {
+        vec![("", vec!["one"])]
+    };
+    let w = move_world(&server, !into, true, &rows).await;
+    let (status, body) = retype(&server, &w, 1, into, true, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(group_migration_state(&server, w.list).await, "copying");
+    switch_during_the_next_save(&server, &w).await;
+
+    let (status, body) = put_whole(&server, &w, w.items[0], |body| {
+        body["values"][w.title.to_string()] = json!("Overtaken");
+    })
+    .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "structure_pending");
+    // Taken back: the title is the old one.
+    let read = get_move_item(&server, &w, w.items[0]).await;
+    assert_eq!(read["item"]["values"][w.title.to_string()], "Ticket 0");
+}
+
+#[tokio::test]
+async fn a_save_overtaken_by_the_switch_of_a_move_into_a_group_is_refused() {
+    a_save_overtaken_by_the_switch_is_refused(true).await;
+}
+
+#[tokio::test]
+async fn a_save_overtaken_by_the_switch_of_a_move_out_of_a_group_is_refused() {
+    a_save_overtaken_by_the_switch_is_refused(false).await;
+}
+
+/// A world with a single group "Details" (a note) and a repeating group "Lines" (a line), both
+/// directly under the item.
+struct TwoGroups {
+    root: TestUser,
+    list: Uuid,
+    content_type: Uuid,
+    title: Uuid,
+    note: Uuid,
+    line: Uuid,
+    single: Uuid,
+    lines: Uuid,
+    items: Vec<Uuid>,
+}
+
+fn two_groups(w: &TwoGroups, note_in_lines: bool) -> Value {
+    let (mut single_fields, mut line_fields) = (vec![], vec![field(w.line)]);
+    if note_in_lines {
+        line_fields.push(field(w.note));
+    } else {
+        single_fields.push(field(w.note));
+    }
+    json!([
+        { "id": w.single, "name": "Details", "repeating": false, "fields": single_fields, "groups": [] },
+        { "id": w.lines, "name": "Lines", "repeating": true, "fields": line_fields, "groups": [] },
+    ])
+}
+
+async fn two_group_world(
+    server: &Site,
+    note_in_lines: bool,
+    rows: &[(&str, Vec<&str>)],
+) -> TwoGroups {
+    let root = server.admin("Root").await;
+    let site = make_site(server, &root).await;
+    let mut w = TwoGroups {
+        root,
+        list: Uuid::nil(),
+        content_type: Uuid::new_v4(),
+        title: Uuid::new_v4(),
+        note: Uuid::new_v4(),
+        line: Uuid::new_v4(),
+        single: Uuid::new_v4(),
+        lines: Uuid::new_v4(),
+        items: Vec::new(),
+    };
+    for (id, name) in [(w.title, "Title"), (w.note, "Note"), (w.line, "Line")] {
+        new_column(server, &w.root, id, name, text_kind()).await;
+    }
+    let (status, body) = call(
+        server,
+        &w.root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": w.content_type,
+            "name": "Tickets",
+            "description": "",
+            "parent": null,
+            "fields": [field(w.title)],
+            "groups": two_groups(&w, note_in_lines),
+            "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, list) = call(
+        server,
+        &w.root,
+        Method::POST,
+        &format!("/api/sites/{site}/lists"),
+        Some(json!({ "name": "Tickets", "type": w.content_type, "description": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{list}");
+    w.list = Uuid::parse_str(list["id"].as_str().unwrap()).unwrap();
+    for (index, (single_note, entry_notes)) in rows.iter().enumerate() {
+        let entries: Vec<Value> = entry_notes
+            .iter()
+            .enumerate()
+            .map(|(at, text)| {
+                let mut values = json!({ (w.line.to_string()): format!("L{at}") });
+                if note_in_lines && !text.is_empty() {
+                    values[w.note.to_string()] = json!(text);
+                }
+                json!({ "values": values, "groups": {} })
+            })
+            .collect();
+        let mut single = Vec::new();
+        if !note_in_lines && !single_note.is_empty() {
+            single.push(json!({ "values": { (w.note.to_string()): single_note }, "groups": {} }));
+        }
+        let (status, saved) = call(
+            server,
+            &w.root,
+            Method::POST,
+            &format!("/api/lists/{}/items", w.list),
+            Some(json!({
+                "values": { (w.title.to_string()): format!("Ticket {index}") },
+                "groups": {
+                    (w.single.to_string()): single,
+                    (w.lines.to_string()): entries,
+                },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        w.items
+            .push(Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap());
+    }
+    w
+}
+
+async fn retype_two(
+    server: &Site,
+    w: &TwoGroups,
+    version: u32,
+    note_in_lines: bool,
+) -> (StatusCode, Value) {
+    call(
+        server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": version,
+            "fields": [field(w.title)],
+            "groups": two_groups(w, note_in_lines),
+        })),
+    )
+    .await
+}
+
+/// Ruling 39: a field in a single group directly under the item is item-level for moves: it moves
+/// into a repeating group, and out of one into the single group, as it would to the item itself.
+#[tokio::test]
+async fn a_field_moves_between_a_single_group_and_a_repeating_group() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let w = two_group_world(
+        &server,
+        false,
+        &[("first", vec!["", ""]), ("alone", vec![]), ("", vec![])],
+    )
+    .await;
+    let state = server.app_state().await;
+    let notes = async |server: &Site| -> Vec<(Uuid, i32, Option<String>)> {
+        let table: String = sqlx::query_scalar(
+            "select physical from list_group_map where list_id = $1 and group_id = $2",
+        )
+        .bind(w.list)
+        .bind(w.lines)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap();
+        let note = physical(server, w.list, w.note).await.unwrap();
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select item_id, pos, {note}::text from {table} order by item_id, pos, id"
+        )))
+        .fetch_all(server.records_db().test_pool())
+        .await
+        .unwrap()
+    };
+
+    // Single group -> repeating group.
+    let (status, body) = retype_two(&server, &w, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(group_migration_state(&server, w.list).await, "copying");
+    finish(&state).await;
+    let found = notes(&server).await;
+    let of = |item: Uuid| -> Vec<Option<String>> {
+        found
+            .iter()
+            .filter(|(at, ..)| *at == item)
+            .map(|(.., note)| note.clone())
+            .collect()
+    };
+    assert_eq!(of(w.items[0]), [Some("first".to_owned()), None]);
+    assert_eq!(of(w.items[1]), [Some("alone".to_owned())]);
+    assert_eq!(of(w.items[2]), Vec::<Option<String>>::new());
+    let read = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{}", w.list, w.items[1]),
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(
+        read["item"]["groups"][w.lines.to_string()][0]["values"][w.note.to_string()],
+        "alone",
+        "{read}"
+    );
+
+    // Repeating group -> single group: the first entry's value goes to the single group.
+    let (status, body) = retype_two(&server, &w, 2, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    finish(&state).await;
+    let table = {
+        let number: i32 = sqlx::query_scalar("select table_no from lists where id = $1")
+            .bind(w.list)
+            .fetch_one(server.records_db().test_pool())
+            .await
+            .unwrap();
+        format!("lt_{number}")
+    };
+    let column = physical(&server, w.list, w.note).await.unwrap();
+    let values = column_values(&server, &table, &column).await;
+    assert_eq!(values[&w.items[0]].as_deref(), Some("first"));
+    assert_eq!(values[&w.items[1]].as_deref(), Some("alone"));
+    assert_eq!(values[&w.items[2]], None);
+    let read = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{}", w.list, w.items[0]),
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(
+        read["item"]["groups"][w.single.to_string()][0]["values"][w.note.to_string()],
+        "first",
+        "{read}"
+    );
 }
 
 #[tokio::test]

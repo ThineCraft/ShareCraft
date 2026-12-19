@@ -53,8 +53,194 @@ pub fn upgrade_item_with(
     let mut failed = upgrade_item(resolved, item);
     failed.extend(upgrade_single_groups(resolved, item));
     upgrade_repeating_groups(resolved, flips, item);
-    failed.extend(upgrade_moves(resolved, moves, item));
+    failed.extend(upgrade_placement(resolved, moves, item));
     failed
+}
+
+/// The part of the upgrade that puts a value where its field is now: a field moved between the item
+/// and a repeating group (`moves`), and a field moved between the item and a single group, or
+/// between two single groups (they are one table, so nothing was copied and Git still holds the
+/// value under the old container).
+pub fn upgrade_placement(
+    resolved: &ResolvedType,
+    moves: &[FieldMove],
+    item: &mut ItemRecord,
+) -> Vec<Unconverted> {
+    let failed = upgrade_moves(resolved, moves, item);
+    relocate_single_values(resolved, item);
+    failed
+}
+
+/// The containers of the item table: the item's own values (empty path), and each single group
+/// reached through single groups only (the path of group ids), with the columns it holds.
+type Places = Vec<(Vec<Uuid>, Vec<Uuid>)>;
+
+fn item_table_places(group: &ResolvedGroup, path: &[Uuid], found: &mut Places) {
+    found.push((
+        path.to_vec(),
+        group.fields.iter().map(|field| field.column.id).collect(),
+    ));
+    for child in group.groups.iter().filter(|child| !child.repeating) {
+        let mut inner = path.to_vec();
+        inner.push(child.id);
+        item_table_places(child, &inner, found);
+    }
+}
+
+fn places_of(resolved: &ResolvedType) -> Places {
+    let mut found = Vec::new();
+    item_table_places(&resolved.root, &[], &mut found);
+    found
+}
+
+/// The values a container of the item table holds.
+fn container<'a>(item: &'a ItemRecord, path: &[Uuid]) -> Option<&'a Map<String, Value>> {
+    if path.is_empty() {
+        return Some(&item.values);
+    }
+    let mut groups = &item.groups;
+    let mut ids = path.iter().peekable();
+    loop {
+        let id = ids.next()?;
+        let entry = groups
+            .get(&id.to_string())?
+            .as_array()?
+            .first()?
+            .as_object()?;
+        if ids.peek().is_none() {
+            return entry.get("values")?.as_object();
+        }
+        groups = entry.get("groups")?.as_object()?;
+    }
+}
+
+fn single_values<'a>(
+    groups: &'a mut Map<String, Value>,
+    path: &[Uuid],
+    make: Option<Uuid>,
+) -> Option<&'a mut Map<String, Value>> {
+    let (first, rest) = path.split_first()?;
+    let key = first.to_string();
+    if let Some(item) = make
+        && groups
+            .get(&key)
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        groups.insert(
+            key.clone(),
+            serde_json::json!([{ "id": flip_entry_id(item, *first), "values": {}, "groups": {} }]),
+        );
+    }
+    let entry = groups
+        .get_mut(&key)?
+        .as_array_mut()?
+        .first_mut()?
+        .as_object_mut()?;
+    if rest.is_empty() {
+        entry
+            .entry("values")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+    } else {
+        let next = entry
+            .entry("groups")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()?;
+        single_values(next, rest, make)
+    }
+}
+
+/// The values of a container of the item table, made (with the id the copy gives a made entry)
+/// when `make` holds the item's id.
+fn container_mut<'a>(
+    item: &'a mut ItemRecord,
+    path: &[Uuid],
+    make: Option<Uuid>,
+) -> Option<&'a mut Map<String, Value>> {
+    if path.is_empty() {
+        Some(&mut item.values)
+    } else {
+        single_values(&mut item.groups, path, make)
+    }
+}
+
+/// The value the item holds under the key in the item table: its own, or a single group's.
+pub(super) fn item_table_value<'a>(
+    resolved: &ResolvedType,
+    item: &'a ItemRecord,
+    key: &str,
+) -> Option<&'a Value> {
+    places_of(resolved)
+        .iter()
+        .find_map(|(path, _)| container(item, path)?.get(key))
+}
+
+/// Whether some container of the item table holds the key (with a value that is not empty when
+/// `filled`).
+fn held_anywhere(item: &ItemRecord, places: &Places, key: &str, filled: bool) -> bool {
+    places.iter().any(|(path, _)| {
+        container(item, path)
+            .and_then(|values| values.get(key))
+            .is_some_and(|value| !filled || !json_empty(value))
+    })
+}
+
+/// Whether a field of a container of the item table is missing there while another container holds
+/// a value under its column.
+fn needs_relocation(places: &Places, item: &ItemRecord) -> bool {
+    if places.len() < 2 {
+        return false;
+    }
+    places.iter().any(|(path, columns)| {
+        columns.iter().any(|column| {
+            let key = column.to_string();
+            !container(item, path).is_some_and(|values| values.contains_key(&key))
+                && places.iter().any(|(other, _)| {
+                    other != path
+                        && container(item, other)
+                            .and_then(|values| values.get(&key))
+                            .is_some_and(|value| !value.is_null())
+                })
+        })
+    })
+}
+
+/// Puts the value of a field that is missing where the field is now back where it belongs, from
+/// the container of the item table that still holds it.
+fn relocate_single_values(resolved: &ResolvedType, item: &mut ItemRecord) {
+    let places = places_of(resolved);
+    if !needs_relocation(&places, item) {
+        return;
+    }
+    let id = item.id;
+    for (path, columns) in &places {
+        for column in columns {
+            let key = column.to_string();
+            if container(item, path).is_some_and(|values| values.contains_key(&key)) {
+                continue;
+            }
+            let found = places.iter().find_map(|(other, _)| {
+                (other != path)
+                    .then(|| {
+                        container(item, other)?
+                            .get(&key)
+                            .filter(|value| !value.is_null())
+                    })
+                    .flatten()
+                    .map(|value| (other.clone(), value.clone()))
+            });
+            let Some((other, value)) = found else {
+                continue;
+            };
+            if let Some(values) = container_mut(item, &other, None) {
+                values.remove(&key);
+            }
+            if let Some(values) = container_mut(item, path, Some(id)) {
+                values.insert(key, value);
+            }
+        }
+    }
 }
 
 /// Whether [`upgrade_item_with`] would change the item in a group or a moved field: a cheap look,
@@ -66,17 +252,22 @@ pub fn needs_group_upgrade(
     moves: &[FieldMove],
     item: &ItemRecord,
 ) -> bool {
+    let places = places_of(resolved);
     let moved = moves.iter().any(|moved| {
         let key = moved.column.to_string();
         if moved.into_group {
-            item.values
-                .get(&key)
-                .is_some_and(|value| !json_empty(value))
+            held_anywhere(item, &places, &key, true)
         } else {
-            !item.values.contains_key(&key)
+            !held_anywhere(item, &places, &key, false)
+                && item
+                    .groups
+                    .get(&moved.group.to_string())
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| !entries.is_empty())
         }
     });
     moved
+        || needs_relocation(&places, item)
         || resolved.root.groups.iter().any(|group| {
             let entries = item
                 .groups
@@ -118,6 +309,7 @@ fn upgrade_moves(
     item: &mut ItemRecord,
 ) -> Vec<Unconverted> {
     let mut failed = Vec::new();
+    let places = places_of(resolved);
     for moved in moves {
         let Some(group) = resolved
             .root
@@ -136,11 +328,15 @@ fn upgrade_moves(
             if !in_group {
                 continue;
             }
-            let Some(value) = item
-                .values
-                .get(&key)
-                .filter(|value| !json_empty(value))
-                .cloned()
+            // The stale value is taken out of the item table: it lives in the group now.
+            let Some(value) = places
+                .iter()
+                .find(|(path, _)| {
+                    container(item, path)
+                        .and_then(|values| values.get(&key))
+                        .is_some_and(|value| !json_empty(value))
+                })
+                .and_then(|(path, _)| container_mut(item, path, None)?.remove(&key))
             else {
                 continue;
             };
@@ -168,12 +364,11 @@ fn upgrade_moves(
                 }));
             }
         } else {
-            let at_item_level = resolved
-                .root
-                .fields
+            // Held by the item or by a single group: all one table.
+            let at_item_level = places
                 .iter()
-                .any(|field| field.column.id == moved.column);
-            if !at_item_level || in_group || item.values.contains_key(&key) {
+                .any(|(_, columns)| columns.contains(&moved.column));
+            if !at_item_level || in_group || held_anywhere(item, &places, &key, false) {
                 continue;
             }
             let Some(Value::Array(entries)) = item.groups.get(&group.id.to_string()) else {

@@ -13,7 +13,7 @@ use table_core::convert::{ConvertRule, Converted, convert};
 use table_core::{MAX_GROUP_ENTRIES, check_plain, missing};
 use uuid::Uuid;
 
-use super::upgrade::{needs_group_upgrade, upgrade_item_with};
+use super::upgrade::{item_table_value, needs_group_upgrade, upgrade_item_with};
 use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 
 /// The complete item values sent by a create or update request.
@@ -478,10 +478,9 @@ fn move_in_write(
         let Some((known, _)) = resolved.field(field.column) else {
             continue;
         };
-        let value = item
-            .values
-            .get(&field.column.to_string())
-            .unwrap_or(&Value::Null);
+        // Held by the item, or by a single group (the same table).
+        let value =
+            item_table_value(resolved, item, &field.column.to_string()).unwrap_or(&Value::Null);
         any |= !json_empty(value);
         let (stored, shown) = sql_value(&known.column.kind, value)?;
         if let Some(shown) = shown {

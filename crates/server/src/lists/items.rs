@@ -264,10 +264,24 @@ async fn save_item_locked(
     if item.is_some() && previous.is_none() {
         return Err(AccessError::NotFound.into());
     }
-    let validation_previous = previous.as_ref().and_then(|current| {
+    // What the save checks against is the item as it reads now: a field that moved (between the
+    // item and a repeating group, or between single groups) is where it is now, so a read-only
+    // field keeps its value.
+    let moves = state
+        .lists_cache()
+        .map(state.db(), list)
+        .await?
+        .moves
+        .clone();
+    let upgraded = previous.as_ref().map(|current| {
+        let mut copy = current.clone();
+        drop(upgrade::upgrade_placement(&resolved, &moves, &mut copy));
+        copy
+    });
+    let validation_previous = upgraded.as_ref().and_then(|current| {
         restore_source.map(|source| restore_validation_previous(current, source, &resolved))
     });
-    let previous_for_check = validation_previous.as_ref().or(previous.as_ref());
+    let previous_for_check = validation_previous.as_ref().or(upgraded.as_ref());
     let people = state
         .db()
         .users()
@@ -319,7 +333,7 @@ async fn save_item_locked(
         id,
         &resolved.root,
         &checked.item,
-        previous.as_ref(),
+        upgraded.as_ref(),
     )
     .await?;
     let author = tree::author_of(actor);
@@ -489,6 +503,14 @@ pub async fn patch_item(
         .await?
         .filter(live_item)
         .ok_or(AccessError::NotFound)?;
+    // The item as it reads now: what the patch leaves alone is saved where its field is now.
+    let moves = state
+        .lists_cache()
+        .map(state.db(), list)
+        .await?
+        .moves
+        .clone();
+    drop(upgrade::upgrade_placement(&resolved, &moves, &mut current));
     for (key, value) in values {
         let column = Uuid::parse_str(&key).unwrap_or_default();
         let Some((field, group)) = resolved.field(column) else {

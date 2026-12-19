@@ -225,12 +225,15 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
       button('Move', `Move ${name} into another group or to the item`, () => moveField(id), 'plain small', `move ${id}`),
       button('Remove', `Remove ${name}`, () => removeNode(id), 'ghost danger small', `remove ${id}`));
     const settings = actions.firstElementChild;
-    if (changed) settings.disabled = true;
+    if (changed) {
+      settings.disabled = true;
+      actions.querySelector('button[data-key^="move "]').disabled = true;
+    }
     return h('li', {}, h('span', { class: 'grow' },
       h('strong', {}, name), h('br'),
       h('small', {}, [kindLabel(column?.kind), ...marks].join(' · ')),
       pending.length ? h('small', { class: 'row-pending' }, ` · ${pending.join(' · ')}`) : null,
-      changed ? h('small', { class: 'row-pending' }, h('br'), 'Settings are locked until the new kind is saved.') : null), actions);
+      changed ? h('small', { class: 'row-pending' }, h('br'), 'Settings and moving are locked until the new kind is saved.') : null), actions);
   }
 
   // What a group switched in this editing will do when saved.
@@ -400,11 +403,39 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
     return draw(`kind ${id}`);
   }
 
-  // The places a field can be moved to: the item, and each group.
-  const placesOf = (node, prefix = '') => node.groups.flatMap((group) => [
-    [group.id, `${prefix}${group.name}${group.repeating ? ' (repeating)' : ''}`],
-    ...placesOf(group, `${prefix}${group.name} › `),
-  ]);
+  const ITEM = '+item';
+  // Where a group's fields are stored: the nearest repeating group around it, `null` for the item
+  // table (the item itself and single groups). `undefined` when there is no such group.
+  const placeIn = (node, id, place = null) => {
+    if (id === null) return null;
+    for (const group of node.groups) {
+      const here = group.repeating ? group.id : place;
+      if (group.id === id) return here;
+      const inner = placeIn(group, id, here);
+      if (inner !== undefined) return inner;
+    }
+    return undefined;
+  };
+  // The places a field can be moved to, as far as the server builds it: the item and the groups
+  // directly under it. A field moves freely within the item table (the item and its single groups),
+  // and between that table and a repeating group that has no groups of its own, never from one
+  // repeating group to another.
+  const placesFor = (from) => {
+    const current = placeIn(edited, from);
+    const plainTop = (id) => edited.groups.some((top) => top.id === id && top.repeating && top.groups.length === 0);
+    const toGroup = (group) => {
+      if (group.id === from) return false;
+      const there = group.repeating ? group.id : null;
+      if (there === current) return !group.repeating;
+      if (current === null) return plainTop(group.id);
+      return !group.repeating && from === current && plainTop(current);
+    };
+    const toItem = from !== null && (current === null || (from === current && plainTop(current)));
+    return [
+      ...(toItem ? [[ITEM, 'The item']] : []),
+      ...edited.groups.filter(toGroup).map((group) => [group.id, `${group.name}${group.repeating ? ' (repeating)' : ''}`]),
+    ];
+  };
   const containerOf = (node, id) => (node.fields.some((field) => field.column === id)
     ? node.id ?? null
     : node.groups.map((group) => containerOf(group, id)).find((found) => found !== undefined));
@@ -413,9 +444,12 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
     const current = findUse(edited, id);
     if (!current) return draw();
     const here = containerOf(edited, id) ?? null;
-    const ITEM = '+item';
-    const choices = [[ITEM, 'The item'], ...placesOf(edited)].filter(([place]) => (place === ITEM ? null : place) !== here);
-    if (choices.length === 0) return draw(`move ${id}`);
+    const choices = placesFor(here);
+    if (choices.length === 0) {
+      showMessage(message, 'This column can’t move anywhere else: a column moves between the item (or a single group) and a repeating group that has no groups of its own.');
+      return draw(`move ${id}`);
+    }
+    showMessage(message, '');
     const where = selectControl('Move to', choices, choices[0][0]);
     const result = await formDialog({
       title: `Move ${nameOf(id)}`,

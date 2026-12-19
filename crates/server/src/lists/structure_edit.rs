@@ -447,12 +447,9 @@ fn move_kind(
         return Ok(MoveKind::Metadata);
     }
     match (from_place, to_place) {
-        (None, Some(group)) if from_id == resolved.root.id && to_plain && to == Some(group) => {
-            Ok(MoveKind::Into(group))
-        }
-        (Some(group), None) if to.is_none() && from_id == group && plain_top(group) => {
-            Ok(MoveKind::Out(group))
-        }
+        // The item table holds the item's own fields and those of single groups: one place.
+        (None, Some(group)) if to_plain && to == Some(group) => Ok(MoveKind::Into(group)),
+        (Some(group), None) if from_id == group && plain_top(group) => Ok(MoveKind::Out(group)),
         _ => Err(ListError::KindChange),
     }
 }
