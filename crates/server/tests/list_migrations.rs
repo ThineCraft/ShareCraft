@@ -2406,6 +2406,17 @@ async fn progress_needs_view_and_retry_needs_manage() {
     let (status, body) = progress(&server, &pat, w.content_type).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["of"], json!(1));
+    // Pat cannot see the Finance site's list: it is counted, but not named.
+    assert_eq!(body["lists"], json!([]), "{body}");
+    let (status, body) = progress(&server, &root, w.content_type).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["lists"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["lists"][0]["id"], json!(w.list));
+    // Given the site, Pat sees it.
+    let finance = body["lists"][0]["site"].as_str().unwrap().to_owned();
+    grant_role(&server, &root, &finance, &pat, "viewer").await;
+    let (_, shown) = progress(&server, &pat, w.content_type).await;
+    assert_eq!(shown["lists"].as_array().unwrap().len(), 1, "{shown}");
     let (status, body) = call(
         &server,
         &pat,
@@ -2437,6 +2448,27 @@ async fn progress_needs_view_and_retry_needs_manage() {
     assert_eq!(bare["job"], Value::Null, "{bare}");
     assert_eq!((bare["done"].clone(), bare["of"].clone()), (json!(0), json!(0)));
     assert_eq!(bare["lists"], json!([]));
+}
+
+#[tokio::test]
+async fn job_ahead_of_its_type_version_is_not_claimed() {
+    // The window between making a job and committing its type version: nothing is claimed, so
+    // no list can start before the version is there to plan from.
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 10).await;
+    let w = three_lists(&server, 1).await;
+    let state = server.app_state().await;
+    let ids: Vec<Uuid> = w.lists.iter().map(|(list, _)| *list).collect();
+    let job = state
+        .db()
+        .create_job(w.content_type, 2, None, &ids)
+        .await
+        .unwrap();
+    assert!(state.db().claim_next_job_list().await.unwrap().is_none());
+    assert!(!advance(&state).await.unwrap());
+    // Deleted again, as when the commit fails.
+    state.db().delete_job(job).await.unwrap();
+    let (_, none) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(none["job"], Value::Null, "{none}");
 }
 
 #[tokio::test]

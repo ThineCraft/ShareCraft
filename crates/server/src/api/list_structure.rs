@@ -5,6 +5,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use collab_core::ids::NodeId;
 use records::JobListState;
 use serde_json::{Value, json};
 
@@ -48,9 +49,17 @@ pub(crate) async fn progress(
         .iter()
         .filter(|list| list.state == JobListState::Done)
         .count();
-    let lists: Vec<Value> = job
-        .lists
-        .iter()
+    // Counts cover every list of the job; the lists themselves (names, sites) are shown only to
+    // someone who can see them, as `GET /api/lists/{id}` would.
+    let mut visible = Vec::new();
+    for list in &job.lists {
+        let seen = crate::tree::visible(state.db(), &signed.session.user, NodeId(list.list)).await;
+        if seen.is_ok_and(|(node, _)| !node.deleted) {
+            visible.push(list);
+        }
+    }
+    let lists: Vec<Value> = visible
+        .into_iter()
         .map(|list| {
             // Rows saved while the copy ran can take `copied` a little past `total`.
             json!({

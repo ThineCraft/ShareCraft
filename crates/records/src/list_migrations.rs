@@ -1630,6 +1630,7 @@ impl Db {
              where (job_id, list_id) = ( \
                  select jl.job_id, jl.list_id from structure_job_lists jl \
                  join structure_jobs j on j.id = jl.job_id \
+                 join content_types ct on ct.id = j.type_id and ct.version >= j.type_version \
                  where jl.state = 'waiting' and not exists \
                      (select 1 from structure_job_lists r \
                       where r.job_id = jl.job_id and r.state = 'running') \
@@ -1673,6 +1674,15 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Deletes a job and its list rows (a type update that was not committed).
+    pub async fn delete_job(&self, job: Uuid) -> Result<(), DbError> {
+        sqlx::query("delete from structure_jobs where id = $1")
+            .bind(job)
+            .execute(self.pool())
+            .await?;
         Ok(())
     }
 
@@ -2244,7 +2254,7 @@ mod tests {
         let job = fx
             .test
             .db
-            .create_job(fx.type_id, 2, None, &lists)
+            .create_job(fx.type_id, 1, None, &lists)
             .await
             .expect("create job");
         let db = &fx.test.db;
@@ -2280,7 +2290,7 @@ mod tests {
             .expect("progress")
             .expect("job");
         assert!(progress.finished);
-        assert_eq!(progress.type_version, 2);
+        assert_eq!(progress.type_version, 1);
         let states: Vec<_> = progress
             .lists
             .iter()

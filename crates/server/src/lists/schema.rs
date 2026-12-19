@@ -411,6 +411,16 @@ pub async fn change_type(
         Vec::new(),
     )
     .await?;
+    // Ordering matters: the job and its waiting list rows are made before the new type version
+    // is committed to the database, where structure runs read it. A run that sees the new
+    // version therefore always finds its list's turn in a job, and holds its conversions back;
+    // no run can start an untagged conversion in a window between the commit and the job. If
+    // the commit fails the job is deleted again.
+    let job = if had_replacements || rule_turned_on(&before_resolved, &changed_resolved) {
+        start_job(state, actor, &record).await
+    } else {
+        None
+    };
     let applied = state
         .db()
         .apply_schema_change(
@@ -431,6 +441,11 @@ pub async fn change_type(
         .await;
     if let Err(error) = applied {
         if take_back_after_apply_failure(&error) {
+            if let Some(job) = job
+                && let Err(delete_error) = state.db().delete_job(job).await
+            {
+                eprintln!("sharecraft-server: job {job} could not be deleted: {delete_error}");
+            }
             take_back_type(state, author, revision, before, record.version).await;
         } else {
             eprintln!(
@@ -442,13 +457,9 @@ pub async fn change_type(
         }
         return Err(error.into());
     }
-    // The job exists before any list's structure is planned, so that every list but the first
-    // holds back its conversions until its turn.
-    let job = if had_replacements || rule_turned_on(&before_resolved, &changed_resolved) {
-        start_job(state, actor, &record).await
-    } else {
-        None
-    };
+    if job.is_some() {
+        claim_first_turns(state).await;
+    }
     // The change is committed; each list's structure run is serialised by its own advisory lock
     // and generation counter, so the tree need not wait for them.
     drop(turn);
@@ -492,9 +503,14 @@ async fn start_job(state: &AppState, actor: &User, record: &TypeRecord) -> Optio
             return None;
         }
     };
-    // Each job with nothing running starts its first list (this one's, and any left waiting).
+    Some(job)
+}
+
+/// Gives each job with nothing running its first list. A job whose type version is not yet
+/// committed is not claimed (see the query), so this is safe to run at any time.
+async fn claim_first_turns(state: &AppState) {
     loop {
-        match db.claim_next_job_list().await {
+        match state.db().claim_next_job_list().await {
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(error) => {
@@ -503,7 +519,6 @@ async fn start_job(state: &AppState, actor: &User, record: &TypeRecord) -> Optio
             }
         }
     }
-    Some(job)
 }
 
 /// Whether the change turns `required` or `unique` on for a field the type already had, which
