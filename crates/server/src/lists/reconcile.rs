@@ -585,7 +585,7 @@ async fn repair_list_inner(
             // A bin action records its time and actor in the item's `modified` stamp, the same
             // instant Task 10 mirrors into `modified_at`/`modified_by`, so the row is rebuilt
             // from the item file alone.
-            let rows = rows_for_record(resolved, &map, &item.item)?;
+            let rows = rows_for_record(resolved, &map, &item.item, &active)?;
             repairs.push(ListItemRepair {
                 version: item.version.revision.to_string(),
                 rows,

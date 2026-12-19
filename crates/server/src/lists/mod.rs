@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod items;
+pub mod migrate;
 pub mod reconcile;
 pub mod schema;
 pub mod search;

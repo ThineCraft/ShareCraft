@@ -1,0 +1,423 @@
+//! Copying a replaced column into its replacement while people keep reading and saving.
+//!
+//! A migration passes through five states, one step at a time (a step is one batch, one index,
+//! one switch or one drop), and may be taken up again at any step after a restart:
+//!
+//! 1. `copying`: rows are read in id order, `COPY_BATCH` at a time after the migration's
+//!    `last_id`, converted by the rule, and written back by version (see
+//!    [`records::Db::write_migration_batch`]). A save in the meantime writes the old column and
+//!    the converted value into the new column (`RowSet::dual`), so the copy skips what it finds
+//!    saved since. Values that do not convert are flagged `unconverted`.
+//! 2. `indexing`: the new column's index, when its use asks for one.
+//! 3. `switching`: one transaction replaces the old column's map row by the new column's and
+//!    raises the list's structure generation, so every server serves the new column.
+//! 4. `dropping`: the old physical column is dropped; a lock held on the table by someone else
+//!    leaves the migration here until the next tick.
+//! 5. `done`, with the event `list.migration.finished`.
+//!
+//! Any other error stops the migration as `failed` (event `list.migration.failed`); saves stop
+//! writing the new column and the list keeps being served with the old one.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use collab_core::ids::NodeId;
+use records::{ActiveMigration, BatchRow, BatchValue, DbError, MigrationState, NewEvent, pg_type};
+use serde_json::json;
+use table_core::convert::{ConvertRule, Converted, convert};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use super::values::sql_value;
+use super::{ListError, ResolvedType};
+use crate::AppState;
+
+/// Rows converted and written in one batch, each batch its own transaction.
+pub const COPY_BATCH: usize = 10_000;
+/// The pause between two batches, so a copy does not starve what else the database is doing.
+pub const COPY_PAUSE: Duration = Duration::from_millis(50);
+/// The error a migration is stopped with when the type no longer wants its columns.
+pub const ABANDONED: &str = "abandoned";
+
+/// The most work one worker tick does before leaving the rest to the next tick.
+const WORK_PER_TICK: Duration = Duration::from_secs(30);
+/// How many migrations one pass looks at.
+const MIGRATIONS_PER_PASS: i64 = 10;
+
+/// A test hook: holds the first batch of a copy after its rows are read, before they are
+/// written, until the test lets it go. Settings carry `None` in production.
+#[derive(Debug)]
+pub struct CopyPause {
+    armed: AtomicBool,
+    reached: Notify,
+    proceed: Notify,
+}
+
+impl CopyPause {
+    /// A hook that holds the next batch read.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(true),
+            reached: Notify::new(),
+            proceed: Notify::new(),
+        })
+    }
+
+    /// Waits until a batch has been read and is being held.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the held batch go on to be written.
+    pub fn release(&self) {
+        self.proceed.notify_one();
+    }
+
+    async fn hold(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.proceed.notified().await;
+        }
+    }
+}
+
+/// Whether this build can copy values under the rule. A person or lookup column also fills a
+/// shown-text column, which a copy does not make yet.
+#[must_use]
+pub(crate) fn copyable(rule: &ConvertRule) -> bool {
+    use revisions::ColumnKind::{Lookup, Person};
+    [rule.from_kind(), rule.to_kind()]
+        .into_iter()
+        .all(|kind| kind.is_some_and(|kind| !matches!(kind, Person { .. } | Lookup { .. })))
+}
+
+/// Why a step did not complete.
+enum Trouble {
+    /// A lock was not to be had in time; the step is tried again at the next tick.
+    Retry,
+    /// The migration stops, with this error.
+    Failed(String),
+}
+
+impl From<DbError> for Trouble {
+    fn from(error: DbError) -> Self {
+        if error.is_lock_timeout() {
+            Self::Retry
+        } else {
+            Self::Failed(error.to_string())
+        }
+    }
+}
+
+impl From<ListError> for Trouble {
+    fn from(error: ListError) -> Self {
+        match error {
+            ListError::Db(error) => error.into(),
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+/// Takes the next step of every column migration that has one, and says whether any did work.
+///
+/// The worker calls it each tick and again at once while it returns true.
+///
+/// # Errors
+/// Returns the database error that stopped the pass; a migration's own failure is recorded on
+/// the migration and is not an error here.
+pub async fn advance(state: &AppState) -> Result<bool, ListError> {
+    let mut worked = false;
+    for migration in state.db().runnable_migrations(MIGRATIONS_PER_PASS).await? {
+        worked |= step_once(state, &migration).await?.1;
+    }
+    Ok(worked)
+}
+
+/// Takes one step of one migration (a batch, an index, the switch or the drop) and returns the
+/// state it is in afterwards. Another process holding the migration leaves it as it is.
+///
+/// # Errors
+/// Returns the database error that stopped the step; a migration's own failure is recorded on
+/// the migration and the state returned is `failed`.
+pub async fn step(
+    state: &AppState,
+    migration: &ActiveMigration,
+) -> Result<MigrationState, ListError> {
+    Ok(step_once(state, migration).await?.0)
+}
+
+/// The state after one step, and whether the step did anything.
+async fn step_once(
+    state: &AppState,
+    listed: &ActiveMigration,
+) -> Result<(MigrationState, bool), ListError> {
+    let db = state.db();
+    let Some(_claim) = db.try_migration_lock(listed.id).await? else {
+        return Ok((listed.state, false));
+    };
+    // Read under the claim: another tick may have moved it on since it was listed.
+    let Some(migration) = db.migration(listed.id).await? else {
+        return Ok((listed.state, false));
+    };
+    let outcome = match migration.state {
+        MigrationState::Copying | MigrationState::Indexing | MigrationState::Switching => {
+            before_switch(state, &migration).await
+        }
+        MigrationState::Dropping => drop_old(state, &migration).await,
+        MigrationState::Done | MigrationState::Failed => return Ok((migration.state, false)),
+    };
+    match outcome {
+        Ok(worked) => {
+            let after = db.migration(migration.id).await?;
+            Ok((after.map_or(migration.state, |after| after.state), worked))
+        }
+        Err(Trouble::Retry) => Ok((migration.state, false)),
+        Err(Trouble::Failed(error)) => {
+            fail(state, &migration, &error).await?;
+            Ok((MigrationState::Failed, true))
+        }
+    }
+}
+
+/// The steps before the switch. They need the type, to know what the new column's use asks for.
+async fn before_switch(state: &AppState, migration: &ActiveMigration) -> Result<bool, Trouble> {
+    let db = state.db();
+    let row = db
+        .list(migration.list_id)
+        .await?
+        .ok_or_else(|| Trouble::Failed("the list is gone".into()))?;
+    let resolved = match state
+        .lists_cache()
+        .resolved(db, Arc::clone(state.checkpointer()), row.content_type)
+        .await
+    {
+        Ok(resolved) => resolved,
+        // A broken or unreadable type is not this migration's fault: wait for it to be mended.
+        Err(ListError::Structure(_) | ListError::TypeBroken | ListError::Git(_)) => {
+            return Err(Trouble::Retry);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if abandoned(&resolved, migration) {
+        if db.abandon_migration(migration).await? {
+            announce(state, migration, MigrationState::Failed).await?;
+        }
+        return Ok(true);
+    }
+    match migration.state {
+        MigrationState::Copying => copy(state, migration, &resolved).await,
+        MigrationState::Indexing => index(state, migration, &resolved).await,
+        MigrationState::Switching => switch(state, migration, &resolved).await,
+        _ => Ok(false),
+    }
+}
+
+/// Whether the type has dropped both columns of the migration, and every column that replaced
+/// the new one since.
+fn abandoned(resolved: &ResolvedType, migration: &ActiveMigration) -> bool {
+    let mut reach = vec![migration.old_id, migration.new_id];
+    loop {
+        let before = reach.len();
+        for replacement in &resolved.replaced {
+            if reach.contains(&replacement.old) && !reach.contains(&replacement.new) {
+                reach.push(replacement.new);
+            }
+        }
+        if reach.len() == before {
+            break;
+        }
+    }
+    !reach.iter().any(|column| resolved.field(*column).is_some())
+}
+
+fn rule_of(migration: &ActiveMigration) -> Result<ConvertRule, Trouble> {
+    serde_json::from_value(migration.rule.clone())
+        .map_err(|_| Trouble::Failed("the migration's rule cannot be read".into()))
+}
+
+/// One batch: read after `last_id`, convert, write. An empty read ends the copy.
+async fn copy(
+    state: &AppState,
+    migration: &ActiveMigration,
+    resolved: &ResolvedType,
+) -> Result<bool, Trouble> {
+    let db = state.db();
+    let rule = rule_of(migration)?;
+    if !copyable(&rule) {
+        return Err(Trouble::Failed(
+            "person and lookup columns cannot be converted yet".into(),
+        ));
+    }
+    let kind = rule
+        .to_kind()
+        .cloned()
+        .ok_or_else(|| Trouble::Failed("the migration's rule has no target kind".into()))?;
+    let settings = &state.config().list_migration;
+    let limit = i64::try_from(settings.copy_batch.max(1)).unwrap_or(i64::MAX);
+    let batch = db
+        .migration_batch(migration, migration.last_id, limit)
+        .await?;
+    if batch.is_empty() {
+        let next = if wants_index(resolved, migration) {
+            MigrationState::Indexing
+        } else {
+            MigrationState::Switching
+        };
+        db.set_migration_state(migration.id, next, None).await?;
+        return Ok(true);
+    }
+    if let Some(pause) = &settings.after_read {
+        pause.hold().await;
+    }
+    let mut rows = Vec::with_capacity(batch.len());
+    for (id, version, old) in batch {
+        let value = match old {
+            None => BatchValue::Empty,
+            Some(old) => match convert(&rule, &old) {
+                Converted::Empty => BatchValue::Empty,
+                Converted::Value(converted) => BatchValue::Value(sql_value(&kind, &converted)?.0),
+                Converted::Unconvertible => BatchValue::Unconvertible { old },
+            },
+        };
+        rows.push(BatchRow { id, version, value });
+    }
+    db.write_migration_batch(migration, &rows).await?;
+    Ok(true)
+}
+
+/// Whether the new column's use asks for an index, and so whether the migration indexes it.
+fn wants_index(resolved: &ResolvedType, migration: &ActiveMigration) -> bool {
+    resolved
+        .field(migration.new_id)
+        .is_some_and(|(field, _)| field.uses.indexed || field.uses.unique)
+}
+
+async fn index(
+    state: &AppState,
+    migration: &ActiveMigration,
+    resolved: &ResolvedType,
+) -> Result<bool, Trouble> {
+    let db = state.db();
+    if let Some((field, _)) = resolved.field(migration.new_id)
+        && (field.uses.indexed || field.uses.unique)
+    {
+        db.create_migration_index(migration, field.uses.unique)
+            .await?;
+    }
+    db.set_migration_state(migration.id, MigrationState::Switching, None)
+        .await?;
+    Ok(true)
+}
+
+/// The switch, with the list's structure lock held so a structure run cannot plan across it.
+async fn switch(
+    state: &AppState,
+    migration: &ActiveMigration,
+    resolved: &ResolvedType,
+) -> Result<bool, Trouble> {
+    let db = state.db();
+    let (field, _) = resolved
+        .field(migration.new_id)
+        .ok_or_else(|| Trouble::Failed("the new column is not in the type".into()))?;
+    let (data_type, _) = pg_type(&field.column.kind);
+    let switched = db
+        .with_list_structure_lock(migration.list_id, |_| async {
+            db.switch_migration(migration, data_type).await
+        })
+        .await?;
+    // Another structure run holds the list: the next tick tries again.
+    let Some(switched) = switched else {
+        return Err(Trouble::Retry);
+    };
+    if switched? {
+        state.lists_cache().invalidate_list(migration.list_id).await;
+    }
+    Ok(true)
+}
+
+/// Drops the old physical column, and finishes.
+async fn drop_old(state: &AppState, migration: &ActiveMigration) -> Result<bool, Trouble> {
+    let db = state.db();
+    db.drop_migration_column(migration).await?;
+    db.set_migration_state(migration.id, MigrationState::Done, None)
+        .await?;
+    announce(state, migration, MigrationState::Done).await?;
+    Ok(true)
+}
+
+/// Stops a migration with `error`.
+async fn fail(state: &AppState, migration: &ActiveMigration, error: &str) -> Result<(), ListError> {
+    let db = state.db();
+    let Some(current) = db.migration(migration.id).await? else {
+        return Ok(());
+    };
+    if matches!(current.state, MigrationState::Done | MigrationState::Failed) {
+        return Ok(());
+    }
+    db.set_migration_state(migration.id, MigrationState::Failed, Some(error))
+        .await?;
+    announce(state, migration, MigrationState::Failed).await
+}
+
+/// Makes every server serve the list as it is now, and records that the migration ended. The
+/// event names ids and counts only.
+async fn announce(
+    state: &AppState,
+    migration: &ActiveMigration,
+    ended: MigrationState,
+) -> Result<(), ListError> {
+    let db = state.db();
+    db.bump_structure_generation(migration.list_id).await?;
+    state.lists_cache().invalidate_list(migration.list_id).await;
+    let list: Uuid = migration.list_id;
+    let (kind, detail) = if ended == MigrationState::Done {
+        let counts = db
+            .migration(migration.id)
+            .await?
+            .unwrap_or_else(|| migration.clone());
+        (
+            "list.migration.finished",
+            json!({
+                "list": list,
+                "column": migration.new_id,
+                "copied": counts.copied,
+                "unconverted": counts.unconverted,
+            }),
+        )
+    } else {
+        (
+            "list.migration.failed",
+            json!({ "list": list, "column": migration.new_id }),
+        )
+    };
+    db.append_event(&NewEvent {
+        kind,
+        actor: None,
+        subject: None,
+        document: None,
+        node: Some(NodeId(list)),
+        detail,
+    })
+    .await?;
+    Ok(())
+}
+
+/// One worker tick of migration work: steps one after another, with a short pause between them,
+/// for at most thirty seconds.
+pub async fn run_cycle(state: &AppState) {
+    let started = Instant::now();
+    loop {
+        match advance(state).await {
+            Ok(true) if started.elapsed() < WORK_PER_TICK => {
+                tokio::time::sleep(COPY_PAUSE).await;
+            }
+            Ok(_) => break,
+            Err(error) => {
+                eprintln!("sharecraft-server: list migration step failed: {error}");
+                break;
+            }
+        }
+    }
+}

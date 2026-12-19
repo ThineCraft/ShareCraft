@@ -10,9 +10,17 @@
 
 mod common;
 
-use common::{Site, TestUser, spawn_server};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use common::{
+    Site, StoppableServer, TestServer, TestUser, spawn_server, spawn_server_config_without_workers,
+};
+use records::MigrationState;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use server::AppState;
+use server::lists::migrate::{CopyPause, advance, step};
 use uuid::Uuid;
 
 async fn call(
@@ -401,5 +409,729 @@ async fn replacement_without_a_conversion_is_refused() {
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("no_conversion"))
+    );
+}
+
+// ---- the engine: copy, dual writes, switch and drop ----
+
+fn currency_kind() -> Value {
+    json!({ "kind": "currency", "code": "EUR", "decimals": 2 })
+}
+
+/// A list of invoices whose "Amount" is text, with the currency column that will replace it.
+struct World {
+    root: TestUser,
+    list: Uuid,
+    content_type: Uuid,
+    old: Uuid,
+    new: Uuid,
+    items: Vec<Uuid>,
+}
+
+/// `count` amounts: "1", "2", ... with "n/a" at the given places.
+fn texts(count: usize, bad: &[usize]) -> Vec<String> {
+    (0..count)
+        .map(|i| {
+            if bad.contains(&i) {
+                "n/a".to_owned()
+            } else {
+                (i + 1).to_string()
+            }
+        })
+        .collect()
+}
+
+async fn world(server: &Site, amounts: &[String]) -> World {
+    let root = server.admin("Root").await;
+    let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(server, &root, old, "Amount", text_kind()).await;
+    new_column(server, &root, new, "Amount (money)", currency_kind()).await;
+    let content_type = Uuid::new_v4();
+    let (status, body) = call(
+        server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": content_type,
+            "name": "Invoice",
+            "description": "",
+            "parent": null,
+            "fields": [field(old)],
+            "groups": [],
+            "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, site) = call(
+        server,
+        &root,
+        Method::POST,
+        "/api/sites",
+        Some(json!({ "name": "Finance" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let site = site["id"].as_str().unwrap().to_owned();
+    let (status, list) = call(
+        server,
+        &root,
+        Method::POST,
+        &format!("/api/sites/{site}/lists"),
+        Some(json!({ "name": "Invoices", "type": content_type, "description": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{list}");
+    let list = Uuid::parse_str(list["id"].as_str().unwrap()).unwrap();
+    let mut items = Vec::new();
+    for amount in amounts {
+        let (status, saved) = call(
+            server,
+            &root,
+            Method::POST,
+            &format!("/api/lists/{list}/items"),
+            Some(json!({ "values": { (old.to_string()): amount }, "groups": {} })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        items.push(Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap());
+    }
+    World {
+        root,
+        list,
+        content_type,
+        old,
+        new,
+        items,
+    }
+}
+
+/// Replaces the text column by the currency column in the type (type version 1 to 2).
+async fn replace(server: &Site, w: &World) {
+    let (status, body) = put_type(
+        server,
+        &w.root,
+        w.content_type,
+        1,
+        &[w.new],
+        json!([{ "old": w.old, "new": w.new }]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Saves a new text amount for an item through the API; returns the status and the answer.
+async fn save_amount(
+    server: &Site,
+    w: &World,
+    item: Option<Uuid>,
+    amount: &str,
+) -> (StatusCode, Value) {
+    let values = json!({ (w.old.to_string()): amount });
+    match item {
+        None => {
+            call(
+                server,
+                &w.root,
+                Method::POST,
+                &format!("/api/lists/{}/items", w.list),
+                Some(json!({ "values": values, "groups": {} })),
+            )
+            .await
+        }
+        Some(item) => {
+            let path = format!("/api/lists/{}/items/{item}", w.list);
+            let (status, current) = call(server, &w.root, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{current}");
+            call(
+                server,
+                &w.root,
+                Method::PUT,
+                &path,
+                Some(json!({
+                    "version": current["version"],
+                    "values": values,
+                    "groups": {},
+                })),
+            )
+            .await
+        }
+    }
+}
+
+/// The migration of the list: state, copied, unconverted, total and error.
+async fn migration(server: &Site, list: Uuid) -> (String, i64, i64, i64, Option<String>) {
+    sqlx::query_as(
+        "select state, copied, unconverted, total, error from list_migrations \
+         where list_id = $1 order by created_at desc limit 1",
+    )
+    .bind(list)
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+async fn item_table(server: &Site, list: Uuid) -> String {
+    let table_no: i32 = sqlx::query_scalar("select table_no from lists where id = $1")
+        .bind(list)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap();
+    format!("lt_{table_no}")
+}
+
+/// The physical column a column is mapped to, if it is mapped.
+async fn physical(server: &Site, list: Uuid, column: Uuid) -> Option<String> {
+    sqlx::query_scalar("select physical from list_column_map where list_id = $1 and column_id = $2")
+        .bind(list)
+        .bind(column)
+        .fetch_optional(server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+async fn column_values(
+    server: &Site,
+    table: &str,
+    physical: &str,
+) -> BTreeMap<Uuid, Option<String>> {
+    let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select id, {physical}::text from {table}"
+    )))
+    .fetch_all(server.records_db().test_pool())
+    .await
+    .unwrap();
+    rows.into_iter().collect()
+}
+
+/// `(item, column, reason, old value)` of every flag of the list, by item.
+async fn flags(server: &Site, list: Uuid) -> Vec<(Uuid, Uuid, String, Option<Value>)> {
+    sqlx::query_as(
+        "select item_id, column_id, reason, old_value from list_item_flags \
+         where list_id = $1 order by item_id, column_id",
+    )
+    .bind(list)
+    .fetch_all(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+async fn table_columns(server: &Site, table: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "select column_name::text from information_schema.columns \
+         where table_schema = current_schema() and table_name = $1 order by column_name",
+    )
+    .bind(table)
+    .fetch_all(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+async fn marked(server: &Site, table: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select count(*) from {table} where unconverted"
+    )))
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+async fn events(server: &Site, kind: &str) -> Vec<Value> {
+    sqlx::query_scalar("select detail from events where kind = $1 order by id")
+        .bind(kind)
+        .fetch_all(server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+/// Runs the migration to its end, a step at a time.
+async fn finish(state: &AppState) {
+    for _ in 0..2000 {
+        if !advance(state).await.unwrap() {
+            return;
+        }
+    }
+    panic!("the migration never stopped working");
+}
+
+fn list_tip(server: &TestServer, list: Uuid) -> Option<String> {
+    server
+        .store()
+        .list_tip(list)
+        .unwrap()
+        .map(|tip| tip.to_string())
+}
+
+#[tokio::test]
+async fn text_to_currency_copies_converts_and_flags() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 50).await;
+    let bad = [10, 80, 150];
+    let w = world(&server, &texts(200, &bad)).await;
+    let state = server.app_state().await;
+    let old_physical = physical(&server, w.list, w.old).await.unwrap();
+    let table = item_table(&server, w.list).await;
+    let tip_before = list_tip(&server, w.list);
+    replace(&server, &w).await;
+    assert_eq!(migration(&server, w.list).await.0, "copying");
+
+    finish(&state).await;
+
+    let (state_name, copied, unconverted, total, error) = migration(&server, w.list).await;
+    assert_eq!(
+        (state_name.as_str(), copied, unconverted, total, error),
+        ("done", 200, 3, 200, None)
+    );
+    // The map names the new column; the old physical column is gone.
+    let new_physical = physical(&server, w.list, w.new)
+        .await
+        .expect("new is mapped");
+    assert_eq!(physical(&server, w.list, w.old).await, None);
+    let columns = table_columns(&server, &table).await;
+    assert!(columns.contains(&new_physical), "{columns:?}");
+    assert!(!columns.contains(&old_physical), "{columns:?}");
+    // Values converted; the three that are not numbers are empty.
+    let values = column_values(&server, &table, &new_physical).await;
+    assert_eq!(values.len(), 200);
+    for (index, item) in w.items.iter().enumerate() {
+        let expected = (!bad.contains(&index)).then(|| format!("{}.0000", index + 1));
+        assert_eq!(values[item], expected, "item {index}");
+    }
+    // Three flags hold the old values, and the rows are marked.
+    let found = flags(&server, w.list).await;
+    assert_eq!(found.len(), 3, "{found:?}");
+    let mut flagged: Vec<Uuid> = bad.iter().map(|index| w.items[*index]).collect();
+    flagged.sort();
+    assert_eq!(found.iter().map(|flag| flag.0).collect::<Vec<_>>(), flagged);
+    for (_, column, reason, old) in &found {
+        assert_eq!((*column, reason.as_str()), (w.new, "unconverted"));
+        assert_eq!(*old, Some(json!("n/a")));
+    }
+    assert_eq!(marked(&server, &table).await, 3);
+    // Nothing was written to Git.
+    assert_eq!(list_tip(&server, w.list), tip_before);
+    // A flagged item shows the new column empty; a good one shows its converted value.
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{}", w.list, w.items[bad[0]]),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["item"]["values"][w.new.to_string()].is_null(),
+        "{body}"
+    );
+    let (status, page) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let shown = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == w.items[199].to_string())
+        .unwrap();
+    assert_eq!(shown["values"][w.new.to_string()], "200.00", "{page}");
+    // The event names ids and counts only.
+    assert_eq!(
+        events(&server, "list.migration.finished").await,
+        vec![json!({
+            "list": w.list,
+            "column": w.new,
+            "copied": 200,
+            "unconverted": 3,
+        })]
+    );
+}
+
+#[tokio::test]
+async fn served_with_new_column_after_switch() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = world(&server, &texts(12, &[])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    let list_path = format!("/api/lists/{}", w.list);
+    let shown_column = |body: &Value| body["resolved"]["root"]["fields"][0]["column"]["id"].clone();
+    let (_, before) = call(&server, &w.root, Method::GET, &list_path, None).await;
+    assert_eq!(shown_column(&before), json!(w.old), "{before}");
+
+    finish(&state).await;
+
+    // No restart: the same running server now serves the new column.
+    let (status, after) = call(&server, &w.root, Method::GET, &list_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(shown_column(&after), json!(w.new), "{after}");
+    let (status, ty) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/types/{}", w.content_type),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ty}");
+    assert_eq!(ty["record"]["fields"][0]["column"], json!(w.new), "{ty}");
+    let (status, page) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let shown = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == w.items[6].to_string())
+        .unwrap();
+    assert_eq!(shown["values"][w.new.to_string()], "7.00", "{page}");
+    // A save after the switch goes to the new column only.
+    let (status, saved) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(json!({ "values": { (w.new.to_string()): "42.5" }, "groups": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    let table = item_table(&server, w.list).await;
+    let new_physical = physical(&server, w.list, w.new).await.unwrap();
+    let values = column_values(&server, &table, &new_physical).await;
+    let created = Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(values[&created].as_deref(), Some("42.5000"));
+}
+
+#[tokio::test]
+async fn save_during_copy_is_not_overwritten() {
+    let pause = CopyPause::new();
+    let hook = pause.clone();
+    let server = spawn_server_config_without_workers(move |c| {
+        c.list_migration.copy_batch = 50;
+        c.list_migration.after_read = Some(hook);
+    })
+    .await;
+    let w = world(&server, &texts(60, &[])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    // The smallest id is in the first batch, which the copy reads first.
+    let item = *w.items.iter().min().unwrap();
+
+    let copying = {
+        let state = state.clone();
+        tokio::spawn(async move { advance(&state).await })
+    };
+    tokio::time::timeout(Duration::from_secs(20), pause.reached())
+        .await
+        .expect("the copy read its first batch");
+    // The batch is read (with the old value) and not yet written: save the item now.
+    let (status, saved) = save_amount(&server, &w, Some(item), "999").await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    pause.release();
+    assert!(copying.await.unwrap().unwrap());
+    finish(&state).await;
+
+    let (state_name, copied, _, total, _) = migration(&server, w.list).await;
+    assert_eq!((state_name.as_str(), copied, total), ("done", 60, 60));
+    let table = item_table(&server, w.list).await;
+    let new_physical = physical(&server, w.list, w.new).await.unwrap();
+    let values = column_values(&server, &table, &new_physical).await;
+    assert_eq!(values[&item].as_deref(), Some("999.0000"), "the save wins");
+    let index = w.items.iter().position(|id| *id != item).unwrap();
+    assert_eq!(
+        values[&w.items[index]].as_deref(),
+        Some(format!("{}.0000", index + 1).as_str())
+    );
+}
+
+#[tokio::test]
+async fn dual_write_flags_a_bad_value() {
+    let server = spawn_server_config_without_workers(|_| {}).await;
+    let w = world(&server, &texts(3, &[])).await;
+    replace(&server, &w).await;
+    let table = item_table(&server, w.list).await;
+    let target: String =
+        sqlx::query_scalar("select target ->> 'physical' from list_migrations where list_id = $1")
+            .bind(w.list)
+            .fetch_one(server.records_db().test_pool())
+            .await
+            .unwrap();
+    let old_physical = physical(&server, w.list, w.old).await.unwrap();
+    let item = w.items[0];
+
+    // A value that will not convert: both columns are written, the new one empty, and flagged.
+    let (status, saved) = save_amount(&server, &w, Some(item), "n/a").await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        column_values(&server, &table, &old_physical).await[&item].as_deref(),
+        Some("n/a")
+    );
+    assert_eq!(column_values(&server, &table, &target).await[&item], None);
+    assert_eq!(
+        flags(&server, w.list).await,
+        vec![(item, w.new, "unconverted".to_owned(), Some(json!("n/a")))]
+    );
+    assert_eq!(marked(&server, &table).await, 1);
+
+    // A value that converts clears the flag and fills the new column.
+    let (status, saved) = save_amount(&server, &w, Some(item), "5").await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        column_values(&server, &table, &target).await[&item].as_deref(),
+        Some("5.0000")
+    );
+    assert!(flags(&server, w.list).await.is_empty());
+    assert_eq!(marked(&server, &table).await, 0);
+
+    // A new item is written to both columns too.
+    let (status, created) = save_amount(&server, &w, None, "12.5").await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let created = Uuid::parse_str(created["item"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        column_values(&server, &table, &target).await[&created].as_deref(),
+        Some("12.5000")
+    );
+}
+
+#[tokio::test]
+async fn migration_resumes_after_restart() {
+    let data = tempfile::tempdir().unwrap();
+    let db = records::test_support::TestDb::create().await;
+    let settings = |c: &mut server::Config| c.list_migration.copy_batch = 10;
+    let mut first = StoppableServer::start(data.path(), &db, settings);
+    let amounts = texts(150, &[3]);
+    let w = world(&first, &amounts).await;
+    replace(&first, &w).await;
+
+    // The worker starts copying; stop the server part of the way through.
+    let started = tokio::time::Instant::now();
+    loop {
+        let (_, copied, _, _, _) = migration(&first, w.list).await;
+        if copied > 0 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "no copying");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    first.stop();
+    let (state_name, copied, _, total, _) = migration(&first, w.list).await;
+    assert_eq!(state_name, "copying", "stopped before the end");
+    assert!(copied > 0 && copied < total, "{copied} of {total}");
+
+    let second = StoppableServer::start(data.path(), &db, settings);
+    let state = second.app_state().await;
+    let started = tokio::time::Instant::now();
+    loop {
+        advance(&state).await.unwrap();
+        if migration(&second, w.list).await.0 == "done" {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, copied, unconverted, total, _) = migration(&second, w.list).await;
+    assert_eq!((copied, unconverted, total), (150, 1, 150));
+    let table = item_table(&second, w.list).await;
+    let new_physical = physical(&second, w.list, w.new).await.unwrap();
+    let values = column_values(&second, &table, &new_physical).await;
+    for (index, item) in w.items.iter().enumerate() {
+        let expected = (index != 3).then(|| format!("{}.0000", index + 1));
+        assert_eq!(values[item], expected, "item {index}");
+    }
+}
+
+#[tokio::test]
+async fn rebuild_after_switch_matches() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 50).await;
+    let w = world(&server, &texts(80, &[5, 60])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    finish(&state).await;
+    let table = item_table(&server, w.list).await;
+    let before_physical = physical(&server, w.list, w.new).await.unwrap();
+    let before_values = column_values(&server, &table, &before_physical).await;
+    let before_flags = flags(&server, w.list).await;
+    assert_eq!(before_flags.len(), 2);
+
+    // Lose the item table, and rebuild it from Git.
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop table {table} cascade")))
+        .execute(server.records_db().test_pool())
+        .await
+        .unwrap();
+    server::lists::reconcile::repair_list(&state, w.list)
+        .await
+        .unwrap();
+
+    let table = item_table(&server, w.list).await;
+    let after_physical = physical(&server, w.list, w.new).await.unwrap();
+    assert_eq!(
+        column_values(&server, &table, &after_physical).await,
+        before_values
+    );
+    assert_eq!(flags(&server, w.list).await, before_flags);
+    assert_eq!(marked(&server, &table).await, 2);
+}
+
+#[tokio::test]
+async fn failed_migration_leaves_list_usable() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = world(&server, &texts(12, &[])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    // Break the target: its physical column goes missing.
+    let table = item_table(&server, w.list).await;
+    let target: String =
+        sqlx::query_scalar("select target ->> 'physical' from list_migrations where list_id = $1")
+            .bind(w.list)
+            .fetch_one(server.records_db().test_pool())
+            .await
+            .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "alter table {table} drop column {target}"
+    )))
+    .execute(server.records_db().test_pool())
+    .await
+    .unwrap();
+
+    finish(&state).await;
+
+    let (state_name, _, _, _, error) = migration(&server, w.list).await;
+    assert_eq!(state_name, "failed");
+    assert!(error.is_some_and(|error| !error.is_empty()));
+    assert_eq!(
+        events(&server, "list.migration.failed").await,
+        vec![json!({ "list": w.list, "column": w.new })]
+    );
+    // The list still serves the old column, and saves still work.
+    let (status, shown) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(
+        shown["resolved"]["root"]["fields"][0]["column"]["id"],
+        json!(w.old),
+        "{shown}"
+    );
+    let (status, saved) = save_amount(&server, &w, Some(w.items[0]), "88").await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, created) = save_amount(&server, &w, None, "99").await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let old_physical = physical(&server, w.list, w.old).await.unwrap();
+    let values = column_values(&server, &table, &old_physical).await;
+    assert_eq!(values[&w.items[0]].as_deref(), Some("88"));
+}
+
+#[tokio::test]
+async fn drop_waits_for_lock() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = world(&server, &texts(8, &[])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    let table = item_table(&server, w.list).await;
+    let old_physical = physical(&server, w.list, w.old).await.unwrap();
+    for _ in 0..50 {
+        let active = state.db().active_migrations(w.list).await.unwrap();
+        if step(&state, &active[0]).await.unwrap() == MigrationState::Dropping {
+            break;
+        }
+    }
+    assert_eq!(migration(&server, w.list).await.0, "dropping");
+
+    // Someone holds the table: the drop cannot take its lock within two seconds.
+    let pool = server.records_db().test_pool().clone();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "lock table {table} in access share mode"
+    )))
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    assert!(!advance(&state).await.unwrap(), "no progress while locked");
+    assert!(started.elapsed() >= Duration::from_millis(1500));
+    assert_eq!(migration(&server, w.list).await.0, "dropping");
+    assert!(table_columns(&server, &table).await.contains(&old_physical));
+
+    holder.rollback().await.unwrap();
+    assert!(advance(&state).await.unwrap());
+    assert_eq!(migration(&server, w.list).await.0, "done");
+    assert!(!table_columns(&server, &table).await.contains(&old_physical));
+}
+
+#[tokio::test]
+async fn migration_of_columns_the_type_dropped_is_abandoned() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = world(&server, &texts(8, &[])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    let table = item_table(&server, w.list).await;
+    // A migration between two columns that the list's type does not have, with a target column.
+    let pool = server.records_db().test_pool().clone();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "alter table {table} add column c_99 numeric"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stray = Uuid::new_v4();
+    sqlx::query(
+        "insert into list_migrations \
+             (id, list_id, kind, old_id, new_id, rule, source, target, state, total) \
+         select $2, list_id, 'column', gen_random_uuid(), gen_random_uuid(), rule, source, \
+             jsonb_set(target, '{physical}', '\"c_99\"'), 'copying', 0 \
+         from list_migrations where list_id = $1",
+    )
+    .bind(w.list)
+    .bind(stray)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    advance(&state).await.unwrap();
+
+    let (state_name, error): (String, Option<String>) =
+        sqlx::query_as("select state, error from list_migrations where id = $1")
+            .bind(stray)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (state_name.as_str(), error.as_deref()),
+        ("failed", Some("abandoned"))
+    );
+    assert!(
+        !table_columns(&server, &table)
+            .await
+            .contains(&"c_99".to_owned())
+    );
+    // The migration the type does want is not touched.
+    let real: String = sqlx::query_scalar("select state from list_migrations where old_id = $1")
+        .bind(w.old)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(real, "copying");
+    assert_eq!(
+        events(&server, "list.migration.failed").await.len(),
+        1,
+        "the abandoned migration is announced"
     );
 }

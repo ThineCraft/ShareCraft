@@ -361,6 +361,7 @@ fn config(data_dir: &Path, db: &TestDb) -> Config {
         github_room_commit_every: Duration::from_secs(1),
         github_move_retries: 5,
         github_move_wait: Duration::from_millis(300),
+        list_migration: Default::default(),
     }
 }
 

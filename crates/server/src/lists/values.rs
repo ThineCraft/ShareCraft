@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use records::{GroupRow, ListMap, RowSet, SqlValue};
+use records::{ActiveMigration, Flag, FlagReason, GroupRow, ListMap, RowSet, SqlValue};
 use revisions::{Author, ColumnKind, ItemRecord, Stamp, TypeRef};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use table_core::convert::{ConvertRule, Converted, convert};
 use table_core::{MAX_GROUP_ENTRIES, check_plain, missing};
 use uuid::Uuid;
 
@@ -48,6 +49,7 @@ impl CheckedItem {
         author: &Author,
         at: &str,
         creating: bool,
+        active: &[ActiveMigration],
     ) -> Result<(ItemRecord, RowSet), ListError> {
         self.item.schema = 1;
         self.item.id = id;
@@ -66,7 +68,7 @@ impl CheckedItem {
         } else if self.changed {
             self.item.modified = Some(stamp.clone());
         }
-        let rows = rows_for_record(resolved, map, &self.item)?;
+        let rows = rows_for_record(resolved, map, &self.item, active)?;
         Ok((self.item, rows))
     }
 }
@@ -75,10 +77,16 @@ impl CheckedItem {
 ///
 /// Values for columns absent from the resolved type remain in Git and are intentionally not
 /// represented in the returned rows.
+///
+/// `active` is the list's unfinished migrations. Each one that is still copying also gets the
+/// converted old value in `dual`, for the new physical column, and a value that does not convert
+/// in `flags`. A value in Git that is still under a replaced column and does not convert flags
+/// the new column too.
 pub(crate) fn rows_for_record(
     resolved: &ResolvedType,
     map: &ListMap,
     item: &ItemRecord,
+    active: &[ActiveMigration],
 ) -> Result<RowSet, ListError> {
     let created_by = Uuid::parse_str(&item.created.by.id).map_err(|_| ListError::Unavailable)?;
     let latest = item.modified.as_ref().unwrap_or(&item.created);
@@ -86,10 +94,58 @@ pub(crate) fn rows_for_record(
     // Repair builds rows from what Git holds, which may still be under a replaced column.
     let upgraded = (!resolved.replaced.is_empty()).then(|| {
         let mut copy = item.clone();
-        drop(upgrade_item(resolved, &mut copy));
-        copy
+        let failed = upgrade_item(resolved, &mut copy);
+        (copy, failed)
     });
-    let item = upgraded.as_ref().unwrap_or(item);
+    let (item, failed) = match &upgraded {
+        Some((copy, failed)) => (copy, failed.as_slice()),
+        None => (item, [].as_slice()),
+    };
+    let mut flags: Vec<Flag> = Vec::new();
+    let mut flag_scope: Vec<Uuid> = Vec::new();
+    for replacement in &resolved.replaced {
+        if map.columns.contains_key(&replacement.new) && !flag_scope.contains(&replacement.new) {
+            flag_scope.push(replacement.new);
+        }
+    }
+    for unconverted in failed {
+        if !flags.iter().any(|flag| flag.column == unconverted.column) {
+            flags.push(Flag {
+                item: item.id,
+                column: unconverted.column,
+                reason: FlagReason::Unconverted,
+                old_value: Some(unconverted.old.clone()),
+            });
+        }
+    }
+    let mut dual = Vec::new();
+    for migration in active.iter().filter(|migration| {
+        migration.kind == "column"
+            && migration.writes_both()
+            && !map.columns.contains_key(&migration.new_id)
+    }) {
+        let Some((physical, value, unconverted)) = dual_value(migration, resolved, item)? else {
+            continue;
+        };
+        dual.push((physical, value));
+        if !flag_scope.contains(&migration.new_id) {
+            flag_scope.push(migration.new_id);
+        }
+        if let Some(old) = unconverted {
+            flags.retain(|flag| flag.column != migration.new_id);
+            flags.push(Flag {
+                item: item.id,
+                column: migration.new_id,
+                reason: FlagReason::Unconverted,
+                old_value: Some(old),
+            });
+        }
+    }
+    let mut planned: Vec<(Uuid, bool)> = active
+        .iter()
+        .map(|migration| (migration.id, migration.writes_both()))
+        .collect();
+    planned.sort_unstable();
     let mut item_values = Vec::new();
     add_fields(&resolved.root.fields, &item.values, map, &mut item_values)?;
     let mut group_rows = Vec::new();
@@ -110,7 +166,72 @@ pub(crate) fn rows_for_record(
         modified_by,
         item: item_values,
         groups: group_rows,
+        dual,
+        flags,
+        flag_scope,
+        planned: Some(planned),
     })
+}
+
+/// What a save writes into the new column of a migration that is copying: the physical column,
+/// the old value converted, and the old value when it does not convert. `None` for a migration
+/// this build cannot copy.
+fn dual_value(
+    migration: &ActiveMigration,
+    resolved: &ResolvedType,
+    item: &ItemRecord,
+) -> Result<Option<(String, SqlValue, Option<Value>)>, ListError> {
+    let rule: ConvertRule =
+        serde_json::from_value(migration.rule.clone()).map_err(|_| ListError::Unavailable)?;
+    if !super::migrate::copyable(&rule) {
+        return Ok(None);
+    }
+    let Some(kind) = rule.to_kind() else {
+        return Ok(None);
+    };
+    let physical = migration
+        .target
+        .get("physical")
+        .and_then(Value::as_str)
+        .ok_or(ListError::Unavailable)?
+        .to_owned();
+    let old = old_value(&resolved.root, &item.values, &item.groups, migration.old_id)
+        .or_else(|| item.values.get(&migration.old_id.to_string()));
+    let (value, unconverted) = match old {
+        None => (SqlValue::Null, None),
+        Some(old) => match convert(&rule, old) {
+            Converted::Empty => (SqlValue::Null, None),
+            Converted::Value(converted) => (sql_value(kind, &converted)?.0, None),
+            Converted::Unconvertible => (SqlValue::Null, Some(old.clone())),
+        },
+    };
+    Ok(Some((physical, value, unconverted)))
+}
+
+/// The value stored under `column` at the item's level or in a single group's one entry.
+fn old_value<'a>(
+    group: &ResolvedGroup,
+    values: &'a Map<String, Value>,
+    groups: &'a Map<String, Value>,
+    column: Uuid,
+) -> Option<&'a Value> {
+    if group.fields.iter().any(|field| field.column.id == column) {
+        return values.get(&column.to_string());
+    }
+    group
+        .groups
+        .iter()
+        .filter(|child| !child.repeating)
+        .find_map(|child| {
+            let entry = groups
+                .get(&child.id.to_string())?
+                .as_array()?
+                .first()?
+                .as_object()?;
+            let inner_values = entry.get("values")?.as_object()?;
+            let inner_groups = entry.get("groups")?.as_object()?;
+            old_value(child, inner_values, inner_groups, column)
+        })
 }
 
 fn add_fields(
@@ -207,7 +328,10 @@ fn add_groups(
     Ok(())
 }
 
-fn sql_value(kind: &ColumnKind, value: &Value) -> Result<(SqlValue, Option<SqlValue>), ListError> {
+pub(super) fn sql_value(
+    kind: &ColumnKind,
+    value: &Value,
+) -> Result<(SqlValue, Option<SqlValue>), ListError> {
     if value.is_null() {
         return Ok((SqlValue::Null, kind_shown(kind).then_some(SqlValue::Null)));
     }
@@ -902,7 +1026,7 @@ mod tests {
         };
 
         assert!(matches!(
-            rows_for_record(&resolved, &map, &item),
+            rows_for_record(&resolved, &map, &item, &[]),
             Err(ListError::StructurePending)
         ));
     }

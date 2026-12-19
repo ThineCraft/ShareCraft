@@ -21,6 +21,13 @@ impl DbError {
     pub fn new(cause: impl fmt::Display) -> Self {
         DbError(cause.to_string())
     }
+
+    /// Whether PostgreSQL gave up waiting for a lock (`lock_timeout`), so the work can be tried
+    /// again later.
+    #[must_use]
+    pub fn is_lock_timeout(&self) -> bool {
+        self.0.contains("lock timeout")
+    }
 }
 
 impl From<sqlx::Error> for DbError {

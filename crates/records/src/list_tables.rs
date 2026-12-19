@@ -11,7 +11,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::events::record;
-use crate::{AccessError, Db, DbError, NewEvent, NodeKind, Perms};
+use crate::list_migrations::unfinished_classes_on;
+use crate::{AccessError, Db, DbError, Flag, NewEvent, NodeKind, Perms};
 
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 const QUERY_CANCELED: &str = "57014";
@@ -320,6 +321,18 @@ pub struct RowSet {
     pub item: Vec<(String, SqlValue)>,
     /// Complete repeating-group rows.
     pub groups: Vec<GroupRow>,
+    /// Converted values for the new columns of migrations that are copying, written in the same
+    /// statement as `item`: physical column and value.
+    pub dual: Vec<(String, SqlValue)>,
+    /// The `unconverted` flags this item has for the columns in `flag_scope`.
+    pub flags: Vec<Flag>,
+    /// The columns whose `unconverted` flag this row set decides: a flag on one of them that is
+    /// not in `flags` is cleared.
+    pub flag_scope: Vec<Uuid>,
+    /// The unfinished migrations the rows were made with: each id, and whether it still writes
+    /// both columns (before its switch). A save is refused if they differ inside its transaction.
+    /// `None` for rows built by a repair.
+    pub planned: Option<Vec<(Uuid, bool)>>,
 }
 
 /// One authoritative item row prepared for a batched list repair transaction.
@@ -347,7 +360,7 @@ async fn insert_repaired_item(
         "insert into {table} (id, version, type_version, created_at, created_by, \
          modified_at, modified_by, deleted_at, bin_stage, deleted_with"
     ));
-    for (column, _) in &rows.item {
+    for (column, _) in rows.item.iter().chain(&rows.dual) {
         item_query.push(", ").push(column);
     }
     item_query.push(") values (");
@@ -371,7 +384,7 @@ async fn insert_repaired_item(
         .push_bind(repair.bin_stage)
         .push(", ")
         .push_bind(repair.deleted_at.as_ref().map(|_| rows.id));
-    for (column, value) in &rows.item {
+    for (column, value) in rows.item.iter().chain(&rows.dual) {
         item_query.push(", ");
         set_value(&mut item_query, column, value)
             .map_err(|error| DbError::new(error.to_string()))?;
@@ -1339,6 +1352,7 @@ impl Db {
                 .rows
                 .item
                 .iter()
+                .chain(&repair.rows.dual)
                 .any(|(column, _)| !safe_column(column))
                 || repair
                     .rows
@@ -1385,6 +1399,13 @@ impl Db {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+            sqlx::query(
+                "delete from list_item_flags where list_id = $1 and not (item_id = any($2))",
+            )
+            .bind(list)
+            .bind(keep)
+            .execute(&mut *tx)
+            .await?;
         } else if !removed.is_empty() {
             deleted += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "delete from {table} where id = any($1)"
@@ -1393,6 +1414,11 @@ impl Db {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+            sqlx::query("delete from list_item_flags where list_id = $1 and item_id = any($2)")
+                .bind(list)
+                .bind(removed)
+                .execute(&mut *tx)
+                .await?;
         }
         let rewritten = items
             .iter()
@@ -1408,6 +1434,38 @@ impl Db {
         }
         for repair in items {
             insert_repaired_item(&mut tx, &table, &physicals, repair).await?;
+        }
+        if !rewritten.is_empty() {
+            // The rows were made again, so their `unconverted` flags are made again from the
+            // values: the flags a rewritten item had are replaced by the ones its values give now.
+            sqlx::query(
+                "delete from list_item_flags \
+                 where list_id = $1 and item_id = any($2) and reason = 'unconverted'",
+            )
+            .bind(list)
+            .bind(&rewritten)
+            .execute(&mut *tx)
+            .await?;
+            let flags: Vec<Flag> = items
+                .iter()
+                .flat_map(|repair| repair.rows.flags.iter().cloned())
+                .collect();
+            if !flags.is_empty() {
+                sqlx::query("set local lock_timeout = '2s'")
+                    .execute(&mut *tx)
+                    .await?;
+                Db::flag_items_on(&mut tx, list, &flags).await?;
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "update {table} set unconverted = exists \
+                     (select 1 from list_item_flags \
+                      where list_id = $1 and item_id = {table}.id) \
+                 where id = any($2)"
+            )))
+            .bind(list)
+            .bind(&rewritten)
+            .execute(&mut *tx)
+            .await?;
         }
         sqlx::query(
             "update lists set synced_tip = $2, unavailable = false, \
@@ -1558,7 +1616,11 @@ impl Db {
         }
         let table = item_table(table_no);
         if !safe_table(&table)
-            || rows.item.iter().any(|(column, _)| !safe_column(column))
+            || rows
+                .item
+                .iter()
+                .chain(&rows.dual)
+                .any(|(column, _)| !safe_column(column))
             || rows
                 .groups
                 .iter()
@@ -1585,7 +1647,7 @@ impl Db {
             "insert into {table} (id, version, type_version, created_at, created_by, \
              modified_at, modified_by"
         ));
-        for (column, _) in &rows.item {
+        for (column, _) in rows.item.iter().chain(&rows.dual) {
             item_query.push(", ").push(column);
         }
         item_query.push(") values (");
@@ -1603,7 +1665,7 @@ impl Db {
             .push_bind(&rows.modified_at)
             .push("::timestamptz, ")
             .push_bind(rows.modified_by);
-        for (column, value) in &rows.item {
+        for (column, value) in rows.item.iter().chain(&rows.dual) {
             item_query.push(", ");
             set_value(&mut item_query, column, value)?;
         }
@@ -1612,7 +1674,7 @@ impl Db {
             version = excluded.version, type_version = excluded.type_version, \
             modified_at = excluded.modified_at, modified_by = excluded.modified_by",
         );
-        for (column, _) in &rows.item {
+        for (column, _) in rows.item.iter().chain(&rows.dual) {
             item_query
                 .push(", ")
                 .push(column)
@@ -1620,6 +1682,15 @@ impl Db {
                 .push(column);
         }
         classify(item_query.build().execute(&mut *tx).await)?;
+        // The write above holds the item table's row lock, so no migration can start or switch
+        // between this check and the commit: the rows were made with the right set of migrations,
+        // or the save is taken back and tried again.
+        if let Some(planned) = &rows.planned {
+            let now = unfinished_classes_on(&mut tx, list).await.map_err(failed)?;
+            if &now != planned {
+                return Err(WriteRefused::StructurePending);
+            }
+        }
         let mappings: Vec<(Uuid, String)> = sqlx::query_as(
             "select group_id, physical from list_group_map \
              where list_id = $1 and physical is not null",
@@ -1680,6 +1751,29 @@ impl Db {
                 }
                 result => result?,
             }
+        }
+        if !rows.flag_scope.is_empty() || !rows.flags.is_empty() {
+            // The save decides this item's flags for the columns in scope: the ones it still has
+            // trouble with are (re)flagged, the others cleared.
+            sqlx::query("set local lock_timeout = '2s'")
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            let still: Vec<Uuid> = rows.flags.iter().map(|flag| flag.column).collect();
+            let cleared: Vec<Uuid> = rows
+                .flag_scope
+                .iter()
+                .filter(|column| !still.contains(column))
+                .copied()
+                .collect();
+            if !cleared.is_empty() {
+                Db::clear_flags_on(&mut tx, list, rows.id, &cleared)
+                    .await
+                    .map_err(failed)?;
+            }
+            Db::flag_items_on(&mut tx, list, &rows.flags)
+                .await
+                .map_err(failed)?;
         }
         record(&mut tx, event).await.map_err(failed)?;
         classify(
@@ -2315,7 +2409,7 @@ impl Db {
     }
 }
 
-async fn drop_invalid_index(
+pub(crate) async fn drop_invalid_index(
     connection: &mut PgConnection,
     index_name: &str,
 ) -> Result<(), sqlx::Error> {

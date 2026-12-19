@@ -219,6 +219,10 @@ async fn save_item_locked(
         Perms::ADD
     };
     tree::require(&access, needs)?;
+    // Read before the type and the map: a migration that starts or switches in between makes the
+    // save's transaction refuse it (the rows are checked against the migrations they were made
+    // with), and the save is tried again.
+    let active = state.db().active_migrations(list).await?;
     let (list_row, resolved) = schema::guard_list(state, list).await?;
     if list_row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
@@ -267,7 +271,16 @@ async fn save_item_locked(
     .await?;
     let author = tree::author_of(actor);
     let at = tree::now_text();
-    let (record, rows) = checked.finish(&resolved, &map, id, list, &author, &at, item.is_none())?;
+    let (record, rows) = checked.finish(
+        &resolved,
+        &map,
+        id,
+        list,
+        &author,
+        &at,
+        item.is_none(),
+        &active,
+    )?;
     let bytes = item_bytes(&record)?;
     if bytes > MAX_ITEM_BYTES {
         return Err(ListError::TooLarge);

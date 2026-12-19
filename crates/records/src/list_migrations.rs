@@ -93,6 +93,18 @@ pub struct ActiveMigration {
     pub error: Option<String>,
 }
 
+impl ActiveMigration {
+    /// Whether a save still writes both the old and the new column: the migration has not
+    /// switched, and has not stopped.
+    #[must_use]
+    pub fn writes_both(&self) -> bool {
+        matches!(
+            self.state,
+            MigrationState::Copying | MigrationState::Indexing | MigrationState::Switching
+        )
+    }
+}
+
 /// A migration to start.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewMigration {
@@ -347,6 +359,54 @@ async fn list_table(conn: &mut PgConnection, list: Uuid) -> Result<String, DbErr
         .ok_or_else(|| DbError::new("unknown list"))
 }
 
+/// The list's unfinished migrations (anything but `done`, a failed one included) as a save sees
+/// them: each id with whether saves still write both columns, ordered by id.
+pub(crate) async fn unfinished_classes_on(
+    conn: &mut PgConnection,
+    list: Uuid,
+) -> Result<Vec<(Uuid, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "select id, state in ('copying', 'indexing', 'switching') from list_migrations \
+         where list_id = $1 and state <> 'done' order by id",
+    )
+    .bind(list)
+    .fetch_all(conn)
+    .await
+}
+
+/// A claim on one migration for the length of a step. Dropping it lets another process (or the
+/// next tick) take the migration.
+#[derive(Debug)]
+pub struct MigrationLock(#[allow(dead_code)] PgConnection);
+
+/// The numbers in an item table name and a column name: `lt_<n>` and `c_<k>`.
+fn numbers(table: &str, physical: &str) -> Result<(i32, i32), DbError> {
+    let table_no = table.strip_prefix("lt_").and_then(|n| n.parse().ok());
+    let column_no = physical.strip_prefix("c_").and_then(|n| n.parse().ok());
+    table_no
+        .zip(column_no)
+        .ok_or_else(|| DbError::new("unsafe generated migration location"))
+}
+
+/// Drops a physical column and its shown-text pair if they exist, in the caller's transaction.
+async fn drop_physical_on(
+    tx: &mut Transaction<'_, Postgres>,
+    location: &Location,
+) -> Result<(), DbError> {
+    for column in [
+        location.physical.clone(),
+        format!("{}_shown", location.physical),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "alter table {} drop column if exists {column}",
+            location.table
+        )))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Upserts flags and raises the item rows' `unconverted` marker, inside the caller's transaction.
 async fn flag_on(
     conn: &mut PgConnection,
@@ -386,17 +446,240 @@ async fn flag_on(
 }
 
 impl Db {
-    /// The list's migrations that are not done or failed, oldest first.
+    /// The list's migrations that are not done, oldest first. A failed one is included: its list
+    /// keeps being served with the old column, and a save no longer writes the new one (see
+    /// [`ActiveMigration::writes_both`]).
     pub async fn active_migrations(&self, list: Uuid) -> Result<Vec<ActiveMigration>, DbError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {MIGRATION_COLUMNS} from list_migrations \
-             where list_id = $1 and state not in ('done', 'failed') \
+             where list_id = $1 and state <> 'done' \
              order by created_at, id"
         )))
         .bind(list)
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(migration_from_row).collect()
+    }
+
+    /// Column migrations that have work to do (copying, indexing, switching or dropping), oldest
+    /// first, up to `limit`.
+    pub async fn runnable_migrations(&self, limit: i64) -> Result<Vec<ActiveMigration>, DbError> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {MIGRATION_COLUMNS} from list_migrations \
+             where kind = 'column' and state in ('copying', 'indexing', 'switching', 'dropping') \
+             order by created_at, id limit $1"
+        )))
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(migration_from_row).collect()
+    }
+
+    /// One migration by identifier, in whatever state it is.
+    pub async fn migration(&self, id: Uuid) -> Result<Option<ActiveMigration>, DbError> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {MIGRATION_COLUMNS} from list_migrations where id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await?;
+        row.as_ref().map(migration_from_row).transpose()
+    }
+
+    /// Claims one migration for a step, or `None` when another process holds it.
+    pub async fn try_migration_lock(&self, id: Uuid) -> Result<Option<MigrationLock>, DbError> {
+        let mut connection = self.pool().acquire().await?.detach();
+        let acquired: bool = sqlx::query_scalar(
+            "select pg_try_advisory_lock(hashtextextended('list-migration:' || $1::text, 0))",
+        )
+        .bind(id)
+        .fetch_one(&mut connection)
+        .await?;
+        Ok(acquired.then_some(MigrationLock(connection)))
+    }
+
+    /// Makes the new column's index with `CREATE INDEX CONCURRENTLY`, named as the structure run
+    /// names it (`lt_<n>_c_<k>_ix` or `_ux`). A unique index leaves out deleted rows and rows
+    /// flagged `unconverted`. An index left invalid by an earlier try is dropped first.
+    pub async fn create_migration_index(
+        &self,
+        migration: &ActiveMigration,
+        unique: bool,
+    ) -> Result<(), DbError> {
+        let target = location(&migration.target)?;
+        let (table_no, column_no) = numbers(&target.table, &target.physical)?;
+        let mut connection = self.pool().acquire().await?.detach();
+        if list_table(&mut connection, migration.list_id).await? != target.table {
+            return Err(DbError::new(
+                "migration target is not the list's item table",
+            ));
+        }
+        sqlx::query("set lock_timeout = '2s'")
+            .execute(&mut connection)
+            .await?;
+        sqlx::query("set statement_timeout = '5min'")
+            .execute(&mut connection)
+            .await?;
+        let name = format!(
+            "lt_{table_no}_c_{column_no}_{}",
+            if unique { "ux" } else { "ix" }
+        );
+        crate::list_tables::drop_invalid_index(&mut connection, &name).await?;
+        let (kind, predicate) = if unique {
+            ("unique ", " where deleted_at is null and not unconverted")
+        } else {
+            ("", "")
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "create {kind}index concurrently if not exists {name} \
+             on {} ({}){predicate}",
+            target.table, target.physical
+        )))
+        .execute(&mut connection)
+        .await?;
+        Ok(())
+    }
+
+    /// Switches a copied column in: in one transaction (the list row locked) the map row of the
+    /// old column is replaced by one for the new column at its target physical column, the
+    /// migration becomes `dropping`, and the list's structure generation goes up so every server
+    /// serves the new column.
+    ///
+    /// `pg_type` is the new column's PostgreSQL type. Returns false, changing nothing, when the
+    /// migration is no longer `switching`.
+    pub async fn switch_migration(
+        &self,
+        migration: &ActiveMigration,
+        pg_type: &str,
+    ) -> Result<bool, DbError> {
+        let source = location(&migration.source)?;
+        let target = location(&migration.target)?;
+        let group: Option<Uuid> = migration
+            .target
+            .get("group_id")
+            .and_then(Value::as_str)
+            .map(|text| Uuid::parse_str(text).map_err(DbError::new))
+            .transpose()?;
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query("select 1 from lists where id = $1 for update")
+            .bind(migration.list_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let table = list_table(&mut tx, migration.list_id).await?;
+        if source.table != table || target.table != table {
+            return Err(DbError::new(
+                "migration tables are not the list's item table",
+            ));
+        }
+        let state: Option<String> =
+            sqlx::query_scalar("select state from list_migrations where id = $1 for update")
+                .bind(migration.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if state.as_deref() != Some(MigrationState::Switching.as_str()) {
+            return Ok(false);
+        }
+        sqlx::query("delete from list_column_map where list_id = $1 and column_id = $2")
+            .bind(migration.list_id)
+            .bind(migration.old_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "insert into list_column_map (list_id, column_id, group_id, physical, pg_type) \
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(migration.list_id)
+        .bind(migration.new_id)
+        .bind(group)
+        .bind(&target.physical)
+        .bind(pg_type)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "update list_migrations set state = 'dropping', updated_at = now() where id = $1",
+        )
+        .bind(migration.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "update lists set structure_generation = structure_generation + 1 where id = $1",
+        )
+        .bind(migration.list_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Drops the old physical column (and its shown-text pair) once the switch is done. A lock
+    /// that cannot be had within two seconds is an error with [`DbError::is_lock_timeout`] set;
+    /// the drop is tried again later.
+    pub async fn drop_migration_column(&self, migration: &ActiveMigration) -> Result<(), DbError> {
+        let source = location(&migration.source)?;
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+        if list_table(&mut tx, migration.list_id).await? != source.table {
+            return Err(DbError::new(
+                "migration source is not the list's item table",
+            ));
+        }
+        drop_physical_on(&mut tx, &source).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Gives up a migration that has not switched: drops its new physical column and marks it
+    /// failed with the error `abandoned`.
+    ///
+    /// Returns false, changing nothing, when the migration has switched or stopped meanwhile.
+    pub async fn abandon_migration(&self, migration: &ActiveMigration) -> Result<bool, DbError> {
+        let target = location(&migration.target)?;
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+        if list_table(&mut tx, migration.list_id).await? != target.table {
+            return Err(DbError::new(
+                "migration target is not the list's item table",
+            ));
+        }
+        let state: Option<String> =
+            sqlx::query_scalar("select state from list_migrations where id = $1 for update")
+                .bind(migration.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let before_switch = state
+            .as_deref()
+            .and_then(|state| MigrationState::parse(state).ok())
+            .is_some_and(|state| {
+                matches!(
+                    state,
+                    MigrationState::Copying | MigrationState::Indexing | MigrationState::Switching
+                )
+            });
+        if !before_switch {
+            return Ok(false);
+        }
+        drop_physical_on(&mut tx, &target).await?;
+        sqlx::query(
+            "update list_migrations set state = 'failed', error = 'abandoned', \
+                 updated_at = now() where id = $1",
+        )
+        .bind(migration.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Raises a list's structure generation, so every server reads its map and type afresh.
+    pub async fn bump_structure_generation(&self, list: Uuid) -> Result<(), DbError> {
+        sqlx::query(
+            "update lists set structure_generation = structure_generation + 1 where id = $1",
+        )
+        .bind(list)
+        .execute(self.pool())
+        .await?;
+        Ok(())
     }
 
     /// Starts a migration in the caller's transaction, in state `copying`.

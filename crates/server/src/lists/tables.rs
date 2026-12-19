@@ -443,9 +443,13 @@ pub fn plan_structure(
 
     // What each unmapped wanted column does: start a migration from a mapped column, wait for one
     // already running, or (absent) be added plainly.
+    // An abandoned migration (its columns left the type) no longer holds its old column.
     let mut migrating: HashSet<Uuid> = active
         .iter()
-        .filter(|migration| migration.kind == "column")
+        .filter(|migration| {
+            migration.kind == "column"
+                && migration.error.as_deref() != Some(super::migrate::ABANDONED)
+        })
         .map(|migration| migration.old_id)
         .collect();
     let mut placements: HashMap<Uuid, Placement> = HashMap::new();
