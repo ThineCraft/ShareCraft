@@ -985,6 +985,9 @@ pub(crate) enum ApiError {
     },
     /// 409: a content type changed after the caller read it.
     TypeChanged,
+    /// 409 `type_changed`: an item save gave a value for a field the type lost since the version
+    /// the caller read; carries the current resolved type. Nothing was written.
+    ItemTypeChanged { resolved: Box<serde_json::Value> },
     /// 503: the list's content-type chain contains a broken schema definition.
     TypeBroken,
     /// 503: generated list tables changed during the save; a retry can use the new structure.
@@ -1255,7 +1258,9 @@ impl ApiError {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_value")
             }
             ApiError::ItemChanged { .. } => (StatusCode::CONFLICT, "item_changed"),
-            ApiError::TypeChanged => (StatusCode::CONFLICT, "type_changed"),
+            ApiError::TypeChanged | ApiError::ItemTypeChanged { .. } => {
+                (StatusCode::CONFLICT, "type_changed")
+            }
             ApiError::TypeBroken => (StatusCode::SERVICE_UNAVAILABLE, "type_broken"),
             ApiError::StructurePending => (StatusCode::SERVICE_UNAVAILABLE, "structure_pending"),
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
@@ -1361,6 +1366,11 @@ impl From<crate::lists::ListError> for ApiError {
                 version,
             },
             ListError::TypeChanged => ApiError::TypeChanged,
+            ListError::ItemTypeChanged { resolved } => ApiError::ItemTypeChanged {
+                resolved: Box::new(
+                    serde_json::to_value(resolved).unwrap_or(serde_json::Value::Null),
+                ),
+            },
             ListError::TypeBroken => ApiError::TypeBroken,
             ListError::InvalidRequest => ApiError::InvalidRequest,
             ListError::StructurePending => ApiError::StructurePending,
@@ -1609,6 +1619,10 @@ impl IntoResponse for ApiError {
                 "error": code,
                 "item": item,
                 "version": version,
+            }),
+            ApiError::ItemTypeChanged { resolved } => json!({
+                "error": code,
+                "resolved": resolved,
             }),
             ApiError::InvalidSharePath(reason) => json!({
                 "error": code,

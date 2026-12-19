@@ -303,6 +303,7 @@ impl World {
                     limit,
                     zone,
                     now,
+                    flagged: false,
                 },
             )
             .await

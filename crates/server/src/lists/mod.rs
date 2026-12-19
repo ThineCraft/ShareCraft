@@ -82,6 +82,13 @@ pub enum ListError {
     /// The content type changed after the caller read it.
     #[error("the content type changed")]
     TypeChanged,
+    /// An item save gave a value for a field that the content type lost after the version the
+    /// caller read; carries the current resolved type. Nothing was written.
+    #[error("the content type changed under the item")]
+    ItemTypeChanged {
+        /// The type as it is now.
+        resolved: Box<ResolvedType>,
+    },
     /// The requested list's type chain contains a definition that failed reconciliation.
     #[error("the list's content type is broken")]
     TypeBroken,

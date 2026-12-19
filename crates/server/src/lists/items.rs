@@ -34,6 +34,20 @@ pub struct SavedItem {
     pub item: ItemRecord,
     /// The commit containing this save.
     pub version: String,
+    /// The flags the item carries after the save.
+    pub flags: Vec<ItemFlag>,
+}
+
+/// One flag on an item as the pages show it: the column that needs attention, why, and for an
+/// unconverted value the value as it was before the column's kind changed.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ItemFlag {
+    /// The column the flag is about.
+    pub column: Uuid,
+    /// `unconverted`, `required` or `unique`.
+    pub reason: &'static str,
+    /// The old value of an `unconverted` flag; null for the others.
+    pub old: Option<Value>,
 }
 
 /// The result of restoring one historical item version.
@@ -198,11 +212,23 @@ pub async fn save_item(
     item: Option<Uuid>,
     input: ItemInput,
     base_version: Option<String>,
+    type_version: Option<u32>,
 ) -> Result<SavedItem, ListError> {
     let _guard = locks::one(list).await;
-    save_item_locked(state, actor, list, item, input, base_version, None).await
+    save_item_locked(
+        state,
+        actor,
+        list,
+        item,
+        input,
+        base_version,
+        type_version,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn save_item_locked(
     state: &AppState,
     actor: &User,
@@ -210,6 +236,7 @@ async fn save_item_locked(
     item: Option<Uuid>,
     input: ItemInput,
     base_version: Option<String>,
+    type_version: Option<u32>,
     restore_source: Option<&ItemRecord>,
 ) -> Result<SavedItem, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
@@ -227,6 +254,7 @@ async fn save_item_locked(
     if list_row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
     }
+    refuse_stale_type(&resolved, type_version, &input.values, &input.groups)?;
     let id = item.unwrap_or_else(Uuid::new_v4);
     let current_version = state.db().item_version(list, id).await?;
     if current_version != base_version {
@@ -271,9 +299,17 @@ async fn save_item_locked(
             }
             Err(_) => return Err(ListError::Unavailable),
         }
+        // The item as it was last saved, said to be under the type as it is now: the page learns of
+        // a newer type even when nothing it sent was a change.
+        let mut unchanged = previous.ok_or(AccessError::NotFound)?;
+        unchanged.content_type = TypeRef {
+            id: resolved.id,
+            version: resolved.version,
+        };
         return Ok(SavedItem {
-            item: previous.ok_or(AccessError::NotFound)?,
+            item: unchanged,
             version: current_version.ok_or(AccessError::NotFound)?,
+            flags: item_flags(state, list, id).await?,
         });
     }
     let map = state.lists_cache().map(state.db(), list).await?;
@@ -361,9 +397,12 @@ async fn save_item_locked(
     {
         Ok(()) => {
             crate::blobs::commit(state.db(), reservation).await;
+            // The save is stored; a failure to read the flags back is not a failed save.
+            let flags = item_flags(state, list, id).await.unwrap_or_default();
             Ok(SavedItem {
                 item: record,
                 version: revision.to_string(),
+                flags,
             })
         }
         Err(WriteRefused::Access(error)) => {
@@ -431,11 +470,13 @@ pub async fn patch_item(
     item: Uuid,
     values: serde_json::Map<String, Value>,
     base_version: String,
+    type_version: Option<u32>,
 ) -> Result<SavedItem, ListError> {
     let _guard = locks::one(list).await;
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::EDIT)?;
     let (_, resolved) = schema::guard_list(state, list).await?;
+    refuse_stale_type(&resolved, type_version, &values, &serde_json::Map::new())?;
     let current_version = state
         .db()
         .item_version(list, item)
@@ -481,8 +522,83 @@ pub async fn patch_item(
         },
         Some(base_version),
         None,
+        None,
     )
     .await
+}
+
+/// Refuses a save from a page that read the type at `type_version`, when the type has changed
+/// since and the save gives a value for a field the type no longer has (removed, or replaced by a
+/// column of another kind): that value would be lost without a word. Nothing else of the older
+/// type matters to a save. Answers `ItemTypeChanged` with the type as it is.
+fn refuse_stale_type(
+    resolved: &ResolvedType,
+    type_version: Option<u32>,
+    values: &serde_json::Map<String, Value>,
+    groups: &serde_json::Map<String, Value>,
+) -> Result<(), ListError> {
+    let stale = type_version.is_some_and(|sent| sent < resolved.version);
+    if stale && gives_lost_value(&resolved.root, values, groups) {
+        return Err(ListError::ItemTypeChanged {
+            resolved: Box::new(resolved.clone()),
+        });
+    }
+    Ok(())
+}
+
+/// Whether the values and entries hold a value (not null, not an empty list) under a column or
+/// group that `group` does not have.
+fn gives_lost_value(
+    group: &ResolvedGroup,
+    values: &serde_json::Map<String, Value>,
+    groups: &serde_json::Map<String, Value>,
+) -> bool {
+    let lost_value = values.iter().any(|(key, value)| {
+        !value.is_null()
+            && Uuid::parse_str(key)
+                .is_ok_and(|column| group.fields.iter().all(|field| field.column.id != column))
+    });
+    if lost_value {
+        return true;
+    }
+    groups.iter().any(|(key, entries)| {
+        let Some(entries) = entries.as_array().filter(|entries| !entries.is_empty()) else {
+            return false;
+        };
+        let Ok(id) = Uuid::parse_str(key) else {
+            return false;
+        };
+        let Some(child) = group.groups.iter().find(|child| child.id == id) else {
+            return true;
+        };
+        let none = serde_json::Map::new();
+        entries.iter().any(|entry| {
+            let part = |name: &str| entry.get(name).and_then(Value::as_object).unwrap_or(&none);
+            gives_lost_value(child, part("values"), part("groups"))
+        })
+    })
+}
+
+/// The flags an item carries now, oldest first.
+///
+/// # Errors
+/// Returns the database failure.
+pub async fn item_flags(
+    state: &AppState,
+    list: Uuid,
+    item: Uuid,
+) -> Result<Vec<ItemFlag>, ListError> {
+    Ok(state
+        .db()
+        .flags(list, item)
+        .await?
+        .into_iter()
+        .map(|flag| ItemFlag {
+            column: flag.column,
+            reason: flag.reason.as_str(),
+            old: flag.old_value,
+        })
+        .collect())
 }
 
 /// Reads one visible item from Git and its mirrored version.
@@ -627,6 +743,7 @@ pub async fn restore(
             Some(item),
             input,
             Some(current_version.clone()),
+            None,
             Some(&old),
         )
         .await?
@@ -1136,6 +1253,7 @@ async fn commit_bin(
         Ok(()) => Ok(SavedItem {
             item: record,
             version: revision.to_string(),
+            flags: item_flags(state, list, item).await.unwrap_or_default(),
         }),
         Err(WriteRefused::Access(error)) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;

@@ -1655,8 +1655,9 @@ fn a_changed_type_that_lost_nothing_closes_without_asking() {
 
 #[test]
 fn an_older_type_version_is_no_change() {
-    // The server answers a save that changed nothing with the item as it was last saved, under the
-    // type of that time.
+    // The server answers a save that changed nothing with the item as it was last saved, but under
+    // the type as it is now: the page's own version when the type has not changed, so nothing is
+    // said. (An item read under an older type still says nothing.)
     for change in [false, true] {
         let mut page = Page::new(json!({}));
         page.open_row(1);
@@ -1671,6 +1672,8 @@ fn an_older_type_version_is_no_change() {
         if change {
             old = stored(&save.request["body"], 1, "b1", 2);
             old["content_type"]["version"] = json!(6);
+        } else {
+            old["content_type"]["version"] = json!(7);
         }
         page.answer(&save, 200, item_body(old.clone(), None));
         assert_eq!(page.panel, Value::Null);

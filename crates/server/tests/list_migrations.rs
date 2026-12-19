@@ -2539,3 +2539,310 @@ async fn job_survives_restart() {
         assert!(values.values().all(Option::is_some), "{values:?}");
     }
 }
+
+// ---- flags, old values and views after a column is replaced ----
+
+async fn get_item_answer(server: &Site, w: &World, item: Uuid) -> Value {
+    let (status, body) = call(
+        server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn query_list(server: &Site, w: &World, body: Value) -> Value {
+    let (status, answer) = call(
+        server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/query", w.list),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    answer
+}
+
+#[tokio::test]
+async fn flagged_item_shows_old_value() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = world(&server, &texts(12, &[3])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+
+    // The list says what is being copied.
+    let (status, list) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["flagged"], 0, "{list}");
+    assert_eq!(
+        list["migrations"],
+        json!([{
+            "column": w.new,
+            "name": "Amount (new)",
+            "state": "copying",
+            "copied": 0,
+            "total": 12,
+        }]),
+        "{list}"
+    );
+
+    // A save during the copy whose value will not convert answers with the flag.
+    let (status, saved) = save_amount(&server, &w, Some(w.items[0]), "n/a").await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["flags"],
+        json!([{ "column": w.new, "reason": "unconverted", "old": "n/a" }]),
+        "{saved}"
+    );
+
+    finish(&state).await;
+
+    // The value that did not convert in the copy shows its old value; a good one has no flag.
+    let flagged = get_item_answer(&server, &w, w.items[3]).await;
+    assert_eq!(
+        flagged["flags"],
+        json!([{ "column": w.new, "reason": "unconverted", "old": "n/a" }]),
+        "{flagged}"
+    );
+    assert!(flagged["item"]["values"][w.new.to_string()].is_null());
+    let good = get_item_answer(&server, &w, w.items[5]).await;
+    assert_eq!(good["flags"], json!([]), "{good}");
+
+    // A save that corrects the value clears the flag in the answer too.
+    let path = format!("/api/lists/{}/items/{}", w.list, w.items[3]);
+    let (status, fixed) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &path,
+        Some(json!({
+            "version": flagged["version"],
+            "values": { (w.new.to_string()): "4.5" },
+            "groups": {},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fixed}");
+    assert_eq!(fixed["flags"], json!([]), "{fixed}");
+
+    let (_, list) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(list["flagged"], 1, "{list}");
+    assert_eq!(list["migrations"], json!([]), "{list}");
+}
+
+#[tokio::test]
+async fn flagged_filter_finds_only_flagged() {
+    let server = spawn_server_config_without_workers(|_| {}).await;
+    let bad = [2, 7, 19];
+    let w = world(&server, &texts(30, &bad)).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    finish(&state).await;
+
+    let answer = query_list(
+        &server,
+        &w,
+        json!({ "flagged": true, "offset": 0, "limit": 50, "tz": "UTC" }),
+    )
+    .await;
+    assert_eq!(answer["total"], 3, "{answer}");
+    let mut found: Vec<String> = answer["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    found.sort();
+    let mut expected: Vec<String> = bad.iter().map(|i| w.items[*i].to_string()).collect();
+    expected.sort();
+    assert_eq!(found, expected, "{answer}");
+
+    for body in [
+        json!({ "offset": 0, "limit": 50, "tz": "UTC" }),
+        json!({ "flagged": false, "offset": 0, "limit": 50, "tz": "UTC" }),
+    ] {
+        let all = query_list(&server, &w, body).await;
+        assert_eq!(all["total"], 30, "{all}");
+    }
+}
+
+fn view_json(id: Uuid, name: &str, column: Uuid) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "parent": null,
+        "columns": [{ "column": column, "width": null }],
+        "filters": [{ "column": column, "condition": { "op": "contains", "text": "1" } }],
+        "sort": [{ "column": column, "descending": true }],
+        "page_size": 25,
+        "mode": "table",
+        "kanban": null,
+        "pinned": [],
+    })
+}
+
+#[tokio::test]
+async fn view_on_replaced_column_follows_it() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = world(&server, &texts(12, &[])).await;
+    let state = server.app_state().await;
+    let (shared_id, sent_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/views/shared/{shared_id}", w.list),
+        Some(json!({
+            "view": view_json(shared_id, "By amount", w.old),
+            "base": null,
+            "views_version": 0,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/views/personal/{sent_id}", w.list),
+        Some(json!({ "view": view_json(sent_id, "Mine", w.old) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let views_path = format!("/api/lists/{}/views", w.list);
+    replace(&server, &w).await;
+
+    // While the copy runs the list is served with the old column, and so are its views.
+    let (_, during) = call(&server, &w.root, Method::GET, &views_path, None).await;
+    assert_eq!(during["shared"][0]["sort"][0]["column"], json!(w.old));
+    assert_eq!(during["shared"][0]["filters"].as_array().unwrap().len(), 1);
+    assert_eq!(during["dropped"], json!([]), "{during}");
+
+    finish(&state).await;
+
+    // After the switch both views sort on the new column and report the text filter they lost.
+    let (status, after) = call(&server, &w.root, Method::GET, &views_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    for view in [&after["shared"][0], &after["personal"][0]["view"]] {
+        assert_eq!(view["columns"][0]["column"], json!(w.new), "{view}");
+        assert_eq!(
+            view["sort"],
+            json!([{ "column": w.new, "descending": true }])
+        );
+        assert_eq!(view["filters"], json!([]), "{view}");
+    }
+    // The server gives a new personal view its own identifier.
+    let personal_id = after["personal"][0]["view"]["id"].clone();
+    let dropped = after["dropped"].as_array().unwrap();
+    assert_eq!(dropped.len(), 2, "{after}");
+    for view in [json!(shared_id), personal_id.clone()] {
+        assert!(
+            dropped.contains(&json!({ "view": view, "column": w.new, "kind": "filter" })),
+            "{after}"
+        );
+    }
+
+    // A query by the saved view sorts on the new column; the dropped filter is counted.
+    let answer = query_list(
+        &server,
+        &w,
+        json!({ "view": shared_id, "offset": 0, "limit": 25, "tz": "UTC" }),
+    )
+    .await;
+    assert_eq!(answer["total"], 12, "{answer}");
+    assert_eq!(answer["dropped"], 1, "{answer}");
+    assert_eq!(answer["items"][0]["id"], json!(w.items[11]), "{answer}");
+
+    // The stored view is rewritten only when it is saved: publishing what the page holds works
+    // against the fingerprint the page knows, and then nothing is left to drop.
+    let held = after["shared"][0].clone();
+    let base = serde_json::from_value::<revisions::ViewRecord>(held.clone())
+        .unwrap()
+        .fingerprint();
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/views/shared/{shared_id}", w.list),
+        Some(json!({ "view": held, "base": base, "views_version": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, saved) = call(&server, &w.root, Method::GET, &views_path, None).await;
+    assert_eq!(saved["shared"][0]["columns"][0]["column"], json!(w.new));
+    let dropped = saved["dropped"].as_array().unwrap();
+    assert_eq!(
+        dropped.len(),
+        1,
+        "only the personal view is still upgraded: {saved}"
+    );
+    assert_eq!(dropped[0]["view"], personal_id);
+}
+
+#[tokio::test]
+async fn save_with_old_type_version_and_replaced_field_is_409() {
+    let server = spawn_server_config_without_workers(|_| {}).await;
+    let w = world(&server, &texts(3, &[])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    finish(&state).await;
+    let path = format!("/api/lists/{}/items/{}", w.list, w.items[0]);
+    let current = get_item_answer(&server, &w, w.items[0]).await;
+
+    // A page that still holds the old column (type version 1) is told the type changed.
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &path,
+        Some(json!({
+            "version": current["version"],
+            "type_version": 1,
+            "values": { (w.old.to_string()): "77" },
+            "groups": {},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "type_changed");
+    assert_eq!(body["resolved"]["version"], 2, "{body}");
+    assert_eq!(
+        body["resolved"]["root"]["fields"][0]["column"]["id"],
+        json!(w.new)
+    );
+
+    // The same page, once it reads the new type, saves.
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &path,
+        Some(json!({
+            "version": current["version"],
+            "type_version": 2,
+            "values": { (w.new.to_string()): "77" },
+            "groups": {},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

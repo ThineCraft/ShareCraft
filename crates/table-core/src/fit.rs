@@ -106,7 +106,7 @@ fn amounts_fit(kind: &ColumnKind, condition: &Condition) -> bool {
 
 /// Whether a filter's condition fits its column, its date bounds parse, its count is from 1 to
 /// 999, and its texts and numbers are within the limits.
-fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
+pub(crate) fn filter_fits(resolved: &ResolvedType, filter: &Filter) -> bool {
     let bounds_parse = match &filter.condition {
         Condition::Between { from, to } => [from, to]
             .into_iter()

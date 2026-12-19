@@ -31,6 +31,9 @@ pub struct ItemQuery<'a> {
     pub zone: &'a TimeZone,
     /// The instant from which relative dates are measured.
     pub now: Timestamp,
+    /// Only the items that carry a flag (the row's `unconverted` marker). It is a condition of
+    /// the page asking, never one of a stored view.
+    pub flagged: bool,
 }
 
 /// One filtered page, its total, and the view's live pinned rows.
@@ -365,6 +368,9 @@ fn push_where(
 ) -> Result<(), QueryError> {
     let filters = mapped_filters(map, item_query.filters, kinds)?;
     query.push(" where item_row.deleted_at is null");
+    if item_query.flagged {
+        query.push(" and item_row.unconverted");
+    }
     if !item_query.pinned.is_empty() {
         query
             .push(" and item_row.id <> all(")

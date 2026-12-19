@@ -32,7 +32,7 @@ pub use form::{
 pub use json::{from_json, read_tagged};
 pub use values::{DecimalParts, check_plain, compare_decimal, missing, parse_typed};
 pub use views::{
-    Chips, Condition, Direction, Filter, Kanban, MAX_COLUMN_WIDTH, MAX_PINNED_ITEMS,
-    MAX_RELATIVE_COUNT, MAX_SORT_KEYS, MIN_COLUMN_WIDTH, RelativePeriod, SortKey, Unit, ViewColumn,
-    ViewMode, ViewRecord, ViewShapeError,
+    Chips, Condition, Direction, Dropped, DroppedFilter, Filter, Kanban, MAX_COLUMN_WIDTH,
+    MAX_PINNED_ITEMS, MAX_RELATIVE_COUNT, MAX_SORT_KEYS, MIN_COLUMN_WIDTH, RelativePeriod, SortKey,
+    Unit, ViewColumn, ViewMode, ViewRecord, ViewShapeError, upgrade_view,
 };
