@@ -743,3 +743,60 @@ async fn check_stops_counting_at_the_limit() {
     assert_eq!(whole["conversions"][0]["unconvertible"], 12);
     assert_eq!(more["conversions"][0]["unconvertible"], 12);
 }
+
+#[tokio::test]
+async fn check_shares_one_budget_across_counts() {
+    let server = spawn_server().await;
+    let w = invoices(&server).await;
+    for index in 0..12 {
+        add_invoice(&server, &w, w.list, &format!("n{index}"), "n/a").await;
+    }
+    let state = server.app_state().await;
+    let actor = server.records_db().user(w.root.id).await.unwrap().unwrap();
+    let input = CheckInput {
+        type_version: 1,
+        edits: serde_json::from_value(json!([
+            change_kind(w.amount, &currency_kind()),
+            { "edit": "change_use", "column": w.name, "uses": rule_use(w.name, true, false) },
+        ]))
+        .unwrap(),
+    };
+
+    // 12 rows for the first count leave 3 of 15 for the second, which has 12 to read.
+    let answer = check_limited(&state, &actor, w.list, input, 15)
+        .await
+        .unwrap();
+
+    assert_eq!(answer["conversions"][0]["counted"], true, "{answer}");
+    assert_eq!(answer["conversions"][0]["unconvertible"], 12);
+    assert_eq!(answer["rules"][0]["counted"], false, "{answer}");
+}
+
+#[tokio::test]
+async fn check_refuses_repeated_and_conflicting_edits() {
+    let server = spawn_server().await;
+    let w = invoices(&server).await;
+    let kind = change_kind(w.amount, &currency_kind());
+    let other = change_kind(
+        w.amount,
+        &json!({ "kind": "number", "decimals": null, "min": null, "max": null }),
+    );
+    let use_edit =
+        json!({ "edit": "change_use", "column": w.name, "uses": rule_use(w.name, true, false) });
+    let too_many: Vec<Value> = (0..201).map(|_| use_edit.clone()).collect();
+
+    for edits in [
+        json!([kind, other]),
+        json!([use_edit, use_edit]),
+        json!([kind, { "edit": "remove", "id": w.amount }]),
+        json!([use_edit, { "edit": "remove", "id": w.name }]),
+        json!(too_many),
+    ] {
+        let (status, body) = check(&server, &w.root, w.list, 1, edits).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "invalid_structure");
+    }
+    // One of each on different columns is fine.
+    let (status, body) = check(&server, &w.root, w.list, 1, json!([kind, use_edit])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

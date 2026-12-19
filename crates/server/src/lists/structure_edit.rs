@@ -1,13 +1,15 @@
 //! A list's structure edits, and the check that tells what saving them would do.
 //!
 //! The check reads nothing it changes. It counts, by streaming the affected columns
-//! `copy_batch` rows at a time (at most [`CHECK_LIMIT`] rows for each count, after which the
+//! `copy_batch` rows at a time (at most [`CHECK_LIMIT`] rows for the whole check, after which the
 //! answer says it was not counted), the values a kind change cannot convert and the items a
 //! newly required or unique field would flag. The counts cover every list the update of the
 //! list's type would reach, the type's own lists and those of the types derived from it; the
 //! sample items and their titles come only from lists the caller can see.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use collab_core::ids::NodeId;
@@ -28,6 +30,8 @@ use crate::tree;
 pub const CHECK_LIMIT: u64 = 5_000_000;
 /// How many sample items each count returns.
 pub const SAMPLE_ITEMS: usize = 20;
+/// The most edits one check takes.
+const MAX_EDITS: usize = 200;
 
 /// The sentence shown when "Update the type" is greyed out for an organisation type.
 const ONLY_ADMIN: &str = "Only an administrator can change organisation types.";
@@ -212,6 +216,34 @@ fn validate(
     schema: &SchemaSnapshot,
     edits: &[ListEdit],
 ) -> Result<(), ListError> {
+    if edits.len() > MAX_EDITS {
+        return Err(ListError::InvalidStructure {
+            field: Uuid::nil(),
+            reason: format!("more than {MAX_EDITS} edits"),
+        });
+    }
+    // One kind change and one use change at most per column, and none for a column taken out.
+    let removed: HashSet<Uuid> = edits
+        .iter()
+        .filter_map(|edit| match edit {
+            ListEdit::Remove { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let (mut kinds, mut uses_changed) = (HashSet::new(), HashSet::new());
+    for edit in edits {
+        let (column, seen) = match edit {
+            ListEdit::ChangeKind { column, .. } => (*column, &mut kinds),
+            ListEdit::ChangeUse { column, .. } => (*column, &mut uses_changed),
+            _ => continue,
+        };
+        if !seen.insert(column) || removed.contains(&column) {
+            return Err(ListError::InvalidStructure {
+                field: column,
+                reason: "the column is changed twice, or changed and removed".into(),
+            });
+        }
+    }
     let mut columns = HashSet::new();
     let mut groups = HashSet::new();
     let group_known =
@@ -292,14 +324,13 @@ async fn stream<F>(
     reaches: &[Reach],
     targets: &[(usize, Option<i32>)],
     shown: bool,
-    limit: u64,
+    budget: &mut Budget,
     mut visit: F,
 ) -> Result<bool, ListError>
 where
     F: FnMut(usize, &[ScanRow]),
 {
     let batch = u64::try_from(state.config().list_migration.copy_batch.max(1)).unwrap_or(u64::MAX);
-    let mut budget = Budget { seen: 0, limit };
     for &(index, column_no) in targets {
         let Some(reach) = reaches.get(index) else {
             continue;
@@ -448,7 +479,7 @@ async fn count_unconvertible(
     column: Uuid,
     from: &ColumnKind,
     rule: &table_core::convert::ConvertRule,
-    limit: u64,
+    budget: &mut Budget,
 ) -> Result<(Hits, bool), ListError> {
     let (targets, skipped) = targets_of(reaches, column, false);
     let mut hits = Hits::default();
@@ -457,7 +488,7 @@ async fn count_unconvertible(
         reaches,
         &targets,
         has_shown(from),
-        limit,
+        budget,
         |index, rows| {
             for row in rows {
                 let Some(old) = source_json(from, row.value.clone(), row.shown.clone()) else {
@@ -488,13 +519,13 @@ async fn count_breaking(
     reaches: &[Reach],
     column: Uuid,
     rule: RuleKind,
-    limit: u64,
+    budget: &mut Budget,
 ) -> Result<(Hits, bool), ListError> {
     let (targets, skipped) = targets_of(reaches, column, true);
     let mut hits = Hits::default();
     let complete = match rule {
         RuleKind::Required => {
-            stream(state, reaches, &targets, false, limit, |index, rows| {
+            stream(state, reaches, &targets, false, budget, |index, rows| {
                 for row in rows.iter().filter(|row| row.live) {
                     if is_empty(row.value.as_ref()) {
                         hits.add(reaches, index, row.id, None);
@@ -505,7 +536,7 @@ async fn count_breaking(
         }
         RuleKind::Unique => {
             let mut lists = UniqueScan::default();
-            let complete = stream(state, reaches, &targets, false, limit, |index, rows| {
+            let complete = stream(state, reaches, &targets, false, budget, |index, rows| {
                 lists.visit(&mut hits, reaches, index, rows);
             })
             .await?;
@@ -523,7 +554,7 @@ async fn count_breaking(
 struct UniqueScan {
     index: Option<usize>,
     /// Each value's earliest item: `(created, id)`.
-    first: HashMap<String, (i64, Uuid)>,
+    first: HashMap<u64, (i64, Uuid)>,
     /// The first sample items that lose to an earlier one, with their values.
     losers: BTreeMap<Uuid, Value>,
     lost: u64,
@@ -539,7 +570,14 @@ impl UniqueScan {
             let Some(value) = row.value.as_ref() else {
                 continue;
             };
-            let key = value.to_string();
+            // A 64-bit hash stands for the value, so memory is 8 bytes of key per distinct value.
+            // Two different values with one hash would be counted as duplicates: a preview may over-count
+            // by that (about never at 64 bits), which is acceptable.
+            let key = {
+                let mut hasher = DefaultHasher::new();
+                value.to_string().hash(&mut hasher);
+                hasher.finish()
+            };
             let mine = (row.created, row.id);
             let loser = match self.first.get(&key).copied() {
                 None => {
@@ -608,6 +646,8 @@ fn rules_turned_on(
             }
             ListEdit::ChangeUse { column, uses } => {
                 let Some((field, _)) = resolved.field(*column) else {
+                    // A column added by this same edit list holds no values yet: nothing breaks,
+                    // and no entry is made. (The AddField's own uses is what is counted.)
                     continue;
                 };
                 let name = field.column.name.clone();
@@ -680,6 +720,8 @@ pub async fn check_limited(
             .is_ok_and(|(node, _)| !node.deleted);
     }
     let items = live_items(state, &reaches).await?;
+    // One budget for the whole check: once it is spent, every later count says it is not complete.
+    let mut budget = Budget { seen: 0, limit };
 
     let mut conversions = Vec::new();
     let mut no_conversion = Vec::new();
@@ -705,7 +747,7 @@ pub async fn check_limited(
             continue;
         };
         let (hits, counted) =
-            count_unconvertible(state, &reaches, *column, from, &rule, limit).await?;
+            count_unconvertible(state, &reaches, *column, from, &rule, &mut budget).await?;
         conversions.push(json!({
             "column": column,
             "name": name,
@@ -719,7 +761,7 @@ pub async fn check_limited(
 
     let mut rules = Vec::new();
     for (column, name, rule) in rules_turned_on(&resolved, &snapshot, &input.edits) {
-        let (hits, counted) = count_breaking(state, &reaches, column, rule, limit).await?;
+        let (hits, counted) = count_breaking(state, &reaches, column, rule, &mut budget).await?;
         rules.push(json!({
             "column": column,
             "name": name,
