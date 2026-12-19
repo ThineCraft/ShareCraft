@@ -4311,6 +4311,95 @@ async fn a_rebuild_of_an_item_never_saved_after_a_metadata_move_finds_its_value(
     assert_eq!(shown_note(&read, &w, true), json!("never saved"), "{read}");
 }
 
+#[tokio::test]
+async fn a_rebuild_of_an_item_never_saved_after_a_move_out_of_a_single_group_finds_its_value() {
+    let server = spawn_server_config_without_workers(|_| {}).await;
+    let w = move_world(
+        &server,
+        true,
+        false,
+        &[("", vec!["kept"]), ("", vec![]), ("", vec!["never saved"])],
+    )
+    .await;
+    let table = item_table(&server, w.list).await;
+    let column = physical(&server, w.list, w.note).await.unwrap();
+    let before = column_values(&server, &table, &column).await;
+    let (status, body) = retype(&server, &w, 1, false, false, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    lose_item_table_and_repair(&server, &w).await;
+
+    let (table, column) = (
+        item_table(&server, w.list).await,
+        physical(&server, w.list, w.note).await.unwrap(),
+    );
+    assert_eq!(column_values(&server, &table, &column).await, before);
+    let read = get_move_item(&server, &w, w.items[2]).await;
+    assert_eq!(shown_note(&read, &w, false), json!("never saved"), "{read}");
+}
+
+/// Restoring a revision from before a move brings the old value back where the field is now.
+async fn restore_a_pre_move_revision(repeating: bool) {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let entries = if repeating { vec!["", ""] } else { vec![] };
+    let w = move_world(&server, false, repeating, &[("kept", entries)]).await;
+    let state = server.app_state().await;
+    let old = get_move_item(&server, &w, w.items[0]).await["version"].clone();
+    let (status, body) = retype(&server, &w, 1, true, repeating, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    finish(&state).await;
+    // The value is changed in its new place.
+    let (status, saved) = put_whole(&server, &w, w.items[0], |body| {
+        body["groups"][w.group.to_string()][0]["values"][w.note.to_string()] = json!("changed");
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(shown_note(&saved, &w, true), json!("changed"), "{saved}");
+
+    let (status, restored) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items/{}/restore", w.list, w.items[0]),
+        Some(json!({ "from": old, "version": saved["version"] })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["unchanged"], false, "{restored}");
+    assert_eq!(shown_note(&restored, &w, true), json!("kept"), "{restored}");
+    let read = get_move_item(&server, &w, w.items[0]).await;
+    assert_eq!(shown_note(&read, &w, true), json!("kept"), "{read}");
+    // The table agrees with Git: now, and after a rebuild.
+    let table_value = async |server: &Site| -> Vec<Option<String>> {
+        if repeating {
+            group_notes(server, &w)
+                .await
+                .into_iter()
+                .map(|(.., note)| note)
+                .collect()
+        } else {
+            let table = item_table(server, w.list).await;
+            let column = physical(server, w.list, w.note).await.unwrap();
+            vec![column_values(server, &table, &column).await[&w.items[0]].clone()]
+        }
+    };
+    let now = table_value(&server).await;
+    assert_eq!(now[0].as_deref(), Some("kept"), "{now:?}");
+    lose_item_table_and_repair(&server, &w).await;
+    assert_eq!(table_value(&server).await, now);
+}
+
+#[tokio::test]
+async fn restoring_a_revision_from_before_a_move_into_a_single_group_brings_the_value_back() {
+    restore_a_pre_move_revision(false).await;
+}
+
+#[tokio::test]
+async fn restoring_a_revision_from_before_a_move_into_a_repeating_group_brings_the_value_back() {
+    restore_a_pre_move_revision(true).await;
+}
+
 /// A read-only field that moved keeps its value on the next save of the item, whatever else the
 /// save changes (the save reads the item as it is now, not as Git holds it).
 async fn read_only_field_survives_a_move(into: bool) {

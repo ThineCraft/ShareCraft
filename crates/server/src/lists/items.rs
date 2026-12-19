@@ -767,6 +767,9 @@ pub async fn restore(
     let old = read_accepted_git_item_at(state, list, item, from)
         .await?
         .ok_or(AccessError::NotFound)?;
+    // The old item as it reads now: a field that moved since is where it is now, so its old value
+    // comes back there.
+    let old = upgrade_for_display(state, list, old).await?;
     let input = restore_input(&old, &current);
     let saved = {
         let _guard = locks::one(list).await;
@@ -1023,7 +1026,7 @@ pub async fn restore_from_bin(
         at: format_time(at)?,
         by: tree::author_of(actor),
     });
-    commit_bin(
+    let saved = commit_bin(
         state,
         Some(actor),
         list,
@@ -1035,7 +1038,12 @@ pub async fn restore_from_bin(
         None,
         at,
     )
-    .await
+    .await?;
+    // The answer reads as the item reads now: a field that moved while it was in the bin is where
+    // it is now.
+    let mut saved = saved;
+    saved.item = upgrade_for_display(state, list, saved.item).await?;
+    Ok(saved)
 }
 
 /// Moves one stage-1 item into stage 2 of its list's bin.
