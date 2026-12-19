@@ -336,12 +336,13 @@ async fn no_sync_route_accepts_the_session_cookie() {
     let router = include_str!("../src/api/sync.rs");
     let declared = router.matches(".route(").count();
     assert_eq!(
-        declared, 12,
+        declared, 13,
         "a route was added to api/sync.rs: add it to the list below"
     );
     let id = "00000000-0000-0000-0000-000000000001";
     let routes = [
         (Method::GET, "/me".to_owned()),
+        (Method::DELETE, "/keys/current".to_owned()),
         (Method::GET, "/libraries".to_owned()),
         (Method::GET, format!("/libraries/{id}/changes")),
         (Method::GET, format!("/libraries/{id}/items/{id}")),
@@ -385,6 +386,147 @@ async fn a_query_that_does_not_parse_answers_json() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
         assert_eq!(body["error"], "bad_request", "{path} {body}");
     }
+}
+
+const OWN_KEY: &str = "/api/sync/v1/keys/current";
+
+#[tokio::test]
+async fn device_removes_its_own_key() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn own_removal_leaves_other_computers() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (a, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (b, b_id) = key_for(&server, &ann, "Ann's desktop").await;
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&a), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&b), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = browser(&server, &ann, Method::GET, "/api/me/devices", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed = body.as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0]["id"], b_id.to_string());
+}
+
+#[tokio::test]
+async fn removed_key_refused_for_uploads() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let id = "00000000-0000-0000-0000-000000000001";
+    let (status, body) = sync(
+        &server,
+        Method::POST,
+        "/api/uploads",
+        Some(&key),
+        Some(json!({ "parent": id, "name": "x.txt", "size": 1, "sha256": "0".repeat(64) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn removing_own_key_twice() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (status, _) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn own_removal_works_while_sync_is_off() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let root = server.admin("root").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (status, body) = browser(
+        &server,
+        &root,
+        Method::PUT,
+        "/api/settings/sharing",
+        Some(json!({ "desktop_sync": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Everything else is refused, but a computer can still take its own key away.
+    let (status, body) = sync(&server, Method::GET, "/api/sync/v1/me", Some(&key), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = browser(&server, &ann, Method::GET, "/api/me/devices", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.as_array().unwrap().is_empty(), "{body}");
+    // A key that is not valid is still 401, not 403, while sync is off.
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some("nonsense"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn own_removal_not_paced() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    // Spend the key's whole burst (and more) at once.
+    let url = server.url("/api/sync/v1/me");
+    let client = reqwest::Client::new();
+    let mut sent = tokio::task::JoinSet::new();
+    for _ in 0..400 {
+        let (url, key, client) = (url.clone(), key.clone(), client.clone());
+        sent.spawn(async move {
+            client
+                .get(url)
+                .bearer_auth(key)
+                .timeout(common::TIMEOUT)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+    }
+    let mut refused = 0;
+    while let Some(status) = sent.join_next().await {
+        if status.unwrap() == StatusCode::TOO_MANY_REQUESTS {
+            refused += 1;
+        }
+    }
+    assert!(refused >= 1, "the key was not held back: {refused}");
+    let (status, body) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn own_removal_is_logged() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, _) = key_for(&server, &ann, "Ann's laptop").await;
+    let (status, _) = sync(&server, Method::DELETE, OWN_KEY, Some(&key), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let events = server
+        .records_db()
+        .events_of_kind("device.removed")
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|e| e.actor == Some(ann.id)
+            && e.subject == Some(ann.id)
+            && e.detail["device"] == "Ann's laptop"),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]
@@ -722,6 +864,90 @@ async fn using_a_key_is_written_once_a_minute() {
         second.0 > first.0 && second.1 > first.1,
         "{first:?} {second:?}"
     );
+}
+
+/// Every kind of call a computer makes moves its "Last used" on. The server has no clock to
+/// move, so the last use is put back five minutes before each call, and the Computers list
+/// (`GET /api/me/devices`, as the person) must show the call's time to the minute, and must not
+/// be cached by the browser.
+#[tokio::test]
+async fn last_used_moves_on_for_every_kind_of_call() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+    let (key, id) = key_for(&server, &ann, "Ann's laptop").await;
+    let pool = server.records_db().test_pool().clone();
+    let zero = "00000000-0000-0000-0000-000000000001";
+    let calls = [
+        (
+            Method::GET,
+            "/api/sync/v1/me".to_owned(),
+            None,
+            StatusCode::OK,
+        ),
+        (
+            Method::GET,
+            "/api/sync/v1/libraries".to_owned(),
+            None,
+            StatusCode::OK,
+        ),
+        (
+            Method::GET,
+            format!("/api/sync/v1/libraries/{zero}/changes"),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::GET,
+            format!("/api/sync/v1/libraries/{zero}/items/{zero}/content"),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/api/uploads".to_owned(),
+            Some(json!({ "parent": zero, "name": "x.txt", "size": 1, "sha256": "0".repeat(64) })),
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    for (method, path, body, expected) in calls {
+        sqlx::query(
+            "update device_keys set last_used_at = now() - interval '5 minutes' where id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = OffsetDateTime::now_utc();
+        let (status, answer) = sync(&server, method.clone(), &path, Some(&key), body).await;
+        assert_eq!(status, expected, "{method} {path}: {answer}");
+
+        let response = server
+            .http(Some(&ann))
+            .get(server.url("/api/me/devices"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["cache-control"],
+            "no-store",
+            "{method} {path}"
+        );
+        let listed: Value = response.json().await.unwrap();
+        let mine = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id.to_string())
+            .expect("the PC is listed");
+        let shown = mine["last_used_at"].as_str().unwrap();
+        let shown =
+            OffsetDateTime::parse(shown, &time::format_description::well_known::Rfc3339).unwrap();
+        assert!(
+            shown >= before - Duration::seconds(1) && shown <= OffsetDateTime::now_utc(),
+            "{method} {path}: last used {shown}, call at {before}"
+        );
+    }
 }
 
 #[tokio::test]

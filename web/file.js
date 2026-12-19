@@ -42,6 +42,7 @@ import {
 } from './common.js';
 import { forgetOpened, rememberOpened } from './start.js';
 import { sharePointFileNote } from './sharepoint.js';
+import { desktopAvailable, offerFor, openFromClick } from './open-desktop.js';
 import { fileWaitingText as queuedWaitingText, queueTexts } from './write-queue.js';
 import { activityPanel } from './activity.js';
 import { historyPanel, historyRows, restoresHere, restoreVersion, versionBar, versionId } from './history.js';
@@ -81,6 +82,7 @@ const statusPill = frameBox.querySelector('.status');
 const statusText = $('status');
 const saveButton = $('save');
 const downloadLink = $('download');
+const desktopButton = $('open-desktop');
 const downloadNoteLine = $('download-note');
 const accessLink = $('access-link');
 const banner = $('banner');
@@ -93,7 +95,8 @@ const clientId = crypto.randomUUID(); // this page load's connection
 let me = null;
 let docId = '';
 let doc = null;             // { id, name, editor, access, revision } from the server
-let path = [];              // the breadcrumb path as it was when the page loaded
+let libraryKindAsk = null;  // the one ask for the library's kind (see libraryKind)
+let path = [];               // the breadcrumb path as it was when the page loaded
 let folder = null;          // the step above the file in its breadcrumb, where closing goes
 let socket = null;
 let inSession = false;      // this page opened the file's session (its room)
@@ -336,6 +339,14 @@ async function readWrites(doneText) {
 
 function writeLibrary() {
   return path.find((step) => step.kind === 'library')?.id;
+}
+
+// The kind of the library this file is in, asked once ('document' when it cannot be told).
+function libraryKind() {
+  const id = writeLibrary();
+  if (!id) return Promise.resolve(undefined);
+  libraryKindAsk ??= api('GET', `/libraries/${seg(id)}`).then((got) => (got.ok ? got.data?.kind : undefined), () => undefined);
+  return libraryKindAsk;
 }
 
 async function retryWrite() {
@@ -854,9 +865,21 @@ function showSharePointNote() {
   box.hidden = parts.length === 0;
 }
 
+// Open in desktop: DriveCraft opens the file. "Live" is the room's own state: other people are editing it here.
+desktopButton.addEventListener('click', () => {
+  openFromClick({ library: writeLibrary(), item: docId, name: doc.name, live: liveMode && !onlyEditor(livePeople, true) });
+});
+
 // The bar's Download link fetches the revision this page knows; there is none before a save.
 function showDownload() {
   downloadLink.hidden = removed || !knownRevision;
+  // Open in desktop needs a stored file and a wide window; the server may have it off.
+  if (downloadLink.hidden) desktopButton.hidden = true;
+  else {
+    Promise.all([desktopAvailable(), libraryKind()]).then(([ok, kind]) => {
+      desktopButton.hidden = !(ok && !downloadLink.hidden && offerFor({ kind, library: writeLibrary(), item: docId }));
+    });
+  }
   if (knownRevision && !removed) downloadLink.href = contentUrl(knownRevision);
   else downloadLink.removeAttribute('href');
   // A live document's stored file can be behind what everyone sees (G5 Task 5's mark).

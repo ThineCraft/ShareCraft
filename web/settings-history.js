@@ -6,7 +6,7 @@ import { agoText } from './people-view.js';
 
 /** The headings of Sharing settings and the setting keys under each. */
 export const SETTING_SECTIONS = Object.freeze([
-  { heading: 'sharing-heading', keys: ['anyone_links', 'anyone_link_max_days', 'desktop_sync'] },
+  { heading: 'sharing-heading', keys: ['anyone_links', 'anyone_link_max_days', 'desktop_sync', 'desktop_installer_url'] },
   { heading: 'regional-heading', keys: ['default_language', 'default_time_zone'] },
   { heading: 'files-heading', keys: ['blocked_file_types'] },
   { heading: 'scanner-heading', keys: ['scanner_url', 'scanner_timeout_seconds', 'scanner_max_bytes', 'scanner_unavailable', 'scanner_too_large'] },

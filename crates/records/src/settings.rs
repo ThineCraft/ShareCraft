@@ -31,6 +31,14 @@ pub const ANYONE_LINK_MAX_DAYS: &str = "anyone_link_max_days";
 /// stored only as a JSON boolean.
 pub const DESKTOP_SYNC: &str = "desktop_sync";
 
+/// Where the DriveCraft installer is downloaded from: a string, an `https://` address of at most
+/// [`INSTALLER_URL_MAX_CHARS`] characters, or `""` for the default. The server checks the
+/// address strictly before it is stored; this layer only refuses what is plainly not one.
+pub const DESKTOP_INSTALLER_URL: &str = "desktop_installer_url";
+
+/// The longest installer address, in characters.
+pub const INSTALLER_URL_MAX_CHARS: usize = 500;
+
 const MAX_DAYS_LIMIT: i64 = 365;
 
 /// The sharing settings, as read together.
@@ -51,6 +59,10 @@ fn validate(key: &str, value: &Value) -> Result<(), AccessError> {
         DEFAULT_LANGUAGE => validate_language(text()).is_ok(),
         DEFAULT_TIME_ZONE => validate_time_zone(text()).is_ok(),
         ANYONE_LINKS | DESKTOP_SYNC => value.is_boolean(),
+        DESKTOP_INSTALLER_URL => value.as_str().is_some_and(|text| {
+            text.chars().count() <= INSTALLER_URL_MAX_CHARS
+                && (text.is_empty() || text.starts_with("https://"))
+        }),
         BLOCKED_FILE_TYPES => valid_blocked_types(value),
         key if SCANNER_SETTINGS.contains(&key) => valid_scanner_setting(key, value),
         SOURCE_MAX_FILES | SOURCE_MAX_BYTES => value.as_i64().is_some_and(|n| n >= 1),

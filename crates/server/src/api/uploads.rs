@@ -414,9 +414,6 @@ pub(crate) async fn start(
 
 /// [`start`] for `user`.
 async fn start_session(state: AppState, user: User, body: StartBody) -> Result<Response, ApiError> {
-    if body.size == 0 {
-        return Err(ApiError::InvalidRequest);
-    }
     // When the file was last modified where it came from: an RFC 3339 time.
     let modified = match body.modified.as_deref() {
         Some(text) => {

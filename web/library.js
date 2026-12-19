@@ -86,6 +86,7 @@ import {
   unavailableMarkFor,
 } from './source-panel.js';
 import { sharePointHiddenLines } from './sharepoint.js';
+import { desktopAvailable, offerFor, openFromClick } from './open-desktop.js';
 import { queuedKind, queueTexts } from './write-queue.js';
 
 const BULK_MAX = 500;
@@ -1097,6 +1098,7 @@ function sharingMarks(item) {
 function actionsMenu(item) {
   const entries = [
     'details',
+    ...(item.kind === 'document' && offerFor({ kind: library?.kind, library: libraryStep?.id, item: item.id }) ? ['desktop'] : []),
     ...rowMenu(item).filter((entry) => (entry === 'copy' ? copyOk() : structureOk() || !['rename', 'move', 'delete'].includes(entry))),
   ];
   const button = h(
@@ -1117,6 +1119,13 @@ function actionsMenu(item) {
     { class: 'menu end', id: `actions-${item.id}`, 'aria-label': `Actions for ${item.name}` },
     ...entries.flatMap((entry) => {
       if (entry === 'details') return choose('Details', () => details.show(item, { focus: true }));
+      if (entry === 'desktop') {
+        // The live-room warning is skipped on rows: a row does not know whether others are editing.
+        const desktopEntry = choose('Open in desktop', () => openFromClick({ library: libraryStep.id, item: item.id, name: item.name, live: false }));
+        desktopEntry.hidden = true;
+        desktopAvailable().then((ok) => { desktopEntry.hidden = !ok; });
+        return desktopEntry;
+      }
       if (entry === 'rename') {
         const renameEntry = choose('Rename', () => renameItem(item));
         renameEntry.firstChild.setAttribute('aria-keyshortcuts', 'F2');

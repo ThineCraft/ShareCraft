@@ -923,3 +923,39 @@ async fn disconnect_asks_the_same() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["count"], 1);
 }
+
+/// An empty file uploaded as a session and finished at once is committed with 0 bytes.
+#[tokio::test]
+async fn empty_file_to_github() {
+    let env = Env::new().await;
+    let (status, started) = env
+        .call(
+            &env.admin,
+            Method::POST,
+            "/api/uploads",
+            Some(json!({
+                "parent": env.library.0.to_string(),
+                "name": "empty.txt",
+                "size": 0,
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["id"].as_str().unwrap().to_owned();
+    let (status, done) = env
+        .call(
+            &env.admin,
+            Method::POST,
+            &format!("/api/uploads/{id}/finish"),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{status} {done}");
+    assert_eq!(env.send_at(ms(600)).await, 1);
+    assert_eq!(
+        env.fake.file_at("main", "empty.txt").as_deref(),
+        Some(&b""[..])
+    );
+    assert_eq!(env.queued().await, 0);
+}

@@ -427,6 +427,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/settings/sharing",
             get(settings::show).put(settings::change),
         )
+        .route("/desktop", get(settings::desktop))
         .route(
             "/settings/regional",
             get(settings::regional).put(settings::change_regional),

@@ -119,9 +119,6 @@ impl Pacing {
 pub(crate) struct SyncCaller {
     /// The person the key signs in as.
     pub user: UserId,
-    /// The key's id.
-    #[allow(dead_code)]
-    pub key: Uuid,
     /// The PC's name.
     pub device: String,
     /// The sync run the request belongs to, from `X-Sync-Run` (D261).
@@ -166,10 +163,35 @@ impl FromRequestParts<AppState> for SyncCaller {
                 Ok(SyncCaller {
                     run: run_of(&parts.headers, found.user, &found.device)?,
                     user: found.user,
-                    key: found.id,
                     device: found.device,
                 })
             }
+            Ok(None) => Err(ApiError::NotSignedIn),
+            Err(e) => Err(ApiError::unavailable(&e)),
+        }
+    }
+}
+
+/// A device key that works, for the one route that must open while desktop sync is off and is
+/// never paced: `DELETE /keys/current`, a computer taking its own key away. Counts as a use of
+/// the key (see [`Db::device_key`]); `401 not_signed_in` for any key that does not work.
+pub(crate) struct OwnKey {
+    /// The person the key signs in as.
+    pub user: UserId,
+    /// The key's id.
+    pub key: Uuid,
+}
+
+impl FromRequestParts<AppState> for OwnKey {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let key = bearer_key(&parts.headers).ok_or(ApiError::NotSignedIn)?;
+        match state.db().device_key(key, OffsetDateTime::now_utc()).await {
+            Ok(Some(found)) => Ok(OwnKey {
+                user: found.user,
+                key: found.id,
+            }),
             Ok(None) => Err(ApiError::NotSignedIn),
             Err(e) => Err(ApiError::unavailable(&e)),
         }

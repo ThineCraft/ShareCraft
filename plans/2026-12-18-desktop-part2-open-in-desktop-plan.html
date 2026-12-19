@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open in desktop, part 2: the link, opened files, the install offer — plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+</style>
+</head>
+<body>
+<main>
+<h1>Open in desktop, part 2: the link, opened files, the install offer &mdash; plan</h1>
+<p class="sub">Plan, 18 December 2026. Two repositories, one branch each: DriveCraft <code>open-in-desktop</code> (from <code>main</code> 790635c, checkout <code>H:\Source\repos\ThineCraft\DriveCraft</code>) for Tasks 1&ndash;7, and ShareCraft <code>open-in-desktop</code> (worktree <code>H:\Source\repos\ThineCraft\ShareCraft-desktop</code>, after part 1) for Tasks 8&ndash;9.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry this plan out task by task. Steps use checkbox (<code>- [ ]</code>) syntax for tracking.</p>
+</div>
+
+<p><b>Goal:</b> from any file in ShareCraft, &ldquo;Open in desktop&rdquo; makes DriveCraft bring the file down and open it on this PC, with saves going back as new versions; without DriveCraft, ShareCraft offers the installer.</p>
+<p><b>Architecture:</b> link parsing, the app table, the opened-files connection and the open flow live in DriveCraft&rsquo;s library crate (tested there and through a new CLI verb, since the Tauri app has no tests); the app only registers the link, routes it to that flow and launches. ShareCraft adds one small read-only route and the page code.</p>
+<p><b>Tech stack:</b> Rust (DriveCraft engine, Tauri 2 app, <code>windows</code> registry calls, <code>open</code> crate), ShareCraft axum server and plain JS with <code>node --test</code>.</p>
+<p><b>Spec:</b> <code>plans/2026-12-18-open-in-desktop-design.html</code> sections 4, 5.1&ndash;5.3, 8, 9 (D411&ndash;D422, D429, D431).</p>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Never use the Bash tool or Monitor; PowerShell only. Helpers are told the same.</li>
+<li>Builds on J: only: DriveCraft <code>J:\cargo-target\drivecraft</code>, ShareCraft <code>J:\cargo-target\sharecraft-desktop</code>. If J: is missing, stop and say so.</li>
+<li>Commit footer <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. No push, merge, deploy or installer release without the owner&rsquo;s yes.</li>
+<li>Never launch or install DriveCraft&rsquo;s desktop app from a tool process except through WMI (<code>Invoke-CimMethod Win32_Process Create</code>); the Claude app redirects AppData.</li>
+<li>The ShareCraft key never appears in logs, errors, links or files other than <code>sharecraft-signins.bin</code>.</li>
+<li>Link: <code>drivecraft:open?server=&lt;origin&gt;&amp;library=&lt;id&gt;&amp;item=&lt;id&gt;&amp;name=&lt;display name&gt;</code>, at most 2,048 characters.</li>
+<li>Never-run kinds (D420), matched on the last extension after trimming trailing dots and spaces, any case: <code>.exe .msi .msix .appx .bat .cmd .ps1 .psm1 .vbs .vbe .js .jse .wsf .wsh .hta .scr .com .pif .lnk .url .reg .cpl .jar .msc .scf .inf .gadget .application</code>.</li>
+<li>Craft kinds (D417), from ShareCraft&rsquo;s <code>Editor::native_extension</code>: GridCraft <code>.xlsx</code>, WordCraft <code>.docx</code>, PdfCraft <code>.pdf</code>, SolidCraft <code>.solidcraft.json</code>.</li>
+<li>Opened files folder: <code>%USERPROFILE%\ShareCraft opened files\&lt;server host&gt;\&lt;site&gt;\&lt;library&gt;\&lt;path&gt;</code>; with <code>DRIVECRAFT_HOME</code> set, <code>&lt;DRIVECRAFT_HOME&gt;\opened files\&hellip;</code> instead (tests). Removed after 30 days unopened and unchanged with nothing unsent (D422).</li>
+<li>Install offer: shown about 3 seconds after the link if the page kept focus; default installer address <code>https://github.com/ThineCraft/DriveCraft/releases/latest</code>.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ol class="band">
+<li>A link from any web page for a server DriveCraft is not signed in to must not sign in or fetch anything without the person seeing the address first. Task 4 test <code>open_link_unknown_server_asks_first</code>.</li>
+<li><code>report.pdf.exe</code>, <code>run.EXE.</code> and <code>a.lnk</code> are never launched, only shown in Explorer. Task 2 tests.</li>
+<li>Opening a file of a library that is already synced must use the synced copy, never make a second copy in the opened-files folder. Task 4 test <code>open_link_uses_synced_copy</code>.</li>
+<li>An opened-files connection must never delete or upload other files of the library: a full re-list or an unknown local file leaves both sides alone. Task 3 tests.</li>
+<li>Opening the same file twice reuses the same local file and keeps unsent edits. Task 4 test <code>open_link_second_time_keeps_edits</code>.</li>
+</ol>
+
+<h2>Task 1 (DriveCraft): parse the link</h2>
+<p><b>Files:</b> create <code>src/openlink.rs</code> (model: <code>src/synclink.rs</code>, <code>is_sync_link</code> :28, <code>parse</code> :43), register in <code>src/lib.rs</code>; unit tests in the same file.</p>
+<p><b>Interfaces (produces):</b></p>
+<pre>pub fn is_open_link(arg: &amp;str) -&gt; bool            // starts with "drivecraft:" (any case)
+pub struct OpenLink { pub server: url::Url, pub library: String, pub item: String, pub name: Option&lt;String&gt; }
+pub enum LinkError { UnknownVerb(String), Bad(&amp;'static str) }   // Display: plain sentences
+pub fn parse(arg: &amp;str) -&gt; Result&lt;OpenLink, LinkError&gt;</pre>
+<ul>
+<li>- [ ] <b>Step 1: failing tests</b>: <code>parses_open_link</code> (all four fields, percent-decoded); <code>server_is_origin_only</code> (path/query/userinfo on server refused); <code>server_http_or_https_only</code> (<code>file:</code>, <code>javascript:</code> refused); <code>ids_are_plain</code> (library and item must match <code>[A-Za-z0-9_-]{1,100}</code>); <code>missing_item_refused</code>; <code>unknown_verb_named</code> (<code>drivecraft:join?…</code> &rarr; <code>UnknownVerb("join")</code>, Display contains &ldquo;Update DriveCraft&rdquo;); <code>too_long_refused</code> (2,049 characters); <code>name_is_display_only</code> (a name with <code>..\</code> is kept as text and never used as a path &mdash; assert the type only exposes it as <code>name</code>).</li>
+<li>- [ ] <b>Step 2:</b> <code>cargo test -p drivecraft --lib openlink</code> fails (module missing).</li>
+<li>- [ ] <b>Step 3:</b> implement with the <code>url</code> crate already in use.</li>
+<li>- [ ] <b>Step 4:</b> tests pass. <b>Step 5:</b> commit &ldquo;Open link: parse drivecraft:open links&rdquo;.</li>
+</ul>
+
+<h2>Task 2 (DriveCraft): which app opens a file</h2>
+<p><b>Files:</b> create <code>src/apptable.rs</code>, register in <code>src/lib.rs</code>; unit tests there.</p>
+<p><b>Interfaces (produces):</b></p>
+<pre>pub enum CraftApp { GridCraft, WordCraft, PdfCraft, SolidCraft }
+pub enum Launch { Craft(CraftApp), Default, Reveal }
+pub fn launch_for(file_name: &amp;str) -&gt; Launch
+pub fn craft_exe(app: CraftApp, install_dir: &amp;Path) -&gt; Option&lt;PathBuf&gt;   // Some only if the file exists
+impl CraftApp { pub fn exe_name(self) -&gt; &amp;'static str }   // "gridcraft.exe", "wordcraft.exe", "pdfcraft.exe", "solidcraft.exe"</pre>
+<ul>
+<li>- [ ] <b>Step 1: failing tests</b>: <code>craft_kinds</code> (each of the four extensions, any case, &rarr; its app; <code>a.solidcraft.json</code> &rarr; SolidCraft but <code>a.json</code> &rarr; Default); <code>never_run_kinds_revealed</code> (every extension in the constraints list &rarr; Reveal); <code>double_extension_revealed</code> (<code>report.pdf.exe</code> &rarr; Reveal); <code>trailing_dots_and_spaces</code> (<code>run.EXE.</code>, <code>run.exe </code> &rarr; Reveal); <code>no_extension_default</code>; <code>craft_exe_missing_is_none</code> (temp dir without the exe).</li>
+<li>- [ ] <b>Steps 2&ndash;5:</b> run (fails), implement, run (passes), commit &ldquo;Open link: one table of which app opens a file&rdquo;.</li>
+</ul>
+<p>Until part 3 installs the Craft apps, <code>craft_exe</code> returns <code>None</code> and the caller (Task 4) falls back to <code>Launch::Default</code>.</p>
+
+<h2>Task 3 (DriveCraft): an opened-files connection</h2>
+<p><b>Files:</b> modify <code>src/catalog.rs</code> (<code>ADDED_COLUMNS</code> :201-229, <code>Connection</code> :46-71, <code>CONN_COLS</code> :283, <code>conn_from_row</code> :285, <code>apply_delta_page</code> :483-543, <code>add_connection_with</code> :357), <code>src/engine.rs</code> (<code>pull_remote</code> :788-851, <code>full_relist_if_due</code> :899, <code>push_local</code> :1570); new table for D422; tests in <code>tests/sharecraft.rs</code> (copy <code>Rig</code> :335-382 and <code>unknown_parent_fetched_by_id</code> :455).</p>
+<p><b>Interfaces (produces):</b> column <code>connections.opened_only INTEGER NOT NULL DEFAULT 0</code> and <code>Connection.opened_only: bool</code>; <code>add_connection_with</code> gains <code>opened_only: bool</code> (existing callers pass <code>false</code>); table <code>opened_files(conn_id, item_id, opened_at INTEGER, PRIMARY KEY(conn_id, item_id))</code> with</p>
+<pre>pub fn track_opened(&amp;self, conn_id: i64, item: &amp;RemoteItem, ancestors: &amp;[RemoteItem], now: i64) -&gt; Result&lt;()&gt;   // seeds remote_items (upsert_remote_clean) + opened_files
+pub fn opened_files(&amp;self, conn_id: i64) -&gt; Result&lt;Vec&lt;OpenedFile&gt;&gt;   // OpenedFile { item_id, rel_path, opened_at, unsent: bool }
+pub fn forget_opened(&amp;self, conn_id: i64, item_id: &amp;str) -&gt; Result&lt;()&gt;</pre>
+<ul>
+<li>- [ ] <b>Step 1: failing tests</b> (stand-in <code>FakeShareCraft</code>, connection with <code>opened_only = true</code>, one file tracked):
+<pre>opened_only_pulls_only_tracked_items      // library has a.txt, b.txt, docs/c.txt; only b tracked -> only b on disk after run
+opened_only_edit_uploads_with_base        // edit b locally, run -> server has new version; upload carried the stored etag
+opened_only_newer_server_version_comes_down
+opened_only_conflict_keeps_both           // both changed -> "b (local copy).txt" kept, as sync does
+opened_only_ignores_untracked_local_files // a new file dropped in the folder is never uploaded
+opened_only_full_relist_deletes_nothing   // expire bookmarks / full re-list -> untracked server items not touched, tracked file kept
+opened_only_tracked_file_deleted_on_server_kept_if_unsent</pre></li>
+<li>- [ ] <b>Step 2:</b> <code>cargo test -p drivecraft --test sharecraft opened_only</code> fails.</li>
+<li>- [ ] <b>Step 3: implement.</b> In <code>apply_delta_page</code>, when the connection is <code>opened_only</code>, skip items not already in <code>remote_items</code>; skip the unseen-items-deleted pass of a full rescan (:535-543); <code>full_relist_if_due</code> does nothing for such a connection; <code>push_local</code> only considers paths that have a <code>remote_items</code> row. Ancestor folders arrive through <code>track_opened</code>, so <code>apply_remote</code> can build each path.</li>
+<li>- [ ] <b>Step 4:</b> those tests and the whole <code>cargo test -p drivecraft</code> pass. <b>Step 5:</b> commit &ldquo;Catalog and engine: connections that keep only opened files&rdquo;.</li>
+</ul>
+
+<h2>Task 4 (DriveCraft): open a link, from the command line</h2>
+<p><b>Files:</b> create <code>src/opener.rs</code>; modify <code>src/home.rs</code> (opened-files root), <code>src/main.rs</code> (new verb); tests in <code>tests/sharecraft_cli.rs</code> (copy <code>Pc::signed_in_to</code> :29, <code>connect_finds_library_and_records_service</code> :73).</p>
+<p><b>Interfaces:</b> consumes Tasks 1&ndash;3, <code>Home::sharecraft_signin</code> (home.rs:289), <code>ShareCraftRemote::new</code>, <code>Remote::item</code>, <code>Engine</code>. Produces:</p>
+<pre>pub struct Opened { pub path: PathBuf, pub read_only: bool, pub launch: apptable::Launch, pub conn_id: i64 }
+pub enum OpenError { NotSignedIn { server: Url }, Folder, Gone, Refused(String), Other(anyhow::Error) }   // Display: one plain sentence each
+pub async fn open_link(home: &amp;Home, link: &amp;OpenLink, now: i64) -&gt; Result&lt;Opened, OpenError&gt;
+impl Home { pub fn opened_root(&amp;self) -&gt; PathBuf }
+// CLI: drivecraft open-link &lt;link&gt; [--no-launch]   prints "path: …", "launch: craft:gridcraft|default|reveal", "read-only: yes|no"</pre>
+<ul>
+<li>- [ ] <b>Step 1: failing tests</b>:
+<pre>open_link_downloads_into_opened_files   // not synced -> file under &lt;home&gt;\opened files\&lt;host&gt;\&lt;site&gt;\&lt;library&gt;\path, content matches
+open_link_uses_synced_copy              // library already connected -> path inside that connection's folder; no opened-files folder created
+open_link_second_time_keeps_edits       // open, edit locally, open again -> same path, edit still there, nothing downloaded over it
+open_link_unknown_server_asks_first     // no sign-in for the server -> exit code non-zero, message names the server address, no request reached the stand-in
+open_link_folder_refused                // item is a folder -> "Only files open on the desktop."
+open_link_gone                          // item missing/deleted -> "This file is no longer in ShareCraft."
+open_link_read_only                     // person may only read -> "read-only: yes"
+open_link_executable_revealed           // run.exe -> "launch: reveal"
+open_link_unknown_verb                  // drivecraft:join?... -> message says to update DriveCraft</pre></li>
+<li>- [ ] <b>Step 2:</b> <code>cargo test -p drivecraft --test sharecraft_cli open_link</code> fails.</li>
+<li>- [ ] <b>Step 3: implement</b> <code>open_link</code>: find the sign-in for exactly <code>link.server</code> (else <code>NotSignedIn</code>); look the item up by id; a connected (not <code>opened_only</code>) connection for that server and library (same match as home.rs:418) &rarr; run its engine once if the file is not on disk yet, then its local path; otherwise find or create the <code>opened_only</code> connection for that server and library under <code>opened_root()</code>, <code>track_opened</code> the item with its ancestors (fetched by id up the chain), run that connection&rsquo;s engine, return the path. <code>read_only</code> from the item&rsquo;s permissions or the connection; <code>launch</code> from <code>launch_for</code> with the server&rsquo;s name of the item, never <code>link.name</code>. The verb launches unless <code>--no-launch</code> (Default &rarr; <code>open::that</code>, Reveal &rarr; <code>explorer /select,</code>).</li>
+<li>- [ ] <b>Step 4:</b> tests and full <code>cargo test -p drivecraft</code> pass. <b>Step 5:</b> commit &ldquo;Open link: bring the file down and pick its app&rdquo;.</li>
+</ul>
+
+<h2>Task 5 (DriveCraft): opened files are tidied away</h2>
+<p><b>Files:</b> <code>src/opener.rs</code>, <code>src/main.rs</code> (call from each <code>sync</code> run), tests in <code>tests/sharecraft_cli.rs</code>.</p>
+<p><b>Interfaces (produces):</b> <code>pub fn tidy(home: &amp;Home, now: i64) -&gt; Result&lt;Vec&lt;PathBuf&gt;&gt;</code> (paths removed); CLI <code>drivecraft opened</code> lists opened files, <code>drivecraft opened --remove &lt;path&gt;</code> removes one (refused while unsent).</p>
+<ul>
+<li>- [ ] <b>Step 1: failing tests</b>: <code>tidy_removes_after_30_days</code> (opened_at 31 days ago, unchanged &rarr; local file gone, server untouched, row gone); <code>tidy_keeps_recent</code> (29 days); <code>tidy_keeps_unsent</code> (31 days, local edit not yet uploaded &rarr; kept); <code>remove_refused_while_unsent</code>; <code>opened_lists_files</code>.</li>
+<li>- [ ] <b>Steps 2&ndash;5:</b> fail, implement (an <code>opened_files</code> row&rsquo;s <code>opened_at</code> moves on each <code>open_link</code>), pass, commit &ldquo;Opened files: tidy after 30 days, list and remove&rdquo;.</li>
+</ul>
+
+<h2>Task 6 (DriveCraft): signing out removes the key on the server</h2>
+<p><b>Depends on</b> part 1 Task 2 (<code>DELETE /api/sync/v1/keys/current</code>). <b>Files:</b> <code>src/sharecraft.rs</code> (new <code>pub async fn remove_own_key(&amp;self) -&gt; anyhow::Result&lt;()&gt;</code>), <code>src/main.rs</code> logout, the stand-in (<code>tests/common/sharecraft_standin.rs</code>: answer the route and then refuse the key), <code>tests/sharecraft_cli.rs</code>.</p>
+<ul>
+<li>- [ ] <b>Step 1: failing tests</b>: <code>logout_removes_key_on_server</code> (stand-in saw the DELETE; local sign-in forgotten); <code>logout_offline_still_forgets</code> (server unreachable &rarr; sign-in forgotten locally, message says the computer may still be listed in ShareCraft&rsquo;s Computers page).</li>
+<li>- [ ] <b>Steps 2&ndash;5:</b> fail, implement (one try, 5 s timeout), pass, commit &ldquo;Logout: remove this computer's key in ShareCraft too&rdquo;.</li>
+</ul>
+
+<h2>Task 7 (DriveCraft app): register the link and open from it</h2>
+<p><b>Files:</b> create <code>src/linkreg.rs</code> (model: <code>src/takeover.rs</code> <code>write_ours</code> :215, <code>refresh</code> :343, helpers :194-213, non-Windows stub :88-104); modify <code>app/src/main.rs</code> (single-instance callback :1714-1729, <code>setup</code> :1846-1855, <code>Shared</code> :1735-1743, <code>leave_as_found</code> :1613), <code>app/ui/app.js</code>, <code>app/ui/index.html</code>, <code>app/ui/mock.js</code>, <code>app/ui/styles.css</code>.</p>
+<p><b>Interfaces (produces):</b></p>
+<pre>pub fn register(app_exe: &amp;Path, root: &amp;str) -&gt; anyhow::Result&lt;()&gt;   // root = r"Software\Classes\drivecraft" in the app; a test-only root in tests
+pub fn unregister(root: &amp;str) -&gt; anyhow::Result&lt;()&gt;
+pub fn registered_command(root: &amp;str) -&gt; Option&lt;String&gt;   // the shell\open\command value</pre>
+<ul>
+<li>- [ ] <b>Step 1: failing tests</b> in <code>src/linkreg.rs</code> (Windows only, under <code>HKCU\Software\DriveCraftTest\&lt;random&gt;</code>): <code>register_writes_url_protocol</code> (default value starts &ldquo;URL:&rdquo;, <code>URL Protocol</code> present, command is <code>"&lt;exe&gt;" "%1"</code>); <code>register_again_repoints</code> (new exe path replaces old); <code>unregister_removes_key</code>.</li>
+<li>- [ ] <b>Step 2:</b> <code>cargo test -p drivecraft --lib linkreg</code> fails. <b>Step 3:</b> implement with the same <code>windows</code> registry helpers as <code>takeover.rs</code>.</li>
+<li>- [ ] <b>Step 4: the app.</b> In <code>setup</code>, call <code>register(current_exe, r"Software\Classes\drivecraft")</code> on every start (like <code>takeover::refresh</code>, :1839); in <code>leave_as_found</code>, <code>unregister</code>. In both the single-instance callback and <code>setup</code>&rsquo;s argument chain, an argument for which <code>openlink::is_open_link</code> holds goes to a new <code>open_pressed(app, arg)</code>: parse; on <code>LinkError</code> show its sentence; for <code>NotSignedIn</code> emit <code>open-link-sign-in</code> so the window asks &ldquo;Sign in to &lt;address&gt; to open this file?&rdquo; and, on yes, runs the existing ShareCraft sign-in and then retries; otherwise run <code>opener::open_link</code> inside the existing <code>local(...)</code> wrapper holding <code>Shared.gate</code> and <code>home.sync_lock()</code>, then launch (Craft exe from <code>apptable::craft_exe</code> with the app&rsquo;s install folder, else <code>open::that</code>; Reveal &rarr; <code>explorer /select,</code> plus a notification &ldquo;&lt;name&gt; was not opened because it could run a program. It is shown in File Explorer.&rdquo;). Errors become a notification with the error&rsquo;s sentence. The window&rsquo;s main view gains an &ldquo;Opened from ShareCraft&rdquo; list (name, where, Remove from this PC, disabled while unsent), with mock data in <code>mock.js</code>.</li>
+<li>- [ ] <b>Step 5:</b> <code>cargo test -p drivecraft</code> and <code>cargo check -p drivecraft-app</code> (copy the release <code>drivecraft.exe</code> to <code>DriveCraft\target\release\</code> first) pass; walk the mock UI (launch entry <code>drivecraft-ui</code>, port 5177) for the list and the sign-in question.</li>
+<li>- [ ] <b>Step 6:</b> commit &ldquo;App: drivecraft: links open files from ShareCraft&rdquo;.</li>
+</ul>
+
+<h2>Task 8 (ShareCraft): installer address and desktop state for pages</h2>
+<p><b>Files:</b> <code>crates/records/src/settings.rs</code> (beside <code>DESKTOP_SYNC</code> :32), <code>crates/server/src/api/settings.rs</code> (<code>SharingChange</code> :897-904, <code>change</code> :911-945, <code>SharingOut</code> :853-891), a new handler for <code>GET /api/desktop</code> in <code>crates/server/src/api/sync.rs</code> or <code>settings.rs</code> registered in <code>api/mod.rs</code>; <code>web/sharing.html</code> :39-40, <code>web/sharing.js</code> :292-321, <code>web/settings-history.js</code> :9, <code>web/activity-log-text.js</code> :215; tests <code>crates/server/tests/links.rs</code> :1206-1258 (exact JSON), <code>tests/source_readonly.rs</code> (ROUTES row, count 231 &rarr; 232), a new test file <code>crates/server/tests/desktop.rs</code>.</p>
+<p><b>Interfaces (produces):</b> setting key <code>desktop_installer_url</code>; <code>GET /api/settings/sharing</code> gains <code>"desktop_installer_url"</code>; <code>PUT</code> accepts it (an <code>https://</code> address of at most 500 characters, or <code>""</code> for the default; anything else 422); <code>GET /api/desktop</code> for any signed-in person &rarr; <code>{"enabled": bool, "installer_url": string}</code> (default address when unset).</p>
+<ul>
+<li>- [ ] <b>Step 1: failing tests</b> in <code>tests/desktop.rs</code>: <code>desktop_state_defaults</code> (<code>enabled: true</code>, the default address); <code>desktop_state_follows_settings</code>; <code>installer_url_must_be_https</code> (<code>http://…</code>, <code>javascript:…</code>, 501 characters &rarr; 422); <code>desktop_state_needs_sign_in</code> (no session &rarr; 401); <code>doc_id_is_sync_item_id</code> (a document&rsquo;s id from <code>/api/docs/{id}</code> answers <code>GET /api/sync/v1/libraries/{library}/items/{id}</code> with the same file, for a native library and a SharePoint-surfaced one if the test helpers offer it). Update <code>links.rs</code>&rsquo;s exact JSON and the route guard.</li>
+<li>- [ ] <b>Steps 2&ndash;5:</b> fail, implement, pass (<code>desktop</code>, <code>links</code>, <code>source_readonly</code>), commit &ldquo;Desktop: installer address setting and desktop state for pages&rdquo;. The Admin field sits under the desktop sync checkbox: &ldquo;Desktop apps installer address&rdquo;, blank meaning the ThineCraft GitHub release.</li>
+</ul>
+<p>If <code>doc_id_is_sync_item_id</code> fails, stop and report: Task 9 then needs the server to give pages the sync item id.</p>
+
+<h2>Task 9 (ShareCraft pages): Open in desktop and the install offer</h2>
+<p><b>Files:</b> create <code>web/open-desktop.js</code> and <code>web/open-desktop.test.mjs</code>; modify <code>web/library.js</code> (<code>actionsMenu</code> :1097, entries :1118-1133), <code>web/file.html</code> :13-21 and <code>web/file.js</code> (beside <code>showDownload</code> :858; ids from <code>documentId()</code> :806 and <code>writeLibrary()</code> :337), CSS as needed.</p>
+<p><b>Interfaces (produces):</b></p>
+<pre>export function desktopLink({ origin, library, item, name })   // the link string, every value encodeURIComponent'd
+export function shouldOfferInstall({ blurred, hidden })        // true only if the page neither blurred nor was hidden
+export async function openInDesktop({ library, item, name, live }, { wait = 3000 } = {})
+export function desktopAvailable()                             // false on (max-width: 760px) or (pointer: coarse), or when GET /api/desktop says enabled: false</pre>
+<ul>
+<li>- [ ] <b>Step 1: failing tests</b> in <code>open-desktop.test.mjs</code> (<code>node --test</code>): <code>link_encodes_values</code> (name <code>a&amp;b #1.xlsx</code> survives); <code>link_uses_origin_only</code>; <code>offer_only_without_blur</code> (the four combinations of blurred/hidden).</li>
+<li>- [ ] <b>Step 2:</b> <code>node --test web/open-desktop.test.mjs</code> fails.</li>
+<li>- [ ] <b>Step 3: implement.</b> <code>openInDesktop</code>: if <code>live</code>, first a confirm dialog with D431&rsquo;s text &ldquo;Others are editing this in the browser. Changes you make on the desktop will wait until they finish.&rdquo;; then set <code>location.href</code> to the link, show &ldquo;Opening on this PC&hellip;&rdquo;, watch <code>blur</code> and <code>visibilitychange</code> for <code>wait</code> ms, then if <code>shouldOfferInstall</code> show the dialog from design section 4 (&ldquo;The ThineCraft desktop apps are not on this PC.&rdquo;, [Install the desktop apps] opening <code>installer_url</code> in a new tab, [I have them, try again], [Cancel]). Add &ldquo;Open in desktop&rdquo; to the row menu for files only and a button beside Download in <code>file.html</code> (class <code>wide-only</code>), both only when <code>desktopAvailable()</code>. <code>live</code> comes from the live-room state the file page already shows.</li>
+<li>- [ ] <b>Step 4:</b> tests pass; <code>cargo xtask web</code> passes; check in the browser on the demo server (launch entry <code>sharecraft-drivecraft</code>, port 8800): the menu entry and button appear on a wide window and not at 375 px, the install dialog appears after about 3 s where no link handler exists.</li>
+<li>- [ ] <b>Step 5:</b> commit &ldquo;Pages: Open in desktop, with the install offer&rdquo;.</li>
+</ul>
+
+<h2>Finish (by hand, after both branches pass)</h2>
+<ul class="band">
+<li>Build DriveCraft&rsquo;s installer on J: as on 18 December, install it through WMI, and from a browser on the demo server: Open in desktop for a synced file and an unsynced one (opens in the Windows default app), edit and save, see the new version in ShareCraft; a <code>.exe</code> is shown in Explorer, not run; sign out removes the computer from the Computers page.</li>
+<li>Report results; merging, pushing and any melli deploy wait for the owner&rsquo;s yes.</li>
+</ul>
+</main>
+</body>
+</html>

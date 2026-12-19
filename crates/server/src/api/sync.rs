@@ -1,14 +1,16 @@
 //! The interface DriveCraft syncs through, `/api/sync/v1` (design 5): the server's own
 //! description, the exchange of a one-time code for a device key, who the key is, and the
-//! libraries the person can open. Every route but `server` and `keys` asks for a
-//! [`SyncCaller`], so a session cookie opens none of them.
+//! libraries the person can open. Every route but `server`, `POST /keys` and `DELETE /keys/current`
+//! asks for a [`SyncCaller`], so a session cookie opens none of them; `keys/current` takes the
+//! device key alone (an `OwnKey`), so a computer can remove its own key even while desktop sync is
+//! off, and it is not paced.
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::header::RANGE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use collab_core::ids::{DocId, NodeId, UserId};
 use records::{DeviceKey, NodeKind, is_loopback_redirect};
@@ -22,7 +24,7 @@ use super::sync_items;
 use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
-use crate::sync::{SyncCaller, sync_enabled, with_device};
+use crate::sync::{OwnKey, SyncCaller, sync_enabled, with_device};
 use crate::sync_runs::around;
 
 /// The longest device name, challenge or state a page may send, as the records layer keeps them.
@@ -39,6 +41,7 @@ pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/server", get(server))
         .route("/keys", post(keys))
+        .route("/keys/current", delete(remove_this_key))
         .route("/me", get(me))
         .route("/libraries", get(libraries))
         .route("/libraries/{id}/changes", get(changes))
@@ -465,6 +468,20 @@ async fn remove(
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)
+    }
+}
+
+/// `DELETE /keys/current`: a PC signing out removes its own key, the same way the Computers page
+/// does (same query, same record). Every later call with the key is `401`. A computer can always
+/// remove its own key: this route asks for [`OwnKey`], so it opens while desktop sync is off and
+/// is not paced. A key removed by someone else between the check and the removal is `401`.
+pub(crate) async fn remove_this_key(
+    caller: OwnKey,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiError> {
+    match remove(state, caller.user, caller.user, caller.key).await {
+        Err(ApiError::NotFound) => Err(ApiError::NotSignedIn),
+        other => other,
     }
 }
 
