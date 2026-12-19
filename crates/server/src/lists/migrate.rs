@@ -205,6 +205,7 @@ impl From<ListError> for Trouble {
 /// the migration and is not an error here.
 pub async fn advance(state: &AppState) -> Result<bool, ListError> {
     let mut worked = false;
+    sweep_failed_indexes(state).await;
     for migration in state.db().runnable_migrations(MIGRATIONS_PER_PASS).await? {
         worked |= step_once(state, &migration).await?.1;
     }
@@ -327,7 +328,7 @@ async fn copy(
     let rule = rule_of(migration)?;
     if !copyable(&rule) {
         return Err(Trouble::Failed(
-            "person and lookup columns cannot be converted yet".into(),
+            "the migration's rule does not say what to read and what to write".into(),
         ));
     }
     let (Some(from), Some(to)) = (rule.from_kind(), rule.to_kind()) else {
@@ -455,12 +456,39 @@ async fn fail(state: &AppState, migration: &ActiveMigration, error: &str) -> Res
     }
     db.set_migration_state(migration.id, MigrationState::Failed, Some(error))
         .await?;
-    // No index of the new column stays behind a migration that will never switch it in (after the
-    // switch the column is the list's own).
-    if current.state != MigrationState::Dropping {
-        db.drop_migration_index(migration).await?;
+    announce(state, migration, MigrationState::Failed).await?;
+    // No index of the new column stays behind a migration that will never switch it in. This is
+    // best effort and comes after the announcement: one that cannot be dropped now (a lock held
+    // on the table) is left for `sweep_failed_indexes` on a later tick.
+    if current.state != MigrationState::Dropping
+        && let Err(error) = db.drop_migration_index(migration).await
+    {
+        eprintln!(
+            "sharecraft-server: the index of failed list migration {} stays for now: {error}",
+            migration.id
+        );
     }
-    announce(state, migration, MigrationState::Failed).await
+    Ok(())
+}
+
+/// Drops indexes left on the new column of failed migrations that never switched it in.
+async fn sweep_failed_indexes(state: &AppState) {
+    let db = state.db();
+    let left = match db.failed_migrations_with_index().await {
+        Ok(left) => left,
+        Err(error) => {
+            eprintln!("sharecraft-server: list migration index sweep failed: {error}");
+            return;
+        }
+    };
+    for migration in left {
+        if let Err(error) = db.drop_migration_index(&migration).await {
+            eprintln!(
+                "sharecraft-server: the index of failed list migration {} stays for now: {error}",
+                migration.id
+            );
+        }
+    }
 }
 
 /// Makes every server serve the list as it is now, and records that the migration ended. The

@@ -506,6 +506,26 @@ impl Db {
         rows.iter().map(migration_from_row).collect()
     }
 
+    /// Failed column migrations whose new column was never switched in and still has an index
+    /// (one that `drop_migration_index` could not drop when the migration failed).
+    pub async fn failed_migrations_with_index(&self) -> Result<Vec<ActiveMigration>, DbError> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {MIGRATION_COLUMNS} from list_migrations m \
+             where kind = 'column' and state = 'failed' \
+               and not exists (select 1 from list_column_map c \
+                               where c.list_id = m.list_id and c.column_id = m.new_id) \
+               and exists (select 1 from pg_indexes i \
+                           where i.schemaname = current_schema() \
+                             and i.indexname in \
+                                 (m.target ->> 'table' || '_' || (m.target ->> 'physical') || '_ix', \
+                                  m.target ->> 'table' || '_' || (m.target ->> 'physical') || '_ux')) \
+             limit 20"
+        )))
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(migration_from_row).collect()
+    }
+
     /// Marks a migration as just looked at, so that ones waiting behind it are taken first.
     pub async fn touch_migration(&self, id: Uuid) -> Result<(), DbError> {
         sqlx::query("update list_migrations set updated_at = now() where id = $1")
@@ -672,7 +692,7 @@ impl Db {
     }
 
     /// Drops the old physical column (and its shown-text pair) once the switch is done. A lock
-    /// that cannot be had within two seconds is an error with [`DbError::is_lock_timeout`] set;
+    /// that cannot be had within two seconds is an error with [`DbError::is_transient`];
     /// the drop is tried again later.
     pub async fn drop_migration_column(&self, migration: &ActiveMigration) -> Result<(), DbError> {
         let source = location(&migration.source)?;

@@ -22,13 +22,6 @@ impl DbError {
         DbError(cause.to_string(), None, false)
     }
 
-    /// Whether PostgreSQL gave up waiting for a lock (`lock_timeout`, SQLSTATE 55P03), so the
-    /// work can be tried again later.
-    #[must_use]
-    pub fn is_lock_timeout(&self) -> bool {
-        self.1.as_deref() == Some("55P03")
-    }
-
     /// Whether the failure is of the kind that goes away by itself and the work can be tried
     /// again: a lock timeout, a deadlock (40P01), a serialization failure (40001), or a pool or
     /// connection that was busy or closed.

@@ -1383,3 +1383,64 @@ async fn lookup_to_text_copies_the_shown_text() {
         "{columns:?}"
     );
 }
+
+#[tokio::test]
+async fn failure_is_announced_even_when_the_index_cannot_be_dropped() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = world(&server, &texts(6, &[])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    let pool = server.records_db().test_pool().clone();
+    let table = item_table(&server, w.list).await;
+    let target: String =
+        sqlx::query_scalar("select target ->> 'physical' from list_migrations where list_id = $1")
+            .bind(w.list)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // An index on the new column, as an index step would have made it.
+    let index = format!("{table}_{target}_ix");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create index {index} on {table} ({target})"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let index_count = async || -> i64 {
+        sqlx::query_scalar("select count(*) from pg_indexes where indexname = $1")
+            .bind(&index)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    // The migration is going to fail (its rule cannot be read), and the table is locked so the
+    // index cannot be dropped at that time.
+    sqlx::query("update list_migrations set rule = '{\"nothing\": 1}' where list_id = $1")
+        .bind(w.list)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "lock table {table} in access exclusive mode"
+    )))
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+
+    advance(&state).await.unwrap();
+
+    assert_eq!(migration(&server, w.list).await.0, "failed");
+    assert_eq!(
+        events(&server, "list.migration.failed").await,
+        vec![json!({ "list": w.list, "column": w.new })],
+        "announced although the index stayed"
+    );
+    assert_eq!(index_count().await, 1);
+
+    // Once the lock is gone, a later tick drops it.
+    holder.rollback().await.unwrap();
+    advance(&state).await.unwrap();
+    assert_eq!(index_count().await, 0);
+    assert_eq!(events(&server, "list.migration.failed").await.len(), 1);
+}
