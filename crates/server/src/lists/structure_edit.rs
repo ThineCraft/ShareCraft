@@ -311,6 +311,8 @@ fn validate(
 
 /// Counts the rows a check may read.
 struct Budget {
+    /// Set when a count was cut short; every later count answers not-counted without reading.
+    spent: bool,
     seen: u64,
     limit: u64,
 }
@@ -331,6 +333,10 @@ where
     F: FnMut(usize, &[ScanRow]),
 {
     let batch = u64::try_from(state.config().list_migration.copy_batch.max(1)).unwrap_or(u64::MAX);
+    // A count that came after another was cut reads nothing: the budget is gone.
+    if budget.spent {
+        return Ok(false);
+    }
     for &(index, column_no) in targets {
         let Some(reach) = reaches.get(index) else {
             continue;
@@ -360,6 +366,7 @@ where
             if got > remaining {
                 let keep = usize::try_from(remaining).unwrap_or(usize::MAX);
                 visit(index, rows.get(..keep).unwrap_or_default());
+                budget.spent = true;
                 return Ok(false);
             }
             budget.seen = budget.seen.saturating_add(got);
@@ -721,7 +728,11 @@ pub async fn check_limited(
     }
     let items = live_items(state, &reaches).await?;
     // One budget for the whole check: once it is spent, every later count says it is not complete.
-    let mut budget = Budget { seen: 0, limit };
+    let mut budget = Budget {
+        seen: 0,
+        limit,
+        spent: false,
+    };
 
     let mut conversions = Vec::new();
     let mut no_conversion = Vec::new();

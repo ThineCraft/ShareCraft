@@ -758,6 +758,7 @@ async fn check_shares_one_budget_across_counts() {
         edits: serde_json::from_value(json!([
             change_kind(w.amount, &currency_kind()),
             { "edit": "change_use", "column": w.name, "uses": rule_use(w.name, true, false) },
+            { "edit": "change_use", "column": w.amount, "uses": rule_use(w.amount, false, true) },
         ]))
         .unwrap(),
     };
@@ -770,6 +771,9 @@ async fn check_shares_one_budget_across_counts() {
     assert_eq!(answer["conversions"][0]["counted"], true, "{answer}");
     assert_eq!(answer["conversions"][0]["unconvertible"], 12);
     assert_eq!(answer["rules"][0]["counted"], false, "{answer}");
+    // The budget was cut at the second count: the third reads nothing and is not counted either.
+    assert_eq!(answer["rules"][1]["counted"], false, "{answer}");
+    assert_eq!(answer["rules"][1]["breaking"], 0, "{answer}");
 }
 
 #[tokio::test]
@@ -783,7 +787,12 @@ async fn check_refuses_repeated_and_conflicting_edits() {
     );
     let use_edit =
         json!({ "edit": "change_use", "column": w.name, "uses": rule_use(w.name, true, false) });
-    let too_many: Vec<Value> = (0..201).map(|_| use_edit.clone()).collect();
+    let too_many: Vec<Value> = (0..201)
+        .map(|_| {
+            let column = Uuid::new_v4();
+            json!({ "edit": "change_use", "column": column, "uses": rule_use(column, true, false) })
+        })
+        .collect();
 
     for edits in [
         json!([kind, other]),
