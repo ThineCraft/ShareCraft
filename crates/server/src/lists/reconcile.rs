@@ -610,6 +610,15 @@ async fn repair_list_inner(
         .len()
         .saturating_add(usize::try_from(removed).unwrap_or(usize::MAX));
     tables::list_repair_succeeded(list);
+    if rewritten > 0 {
+        // Git holds the shown text the items were saved with (D220): lookups in the rebuilt rows
+        // are brought up to date by the worker.
+        if let Err(error) = state.db().queue_shown_jobs_for_lookups_in(list).await {
+            eprintln!(
+                "sharecraft-server: shown text of list {list} not queued after repair: {error}"
+            );
+        }
+    }
     if refill_generation.is_some() {
         // The refill is done: rules that waited for it (required or unique on a column that was
         // added) can start now. Best effort; the next structure run plans them anyway.

@@ -453,3 +453,236 @@ async fn whole_list_refresh_after_shown_column_replaced() {
         assert_eq!(*shown, expected);
     }
 }
+
+// ---- review round 1 ----
+
+impl World {
+    async fn table_of(&self, list: Uuid) -> String {
+        let number: i32 = sqlx::query_scalar("select table_no from lists where id = $1")
+            .bind(list)
+            .fetch_one(self.server.records_db().test_pool())
+            .await
+            .unwrap();
+        format!("lt_{number}")
+    }
+
+    async fn physical_of(&self, list: Uuid, column: Uuid) -> String {
+        sqlx::query_scalar(
+            "select physical from list_column_map where list_id = $1 and column_id = $2",
+        )
+        .bind(list)
+        .bind(column)
+        .fetch_one(self.server.records_db().test_pool())
+        .await
+        .unwrap()
+    }
+
+    /// A new order for the product at `index`, with a forged shown text; the answer's shown text.
+    async fn new_order_for(&self, index: usize) -> String {
+        let (status, saved) = call(
+            &self.server,
+            &self.root,
+            Method::POST,
+            &format!("/api/lists/{}/items", self.orders),
+            Some(json!({
+                "values": { (self.lookup.to_string()): {
+                    "id": self.product_items[index], "list": self.products, "shown": "forged"
+                } },
+                "groups": {}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        saved["item"]["values"][self.lookup.to_string()]["shown"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// What the product at `index` holds in `column`, as text.
+    async fn product_text(&self, index: usize, column: Uuid) -> String {
+        let table = self.table_of(self.products).await;
+        let physical = self.physical_of(self.products, column).await;
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select {physical}::text from {table} where id = $1"
+        )))
+        .bind(self.product_items[index])
+        .fetch_one(self.server.records_db().test_pool())
+        .await
+        .unwrap()
+    }
+
+    async fn settle(&self) {
+        let state = self.server.app_state().await;
+        for _ in 0..2000 {
+            if !advance(&state).await.unwrap() {
+                return;
+            }
+        }
+        panic!("the migrations never stopped working");
+    }
+
+    async fn replace_name(&self, version: u32, old: Uuid, new: Uuid) {
+        let (status, body) = call(
+            &self.server,
+            &self.root,
+            Method::PUT,
+            &format!("/api/types/{}", self.product_type),
+            Some(json!({
+                "version": version,
+                "fields": [field(new), field(self.note)],
+                "replaced": [{ "old": old, "new": new }],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+fn currency_kind() -> Value {
+    json!({ "kind": "currency", "code": "EUR", "decimals": 2 })
+}
+
+#[tokio::test]
+async fn a_save_during_a_batch_is_not_overwritten() {
+    let w = world(false, &["Desk", "Chair"]).await;
+    let db = w.server.records_db();
+    let pool = db.test_pool();
+    let (orders, order_column) = (
+        w.table_of(w.orders).await,
+        w.physical_of(w.orders, w.lookup).await,
+    );
+    let (products, name_column) = (
+        w.table_of(w.products).await,
+        w.physical_of(w.products, w.name).await,
+    );
+    // The target's text changes behind the job's back, so the first order is due a refresh.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "update {products} set {name_column} = 'Zebra' where id = $1"
+    )))
+    .bind(w.product_items[0])
+    .execute(pool)
+    .await
+    .unwrap();
+    let using = db.lookup_uses(w.products).await.unwrap().remove(0);
+    let source = db.shown_source(w.products, w.name).await.unwrap().unwrap();
+
+    // A save moves the first order to the other product and holds its row until it commits.
+    let mut save = pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "update {orders} set {order_column} = $2, {order_column}_shown = 'Chair' where id = $1"
+    )))
+    .bind(w.order_items[0])
+    .bind(w.product_items[1])
+    .execute(&mut *save)
+    .await
+    .unwrap();
+    let batch = {
+        let db = db.clone();
+        tokio::spawn(async move { db.refresh_shown_batch(&using, &source, None, 10).await })
+    };
+    // The batch read the row as it was and waits for the save's lock (its own limit is 2 s).
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    save.commit().await.unwrap();
+
+    assert_eq!(batch.await.unwrap().unwrap(), 0, "the moved row is skipped");
+    let row: (Uuid, String) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {order_column}, {order_column}_shown from {orders} where id = $1"
+    )))
+    .bind(w.order_items[0])
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (w.product_items[1], "Chair".to_owned()));
+}
+
+#[tokio::test]
+async fn a_lookup_saved_after_the_shown_column_was_replaced() {
+    let w = world(false, &["10"]).await;
+    let amount = Uuid::new_v4();
+    new_column(&w.server, &w.root, amount, "Amount", currency_kind()).await;
+    w.replace_name(1, w.name, amount).await;
+    w.settle().await;
+
+    let shown = w.new_order_for(0).await;
+
+    assert_eq!(shown, w.product_text(0, amount).await);
+    assert_eq!(shown, "10.0000");
+}
+
+#[tokio::test]
+async fn a_lookup_saved_after_two_replacements_of_the_shown_column() {
+    let w = world(false, &["10"]).await;
+    let (number, amount) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(
+        &w.server,
+        &w.root,
+        number,
+        "Number",
+        json!({ "kind": "number", "decimals": null, "min": null, "max": null }),
+    )
+    .await;
+    new_column(&w.server, &w.root, amount, "Amount", currency_kind()).await;
+    w.replace_name(1, w.name, number).await;
+    w.settle().await;
+    w.replace_name(2, number, amount).await;
+    w.settle().await;
+
+    let shown = w.new_order_for(0).await;
+
+    assert_eq!(shown, w.product_text(0, amount).await);
+    assert_eq!(shown, "10.0000");
+}
+
+#[tokio::test]
+async fn a_lookup_saved_after_the_gallery_replaced_the_shown_column() {
+    let w = world(false, &["10"]).await;
+    let (status, changed) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/columns/{}", w.name),
+        Some(json!({ "kind": currency_kind() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let amount = Uuid::parse_str(changed["column"]["id"].as_str().unwrap()).unwrap();
+    w.settle().await;
+
+    let shown = w.new_order_for(0).await;
+
+    assert_eq!(shown, w.product_text(0, amount).await);
+    assert_eq!(shown, "10.0000");
+    // The existing order is refreshed too.
+    w.refresh().await;
+    assert_eq!(w.orders_by_product().await[0].1, "10.0000");
+}
+
+#[tokio::test]
+async fn a_rebuilt_list_gets_fresh_shown_text_again() {
+    let w = world(true, &["Desk"]).await;
+    w.change_product(0, json!({ (w.name.to_string()): "Zebra desk" }))
+        .await;
+    w.refresh().await;
+    assert_eq!(w.orders_by_product().await[0].1, "Zebra desk");
+
+    // The orders' table is lost and rebuilt from Git, which holds the text they were saved with.
+    let table = w.table_of(w.orders).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop table if exists {table} cascade"
+    )))
+    .execute(w.server.records_db().test_pool())
+    .await
+    .unwrap();
+    let state = w.server.app_state().await;
+    server::lists::reconcile::repair_list(&state, w.orders)
+        .await
+        .unwrap();
+    assert_eq!(w.orders_by_product().await[0].1, "Desk");
+    assert_eq!(w.jobs().await, 1, "the repair queues a refresh");
+
+    w.refresh().await;
+
+    assert_eq!(w.jobs().await, 0);
+    assert_eq!(w.orders_by_product().await[0].1, "Zebra desk");
+}

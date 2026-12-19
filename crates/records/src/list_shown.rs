@@ -71,6 +71,27 @@ impl Db {
         Ok(queued.rows_affected() > 0)
     }
 
+    /// Queues a whole-list refresh for each list that lookup columns of `list` point at, unless
+    /// one waits already: after a rebuild of `list` from Git, whose items hold the text they were
+    /// saved with. Returns how many were queued.
+    pub async fn queue_shown_jobs_for_lookups_in(&self, list: Uuid) -> Result<u64, DbError> {
+        let queued = sqlx::query(
+            "insert into shown_text_jobs (target_list) \
+             select targets.target from ( \
+                 select distinct (def.kind->>'list')::uuid as target \
+                 from list_column_map map \
+                 join list_columns_def def on def.id = map.column_id \
+                 where map.list_id = $1 and def.kind->>'kind' = 'lookup') targets \
+             where not exists ( \
+                 select 1 from shown_text_jobs job \
+                 where job.target_list = targets.target and job.target_item is null)",
+        )
+        .bind(list)
+        .execute(self.pool())
+        .await?;
+        Ok(queued.rows_affected())
+    }
+
     /// The target columns that lookups pointing at `target_list` show, as the lookups name them.
     pub async fn lookup_shown_ids(&self, target_list: Uuid) -> Result<Vec<Uuid>, DbError> {
         let ids: Vec<String> = sqlx::query_scalar(
@@ -227,13 +248,15 @@ impl Db {
         sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
         let changed = sqlx::query(sqlx::AssertSqlSafe(format!(
             "with batch as ( \
-                 select l.id, t.text from {looking} l \
+                 select l.id, t.id as target, t.text from {looking} l \
                  join (select id, {text}::text as text from {looked} \
                        where $2::uuid is null or id = $2) t on t.id = l.{column} \
                  where l.{column}_shown is distinct from t.text \
                  order by l.id limit $1) \
              update {looking} set {column}_shown = batch.text \
-             from batch where {looking}.id = batch.id"
+             from batch where {looking}.id = batch.id \
+                 and {looking}.{column} = batch.target \
+                 and {looking}.{column}_shown is distinct from batch.text"
         )))
         .bind(limit)
         .bind(item)

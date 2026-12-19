@@ -106,6 +106,11 @@ pub async fn advance(state: &AppState, deadline: Instant) -> Result<bool, ListEr
     let limit = i64::try_from(state.config().list_migration.copy_batch.max(1)).unwrap_or(i64::MAX);
     for using in db.lookup_uses(job.target_list).await? {
         let Some(source) = db.shown_source(job.target_list, using.shown).await? else {
+            eprintln!(
+                "sharecraft-server: warning: the shown column of a lookup in list {} is not in \
+                 list {}; its shown text is left as it is",
+                using.list, job.target_list
+            );
             continue;
         };
         loop {
