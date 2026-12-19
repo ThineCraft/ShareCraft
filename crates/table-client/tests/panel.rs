@@ -501,6 +501,33 @@ fn a_row_opens_with_its_title_first() {
 }
 
 #[test]
+fn flags_show_under_their_fields() {
+    let mut page = Page::new(json!({}));
+    page.open_row(1);
+    let get = page.only("get_row");
+    let mut body = item_body(whole(1), None);
+    body["flags"] = json!([
+        { "column": id(AMOUNT), "reason": "unconverted", "old": "n/a" },
+        { "column": id(CODE), "reason": "required", "old": null },
+        { "column": id(TITLE), "reason": "unique", "old": null },
+        { "column": id(9999), "reason": "required", "old": null }
+    ]);
+    page.answer(&get, 200, body);
+    assert_eq!(
+        page.panel["flags"],
+        json!([
+            { "column": id(AMOUNT), "text": "The old value ‘n/a’ could not become Number. Enter a value." },
+            { "column": id(CODE), "text": "A value is now required." },
+            { "column": id(TITLE), "text": "This value is also used by another item." }
+        ])
+    );
+    // The same item read again, with its flags cleared, shows none.
+    page.reload();
+    page.loaded(whole(1));
+    assert_eq!(page.panel["flags"], json!([]));
+}
+
+#[test]
 fn a_row_that_cannot_be_read_says_why() {
     let mut page = Page::new(json!({}));
     page.open_row(1);

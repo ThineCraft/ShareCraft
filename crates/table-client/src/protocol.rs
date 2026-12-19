@@ -594,9 +594,20 @@ pub struct PanelScreen {
     pub message: Option<String>,
     /// That someone else saved the item meanwhile. `ReloadPanel` takes their version.
     pub conflict: Option<String>,
+    /// What a type change left to correct, each under its field.
+    pub flags: Vec<FlagNote>,
     /// Grows when the fields or entries must be drawn again. It does not while the person types:
     /// then only the errors and the other parts of this screen may differ.
     pub revision: u32,
+}
+
+/// A sentence about one field of the item in the panel that needs correcting.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FlagNote {
+    /// The column the sentence stands under.
+    pub column: Uuid,
+    /// What is wrong and what to do.
+    pub text: String,
 }
 
 /// Something the page must do.

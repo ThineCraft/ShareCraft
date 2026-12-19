@@ -389,3 +389,14 @@ test('what was typed stays readable when the panel becomes read-only', async () 
   await settle();
   assert.equal(fieldNamed('Amount').querySelector('.field-value').textContent, 'abc');
 });
+
+test('what a type change left to correct stands under its field, and goes when the flag does', () => {
+  const panel = panelOf(formOf([field('title', 'text', 'Chairs'), field('amount', 'currency', null)]), {
+    flags: [{ column: 'amount', text: 'The old value ‘n/a’ could not become Currency. Enter a value.' }],
+  });
+  const { fieldNamed, show, all } = setup(panel);
+  assert.equal(fieldNamed('Amount').querySelector('.field-note').textContent, 'The old value ‘n/a’ could not become Currency. Enter a value.');
+  assert.equal(fieldNamed('Title').querySelector('.field-note'), null);
+  show({ ...panel, flags: [] });
+  assert.equal(all('.field-note').length, 0);
+});

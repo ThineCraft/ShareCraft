@@ -15,13 +15,14 @@ export const PACKAGE_FILES = ['./pkg/table_client.js', './pkg/table_client_bg.wa
  * The method, the address under `/api` and the body of one request. `null` for a request this
  * module does not know. Queries carry the viewer's time zone, which relative dates need.
  */
-export function routeOf(request, listId, timeZone) {
+export function routeOf(request, listId, timeZone, flagged = false) {
   const list = `/lists/${seg(listId)}`;
   switch (request.request) {
     case 'load_views':
       return { method: 'GET', path: `${list}/views` };
     case 'run_query':
-      return { method: 'POST', path: `${list}/query`, body: { ...request.body, tz: timeZone } };
+      // "Needs correcting" is a condition of the page asking, never part of a view.
+      return { method: 'POST', path: `${list}/query`, body: { ...request.body, tz: timeZone, ...(flagged ? { flagged: true } : {}) } };
     case 'get_row':
       return { method: 'GET', path: `${list}/items/${seg(request.id)}` };
     case 'save_row':
@@ -73,8 +74,9 @@ export function routeOf(request, listId, timeZone) {
  * `send(request, { keepalive })` resolves to `{ status, body }` and never rejects. `people` and
  * `lookup` search the field's choices while the person types; they resolve the same way. So does
  * `items(list, ids)`, which reads at most 50 items of another list: they are the answer's `pinned`.
+ * `flagged()` says whether the list's own queries ask for the items that need correcting only.
  */
-export function listSource({ listId, timeZone, api, fetch }) {
+export function listSource({ listId, timeZone, api, fetch, flagged = () => false }) {
   const call = async (method, path, body) => {
     try {
       const result = await api(method, path, body);
@@ -101,7 +103,7 @@ export function listSource({ listId, timeZone, api, fetch }) {
   };
 
   const send = async (request, { keepalive = false } = {}) => {
-    const route = routeOf(request, listId, timeZone);
+    const route = routeOf(request, listId, timeZone, flagged());
     if (!route) return { status: 0, body: null };
     const text = route.body === undefined ? undefined : JSON.stringify(route.body);
     if (keepalive && (text === undefined || byteLength(text) < KEEPALIVE_LIMIT)) {

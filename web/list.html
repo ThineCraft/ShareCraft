@@ -7,7 +7,7 @@
 <script src="./appearance.js"></script>
 <!-- Browsers may keep an old list.js or style.css for hours. Raise its number here when the old one no
      longer works with this page. -->
-<link rel="stylesheet" href="./style.css?v=2">
+<link rel="stylesheet" href="./style.css?v=3">
 <link rel="icon" href="/favicon.svg">
 </head>
 <body>
@@ -26,6 +26,7 @@
   <div class="toolbar list-actions">
    <button type="button" id="new-item" hidden>New item</button>
    <button type="button" id="open-bin" class="plain" hidden>Recycle bin</button>
+   <button type="button" id="edit-columns" class="plain" hidden>Edit columns</button>
   </div>
  </div>
  <p id="error" role="alert" class="msg"></p>
@@ -47,6 +48,6 @@
  </div>
 </div>
 <div id="panel-root" hidden></div>
-<script type="module" src="./list.js?v=2"></script>
+<script type="module" src="./list.js?v=3"></script>
 </body>
 </html>

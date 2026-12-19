@@ -91,6 +91,20 @@ const same = (left, right) => {
   return leftKeys.length === rightKeys.length && leftKeys.every((key) => Object.hasOwn(right, key) && same(left[key], right[key]));
 };
 
+/** The editable tree (`{ fields, groups }` of FieldUse records) of a resolved type's root group. */
+export function fromResolved(root) {
+  const group = (node) => ({
+    fields: (node.fields ?? []).map((field) => clone(field.uses)),
+    groups: (node.groups ?? []).map((child) => ({
+      id: child.id,
+      name: child.name,
+      repeating: child.repeating,
+      ...group(child),
+    })),
+  });
+  return group(root);
+}
+
 /** A blank base type at `level`. */
 export function emptyType(level) {
   return { level: clone(level), name: '', fields: [], groups: [] };

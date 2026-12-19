@@ -46,7 +46,13 @@ export function create({ root, send, format, source, timeZone }) {
     live.textContent = '';
   }
 
-  function draw({ form, revision, read_only: readOnly }) {
+  // What a type change left to correct sits under its field, as a note: `{ column, text }` for each.
+  function drawNotes(flags) {
+    const notes = new Map((flags ?? []).map(({ column, text }) => [placeKey({ entry: null, column }), text]));
+    for (const [key, record] of shown) record.setNote(notes.get(key) ?? null);
+  }
+
+  function draw({ form, revision, read_only: readOnly, flags }) {
     if (!form) {
       clear();
       return;
@@ -54,6 +60,7 @@ export function create({ root, send, format, source, timeZone }) {
     const now = `${revision} ${readOnly}`;
     if (now === drawn) {
       eachField(form, null, (place, field) => shown.get(placeKey(place))?.setError(field.error));
+      drawNotes(flags);
       return;
     }
     drawn = now;
@@ -63,6 +70,7 @@ export function create({ root, send, format, source, timeZone }) {
     const kept = new Set(shown.values());
     for (const record of before.values()) if (!kept.has(record)) record.control.dispose?.();
     for (const { control } of kept) control.fit?.();
+    drawNotes(flags);
   }
 
   // Calls `visit(place, field)` for every field. The fields of a group that doesn't repeat are at the
@@ -124,9 +132,22 @@ export function create({ root, send, format, source, timeZone }) {
     if (type === 'memo') element.classList.add('full');
 
     let error = null;
+    let note = null;
     records.set(element, {
       type,
       control,
+      setNote(text) {
+        if (!text) {
+          note?.remove();
+          note = null;
+          return;
+        }
+        if (!note) {
+          note = h('p', { class: 'field-note', role: 'note' });
+          element.append(note);
+        }
+        if (note.textContent !== text) note.textContent = text;
+      },
       setError(text) {
         if ((error?.textContent ?? null) === (text ?? null)) return;
         control.say?.(text);

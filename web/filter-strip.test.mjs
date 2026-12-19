@@ -287,3 +287,40 @@ test('a name in the rows needs no search', () => {
   assert.deepEqual(asked, []);
   assert.deepEqual(texts(), ['Owner: Bo and 2 more']);
 });
+
+test('the chip for items that need correcting shows the count and asks the page to look for them', () => {
+  const { body } = standInPage();
+  const root = h('div');
+  body.append(root);
+  let on = false;
+  const said = [];
+  const strip = create({
+    root,
+    send() {},
+    columns: COLUMNS,
+    source: {},
+    wasm: {},
+    locale: 'en-GB',
+    today: () => '2026-12-11',
+    hooks: { say: (text) => said.push(text), rows() {} },
+    flagged: { active: () => on, set: (value) => { on = value; } },
+  });
+  const chip = root.children[0];
+  strip.draw({ views: { state: 'ready', current: { id: 'v', parent: null, auto: false, columns: [], filters: [], sort: [] } }, rows: { state: 'ready', rows: [], pinned: [] } });
+  assert.equal(chip.hidden, true);
+  strip.setFlagged(1200);
+  assert.equal(chip.hidden, false);
+  assert.equal(chip.textContent, 'Needs correcting (1,200)');
+  assert.equal(chip.getAttribute('aria-pressed'), 'false');
+  chip.press();
+  assert.equal(on, true);
+  assert.equal(chip.getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(said, ['Showing the items that need correcting.']);
+  // With nothing left to correct, the pressed chip stays so that it can be turned off.
+  strip.setFlagged(0);
+  assert.equal(chip.hidden, false);
+  chip.press();
+  assert.equal(on, false);
+  strip.setFlagged(0);
+  assert.equal(chip.hidden, true);
+});

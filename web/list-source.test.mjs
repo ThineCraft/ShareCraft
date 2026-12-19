@@ -234,3 +234,17 @@ test('the package refetch passes its options and rejects an error status', async
   });
   await assert.rejects(failing({ cache: 'reload' }), /502/);
 });
+
+test('a query asks for the flagged items only when the page says so', async () => {
+  const body = { request: 'run_query', body: { filters: [], offset: 0, limit: 10 } };
+  assert.equal(routeOf(body, LIST, 'UTC').body.flagged, undefined);
+  assert.equal(routeOf(body, LIST, 'UTC', true).body.flagged, true);
+  const { api, calls } = fakeApi();
+  let flagged = false;
+  const source = listSource({ listId: LIST, timeZone: 'UTC', api, fetch: async () => ({}), flagged: () => flagged });
+  await source.send(body);
+  flagged = true;
+  await source.send(body);
+  assert.equal(calls[0].body.flagged, undefined);
+  assert.equal(calls[1].body.flagged, true);
+});

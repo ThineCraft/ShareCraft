@@ -49,16 +49,18 @@ export function createStructureWatcher(load, show, {
       await refresh();
     }, 10_000);
   };
-  const apply = (value) => {
-    pending = Boolean(value);
-    show(pending);
+  // `details` is what the list said besides: the migrations that are copying, and how many items are
+  // flagged. While a migration is unfinished the notice is kept current too.
+  const apply = (value, details = undefined) => {
+    pending = Boolean(value) || (details?.migrations?.length ?? 0) > 0;
+    show(Boolean(value), details);
     schedule();
   };
   const refresh = async () => {
     cancel();
     try {
       const result = await load();
-      if (result?.ok) apply(result.pending);
+      if (result?.ok) apply(result.pending, result);
       else schedule();
       return result;
     } catch {
