@@ -1836,15 +1836,27 @@ async fn new_required_column_flags_only_empty_items() {
         rule_rows(&server, w.list).await.is_empty(),
         "no scan while the refill is pending"
     );
+    // Re-adding the column also made the server spawn its own repair of the list; the two repairs
+    // share the list's lock and the structure lock, and whichever plans the rule after the refill
+    // may lose the structure lock to the other. So drive the same planning step the workers run
+    // until the rule row exists and is done, instead of trusting one pass to have caught it.
     server::lists::reconcile::repair_list(&state, w.list)
         .await
         .unwrap();
-    finish(&state).await;
-
-    assert_eq!(
-        rule_rows(&server, w.list).await,
-        vec![("required".to_owned(), "done".to_owned())]
-    );
+    let wanted = vec![("required".to_owned(), "done".to_owned())];
+    let mut rows = Vec::new();
+    for _ in 0..400 {
+        finish(&state).await;
+        rows = rule_rows(&server, w.list).await;
+        if rows == wanted {
+            break;
+        }
+        server::lists::tables::apply_structure(&state, w.list)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(rows, wanted, "the required scan never started and finished");
     let found = flags(&server, w.list).await;
     let mut expected: Vec<Uuid> = w.items[3..].to_vec();
     expected.sort();
