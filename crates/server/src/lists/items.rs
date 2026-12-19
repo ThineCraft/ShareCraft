@@ -254,6 +254,23 @@ async fn save_item_locked(
         before.values != checked.item.values || before.groups != checked.item.groups
     });
     if item.is_some() && !checked.changed {
+        // An item flagged `unique` that is saved as it is asks to be counted again: it goes back
+        // under the unique index, which refuses it while another item still has its value.
+        match state.db().unflag_unique(list, id).await {
+            Ok(()) => {}
+            Err(WriteRefused::Unique(constraint)) => {
+                let map = state.lists_cache().map(state.db(), list).await?;
+                return Err(ListError::InvalidValue {
+                    column: unique_column(&map, constraint.as_deref()),
+                    reason: "That value is already used.".into(),
+                });
+            }
+            Err(WriteRefused::Access(error)) => return Err(error.into()),
+            Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
+                return Err(error.into());
+            }
+            Err(_) => return Err(ListError::Unavailable),
+        }
         return Ok(SavedItem {
             item: previous.ok_or(AccessError::NotFound)?,
             version: current_version.ok_or(AccessError::NotFound)?,
@@ -2109,6 +2126,7 @@ mod tests {
                 (unbuilt, mapping(unbuilt, true, None)),
                 (single, mapping(single, false, None)),
             ]),
+            rules: Vec::new(),
         };
 
         assert!(group_has_table(&map, built));
@@ -2165,6 +2183,7 @@ mod tests {
                     parent_indexed: false,
                 },
             )]),
+            rules: Vec::new(),
         };
 
         assert_eq!(

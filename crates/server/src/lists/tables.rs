@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use collab_core::ids::NodeId;
 use records::{
-    ActiveMigration, Applied, ColumnMap, GroupMap, ListMap, Location, NewEvent, StructureStep,
-    needs_column_refill, pg_type,
+    ActiveMigration, Applied, ColumnMap, GroupMap, ListMap, Location, MigrationState, NewEvent,
+    RuleKind, StructureStep, needs_column_refill, pg_type,
 };
 use revisions::ColumnRecord;
 use serde_json::json;
@@ -292,6 +292,91 @@ fn index_steps(
     steps
 }
 
+/// The steps that bring the rules of an existing item-table column in line with its use, and
+/// whether a unique index has to wait for the flagging to finish.
+///
+/// A rule newly wanted starts a scan of the column (`FlagRule`) unless one is running or the rule
+/// was applied before; a rule no longer wanted is cleared (`ClearRule`) when it was applied or
+/// left anything behind (a scan running or stopped). A column that is itself being copied into a
+/// replacement waits.
+fn rule_steps(
+    map: &ListMap,
+    active: &[ActiveMigration],
+    field: &ResolvedField,
+    existing: &ColumnMap,
+) -> (Vec<StructureStep>, bool) {
+    let column = field.column.id;
+    if active
+        .iter()
+        .any(|migration| migration.kind == "column" && migration.old_id == column)
+    {
+        return (Vec::new(), field.uses.unique && !existing.unique);
+    }
+    let on = |migration: &ActiveMigration, rule| {
+        migration.old_id == column && migration.rule_kind() == Some(rule)
+    };
+    let running = |rule| {
+        active.iter().any(|migration| {
+            on(migration, rule)
+                && matches!(
+                    migration.state,
+                    MigrationState::Copying | MigrationState::Indexing
+                )
+        })
+    };
+    // A column has one unfinished rule migration at a time: the other rule waits its turn, and
+    // is planned again when the first finishes.
+    let other_running = |rule| {
+        active.iter().any(|migration| {
+            migration.old_id == column
+                && migration.rule_kind().is_some_and(|other| other != rule)
+                && matches!(
+                    migration.state,
+                    MigrationState::Copying | MigrationState::Indexing
+                )
+        })
+    };
+    let applied = |rule| map.rules.contains(&(column, rule));
+    let left_over = |rule| active.iter().any(|migration| on(migration, rule));
+    let flag = |rule| StructureStep::FlagRule {
+        table_no: map.table_no,
+        column,
+        physical: format!("c_{}", existing.column_no),
+        rule,
+    };
+    let clear = |rule| StructureStep::ClearRule {
+        table_no: map.table_no,
+        column,
+        rule,
+    };
+    let mut steps = Vec::new();
+    let mut starts = Vec::new();
+    if field.uses.required {
+        if !applied(RuleKind::Required)
+            && !running(RuleKind::Required)
+            && !other_running(RuleKind::Required)
+        {
+            starts.push(flag(RuleKind::Required));
+        }
+    } else if applied(RuleKind::Required) || left_over(RuleKind::Required) {
+        steps.push(clear(RuleKind::Required));
+    }
+    let mut unique_waits = false;
+    if field.uses.unique {
+        if !existing.unique {
+            unique_waits = true;
+            if !running(RuleKind::Unique) && !other_running(RuleKind::Unique) {
+                starts.push(flag(RuleKind::Unique));
+            }
+        }
+    } else if applied(RuleKind::Unique) || left_over(RuleKind::Unique) {
+        steps.push(clear(RuleKind::Unique));
+    }
+    // One start per column and plan; the other follows when this one is done.
+    steps.extend(starts.into_iter().take(1));
+    (steps, unique_waits)
+}
+
 /// What the plan does for a wanted column that has no mapping.
 enum Placement {
     /// Start copying `old` into it.
@@ -567,13 +652,26 @@ pub fn plan_structure(
         } else if let Some(existing) = existing {
             let group_no = group_number(wanted.group, &groups.maps);
             let concurrently = groups.concurrently(map, group_no);
+            // A rule on a column that already holds items is applied to them by a migration, in
+            // the item table only: it flags what breaks the rule. A unique index waits for that.
+            let (rules, unique_waits) = if wanted.group.is_none() && existing.group.is_none() {
+                rule_steps(map, active, wanted.field, existing)
+            } else {
+                (Vec::new(), false)
+            };
+            let mut field = wanted.field.clone();
+            if unique_waits {
+                field.uses.unique = false;
+                field.uses.indexed = wanted.field.uses.indexed || existing.indexed;
+            }
             indexes.extend(index_steps(
                 map.table_no,
                 group_no,
                 existing,
-                wanted.field,
+                &field,
                 concurrently,
             ));
+            indexes.extend(rules);
         }
     }
 
@@ -736,6 +834,11 @@ fn map_after_steps(mut map: ListMap, steps: &[StructureStep]) -> ListMap {
             } => {
                 // The new column is not mapped until the switch.
                 map.next_column = map.next_column.max(target_column_no.saturating_add(1));
+            }
+            // A started rule is applied when its scan finishes, not before.
+            StructureStep::FlagRule { .. } => {}
+            StructureStep::ClearRule { column, rule, .. } => {
+                map.rules.retain(|applied| *applied != (*column, *rule));
             }
         }
     }
@@ -1006,6 +1109,7 @@ mod tests {
             item_exists: false,
             columns: HashMap::new(),
             groups: HashMap::new(),
+            rules: Vec::new(),
         }
     }
 

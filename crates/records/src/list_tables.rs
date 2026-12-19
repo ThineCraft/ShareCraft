@@ -12,7 +12,10 @@ use uuid::Uuid;
 
 use crate::events::record;
 use crate::list_migrations::unfinished_classes_on;
-use crate::{AccessError, Db, DbError, Flag, NewEvent, NodeKind, Perms};
+use crate::{AccessError, Db, DbError, Flag, NewEvent, NodeKind, Perms, RuleKind};
+
+/// How many flags a switched-off rule takes off items in one transaction.
+const CLEAR_BATCH: i64 = 10_000;
 
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 const QUERY_CANCELED: &str = "57014";
@@ -262,6 +265,10 @@ pub struct ListMap {
     pub columns: HashMap<Uuid, ColumnMap>,
     /// Group mappings by group identifier.
     pub groups: HashMap<Uuid, GroupMap>,
+    /// The rules that were switched on for a column and finished flagging the items that broke
+    /// them. A plan that sees a rule wanted and not here starts it; one that sees a rule here
+    /// and not wanted clears it.
+    pub rules: Vec<(Uuid, RuleKind)>,
 }
 
 /// One value bound into a generated list column.
@@ -624,6 +631,31 @@ pub enum StructureStep {
         /// The containing repeating group of the new column, if any.
         group: Option<Uuid>,
     },
+    /// Start flagging the items that break a rule a column has newly been given.
+    ///
+    /// Records a `rule` migration in one transaction and does nothing else: the migration worker
+    /// scans the column in batches, flags the items, and for `unique` builds the index last. A
+    /// column that already has such a migration unfinished is left as it is.
+    FlagRule {
+        /// The list item-table number.
+        table_no: i32,
+        /// The column the rule is on, in the item table.
+        column: Uuid,
+        /// Its physical name, `c_<n>`.
+        physical: String,
+        /// The rule.
+        rule: RuleKind,
+    },
+    /// Switch a rule off for a column: stop its scan, take its flags off the items in batches and
+    /// forget that it was applied.
+    ClearRule {
+        /// The list item-table number.
+        table_no: i32,
+        /// The column the rule was on.
+        column: Uuid,
+        /// The rule.
+        rule: RuleKind,
+    },
 }
 
 impl StructureStep {
@@ -710,8 +742,10 @@ impl StructureStep {
                 );
                 let qualifier = if *unique { "unique " } else { "" };
                 let how = if *concurrently { "concurrently " } else { "" };
+                // The rows the unique index leaves out are the deleted ones and the flagged ones
+                // (a flagged duplicate waits for its owner to correct it).
                 let predicate = if *unique && group_no.is_none() {
-                    " where deleted_at is null"
+                    " where deleted_at is null and not unconverted"
                 } else {
                     ""
                 };
@@ -788,6 +822,7 @@ impl StructureStep {
                 }
                 Some(sql)
             }
+            Self::FlagRule { .. } | Self::ClearRule { .. } => None,
         }
     }
 
@@ -814,12 +849,17 @@ impl StructureStep {
         )
     }
 
-    /// Whether the step only adds an index, so the list can store items without it.
+    /// Whether the step only adds an index (or starts or clears a rule on the items already
+    /// stored), so the list can store items without it.
     #[must_use]
     pub fn index(&self) -> bool {
         matches!(
             self,
-            Self::CreateIndex { .. } | Self::DropIndex { .. } | Self::CreateGroupIndex { .. }
+            Self::CreateIndex { .. }
+                | Self::DropIndex { .. }
+                | Self::CreateGroupIndex { .. }
+                | Self::FlagRule { .. }
+                | Self::ClearRule { .. }
         )
     }
 
@@ -879,7 +919,9 @@ impl StructureStep {
             | Self::CreateIndex { .. }
             | Self::DropIndex { .. }
             | Self::CreateGroupIndex { .. }
-            | Self::DropGroup { .. } => (0, 0, 0, 0),
+            | Self::DropGroup { .. }
+            | Self::FlagRule { .. }
+            | Self::ClearRule { .. } => (0, 0, 0, 0),
         }
     }
 }
@@ -1769,9 +1811,11 @@ impl Db {
                 .copied()
                 .collect();
             if !cleared.is_empty() {
-                Db::clear_flags_on(&mut tx, list, rows.id, &cleared)
+                // Lowering the marker puts the row under a unique index: a value another item
+                // has is refused here, as it is when the row is written.
+                crate::list_migrations::clear_flags_raw(&mut tx, list, rows.id, &cleared)
                     .await
-                    .map_err(failed)?;
+                    .map_err(classify_error)?;
             }
             Db::flag_items_on(&mut tx, list, &rows.flags)
                 .await
@@ -1999,6 +2043,7 @@ impl Db {
             );
         }
 
+        let rules = self.applied_rules(list).await?;
         Ok(ListMap {
             list,
             table_no,
@@ -2008,6 +2053,7 @@ impl Db {
             item_exists,
             columns,
             groups,
+            rules,
         })
     }
 
@@ -2310,12 +2356,7 @@ impl Db {
                     if error.code().as_deref() == Some(UNIQUE_VIOLATION)
                         && step.duplicate_unique_column().is_some() =>
                 {
-                    if let Some(column) = step.duplicate_unique_column() {
-                        eprintln!(
-                            "sharecraft-records: warning: unique index for list {list} column \
-                             {column} was not created because existing values are duplicates"
-                        );
-                    }
+                    self.flag_duplicates(list, step).await?;
                 }
                 Err(error) => return Err(DbError::from(error)),
             }
@@ -2334,6 +2375,118 @@ impl Db {
         .fetch_optional(self.pool())
         .await?;
         Ok(next_generation.map_or(Applied::Done, |generation| Applied::Changed { generation }))
+    }
+
+    /// A unique index was refused because the column already has duplicates. In the item table
+    /// that starts the `unique` rule: the migration worker flags every duplicate but the earliest
+    /// created and then builds the index over the rest. In a repeating group's table nothing
+    /// flags an entry yet (part D); the index waits for the values to differ.
+    async fn flag_duplicates(&self, list: Uuid, step: &StructureStep) -> Result<(), DbError> {
+        match step {
+            StructureStep::CreateIndex {
+                table_no,
+                group_no: None,
+                column,
+                column_no,
+                ..
+            } => {
+                self.start_rule(
+                    list,
+                    *table_no,
+                    *column,
+                    &column_name(*column_no),
+                    RuleKind::Unique,
+                )
+                .await?;
+            }
+            StructureStep::CreateIndex {
+                column,
+                group_no: Some(_),
+                ..
+            } => {
+                eprintln!(
+                    "sharecraft-records: warning: unique index for list {list} column {column} \
+                     in a repeating group was not created because existing values are duplicates"
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Records a `rule` migration for an item-table column, counting its rows first (the count
+    /// is made before any lock is taken). One already running for the column is left as it is.
+    async fn start_rule(
+        &self,
+        list: Uuid,
+        table_no: i32,
+        column: Uuid,
+        physical: &str,
+        rule: RuleKind,
+    ) -> Result<(), sqlx::Error> {
+        let table = item_table(table_no);
+        if !safe_table(&table) || !safe_column(physical) {
+            return Err(sqlx::Error::Protocol(
+                "unsafe generated identifier in a list rule".into(),
+            ));
+        }
+        let total: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+                .fetch_one(self.pool())
+                .await?;
+        let place = json!({ "table": table, "physical": physical, "group_id": null });
+        let migration = crate::NewMigration {
+            id: Uuid::new_v4(),
+            list,
+            job: None,
+            kind: "rule".to_owned(),
+            old_id: column,
+            new_id: column,
+            rule: json!({ "rule_kind": rule.as_str() }),
+            source: place.clone(),
+            target: place,
+            total,
+        };
+        let mut transaction = self.pool().begin().await?;
+        Db::start_migration_on(&mut transaction, &migration)
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        transaction.commit().await
+    }
+
+    /// Switches a rule off: see [`Db::clear_rule`]. A unique rule's index is dropped too.
+    async fn stop_rule(
+        &self,
+        list: Uuid,
+        table_no: i32,
+        column: Uuid,
+        rule: RuleKind,
+    ) -> Result<(), sqlx::Error> {
+        self.clear_rule(list, table_no, column, rule, CLEAR_BATCH)
+            .await?;
+        if rule != RuleKind::Unique {
+            return Ok(());
+        }
+        let physical: Option<String> = sqlx::query_scalar(
+            "select physical from list_column_map where list_id = $1 and column_id = $2",
+        )
+        .bind(list)
+        .bind(column)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(number) = physical.and_then(|physical| number_after(&physical, "c_").ok()) else {
+            return Ok(());
+        };
+        let mut connection = self.pool().acquire().await?.detach();
+        sqlx::query("set lock_timeout = '2s'")
+            .execute(&mut connection)
+            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "drop index concurrently if exists lt_{table_no}_c_{number}_ux"
+        )))
+        .execute(&mut connection)
+        .await?;
+        Ok(())
     }
 
     async fn apply_concurrent_step(&self, step: &StructureStep) -> Result<(), sqlx::Error> {
@@ -2372,6 +2525,24 @@ impl Db {
         list: Uuid,
         step: &StructureStep,
     ) -> Result<(), sqlx::Error> {
+        match step {
+            StructureStep::FlagRule {
+                table_no,
+                column,
+                physical,
+                rule,
+            } => {
+                return self
+                    .start_rule(list, *table_no, *column, physical, *rule)
+                    .await;
+            }
+            StructureStep::ClearRule {
+                table_no,
+                column,
+                rule,
+            } => return self.stop_rule(list, *table_no, *column, *rule).await,
+            _ => {}
+        }
         // Counted before the column is added: the ALTER's exclusive lock would block every reader
         // for the length of a full count. Rows saved meanwhile make `copied` pass `total` a little.
         let total = match step {
@@ -2495,7 +2666,9 @@ async fn apply_map(
         StructureStep::CreateItemTable { .. }
         | StructureStep::CreateIndex { .. }
         | StructureStep::DropIndex { .. }
-        | StructureStep::CreateGroupIndex { .. } => {}
+        | StructureStep::CreateGroupIndex { .. }
+        | StructureStep::FlagRule { .. }
+        | StructureStep::ClearRule { .. } => {}
     }
     Ok(())
 }
@@ -2598,7 +2771,7 @@ fn classify(
     }
 }
 
-fn classify_error(error: sqlx::Error) -> WriteRefused {
+pub(crate) fn classify_error(error: sqlx::Error) -> WriteRefused {
     if let sqlx::Error::Database(database) = &error
         && let Some(refusal) = classified_refusal(
             database.code().as_deref(),
@@ -2916,7 +3089,7 @@ mod tests {
         assert_eq!(
             index_ddl,
             "create unique index concurrently lt_17_c_4_ux on lt_17 (c_4) \
-             where deleted_at is null"
+             where deleted_at is null and not unconverted"
         );
         assert_eq!(
             fresh_index_ddl,
@@ -3024,6 +3197,7 @@ mod tests {
             .into_iter()
             .collect(),
             groups: HashMap::new(),
+            rules: Vec::new(),
         };
         let item = page_item(
             map.list,
@@ -3482,7 +3656,21 @@ mod tests {
             unique: true,
             concurrently: true,
         };
+        let index_count = || async {
+            let count: i64 = sqlx::query_scalar(
+                "select count(*) from pg_class class \
+                 join pg_namespace namespace on namespace.oid = class.relnamespace \
+                 where namespace.nspname = current_schema() and class.relname = $1",
+            )
+            .bind(format!("lt_{table_no}_c_1_ux"))
+            .fetch_one(test.db.test_pool())
+            .await
+            .expect("count fixed-name indexes");
+            count
+        };
 
+        // The duplicates are not an error and leave no half-made index: the column gets a
+        // `unique` rule migration, once however often the step is applied.
         for attempt in 1..=2 {
             assert_eq!(
                 apply_until_not_pending(&test, list, std::slice::from_ref(&step)).await,
@@ -3497,17 +3685,60 @@ mod tests {
                     .expect("usable list map")
                     .structure_pending
             );
-            let count: i64 = sqlx::query_scalar(
-                "select count(*) from pg_class class \
-                 join pg_namespace namespace on namespace.oid = class.relnamespace \
-                 where namespace.nspname = current_schema() and class.relname = $1",
-            )
-            .bind(format!("lt_{table_no}_c_1_ux"))
-            .fetch_one(test.db.test_pool())
-            .await
-            .expect("count fixed-name indexes");
-            assert_eq!(count, 0, "attempt {attempt}");
+            assert_eq!(index_count().await, 0, "attempt {attempt}");
+            let rules = test.db.active_migrations(list).await.expect("migrations");
+            assert_eq!(rules.len(), 1, "attempt {attempt}");
+            assert_eq!(rules[0].kind, "rule");
+            assert_eq!(rules[0].rule_kind(), Some(crate::RuleKind::Unique));
+            assert_eq!(rules[0].old_id, column_id);
+            assert_eq!(rules[0].total, 2);
         }
+
+        // The worker's part: the scan flags the duplicate that is not the earliest, and the
+        // index is built over the rest.
+        let migration = test
+            .db
+            .active_migrations(list)
+            .await
+            .expect("migrations")
+            .remove(0);
+        let batch = test
+            .db
+            .flag_rule_batch(&migration, crate::RuleKind::Unique, 10)
+            .await
+            .expect("scan");
+        assert_eq!((batch.scanned, batch.flagged), (2, 1));
+        let (flagged, marked): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select (select count(*) from list_item_flags where list_id = $1 \
+                 and reason = 'unique'), \
+                    (select count(*) from {} where unconverted)",
+            item_table(table_no)
+        )))
+        .bind(list)
+        .fetch_one(test.db.test_pool())
+        .await
+        .expect("count flags");
+        assert_eq!((flagged, marked), (1, 1));
+        let migration = test
+            .db
+            .migration(migration.id)
+            .await
+            .expect("migration")
+            .expect("migration row");
+        assert_eq!((migration.copied, migration.unconverted), (2, 1));
+        let again = test
+            .db
+            .flag_rule_batch(&migration, crate::RuleKind::Unique, 10)
+            .await
+            .expect("empty scan");
+        assert_eq!(again.scanned, 0);
+        assert!(
+            test.db
+                .create_rule_index(&migration)
+                .await
+                .expect("index over the unflagged rows")
+        );
+        assert_eq!(index_count().await, 1);
     }
 
     #[tokio::test]

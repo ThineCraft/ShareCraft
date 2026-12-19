@@ -93,7 +93,7 @@ pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
 pub use list_migrations::{
     ActiveMigration, BatchOutcome, BatchRow, BatchValue, Flag, FlagReason, JobListProgress,
     JobListState, JobProgress, MigrationLock, MigrationState, NewMigration, NextJobList, RowScope,
-    SourceRow,
+    RuleBatch, RuleKind, SourceRow,
 };
 pub use list_query::{
     ItemQuery, QueryError, QueryResult, query_now, query_time_zone, relative_bounds,

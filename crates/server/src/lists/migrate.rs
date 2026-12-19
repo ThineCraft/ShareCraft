@@ -15,6 +15,12 @@
 //!    leaves the migration here until the next tick.
 //! 5. `done`, with the event `list.migration.finished`.
 //!
+//! A `rule` migration (required or unique turned on for a column that holds items) uses only
+//! `copying`, `indexing` and `done`: `copying` scans the column in id order, `COPY_BATCH` rows at
+//! a time, and flags the items that break the rule (see [`records::Db::flag_rule_batch`]);
+//! `indexing` builds a unique rule's index over the rows left unflagged. If two items came to
+//! share a value meanwhile, the index is refused and the scan starts again.
+//!
 //! Any other error stops the migration as `failed` (event `list.migration.failed`); saves stop
 //! writing the new column and the list keeps being served with the old one.
 
@@ -24,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use collab_core::ids::NodeId;
 use records::{
-    ActiveMigration, BatchRow, BatchValue, DbError, MigrationState, NewEvent, RowScope, SourceRow,
-    SqlValue, pg_type,
+    ActiveMigration, BatchRow, BatchValue, DbError, MigrationState, NewEvent, RowScope, RuleKind,
+    SourceRow, SqlValue, pg_type,
 };
 use revisions::ColumnKind;
 use serde_json::{Value, json};
@@ -239,11 +245,12 @@ async fn step_once(
         return Ok((listed.state, false));
     };
     let outcome = match migration.state {
+        MigrationState::Done | MigrationState::Failed => return Ok((migration.state, false)),
+        _ if migration.kind == "rule" => rule_step(state, &migration).await,
         MigrationState::Copying | MigrationState::Indexing | MigrationState::Switching => {
             before_switch(state, &migration).await
         }
         MigrationState::Dropping => drop_old(state, &migration).await,
-        MigrationState::Done | MigrationState::Failed => return Ok((migration.state, false)),
     };
     match outcome {
         Ok(worked) => {
@@ -262,25 +269,103 @@ async fn step_once(
     }
 }
 
-/// The steps before the switch. They need the type, to know what the new column's use asks for.
-async fn before_switch(state: &AppState, migration: &ActiveMigration) -> Result<bool, Trouble> {
+/// The type of the migration's list.
+async fn list_type(
+    state: &AppState,
+    migration: &ActiveMigration,
+) -> Result<Arc<ResolvedType>, Trouble> {
     let db = state.db();
     let row = db
         .list(migration.list_id)
         .await?
         .ok_or_else(|| Trouble::Failed("the list is gone".into()))?;
-    let resolved = match state
+    match state
         .lists_cache()
         .resolved(db, Arc::clone(state.checkpointer()), row.content_type)
         .await
     {
-        Ok(resolved) => resolved,
+        Ok(resolved) => Ok(resolved),
         // A broken or unreadable type is not this migration's fault: wait for it to be mended.
         Err(ListError::Structure(_) | ListError::TypeBroken | ListError::Git(_)) => {
-            return Err(Trouble::Retry);
+            Err(Trouble::Retry)
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// One step of a rule migration: a batch of the scan that flags the items breaking the rule, or
+/// (for a unique rule, once every item is looked at) the unique index.
+///
+/// A rule the type no longer asks of the column stops the migration, as `abandoned`.
+async fn rule_step(state: &AppState, migration: &ActiveMigration) -> Result<bool, Trouble> {
+    let db = state.db();
+    let Some(rule) = migration.rule_kind() else {
+        return Err(Trouble::Failed(
+            "the migration's rule cannot be read".into(),
+        ));
     };
+    let resolved = list_type(state, migration).await?;
+    let wanted = resolved
+        .field(migration.new_id)
+        .is_some_and(|(field, _)| match rule {
+            RuleKind::Required => field.uses.required,
+            RuleKind::Unique => field.uses.unique,
+        });
+    if !wanted {
+        db.set_migration_state(migration.id, MigrationState::Failed, Some(ABANDONED))
+            .await?;
+        announce(state, migration, MigrationState::Failed).await?;
+        return Ok(true);
+    }
+    match migration.state {
+        MigrationState::Copying => {
+            let limit =
+                i64::try_from(state.config().list_migration.copy_batch.max(1)).unwrap_or(i64::MAX);
+            if db.flag_rule_batch(migration, rule, limit).await?.scanned > 0 {
+                return Ok(true);
+            }
+            if rule == RuleKind::Unique {
+                db.set_migration_state(migration.id, MigrationState::Indexing, None)
+                    .await?;
+            } else {
+                finish_rule(state, migration).await?;
+            }
+            Ok(true)
+        }
+        MigrationState::Indexing => {
+            if db.create_rule_index(migration).await? {
+                finish_rule(state, migration).await?;
+            } else {
+                // Two items came to have the same value after the scan passed them: look again.
+                db.restart_rule_scan(migration.id).await?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Ends a rule migration: the rule is applied. The list's structure is planned again, because
+/// the column's other rule may have been waiting for this one.
+async fn finish_rule(state: &AppState, migration: &ActiveMigration) -> Result<(), Trouble> {
+    state
+        .db()
+        .set_migration_state(migration.id, MigrationState::Done, None)
+        .await?;
+    announce(state, migration, MigrationState::Done).await?;
+    if let Err(error) = super::tables::apply_structure(state, migration.list_id).await {
+        eprintln!(
+            "sharecraft-server: the structure of list {} was not planned after its rule: {error}",
+            migration.list_id
+        );
+    }
+    Ok(())
+}
+
+/// The steps before the switch. They need the type, to know what the new column's use asks for.
+async fn before_switch(state: &AppState, migration: &ActiveMigration) -> Result<bool, Trouble> {
+    let db = state.db();
+    let resolved = list_type(state, migration).await?;
     if abandoned(&resolved, migration) {
         if db.abandon_migration(migration).await? {
             announce(state, migration, MigrationState::Failed).await?;
@@ -459,8 +544,10 @@ async fn fail(state: &AppState, migration: &ActiveMigration, error: &str) -> Res
     announce(state, migration, MigrationState::Failed).await?;
     // No index of the new column stays behind a migration that will never switch it in. This is
     // best effort and comes after the announcement: one that cannot be dropped now (a lock held
-    // on the table) is left for `sweep_failed_indexes` on a later tick.
+    // on the table) is left for `sweep_failed_indexes` on a later tick. A rule migration has no
+    // new column: the indexes on its column are the column's own and stay.
     if current.state != MigrationState::Dropping
+        && migration.kind != "rule"
         && let Err(error) = db.drop_migration_index(migration).await
     {
         eprintln!(

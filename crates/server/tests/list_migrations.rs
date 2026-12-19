@@ -1444,3 +1444,313 @@ async fn failure_is_announced_even_when_the_index_cannot_be_dropped() {
     assert_eq!(index_count().await, 0);
     assert_eq!(events(&server, "list.migration.failed").await.len(), 1);
 }
+
+// ---- Required and unique on the items a column already holds ----
+
+fn ruled_field(column: Uuid, required: bool, unique: bool) -> Value {
+    json!({
+        "column": column,
+        "required": required,
+        "hidden": false,
+        "default": null,
+        "read_only": false,
+        "indexed": false,
+        "unique": unique,
+    })
+}
+
+/// Puts the type (at `version`) with the world's column required and/or unique.
+async fn set_rules(server: &Site, w: &World, version: u32, required: bool, unique: bool) {
+    let (status, body) = call(
+        server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": version,
+            "fields": [ruled_field(w.old, required, unique)],
+            "replaced": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Saves a value of the world's column: a new item, or an existing one.
+async fn save_value(
+    server: &Site,
+    w: &World,
+    item: Option<Uuid>,
+    value: Value,
+) -> (StatusCode, Value) {
+    let values = json!({ (w.old.to_string()): value });
+    match item {
+        None => {
+            call(
+                server,
+                &w.root,
+                Method::POST,
+                &format!("/api/lists/{}/items", w.list),
+                Some(json!({ "values": values, "groups": {} })),
+            )
+            .await
+        }
+        Some(item) => {
+            let path = format!("/api/lists/{}/items/{item}", w.list);
+            let (status, current) = call(server, &w.root, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{current}");
+            call(
+                server,
+                &w.root,
+                Method::PUT,
+                &path,
+                Some(json!({
+                    "version": current["version"],
+                    "values": values,
+                    "groups": {},
+                })),
+            )
+            .await
+        }
+    }
+}
+
+/// `(rule, state)` of the list's rule migrations, oldest first.
+async fn rule_rows(server: &Site, list: Uuid) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "select rule ->> 'rule_kind', state from list_migrations \
+         where list_id = $1 and kind = 'rule' order by created_at, id",
+    )
+    .bind(list)
+    .fetch_all(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+async fn index_exists(server: &Site, name: &str) -> bool {
+    sqlx::query_scalar(
+        "select count(*) > 0 from pg_indexes \
+         where schemaname = current_schema() and indexname = $1",
+    )
+    .bind(name)
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+/// A list of text amounts, `None` for the ones left empty.
+async fn amounts_world(server: &Site, amounts: &[Option<&str>]) -> World {
+    let root = server.admin("Root").await;
+    let site = make_site(server, &root).await;
+    let values = amounts.iter().map(|amount| json!(amount)).collect();
+    kind_world(server, root, &site, text_kind(), currency_kind(), values).await
+}
+
+fn assert_refused(refused: &(StatusCode, Value), column: Uuid, reason: &str) {
+    let (status, body) = refused;
+    assert_eq!(*status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "invalid_value", "{body}");
+    assert_eq!(body["column"], column.to_string(), "{body}");
+    assert_eq!(body["reason"], reason, "{body}");
+}
+
+#[tokio::test]
+async fn required_on_existing_empties_flags_them() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 8).await;
+    let empty = [2, 5, 9, 13, 17];
+    let amounts: Vec<String> = (0..20).map(|i| format!("v{i}")).collect();
+    let given: Vec<Option<&str>> = (0..20)
+        .map(|i| (!empty.contains(&i)).then(|| amounts[i].as_str()))
+        .collect();
+    let w = amounts_world(&server, &given).await;
+    let state = server.app_state().await;
+    let table = item_table(&server, w.list).await;
+
+    set_rules(&server, &w, 1, true, false).await;
+    assert_eq!(
+        rule_rows(&server, w.list).await,
+        vec![("required".to_owned(), "copying".to_owned())]
+    );
+    finish(&state).await;
+
+    assert_eq!(
+        rule_rows(&server, w.list).await,
+        vec![("required".to_owned(), "done".to_owned())]
+    );
+    assert_eq!(
+        migration(&server, w.list).await,
+        ("done".to_owned(), 20, 5, 20, None)
+    );
+    let found = flags(&server, w.list).await;
+    let mut expected: Vec<Uuid> = empty.iter().map(|index| w.items[*index]).collect();
+    expected.sort();
+    assert_eq!(
+        found.iter().map(|flag| flag.0).collect::<Vec<_>>(),
+        expected
+    );
+    for (_, column, reason, old) in &found {
+        assert_eq!((*column, reason.as_str(), old), (w.old, "required", &None));
+    }
+    assert_eq!(marked(&server, &table).await, 5);
+    assert_eq!(
+        events(&server, "list.migration.finished").await,
+        vec![json!({ "list": w.list, "column": w.old, "copied": 20, "unconverted": 5 })]
+    );
+
+    // A new item without a value is refused; one of the flagged items given a value is saved
+    // and loses its flag.
+    let refused = save_value(&server, &w, None, Value::Null).await;
+    assert_refused(&refused, w.old, "A value is required.");
+    let refused = save_value(&server, &w, Some(w.items[2]), Value::Null).await;
+    assert_refused(&refused, w.old, "A value is required.");
+    let (status, body) = save_value(&server, &w, Some(w.items[2]), json!("filled")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(flags(&server, w.list).await.len(), 4);
+    assert_eq!(marked(&server, &table).await, 4);
+    assert!(
+        flags(&server, w.list)
+            .await
+            .iter()
+            .all(|flag| flag.0 != w.items[2])
+    );
+}
+
+#[tokio::test]
+async fn unique_on_duplicates_flags_all_but_the_earliest() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let w = amounts_world(&server, &[Some("a"), Some("a"), Some("a"), Some("b")]).await;
+    let state = server.app_state().await;
+    let table = item_table(&server, w.list).await;
+    let physical = physical(&server, w.list, w.old).await.unwrap();
+    let index = format!("{table}_{physical}_ux");
+
+    set_rules(&server, &w, 1, false, true).await;
+    assert_eq!(
+        rule_rows(&server, w.list).await,
+        vec![("unique".to_owned(), "copying".to_owned())]
+    );
+    assert!(!index_exists(&server, &index).await, "not before the scan");
+    finish(&state).await;
+
+    assert_eq!(
+        rule_rows(&server, w.list).await,
+        vec![("unique".to_owned(), "done".to_owned())]
+    );
+    assert!(index_exists(&server, &index).await);
+    // Two of the three "a" items are flagged: all but the earliest created.
+    let earliest: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select id from {table} where {physical} = 'a' order by created_at, id limit 1"
+    )))
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap();
+    let mut expected: Vec<Uuid> = w.items[..3]
+        .iter()
+        .copied()
+        .filter(|item| *item != earliest)
+        .collect();
+    expected.sort();
+    assert_eq!(expected.len(), 2);
+    let found = flags(&server, w.list).await;
+    assert_eq!(
+        found.iter().map(|flag| flag.0).collect::<Vec<_>>(),
+        expected
+    );
+    for (_, column, reason, _) in &found {
+        assert_eq!((*column, reason.as_str()), (w.old, "unique"));
+    }
+    assert_eq!(marked(&server, &table).await, 2);
+
+    // An unflagged new save of "a" is refused; so is a flagged item saved as it is.
+    let refused = save_value(&server, &w, None, json!("a")).await;
+    assert_refused(&refused, w.old, "That value is already used.");
+    let refused = save_value(&server, &w, Some(expected[0]), json!("a")).await;
+    assert_refused(&refused, w.old, "That value is already used.");
+    assert_eq!(flags(&server, w.list).await.len(), 2, "still flagged");
+    // Changed to a free value it saves, and loses its flag.
+    let (status, body) = save_value(&server, &w, Some(expected[0]), json!("c")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = flags(&server, w.list).await;
+    assert_eq!(
+        found.iter().map(|flag| flag.0).collect::<Vec<_>>(),
+        vec![expected[1]]
+    );
+    assert_eq!(marked(&server, &table).await, 1);
+    // A free value for a new item is fine.
+    let (status, body) = save_value(&server, &w, None, json!("d")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn switching_a_rule_off_clears_its_flags() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let w = amounts_world(&server, &[Some("a"), Some("a"), None, None, Some("b")]).await;
+    let state = server.app_state().await;
+    let table = item_table(&server, w.list).await;
+    let physical = physical(&server, w.list, w.old).await.unwrap();
+    let index = format!("{table}_{physical}_ux");
+
+    // Required: the two empty items are flagged, and unflagged again when it goes off.
+    set_rules(&server, &w, 1, true, false).await;
+    finish(&state).await;
+    assert_eq!(flags(&server, w.list).await.len(), 2);
+    assert_eq!(marked(&server, &table).await, 2);
+    set_rules(&server, &w, 2, false, false).await;
+    assert!(flags(&server, w.list).await.is_empty());
+    assert_eq!(marked(&server, &table).await, 0);
+    assert!(rule_rows(&server, w.list).await.is_empty());
+
+    // Unique: the second "a" is flagged and the index is made; both go when it is off.
+    set_rules(&server, &w, 3, false, true).await;
+    finish(&state).await;
+    assert_eq!(flags(&server, w.list).await.len(), 1);
+    assert!(index_exists(&server, &index).await);
+    set_rules(&server, &w, 4, false, false).await;
+    assert!(flags(&server, w.list).await.is_empty());
+    assert_eq!(marked(&server, &table).await, 0);
+    assert!(!index_exists(&server, &index).await);
+    assert!(rule_rows(&server, w.list).await.is_empty());
+
+    // Both rules can be switched on together: they take turns on the column.
+    set_rules(&server, &w, 5, true, true).await;
+    finish(&state).await;
+    assert_eq!(
+        rule_rows(&server, w.list).await,
+        vec![
+            ("required".to_owned(), "done".to_owned()),
+            ("unique".to_owned(), "done".to_owned())
+        ]
+    );
+    assert_eq!(flags(&server, w.list).await.len(), 3);
+    assert!(index_exists(&server, &index).await);
+}
+
+#[tokio::test]
+async fn flags_run_in_batches() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 7).await;
+    let given: Vec<Option<&str>> = (0..20)
+        .map(|i| if i % 5 < 3 { None } else { Some("x") })
+        .collect();
+    let w = amounts_world(&server, &given).await;
+    let state = server.app_state().await;
+    set_rules(&server, &w, 1, true, false).await;
+
+    let running = state
+        .db()
+        .active_migrations(w.list)
+        .await
+        .unwrap()
+        .remove(0);
+    step(&state, &running).await.unwrap();
+    let (name, copied, flagged, total, _) = migration(&server, w.list).await;
+    assert_eq!((name.as_str(), copied, total), ("copying", 7, 20));
+    assert!(flagged > 0 && flagged < 12, "{flagged}");
+    assert_eq!(flags(&server, w.list).await.len() as i64, flagged);
+
+    finish(&state).await;
+    assert_eq!(
+        migration(&server, w.list).await,
+        ("done".to_owned(), 20, 12, 20, None)
+    );
+    assert_eq!(flags(&server, w.list).await.len(), 12);
+}

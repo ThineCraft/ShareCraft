@@ -29,6 +29,12 @@ impl DbError {
     pub fn is_transient(&self) -> bool {
         self.2 || matches!(self.1.as_deref(), Some("55P03" | "40P01" | "40001"))
     }
+
+    /// Whether a unique index or constraint refused a value (23505).
+    #[must_use]
+    pub fn is_unique_violation(&self) -> bool {
+        self.1.as_deref() == Some("23505")
+    }
 }
 
 impl From<sqlx::Error> for DbError {

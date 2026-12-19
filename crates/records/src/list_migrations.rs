@@ -12,7 +12,7 @@ use sqlx::{PgConnection, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 use crate::list_tables::{safe_column, safe_table};
-use crate::{Db, DbError, SqlValue, item_table};
+use crate::{Db, DbError, SqlValue, WriteRefused, item_table};
 
 /// Where a migration is in its life. The strings are the `state` column's check values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +93,58 @@ pub struct ActiveMigration {
     pub error: Option<String>,
 }
 
+/// A rule a column can be made to keep on the items it already has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RuleKind {
+    /// Every item has a value.
+    Required,
+    /// No two items have the same value.
+    Unique,
+}
+
+impl RuleKind {
+    /// The text stored in a `rule` migration's `rule_kind`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Unique => "unique",
+        }
+    }
+
+    /// The kind stored as `text`, if it is one.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "required" => Some(Self::Required),
+            "unique" => Some(Self::Unique),
+            _ => None,
+        }
+    }
+
+    /// The reason an item that breaks the rule is flagged with.
+    #[must_use]
+    pub fn reason(self) -> FlagReason {
+        match self {
+            Self::Required => FlagReason::Required,
+            Self::Unique => FlagReason::Unique,
+        }
+    }
+}
+
 impl ActiveMigration {
+    /// The rule a `rule` migration checks, `None` for any other kind of migration.
+    #[must_use]
+    pub fn rule_kind(&self) -> Option<RuleKind> {
+        if self.kind != "rule" {
+            return None;
+        }
+        self.rule
+            .get("rule_kind")
+            .and_then(Value::as_str)
+            .and_then(RuleKind::parse)
+    }
+
     /// Whether a save still writes both the old and the new column: the migration has not
     /// switched, and has not stopped.
     #[must_use]
@@ -182,6 +233,15 @@ pub enum RowScope<'a> {
     After(Option<Uuid>),
     /// These rows.
     Ids(&'a [Uuid]),
+}
+
+/// What one batch of a rule scan did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleBatch {
+    /// Rows looked at; none means the column is done.
+    pub scanned: u64,
+    /// Rows flagged.
+    pub flagged: u64,
 }
 
 /// What one batch did.
@@ -391,14 +451,15 @@ async fn list_table(conn: &mut PgConnection, list: Uuid) -> Result<String, DbErr
 }
 
 /// The list's unfinished migrations (anything but `done`, a failed one included) as a save sees
-/// them: each id with whether saves still write both columns, ordered by id.
+/// them: each id with whether saves still write both columns, ordered by id. A `rule` migration
+/// changes what a save writes in no way, so it is not one of them.
 pub(crate) async fn unfinished_classes_on(
     conn: &mut PgConnection,
     list: Uuid,
 ) -> Result<Vec<(Uuid, bool)>, sqlx::Error> {
     sqlx::query_as(
         "select id, state in ('copying', 'indexing', 'switching') from list_migrations \
-         where list_id = $1 and state <> 'done' order by id",
+         where list_id = $1 and state <> 'done' and kind <> 'rule' order by id",
     )
     .bind(list)
     .fetch_all(conn)
@@ -476,6 +537,50 @@ async fn flag_on(
     Ok(())
 }
 
+/// [`Db::clear_flags_on`] with the database's own error, so a caller can tell a unique
+/// violation: lowering an item's `unconverted` marker puts the row back under a unique index.
+pub(crate) async fn clear_flags_raw(
+    tx: &mut Transaction<'_, Postgres>,
+    list: Uuid,
+    item: Uuid,
+    columns: &[Uuid],
+) -> Result<u64, sqlx::Error> {
+    let table = sqlx::query_scalar::<_, i32>("select table_no from lists where id = $1")
+        .bind(list)
+        .fetch_optional(&mut **tx)
+        .await?
+        .map(item_table)
+        .ok_or(sqlx::Error::RowNotFound)?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "select 1 from {table} where id = $1 for update"
+    )))
+    .bind(item)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let cleared = sqlx::query(
+        "delete from list_item_flags \
+         where list_id = $1 and item_id = $2 and column_id = any($3)",
+    )
+    .bind(list)
+    .bind(item)
+    .bind(columns)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if cleared > 0 {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update {table} set unconverted = exists \
+                 (select 1 from list_item_flags where list_id = $1 and item_id = $2) \
+             where id = $2"
+        )))
+        .bind(list)
+        .bind(item)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(cleared)
+}
+
 impl Db {
     /// The list's migrations that are not done, oldest first. A failed one is included: its list
     /// keeps being served with the old column, and a save no longer writes the new one (see
@@ -492,12 +597,12 @@ impl Db {
         rows.iter().map(migration_from_row).collect()
     }
 
-    /// Column migrations that have work to do (copying, indexing, switching or dropping), the one
-    /// touched longest ago first, up to `limit`.
+    /// Column and rule migrations that have work to do (copying, indexing, switching or
+    /// dropping), the one touched longest ago first, up to `limit`.
     pub async fn runnable_migrations(&self, limit: i64) -> Result<Vec<ActiveMigration>, DbError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {MIGRATION_COLUMNS} from list_migrations \
-             where kind = 'column' and state in ('copying', 'indexing', 'switching', 'dropping') \
+             where kind in ('column', 'rule') and state in ('copying', 'indexing', 'switching', 'dropping') \
              order by updated_at, id limit $1"
         )))
         .bind(limit)
@@ -989,6 +1094,256 @@ impl Db {
         Ok(())
     }
 
+    /// Scans the next rows of a `rule` migration's column, in id order after its `last_id`, and
+    /// flags the live ones that break the rule, in one transaction.
+    ///
+    /// `required` flags a row whose value is empty. `unique` flags a row whose value another live
+    /// row has, unless it is the earliest created (by `created_at`, then id) of the rows that
+    /// have it; the earliest is worked out over the whole column, not over the batch. A row that
+    /// already has a flag on the column, or (for `unique`) is flagged on another column, is left
+    /// as it is: the unique index leaves flagged rows out. Every flagged row's `unconverted`
+    /// marker is raised.
+    ///
+    /// The migration's `last_id` moves to the greatest id scanned, `copied` grows by the rows
+    /// scanned and `unconverted` by the rows flagged. `scanned == 0` means the column is done.
+    ///
+    /// Fails if the migration is no longer `copying`.
+    pub async fn flag_rule_batch(
+        &self,
+        migration: &ActiveMigration,
+        rule: RuleKind,
+        limit: i64,
+    ) -> Result<RuleBatch, DbError> {
+        let target = location(&migration.target)?;
+        let column = &target.physical;
+        let table = &target.table;
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+        if list_table(&mut tx, migration.list_id).await? != *table {
+            return Err(DbError::new(
+                "migration target is not the list's item table",
+            ));
+        }
+        let state: Option<String> =
+            sqlx::query_scalar("select state from list_migrations where id = $1 for update")
+                .bind(migration.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if state.as_deref() != Some(MigrationState::Copying.as_str()) {
+            return Err(DbError::new("migration is not copying"));
+        }
+        // The rows of the batch are locked first, so none changes while it is judged.
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select id from {table} where ($1::uuid is null or id > $1) \
+             order by id limit $2 for update"
+        )))
+        .bind(migration.last_id)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = ids.last().copied() else {
+            return Ok(RuleBatch::default());
+        };
+        let breaking = match rule {
+            RuleKind::Required => format!(
+                "t.deleted_at is null and (t.{column} is null \
+                 or to_jsonb(t.{column}) in ('\"\"'::jsonb, '[]'::jsonb))"
+            ),
+            RuleKind::Unique => format!(
+                "t.deleted_at is null and not t.unconverted and t.{column} is not null \
+                 and exists (select 1 from {table} o where o.{column} = t.{column} \
+                     and o.deleted_at is null and not o.unconverted and o.id <> t.id \
+                     and (o.created_at, o.id) < (t.created_at, t.id))"
+            ),
+        };
+        let flagged: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "with picked as ( \
+                 select t.id from {table} t where t.id = any($1) and {breaking} \
+                 and not exists (select 1 from list_item_flags f \
+                     where f.list_id = $2 and f.item_id = t.id and f.column_id = $3) \
+             ), added as ( \
+                 insert into list_item_flags (list_id, item_id, column_id, reason) \
+                 select $2, id, $3, $4 from picked \
+                 on conflict (list_id, item_id, column_id) do nothing \
+                 returning item_id \
+             ), marked as ( \
+                 update {table} set unconverted = true \
+                 where id in (select item_id from added) returning id \
+             ) \
+             select count(*) from added"
+        )))
+        .bind(&ids)
+        .bind(migration.list_id)
+        .bind(migration.old_id)
+        .bind(rule.reason().as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        let scanned = i64::try_from(ids.len()).map_err(DbError::new)?;
+        sqlx::query(
+            "update list_migrations set last_id = $2, copied = copied + $3, \
+                 unconverted = unconverted + $4, updated_at = now() where id = $1",
+        )
+        .bind(migration.id)
+        .bind(last)
+        .bind(scanned)
+        .bind(flagged)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(RuleBatch {
+            scanned: u64::try_from(scanned).map_err(DbError::new)?,
+            flagged: u64::try_from(flagged).map_err(DbError::new)?,
+        })
+    }
+
+    /// Builds the unique index of a `unique` rule: `CREATE UNIQUE INDEX CONCURRENTLY` over the
+    /// live rows that are not flagged. Returns false, with the half-built index dropped, when two
+    /// rows still have the same value (one saved since the scan passed it), so the caller scans
+    /// again.
+    pub async fn create_rule_index(&self, migration: &ActiveMigration) -> Result<bool, DbError> {
+        match self.create_migration_index(migration, true).await {
+            Ok(()) => Ok(true),
+            Err(error) if error.is_unique_violation() => {
+                let target = location(&migration.target)?;
+                let (table_no, column_no) = numbers(&target.table, &target.physical)?;
+                let mut connection = self.pool().acquire().await?.detach();
+                sqlx::query("set lock_timeout = '2s'")
+                    .execute(&mut connection)
+                    .await?;
+                crate::list_tables::drop_invalid_index(
+                    &mut connection,
+                    &format!("lt_{table_no}_c_{column_no}_ux"),
+                )
+                .await?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Sends a rule migration back to the start of its scan: `copying` from the first row.
+    pub async fn restart_rule_scan(&self, id: Uuid) -> Result<(), DbError> {
+        sqlx::query(
+            "update list_migrations set state = 'copying', last_id = null, copied = 0, \
+                 updated_at = now() where id = $1 and kind = 'rule' and state = 'indexing'",
+        )
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// The rules switched on and finished for a list's columns.
+    pub async fn applied_rules(&self, list: Uuid) -> Result<Vec<(Uuid, RuleKind)>, DbError> {
+        let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+            "select old_id, rule from list_migrations \
+             where list_id = $1 and kind = 'rule' and state = 'done'",
+        )
+        .bind(list)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(column, rule)| {
+                rule.get("rule_kind")
+                    .and_then(Value::as_str)
+                    .and_then(RuleKind::parse)
+                    .map(|kind| (column, kind))
+            })
+            .collect())
+    }
+
+    /// Switches a rule off for a column: stops its migration, takes the flags it made off the
+    /// items in batches of `batch` (each its own transaction, items lowering their `unconverted`
+    /// marker when no flag is left) and forgets that the rule was applied. A unique rule's index
+    /// is dropped too.
+    ///
+    /// Safe to run again after a stop; nothing left to do is not an error.
+    pub async fn clear_rule(
+        &self,
+        list: Uuid,
+        table_no: i32,
+        column: Uuid,
+        rule: RuleKind,
+        batch: i64,
+    ) -> Result<(), sqlx::Error> {
+        let table = item_table(table_no);
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+        // A scan still running is stopped first: its next batch finds it failed.
+        sqlx::query(
+            "update list_migrations set state = 'failed', error = 'abandoned', \
+                 updated_at = now() \
+             where list_id = $1 and kind = 'rule' and old_id = $2 and rule ->> 'rule_kind' = $3 \
+                 and state in ('copying', 'indexing')",
+        )
+        .bind(list)
+        .bind(column)
+        .bind(rule.as_str())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        loop {
+            let mut tx = self.pool().begin().await?;
+            sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+            let items: Vec<Uuid> = sqlx::query_scalar(
+                "select item_id from list_item_flags \
+                 where list_id = $1 and column_id = $2 and reason = $3 \
+                 order by item_id limit $4",
+            )
+            .bind(list)
+            .bind(column)
+            .bind(rule.reason().as_str())
+            .bind(batch)
+            .fetch_all(&mut *tx)
+            .await?;
+            if items.is_empty() {
+                break;
+            }
+            // The item rows first, then their flags.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "select 1 from {table} where id = any($1) order by id for update"
+            )))
+            .bind(&items)
+            .fetch_all(&mut *tx)
+            .await?;
+            sqlx::query(
+                "delete from list_item_flags \
+                 where list_id = $1 and column_id = $2 and reason = $3 and item_id = any($4)",
+            )
+            .bind(list)
+            .bind(column)
+            .bind(rule.reason().as_str())
+            .bind(&items)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "update {table} set unconverted = exists \
+                     (select 1 from list_item_flags where list_id = $1 and item_id = {table}.id) \
+                 where id = any($2)"
+            )))
+            .bind(list)
+            .bind(&items)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query(
+            "delete from list_migrations \
+             where list_id = $1 and kind = 'rule' and old_id = $2 and rule ->> 'rule_kind' = $3 \
+                 and state in ('done', 'failed')",
+        )
+        .bind(list)
+        .bind(column)
+        .bind(rule.as_str())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Flags items in the caller's transaction and raises their rows' `unconverted` marker.
     /// A flag already there for the same item and column is replaced.
     ///
@@ -1019,35 +1374,42 @@ impl Db {
         item: Uuid,
         columns: &[Uuid],
     ) -> Result<u64, DbError> {
-        let table = list_table(tx, list).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select 1 from {table} where id = $1 for update"
-        )))
-        .bind(item)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let cleared = sqlx::query(
-            "delete from list_item_flags \
-             where list_id = $1 and item_id = $2 and column_id = any($3)",
+        Ok(clear_flags_raw(tx, list, item, columns).await?)
+    }
+
+    /// Takes the `unique` flags off an item that is saved without changing, and so puts its row
+    /// back under the unique index: a value another live item still has is refused.
+    ///
+    /// # Errors
+    /// `Unique` with the index's name when the item's value is still used by another item.
+    pub async fn unflag_unique(&self, list: Uuid, item: Uuid) -> Result<(), WriteRefused> {
+        let columns: Vec<Uuid> = sqlx::query_scalar(
+            "select column_id from list_item_flags \
+             where list_id = $1 and item_id = $2 and reason = 'unique'",
         )
         .bind(list)
         .bind(item)
-        .bind(columns)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
-        if cleared > 0 {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "update {table} set unconverted = exists \
-                     (select 1 from list_item_flags where list_id = $1 and item_id = $2) \
-                 where id = $2"
-            )))
-            .bind(list)
-            .bind(item)
-            .execute(&mut **tx)
-            .await?;
+        .fetch_all(self.pool())
+        .await
+        .map_err(|error| WriteRefused::Failed(error.into()))?;
+        if columns.is_empty() {
+            return Ok(());
         }
-        Ok(cleared)
+        let mut tx = self
+            .pool()
+            .begin()
+            .await
+            .map_err(|error| WriteRefused::Failed(error.into()))?;
+        sqlx::query(LOCK_TIMEOUT)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| WriteRefused::Failed(error.into()))?;
+        clear_flags_raw(&mut tx, list, item, &columns)
+            .await
+            .map_err(crate::list_tables::classify_error)?;
+        tx.commit()
+            .await
+            .map_err(|error| WriteRefused::Failed(error.into()))
     }
 
     /// An item's flags.

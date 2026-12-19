@@ -108,6 +108,21 @@ pub(crate) fn rows_for_record(
             flag_scope.push(replacement.new);
         }
     }
+    // A save decides the flags of the columns that must have a value or a value of their own: it
+    // is refused if it gives no value for a required column, and a unique index refuses a value
+    // another item has, so what is saved no longer breaks the rule.
+    let mut ruled = Vec::new();
+    ruled_columns(&resolved.root, &mut ruled);
+    for column in ruled {
+        if map
+            .columns
+            .get(&column)
+            .is_some_and(|mapped| mapped.group.is_none())
+            && !flag_scope.contains(&column)
+        {
+            flag_scope.push(column);
+        }
+    }
     for unconverted in failed {
         if !flags.iter().any(|flag| flag.column == unconverted.column) {
             flags.push(Flag {
@@ -141,8 +156,11 @@ pub(crate) fn rows_for_record(
             });
         }
     }
+    // A rule migration changes nothing a save writes, so it is not one of the migrations the
+    // rows were made with.
     let mut planned: Vec<(Uuid, bool)> = active
         .iter()
+        .filter(|migration| migration.kind != "rule")
         .map(|migration| (migration.id, migration.writes_both()))
         .collect();
     planned.sort_unstable();
@@ -171,6 +189,21 @@ pub(crate) fn rows_for_record(
         flag_scope,
         planned: Some(planned),
     })
+}
+
+/// The columns of the item level (and of single groups, which live in the item table) that are
+/// required or unique.
+fn ruled_columns(group: &ResolvedGroup, out: &mut Vec<Uuid>) {
+    out.extend(
+        group
+            .fields
+            .iter()
+            .filter(|field| field.uses.required || field.uses.unique)
+            .map(|field| field.column.id),
+    );
+    for child in group.groups.iter().filter(|child| !child.repeating) {
+        ruled_columns(child, out);
+    }
 }
 
 /// The columns a save writes for a copying migration, and the old value when it did not convert.
@@ -1031,6 +1064,7 @@ mod tests {
             item_exists: true,
             columns: HashMap::new(),
             groups: HashMap::new(),
+            rules: Vec::new(),
         };
 
         assert!(matches!(
