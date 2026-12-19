@@ -5,51 +5,23 @@
 import { api as defaultApi, h, messageFor, seg, showMessage } from './common.js';
 import { diffFromParent, fromResolved } from './type-model.js';
 import { openSaveDialog } from './structure-save.js';
-import { currencyCodeProblem } from './types-ui.js';
+import {
+  KIND_CHOICES,
+  checkControl,
+  choiceNameOf,
+  kindControls,
+  kindFromChoice,
+  selectControl,
+  textControl,
+} from './kind-controls.js';
+
+// The kinds and their controls are shared with the types page (kind-controls.js).
+export { KIND_CHOICES, kindFromChoice };
 
 export const CHANGED_TEXT = 'The columns of this list changed. Check the fields and save again.';
 
 export const NOT_READ_TEXT = 'The columns of this list changed, but the new columns could not be read. Reload the page and try again.';
 
-/** The kinds a person can ask for here, as `[name, label]`. */
-export const KIND_CHOICES = [
-  ['text', 'Text'],
-  ['number', 'Number'],
-  ['currency', 'Currency'],
-  ['date', 'Date'],
-  ['date_time', 'Date and time'],
-  ['yes_no', 'Yes or no'],
-  ['choice', 'Choice'],
-];
-
-/** The column kind for a name of `KIND_CHOICES`, with the settings that kind asks for. */
-export function kindFromChoice(name, { code = 'USD', choices = '', multiple = false } = {}) {
-  switch (name) {
-    case 'number':
-      return { kind: 'number', decimals: null, min: null, max: null };
-    case 'currency':
-      return { kind: 'currency', code: String(code).trim().toUpperCase(), decimals: 2 };
-    case 'date':
-      return { kind: 'date', time: false };
-    case 'date_time':
-      return { kind: 'date', time: true };
-    case 'yes_no':
-      return { kind: 'yes_no', default: false };
-    case 'choice':
-      return {
-        kind: 'choice',
-        choices: String(choices).split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((value) => ({ value, colour: null })),
-        multiple: Boolean(multiple),
-      };
-    default:
-      return { kind: 'text', multiline: false, max_length: 255 };
-  }
-}
-
-const choiceNameOf = (kind) => {
-  if (kind?.kind === 'date') return kind.time ? 'date_time' : 'date';
-  return KIND_CHOICES.some(([name]) => name === kind?.kind) ? kind.kind : 'text';
-};
 const kindLabel = (kind) => KIND_CHOICES.find(([name]) => name === choiceNameOf(kind))?.[1]
   ?? { person: 'Person', lookup: 'Lookup' }[kind?.kind] ?? 'Unknown';
 
@@ -159,23 +131,6 @@ function formDialog({ title, controls, submit, focus }) {
   });
 }
 
-function textControl(label, value = '', attributes = {}) {
-  const id = uid('text');
-  const input = h('input', { type: 'text', id, autocomplete: 'off', value, ...attributes });
-  return { node: h('div', { class: 'field' }, h('label', { for: id }, label), input), input };
-}
-
-function checkControl(label, checked) {
-  const input = h('input', { type: 'checkbox', checked });
-  return { node: h('label', { class: 'check' }, input, ` ${label}`), input };
-}
-
-function selectControl(label, options, value) {
-  const id = uid('select');
-  const select = h('select', { id }, ...options.map(([name, text]) => h('option', { value: name, selected: name === value }, text)));
-  return { node: h('div', { class: 'field' }, h('label', { for: id }, label), select), select };
-}
-
 // The five ways a field is used.
 function usesControls(use) {
   const boxes = {
@@ -188,33 +143,6 @@ function usesControls(use) {
   return {
     nodes: Object.values(boxes).map((box) => box.node),
     read: () => ({ ...use, ...Object.fromEntries(Object.entries(boxes).map(([name, box]) => [name, box.input.checked])) }),
-  };
-}
-
-// A kind and the settings it asks for.
-function kindControls(kind) {
-  const picker = selectControl('Kind', KIND_CHOICES, choiceNameOf(kind));
-  const code = textControl('Currency code', kind?.kind === 'currency' ? kind.code : 'USD', { maxlength: '3' });
-  const choices = h('textarea', { id: uid('choices'), class: 'short' }, (kind?.choices ?? []).map((each) => each.value).join('\n'));
-  const choicesField = h('div', { class: 'field' }, h('label', { for: choices.id }, 'Choices, one on each line'), choices);
-  const multiple = checkControl('Several choices may be picked', Boolean(kind?.multiple));
-  const sync = () => {
-    code.node.hidden = picker.select.value !== 'currency';
-    choicesField.hidden = picker.select.value !== 'choice';
-    multiple.node.hidden = picker.select.value !== 'choice';
-  };
-  picker.select.addEventListener('change', sync);
-  sync();
-  return {
-    nodes: [picker.node, code.node, choicesField, multiple.node],
-    focus: () => picker.select,
-    read() {
-      const name = picker.select.value;
-      const made = kindFromChoice(name, { code: code.input.value, choices: choices.value, multiple: multiple.input.checked });
-      if (name === 'currency' && currencyCodeProblem(made.code)) return { error: currencyCodeProblem(made.code) };
-      if (name === 'choice' && made.choices.length === 0) return { error: 'Give at least one choice.' };
-      return { value: made };
-    },
   };
 }
 
@@ -340,7 +268,7 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
       [NEW, 'A new column…'],
     ], available[0]?.id ?? NEW);
     const name = textControl('Name of the new column', '', { maxlength: '120' });
-    const kind = kindControls(null);
+    const kind = kindControls(null, { kinds: KIND_CHOICES });
     const uses = usesControls({ column: '', required: false, hidden: false, default: null, read_only: false, indexed: false, unique: false });
     // The settings of a new column are asked for only when one is made.
     const fresh = h('div', { class: 'stack-wide' }, name.node, ...kind.nodes);
@@ -415,8 +343,9 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
   }
 
   async function changeKind(id) {
-    const current = kinds.get(id)?.kind ?? columnOf(id)?.kind;
-    const kind = kindControls(current);
+    // The editor starts from the column as it is saved, so the renames it records are the ones the
+    // server needs: of each old choice to its new name.
+    const kind = kindControls(columnOf(id)?.kind ?? null, { kinds: KIND_CHOICES });
     const name = textControl('New name (leave empty to keep it)', kinds.get(id)?.name ?? '', { maxlength: '120' });
     const result = await formDialog({
       title: `Change the kind of ${nameOf(id)}`,
@@ -426,7 +355,7 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
         label: 'Change kind',
         read() {
           const made = kind.read();
-          return made.error ? made : { value: { kind: made.value, name: name.input.value.trim() || null } };
+          return made.error ? made : { value: { kind: made.value, renames: made.renames, name: name.input.value.trim() || null } };
         },
       },
     });
@@ -436,7 +365,7 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
         const own = newColumns.get(id);
         newColumns.set(id, { ...own, kind: result.kind, name: result.name ?? own.name });
       } else {
-        kinds.set(id, { ...result, choice_renames: {} });
+        kinds.set(id, { kind: result.kind, name: result.name, choice_renames: result.renames });
       }
     }
     return draw(`kind ${id}`);

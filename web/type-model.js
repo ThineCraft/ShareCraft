@@ -156,6 +156,14 @@ export function setUse(type, columnId, patch) {
   return result;
 }
 
+/** Switches a group between single and repeating; the server decides whether an existing group may change. */
+export function setGroupRepeating(type, groupId, repeating) {
+  const result = clone(type);
+  const group = findGroup(result.groups, groupId);
+  if (group) group.repeating = Boolean(repeating);
+  return result;
+}
+
 const indexChildren = (node) => ({
   fields: new Map(node.fields.map((field) => [field.column, field])),
   groups: new Map(node.groups.map((group) => [group.id, group])),

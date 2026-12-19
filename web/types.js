@@ -19,13 +19,16 @@ import {
 import { dateTimeInput, dateTimeValue } from './list-values.js';
 import { setupMenu } from './menu.js';
 import { createPickerSearch } from './picker-search.js';
+import { ALL_KIND_CHOICES, kindControls } from './kind-controls.js';
 import {
   addLocationLabel,
-  currencyCodeProblem,
   lookupDefaultMatches,
   lookupDefaultQuery,
   movedFocusAction,
+  progressLines,
+  saveColumnChange,
   typeSavedMessage,
+  usageText,
 } from './types-ui.js';
 import {
   addField,
@@ -34,6 +37,7 @@ import {
   emptyType,
   moveNode,
   removeNode,
+  setGroupRepeating,
   setUse,
 } from './type-model.js';
 
@@ -56,16 +60,22 @@ const TYPE_ERRORS = Object.freeze({
 const COLUMN_ERRORS = Object.freeze({
   invalid_structure: 'Check the name and the settings for this kind, then try again.',
   no_conversion: 'Values of that kind cannot be turned into the new kind.',
-  forbidden: 'You no longer have permission to change columns at this level.',
+  forbidden: 'You cannot change this column, or one of the types that use it.',
 });
+const POLL_MS = 3000;
 const MISSING_SITE = 'This site does not exist, or you do not have access to it.';
 
 let me;
 let siteId = null;
 let siteInfo = null;
 let columnRows = [];
+let allColumns = [];
 let typeRows = [];
+let usageByType = new Map();
+let progressByType = new Map();
+let progressTimer = null;
 let editingColumn = null;
+let columnKind = null;
 let editorRecord = null;
 let editorState = null;
 let editorParentTree = null;
@@ -97,7 +107,6 @@ function wirePage() {
   for (const tab of [$('columns-tab'), $('types-tab')]) tab.addEventListener('keydown', tabKey);
   $('new-column').addEventListener('click', () => openColumnDialog());
   $('new-type').addEventListener('click', startType);
-  $('column-kind').addEventListener('change', drawKindSettings);
   $('column-form').addEventListener('submit', saveColumn);
   $('cancel-column').addEventListener('click', () => $('column-dialog').close());
   $('type-parent').addEventListener('change', changeParent);
@@ -190,12 +199,14 @@ function tabKey(event) {
 }
 
 async function loadColumns() {
-  const result = await api('GET', `/columns${levelQuery()}`);
+  // The replaced columns come too: a type may still name one, and its row needs the name.
+  const result = await api('GET', `/columns${levelQuery()}${siteId ? '&' : '?'}replaced=1`);
   if (!result.ok) {
     showMessage($('error'), messageFor(result.error));
     return;
   }
-  columnRows = result.data;
+  allColumns = result.data;
+  columnRows = result.data.filter((column) => !column.replaced_by);
   drawColumns();
 }
 
@@ -239,88 +250,15 @@ function openColumnDialog(column = null) {
   $('column-name').value = column?.name ?? '';
   $('column-description').value = column?.description ?? '';
   $('column-group').value = column?.group ?? '';
-  $('column-kind').value = column?.kind?.kind ?? 'text';
-  $('column-kind').disabled = Boolean(column);
-  $('kind-fixed').hidden = !column;
+  $('kind-note').hidden = !column;
   showMessage($('column-message'), '');
-  drawKindSettings();
+  columnKind = kindControls(column?.kind ?? null, {
+    kinds: ALL_KIND_CHOICES,
+    lookups: { get: () => lookupLists, load: loadLookupLists },
+  });
+  $('kind-settings').replaceChildren(...columnKind.nodes);
   $('column-dialog').showModal();
   $('column-name').focus();
-}
-
-function drawKindSettings() {
-  const kindName = editingColumn?.kind?.kind ?? $('column-kind').value;
-  const kind = editingColumn?.kind ?? defaultKind(kindName);
-  const disabled = Boolean(editingColumn);
-  const controls = [];
-  if (kindName === 'text') {
-    controls.push(checkControl('kind-multiline', 'Several lines', kind.multiline, disabled));
-    controls.push(numberControl('kind-max-length', 'Maximum characters', kind.max_length, { min: 1, max: 65536, disabled }));
-  } else if (kindName === 'number') {
-    controls.push(numberControl('kind-decimals', 'Decimal places (leave empty for any)', kind.decimals, { min: 0, max: 18, disabled, required: false }));
-    controls.push(textControl('kind-min', 'Minimum (optional)', kind.min ?? '', disabled));
-    controls.push(textControl('kind-max', 'Maximum (optional)', kind.max ?? '', disabled));
-  } else if (kindName === 'currency') {
-    controls.push(textControl('kind-code', 'Currency code', kind.code, disabled, { maxlength: 3, required: true }));
-    controls.push(numberControl('kind-decimals', 'Decimal places', kind.decimals, { min: 0, max: 4, disabled }));
-  } else if (kindName === 'date') {
-    controls.push(checkControl('kind-time', 'Include a time', kind.time, disabled));
-  } else if (kindName === 'yes_no') {
-    controls.push(checkControl('kind-default', 'On by default', kind.default, disabled));
-  } else if (kindName === 'choice') {
-    controls.push(textareaControl('kind-choices', 'Choices, one per line', choicesText(kind.choices), disabled, 'An optional colour follows a |, for example Urgent | #b42318.'));
-    controls.push(checkControl('kind-multiple', 'Allow several choices', kind.multiple, disabled));
-  } else if (kindName === 'person') {
-    controls.push(checkControl('kind-multiple', 'Allow several people', kind.multiple, disabled));
-    controls.push(checkControl('kind-groups', 'Allow groups too', kind.groups, disabled));
-  } else if (kindName === 'lookup') {
-    controls.push(...lookupKindControls(kind, disabled));
-  }
-  $('kind-settings').replaceChildren(...controls);
-}
-
-function lookupKindControls(kind, disabled) {
-  if (lookupLists === null) {
-    loadLookupLists().then(() => {
-      if ($('column-dialog').open && (editingColumn?.kind?.kind ?? $('column-kind').value) === 'lookup') drawKindSettings();
-      if ($('field-dialog').open) describeDefault();
-    });
-  }
-  const lists = lookupLists ?? [];
-  const target = h('select', { id: 'kind-list', disabled: disabled || lookupLists === null, required: true },
-    ...(lookupLists === null ? [h('option', { value: '' }, 'Loading lists…')] : [h('option', { value: '' }, 'Choose a list…')]),
-    ...lists.map((list) => h('option', { value: list.id }, `${list.name} — ${list.siteName}`)));
-  if (kind.list && !lists.some((list) => list.id === kind.list)) target.append(h('option', { value: kind.list }, kind.list));
-  target.value = kind.list ?? '';
-  const shown = lookupShownSelect(target.value, kind.shown, disabled || lookupLists === null);
-  target.addEventListener('change', () => {
-    const replacement = lookupShownSelect(target.value, '', disabled);
-    $('kind-shown').closest('.field').replaceWith(replacement);
-  });
-  return [
-    h('div', { class: 'field' }, h('label', { for: 'kind-list' }, 'Target list'), target),
-    shown,
-  ];
-}
-
-function lookupShownSelect(listId, value, disabled) {
-  const list = lookupLists?.find((entry) => entry.id === listId);
-  const fields = list ? shownTextFields(list.resolved?.root) : [];
-  const select = h('select', { id: 'kind-shown', disabled, required: true }, h('option', { value: '' }, 'Choose a text field…'),
-    ...fields.map((field) => h('option', { value: field.id }, field.name)));
-  if (value && !fields.some((field) => field.id === value)) select.append(h('option', { value }, value));
-  select.value = value ?? '';
-  return h('div', { class: 'field' }, h('label', { for: 'kind-shown' }, 'Text field to show'), select);
-}
-
-function shownTextFields(group) {
-  if (!group || group.repeating) return [];
-  return [
-    ...(group.fields ?? [])
-      .filter((field) => field.column?.kind?.kind === 'text')
-      .map((field) => ({ id: field.column.id, name: field.column.name })),
-    ...(group.groups ?? []).flatMap(shownTextFields),
-  ];
 }
 
 async function loadLookupLists() {
@@ -342,85 +280,6 @@ async function loadLookupLists() {
   return lookupLists;
 }
 
-function defaultKind(name) {
-  if (name === 'number') return { kind: name, decimals: null, min: null, max: null };
-  if (name === 'currency') return { kind: name, code: 'USD', decimals: 2 };
-  if (name === 'date') return { kind: name, time: false };
-  if (name === 'yes_no') return { kind: name, default: false };
-  if (name === 'choice') return { kind: name, choices: [], multiple: false };
-  if (name === 'person') return { kind: name, multiple: false, groups: false };
-  if (name === 'lookup') return { kind: name, list: '', shown: '' };
-  return { kind: 'text', multiline: false, max_length: 255 };
-}
-
-function textControl(id, label, value, disabled, extra = {}) {
-  return h('div', { class: 'field' }, h('label', { for: id }, label), h('input', { type: 'text', id, value: value ?? '', disabled, ...extra }));
-}
-
-function numberControl(id, label, value, options) {
-  return h('div', { class: 'field' }, h('label', { for: id }, label), h('input', { type: 'number', id, value: value ?? '', required: options.required !== false, ...options }));
-}
-
-function checkControl(id, label, checked, disabled) {
-  return h('label', { class: 'check' }, h('input', { type: 'checkbox', id, checked, disabled }), ` ${label}`);
-}
-
-function textareaControl(id, label, value, disabled, note) {
-  return h('div', { class: 'field' }, h('label', { for: id }, label), h('textarea', { id, class: 'short', disabled }, value), h('small', { class: 'meta' }, note));
-}
-
-function choicesText(choices) {
-  return (choices ?? []).map((choice) => `${choice.value}${choice.colour ? ` | ${choice.colour}` : ''}`).join('\n');
-}
-
-function readKind() {
-  const name = $('column-kind').value;
-  if (name === 'text') return { kind: name, multiline: $('kind-multiline').checked, max_length: integer('kind-max-length') };
-  if (name === 'number') {
-    return {
-      kind: name,
-      decimals: optionalInteger('kind-decimals'),
-      min: optionalDecimal('kind-min'),
-      max: optionalDecimal('kind-max'),
-    };
-  }
-  if (name === 'currency') return { kind: name, code: $('kind-code').value.trim().toUpperCase(), decimals: integer('kind-decimals') };
-  if (name === 'date') return { kind: name, time: $('kind-time').checked };
-  if (name === 'yes_no') return { kind: name, default: $('kind-default').checked };
-  if (name === 'choice') return { kind: name, choices: readChoices(), multiple: $('kind-multiple').checked };
-  if (name === 'person') return { kind: name, multiple: $('kind-multiple').checked, groups: $('kind-groups').checked };
-  return { kind: 'lookup', list: $('kind-list').value.trim(), shown: $('kind-shown').value.trim() };
-}
-
-function integer(id) {
-  return Number.parseInt($(id).value, 10);
-}
-
-function optionalInteger(id) {
-  return $(id).value === '' ? null : integer(id);
-}
-
-function optionalDecimal(id) {
-  const value = $(id).value.trim();
-  return value === '' ? null : value;
-}
-
-function readChoices() {
-  return $('kind-choices').value
-    .split(/\r?\n/)
-    .filter((line) => line.trim() !== '')
-    .map((line) => {
-      const split = line.indexOf('|');
-      const pipeCount = line.split('|').length - 1;
-      if (pipeCount > 1) {
-        throw new Error('A choice value cannot contain |. Use only one | to separate its optional colour.');
-      }
-      return split === -1
-        ? { value: line.trim(), colour: null }
-        : { value: line.slice(0, split).trim(), colour: line.slice(split + 1).trim() || null };
-    });
-}
-
 async function saveColumn(event) {
   event.preventDefault();
   showMessage($('column-message'), '');
@@ -429,21 +288,31 @@ async function saveColumn(event) {
     description: $('column-description').value,
     group: $('column-group').value.trim(),
   };
-  let kind;
-  try {
-    kind = editingColumn ? null : readKind();
-  } catch (error) {
-    return showMessage($('column-message'), error.message);
+  const made = columnKind.read();
+  if (made.error) return showMessage($('column-message'), made.error);
+  const wasEditing = editingColumn;
+  $('save-column').disabled = true;
+  let result;
+  if (wasEditing) {
+    result = await saveColumnChange({
+      request: api,
+      column: wasEditing,
+      details,
+      kind: made.value,
+      renames: made.renames,
+      confirm: (text) => confirmDialog(text, 'Make the new column'),
+    });
+  } else {
+    result = await api('POST', `/columns${levelQuery()}`, { id: crypto.randomUUID(), ...details, kind: made.value });
   }
-  const currencyProblem = kind?.kind === 'currency' ? currencyCodeProblem(kind.code) : '';
-  if (currencyProblem) return showMessage($('column-message'), currencyProblem);
-  const result = editingColumn
-    ? await api('PATCH', `/columns/${seg(editingColumn.id)}`, details)
-    : await api('POST', `/columns${levelQuery()}`, { id: crypto.randomUUID(), ...details, kind });
+  $('save-column').disabled = false;
+  if (result.cancelled) return;
   if (!result.ok) return showMessage($('column-message'), COLUMN_ERRORS[result.error] ?? messageFor(result.error));
   $('column-dialog').close();
-  await loadColumns();
-  showMessage($('status'), editingColumn ? 'The column was saved.' : 'The column was added.');
+  await Promise.all([loadColumns(), wasEditing ? loadTypes() : Promise.resolve()]);
+  if (!wasEditing) showMessage($('status'), 'The column was added.');
+  else if (result.replaced) showMessage($('status'), `${details.name || wasEditing.name} was replaced by a new column in every type that uses it. The lists are being converted; the types show how far it is.`);
+  else showMessage($('status'), 'The column was saved.');
 }
 
 async function loadTypes() {
@@ -454,6 +323,19 @@ async function loadTypes() {
   }
   typeRows = result.data;
   drawTypes();
+  // How many lists use each type, and how far a running update is. A failed read leaves the card plain.
+  await Promise.all(typeRows.map(async (record) => {
+    const [usage, progress] = await Promise.all([
+      api('GET', `/types/${seg(record.id)}/usage`),
+      api('GET', `/types/${seg(record.id)}/progress`),
+    ]);
+    if (usage.ok) usageByType.set(record.id, usage.data);
+    else usageByType.delete(record.id);
+    progressByType.set(record.id, progress.ok ? progress.data : null);
+    drawUsage(record.id);
+    drawProgress(record.id);
+  }));
+  schedulePoll();
 }
 
 function drawTypes() {
@@ -469,11 +351,92 @@ function typeRow(record) {
   return h(
     'li',
     {},
-    h('span', { class: 'grow' }, h('strong', {}, record.name), h('br'), h('small', {}, `${levelLabel(record.level)} · ${record.parent ? `Derived from ${parent}` : parent} · Version ${record.version}`)),
+    h(
+      'span',
+      { class: 'grow' },
+      h('strong', {}, record.name),
+      h('br'),
+      h('small', {}, `${levelLabel(record.level)} · ${record.parent ? `Derived from ${parent}` : parent} · Version ${record.version}`),
+      h('small', { 'data-usage': record.id }, ''),
+      h('div', { class: 'type-progress', 'data-progress': record.id }),
+    ),
     action,
   );
 }
 
+function forType(attribute, id) {
+  return [...$('types').querySelectorAll(`[${attribute}]`)].find((node) => node.getAttribute(attribute) === id);
+}
+
+function drawUsage(id) {
+  const node = forType('data-usage', id);
+  if (!node) return;
+  const text = usageText(usageByType.get(id));
+  node.textContent = text ? ` · ${text}` : '';
+}
+
+// The card of a type whose lists are being updated: "4 of 7 lists updated", each list's state, and a
+// Retry for a list that failed. Redrawn only when the answer changed, so a focused Retry stays focused.
+function drawProgress(id) {
+  const node = forType('data-progress', id);
+  if (!node) return;
+  const shown = progressLines(progressByType.get(id));
+  const key = JSON.stringify(shown);
+  if (node.dataset.shown === key) return;
+  node.dataset.shown = key;
+  if (!shown) {
+    node.replaceChildren();
+    return;
+  }
+  const record = typeRows.find((entry) => entry.id === id);
+  const own = record ? ownsLevel(record.level) : false;
+  node.replaceChildren(
+    h('p', { class: 'meta', role: 'status' }, shown.header),
+    h('ul', { class: 'list', 'aria-label': `Lists being updated for ${record?.name ?? 'this type'}` },
+      ...shown.lines.map((line) => {
+        const retry = line.failed && own && line.id
+          ? h('button', { type: 'button', class: 'plain small', 'aria-label': `Try ${line.text.split(':')[0]} again` }, 'Retry')
+          : null;
+        retry?.addEventListener('click', () => retryList(id, line.id, retry));
+        return h('li', {}, h('span', { class: 'grow' }, h('small', {}, line.text)), retry);
+      })));
+}
+
+async function retryList(typeId, listId, button) {
+  showMessage($('status'), '');
+  button.disabled = true;
+  const result = await api('POST', `/types/${seg(typeId)}/progress/${seg(listId)}/retry`);
+  if (!result.ok) {
+    button.disabled = false;
+    return showMessage($('error'), messageFor(result.error));
+  }
+  await refreshProgress([typeId]);
+  schedulePoll();
+  // The Retry that was pressed is gone once its list waits again: focus moves to the next one, or to the type.
+  const card = forType('data-progress', typeId);
+  (card?.querySelector('button') ?? card?.closest('li')?.querySelector('button'))?.focus();
+  return undefined;
+}
+
+async function refreshProgress(ids) {
+  await Promise.all(ids.map(async (id) => {
+    const answer = await api('GET', `/types/${seg(id)}/progress`);
+    progressByType.set(id, answer.ok ? answer.data : null);
+    drawProgress(id);
+  }));
+}
+
+// While some list still waits or runs, ask again every few seconds; stop when nothing moves.
+function schedulePoll() {
+  clearTimeout(progressTimer);
+  progressTimer = null;
+  const active = [...progressByType].filter(([, progress]) => progressLines(progress)?.active).map(([id]) => id);
+  if (active.length === 0) return;
+  progressTimer = setTimeout(async () => {
+    if (!document.hidden) await refreshProgress(active);
+    schedulePoll();
+  }, POLL_MS);
+}
 async function startType() {
   if (!(await confirmDiscardChanges())) return;
   showMessage($('status'), '');
@@ -607,7 +570,7 @@ function renderChildren(node, nested) {
 }
 
 function fieldRow(field, index, count, parentId, siblingIds, siblingIndex) {
-  const column = columnRows.find((entry) => entry.id === field.column);
+  const column = allColumns.find((entry) => entry.id === field.column);
   const name = column?.name ?? 'Unknown column';
   const actions = h('span', { class: 'actions' });
   if (!editorLocked) {
@@ -630,6 +593,9 @@ function groupRow(group, index, count, parentId, siblingIds, siblingIndex) {
   if (!editorLocked) {
     actions.append(addMenu(group.id, addLocationLabel(group.name)));
     if (!editorParentId) {
+      // Switching an existing group is the server's decision; its refusal shows when the type is saved.
+      actions.append(actionButton(group.repeating ? 'Make single' : 'Make repeating', `${group.repeating ? 'Make single' : 'Make repeating'}: ${group.name}`,
+        () => toggleRepeating(group.id, !group.repeating), false, 'plain small', group.id, 'repeating'));
       const up = actionButton('Up', `Move ${group.name} up`, () => move(group.id, -1, 'up'), index === 0, 'plain small', group.id, 'up');
       const down = actionButton('Down', `Move ${group.name} down`, () => move(group.id, 1, 'down'), index === count - 1, 'plain small', group.id, 'down');
       actions.append(up, down);
@@ -669,6 +635,13 @@ function move(id, delta, action) {
   editorDirty = true;
   drawTypeTree();
   focusTreeAction(id, action);
+}
+
+function toggleRepeating(id, repeating) {
+  editorState = setGroupRepeating(editorState, id, repeating);
+  editorDirty = true;
+  drawTypeTree();
+  focusTreeAction(id, 'repeating');
 }
 
 function remove(id, siblingIds, index, parentId) {
@@ -774,7 +747,7 @@ function trackedDefault(element, eventName, read) {
 
 function describeDefault() {
   const id = fieldTarget?.columnId ?? $('field-column').value;
-  const kind = columnRows.find((column) => column.id === id)?.kind;
+  const kind = allColumns.find((column) => column.id === id)?.kind;
   if (!kind) return;
   const current = $('field-default');
   (current.closest('.list-search') ?? current).replaceWith(defaultControl(id, kind, fieldDefaultValue));
@@ -981,7 +954,7 @@ function finishField(event) {
 }
 
 function columnName(id) {
-  return columnRows.find((column) => column.id === id)?.name ?? 'field';
+  return allColumns.find((column) => column.id === id)?.name ?? 'field';
 }
 
 async function saveType(event) {
@@ -1015,7 +988,7 @@ async function saveType(event) {
   editorDirty = false;
   await loadTypes();
   await openType(id, { discard: false });
-  showMessage($('status'), typeSavedMessage());
+  showMessage($('status'), result.data?.job ? `${typeSavedMessage()} Its lists are being updated; the type shows how far it is.` : typeSavedMessage());
 }
 
 async function reloadType() {
