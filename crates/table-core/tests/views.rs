@@ -38,6 +38,7 @@ fn field(number: u128, kind: ColumnKind, hidden: bool) -> ResolvedField {
             kind,
             created: stamp(),
             changed: None,
+            replaced_by: None,
         },
         uses: FieldUse {
             column: id(number),
@@ -63,6 +64,7 @@ fn resolved(fields: Vec<ResolvedField>) -> ResolvedType {
         id: id(100),
         version: 1,
         chain: vec![(id(100), 1)],
+        replaced: Vec::new(),
         root: ResolvedGroup {
             id: id(100),
             name: "Item".into(),

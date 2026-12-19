@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use revisions::{ColumnRecord, FieldUse, GroupDef, Level, TypeChange, TypeRecord};
+use revisions::{ColumnRecord, FieldUse, GroupDef, Level, Replacement, TypeChange, TypeRecord};
+use table_core::convert::ConvertRule;
 pub use table_core::{ResolvedField, ResolvedGroup, ResolvedType};
 use table_core::{field_in, group_in};
 use uuid::Uuid;
@@ -43,6 +44,15 @@ pub enum StructureError {
     /// A type uses a column that is unavailable at its level.
     #[error("column {0} is unavailable at the content type's level")]
     WrongLevel(Uuid),
+    /// A replacement's new column is not in the content type.
+    #[error("replacement column {0} is not in the content type")]
+    ReplacementNotInType(Uuid),
+    /// A replacement's old column is still in the content type.
+    #[error("replaced column {0} is still in the content type")]
+    ReplacedStillInType(Uuid),
+    /// A replacement's rule is an empty chain.
+    #[error("the replacement of column {0} has no conversion rule")]
+    EmptyReplacement(Uuid),
 }
 
 /// Resolves one content type while isolating definitions that failed schema reconciliation.
@@ -183,12 +193,20 @@ fn resolve_with(
         .first()
         .ok_or(StructureError::UnknownType(type_id))?;
     validate(&root, &requested.level)?;
+    if saving {
+        validate_replacements(&requested.replaced, &root)?;
+    }
     Ok(ResolvedType {
         id: requested.id,
         version: requested.version,
         chain: records
             .iter()
             .map(|record| (record.id, record.version))
+            .collect(),
+        replaced: records
+            .iter()
+            .rev()
+            .flat_map(|record| record.replaced.iter().cloned())
             .collect(),
         root,
     })
@@ -364,6 +382,27 @@ fn group_in_mut(group: &mut ResolvedGroup, id: Uuid) -> Option<&mut ResolvedGrou
         .find_map(|child| group_in_mut(child, id))
 }
 
+/// Refuses a replacement that does not fit the tree it was recorded in: the new column must be
+/// in the type, the old one out of it, and a chain must hold at least one rule (an empty one would
+/// blank the column).
+fn validate_replacements(
+    replaced: &[Replacement],
+    root: &ResolvedGroup,
+) -> Result<(), StructureError> {
+    for replacement in replaced {
+        if matches!(&replacement.rule, ConvertRule::Chain { rules } if rules.is_empty()) {
+            return Err(StructureError::EmptyReplacement(replacement.new));
+        }
+        if field_in(root, replacement.new).is_none() {
+            return Err(StructureError::ReplacementNotInType(replacement.new));
+        }
+        if field_in(root, replacement.old).is_some() {
+            return Err(StructureError::ReplacedStillInType(replacement.old));
+        }
+    }
+    Ok(())
+}
+
 fn validate(root: &ResolvedGroup, level: &Level) -> Result<(), StructureError> {
     let mut columns = HashSet::new();
     let mut groups = HashSet::new();
@@ -469,6 +508,7 @@ mod tests {
             },
             created: stamp(),
             changed: None,
+            replaced_by: None,
         }
     }
 
@@ -491,6 +531,7 @@ mod tests {
             changes: Vec::new(),
             created: stamp(),
             changed: None,
+            replaced: Vec::new(),
         }
     }
 
@@ -508,6 +549,7 @@ mod tests {
             changes,
             created: stamp(),
             changed: None,
+            replaced: Vec::new(),
         }
     }
 
@@ -719,6 +761,101 @@ mod tests {
             Err(StructureError::UnknownColumn(absent))
         );
         assert!(resolve(child_id, &types, &columns).is_ok());
+    }
+
+    fn replacement(old: Uuid, new: Uuid) -> Replacement {
+        Replacement {
+            old,
+            new,
+            rule: ConvertRule::Plain {
+                from: ColumnKind::Text {
+                    multiline: false,
+                    max_length: 255,
+                },
+                to: ColumnKind::Currency {
+                    code: "EUR".into(),
+                    decimals: 2,
+                },
+            },
+            version: 2,
+        }
+    }
+
+    #[test]
+    fn replacement_needs_new_in_type_and_old_out() {
+        let type_id = id(40);
+        let old = id(41);
+        let new = id(42);
+        let columns = [
+            column(old, Level::Org, "Old"),
+            column(new, Level::Org, "New"),
+        ];
+        let saved = |fields: Vec<FieldUse>, replaced: Vec<Replacement>| {
+            let mut record = base_type(type_id, Level::Org, fields, Vec::new());
+            record.replaced = replaced;
+            let (types, columns) = maps([record], columns.clone());
+            resolve_for_save(type_id, &types, &columns)
+        };
+
+        let good = saved(vec![field(new)], vec![replacement(old, new)]);
+        assert_eq!(good.unwrap().replaced, vec![replacement(old, new)]);
+        assert_eq!(
+            saved(Vec::new(), vec![replacement(old, new)]),
+            Err(StructureError::ReplacementNotInType(new))
+        );
+        assert_eq!(
+            saved(vec![field(old), field(new)], vec![replacement(old, new)]),
+            Err(StructureError::ReplacedStillInType(old))
+        );
+        let mut empty = replacement(old, new);
+        empty.rule = ConvertRule::Chain { rules: Vec::new() };
+        assert_eq!(
+            saved(vec![field(new)], vec![empty]),
+            Err(StructureError::EmptyReplacement(new))
+        );
+    }
+
+    #[test]
+    fn derived_type_inherits_parent_replacements() {
+        let parent_id = id(43);
+        let child_id = id(44);
+        let old = id(45);
+        let new = id(46);
+        let other_old = id(47);
+        let other_new = id(48);
+        let mut parent = base_type(parent_id, Level::Org, vec![field(new)], Vec::new());
+        parent.replaced = vec![replacement(old, new)];
+        let mut child = derived_type(
+            child_id,
+            Level::Org,
+            parent_id,
+            vec![TypeChange::AddField {
+                under: None,
+                field: field(other_new),
+            }],
+        );
+        child.replaced = vec![replacement(other_old, other_new)];
+        let (types, columns) = maps(
+            [parent, child],
+            [
+                column(old, Level::Org, "Old"),
+                column(new, Level::Org, "New"),
+                column(other_old, Level::Org, "Other old"),
+                column(other_new, Level::Org, "Other new"),
+            ],
+        );
+
+        let resolved = resolve(child_id, &types, &columns).unwrap();
+
+        assert_eq!(
+            resolved.replaced,
+            vec![replacement(old, new), replacement(other_old, other_new)]
+        );
+        assert_eq!(
+            resolve(parent_id, &types, &columns).unwrap().replaced,
+            vec![replacement(old, new)]
+        );
+        assert!(resolve_for_save(child_id, &types, &columns).is_ok());
     }
 
     #[test]

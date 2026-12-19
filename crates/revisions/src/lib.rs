@@ -37,8 +37,8 @@ pub use lists::{
 pub use meta::{Author, Meta};
 pub use schema::{
     Choice, ColumnKind, ColumnRecord, Decimal, FieldUse, GroupDef, Level, ParseDecimalError,
-    SCHEMA_REF, SchemaChange, SchemaDefinitionKind, SchemaReadFailure, SchemaSnapshot, TypeChange,
-    TypeRecord,
+    Replacement, SCHEMA_REF, SchemaChange, SchemaDefinitionKind, SchemaReadFailure, SchemaSnapshot,
+    TypeChange, TypeRecord,
 };
 pub use sites::{
     HubRecord, MAX_DESCRIPTION_CHARS, MAX_TEMPLATE_NAME_CHARS, NavItem, NavTarget, OrgNavigation,

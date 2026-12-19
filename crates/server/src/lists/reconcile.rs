@@ -747,6 +747,7 @@ mod tests {
                 },
             },
             changed: None,
+            replaced: Vec::new(),
         }
     }
 

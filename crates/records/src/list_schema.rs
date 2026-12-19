@@ -99,6 +99,7 @@ fn column_from_row(row: &PgRow) -> Result<ColumnRow, sqlx::Error> {
                 .try_get::<Option<Value>, _>("changed_at")?
                 .map(decode)
                 .transpose()?,
+            replaced_by: None,
         },
     })
 }
@@ -684,6 +685,7 @@ mod tests {
             },
             created: stamp(),
             changed: None,
+            replaced_by: None,
         }
     }
 
@@ -709,6 +711,7 @@ mod tests {
             changes: Vec::new(),
             created: stamp(),
             changed: None,
+            replaced: Vec::new(),
         }
     }
 

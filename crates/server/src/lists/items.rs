@@ -16,7 +16,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::values::{ItemInput, check_item};
-use super::{ListError, ResolvedGroup, ResolvedType, locks, schema, tables};
+use super::{ListError, ResolvedGroup, ResolvedType, locks, schema, tables, upgrade};
 use crate::checkpoint::Checkpointer;
 use crate::{AppState, tree};
 
@@ -1475,6 +1475,8 @@ async fn upgrade_for_display(
         id: resolved.id,
         version: resolved.version,
     };
+    // Values that do not convert are flagged where the item is saved, not when it is read.
+    drop(upgrade::upgrade_item(&resolved, &mut record));
     Ok(record)
 }
 
@@ -2495,6 +2497,7 @@ mod tests {
                 },
                 created: stamp,
                 changed: None,
+                replaced_by: None,
             },
             uses: FieldUse {
                 column: lookup,

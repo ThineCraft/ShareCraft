@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use table_core::{MAX_GROUP_ENTRIES, check_plain, missing};
 use uuid::Uuid;
 
+use super::upgrade::upgrade_item;
 use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 
 /// The complete item values sent by a create or update request.
@@ -82,6 +83,13 @@ pub(crate) fn rows_for_record(
     let created_by = Uuid::parse_str(&item.created.by.id).map_err(|_| ListError::Unavailable)?;
     let latest = item.modified.as_ref().unwrap_or(&item.created);
     let modified_by = Uuid::parse_str(&latest.by.id).map_err(|_| ListError::Unavailable)?;
+    // Repair builds rows from what Git holds, which may still be under a replaced column.
+    let upgraded = (!resolved.replaced.is_empty()).then(|| {
+        let mut copy = item.clone();
+        drop(upgrade_item(resolved, &mut copy));
+        copy
+    });
+    let item = upgraded.as_ref().unwrap_or(item);
     let mut item_values = Vec::new();
     add_fields(&resolved.root.fields, &item.values, map, &mut item_values)?;
     let mut group_rows = Vec::new();
@@ -817,6 +825,7 @@ mod tests {
                 kind,
                 created: stamp(),
                 changed: None,
+                replaced_by: None,
             },
             uses: FieldUse {
                 column,
@@ -850,6 +859,7 @@ mod tests {
             id: id(1),
             version: 7,
             chain: vec![(id(1), 7)],
+            replaced: Vec::new(),
             root: group(1, false, fields, groups),
         }
     }

@@ -59,6 +59,7 @@ fn field_of(number: u128, kind: ColumnKind, edit: impl FnOnce(&mut FieldUse)) ->
             kind,
             created: stamp(),
             changed: None,
+            replaced_by: None,
         },
         uses,
     }
@@ -88,6 +89,7 @@ fn resolved(fields: Vec<ResolvedField>, groups: Vec<ResolvedGroup>) -> ResolvedT
         id: id(1000),
         version: 7,
         chain: vec![(id(1000), 7)],
+        replaced: Vec::new(),
         root: group(1000, false, fields, groups),
     }
 }

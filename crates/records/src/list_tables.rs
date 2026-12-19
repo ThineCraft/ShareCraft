@@ -2649,6 +2649,7 @@ mod tests {
                 },
             },
             changed: None,
+            replaced_by: None,
         };
         let (data_type, shown) = pg_type(&hostile.kind);
         let step = StructureStep::add_column(17, None, column(hostile.id, 4, data_type), shown);

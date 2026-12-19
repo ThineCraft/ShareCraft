@@ -15,7 +15,7 @@ use crate::{CheckpointError, GitError, RevisionId};
 
 use table_core::valid_name;
 pub use table_core::{
-    Choice, ColumnKind, ColumnRecord, Decimal, FieldUse, Level, ParseDecimalError,
+    Choice, ColumnKind, ColumnRecord, Decimal, FieldUse, Level, ParseDecimalError, Replacement,
 };
 
 /// The ref containing all column and content-type definitions.
@@ -96,6 +96,9 @@ pub struct TypeRecord {
     pub groups: Vec<GroupDef>,
     /// Differences of a derived type; empty for a base type.
     pub changes: Vec<TypeChange>,
+    /// Columns this type's own changes replaced, oldest first. Older records have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<Replacement>,
     /// When and by whom it was created.
     pub created: Stamp,
     /// Its latest change, if any.
@@ -576,6 +579,7 @@ mod tests {
             },
             created: stamp(),
             changed: None,
+            replaced_by: None,
         }
     }
 
@@ -591,6 +595,7 @@ mod tests {
             fields,
             groups,
             changes: Vec::new(),
+            replaced: Vec::new(),
             created: stamp(),
             changed: None,
         }
@@ -659,6 +664,63 @@ mod tests {
             store.read_schema().unwrap(),
             (columns.to_vec(), types.to_vec())
         );
+    }
+
+    #[test]
+    fn replacement_round_trips_and_old_records_read() {
+        use table_core::convert::ConvertRule;
+
+        let (_dir, store) = store();
+        let old = Uuid::new_v4();
+        let new = Uuid::new_v4();
+        let mut replaced_column = column(old, "Amount");
+        replaced_column.replaced_by = Some(new);
+        let currency = ColumnKind::Currency {
+            code: "EUR".into(),
+            decimals: 2,
+        };
+        let mut record = base_type(Uuid::new_v4(), vec![field(new)], Vec::new());
+        record.replaced.push(Replacement {
+            old,
+            new,
+            rule: ConvertRule::Plain {
+                from: replaced_column.kind.clone(),
+                to: currency,
+            },
+            version: 1,
+        });
+        let columns = [replaced_column, column(new, "Amount (EUR)")];
+        let types = [record.clone()];
+        store
+            .write_schema(&SchemaChange {
+                author: &ann(),
+                message: "Replace a column",
+                expected_tip: None,
+                columns: &columns,
+                types: &types,
+                removed_columns: &[],
+                removed_types: &[],
+            })
+            .unwrap();
+        let (mut read_columns, read_types) = store.read_schema().unwrap();
+        let mut written = columns.to_vec();
+        read_columns.sort_by_key(|column| column.id);
+        written.sort_by_key(|column| column.id);
+        assert_eq!(read_columns, written);
+        assert_eq!(read_types, types.to_vec());
+
+        // Records written before replacements existed carry neither field.
+        let mut plain_type =
+            serde_json::to_value(base_type(Uuid::new_v4(), Vec::new(), Vec::new())).unwrap();
+        assert!(plain_type.get("replaced").is_none());
+        let mut plain_column = serde_json::to_value(column(Uuid::new_v4(), "Plain")).unwrap();
+        assert!(plain_column.get("replaced_by").is_none());
+        plain_type.as_object_mut().unwrap().remove("replaced");
+        plain_column.as_object_mut().unwrap().remove("replaced_by");
+        let read_type: TypeRecord = serde_json::from_value(plain_type).unwrap();
+        let read_column: ColumnRecord = serde_json::from_value(plain_column).unwrap();
+        assert!(read_type.replaced.is_empty());
+        assert_eq!(read_column.replaced_by, None);
     }
 
     #[test]

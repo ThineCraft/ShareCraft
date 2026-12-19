@@ -748,6 +748,7 @@ mod tests {
                     },
                 },
                 changed: None,
+                replaced_by: None,
             },
             uses: FieldUse {
                 column,
@@ -791,6 +792,7 @@ mod tests {
             id: id(1),
             version: 1,
             chain: vec![(id(1), 1)],
+            replaced: Vec::new(),
             root: group(1, false, fields, groups),
         }
     }

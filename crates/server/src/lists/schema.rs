@@ -109,6 +109,7 @@ pub async fn create_column(
         kind: new.kind,
         created: stamp(&author),
         changed: None,
+        replaced_by: None,
     };
     validate_column(&record)?;
     let expected_tip = schema_tip(state).await?;
@@ -261,6 +262,7 @@ pub async fn create_type(
         changes: new.changes,
         created: stamp(&author),
         changed: None,
+        replaced: Vec::new(),
     };
     normalize_type_changes(&mut record, &[], &types, &columns)?;
     validate_type(&record)?;
