@@ -687,6 +687,7 @@ mod tests {
                 (unbuilt_group, group(unbuilt_group, None)),
             ]),
             rules: Vec::new(),
+            refill_pending: false,
         };
         (map, [single, multiple, grouped, unbuilt])
     }

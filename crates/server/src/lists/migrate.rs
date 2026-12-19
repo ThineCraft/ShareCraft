@@ -312,8 +312,21 @@ async fn rule_step(state: &AppState, migration: &ActiveMigration) -> Result<bool
             RuleKind::Unique => field.uses.unique,
         });
     if !wanted {
-        db.set_migration_state(migration.id, MigrationState::Failed, Some(ABANDONED))
-            .await?;
+        // Stopped, with the flags it made taken off the items: the rule is not asked of the
+        // column any more (or the column has left the type).
+        let row = db
+            .list(migration.list_id)
+            .await?
+            .ok_or_else(|| Trouble::Failed("the list is gone".into()))?;
+        db.clear_rule(
+            migration.list_id,
+            row.table_no,
+            migration.new_id,
+            rule,
+            10_000,
+        )
+        .await
+        .map_err(DbError::from)?;
         announce(state, migration, MigrationState::Failed).await?;
         return Ok(true);
     }
@@ -524,6 +537,15 @@ async fn switch(
 async fn drop_old(state: &AppState, migration: &ActiveMigration) -> Result<bool, Trouble> {
     let db = state.db();
     db.drop_migration_column(migration).await?;
+    // The old column is gone, and with it any flag an item had for it (a required or unique
+    // rule it had; the flags of its replacement stay).
+    let row = db
+        .list(migration.list_id)
+        .await?
+        .ok_or_else(|| Trouble::Failed("the list is gone".into()))?;
+    db.clear_column_flags(migration.list_id, row.table_no, migration.old_id)
+        .await
+        .map_err(DbError::from)?;
     db.set_migration_state(migration.id, MigrationState::Done, None)
         .await?;
     announce(state, migration, MigrationState::Done).await?;

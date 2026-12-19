@@ -269,6 +269,9 @@ pub struct ListMap {
     /// them. A plan that sees a rule wanted and not here starts it; one that sees a rule here
     /// and not wanted clears it.
     pub rules: Vec<(Uuid, RuleKind)>,
+    /// Whether a refill of the item rows from Git is still to be done (columns were added): rule
+    /// scans wait for it, or they would judge empty rows that are about to be filled.
+    pub refill_pending: bool,
 }
 
 /// One value bound into a generated list column.
@@ -360,12 +363,13 @@ async fn insert_repaired_item(
     table: &str,
     physicals: &HashMap<Uuid, String>,
     repair: &ListItemRepair,
+    marked: bool,
 ) -> Result<(), DbError> {
     let rows = &repair.rows;
     let type_version = i32::try_from(rows.type_version).map_err(DbError::new)?;
     let mut item_query = QueryBuilder::<Postgres>::new(format!(
         "insert into {table} (id, version, type_version, created_at, created_by, \
-         modified_at, modified_by, deleted_at, bin_stage, deleted_with"
+         modified_at, modified_by, deleted_at, bin_stage, deleted_with, unconverted"
     ));
     for (column, _) in rows.item.iter().chain(&rows.dual) {
         item_query.push(", ").push(column);
@@ -390,7 +394,9 @@ async fn insert_repaired_item(
         .push("::timestamptz, ")
         .push_bind(repair.bin_stage)
         .push(", ")
-        .push_bind(repair.deleted_at.as_ref().map(|_| rows.id));
+        .push_bind(repair.deleted_at.as_ref().map(|_| rows.id))
+        .push(", ")
+        .push_bind(marked);
     for (column, value) in rows.item.iter().chain(&rows.dual) {
         item_query.push(", ");
         set_value(&mut item_query, column, value)
@@ -1474,20 +1480,39 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         }
+        // The rows were made again, so their `unconverted` flags are made again from the
+        // values: the flags a rewritten item had are replaced by the ones its values give now.
+        sqlx::query(
+            "delete from list_item_flags \
+             where list_id = $1 and item_id = any($2) and reason = 'unconverted'",
+        )
+        .bind(list)
+        .bind(&rewritten)
+        .execute(&mut *tx)
+        .await?;
+        // A row with any flag (the required and unique ones stay) goes in marked, so a flagged
+        // duplicate is outside the unique index while its row is made again.
+        let mut flagged: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+            "select distinct item_id from list_item_flags \
+             where list_id = $1 and item_id = any($2)",
+        )
+        .bind(list)
+        .bind(&rewritten)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        flagged.extend(
+            items
+                .iter()
+                .filter(|repair| !repair.rows.flags.is_empty())
+                .map(|repair| repair.rows.id),
+        );
         for repair in items {
-            insert_repaired_item(&mut tx, &table, &physicals, repair).await?;
+            let marked = flagged.contains(&repair.rows.id);
+            insert_repaired_item(&mut tx, &table, &physicals, repair, marked).await?;
         }
         if !rewritten.is_empty() {
-            // The rows were made again, so their `unconverted` flags are made again from the
-            // values: the flags a rewritten item had are replaced by the ones its values give now.
-            sqlx::query(
-                "delete from list_item_flags \
-                 where list_id = $1 and item_id = any($2) and reason = 'unconverted'",
-            )
-            .bind(list)
-            .bind(&rewritten)
-            .execute(&mut *tx)
-            .await?;
             let flags: Vec<Flag> = items
                 .iter()
                 .flat_map(|repair| repair.rows.flags.iter().cloned())
@@ -2044,6 +2069,11 @@ impl Db {
         }
 
         let rules = self.applied_rules(list).await?;
+        let refill_pending: bool =
+            sqlx::query_scalar("select refill_generation is not null from lists where id = $1")
+                .bind(list)
+                .fetch_one(self.pool())
+                .await?;
         Ok(ListMap {
             list,
             table_no,
@@ -2054,6 +2084,7 @@ impl Db {
             columns,
             groups,
             rules,
+            refill_pending,
         })
     }
 
@@ -2578,7 +2609,12 @@ impl Db {
             record_migration(&mut transaction, list, step, total).await?;
         }
         apply_map(&mut transaction, list, step).await?;
-        transaction.commit().await
+        transaction.commit().await?;
+        if let StructureStep::DropColumn { table_no, map, .. } = step {
+            // No item stays flagged for a column that is gone, and no rule scan of it goes on.
+            self.clear_column_flags(list, *table_no, map.column).await?;
+        }
+        Ok(())
     }
 }
 
@@ -3198,6 +3234,7 @@ mod tests {
             .collect(),
             groups: HashMap::new(),
             rules: Vec::new(),
+            refill_pending: false,
         };
         let item = page_item(
             map.list,

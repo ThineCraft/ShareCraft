@@ -610,6 +610,13 @@ async fn repair_list_inner(
         .len()
         .saturating_add(usize::try_from(removed).unwrap_or(usize::MAX));
     tables::list_repair_succeeded(list);
+    if refill_generation.is_some() {
+        // The refill is done: rules that waited for it (required or unique on a column that was
+        // added) can start now. Best effort; the next structure run plans them anyway.
+        if let Err(error) = tables::apply_structure(state, list).await {
+            eprintln!("sharecraft-server: list {list} was not planned after its refill: {error}");
+        }
+    }
     Ok(RepairResult {
         compared: true,
         rewritten,

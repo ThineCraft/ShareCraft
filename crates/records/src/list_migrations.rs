@@ -551,12 +551,17 @@ pub(crate) async fn clear_flags_raw(
         .await?
         .map(item_table)
         .ok_or(sqlx::Error::RowNotFound)?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "select 1 from {table} where id = $1 for update"
+    // The row's marker says whether it has any flag at all (it is kept in step with them, and
+    // read under the row lock): an item without one has nothing to clear.
+    let marked: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select unconverted from {table} where id = $1 for update"
     )))
     .bind(item)
     .fetch_optional(&mut **tx)
     .await?;
+    if marked == Some(false) {
+        return Ok(0);
+    }
     let cleared = sqlx::query(
         "delete from list_item_flags \
          where list_id = $1 and item_id = $2 and column_id = any($3)",
@@ -1267,19 +1272,48 @@ impl Db {
         rule: RuleKind,
         batch: i64,
     ) -> Result<(), sqlx::Error> {
+        self.clear_flags_of(list, table_no, column, Some(rule), batch)
+            .await
+    }
+
+    /// Forgets a column that has left the list (dropped, or switched away from by a migration):
+    /// stops its rule scans, takes every flag on it off the items in batches and forgets its
+    /// rules, so no item stays flagged for a column that is gone.
+    pub async fn clear_column_flags(
+        &self,
+        list: Uuid,
+        table_no: i32,
+        column: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        self.clear_flags_of(list, table_no, column, None, 10_000)
+            .await
+    }
+
+    /// The batched work of [`Db::clear_rule`] (one rule) and [`Db::clear_column_flags`] (`None`:
+    /// every rule and every reason).
+    async fn clear_flags_of(
+        &self,
+        list: Uuid,
+        table_no: i32,
+        column: Uuid,
+        rule: Option<RuleKind>,
+        batch: i64,
+    ) -> Result<(), sqlx::Error> {
         let table = item_table(table_no);
+        let kind = rule.map(RuleKind::as_str);
         let mut tx = self.pool().begin().await?;
         sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
         // A scan still running is stopped first: its next batch finds it failed.
         sqlx::query(
             "update list_migrations set state = 'failed', error = 'abandoned', \
                  updated_at = now() \
-             where list_id = $1 and kind = 'rule' and old_id = $2 and rule ->> 'rule_kind' = $3 \
+             where list_id = $1 and kind = 'rule' and old_id = $2 \
+                 and ($3::text is null or rule ->> 'rule_kind' = $3) \
                  and state in ('copying', 'indexing')",
         )
         .bind(list)
         .bind(column)
-        .bind(rule.as_str())
+        .bind(kind)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1288,12 +1322,12 @@ impl Db {
             sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
             let items: Vec<Uuid> = sqlx::query_scalar(
                 "select item_id from list_item_flags \
-                 where list_id = $1 and column_id = $2 and reason = $3 \
+                 where list_id = $1 and column_id = $2 and ($3::text is null or reason = $3) \
                  order by item_id limit $4",
             )
             .bind(list)
             .bind(column)
-            .bind(rule.reason().as_str())
+            .bind(kind)
             .bind(batch)
             .fetch_all(&mut *tx)
             .await?;
@@ -1309,11 +1343,12 @@ impl Db {
             .await?;
             sqlx::query(
                 "delete from list_item_flags \
-                 where list_id = $1 and column_id = $2 and reason = $3 and item_id = any($4)",
+                 where list_id = $1 and column_id = $2 and ($3::text is null or reason = $3) \
+                     and item_id = any($4)",
             )
             .bind(list)
             .bind(column)
-            .bind(rule.reason().as_str())
+            .bind(kind)
             .bind(&items)
             .execute(&mut *tx)
             .await?;
@@ -1332,12 +1367,13 @@ impl Db {
         sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
         sqlx::query(
             "delete from list_migrations \
-             where list_id = $1 and kind = 'rule' and old_id = $2 and rule ->> 'rule_kind' = $3 \
+             where list_id = $1 and kind = 'rule' and old_id = $2 \
+                 and ($3::text is null or rule ->> 'rule_kind' = $3) \
                  and state in ('done', 'failed')",
         )
         .bind(list)
         .bind(column)
-        .bind(rule.as_str())
+        .bind(kind)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1383,6 +1419,26 @@ impl Db {
     /// # Errors
     /// `Unique` with the index's name when the item's value is still used by another item.
     pub async fn unflag_unique(&self, list: Uuid, item: Uuid) -> Result<(), WriteRefused> {
+        // Most items have no flag: the row's marker says so without looking at the flags.
+        let table_no: Option<i32> = sqlx::query_scalar("select table_no from lists where id = $1")
+            .bind(list)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(|error| WriteRefused::Failed(error.into()))?;
+        let Some(table_no) = table_no else {
+            return Ok(());
+        };
+        let marked: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select unconverted from {} where id = $1",
+            item_table(table_no)
+        )))
+        .bind(item)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|error| WriteRefused::Failed(error.into()))?;
+        if marked != Some(true) {
+            return Ok(());
+        }
         let columns: Vec<Uuid> = sqlx::query_scalar(
             "select column_id from list_item_flags \
              where list_id = $1 and item_id = $2 and reason = 'unique'",

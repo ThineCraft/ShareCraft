@@ -2127,6 +2127,7 @@ mod tests {
                 (single, mapping(single, false, None)),
             ]),
             rules: Vec::new(),
+            refill_pending: false,
         };
 
         assert!(group_has_table(&map, built));
@@ -2184,6 +2185,7 @@ mod tests {
                 },
             )]),
             rules: Vec::new(),
+            refill_pending: false,
         };
 
         assert_eq!(

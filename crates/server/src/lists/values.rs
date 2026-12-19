@@ -1065,6 +1065,7 @@ mod tests {
             columns: HashMap::new(),
             groups: HashMap::new(),
             rules: Vec::new(),
+            refill_pending: false,
         };
 
         assert!(matches!(

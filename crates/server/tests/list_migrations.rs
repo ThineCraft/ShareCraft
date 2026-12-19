@@ -1754,3 +1754,196 @@ async fn flags_run_in_batches() {
     );
     assert_eq!(flags(&server, w.list).await.len(), 12);
 }
+
+// ---- Fix round 1: refill, repair, removed columns, lock timeouts ----
+
+/// Puts the type (expecting `version`) with exactly these fields.
+async fn put_fields(server: &Site, w: &World, version: u32, fields: Vec<Value>) {
+    let (status, body) = call(
+        server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({ "version": version, "fields": fields, "replaced": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Saves an item with these values (a JSON object by column id).
+async fn put_values(server: &Site, w: &World, item: Uuid, values: Value) {
+    let path = format!("/api/lists/{}/items/{item}", w.list);
+    let (status, current) = call(server, &w.root, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    let (status, body) = call(
+        server,
+        &w.root,
+        Method::PUT,
+        &path,
+        Some(json!({ "version": current["version"], "values": values, "groups": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn new_required_column_flags_only_empty_items() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 4).await;
+    let w = amounts_world(
+        &server,
+        &[Some("a"), Some("b"), Some("c"), Some("d"), Some("e")],
+    )
+    .await;
+    let state = server.app_state().await;
+
+    // The column is in the type for a while and three items get a value; then it leaves the type
+    // (its values stay in Git) and comes back required.
+    put_fields(
+        &server,
+        &w,
+        1,
+        vec![
+            ruled_field(w.old, false, false),
+            ruled_field(w.new, false, false),
+        ],
+    )
+    .await;
+    finish(&state).await;
+    for (item, text) in w.items.iter().zip(["a", "b", "c"]) {
+        put_values(
+            &server,
+            &w,
+            *item,
+            json!({ (w.old.to_string()): text, (w.new.to_string()): "5.00" }),
+        )
+        .await;
+    }
+    put_fields(&server, &w, 2, vec![ruled_field(w.old, false, false)]).await;
+    finish(&state).await;
+    put_fields(
+        &server,
+        &w,
+        3,
+        vec![
+            ruled_field(w.old, false, false),
+            ruled_field(w.new, true, false),
+        ],
+    )
+    .await;
+
+    // The refill from Git comes first; the scan starts after it and sees the refilled values.
+    assert!(
+        rule_rows(&server, w.list).await.is_empty(),
+        "no scan while the refill is pending"
+    );
+    server::lists::reconcile::repair_list(&state, w.list)
+        .await
+        .unwrap();
+    finish(&state).await;
+
+    assert_eq!(
+        rule_rows(&server, w.list).await,
+        vec![("required".to_owned(), "done".to_owned())]
+    );
+    let found = flags(&server, w.list).await;
+    let mut expected: Vec<Uuid> = w.items[3..].to_vec();
+    expected.sort();
+    assert_eq!(
+        found.iter().map(|flag| flag.0).collect::<Vec<_>>(),
+        expected,
+        "{found:?}"
+    );
+    for (_, column, reason, _) in &found {
+        assert_eq!((*column, reason.as_str()), (w.new, "required"));
+    }
+}
+
+#[tokio::test]
+async fn repair_keeps_unique_flags() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let w = amounts_world(&server, &[Some("a"), Some("a"), Some("a"), Some("b")]).await;
+    let state = server.app_state().await;
+    let table = item_table(&server, w.list).await;
+    set_rules(&server, &w, 1, false, true).await;
+    finish(&state).await;
+    let before = flags(&server, w.list).await;
+    assert_eq!(before.len(), 2);
+
+    // Rebuild every row from Git: the flagged duplicates must go back in outside the index.
+    let pool = server.records_db().test_pool().clone();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "update {table} set version = 'stale'"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update lists set synced_tip = null where id = $1")
+        .bind(w.list)
+        .execute(&pool)
+        .await
+        .unwrap();
+    server::lists::reconcile::repair_list(&state, w.list)
+        .await
+        .unwrap();
+
+    let stale: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select count(*) from {table} where version = 'stale'"
+    )))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stale, 0, "every row was rebuilt");
+    assert_eq!(flags(&server, w.list).await, before);
+    assert_eq!(marked(&server, &table).await, 2);
+}
+
+#[tokio::test]
+async fn flags_of_a_removed_column_go() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let w = amounts_world(&server, &[Some("a"), None, None]).await;
+    let state = server.app_state().await;
+    let table = item_table(&server, w.list).await;
+    set_rules(&server, &w, 1, true, false).await;
+    finish(&state).await;
+    assert_eq!(flags(&server, w.list).await.len(), 2);
+
+    // The ruled column leaves the type.
+    put_fields(&server, &w, 2, vec![ruled_field(w.new, false, false)]).await;
+    finish(&state).await;
+
+    assert!(flags(&server, w.list).await.is_empty());
+    assert_eq!(marked(&server, &table).await, 0);
+    assert!(rule_rows(&server, w.list).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_lock_timeout_during_a_flag_batch_is_tried_again() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 10).await;
+    let w = amounts_world(&server, &[None, None, Some("a"), None]).await;
+    let state = server.app_state().await;
+    let table = item_table(&server, w.list).await;
+    set_rules(&server, &w, 1, true, false).await;
+    let running = state
+        .db()
+        .active_migrations(w.list)
+        .await
+        .unwrap()
+        .remove(0);
+
+    let pool = server.records_db().test_pool().clone();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "lock table {table} in access exclusive mode"
+    )))
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let after = step(&state, &running).await.unwrap();
+    assert_eq!(after, MigrationState::Copying, "tried again, not failed");
+    assert_eq!(migration(&server, w.list).await.0, "copying");
+    holder.rollback().await.unwrap();
+
+    finish(&state).await;
+    assert_eq!(migration(&server, w.list).await.0, "done");
+    assert_eq!(flags(&server, w.list).await.len(), 3);
+}

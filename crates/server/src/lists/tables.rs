@@ -372,8 +372,12 @@ fn rule_steps(
     } else if applied(RuleKind::Unique) || left_over(RuleKind::Unique) {
         steps.push(clear(RuleKind::Unique));
     }
-    // One start per column and plan; the other follows when this one is done.
-    steps.extend(starts.into_iter().take(1));
+    // One start per column and plan; the other follows when this one is done. None while rows
+    // are still to be refilled from Git: a scan would judge values that are about to arrive. The
+    // repair that does the refill plans again when it is done.
+    if !map.refill_pending {
+        steps.extend(starts.into_iter().take(1));
+    }
     (steps, unique_waits)
 }
 
@@ -1110,6 +1114,7 @@ mod tests {
             columns: HashMap::new(),
             groups: HashMap::new(),
             rules: Vec::new(),
+            refill_pending: false,
         }
     }
 
