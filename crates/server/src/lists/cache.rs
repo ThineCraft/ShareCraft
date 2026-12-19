@@ -115,7 +115,7 @@ impl ListsCache {
         type_id: Uuid,
     ) -> Result<Arc<ResolvedType>, ListError> {
         let resolved = self.resolved(db, store, type_id).await?;
-        if resolved.replaced.is_empty() {
+        if resolved.replaced.is_empty() && resolved.root.groups.is_empty() {
             return Ok(resolved);
         }
         let generation = db.list_structure_generation(list).await?;

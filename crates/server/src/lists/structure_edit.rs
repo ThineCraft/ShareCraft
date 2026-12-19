@@ -309,8 +309,33 @@ fn validate(
                     return Err(ListError::InvalidRequest);
                 }
             }
-            // Built with the repeating groups (plan 3, part D).
-            ListEdit::SetRepeating { .. } | ListEdit::MoveField { .. } => {
+            ListEdit::SetRepeating { group, repeating } => {
+                // A group the same edits add is switched where it is made.
+                if groups.contains(group) {
+                    continue;
+                }
+                let Some(known) = resolved
+                    .group(*group)
+                    .filter(|known| known.id != resolved.root.id)
+                else {
+                    return Err(ListError::InvalidRequest);
+                };
+                if known.repeating == *repeating {
+                    return Err(ListError::InvalidRequest);
+                }
+                // Only a group directly under the item, with no groups of its own, is moved
+                // between its table and the item table.
+                let top = resolved
+                    .root
+                    .groups
+                    .iter()
+                    .any(|child| child.id == known.id);
+                if !top || !known.groups.is_empty() {
+                    return Err(ListError::KindChange);
+                }
+            }
+            // Built with the move between groups (plan 3, part D, later).
+            ListEdit::MoveField { .. } => {
                 return Err(ListError::KindChange);
             }
         }
@@ -792,6 +817,30 @@ pub async fn check_limited(
         }));
     }
 
+    // A repeating group made single keeps each item's first entry: an item with more entries is
+    // flagged, with the others as the old value.
+    let mut groups = Vec::new();
+    for edit in &input.edits {
+        let ListEdit::SetRepeating {
+            group,
+            repeating: false,
+        } = edit
+        else {
+            continue;
+        };
+        let Some(known) = resolved.group(*group) else {
+            continue;
+        };
+        let (hits, counted) = count_extra_entries(state, &reaches, *group, &mut budget).await?;
+        groups.push(json!({
+            "group": group,
+            "name": known.name,
+            "extra": hits.count,
+            "counted": counted,
+            "sample": sample_json(state, &reaches, &hits.sample).await?,
+        }));
+    }
+
     Ok(json!({
         "type": {
             "id": record.id,
@@ -805,8 +854,67 @@ pub async fn check_limited(
         },
         "conversions": conversions,
         "rules": rules,
+        "groups": groups,
         "no_conversion": no_conversion,
     }))
+}
+
+/// The items that hold more than one entry of a repeating group, across the lists: the ones that
+/// making the group single flags. The value of a hit is the number of entries.
+async fn count_extra_entries(
+    state: &AppState,
+    reaches: &[Reach],
+    group: Uuid,
+    budget: &mut Budget,
+) -> Result<(Hits, bool), ListError> {
+    let batch = u64::try_from(state.config().list_migration.copy_batch.max(1)).unwrap_or(u64::MAX);
+    let mut hits = Hits::default();
+    if budget.spent {
+        return Ok((hits, false));
+    }
+    for (index, reach) in reaches.iter().enumerate() {
+        let Some(group_no) = reach
+            .map
+            .groups
+            .get(&group)
+            .filter(|mapped| mapped.repeating)
+            .and_then(|mapped| mapped.group_no)
+        else {
+            continue;
+        };
+        let mut after = None;
+        loop {
+            let remaining = budget.limit.saturating_sub(budget.seen);
+            let want = remaining.saturating_add(1).min(batch);
+            let rows = state
+                .db()
+                .items_with_extra_entries(
+                    reach.table_no,
+                    group_no,
+                    after,
+                    i64::try_from(want).unwrap_or(i64::MAX),
+                )
+                .await?;
+            let Some(last) = rows.last().map(|(id, _)| *id) else {
+                break;
+            };
+            let got = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            let keep = usize::try_from(remaining).unwrap_or(usize::MAX);
+            for (id, entries) in rows.iter().take(keep) {
+                hits.add(reaches, index, *id, Some(&json!(entries)));
+            }
+            if got > remaining {
+                budget.spent = true;
+                return Ok((hits, false));
+            }
+            budget.seen = budget.seen.saturating_add(got);
+            if got < want {
+                break;
+            }
+            after = Some(last);
+        }
+    }
+    Ok((hits, true))
 }
 
 /// Works out what changing a shared column's kind in the gallery would do, for
@@ -910,6 +1018,11 @@ pub(super) enum Op {
     Replace {
         old: Uuid,
         field: FieldUse,
+    },
+    /// The group is made repeating, or single.
+    SetRepeating {
+        group: Uuid,
+        repeating: bool,
     },
 }
 
@@ -1076,9 +1189,11 @@ pub(super) fn plan(
                     renames: choice_renames.clone(),
                 });
             }
-            ListEdit::SetRepeating { .. } | ListEdit::MoveField { .. } => {
-                return Err(ListError::KindChange);
-            }
+            ListEdit::SetRepeating { group, repeating } => planned.ops.push(Op::SetRepeating {
+                group: *group,
+                repeating: *repeating,
+            }),
+            ListEdit::MoveField { .. } => return Err(ListError::KindChange),
         }
     }
     Ok(planned)
@@ -1158,6 +1273,11 @@ pub(super) fn apply_base(fields: &mut Vec<FieldUse>, groups: &mut Vec<GroupDef>,
                 // A column the type does not hold itself changes nothing here.
                 let _ = replace_field(fields, groups, column, field);
             }
+            Op::SetRepeating { group, repeating } => {
+                if let Some(found) = find_group(groups, group) {
+                    found.repeating = repeating;
+                }
+            }
         }
     }
 }
@@ -1232,8 +1352,71 @@ pub(super) fn apply_derived(changes: &mut Vec<TypeChange>, before: &ResolvedType
                     changes.push(TypeChange::AddField { under, field });
                 }
             }
+            Op::SetRepeating { group, repeating } => {
+                set_repeating_derived(changes, before, group, repeating);
+            }
         }
     }
+}
+
+/// A group the type added itself (or one inside such a group) is switched where it is added. An
+/// inherited group is taken out and added again, with the same id and the fields it has now, so
+/// the list keeps its data and the type's changes stay in the form they are written in.
+fn set_repeating_derived(
+    changes: &mut Vec<TypeChange>,
+    before: &ResolvedType,
+    group: Uuid,
+    repeating: bool,
+) {
+    for change in changes.iter_mut() {
+        if let TypeChange::AddGroup { group: own, .. } = change
+            && let Some(found) = find_group(std::slice::from_mut(own), group)
+        {
+            found.repeating = repeating;
+            return;
+        }
+    }
+    let Some(known) = before.group(group) else {
+        return;
+    };
+    let mut rebuilt = GroupDef {
+        id: known.id,
+        name: known.name.clone(),
+        repeating,
+        fields: known.fields.iter().map(|field| field.uses.clone()).collect(),
+        groups: Vec::new(),
+    };
+    // What the type changed in the group before is in the rebuilt group already, but a change of
+    // this edit is not: fold the changes in, then take them out.
+    let mut kept = Vec::with_capacity(changes.len());
+    for change in changes.drain(..) {
+        match change {
+            TypeChange::AddField {
+                under: Some(under),
+                field,
+            } if under == group => match rebuilt
+                .fields
+                .iter_mut()
+                .find(|slot| slot.column == field.column)
+            {
+                Some(slot) => *slot = field,
+                None => rebuilt.fields.push(field),
+            },
+            TypeChange::ChangeUse { column, field } => {
+                match rebuilt.fields.iter_mut().find(|slot| slot.column == column) {
+                    Some(slot) => *slot = field,
+                    None => kept.push(TypeChange::ChangeUse { column, field }),
+                }
+            }
+            other => kept.push(other),
+        }
+    }
+    *changes = kept;
+    changes.push(TypeChange::Remove { id: group });
+    changes.push(TypeChange::AddGroup {
+        under: None,
+        group: rebuilt,
+    });
 }
 
 /// How a list's edits are saved.

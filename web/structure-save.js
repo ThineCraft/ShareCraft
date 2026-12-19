@@ -52,6 +52,12 @@ export function countsText(check, language = 'en') {
       : `${many} ${rule.breaking === 1 ? 'repeats' : 'repeat'} a value in ${rule.name}.`;
     sentences.push(rule.counted ? sentence : `${sentence} The rest were not counted.`);
   }
+  for (const group of check.groups ?? []) {
+    if (group.extra === 0) continue;
+    const many = plural(group.extra, 'item', 'items', language);
+    const sentence = ${many}  more than one entry in ; only the first stays, and the others are flagged.;
+    sentences.push(group.counted ? sentence : At least  The rest were not counted.);
+  }
   return sentences.join(' ');
 }
 
@@ -65,6 +71,7 @@ export function sampleRows(check) {
   };
   for (const conversion of check.conversions ?? []) add(conversion.sample, conversion.name);
   for (const rule of check.rules ?? []) add(rule.sample, rule.name);
+  for (const group of check.groups ?? []) add(group.sample, group.name);
   return rows;
 }
 

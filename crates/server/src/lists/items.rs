@@ -1636,7 +1636,8 @@ async fn upgrade_for_display(
         version: resolved.version,
     };
     // Values that do not convert are flagged where the item is saved, not when it is read.
-    drop(upgrade::upgrade_item(&resolved, &mut record));
+    let map = state.lists_cache().map(state.db(), list).await?;
+    drop(upgrade::upgrade_item_with(&resolved, &map.flips, &mut record));
     Ok(record)
 }
 
@@ -2258,6 +2259,7 @@ mod tests {
             ]),
             rules: Vec::new(),
             refill_pending: false,
+            flips: Vec::new(),
         };
 
         assert!(group_has_table(&map, built));
@@ -2316,6 +2318,7 @@ mod tests {
             )]),
             rules: Vec::new(),
             refill_pending: false,
+            flips: Vec::new(),
         };
 
         assert_eq!(

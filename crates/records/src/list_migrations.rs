@@ -4,8 +4,9 @@
 //! Every write to an item table runs with `set local lock_timeout = '2s'`, so a copy or a flag
 //! never queues behind (or in front of) a schema change for longer than that.
 //!
-//! Migrations here read and write item tables (`lt_<n>`). A source or target in a repeating
-//! group's table is refused for now; the group migration (plan 3, part D) extends it.
+//! Column and rule migrations here read and write item tables (`lt_<n>`); a source or target in a
+//! repeating group's table is refused. A group flip (`kind = 'group'`, see `flips`) is the one
+//! migration that moves values between an item table and a group table.
 
 use serde_json::Value;
 use sqlx::{PgConnection, Postgres, QueryBuilder, Row, Transaction};
@@ -13,6 +14,10 @@ use uuid::Uuid;
 
 use crate::list_tables::{safe_column, safe_table};
 use crate::{Db, DbError, SqlValue, WriteRefused, item_table};
+
+mod flips;
+
+pub use flips::{FlipField, FlipSpec, GroupFlip, entry_id};
 
 /// Where a migration is in its life. The strings are the `state` column's check values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -628,12 +633,12 @@ impl Db {
         rows.iter().map(migration_from_row).collect()
     }
 
-    /// Column and rule migrations that have work to do (copying, indexing, switching or
+    /// Column, group and rule migrations that have work to do (copying, indexing, switching or
     /// dropping), the one touched longest ago first, up to `limit`.
     pub async fn runnable_migrations(&self, limit: i64) -> Result<Vec<ActiveMigration>, DbError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {MIGRATION_COLUMNS} from list_migrations \
-             where kind in ('column', 'rule') and state in ('copying', 'indexing', 'switching', 'dropping') \
+             where kind in ('column', 'group', 'rule') and state in ('copying', 'indexing', 'switching', 'dropping') \
              order by updated_at, id limit $1"
         )))
         .bind(limit)

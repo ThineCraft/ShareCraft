@@ -2896,3 +2896,381 @@ async fn a_copy_of_a_shared_view_still_matches_it_after_a_switch() {
     assert_ne!(fingerprint(&after["shared"][0]), fingerprint(&before["shared"][0]));
     assert_eq!(base_of(&after), json!(fingerprint(&after["shared"][0])), "{after}");
 }
+
+// ---- Switching a group between single and repeating (plan 3, Task 14) ----
+
+/// A list whose type has a title and one group "Details" (single or repeating) with one text
+/// field, and an item for each of `notes` (`None` leaves the group empty).
+struct FlipWorld {
+    root: TestUser,
+    list: Uuid,
+    content_type: Uuid,
+    group: Uuid,
+    title: Uuid,
+    note: Uuid,
+    items: Vec<Uuid>,
+}
+
+fn details(group: Uuid, note: Uuid, repeating: bool) -> Value {
+    json!({
+        "id": group,
+        "name": "Details",
+        "repeating": repeating,
+        "fields": [field(note)],
+        "groups": [],
+    })
+}
+
+async fn flip_world(server: &Site, repeating: bool, notes: &[Vec<&str>]) -> FlipWorld {
+    let root = server.admin("Root").await;
+    let site = make_site(server, &root).await;
+    let (title, note, group) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    new_column(server, &root, title, "Title", text_kind()).await;
+    new_column(server, &root, note, "Note", text_kind()).await;
+    let content_type = Uuid::new_v4();
+    let (status, body) = call(
+        server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": content_type,
+            "name": "Tickets",
+            "description": "",
+            "parent": null,
+            "fields": [field(title)],
+            "groups": [details(group, note, repeating)],
+            "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, list) = call(
+        server,
+        &root,
+        Method::POST,
+        &format!("/api/sites/{site}/lists"),
+        Some(json!({ "name": "Tickets", "type": content_type, "description": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{list}");
+    let list = Uuid::parse_str(list["id"].as_str().unwrap()).unwrap();
+    let mut items = Vec::new();
+    for (index, entries) in notes.iter().enumerate() {
+        let entries: Vec<Value> = entries
+            .iter()
+            .map(|text| json!({ "values": { (note.to_string()): text }, "groups": {} }))
+            .collect();
+        let (status, saved) = call(
+            server,
+            &root,
+            Method::POST,
+            &format!("/api/lists/{list}/items"),
+            Some(json!({
+                "values": { (title.to_string()): format!("Ticket {index}") },
+                "groups": { (group.to_string()): entries },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        items.push(Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap());
+    }
+    FlipWorld {
+        root,
+        list,
+        content_type,
+        group,
+        title,
+        note,
+        items,
+    }
+}
+
+async fn set_repeating(
+    server: &Site,
+    w: &FlipWorld,
+    version: u32,
+    repeating: bool,
+) -> (StatusCode, Value) {
+    call(
+        server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({
+            "version": version,
+            "groups": [details(w.group, w.note, repeating)],
+        })),
+    )
+    .await
+}
+
+/// The table a repeating group lives in, if it is repeating now.
+async fn group_table(server: &Site, w: &FlipWorld) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "select physical from list_group_map where list_id = $1 and group_id = $2",
+    )
+    .bind(w.list)
+    .bind(w.group)
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+/// `(entry id, item, pos, note)` of every entry in the group's table, by item.
+async fn entries(server: &Site, w: &FlipWorld) -> Vec<(Uuid, Uuid, i32, Option<String>)> {
+    let table = group_table(server, w).await.unwrap();
+    let column = physical(server, w.list, w.note).await.unwrap();
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select id, item_id, pos, {column}::text from {table} order by item_id, pos, id"
+    )))
+    .fetch_all(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+async fn group_migration_state(server: &Site, list: Uuid) -> String {
+    sqlx::query_scalar(
+        "select state from list_migrations where list_id = $1 and kind = 'group' \
+         order by created_at desc limit 1",
+    )
+    .bind(list)
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn single_to_repeating_keeps_values_as_one_entry() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let w = flip_world(
+        &server,
+        false,
+        &[vec!["alpha"], vec!["beta"], vec![], vec!["gamma"], vec!["delta"]],
+    )
+    .await;
+    let state = server.app_state().await;
+    let table = item_table(&server, w.list).await;
+    let old_physical = physical(&server, w.list, w.note).await.unwrap();
+    assert!(table_columns(&server, &table).await.contains(&old_physical));
+
+    let (status, body) = set_repeating(&server, &w, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(group_migration_state(&server, w.list).await, "copying");
+    finish(&state).await;
+
+    assert_eq!(group_migration_state(&server, w.list).await, "done");
+    let found = entries(&server, &w).await;
+    let mut expected: Vec<(Uuid, Uuid, i32, Option<String>)> = [
+        (0, "alpha"),
+        (1, "beta"),
+        (3, "gamma"),
+        (4, "delta"),
+    ]
+    .iter()
+    .map(|(index, text)| {
+        let item = w.items[*index];
+        (
+            records::flip_entry_id(item, w.group),
+            item,
+            0,
+            Some((*text).to_owned()),
+        )
+    })
+    .collect();
+    expected.sort_by_key(|entry| entry.1);
+    assert_eq!(found, expected);
+    // The item table no longer holds the group's column.
+    assert!(!table_columns(&server, &table).await.contains(&old_physical));
+    assert_eq!(marked(&server, &table).await, 0);
+    assert_eq!(flags(&server, w.list).await, Vec::new());
+
+    // Read through the API: the one entry, and none for the item that had no value.
+    let item = get_flip_item(&server, &w, w.items[1]).await;
+    assert_eq!(
+        item["item"]["groups"][w.group.to_string()][0]["values"][w.note.to_string()],
+        "beta",
+        "{item}"
+    );
+    let empty = get_flip_item(&server, &w, w.items[2]).await;
+    assert_eq!(
+        empty["item"]["groups"][w.group.to_string()],
+        json!([]),
+        "{empty}"
+    );
+}
+
+async fn get_flip_item(server: &Site, w: &FlipWorld, item: Uuid) -> Value {
+    let (status, body) = call(
+        server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn repeating_to_single_flags_extra_entries() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let w = flip_world(
+        &server,
+        true,
+        &[vec!["one", "two", "three"], vec!["solo"], vec![], vec!["a", "b"]],
+    )
+    .await;
+    let state = server.app_state().await;
+    let table = item_table(&server, w.list).await;
+    let old_table = group_table(&server, &w).await.unwrap();
+
+    let (status, body) = set_repeating(&server, &w, 1, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    finish(&state).await;
+
+    assert_eq!(group_migration_state(&server, w.list).await, "done");
+    assert_eq!(group_table(&server, &w).await, None);
+    // The old group table is gone, and the first entry of each item is in the item table.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "select table_name::text from information_schema.tables where table_schema = current_schema() \
+         and table_name = $1",
+    )
+    .bind(&old_table)
+    .fetch_all(server.records_db().test_pool())
+    .await
+    .unwrap();
+    assert!(tables.is_empty(), "{tables:?}");
+    let column = physical(&server, w.list, w.note).await.unwrap();
+    let values = column_values(&server, &table, &column).await;
+    assert_eq!(values[&w.items[0]].as_deref(), Some("one"));
+    assert_eq!(values[&w.items[1]].as_deref(), Some("solo"));
+    assert_eq!(values[&w.items[2]], None);
+    assert_eq!(values[&w.items[3]].as_deref(), Some("a"));
+
+    // The items that held more are flagged, with the other entries as the old value.
+    let found = flags(&server, w.list).await;
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[0].0.min(found[1].0), w.items[0].min(w.items[3]));
+    for (item, group, reason, old) in &found {
+        assert_eq!((*group, reason.as_str()), (w.group, "unconverted"));
+        let old = old.as_ref().unwrap().as_array().unwrap();
+        let texts: Vec<&str> = old
+            .iter()
+            .map(|entry| entry["values"][w.note.to_string()].as_str().unwrap())
+            .collect();
+        if *item == w.items[0] {
+            assert_eq!(texts, ["two", "three"]);
+        } else {
+            assert_eq!(*item, w.items[3]);
+            assert_eq!(texts, ["b"]);
+        }
+    }
+    assert_eq!(marked(&server, &table).await, 2);
+    let flagged = get_flip_item(&server, &w, w.items[0]).await;
+    assert_eq!(flagged["flags"][0]["column"], w.group.to_string(), "{flagged}");
+}
+
+#[tokio::test]
+async fn flip_entry_ids_match_git_read() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 50).await;
+    let w = flip_world(&server, false, &[vec!["alpha"], vec!["beta"], vec![]]).await;
+    let state = server.app_state().await;
+    let (status, body) = set_repeating(&server, &w, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    finish(&state).await;
+    let before = entries(&server, &w).await;
+    assert_eq!(before.len(), 2);
+
+    // An item saved after the flip gets the same kind of id in the table and in Git.
+    let saved = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list),
+        Some(json!({
+            "values": { (w.title.to_string()): "Late" },
+            "groups": { (w.group.to_string()): [{
+                "values": { (w.note.to_string()): "zeta" }, "groups": {}
+            }] },
+        })),
+    )
+    .await;
+    // (The group is repeating now: a new item's entry gets a fresh id, which Git keeps.)
+    assert_eq!(saved.0, StatusCode::CREATED, "{}", saved.1);
+    let before = entries(&server, &w).await;
+
+    // Lose the tables and rebuild them from Git: the same entries, with the same ids.
+    let table = item_table(&server, w.list).await;
+    let group = group_table(&server, &w).await.unwrap();
+    for name in [&group, &table] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("drop table if exists {name} cascade")))
+            .execute(server.records_db().test_pool())
+            .await
+            .unwrap();
+    }
+    server::lists::reconcile::repair_list(&state, w.list)
+        .await
+        .unwrap();
+
+    assert_eq!(entries(&server, &w).await, before);
+}
+
+#[tokio::test]
+async fn flip_with_nested_group_is_refused() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let (note, outer, inner) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    new_column(&server, &root, note, "Note", text_kind()).await;
+    let content_type = Uuid::new_v4();
+    let nested = |repeating: bool| {
+        json!({
+            "id": outer,
+            "name": "Outer",
+            "repeating": repeating,
+            "fields": [],
+            "groups": [{
+                "id": inner,
+                "name": "Inner",
+                "repeating": false,
+                "fields": [field(note)],
+                "groups": [],
+            }],
+        })
+    };
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": content_type,
+            "name": "Nested",
+            "description": "",
+            "parent": null,
+            "fields": [],
+            "groups": [nested(false)],
+            "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{content_type}"),
+        Some(json!({ "version": 1, "groups": [nested(true)] })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "kind_change_not_yet");
+    // Nothing was saved.
+    let (_, types) = server.store().read_schema().unwrap();
+    let stored = types.iter().find(|record| record.id == content_type).unwrap();
+    assert_eq!(stored.version, 1);
+    assert!(!stored.groups[0].repeating);
+}

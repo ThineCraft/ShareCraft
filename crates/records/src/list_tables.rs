@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use crate::events::record;
 use crate::list_migrations::unfinished_classes_on;
-use crate::{AccessError, Db, DbError, Flag, NewEvent, NodeKind, Perms, RuleKind};
+use crate::{
+    AccessError, Db, DbError, Flag, FlipSpec, GroupFlip, NewEvent, NodeKind, Perms, RuleKind,
+};
 
 /// How many flags a switched-off rule takes off items in one transaction.
 const CLEAR_BATCH: i64 = 10_000;
@@ -272,6 +274,9 @@ pub struct ListMap {
     /// Whether a refill of the item rows from Git is still to be done (columns were added): rule
     /// scans wait for it, or they would judge empty rows that are about to be filled.
     pub refill_pending: bool,
+    /// The group flips (single to repeating or back) that are finished, oldest first: a rebuild
+    /// from Git reads an item saved before one in the shape the group had then.
+    pub flips: Vec<GroupFlip>,
 }
 
 /// One value bound into a generated list column.
@@ -312,6 +317,16 @@ pub struct GroupRow {
     pub values: Vec<(String, SqlValue)>,
 }
 
+/// The entries a save writes into the new group table of a group flip that is copying: the item's
+/// rows in that table are replaced by `rows`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DualGroup {
+    /// The generated group table, which the group's map does not name yet.
+    pub table: String,
+    /// The item's entries there, none when the group has no value.
+    pub rows: Vec<GroupRow>,
+}
+
 /// The generated item row and repeating-group rows for one complete item.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowSet {
@@ -334,6 +349,9 @@ pub struct RowSet {
     /// Converted values for the new columns of migrations that are copying, written in the same
     /// statement as `item`: physical column and value.
     pub dual: Vec<(String, SqlValue)>,
+    /// The entries of the new group tables of group flips that are copying, written with the
+    /// item's own group rows.
+    pub dual_groups: Vec<DualGroup>,
     /// The `unconverted` flags this item has for the columns in `flag_scope`.
     pub flags: Vec<Flag>,
     /// The columns whose `unconverted` flag this row set decides: a flag on one of them that is
@@ -404,6 +422,14 @@ async fn insert_repaired_item(
     }
     item_query.push(")").build().execute(&mut **tx).await?;
 
+    for dual in &rows.dual_groups {
+        if !safe_table(&dual.table) {
+            return Err(DbError::new("unsafe generated group table identifier"));
+        }
+        for group in &dual.rows {
+            insert_entry(tx, &dual.table, rows.id, group).await?;
+        }
+    }
     for group in &rows.groups {
         let physical = physicals
             .get(&group.group)
@@ -430,6 +456,36 @@ async fn insert_repaired_item(
         }
         group_query.push(")").build().execute(&mut **tx).await?;
     }
+    Ok(())
+}
+
+/// Inserts one entry row into a group table, in the shape the item's own group rows have.
+async fn insert_entry(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &str,
+    item: Uuid,
+    group: &GroupRow,
+) -> Result<(), DbError> {
+    let mut query = QueryBuilder::<Postgres>::new(format!(
+        "insert into {table} (id, item_id, parent_entry_id, pos"
+    ));
+    for (column, _) in &group.values {
+        query.push(", ").push(column);
+    }
+    query.push(") values (");
+    query
+        .push_bind(group.id)
+        .push(", ")
+        .push_bind(item)
+        .push(", ")
+        .push_bind(group.parent_entry_id)
+        .push(", ")
+        .push_bind(group.pos);
+    for (column, value) in &group.values {
+        query.push(", ");
+        set_value(&mut query, column, value).map_err(|error| DbError::new(error.to_string()))?;
+    }
+    query.push(")").build().execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -662,6 +718,21 @@ pub enum StructureStep {
         /// The rule.
         rule: RuleKind,
     },
+    /// Start switching a group between single and repeating.
+    ///
+    /// Makes the group's new places (its table, or new item-table columns) and records the
+    /// migration in one transaction. Nothing is mapped: the list keeps being served in the old
+    /// shape until the migration switches (see `list_migrations::flips`).
+    StartGroupFlip {
+        /// The list.
+        list: Uuid,
+        /// The list item-table number.
+        table_no: i32,
+        /// The group.
+        group: Uuid,
+        /// What the flip does: its direction, the group table's number and the fields' numbers.
+        spec: FlipSpec,
+    },
 }
 
 impl StructureStep {
@@ -828,7 +899,7 @@ impl StructureStep {
                 }
                 Some(sql)
             }
-            Self::FlagRule { .. } | Self::ClearRule { .. } => None,
+            Self::FlagRule { .. } | Self::ClearRule { .. } | Self::StartGroupFlip { .. } => None,
         }
     }
 
@@ -866,6 +937,7 @@ impl StructureStep {
                 | Self::CreateGroupIndex { .. }
                 | Self::FlagRule { .. }
                 | Self::ClearRule { .. }
+                | Self::StartGroupFlip { .. }
         )
     }
 
@@ -927,7 +999,10 @@ impl StructureStep {
             | Self::CreateGroupIndex { .. }
             | Self::DropGroup { .. }
             | Self::FlagRule { .. }
-            | Self::ClearRule { .. } => (0, 0, 0, 0),
+            | Self::ClearRule { .. }
+            // The group's table and columns are not counted: nothing is refilled from Git for a
+            // flip, the copy fills them.
+            | Self::StartGroupFlip { .. } => (0, 0, 0, 0),
         }
     }
 }
@@ -1691,8 +1766,10 @@ impl Db {
             || rows
                 .groups
                 .iter()
+                .chain(rows.dual_groups.iter().flat_map(|dual| &dual.rows))
                 .flat_map(|group| &group.values)
                 .any(|(column, _)| !safe_column(column))
+            || rows.dual_groups.iter().any(|dual| !safe_table(&dual.table))
         {
             return Err(failed(DbError::new(
                 "unsafe generated identifier in list item rows",
@@ -1782,6 +1859,23 @@ impl Db {
                 .execute(&mut *tx)
                 .await,
             )?;
+        }
+        // The new group tables of flips that are copying: this save's entries replace the item's.
+        for dual in &rows.dual_groups {
+            classify(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "delete from {} where item_id = $1",
+                    dual.table
+                )))
+                .bind(rows.id)
+                .execute(&mut *tx)
+                .await,
+            )?;
+            for group in &dual.rows {
+                insert_entry(&mut tx, &dual.table, rows.id, group)
+                    .await
+                    .map_err(failed)?;
+            }
         }
         let physicals: HashMap<Uuid, String> = mappings.into_iter().collect();
         for group in &rows.groups {
@@ -2069,6 +2163,7 @@ impl Db {
         }
 
         let rules = self.applied_rules(list).await?;
+        let flips = self.finished_flips(list).await?;
         let refill_pending: bool =
             sqlx::query_scalar("select refill_generation is not null from lists where id = $1")
                 .bind(list)
@@ -2085,6 +2180,7 @@ impl Db {
             groups,
             rules,
             refill_pending,
+            flips,
         })
     }
 
@@ -2572,6 +2668,12 @@ impl Db {
                 column,
                 rule,
             } => return self.stop_rule(list, *table_no, *column, *rule).await,
+            StructureStep::StartGroupFlip {
+                table_no,
+                group,
+                spec,
+                ..
+            } => return self.start_group_flip(list, *table_no, *group, spec).await,
             _ => {}
         }
         // Counted before the column is added: the ALTER's exclusive lock would block every reader
@@ -2704,7 +2806,8 @@ async fn apply_map(
         | StructureStep::DropIndex { .. }
         | StructureStep::CreateGroupIndex { .. }
         | StructureStep::FlagRule { .. }
-        | StructureStep::ClearRule { .. } => {}
+        | StructureStep::ClearRule { .. }
+        | StructureStep::StartGroupFlip { .. } => {}
     }
     Ok(())
 }
@@ -3235,6 +3338,7 @@ mod tests {
             groups: HashMap::new(),
             rules: Vec::new(),
             refill_pending: false,
+            flips: Vec::new(),
         };
         let item = page_item(
             map.list,

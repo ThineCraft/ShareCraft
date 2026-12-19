@@ -699,62 +699,6 @@ async fn definition_names_and_decimal_limit_are_checked() {
 }
 
 #[tokio::test]
-async fn repeating_group_change_is_refused_for_now() {
-    let server = spawn_server().await;
-    let root = server.admin("Root").await;
-    let type_id = Uuid::new_v4();
-    let group_id = Uuid::new_v4();
-    new_type(
-        &server,
-        &root,
-        None,
-        base_type(
-            type_id,
-            "Order",
-            Vec::new(),
-            vec![json!({
-                "id": group_id,
-                "name": "Details",
-                "repeating": false,
-                "fields": [],
-                "groups": [],
-            })],
-        ),
-    )
-    .await;
-
-    let (status, body) = call(
-        &server,
-        &root,
-        Method::PUT,
-        &format!("/api/types/{type_id}"),
-        Some(json!({
-            "version": 1,
-            "groups": [{
-                "id": group_id,
-                "name": "Details",
-                "repeating": true,
-                "fields": [],
-                "groups": [],
-            }],
-        })),
-    )
-    .await;
-
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Some("kind_change_not_yet")
-        )
-    );
-    let (_, types) = server.store().read_schema().unwrap();
-    let stored = types.iter().find(|record| record.id == type_id).unwrap();
-    assert_eq!(stored.version, 1);
-    assert!(!stored.groups[0].repeating);
-}
-
-#[tokio::test]
 async fn stale_type_version_is_409() {
     let server = spawn_server().await;
     let root = server.admin("Root").await;

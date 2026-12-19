@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use records::{ActiveMigration, Flag, FlagReason, GroupRow, ListMap, RowSet, SqlValue};
+use records::{
+    ActiveMigration, DualGroup, Flag, FlagReason, FlipSpec, GroupRow, ListMap, RowSet, SqlValue,
+    flip_entry_id,
+};
 use revisions::{Author, ColumnKind, ItemRecord, Stamp, TypeRef};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -10,7 +13,7 @@ use table_core::convert::{ConvertRule, Converted, convert};
 use table_core::{MAX_GROUP_ENTRIES, check_plain, missing};
 use uuid::Uuid;
 
-use super::upgrade::upgrade_item;
+use super::upgrade::{needs_group_upgrade, upgrade_item_with};
 use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 
 /// The complete item values sent by a create or update request.
@@ -68,6 +71,23 @@ impl CheckedItem {
         } else if self.changed {
             self.item.modified = Some(stamp.clone());
         }
+        // A single group that is becoming repeating keeps, as its one entry's id, the id the copy
+        // gives the entry, so Git and the new table agree on it.
+        for migration in active
+            .iter()
+            .filter(|migration| migration.kind == "group" && migration.writes_both())
+        {
+            if migration.flip().is_some_and(|spec| spec.to_repeating)
+                && let Some(Value::Array(entries)) =
+                    self.item.groups.get_mut(&migration.old_id.to_string())
+                && let Some(Value::Object(entry)) = entries.first_mut()
+            {
+                entry.insert(
+                    "id".into(),
+                    Value::String(flip_entry_id(id, migration.old_id).to_string()),
+                );
+            }
+        }
         let rows = rows_for_record(resolved, map, &self.item, active)?;
         Ok((self.item, rows))
     }
@@ -92,9 +112,11 @@ pub(crate) fn rows_for_record(
     let latest = item.modified.as_ref().unwrap_or(&item.created);
     let modified_by = Uuid::parse_str(&latest.by.id).map_err(|_| ListError::Unavailable)?;
     // Repair builds rows from what Git holds, which may still be under a replaced column.
-    let upgraded = (!resolved.replaced.is_empty()).then(|| {
+    let upgraded = (!resolved.replaced.is_empty()
+        || needs_group_upgrade(resolved, &map.flips, item))
+    .then(|| {
         let mut copy = item.clone();
-        let failed = upgrade_item(resolved, &mut copy);
+        let failed = upgrade_item_with(resolved, &map.flips, &mut copy);
         (copy, failed)
     });
     let (item, failed) = match &upgraded {
@@ -133,7 +155,39 @@ pub(crate) fn rows_for_record(
             });
         }
     }
+    // A single group that has been flipped, or is being: a save decides its flag.
+    for group in resolved.root.groups.iter().filter(|group| !group.repeating) {
+        if (map.flips.iter().any(|flip| flip.group == group.id)
+            || active
+                .iter()
+                .any(|migration| migration.kind == "group" && migration.old_id == group.id))
+            && !flag_scope.contains(&group.id)
+        {
+            flag_scope.push(group.id);
+        }
+    }
     let mut dual = Vec::new();
+    let mut dual_groups = Vec::new();
+    for migration in active
+        .iter()
+        .filter(|migration| migration.kind == "group" && migration.writes_both())
+    {
+        if let Some(spec) = migration.flip() {
+            flip_write(
+                &FlipWrite {
+                    migration,
+                    spec: &spec,
+                    resolved,
+                    table_no: map.table_no,
+                    item,
+                },
+                &mut dual,
+                &mut dual_groups,
+                &mut flags,
+                &mut flag_scope,
+            )?;
+        }
+    }
     for migration in active.iter().filter(|migration| {
         migration.kind == "column"
             && migration.writes_both()
@@ -185,10 +239,107 @@ pub(crate) fn rows_for_record(
         item: item_values,
         groups: group_rows,
         dual,
+        dual_groups,
         flags,
         flag_scope,
         planned: Some(planned),
     })
+}
+
+/// What a save needs to write for a group flip that is copying.
+struct FlipWrite<'a> {
+    migration: &'a ActiveMigration,
+    spec: &'a FlipSpec,
+    resolved: &'a ResolvedType,
+    table_no: i32,
+    item: &'a ItemRecord,
+}
+
+/// What a save writes for a group flip that is copying, besides what it writes for the group as it
+/// is mapped now.
+///
+/// Becoming repeating: the item's one entry (when it holds a value) goes into the new group
+/// table, as the copy writes it. Becoming single: the first entry's values go into the new
+/// item-table columns, and an item with more entries is flagged with the others as the old value.
+/// The save decides the group's flag either way.
+fn flip_write(
+    write: &FlipWrite<'_>,
+    dual: &mut Vec<(String, SqlValue)>,
+    dual_groups: &mut Vec<DualGroup>,
+    flags: &mut Vec<Flag>,
+    flag_scope: &mut Vec<Uuid>,
+) -> Result<(), ListError> {
+    let FlipWrite {
+        migration,
+        spec,
+        resolved,
+        table_no,
+        item,
+    } = write;
+    let group = migration.old_id;
+    let Some(definition) = resolved.group(group) else {
+        return Ok(());
+    };
+    if !flag_scope.contains(&group) {
+        flag_scope.push(group);
+    }
+    let entries = item
+        .groups
+        .get(&group.to_string())
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let first = entries
+        .first()
+        .and_then(|entry| entry.get("values"))
+        .and_then(Value::as_object);
+    let mut columns = Vec::new();
+    let mut any = false;
+    for field in &spec.fields {
+        let Some(known) = definition
+            .fields
+            .iter()
+            .find(|known| known.column.id == field.column)
+        else {
+            continue;
+        };
+        let value = first
+            .and_then(|values| values.get(&field.column.to_string()))
+            .unwrap_or(&Value::Null);
+        any |= !value.is_null();
+        let (stored, shown) = sql_value(&known.column.kind, value)?;
+        if let Some(shown) = shown {
+            columns.push((format!("c_{}_shown", field.to), shown));
+        }
+        columns.push((format!("c_{}", field.to), stored));
+    }
+    if spec.to_repeating {
+        let rows = match first {
+            Some(_) if any => vec![GroupRow {
+                group,
+                id: flip_entry_id(item.id, group),
+                parent_entry_id: None,
+                pos: 0,
+                values: columns,
+            }],
+            _ => Vec::new(),
+        };
+        dual_groups.push(DualGroup {
+            table: format!("lt_{table_no}_g_{}", spec.group_no),
+            rows,
+        });
+    } else {
+        dual.extend(columns);
+        if let Some(others) = entries.get(1..).filter(|others| !others.is_empty()) {
+            flags.push(Flag {
+                item: item.id,
+                column: group,
+                reason: FlagReason::Unconverted,
+                old_value: Some(Value::Array(others.to_vec())),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The columns of the item level (and of single groups, which live in the item table) that are
@@ -1066,6 +1217,7 @@ mod tests {
             groups: HashMap::new(),
             rules: Vec::new(),
             refill_pending: false,
+            flips: Vec::new(),
         };
 
         assert!(matches!(

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use collab_core::ids::NodeId;
 use records::{
-    ActiveMigration, Applied, ColumnMap, GroupMap, ListMap, Location, MigrationState, NewEvent,
-    RuleKind, StructureStep, needs_column_refill, pg_type,
+    ActiveMigration, Applied, ColumnMap, FlipField, FlipSpec, GroupMap, ListMap, Location,
+    MigrationState, NewEvent, RuleKind, StructureStep, needs_column_refill, pg_type,
 };
 use revisions::ColumnRecord;
 use serde_json::json;
@@ -309,6 +309,7 @@ fn rule_steps(
     if active
         .iter()
         .any(|migration| migration.kind == "column" && migration.old_id == column)
+        || flipping(active, column)
     {
         return (Vec::new(), field.uses.unique && !existing.unique);
     }
@@ -379,6 +380,47 @@ fn rule_steps(
         steps.extend(starts.into_iter().take(1));
     }
     (steps, unique_waits)
+}
+
+/// A group at the item level that the type has made repeating (or single) while the list still has
+/// it the other way round.
+struct WantedFlip {
+    group: Uuid,
+    to_repeating: bool,
+    fields: Vec<ResolvedField>,
+}
+
+/// The type with each group that is to be flipped as the list has it now, and the flips wanted.
+///
+/// Only a group directly under the item, with no groups of its own, is flipped (anything else is
+/// left as the type has it, and planning refuses it). Until the flip switches, the list is served
+/// and planned as it was: the group keeps its table, or its place in the item table.
+fn without_flips(resolved: &ResolvedType, map: &ListMap) -> (ResolvedType, Vec<WantedFlip>) {
+    let mut adjusted = resolved.clone();
+    let mut flips = Vec::new();
+    for group in &mut adjusted.root.groups {
+        let Some(existing) = map.groups.get(&group.id) else {
+            continue;
+        };
+        if existing.repeating != group.repeating && group.groups.is_empty() {
+            flips.push(WantedFlip {
+                group: group.id,
+                to_repeating: group.repeating,
+                fields: group.fields.clone(),
+            });
+            group.repeating = existing.repeating;
+        }
+    }
+    (adjusted, flips)
+}
+
+/// Whether a group migration that has not ended moves this column.
+fn flipping(active: &[ActiveMigration], column: Uuid) -> bool {
+    active.iter().any(|migration| {
+        migration
+            .flip()
+            .is_some_and(|spec| spec.fields.iter().any(|field| field.column == column))
+    })
 }
 
 /// What the plan does for a wanted column that has no mapping.
@@ -466,6 +508,16 @@ pub fn serving_type(
     if !resolved.replaced.is_empty() {
         serve_group(&mut serving.root, resolved, map, active, columns);
     }
+    // A group the type has made repeating (or single) is served as the list has it until the
+    // flip switches.
+    for group in &mut serving.root.groups {
+        if let Some(existing) = map.groups.get(&group.id)
+            && existing.repeating != group.repeating
+            && group.groups.is_empty()
+        {
+            group.repeating = existing.repeating;
+        }
+    }
     serving
 }
 
@@ -522,6 +574,10 @@ pub fn plan_structure(
         steps.push(StructureStep::create_item_table(map.table_no));
     }
 
+    // A group to be switched between single and repeating is planned as the list has it; the
+    // switch itself is a migration, started below.
+    let (adjusted, flips) = without_flips(resolved, map);
+    let resolved = &adjusted;
     let mut groups = PlannedGroups::new(map.next_group);
     for group in &resolved.root.groups {
         groups.visit(group, None, map)?;
@@ -697,8 +753,78 @@ pub fn plan_structure(
             map: group,
         });
     }
+    let mut next_group = groups.next_group;
+    for flip in flips {
+        if let Some(step) = start_flip(&flip, map, active, &mut next_column, &mut next_group) {
+            steps.push(step);
+        }
+    }
     steps.append(&mut indexes);
     Ok(steps)
+}
+
+/// The step that starts a flip, once every field of the group is where the list has the group now
+/// and none is being copied elsewhere. A flip already running (or failed, which keeps the list as
+/// it was until the job is retried) is left alone, and one that is not ready yet is planned again
+/// when the fields it waits for are in place.
+fn start_flip(
+    flip: &WantedFlip,
+    map: &ListMap,
+    active: &[ActiveMigration],
+    next_column: &mut i32,
+    next_group: &mut i32,
+) -> Option<StructureStep> {
+    if active
+        .iter()
+        .any(|migration| migration.kind == "group" && migration.old_id == flip.group)
+    {
+        return None;
+    }
+    let now = map.groups.get(&flip.group)?;
+    let mut mapped = Vec::with_capacity(flip.fields.len());
+    for field in &flip.fields {
+        let column = map.columns.get(&field.column.id)?;
+        let place = now.repeating.then_some(flip.group);
+        if column.group != place
+            || active.iter().any(|migration| {
+                migration.kind == "column"
+                    && (migration.old_id == field.column.id || migration.new_id == field.column.id)
+            })
+        {
+            return None;
+        }
+        mapped.push(column);
+    }
+    let group_no = if flip.to_repeating {
+        let number = *next_group;
+        *next_group += 1;
+        number
+    } else {
+        now.group_no?
+    };
+    let mut fields = Vec::with_capacity(mapped.len());
+    for (column, field) in mapped.into_iter().zip(&flip.fields) {
+        let (data_type, shown) = pg_type(&field.column.kind);
+        fields.push(FlipField {
+            column: field.column.id,
+            from: column.column_no,
+            to: *next_column,
+            pg_type: data_type.into(),
+            shown,
+        });
+        *next_column += 1;
+    }
+    Some(StructureStep::StartGroupFlip {
+        list: map.list,
+        table_no: map.table_no,
+        group: flip.group,
+        spec: FlipSpec {
+            to_repeating: flip.to_repeating,
+            group_no,
+            fields,
+            started: String::new(),
+        },
+    })
 }
 
 /// Applies one list's resolved content type to its generated PostgreSQL tables.
@@ -780,6 +906,18 @@ pub async fn apply_structure_for_repair(
                     .await?;
                 }
                 if let Some(finished) = passes.applied(applied) {
+                    // A group flip waits for its fields to be in place: when this pass put them
+                    // there, the next one starts the flip.
+                    if finished
+                        && !steps.is_empty()
+                        && current_plan(state, list)
+                            .await?
+                            .1
+                            .iter()
+                            .any(|step| matches!(step, StructureStep::StartGroupFlip { .. }))
+                    {
+                        continue;
+                    }
                     let map = finished.then(|| map_after_steps(map, &steps));
                     return Ok((finished, map, tables_created, refill_generation));
                 }
@@ -844,6 +982,15 @@ fn map_after_steps(mut map: ListMap, steps: &[StructureStep]) -> ListMap {
                 // The new column is not mapped until the switch.
                 map.next_column = map.next_column.max(target_column_no.saturating_add(1));
             }
+            StructureStep::StartGroupFlip { spec, .. } => {
+                // The new places are not mapped until the switch; only their numbers are spent.
+                if let Some(highest) = spec.fields.iter().map(|field| field.to).max() {
+                    map.next_column = map.next_column.max(highest.saturating_add(1));
+                }
+                if spec.to_repeating {
+                    map.next_group = map.next_group.max(spec.group_no.saturating_add(1));
+                }
+            }
             // A started rule is applied when its scan finishes, not before.
             StructureStep::FlagRule { .. } => {}
             StructureStep::ClearRule { column, rule, .. } => {
@@ -898,7 +1045,9 @@ async fn current_plan(
 fn holds_for_turn(step: &StructureStep) -> bool {
     matches!(
         step,
-        StructureStep::StartMigration { .. } | StructureStep::FlagRule { .. }
+        StructureStep::StartMigration { .. }
+            | StructureStep::FlagRule { .. }
+            | StructureStep::StartGroupFlip { .. }
     )
 }
 
@@ -1140,6 +1289,7 @@ mod tests {
             groups: HashMap::new(),
             rules: Vec::new(),
             refill_pending: false,
+            flips: Vec::new(),
         }
     }
 
@@ -1771,7 +1921,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_rejects_changed_group_repeating_flag_without_partial_steps() {
+    fn plan_rejects_changed_repeating_flag_of_a_group_with_groups_without_partial_steps() {
         let mut map = empty_map();
         map.item_exists = true;
         map.groups.insert(
@@ -1785,7 +1935,9 @@ mod tests {
                 parent_indexed: false,
             },
         );
-        let changed = group(20, true, vec![text(12)], Vec::new());
+        // Only a group without groups of its own is switched: this one is refused.
+        let inner = group(21, false, vec![text(13)], Vec::new());
+        let changed = group(20, true, vec![text(12)], vec![inner]);
 
         let result = plan_structure(&resolved(Vec::new(), vec![changed]), &map, &[]);
 

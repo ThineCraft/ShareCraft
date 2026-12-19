@@ -24,6 +24,7 @@
 //! Any other error stops the migration as `failed` (event `list.migration.failed`); saves stop
 //! writing the new column and the list keeps being served with the old one.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -317,6 +318,7 @@ async fn step_once(
     let outcome = match migration.state {
         MigrationState::Done | MigrationState::Failed => return Ok((migration.state, false)),
         _ if migration.kind == "rule" => rule_step(state, &migration).await,
+        _ if migration.kind == "group" => flip_step(state, &migration).await,
         MigrationState::Copying | MigrationState::Indexing | MigrationState::Switching => {
             before_switch(state, &migration).await
         }
@@ -426,6 +428,131 @@ async fn rule_step(state: &AppState, migration: &ActiveMigration) -> Result<bool
         }
         _ => Ok(false),
     }
+}
+
+/// One step of a group flip (see `records::list_migrations::flips`): a batch of the copy, the
+/// switch, or the drop of the old places.
+///
+/// A flip the type no longer asks of the group (it was changed back, or the group was taken out)
+/// is given up before its switch, as `abandoned`.
+async fn flip_step(state: &AppState, migration: &ActiveMigration) -> Result<bool, Trouble> {
+    let db = state.db();
+    let Some(spec) = migration.flip() else {
+        return Err(Trouble::Failed(
+            "the migration's flip cannot be read".into(),
+        ));
+    };
+    if migration.state == MigrationState::Dropping {
+        db.drop_group_flip_old(migration).await?;
+        db.set_migration_state(migration.id, MigrationState::Done, None)
+            .await?;
+        announce(state, migration, MigrationState::Done).await?;
+        return Ok(true);
+    }
+    let row = db
+        .list(migration.list_id)
+        .await?
+        .ok_or_else(|| Trouble::Failed("the list is gone".into()))?;
+    let wanted = match super::schema::resolved(state, row.content_type).await {
+        Ok(asked) => asked
+            .group(migration.old_id)
+            .is_some_and(|group| group.repeating == spec.to_repeating),
+        // A broken or unreadable type is not this migration's fault: wait for it to be mended.
+        Err(ListError::Structure(_) | ListError::TypeBroken | ListError::Git(_)) => {
+            return Err(Trouble::Retry);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !wanted {
+        if db.abandon_group_flip(migration).await? {
+            announce(state, migration, MigrationState::Failed).await?;
+        }
+        return Ok(true);
+    }
+    match migration.state {
+        MigrationState::Copying => copy_flip(state, migration).await,
+        MigrationState::Indexing => {
+            db.set_migration_state(migration.id, MigrationState::Switching, None)
+                .await?;
+            Ok(true)
+        }
+        MigrationState::Switching => {
+            let switched = db
+                .with_list_structure_lock(migration.list_id, |_| async {
+                    db.switch_group_flip(migration).await
+                })
+                .await?;
+            // Another structure run holds the list: the next tick tries again.
+            let Some(switched) = switched else {
+                return Err(Trouble::Retry);
+            };
+            if switched? {
+                state.lists_cache().invalidate_list(migration.list_id).await;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// One batch of a group flip: read the rows' ids and versions after `last_id`, write what each row
+/// holds into the group's new place. An empty read ends the copy.
+async fn copy_flip(state: &AppState, migration: &ActiveMigration) -> Result<bool, Trouble> {
+    let db = state.db();
+    let resolved = list_type(state, migration).await?;
+    // The group as the list is served now: its fields' kinds say how an extra entry is shown.
+    let kinds: HashMap<Uuid, ColumnKind> = resolved
+        .group(migration.old_id)
+        .map(|group| {
+            group
+                .fields
+                .iter()
+                .map(|field| (field.column.id, field.column.kind.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let describe = |column: Uuid, value: Option<Value>, shown: Option<String>| -> Value {
+        match kinds.get(&column) {
+            Some(kind) => source_json(kind, value, shown).unwrap_or(Value::Null),
+            None => value.unwrap_or(Value::Null),
+        }
+    };
+    let settings = &state.config().list_migration;
+    let limit = i64::try_from(settings.copy_batch.max(1)).unwrap_or(i64::MAX);
+    let batch = db
+        .flip_rows(migration, RowScope::After(migration.last_id), limit)
+        .await?;
+    if batch.is_empty() {
+        db.set_migration_state(migration.id, MigrationState::Switching, None)
+            .await?;
+        return Ok(true);
+    }
+    if let Some(pause) = &settings.after_read {
+        pause.hold().await;
+    }
+    let mut skipped = db
+        .write_flip_rows(migration, &batch, true, &describe)
+        .await?
+        .skipped_ids;
+    // A row saved since it was read wrote both places itself; one binned or restored needs
+    // reading again. A row that keeps changing is left to the saves that change it.
+    for _ in 0..RECOPY_ROUNDS {
+        if skipped.is_empty() {
+            break;
+        }
+        let again = db
+            .flip_rows(
+                migration,
+                RowScope::Ids(&skipped),
+                i64::try_from(skipped.len()).unwrap_or(i64::MAX),
+            )
+            .await?;
+        skipped = db
+            .write_flip_rows(migration, &again, false, &describe)
+            .await?
+            .skipped_ids;
+    }
+    Ok(true)
 }
 
 /// Ends a rule migration: the rule is applied. The list's structure is planned again, because
@@ -638,14 +765,19 @@ async fn fail(state: &AppState, migration: &ActiveMigration, error: &str) -> Res
     // best effort and comes after the announcement: one that cannot be dropped now (a lock held
     // on the table) is left for `sweep_failed_indexes` on a later tick. A rule migration has no
     // new column: the indexes on its column are the column's own and stay.
-    if current.state != MigrationState::Dropping
-        && migration.kind != "rule"
-        && let Err(error) = db.drop_migration_index(migration).await
-    {
-        eprintln!(
-            "sharecraft-server: the index of failed list migration {} stays for now: {error}",
-            migration.id
-        );
+    if current.state != MigrationState::Dropping {
+        let dropped = match migration.kind.as_str() {
+            "rule" => Ok(()),
+            // A group flip that never switched leaves its new table or columns behind.
+            "group" => db.drop_group_flip_new(migration).await,
+            _ => db.drop_migration_index(migration).await,
+        };
+        if let Err(error) = dropped {
+            eprintln!(
+                "sharecraft-server: what failed list migration {} made stays for now: {error}",
+                migration.id
+            );
+        }
     }
     Ok(())
 }

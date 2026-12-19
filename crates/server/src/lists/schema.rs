@@ -815,7 +815,7 @@ pub async fn change_type(
     validate_parent_level(&record, &types)?;
     types.insert(record.id, record.clone());
     let changed_resolved = resolve_for_save(record.id, &types, &columns)?;
-    if repeating_changed(&before_resolved.root, &changed_resolved.root) {
+    if flip_unsupported(&before_resolved.root, &changed_resolved.root) {
         return Err(ListError::KindChange);
     }
     for descendant in descendants_of(record.id, &types) {
@@ -1238,7 +1238,7 @@ pub(super) fn rule_turned_on(before: &ResolvedType, after: &ResolvedType) -> boo
             })
         }) || group.groups.iter().any(|child| walk(child, before))
     }
-    walk(&after.root, before)
+    walk(&after.root, before) || repeating_changed(&before.root, &after.root)
 }
 
 /// The authoritative columns and content types read once, for resolving several types.
@@ -1336,7 +1336,7 @@ pub async fn guard_list_with_schema(
     let resolved = match schema {
         Some(schema) => {
             let resolved = schema.resolve(row.content_type)?;
-            if resolved.replaced.is_empty() {
+            if resolved.replaced.is_empty() && resolved.root.groups.is_empty() {
                 resolved
             } else {
                 let active = state.db().active_migrations(list).await?;
@@ -1725,15 +1725,42 @@ fn validate_parent_level(
     }
 }
 
-fn repeating_changed(before: &super::ResolvedGroup, after: &super::ResolvedGroup) -> bool {
+/// The groups whose repeating flag differs between the two structures.
+fn repeating_flips(before: &super::ResolvedGroup, after: &super::ResolvedGroup) -> Vec<Uuid> {
     let mut before_groups = HashMap::new();
     let mut after_groups = HashMap::new();
     collect_repeating(&before.groups, &mut before_groups);
     collect_repeating(&after.groups, &mut after_groups);
-    before_groups.iter().any(|(id, repeating)| {
-        after_groups
-            .get(id)
-            .is_some_and(|after_repeating| *after_repeating != *repeating)
+    before_groups
+        .iter()
+        .filter(|(id, repeating)| {
+            after_groups
+                .get(id)
+                .is_some_and(|after_repeating| after_repeating != *repeating)
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Whether a group is made repeating or single.
+pub(super) fn repeating_changed(
+    before: &super::ResolvedGroup,
+    after: &super::ResolvedGroup,
+) -> bool {
+    !repeating_flips(before, after).is_empty()
+}
+
+/// Whether a group is switched that cannot be: only a group directly under the item, with no
+/// groups of its own (before or after), is moved between its table and the item table.
+fn flip_unsupported(before: &super::ResolvedGroup, after: &super::ResolvedGroup) -> bool {
+    repeating_flips(before, after).into_iter().any(|id| {
+        let plain = |root: &super::ResolvedGroup| {
+            root.groups
+                .iter()
+                .find(|group| group.id == id)
+                .is_some_and(|group| group.groups.is_empty())
+        };
+        !(plain(before) && plain(after))
     })
 }
 

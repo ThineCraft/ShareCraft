@@ -7,10 +7,13 @@
 
 use std::collections::HashMap;
 
+use records::{GroupFlip, flip_entry_id};
 use revisions::ItemRecord;
 use serde_json::{Map, Value};
 use table_core::convert::{ConvertRule, Converted, compose, convert};
 use table_core::{Replacement, ResolvedGroup, ResolvedType};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 /// A value that did not convert: the new column is left empty and the old value is kept to show.
@@ -24,6 +27,96 @@ pub struct Unconverted {
 
 /// Where a new column's value can come from: an older column and the rule from it, nearest first.
 type Sources = Vec<(Uuid, ConvertRule)>;
+
+/// [`upgrade_item`], and the same for the groups the list has switched between single and
+/// repeating: `flips` are the list's finished switches (see [`records::ListMap::flips`]).
+///
+/// * A single group an item holds several entries of (it was repeating when the item was saved)
+///   keeps its first entry; the others are reported as unconverted under the group's id, as one
+///   array, the same old value the copy of the group's table flags.
+/// * A repeating group an item holds one entry of, saved before the group became repeating, gives
+///   that entry the lasting id the copy gave it, or no entry when it holds no value.
+pub fn upgrade_item_with(
+    resolved: &ResolvedType,
+    flips: &[GroupFlip],
+    item: &mut ItemRecord,
+) -> Vec<Unconverted> {
+    let mut failed = upgrade_item(resolved, item);
+    failed.extend(upgrade_single_groups(resolved, item));
+    upgrade_repeating_groups(resolved, flips, item);
+    failed
+}
+
+/// Whether [`upgrade_item_with`] would change the item in a group: a cheap look, so a save does not
+/// copy an item it has nothing to do to.
+#[must_use]
+pub fn needs_group_upgrade(resolved: &ResolvedType, flips: &[GroupFlip], item: &ItemRecord) -> bool {
+    resolved.root.groups.iter().any(|group| {
+        let entries = item
+            .groups
+            .get(&group.id.to_string())
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if group.repeating {
+            entries == 1 && flipped_before(flips, group.id, item).is_some()
+        } else {
+            entries > 1
+        }
+    })
+}
+
+/// A single group at the item level keeps its first entry; the others are the old value.
+fn upgrade_single_groups(resolved: &ResolvedType, item: &mut ItemRecord) -> Vec<Unconverted> {
+    let mut failed = Vec::new();
+    for group in resolved.root.groups.iter().filter(|group| !group.repeating) {
+        let Some(Value::Array(entries)) = item.groups.get_mut(&group.id.to_string()) else {
+            continue;
+        };
+        if entries.len() > 1 {
+            failed.push(Unconverted {
+                column: group.id,
+                old: Value::Array(entries.split_off(1)),
+            });
+        }
+    }
+    failed
+}
+
+/// When the group's last flip to repeating started, when the item was saved before it.
+fn flipped_before(flips: &[GroupFlip], group: Uuid, item: &ItemRecord) -> Option<()> {
+    let latest = flips.iter().rev().find(|flip| flip.group == group)?;
+    if !latest.to_repeating {
+        return None;
+    }
+    let parse = |text: &str| OffsetDateTime::parse(text, &Rfc3339).ok();
+    let saved = parse(&item.modified.as_ref().unwrap_or(&item.created).at)?;
+    (saved < parse(&latest.started)?).then_some(())
+}
+
+/// A repeating group's one old entry, from the time the group was single.
+fn upgrade_repeating_groups(resolved: &ResolvedType, flips: &[GroupFlip], item: &mut ItemRecord) {
+    for group in resolved.root.groups.iter().filter(|group| group.repeating) {
+        if flipped_before(flips, group.id, item).is_none() {
+            continue;
+        }
+        let id = flip_entry_id(item.id, group.id);
+        let Some(Value::Array(entries)) = item.groups.get_mut(&group.id.to_string()) else {
+            continue;
+        };
+        let [entry] = entries.as_mut_slice() else {
+            continue;
+        };
+        let empty = entry
+            .get("values")
+            .and_then(Value::as_object)
+            .is_none_or(|values| values.values().all(Value::is_null));
+        if empty {
+            entries.clear();
+        } else if let Some(entry) = entry.as_object_mut() {
+            entry.insert("id".into(), Value::String(id.to_string()));
+        }
+    }
+}
 
 /// Gives `item` a value under every column that replaces another, converted from the old column's
 /// value, and returns the values that could not be converted.
