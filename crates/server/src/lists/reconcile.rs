@@ -565,11 +565,27 @@ async fn repair_list_inner(
             Some(map) => map,
             None => state.db().list_map(list).await?,
         };
+        // A replaced column that is still being copied is stored from the column it replaces.
+        let active = state.db().active_migrations(list).await?;
+        let serving;
+        let resolved = if active.is_empty() || resolved.replaced.is_empty() {
+            &resolved
+        } else {
+            let columns = state
+                .db()
+                .columns(Some(row.site))
+                .await?
+                .into_iter()
+                .map(|column| (column.record.id, column.record))
+                .collect::<HashMap<_, _>>();
+            serving = tables::serving_type(&resolved, &map, &active, &columns);
+            &serving
+        };
         for item in changed {
             // A bin action records its time and actor in the item's `modified` stamp, the same
             // instant Task 10 mirrors into `modified_at`/`modified_by`, so the row is rebuilt
             // from the item file alone.
-            let rows = rows_for_record(&resolved, &map, &item.item)?;
+            let rows = rows_for_record(resolved, &map, &item.item)?;
             repairs.push(ListItemRepair {
                 version: item.version.revision.to_string(),
                 rows,

@@ -100,7 +100,7 @@ pub use list_query::{
 pub use list_schema::{ColumnRow, ListRepairState, ListRow, TypeRow};
 pub use list_tables::{
     Applied, ColumnMap, DueListItem, GroupMap, GroupRow, ListBinAction, ListBinRow, ListItemRepair,
-    ListMap, RowSet, SqlValue, StructureStep, WriteRefused, group_table, item_table,
+    ListMap, Location, RowSet, SqlValue, StructureStep, WriteRefused, group_table, item_table,
     needs_column_refill, pg_type,
 };
 pub use list_views::ViewWriteError;

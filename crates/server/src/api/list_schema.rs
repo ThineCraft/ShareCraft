@@ -217,6 +217,7 @@ pub(crate) struct TypeEditBody {
     fields: Option<Vec<FieldUse>>,
     groups: Option<Vec<GroupDef>>,
     changes: Option<Vec<TypeChange>>,
+    replaced: Option<Vec<revisions::Replacement>>,
 }
 
 /// `PUT /api/types/{id}`: writes one complete new type version from the supplied edits.
@@ -240,6 +241,7 @@ pub(crate) async fn change_type(
                 fields: body.fields,
                 groups: body.groups,
                 changes: body.changes,
+                replaced: body.replaced,
             },
             body.version,
         )

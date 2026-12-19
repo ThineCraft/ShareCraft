@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::schema::SchemaSnapshot;
+use super::tables::serving_type;
 use super::{ListError, ResolvedType};
 use crate::Checkpointer;
 
@@ -23,6 +24,15 @@ struct SchemaEntry {
 
 #[derive(Default)]
 struct MapEntries(HashMap<Uuid, (i64, Arc<ListMap>)>);
+
+struct ServingEntry {
+    generation: i64,
+    base: Arc<ResolvedType>,
+    serving: Arc<ResolvedType>,
+}
+
+#[derive(Default)]
+struct ServingEntries(HashMap<Uuid, ServingEntry>);
 
 #[derive(Default)]
 struct ViewEntries(HashMap<Uuid, (Option<RevisionId>, Arc<ListRecord>)>);
@@ -43,6 +53,7 @@ pub struct ListsCacheStats {
 pub struct ListsCache {
     schema: Mutex<Option<SchemaEntry>>,
     maps: Mutex<MapEntries>,
+    serving: Mutex<ServingEntries>,
     views: Mutex<ViewEntries>,
     schema_reads: AtomicU64,
     map_reads: AtomicU64,
@@ -89,6 +100,54 @@ impl ListsCache {
         let resolved = Arc::new(entry.snapshot.resolve(type_id)?);
         entry.resolved.insert(type_id, Arc::clone(&resolved));
         Ok(resolved)
+    }
+
+    /// The type a list is served with: its resolved type, except that a replacing column whose
+    /// copy has not switched yet shows the column it replaces (see [`serving_type`]).
+    ///
+    /// Made once for each structure generation and schema tip; a type without replacements is
+    /// returned as [`ListsCache::resolved`] has it.
+    pub async fn serving(
+        &self,
+        db: &Db,
+        store: Arc<dyn Checkpointer>,
+        list: Uuid,
+        type_id: Uuid,
+    ) -> Result<Arc<ResolvedType>, ListError> {
+        let resolved = self.resolved(db, store, type_id).await?;
+        if resolved.replaced.is_empty() {
+            return Ok(resolved);
+        }
+        let generation = db.list_structure_generation(list).await?;
+        if let Some(entry) = self.serving.lock().await.0.get(&list)
+            && entry.generation == generation
+            && Arc::ptr_eq(&entry.base, &resolved)
+        {
+            return Ok(Arc::clone(&entry.serving));
+        }
+        let active = db.active_migrations(list).await?;
+        let serving = if active.is_empty() {
+            Arc::clone(&resolved)
+        } else {
+            let map = self.map(db, list).await?;
+            let snapshot = {
+                let cached = self.schema.lock().await;
+                cached
+                    .as_ref()
+                    .map(|entry| Arc::clone(&entry.snapshot))
+                    .ok_or(ListError::Unavailable)?
+            };
+            Arc::new(serving_type(&resolved, &map, &active, snapshot.columns()))
+        };
+        self.serving.lock().await.0.insert(
+            list,
+            ServingEntry {
+                generation,
+                base: resolved,
+                serving: Arc::clone(&serving),
+            },
+        );
+        Ok(serving)
     }
 
     /// Reads a generated map once for each list structure generation.
@@ -143,6 +202,7 @@ impl ListsCache {
     /// Drops every cache entry owned by one list after its purge commits.
     pub async fn invalidate_list(&self, list: Uuid) {
         self.maps.lock().await.0.remove(&list);
+        self.serving.lock().await.0.remove(&list);
         self.views.lock().await.0.remove(&list);
     }
 

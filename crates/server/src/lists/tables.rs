@@ -6,9 +6,12 @@ use std::time::{Duration, Instant};
 
 use collab_core::ids::NodeId;
 use records::{
-    Applied, ColumnMap, GroupMap, ListMap, NewEvent, StructureStep, needs_column_refill, pg_type,
+    ActiveMigration, Applied, ColumnMap, GroupMap, ListMap, Location, NewEvent, StructureStep,
+    needs_column_refill, pg_type,
 };
+use revisions::ColumnRecord;
 use serde_json::json;
+use table_core::convert::{ConvertRule, compose};
 use uuid::Uuid;
 
 use super::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
@@ -289,7 +292,124 @@ fn index_steps(
     steps
 }
 
+/// What the plan does for a wanted column that has no mapping.
+enum Placement {
+    /// Start copying `old` into it.
+    Start { old: Uuid, rule: ConvertRule },
+    /// A migration it depends on is still running; nothing yet.
+    Wait,
+}
+
+/// Where an unmapped column's values come from while its list still runs on older columns.
+enum Origin {
+    /// A mapped column that this column replaces (through any number of replacements), with the
+    /// rule from it, and no migration yet from it.
+    Mapped(Uuid, ConvertRule),
+    /// A mapped column whose values are being copied into this column (or into one it replaces):
+    /// the list is served from it until the switch.
+    Migrating(Uuid),
+    /// Nothing mapped to read from: the column is simply new.
+    Fresh,
+}
+
+fn origin(
+    column: Uuid,
+    resolved: &ResolvedType,
+    map: &ListMap,
+    active: &[ActiveMigration],
+) -> Origin {
+    let mut current = column;
+    let mut rule: Option<ConvertRule> = None;
+    for _ in 0..=resolved.replaced.len() {
+        if let Some(migration) = active
+            .iter()
+            .find(|migration| migration.new_id == current && migration.kind == "column")
+        {
+            return Origin::Migrating(migration.old_id);
+        }
+        let Some(replacement) = resolved
+            .replaced
+            .iter()
+            .rev()
+            .find(|replacement| replacement.new == current)
+        else {
+            return Origin::Fresh;
+        };
+        rule = match rule {
+            None => Some(replacement.rule.clone()),
+            Some(next) => match compose(&replacement.rule, &next) {
+                Ok(rule) => Some(rule),
+                Err(_) => return Origin::Fresh,
+            },
+        };
+        current = replacement.old;
+        if map.columns.contains_key(&current) {
+            return match rule {
+                Some(_)
+                    if active.iter().any(|migration| {
+                        migration.old_id == current && migration.kind == "column"
+                    }) =>
+                {
+                    Origin::Migrating(current)
+                }
+                Some(rule) => Origin::Mapped(current, rule),
+                None => Origin::Fresh,
+            };
+        }
+    }
+    Origin::Fresh
+}
+
+/// The type a list is served with while its columns are being migrated: the place of each
+/// replacing column that is not switched to yet shows the column it replaces, with the replacing
+/// column's use settings. Forms, views and saves therefore keep using the old column until the
+/// switch. A type without such a place is returned as it is.
+///
+/// `columns` holds every column definition, because a replaced column is no longer in the type.
+#[must_use]
+pub fn serving_type(
+    resolved: &ResolvedType,
+    map: &ListMap,
+    active: &[ActiveMigration],
+    columns: &HashMap<Uuid, ColumnRecord>,
+) -> ResolvedType {
+    let mut serving = resolved.clone();
+    if !active.is_empty() {
+        serve_group(&mut serving.root, resolved, map, active, columns);
+    }
+    serving
+}
+
+fn serve_group(
+    group: &mut ResolvedGroup,
+    resolved: &ResolvedType,
+    map: &ListMap,
+    active: &[ActiveMigration],
+    columns: &HashMap<Uuid, ColumnRecord>,
+) {
+    for field in &mut group.fields {
+        if map.columns.contains_key(&field.column.id) {
+            continue;
+        }
+        if let Origin::Migrating(old) = origin(field.column.id, resolved, map, active)
+            && let Some(column) = columns.get(&old)
+        {
+            field.column = column.clone();
+            field.uses.column = old;
+        }
+    }
+    for child in &mut group.groups {
+        serve_group(child, resolved, map, active, columns);
+    }
+}
+
 /// Plans the generated DDL and mapping changes needed to match a resolved content type.
+///
+/// A column that replaces a mapped column in the item table does not drop and add: it starts a
+/// migration, which copies the values converted (see [`StructureStep::StartMigration`]). The old
+/// column stays mapped and wanted while a migration from it is unfinished, and a replacement that
+/// builds on a column still being migrated waits for it. A replacement in a repeating group's
+/// table keeps the plain path: the old column is dropped, the new one added and refilled from Git.
 ///
 /// Every table, column and mapping step comes before any index step. An index on a table that
 /// may already hold rows is built concurrently, which waits for older transactions anywhere in
@@ -301,6 +421,7 @@ fn index_steps(
 pub fn plan_structure(
     resolved: &ResolvedType,
     map: &ListMap,
+    active: &[ActiveMigration],
 ) -> Result<Vec<StructureStep>, ListError> {
     let mut steps = Vec::new();
     if !map.item_exists {
@@ -320,14 +441,47 @@ pub fn plan_structure(
         .map(|wanted| wanted.field.column.id)
         .collect();
 
+    // What each unmapped wanted column does: start a migration from a mapped column, wait for one
+    // already running, or (absent) be added plainly.
+    let mut migrating: HashSet<Uuid> = active
+        .iter()
+        .filter(|migration| migration.kind == "column")
+        .map(|migration| migration.old_id)
+        .collect();
+    let mut placements: HashMap<Uuid, Placement> = HashMap::new();
+    for wanted in &wanted_fields {
+        let column = wanted.field.column.id;
+        if map.columns.contains_key(&column) {
+            continue;
+        }
+        match origin(column, resolved, map, active) {
+            Origin::Migrating(_) => {
+                placements.insert(column, Placement::Wait);
+            }
+            Origin::Mapped(old, rule) => {
+                let in_item_table = wanted.group.is_none()
+                    && map
+                        .columns
+                        .get(&old)
+                        .is_some_and(|mapped| mapped.group.is_none());
+                if in_item_table {
+                    migrating.insert(old);
+                    placements.insert(column, Placement::Start { old, rule });
+                }
+            }
+            Origin::Fresh => {}
+        }
+    }
+
     let mut drops: Vec<_> = map
         .columns
         .values()
         .filter(|column| {
-            !desired_columns.contains(&column.column)
-                || wanted_fields.iter().any(|wanted| {
-                    wanted.field.column.id == column.column && wanted.group != column.group
-                })
+            !migrating.contains(&column.column)
+                && (!desired_columns.contains(&column.column)
+                    || wanted_fields.iter().any(|wanted| {
+                        wanted.field.column.id == column.column && wanted.group != column.group
+                    }))
         })
         .cloned()
         .collect();
@@ -353,6 +507,33 @@ pub fn plan_structure(
     let mut next_column = map.next_column;
     for wanted in wanted_fields {
         let existing = map.columns.get(&wanted.field.column.id);
+        match placements.remove(&wanted.field.column.id) {
+            Some(Placement::Wait) => continue,
+            Some(Placement::Start { old, rule }) => {
+                let Some(source) = map.columns.get(&old) else {
+                    continue;
+                };
+                let (data_type, shown) = pg_type(&wanted.field.column.kind);
+                steps.push(StructureStep::StartMigration {
+                    list: map.list,
+                    old,
+                    new: wanted.field.column.id,
+                    rule,
+                    source: Location {
+                        table_no: map.table_no,
+                        column_no: source.column_no,
+                        group: source.group,
+                    },
+                    target_column_no: next_column,
+                    pg_type: data_type.into(),
+                    shown,
+                    group: wanted.group,
+                });
+                next_column += 1;
+                continue;
+            }
+            None => {}
+        }
         if existing.is_none() || moved.contains(&wanted.field.column.id) {
             let (data_type, shown) = pg_type(&wanted.field.column.kind);
             let column = ColumnMap {
@@ -546,6 +727,12 @@ fn map_after_steps(mut map: ListMap, steps: &[StructureStep]) -> ListMap {
             StructureStep::DropGroup { map: dropped, .. } => {
                 map.groups.remove(&dropped.group);
             }
+            StructureStep::StartMigration {
+                target_column_no, ..
+            } => {
+                // The new column is not mapped until the switch.
+                map.next_column = map.next_column.max(target_column_no.saturating_add(1));
+            }
         }
     }
     map.structure_pending = false;
@@ -581,7 +768,8 @@ async fn current_plan(
         .await?;
     db.forget_missing_group_tables(list).await?;
     let map = db.list_map(list).await?;
-    let steps = plan_structure(&resolved, &map)?;
+    let active = db.active_migrations(list).await?;
+    let steps = plan_structure(&resolved, &map, &active)?;
     Ok((map, steps))
 }
 
@@ -718,11 +906,18 @@ pub async fn retry_pending(state: &AppState) -> usize {
 mod tests {
     use std::collections::HashMap;
 
-    use records::{Applied, ColumnMap, GroupMap, ListMap, StructureStep};
+    use records::{
+        ActiveMigration, Applied, ColumnMap, GroupMap, ListMap, MigrationState, StructureStep,
+        needs_column_refill,
+    };
     use revisions::{Author, ColumnKind, ColumnRecord, FieldUse, Level, Stamp};
+    use table_core::Replacement;
+    use table_core::convert::ConvertRule;
     use uuid::Uuid;
 
-    use super::{RepairRetryBackoff, StructurePasses, map_after_steps, plan_structure};
+    use super::{
+        RepairRetryBackoff, StructurePasses, map_after_steps, plan_structure, serving_type,
+    };
     use crate::lists::{ListError, ResolvedField, ResolvedGroup, ResolvedType};
 
     fn id(value: u128) -> Uuid {
@@ -847,8 +1042,8 @@ mod tests {
         );
         let lines = group(20, true, vec![text(12)], Vec::new());
 
-        let steps =
-            plan_structure(&resolved(vec![person], vec![lines]), &empty_map()).expect("valid plan");
+        let steps = plan_structure(&resolved(vec![person], vec![lines]), &empty_map(), &[])
+            .expect("valid plan");
 
         assert!(matches!(
             steps[0],
@@ -877,7 +1072,7 @@ mod tests {
             vec![group(20, true, vec![text(12)], Vec::new())],
         );
         let original = empty_map();
-        let steps = plan_structure(&desired, &original).expect("valid plan");
+        let steps = plan_structure(&desired, &original, &[]).expect("valid plan");
 
         let mapped = map_after_steps(original, &steps);
 
@@ -903,6 +1098,7 @@ mod tests {
         let steps = plan_structure(
             &resolved(vec![indexed, text(12)], vec![lines]),
             &empty_map(),
+            &[],
         )
         .expect("valid plan");
 
@@ -955,7 +1151,7 @@ mod tests {
         let existing = group(20, true, vec![text(12)], Vec::new());
         let added = group(30, true, vec![new_indexed], Vec::new());
 
-        let steps = plan_structure(&resolved(vec![indexed], vec![existing, added]), &map)
+        let steps = plan_structure(&resolved(vec![indexed], vec![existing, added]), &map, &[])
             .expect("valid plan");
 
         let concurrently = |wanted: &StructureStep| {
@@ -1018,7 +1214,7 @@ mod tests {
             },
         );
 
-        let steps = plan_structure(&resolved(vec![text(10), text(11)], Vec::new()), &map)
+        let steps = plan_structure(&resolved(vec![text(10), text(11)], Vec::new()), &map, &[])
             .expect("valid plan");
 
         assert_eq!(steps.len(), 1);
@@ -1027,6 +1223,292 @@ mod tests {
             StructureStep::AddColumn { map, .. }
                 if map.column == id(11) && map.column_no == 2
         ));
+    }
+
+    fn number(value: u128) -> ResolvedField {
+        field(
+            value,
+            ColumnKind::Number {
+                decimals: None,
+                min: None,
+                max: None,
+            },
+        )
+    }
+
+    fn text_to_number() -> ConvertRule {
+        ConvertRule::Plain {
+            from: ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+            to: ColumnKind::Number {
+                decimals: None,
+                min: None,
+                max: None,
+            },
+        }
+    }
+
+    fn number_to_text() -> ConvertRule {
+        ConvertRule::Plain {
+            from: ColumnKind::Number {
+                decimals: None,
+                min: None,
+                max: None,
+            },
+            to: ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        }
+    }
+
+    fn replacement(old: u128, new: u128, rule: ConvertRule) -> Replacement {
+        Replacement {
+            old: id(old),
+            new: id(new),
+            rule,
+            version: 2,
+        }
+    }
+
+    fn mapped(column: u128, column_no: i32, group: Option<u128>, pg_type: &str) -> ColumnMap {
+        ColumnMap {
+            column: id(column),
+            group: group.map(id),
+            column_no,
+            pg_type: pg_type.into(),
+            indexed: false,
+            unique: false,
+        }
+    }
+
+    /// A list whose item table holds `columns`.
+    fn map_with(columns: Vec<ColumnMap>) -> ListMap {
+        let mut map = empty_map();
+        map.item_exists = true;
+        map.next_column = columns
+            .iter()
+            .map(|column| column.column_no)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for column in columns {
+            map.columns.insert(column.column, column);
+        }
+        map
+    }
+
+    fn migrating(old: u128, new: u128, target_column_no: i32) -> ActiveMigration {
+        let location = |column_no: i32| {
+            serde_json::json!({
+                "table": "lt_17",
+                "physical": format!("c_{column_no}"),
+                "group_id": null,
+            })
+        };
+        ActiveMigration {
+            id: id(500),
+            list_id: id(2),
+            job_id: None,
+            kind: "column".into(),
+            old_id: id(old),
+            new_id: id(new),
+            rule: serde_json::to_value(text_to_number()).expect("rule"),
+            source: location(1),
+            target: location(target_column_no),
+            state: MigrationState::Copying,
+            last_id: None,
+            copied: 0,
+            unconverted: 0,
+            total: 10,
+            error: None,
+        }
+    }
+
+    fn replacing(
+        fields: Vec<ResolvedField>,
+        groups: Vec<ResolvedGroup>,
+        replaced: Vec<Replacement>,
+    ) -> ResolvedType {
+        ResolvedType {
+            replaced,
+            ..resolved(fields, groups)
+        }
+    }
+
+    #[test]
+    fn replacement_plans_a_migration_not_a_drop_and_add() {
+        let map = map_with(vec![mapped(10, 1, None, "text")]);
+        let wanted = replacing(
+            vec![number(11)],
+            Vec::new(),
+            vec![replacement(10, 11, text_to_number())],
+        );
+
+        let steps = plan_structure(&wanted, &map, &[]).expect("valid plan");
+
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(matches!(
+            &steps[0],
+            StructureStep::StartMigration {
+                old, new, rule, source, target_column_no: 2, pg_type, shown: false, group: None, ..
+            } if *old == id(10)
+                && *new == id(11)
+                && *rule == text_to_number()
+                && source.column_no == 1
+                && source.table_no == 17
+                && pg_type == "numeric"
+        ));
+        assert!(!steps.iter().any(|step| matches!(
+            step,
+            StructureStep::DropColumn { .. } | StructureStep::AddColumn { .. }
+        )));
+        assert!(
+            !needs_column_refill(&steps),
+            "a migration copies; it does not refill from Git"
+        );
+        let after = map_after_steps(map, &steps);
+        assert!(after.columns.contains_key(&id(10)) && !after.columns.contains_key(&id(11)));
+        assert_eq!(after.next_column, 3);
+    }
+
+    #[test]
+    fn replacement_on_a_new_list_is_a_plain_add() {
+        let wanted = replacing(
+            vec![number(11)],
+            Vec::new(),
+            vec![replacement(10, 11, text_to_number())],
+        );
+
+        let steps = plan_structure(&wanted, &empty_map(), &[]).expect("valid plan");
+
+        assert!(steps.iter().any(
+            |step| matches!(step, StructureStep::AddColumn { map, .. } if map.column == id(11))
+        ));
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, StructureStep::StartMigration { .. }))
+        );
+    }
+
+    #[test]
+    fn second_replacement_waits_for_the_first() {
+        // A (c_1) is being copied into B (c_2); the type now wants C in place of B.
+        let map = map_with(vec![mapped(10, 1, None, "text")]);
+        let active = [migrating(10, 11, 2)];
+        let wanted = replacing(
+            vec![text(12)],
+            Vec::new(),
+            vec![
+                replacement(10, 11, text_to_number()),
+                replacement(11, 12, number_to_text()),
+            ],
+        );
+
+        let steps = plan_structure(&wanted, &map, &active).expect("valid plan");
+
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    #[test]
+    fn active_migration_keeps_old_column_wanted() {
+        let map = map_with(vec![mapped(10, 1, None, "text")]);
+        let active = [migrating(10, 11, 2)];
+        let wanted = replacing(
+            vec![number(11)],
+            Vec::new(),
+            vec![replacement(10, 11, text_to_number())],
+        );
+
+        let steps = plan_structure(&wanted, &map, &active).expect("valid plan");
+
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    #[test]
+    fn replacement_in_a_group_is_drop_add_and_refill() {
+        let mut map = map_with(vec![mapped(10, 1, Some(20), "text")]);
+        map.groups.insert(
+            id(20),
+            GroupMap {
+                group: id(20),
+                parent_group: None,
+                repeating: true,
+                group_no: Some(1),
+                item_indexed: true,
+                parent_indexed: true,
+            },
+        );
+        map.next_group = 2;
+        let lines = group(20, true, vec![number(11)], Vec::new());
+        let wanted = replacing(
+            Vec::new(),
+            vec![lines],
+            vec![replacement(10, 11, text_to_number())],
+        );
+
+        let steps = plan_structure(&wanted, &map, &[]).expect("valid plan");
+
+        assert!(steps.iter().any(
+            |step| matches!(step, StructureStep::DropColumn { map, .. } if map.column == id(10))
+        ));
+        assert!(steps.iter().any(
+            |step| matches!(step, StructureStep::AddColumn { map, group_no: Some(1), .. } if map.column == id(11))
+        ));
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, StructureStep::StartMigration { .. }))
+        );
+        assert!(needs_column_refill(&steps));
+    }
+
+    #[test]
+    fn serving_type_shows_the_old_column_in_the_new_ones_place() {
+        let map = map_with(vec![mapped(10, 1, None, "text")]);
+        let active = [migrating(10, 11, 2)];
+        let old = text(10);
+        let mut new = number(11);
+        new.uses.required = true;
+        let wanted = replacing(
+            vec![new],
+            Vec::new(),
+            vec![replacement(10, 11, text_to_number())],
+        );
+        let columns = HashMap::from([(id(10), old.column.clone())]);
+
+        let serving = serving_type(&wanted, &map, &active, &columns);
+
+        let shown = &serving.root.fields[0];
+        assert_eq!(shown.column.id, id(10));
+        assert_eq!(shown.uses.column, id(10));
+        assert!(shown.uses.required, "the new column's use settings stay");
+        // Nothing active: served as it is. A switched column (mapped) is served as itself.
+        assert_eq!(serving_type(&wanted, &map, &[], &columns), wanted);
+        let switched = map_with(vec![mapped(11, 2, None, "numeric")]);
+        assert_eq!(serving_type(&wanted, &switched, &[], &columns), wanted);
+    }
+
+    #[test]
+    fn serving_type_follows_a_waiting_replacement_to_the_old_column() {
+        let map = map_with(vec![mapped(10, 1, None, "text")]);
+        let active = [migrating(10, 11, 2)];
+        let wanted = replacing(
+            vec![text(12)],
+            Vec::new(),
+            vec![
+                replacement(10, 11, text_to_number()),
+                replacement(11, 12, number_to_text()),
+            ],
+        );
+        let columns = HashMap::from([(id(10), text(10).column)]);
+
+        let serving = serving_type(&wanted, &map, &active, &columns);
+
+        assert_eq!(serving.root.fields[0].column.id, id(10));
     }
 
     #[test]
@@ -1057,7 +1539,7 @@ mod tests {
             },
         );
 
-        let steps = plan_structure(&resolved(vec![text(10), text(11)], Vec::new()), &map)
+        let steps = plan_structure(&resolved(vec![text(10), text(11)], Vec::new()), &map, &[])
             .expect("valid plan");
 
         for column_no in [1, 2] {
@@ -1108,7 +1590,8 @@ mod tests {
             },
         );
 
-        let steps = plan_structure(&resolved(Vec::new(), Vec::new()), &map).expect("valid plan");
+        let steps =
+            plan_structure(&resolved(Vec::new(), Vec::new()), &map, &[]).expect("valid plan");
 
         assert_eq!(
             steps
@@ -1132,7 +1615,7 @@ mod tests {
         let repeating = group(30, true, vec![text(13)], vec![nested_single]);
         let single = group(20, false, vec![text(12)], vec![repeating]);
 
-        let steps = plan_structure(&resolved(vec![text(11)], vec![single]), &empty_map())
+        let steps = plan_structure(&resolved(vec![text(11)], vec![single]), &empty_map(), &[])
             .expect("valid plan");
         let destinations: HashMap<Uuid, Option<Uuid>> = steps
             .iter()
@@ -1165,7 +1648,7 @@ mod tests {
         );
         let changed = group(20, true, vec![text(12)], Vec::new());
 
-        let result = plan_structure(&resolved(Vec::new(), vec![changed]), &map);
+        let result = plan_structure(&resolved(Vec::new(), vec![changed]), &map, &[]);
 
         assert!(matches!(result, Err(ListError::KindChange)));
     }

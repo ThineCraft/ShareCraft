@@ -6,8 +6,8 @@ use std::sync::Arc;
 use collab_core::ids::NodeId;
 use records::{AccessError, NewEvent, NodeKind, Perms, User, validate_node_name};
 use revisions::{
-    Author, CheckpointError, ColumnKind, ColumnRecord, FieldUse, GroupDef, Level, RevisionId,
-    SchemaChange, SchemaDefinitionKind, Stamp, TypeChange, TypeRecord,
+    Author, CheckpointError, ColumnKind, ColumnRecord, FieldUse, GroupDef, Level, Replacement,
+    RevisionId, SchemaChange, SchemaDefinitionKind, Stamp, TypeChange, TypeRecord,
 };
 use serde_json::json;
 use table_core::DecimalParts;
@@ -80,6 +80,9 @@ pub struct TypeEdit {
     pub groups: Option<Vec<GroupDef>>,
     /// Replacement derived changes.
     pub changes: Option<Vec<TypeChange>>,
+    /// Replacements this edit makes, added after the type's own earlier ones. Each is stamped
+    /// with the new type version.
+    pub replaced: Option<Vec<Replacement>>,
 }
 
 /// Creates a reusable column, writing Git before its PostgreSQL mirror and event.
@@ -357,6 +360,10 @@ pub async fn change_type(
         .version
         .checked_add(1)
         .ok_or(ListError::TypeChanged)?;
+    for mut replacement in edit.replaced.into_iter().flatten() {
+        replacement.version = record.version;
+        record.replaced.push(replacement);
+    }
     let author = author_of(actor);
     record.changed = Some(stamp(&author));
     validate_type(&record)?;
@@ -440,6 +447,10 @@ impl SchemaSnapshot {
         Self::read_from(state.db(), Arc::clone(state.checkpointer())).await
     }
 
+    pub(super) fn columns(&self) -> &HashMap<Uuid, ColumnRecord> {
+        &self.columns
+    }
+
     pub(super) async fn read_from(
         db: &records::Db,
         store: Arc<dyn crate::Checkpointer>,
@@ -504,10 +515,29 @@ pub async fn guard_list_with_schema(
     schema: Option<&SchemaSnapshot>,
 ) -> Result<(records::ListRow, ResolvedType), ListError> {
     let row = state.db().list(list).await?.ok_or(AccessError::NotFound)?;
+    // Until a replacing column's copy has switched, the list is served with the old column.
     let resolved = match schema {
-        Some(schema) => schema.resolve(row.content_type),
-        None => resolved(state, row.content_type).await,
-    }?;
+        Some(schema) => {
+            let resolved = schema.resolve(row.content_type)?;
+            if resolved.replaced.is_empty() {
+                resolved
+            } else {
+                let active = state.db().active_migrations(list).await?;
+                let map = state.lists_cache().map(state.db(), list).await?;
+                super::tables::serving_type(&resolved, &map, &active, schema.columns())
+            }
+        }
+        None => state
+            .lists_cache()
+            .serving(
+                state.db(),
+                Arc::clone(state.checkpointer()),
+                list,
+                row.content_type,
+            )
+            .await
+            .map(|serving| (*serving).clone())?,
+    };
     Ok((row, resolved))
 }
 

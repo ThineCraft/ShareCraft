@@ -6,6 +6,7 @@ use collab_core::ids::{NodeId, UserId};
 use revisions::ColumnKind;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Postgres, QueryBuilder, Row, Transaction};
+use table_core::convert::ConvertRule;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -484,8 +485,19 @@ pub enum WriteRefused {
     CommitOutcomeUnknown(DbError),
 }
 
+/// A physical column in an item or group table, as a migration reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Location {
+    /// The list item-table number.
+    pub table_no: i32,
+    /// The generated field-column number.
+    pub column_no: i32,
+    /// The containing repeating group, if any.
+    pub group: Option<Uuid>,
+}
+
 /// One independently applied physical-structure operation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum StructureStep {
     /// Create the list's base item table.
     CreateItemTable {
@@ -573,6 +585,31 @@ pub enum StructureStep {
         table_no: i32,
         /// The mapping to remove.
         map: GroupMap,
+    },
+    /// Start copying a replaced column into its replacement.
+    ///
+    /// Adds the replacement's physical column and records the migration in one transaction. The
+    /// column map is not touched: the list keeps being served from the old column until the
+    /// migration switches.
+    StartMigration {
+        /// The list.
+        list: Uuid,
+        /// The column being replaced, mapped now.
+        old: Uuid,
+        /// The replacing column, not mapped yet.
+        new: Uuid,
+        /// How the old values become the new ones.
+        rule: ConvertRule,
+        /// Where the old values are.
+        source: Location,
+        /// The number of the new physical column.
+        target_column_no: i32,
+        /// The new physical column's PostgreSQL type.
+        pg_type: String,
+        /// Whether the new column has a paired shown-text column.
+        shown: bool,
+        /// The containing repeating group of the new column, if any.
+        group: Option<Uuid>,
     },
 }
 
@@ -718,6 +755,26 @@ impl StructureStep {
             Self::DropGroup { table_no, map } => map
                 .group_no
                 .map(|group_no| format!("drop table {}", group_table(*table_no, group_no))),
+            Self::StartMigration {
+                source,
+                target_column_no,
+                pg_type,
+                shown,
+                ..
+            } => {
+                let mut sql = format!(
+                    "alter table {} add column {} {pg_type}",
+                    item_table(source.table_no),
+                    column_name(*target_column_no)
+                );
+                if *shown {
+                    sql.push_str(&format!(
+                        ", add column {} text",
+                        shown_name(*target_column_no)
+                    ));
+                }
+                Some(sql)
+            }
         }
     }
 
@@ -802,7 +859,7 @@ impl StructureStep {
     pub fn counts(&self) -> (usize, usize, usize, usize) {
         match self {
             Self::CreateItemTable { .. } | Self::AddGroup { .. } => (0, 0, 1, 0),
-            Self::AddColumn { .. } => (1, 0, 0, 0),
+            Self::AddColumn { .. } | Self::StartMigration { .. } => (1, 0, 0, 0),
             Self::DropColumn { .. } => (0, 1, 0, 0),
             Self::DropGroup { map, .. } if map.repeating => (0, 0, 0, 1),
             Self::RecordGroup { .. }
@@ -2237,6 +2294,9 @@ impl Db {
                     .await?;
             }
         }
+        if let StructureStep::StartMigration { .. } = step {
+            record_migration(&mut transaction, list, step).await?;
+        }
         apply_map(&mut transaction, list, step).await?;
         transaction.commit().await
     }
@@ -2313,11 +2373,73 @@ async fn apply_map(
                 .execute(&mut **transaction)
                 .await?;
         }
+        StructureStep::StartMigration {
+            target_column_no, ..
+        } => {
+            // The new column is not mapped until the switch; only its number is spent.
+            sqlx::query("update lists set next_column = greatest(next_column, $2) where id = $1")
+                .bind(list)
+                .bind(target_column_no + 1)
+                .execute(&mut **transaction)
+                .await?;
+        }
         StructureStep::CreateItemTable { .. }
         | StructureStep::CreateIndex { .. }
         | StructureStep::DropIndex { .. }
         | StructureStep::CreateGroupIndex { .. } => {}
     }
+    Ok(())
+}
+
+/// Records a started migration with its row count, in the transaction that added its column.
+async fn record_migration(
+    transaction: &mut Transaction<'_, Postgres>,
+    list: Uuid,
+    step: &StructureStep,
+) -> Result<(), sqlx::Error> {
+    let StructureStep::StartMigration {
+        old,
+        new,
+        rule,
+        source,
+        target_column_no,
+        group,
+        ..
+    } = step
+    else {
+        return Ok(());
+    };
+    let table = item_table(source.table_no);
+    let total: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+            .fetch_one(&mut **transaction)
+            .await?;
+    let rule =
+        serde_json::to_value(rule).map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    let location = |column_no: i32, group: Option<Uuid>| {
+        json!({
+            "table": table,
+            "physical": column_name(column_no),
+            "group_id": group,
+        })
+    };
+    let migration = crate::NewMigration {
+        id: Uuid::new_v4(),
+        list,
+        job: None,
+        kind: "column".to_owned(),
+        old_id: *old,
+        new_id: *new,
+        rule,
+        source: location(source.column_no, source.group),
+        target: location(*target_column_no, *group),
+        total,
+    };
+    // Already started (a run that lost its answer): the column add above would have failed, so
+    // there is nothing to undo; the existing row stands.
+    Db::start_migration_on(transaction, &migration)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
     Ok(())
 }
 
