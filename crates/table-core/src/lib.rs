@@ -5,6 +5,7 @@
 //! same code can be built for the browser. Dates and numbers are checked here; formatting them
 //! for a person stays with the page.
 
+pub mod convert;
 mod dates;
 mod draft;
 mod fields;
