@@ -24,6 +24,7 @@ mod links;
 mod list_migrations;
 mod list_query;
 mod list_schema;
+mod list_shown;
 mod list_tables;
 mod list_views;
 mod live;
@@ -101,6 +102,7 @@ pub use list_query::{
     relative_bounds,
 };
 pub use list_schema::{ColumnRow, ListRepairState, ListRow, ListSwitch, SwitchJob, TypeRow};
+pub use list_shown::{LookupUse, ShownJob, ShownSource};
 pub use list_tables::{
     Applied, ColumnMap, DualGroup, DueListItem, GroupMap, GroupRow, ListBinAction, ListBinRow,
     ListItemRepair, ListMap, Location, RowSet, SqlValue, StructureStep, WriteRefused, group_table,

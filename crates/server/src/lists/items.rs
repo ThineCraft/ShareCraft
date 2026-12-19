@@ -16,7 +16,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::values::{ItemInput, check_item};
-use super::{ListError, ResolvedGroup, ResolvedType, locks, schema, tables, upgrade};
+use super::{ListError, ResolvedGroup, ResolvedType, locks, schema, shown, tables, upgrade};
 use crate::checkpoint::Checkpointer;
 use crate::{AppState, tree};
 
@@ -411,6 +411,8 @@ async fn save_item_locked(
     {
         Ok(()) => {
             crate::blobs::commit(state.db(), reservation).await;
+            // Lookups that show this item's text now show the new text (D220).
+            shown::after_save(state, list, id, &resolved, previous.as_ref(), &record).await;
             // The save is stored; a failure to read the flags back is not a failed save.
             let flags = flags_or_log(state, list, id).await;
             Ok(SavedItem {
@@ -1292,11 +1294,17 @@ async fn commit_bin(
         )
         .await
     {
-        Ok(()) => Ok(SavedItem {
-            item: record,
-            version: revision.to_string(),
-            flags: flags_or_log(state, list, item).await,
-        }),
+        Ok(()) => {
+            // A deleted or restored item changes what lookups of it show (D220).
+            if matches!(action, ListBinAction::Delete | ListBinAction::Restore) {
+                shown::queue(state, list, Some(item)).await;
+            }
+            Ok(SavedItem {
+                item: record,
+                version: revision.to_string(),
+                flags: flags_or_log(state, list, item).await,
+            })
+        }
         Err(WriteRefused::Access(error)) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
             Err(error.into())

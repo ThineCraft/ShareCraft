@@ -829,6 +829,8 @@ impl Db {
         .bind(migration.list_id)
         .execute(&mut *tx)
         .await?;
+        // Lookups that show the replaced column show the new one's text from now on.
+        crate::list_shown::queue_after_switch(&mut tx, migration.list_id, migration.old_id).await?;
         tx.commit().await?;
         Ok(true)
     }

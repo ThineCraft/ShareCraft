@@ -1672,19 +1672,27 @@ impl Db {
         if map.list != list {
             return Err(DbError::new("lookup map belongs to another list"));
         }
-        let column = map
-            .columns
-            .get(&shown)
-            .filter(|column| column.group.is_none())
-            .ok_or_else(|| DbError::new("lookup shown column is not on the item"))?;
-        let physical = if column.shown() {
-            shown_name(column.column_no)
-        } else {
-            column_name(column.column_no)
+        let (table, physical) = match map.columns.get(&shown) {
+            Some(column) if column.group.is_none() => (
+                item_table(map.table_no),
+                if column.shown() {
+                    shown_name(column.column_no)
+                } else {
+                    column_name(column.column_no)
+                },
+            ),
+            Some(_) => return Err(DbError::new("lookup shown column is not on the item")),
+            // The column the lookup names was replaced: its replacement shows the text.
+            None => {
+                let source = self
+                    .shown_source(list, shown)
+                    .await?
+                    .ok_or_else(|| DbError::new("lookup shown column is not on the item"))?;
+                (source.table, source.text)
+            }
         };
         let value: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "select {physical}::text from {} where id = $1 and deleted_at is null",
-            item_table(map.table_no)
+            "select {physical}::text from {table} where id = $1 and deleted_at is null"
         )))
         .bind(item)
         .fetch_optional(self.pool())
