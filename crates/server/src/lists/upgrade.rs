@@ -37,25 +37,20 @@ pub fn upgrade_item(resolved: &ResolvedType, item: &mut ItemRecord) -> Vec<Uncon
         return failed;
     }
     let sources = sources_by_new_column(&resolved.replaced);
-    upgrade_group(
-        &resolved.root,
-        &sources,
-        &mut item.values,
-        &mut item.groups,
-        &mut failed,
-    );
+    upgrade_values(&resolved.root, &sources, &mut item.values, &mut failed);
+    upgrade_groups(&resolved.root, &sources, &mut item.groups, &mut failed);
     failed
 }
 
-fn upgrade_group(
-    group: &ResolvedGroup,
+/// Upgrades the entries of the groups directly under `parent`. Only entries whose `values` and
+/// `groups` are objects are looked into, and nothing is added or replaced where no value changes.
+fn upgrade_groups(
+    parent: &ResolvedGroup,
     sources: &HashMap<Uuid, Sources>,
-    values: &mut Map<String, Value>,
     groups: &mut Map<String, Value>,
     failed: &mut Vec<Unconverted>,
 ) {
-    upgrade_values(group, sources, values, failed);
-    for child in &group.groups {
+    for child in &parent.groups {
         let Some(Value::Array(entries)) = groups.get_mut(&child.id.to_string()) else {
             continue;
         };
@@ -63,20 +58,13 @@ fn upgrade_group(
             let Some(entry) = entry.as_object_mut() else {
                 continue;
             };
-            let mut entry_values = take_object(entry, "values");
-            let mut entry_groups = take_object(entry, "groups");
-            upgrade_group(child, sources, &mut entry_values, &mut entry_groups, failed);
-            entry.insert("values".into(), Value::Object(entry_values));
-            entry.insert("groups".into(), Value::Object(entry_groups));
+            if let Some(Value::Object(values)) = entry.get_mut("values") {
+                upgrade_values(child, sources, values, failed);
+            }
+            if let Some(Value::Object(nested)) = entry.get_mut("groups") {
+                upgrade_groups(child, sources, nested, failed);
+            }
         }
-    }
-}
-
-/// Removes an object member and returns it, or an empty object when it is absent or not one.
-fn take_object(entry: &mut Map<String, Value>, key: &str) -> Map<String, Value> {
-    match entry.remove(key) {
-        Some(Value::Object(object)) => object,
-        _ => Map::new(),
     }
 }
 

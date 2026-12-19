@@ -193,8 +193,13 @@ fn resolve_with(
         .first()
         .ok_or(StructureError::UnknownType(type_id))?;
     validate(&root, &requested.level)?;
+    let replaced: Vec<Replacement> = records
+        .iter()
+        .rev()
+        .flat_map(|record| record.replaced.iter().cloned())
+        .collect();
     if saving {
-        validate_replacements(&requested.replaced, &root)?;
+        validate_replacements(&replaced, requested.replaced.len(), &root)?;
     }
     Ok(ResolvedType {
         id: requested.id,
@@ -203,11 +208,7 @@ fn resolve_with(
             .iter()
             .map(|record| (record.id, record.version))
             .collect(),
-        replaced: records
-            .iter()
-            .rev()
-            .flat_map(|record| record.replaced.iter().cloned())
-            .collect(),
+        replaced,
         root,
     })
 }
@@ -385,15 +386,25 @@ fn group_in_mut(group: &mut ResolvedGroup, id: Uuid) -> Option<&mut ResolvedGrou
 /// Refuses a replacement that does not fit the tree it was recorded in: the new column must be
 /// in the type, the old one out of it, and a chain must hold at least one rule (an empty one would
 /// blank the column).
+///
+/// `all` is the whole chain's replacements in order and `own` is how many of them, at the end, the
+/// saved type itself holds. A new column that a later replacement replaced in turn (A to B, then B
+/// to C) is accepted though only C is in the tree.
 fn validate_replacements(
-    replaced: &[Replacement],
+    all: &[Replacement],
+    own: usize,
     root: &ResolvedGroup,
 ) -> Result<(), StructureError> {
-    for replacement in replaced {
+    let first = all.len().saturating_sub(own);
+    for (index, replacement) in all.iter().enumerate().skip(first) {
         if matches!(&replacement.rule, ConvertRule::Chain { rules } if rules.is_empty()) {
             return Err(StructureError::EmptyReplacement(replacement.new));
         }
-        if field_in(root, replacement.new).is_none() {
+        let replaced_later = all
+            .iter()
+            .skip(index + 1)
+            .any(|later| later.old == replacement.new);
+        if field_in(root, replacement.new).is_none() && !replaced_later {
             return Err(StructureError::ReplacementNotInType(replacement.new));
         }
         if field_in(root, replacement.old).is_some() {
@@ -806,6 +817,27 @@ mod tests {
         assert_eq!(
             saved(vec![field(old), field(new)], vec![replacement(old, new)]),
             Err(StructureError::ReplacedStillInType(old))
+        );
+        // A to B, then B to C: only C is in the type, and that is accepted.
+        let third = id(49);
+        let chained = |first: Replacement, second: Replacement| {
+            let mut record = base_type(type_id, Level::Org, vec![field(third)], Vec::new());
+            record.replaced = vec![first, second];
+            let (types, columns) = maps(
+                [record],
+                [
+                    column(old, Level::Org, "Old"),
+                    column(new, Level::Org, "New"),
+                    column(third, Level::Org, "Third"),
+                ],
+            );
+            resolve_for_save(type_id, &types, &columns)
+        };
+        assert!(chained(replacement(old, new), replacement(new, third)).is_ok());
+        // B is neither in the type nor replaced later.
+        assert_eq!(
+            chained(replacement(old, new), replacement(id(50), third)),
+            Err(StructureError::ReplacementNotInType(new))
         );
         let mut empty = replacement(old, new);
         empty.rule = ConvertRule::Chain { rules: Vec::new() };
