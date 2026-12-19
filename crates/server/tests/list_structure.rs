@@ -1551,12 +1551,33 @@ async fn list_type_change_is_in_git_and_survives_rebuild() {
     let made = types.iter().find(|record| record.id == new_id).unwrap();
     assert_eq!(made.parent, Some(w.po));
 
-    // Lose the database's idea of the list's type (as if it died before the mirror step) and
-    // its table; Git rebuilds both.
+    // Lose the database's idea of the list's type (as if it died before the mirror step), the
+    // new type and column rows, and the list's table; Git rebuilds all of them, by the same
+    // reconcile that runs at start-up.
+    let pool = server.records_db().test_pool().clone();
     sqlx::query("update lists set content_type = $2, synced_tip = null where id = $1")
         .bind(w.list_b)
         .bind(w.po)
-        .execute(server.records_db().test_pool())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("delete from list_column_map where column_id = $1")
+        .bind(cost_centre)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("delete from content_types where id = $1")
+        .bind(new_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("delete from list_columns_def where id = $1")
+        .bind(cost_centre)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update schema_sync set synced_tip = null")
+        .execute(&pool)
         .await
         .unwrap();
     let table_no: i32 = sqlx::query_scalar("select table_no from lists where id = $1")
@@ -1570,10 +1591,25 @@ async fn list_type_change_is_in_git_and_survives_rebuild() {
     .execute(server.records_db().test_pool())
     .await
     .unwrap();
-    server::lists::reconcile::repair_list(&state, w.list_b)
+    let report = server::lists::reconcile::reconcile(&state).await.unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+
+    let rows: i64 = sqlx::query_scalar(
+        "select (select count(*) from content_types where id = $1) \
+              + (select count(*) from list_columns_def where id = $2)",
+    )
+    .bind(new_id)
+    .bind(cost_centre)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 2, "the type and the column are back");
+    let content_type: Uuid = sqlx::query_scalar("select content_type from lists where id = $1")
+        .bind(w.list_b)
+        .fetch_one(&pool)
         .await
         .unwrap();
-
+    assert_eq!(content_type, new_id);
     let shown = show_list(&server, &w.root, w.list_b).await;
     assert_eq!(shown["type"]["id"], json!(new_id), "{shown}");
     assert_eq!(
@@ -1605,4 +1641,244 @@ async fn list_type_change_is_in_git_and_survives_rebuild() {
         "CC-1",
         "{page}"
     );
+}
+
+async fn synced_schema_tip(server: &Site) -> Option<String> {
+    sqlx::query_scalar("select synced_tip from schema_sync where only_row")
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn failed_database_step_takes_the_new_type_back() {
+    let server = spawn_server().await;
+    let w = purchasing(&server).await;
+    let pool = server.records_db().test_pool().clone();
+    let (columns_before, types_before) = server.store().read_schema().unwrap();
+    let tip_before = server.store().schema_tip().unwrap().unwrap().to_string();
+    let list_tip_before = server.store().list_tip(w.list_b).unwrap();
+    // The database refuses to move the list to another type.
+    sqlx::query(
+        "create function sc_fail_switch() returns trigger language plpgsql as \
+         $$ begin raise exception 'forced failure'; end $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger sc_fail before update of content_type on lists \
+         for each row execute function sc_fail_switch()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A kind change, so that a job would have been made with the type.
+    let edits = json!([change_kind(w.number, &currency_kind())]);
+
+    let (status, body) = save(
+        &server,
+        &w.manager,
+        w.list_b,
+        1,
+        edits.clone(),
+        new_type("Purchase order (Sydney)"),
+    )
+    .await;
+
+    assert!(status.is_server_error(), "{status} {body}");
+    // Git: neither the type nor the column remains; the list still names its old type.
+    let (columns, types) = server.store().read_schema().unwrap();
+    assert_eq!(columns.len(), columns_before.len());
+    assert_eq!(types.len(), types_before.len());
+    assert!(
+        types
+            .iter()
+            .all(|record| record.name != "Purchase order (Sydney)")
+    );
+    assert_eq!(
+        server
+            .store()
+            .read_list_record(w.list_b)
+            .unwrap()
+            .unwrap()
+            .content_type,
+        w.po
+    );
+    // The take-backs are commits on top: the schema tip moved, and the mirror says where it is.
+    let tip_after = server.store().schema_tip().unwrap().unwrap().to_string();
+    assert_ne!(tip_after, tip_before);
+    assert_eq!(synced_schema_tip(&server).await, Some(tip_after));
+    assert_ne!(server.store().list_tip(w.list_b).unwrap(), list_tip_before);
+    // PostgreSQL: no type, no job, the list unchanged.
+    let made: i64 = sqlx::query_scalar(
+        "select (select count(*) from content_types where name = 'Purchase order (Sydney)') \
+              + (select count(*) from structure_jobs)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(made, 0);
+    let shown = show_list(&server, &w.root, w.list_b).await;
+    assert_eq!(shown["type"]["id"], json!(w.po), "{shown}");
+
+    // Once the database works again, the same save goes through.
+    sqlx::query("drop trigger sc_fail on lists")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = save(
+        &server,
+        &w.manager,
+        w.list_b,
+        1,
+        edits,
+        new_type("Purchase order (Sydney)"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["job"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn kind_change_converts_the_default() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = make_site(&server, &root, "Finance").await;
+    let (amount, code) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(&server, &root, None, amount, "Amount", text_kind()).await;
+    new_column(&server, &root, None, code, "Code", text_kind()).await;
+    let with_default = |column: Uuid, default: &str| {
+        let mut value = field(column);
+        value["default"] = json!(default);
+        value
+    };
+    let type_id = Uuid::new_v4();
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": type_id,
+            "name": "Invoice",
+            "description": "",
+            "parent": null,
+            "fields": [with_default(amount, "12.5"), with_default(code, "n/a")],
+            "groups": [],
+            "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let list = make_list(&server, &root, &site, "Invoices", type_id).await;
+
+    let (status, body) = save(
+        &server,
+        &root,
+        list,
+        1,
+        json!([
+            change_kind(amount, &currency_kind()),
+            change_kind(code, &currency_kind()),
+        ]),
+        update_type(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, record) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/types/{type_id}"),
+        None,
+    )
+    .await;
+    let fields = record["record"]["fields"].as_array().unwrap();
+    // The default that converts is kept as a currency value; the one that does not is dropped.
+    assert!(
+        fields[0]["default"]
+            .as_str()
+            .is_some_and(|text| text.contains("12.5")),
+        "{record}"
+    );
+    assert!(fields[1]["default"].is_null(), "{record}");
+}
+
+#[tokio::test]
+async fn replaced_field_keeps_its_place() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = make_site(&server, &root, "Finance").await;
+    let (name, amount, note) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    new_column(&server, &root, None, name, "Name", text_kind()).await;
+    new_column(&server, &root, None, amount, "Amount", text_kind()).await;
+    new_column(&server, &root, None, note, "Note", text_kind()).await;
+    let base = make_type(&server, &root, None, "Invoice", None, &[name, amount, note]).await;
+    let derived = make_type(&server, &root, None, "Rush invoice", Some(base), &[]).await;
+    let rush = make_list(&server, &root, &site, "Rush", derived).await;
+    let plain = make_list(&server, &root, &site, "Plain", base).await;
+    let order_of = |record: &Value| -> Vec<Value> {
+        record["resolved"]["root"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["column"]["id"].clone())
+            .collect()
+    };
+
+    // A derived type's update: the new column stands where Amount stood.
+    let (status, body) = save(
+        &server,
+        &root,
+        rush,
+        1,
+        json!([change_kind(amount, &currency_kind())]),
+        update_type(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, record) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/types/{derived}"),
+        None,
+    )
+    .await;
+    let order = order_of(&record);
+    assert_eq!(order.len(), 3, "{record}");
+    assert_eq!(order[0], json!(name), "{record}");
+    assert_ne!(order[1], json!(amount), "{record}");
+    assert_eq!(order[2], json!(note), "{record}");
+    assert_eq!(
+        record["resolved"]["root"]["fields"][1]["column"]["name"],
+        "Amount"
+    );
+
+    // A new type of a list on the base type: the same.
+    let (status, body) = save(
+        &server,
+        &root,
+        plain,
+        1,
+        json!([change_kind(amount, &currency_kind())]),
+        new_type("Invoice (currency)"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let new_id = body["type"]["id"].as_str().unwrap().to_owned();
+    let (_, record) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/types/{new_id}"),
+        None,
+    )
+    .await;
+    let order = order_of(&record);
+    assert_eq!(order[0], json!(name), "{record}");
+    assert_ne!(order[1], json!(amount), "{record}");
+    assert_eq!(order[2], json!(note), "{record}");
 }

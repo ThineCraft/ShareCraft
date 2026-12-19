@@ -671,14 +671,30 @@ pub(super) async fn save_as_new_type(
         if take_back_after_apply_failure(&error) {
             let restored =
                 write_list_type(state, &author, list.id, Some(list_revision), old_record).await;
-            if let Err(restore_error) = restored {
-                eprintln!(
-                    "sharecraft-server: list {} could not be put back on its type: {restore_error}",
-                    list.id
-                );
-                mark_schema_out_of_step(state).await;
-            } else {
-                take_back_created_schema(state, author, revision, made_columns, record.id).await;
+            match restored {
+                Err(restore_error) => {
+                    eprintln!(
+                        "sharecraft-server: list {} could not be put back on its type: \
+                         {restore_error}",
+                        list.id
+                    );
+                    mark_schema_out_of_step(state).await;
+                }
+                Ok(restored_tip) => {
+                    // The row never changed, so it is in step with the restoring commit.
+                    if let Err(error) = state
+                        .db()
+                        .mark_list_synced(list.id, &restored_tip.to_string())
+                        .await
+                    {
+                        eprintln!(
+                            "sharecraft-server: list {} tip not recorded: {error}",
+                            list.id
+                        );
+                    }
+                    take_back_created_schema(state, author, revision, made_columns, record.id)
+                        .await;
+                }
             }
         } else {
             eprintln!(
@@ -689,6 +705,17 @@ pub(super) async fn save_as_new_type(
             mark_schema_out_of_step(state).await;
         }
         return Err(error.into());
+    }
+    // The row and the list record agree now, so a restart need not repair the list.
+    if let Err(error) = state
+        .db()
+        .mark_list_synced(list.id, &list_revision.to_string())
+        .await
+    {
+        eprintln!(
+            "sharecraft-server: list {} tip not recorded: {error}",
+            list.id
+        );
     }
     let job = job.map(|job| job.id);
     if job.is_some() {
@@ -750,9 +777,24 @@ async fn take_back_created_schema(
         (columns, vec![type_id]),
     )
     .await;
-    if let Err(error) = result {
-        eprintln!("sharecraft-server: could not take back a content-type creation: {error}");
-        mark_schema_out_of_step(state).await;
+    match result {
+        // The database never held the schema change (it rolled back), so only the tip moves.
+        Ok(revision) => {
+            if let Err(error) = state
+                .db()
+                .set_schema_synced_tip_after_schema_change(&revision.to_string())
+                .await
+            {
+                eprintln!(
+                    "sharecraft-server: could not record the schema tip after a take-back: {error}"
+                );
+                mark_schema_out_of_step(state).await;
+            }
+        }
+        Err(error) => {
+            eprintln!("sharecraft-server: could not take back a content-type creation: {error}");
+            mark_schema_out_of_step(state).await;
+        }
     }
 }
 

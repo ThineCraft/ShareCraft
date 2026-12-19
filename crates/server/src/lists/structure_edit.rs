@@ -839,7 +839,7 @@ pub(super) struct Planned {
 /// New columns (from a new field and from a kind change) are made at `level`; a kind change
 /// keeps the old column's name unless the edit gives one, with the old column's group and
 /// description, and puts the new column where the old field was, with the old field's use
-/// (without its default, which was written for the old kind).
+/// (its default converted by the replacement's rule: kept when it becomes a value, else dropped).
 ///
 /// # Errors
 /// Returns `InvalidRequest` for a column that is unknown or already exists, `KindChange` for a
@@ -946,9 +946,20 @@ pub(super) fn plan(
                     replaced_by: None,
                 };
                 schema::validate_column(&record)?;
+                let rule = rule_for(&old.column.kind, kind, choice_renames)
+                    .map_err(|_| ListError::NoConversion)?;
                 let mut field = old.uses.clone();
                 field.column = id;
-                field.default = None;
+                // The default follows the values: kept when it converts to a value, dropped when
+                // it is empty or does not fit. A default of null (emptied on purpose) stays.
+                field.default = match old.uses.default.as_ref() {
+                    Some(Value::Null) => Some(Value::Null),
+                    Some(default) => match convert(&rule, default) {
+                        Converted::Value(value) => Some(value),
+                        Converted::Empty | Converted::Unconvertible => None,
+                    },
+                    None => None,
+                };
                 planned.columns.push(record);
                 planned.ops.push(Op::Replace {
                     old: *column,

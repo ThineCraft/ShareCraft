@@ -174,6 +174,15 @@ fn resolve_with(
     for record in records.iter().rev().skip(1) {
         let (inherited_columns, inherited_groups) = structure_ids(&root);
         let strict = saving && record.id == type_id;
+        // Where each replaced field stood, so its replacement can take the place.
+        let anchors: Vec<(Uuid, Uuid, usize)> = record
+            .replaced
+            .iter()
+            .filter_map(|replacement| {
+                let (group, index) = place_of(&root, replacement.old)?;
+                Some((replacement.new, group, index))
+            })
+            .collect();
         for change in &record.changes {
             apply(
                 change,
@@ -184,6 +193,9 @@ fn resolve_with(
                 &type_ids,
                 strict,
             )?;
+        }
+        for (new, group, index) in anchors {
+            move_to_place(&mut root, new, group, index);
         }
         root.id = record.id;
         root.name.clone_from(&record.name);
@@ -211,6 +223,31 @@ fn resolve_with(
         replaced,
         root,
     })
+}
+
+/// The group that holds the column's field, and the field's position in it.
+fn place_of(root: &ResolvedGroup, column: Uuid) -> Option<(Uuid, usize)> {
+    let (_, group) = field_in(root, column)?;
+    let index = group
+        .fields
+        .iter()
+        .position(|field| field.column.id == column)?;
+    Some((group.id, index))
+}
+
+/// Moves a replacing field that was added at the end of the group it replaced a field in to the
+/// replaced field's position.
+fn move_to_place(root: &mut ResolvedGroup, new: Uuid, group: Uuid, index: usize) {
+    let Some(group) = group_in_mut(root, group) else {
+        return;
+    };
+    let Some(at) = group.fields.iter().position(|field| field.column.id == new) else {
+        return;
+    };
+    if at > index {
+        let field = group.fields.remove(at);
+        group.fields.insert(index, field);
+    }
 }
 
 fn resolved_field(
