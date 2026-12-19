@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lists type changes plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+ol.steps{list-style:none;padding-left:0}
+ol.steps>li{padding:4px 8px 4px 2em;text-indent:-1.4em}
+ol.steps>li::before{content:"\2610\00a0\00a0"}
+ol.steps>li:nth-child(even){background:var(--band);border-radius:4px}
+ol.steps pre{text-indent:0}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.85em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Lists type changes: implementation plan</h1>
+<p class="sub">Plan 3 of 4 for the first slice of lists, 19 December 2026, branch <code>lists-type-changes</code> in the worktree <code>ShareCraft-lists</code>, from <code>main</code> at <code>9a7f7f2</code>.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry out this plan task by task. Each step is a checkbox (&#9744;) to tick in the ledger.</p>
+</div>
+
+<p><b>Goal:</b> people can change a list&rsquo;s structure from the list itself (add, remove and change columns and groups, change a column&rsquo;s kind) and choose to save it as a new type for that list or as an update to the type; changes that convert data run add-copy-drop in the background without stopping anyone, with progress, and values that do not convert are flagged with their old value kept.</p>
+<p><b>Architecture:</b> a kind change makes a new column that <i>replaces</i> the old one in the type, with a conversion rule (D219), recorded in the <code>TypeRecord</code> as <code>replaced</code>. The structure run no longer drops and refills a replaced column: it adds the new physical column and records a migration row. A worker copies and converts in batches of 10,000, while saves write both columns (D209); the list is served with the <i>old</i> column until the switch, then the mapping moves to the new column and the old one is dropped (D197, D208). Items in Git are never rewritten; they are upgraded through the replacement rules when read (D214). Flags for unconverted values and for required or unique rules on existing values live in one table. A type update runs its lists one after another as a job with progress (D212).</p>
+<p><b>Tech stack:</b> Rust (gix, sqlx on PostgreSQL 18, axum, jiff), the Rust WebAssembly page crate <code>table-client</code>, plain JavaScript modules tested with <code>node --test</code>.</p>
+<p><b>Spec:</b> <a href="2026-12-03-lists-design.html">plans/2026-12-03-lists-design.html</a>, sections 5, 7, 9 and 14 (checks 2 and 5), decisions D193, D197, D204, D208&ndash;D210, D212, D214, D219, D220, D222, D223. Carry-over from <a href="2026-12-04-lists-foundation-rulings.html">plan 1&rsquo;s rulings</a> (rows marked 3) and the open decision in <a href="2026-12-11-lists-flextable-rulings.html">the FlexTable rulings</a> about <code>type_version</code> on item saves. The code this plan builds on is mapped in <code>.superpowers/plan3-code-map.md</code> (git-ignored; regenerate if missing).</p>
+
+<h2>What this plan covers</h2>
+<div class="scroll"><table>
+<thead><tr><th>Part</th><th>Tasks</th><th>Covers</th></tr></thead>
+<tbody>
+<tr><td>A. The engine</td><td>1&ndash;7</td><td>Conversion rules, replacements in types, upgrade on read, migration tables, the structure run that starts a migration, copy-switch-drop with dual writes, required and unique on existing values, jobs and progress.</td></tr>
+<tr><td>B. Routes</td><td>8&ndash;11</td><td>The check before saving, saving a list&rsquo;s structure as a new type or a type update, kind changes in the column gallery, flags and old values on items, views after a switch, <code>type_version</code> on item saves.</td></tr>
+<tr><td>C. Pages</td><td>12&ndash;13</td><td>&ldquo;Edit columns&rdquo; on the list page with the save dialog, progress and &ldquo;Needs correcting&rdquo;; the types page&rsquo;s kind changes, choice renames, usage and progress.</td></tr>
+<tr><td>D. Groups</td><td>14&ndash;15</td><td>Single to repeating and back; moving a column into or out of a repeating group.</td></tr>
+<tr><td>E. Shown text, scale, checks</td><td>16&ndash;18</td><td>The lookup shown-text job (D220), the test-only generator (D223) and the 1,000,000-item check, browser checks and documentation.</td></tr>
+</tbody></table></div>
+
+<h2>Global Constraints</h2>
+<ul class="band">
+<li>Every add or drop of a column or index runs with <code>SET LOCAL lock_timeout = '2s'</code> and is retried later if it cannot start (D208). Indexes are made with <code>CREATE INDEX CONCURRENTLY</code>.</li>
+<li>Copying converts in batches of about 10,000 rows, each batch its own transaction (section 9). Batch size is the constant <code>COPY_BATCH = 10_000</code>; the pause between batches is <code>COPY_PAUSE = 50 ms</code>.</li>
+<li>A migration never rewrites an item in Git (D210, section 9). An item&rsquo;s old value is always readable from Git.</li>
+<li>A list edit never changes a shared column definition (D219). A kind change makes a new column with a new id.</li>
+<li>Database names are generated (<code>lt_&lt;n&gt;</code>, <code>c_&lt;n&gt;</code>) and recorded in metadata (D203). A rename changes no database object.</li>
+<li>No new permission (D222). Changing a list&rsquo;s columns needs <code>manage_site</code> on the list&rsquo;s site; &ldquo;update the type&rdquo; also needs the right to manage that type: administrator for organisation types, <code>manage_site</code> for site types (D204).</li>
+<li>Events carry ids and counts only, never values or names (test <code>events_name_ids_only</code> keeps holding).</li>
+<li>New SQL migrations start at <code>0055</code> and are pinned to LF in <code>.gitattributes</code> (the existing rule for <code>*.sql</code> covers them; check).</li>
+<li>Workspace lints deny <code>unwrap</code>, <code>expect</code> and <code>panic</code> outside tests.</li>
+<li>Build output goes to J:. Use <code>CARGO_TARGET_DIR=J:\cargo-target\sharecraft-lists</code> for this worktree only. Never build into C: or H:.</li>
+<li>Helpers never call Bash or Monitor; PowerShell only. Local runs are targeted: <code>cargo xtask test -j 3 -p server --test &lt;file&gt; -- --test-threads=4</code>. The full suite runs on GitHub.</li>
+<li>Pages: 375 px wide, dark mode and keyboard only must all work for every new dialog and notice (check 10). Changed scripts loaded by <code>list.html</code> or <code>types.html</code> get their <code>?v=</code> number raised (FlexTable ruling 40).</li>
+</ul>
+
+<h2>Rulings made in writing this plan</h2>
+<p>The design leaves these open (section 15 and the carry-over). Each is a call with its cost if wrong; the owner may overturn any before Task 1 starts.</p>
+<div class="scroll"><table>
+<thead><tr><th>Area</th><th>Ruling</th><th>Cost if wrong</th></tr></thead>
+<tbody>
+<tr><td>Where a replacement lives</td><td>In the type, as <code>replaced: [{old, new, rule, version}]</code> on <code>TypeRecord</code>, for base and derived types alike. A derived type inherits its parent&rsquo;s replacements. Old records without the field read as empty.</td><td>A record field to move.</td></tr>
+<tr><td>Serving during a copy</td><td>Until the switch, a list is served as if the replacement had not happened: the new column&rsquo;s place in the type shows the old column (with the new column&rsquo;s use settings). Forms, views and saves use the old column; saves also write the converted value to the new physical column (D209). After the switch everything uses the new column.</td><td>People see the old kind for the length of the copy (32 s per million rows measured).</td></tr>
+<tr><td>&ldquo;Copy skips rows already filled&rdquo; (D209)</td><td>A batch reads <code>(id, version, old)</code> and updates <code>where id = $1 and version = $2</code>. A row saved since it was read has a new version, was dual-written by the save, and is skipped. Emptiness of the new column is not used, because empty is a real value.</td><td>None found.</td></tr>
+<tr><td>Conversions</td><td>The table in Task 1. Rounding is half away from zero to the target&rsquo;s places. A date becomes a date and time at 00:00 UTC; a date and time becomes its UTC date. Empty always converts to empty. Changing a lookup&rsquo;s target list and converting a person or lookup to or from anything but text have no rule: <code>422 no_conversion</code>.</td><td>A rule added later is one match arm.</td></tr>
+<tr><td>Flags</td><td>One table, <code>list_item_flags</code>, with reason <code>unconverted</code>, <code>required</code> or <code>unique</code> and the old value for <code>unconverted</code>. The item row&rsquo;s existing <code>unconverted</code> column means &ldquo;has any flag&rdquo; and is kept in step in the same transaction. A save clears the item&rsquo;s flags for every field it now satisfies.</td><td>A column rename.</td></tr>
+<tr><td>Unique on existing duplicates</td><td>The earliest-created item of each set of equal values keeps it unflagged; the others are flagged <code>unique</code>. The unique index is made with <code>where deleted_at is null and not unconverted</code>, so it can be built at once. A flagged item saved again unflags and meets the index: an unchanged duplicate is refused with &ldquo;That value is already used.&rdquo; An item with an <code>unconverted</code> flag on another column is outside the index until corrected.</td><td>Two duplicates can both stay while one also has an unconverted value.</td></tr>
+<tr><td>Required on existing empties</td><td>Items empty in the field are flagged <code>required</code>; a default is not filled in (FlexTable ruling 44). The next save asks for a value.</td><td>None.</td></tr>
+<tr><td>Jobs</td><td>A type update that converts or adds rules creates one <code>structure_jobs</code> row; its lists run copy one at a time in the order: the type&rsquo;s own lists by name, then derived types&rsquo; lists by name (D212). A list&rsquo;s own new derived type makes a one-list job. A failed list stops; the next list starts.</td><td>Order is cosmetic.</td></tr>
+<tr><td>Check before saving</td><td>The count of values that will not convert, and of items breaking a new required or unique rule, is worked out in Rust by streaming the column (<code>COPY_BATCH</code> rows at a time), up to <code>CHECK_LIMIT = 5_000_000</code> rows in total; beyond that the answer says &ldquo;not counted&rdquo;. It returns the first 20 items of each.</td><td>Slower checks on huge types; a cap to tune.</td></tr>
+<tr><td>Gallery kind change</td><td>Changing a shared column&rsquo;s kind in the column gallery creates a new column with the same name and marks the old one <code>replaced_by</code>; every type that uses it gets a replacement and its version +1, all in one schema commit, and one job. The old column is hidden from pickers.</td><td>A gallery with hidden columns.</td></tr>
+<tr><td>Choices</td><td>Reordering choices and changing colours stay in-place edits. Renaming or removing a choice is a kind-settings change and so a replacement with a <code>choice_renames</code> map; values of removed choices are flagged.</td><td>None.</td></tr>
+<tr><td>Groups</td><td>Single to repeating: each item with any value in the group gets one entry whose id is <code>uuid v5(item id, group id)</code>, so Git reads and the copy agree (D218). Repeating to single: the first entry by position is kept; an item with more than one entry is flagged with the other entries as the old value. Moving a column between the item level and a repeating group follows the same two rules. Moves into or out of a <i>single</i> group are metadata only (D217).</td><td>Entry ids differ from a later choice; they are stable once made.</td></tr>
+<tr><td><code>type_version</code> on saves</td><td>The open question in the FlexTable rulings is answered yes: item saves take an optional <code>type_version</code>; if a field with a value in the body was removed or replaced since that version, the answer is <code>409 type_changed</code> with the current resolved type, and nothing is written. The no-change answer carries the current type version.</td><td>The owner may prefer the after-save message only: drop one check.</td></tr>
+<tr><td>Person names (D220)</td><td>No account name can be changed in ShareCraft today, so only the lookup half of the shown-text job is built. A person half waits for a name-change feature.</td><td>None until names can change.</td></tr>
+<tr><td>Generator (D223)</td><td>Behind the cargo feature <code>list-generator</code>, off by default and in release builds: a function and an administrator-only route <code>POST /api/test/lists/{id}/generate</code>. The preview server for browser checks is built with the feature.</td><td>A feature flag to remove.</td></tr>
+</tbody></table></div>
+
+<h2>Review Focus</h2>
+<ol class="band">
+<li><b>A save during the copy.</b> A person saves an item whose row the copy read but has not yet written. Expected: the save&rsquo;s value wins, in both columns; the copy skips it. Test: Task 5 <code>save_during_copy_is_not_overwritten</code>.</li>
+<li><b>A restart in the middle of a migration.</b> Expected: it resumes from <code>last_id</code>, never copies a row twice into a different value, and progress keeps its counts. Test: Task 5 <code>migration_resumes_after_restart</code>.</li>
+<li><b>A shared or personal view that filters or sorts on the replaced column.</b> Expected: after the switch it uses the new column; a filter that no longer fits the new kind is dropped and the view says so, instead of failing. Test: Task 11 <code>view_on_replaced_column_follows_it</code>.</li>
+<li><b>Rebuilding from Git after a migration.</b> Expected: the rebuilt table has the same values and the same flags as before (check 9 of plan 1). Test: Task 5 <code>rebuild_after_switch_matches</code>.</li>
+<li><b>A second change to the same column before the first copy finishes.</b> Expected: the second waits; when the first switches, the next structure run starts a migration from the new column; nothing is lost. Test: Task 4 <code>second_replacement_waits_for_the_first</code>.</li>
+</ol>
+
+<h2>File structure</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>crates/table-core/src/convert.rs</code> (new)</td><td>Conversion rules between kinds, pure.</td></tr>
+<tr><td><code>crates/table-core/src/fields.rs</code></td><td><code>ColumnRecord.replaced_by</code>; <code>ResolvedType.replaced</code>.</td></tr>
+<tr><td><code>crates/revisions/src/schema.rs</code></td><td><code>Replacement</code>, <code>TypeRecord.replaced</code>, validation.</td></tr>
+<tr><td><code>crates/server/src/lists/structure.rs</code></td><td>Resolving replacements through the chain; <code>serving_type</code>.</td></tr>
+<tr><td><code>crates/server/src/lists/upgrade.rs</code> (new)</td><td>Reading an item through replacements (D214).</td></tr>
+<tr><td><code>crates/records/migrations/0055_list_migrations.sql</code> (new)</td><td>Migrations, flags, jobs.</td></tr>
+<tr><td><code>crates/records/src/list_migrations.rs</code> (new)</td><td>Database side of migrations, flags and jobs.</td></tr>
+<tr><td><code>crates/records/src/list_tables.rs</code></td><td><code>StructureStep::StartMigration</code>, <code>FlagRule</code>; dual writes in <code>write_item</code>.</td></tr>
+<tr><td><code>crates/server/src/lists/tables.rs</code></td><td>Planning with active migrations.</td></tr>
+<tr><td><code>crates/server/src/lists/migrate.rs</code> (new)</td><td>Copy, index, switch, drop; jobs; the worker&rsquo;s step.</td></tr>
+<tr><td><code>crates/server/src/lists/structure_edit.rs</code> (new)</td><td>The list&rsquo;s structure edits, the check and the save choice.</td></tr>
+<tr><td><code>crates/server/src/lists/shown.rs</code> (new)</td><td>Lookup shown-text refresh (D220).</td></tr>
+<tr><td><code>crates/server/src/lists/generator.rs</code> (new, feature <code>list-generator</code>)</td><td>Test-only bulk items (D223).</td></tr>
+<tr><td><code>crates/server/src/api/list_structure.rs</code> (new)</td><td>Routes for checks, list structure saves, progress, retry.</td></tr>
+<tr><td><code>web/list-structure.js</code>, <code>web/structure-save.js</code> (new)</td><td>&ldquo;Edit columns&rdquo; on the list page and the save dialog.</td></tr>
+<tr><td><code>web/structure-progress.js</code> (new)</td><td>Progress for a list and for a type.</td></tr>
+<tr><td><code>web/types.js</code>, <code>web/type-model.js</code>, <code>web/types-ui.js</code></td><td>Kind changes, choice renames, repeating flag, usage, progress.</td></tr>
+<tr><td><code>crates/table-client/src/panel.rs</code></td><td>Flags and old values in the item panel.</td></tr>
+</tbody></table></div>
+
+<h2>Part A. The engine</h2>
+
+<h3>Task 1: Conversion rules</h3>
+<p><b>Files:</b> create <code>crates/table-core/src/convert.rs</code>; modify <code>crates/table-core/src/lib.rs</code>; test <code>crates/table-core/tests/convert.rs</code>.</p>
+<p><b>Interfaces.</b> Produces:</p>
+<pre>#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum ConvertRule { Plain { from: ColumnKind, to: ColumnKind },
+                       Choices { from: ColumnKind, to: ColumnKind, renames: BTreeMap&lt;String, Option&lt;String&gt;&gt; } }
+pub enum Converted { Value(serde_json::Value), Empty, Unconvertible }
+pub fn rule_for(from: &amp;ColumnKind, to: &amp;ColumnKind, renames: &amp;BTreeMap&lt;String, Option&lt;String&gt;&gt;) -&gt; Result&lt;ConvertRule, NoConversion&gt;;
+pub fn convert(rule: &amp;ConvertRule, value: &amp;serde_json::Value) -&gt; Converted;
+pub fn compose(first: &amp;ConvertRule, then: &amp;ConvertRule) -&gt; Result&lt;ConvertRule, NoConversion&gt;;
+pub fn in_place(from: &amp;ColumnKind, to: &amp;ColumnKind) -&gt; bool; // the edits that need no replacement</pre>
+<p>Values use the stored JSON forms of <code>values.rs</code> (numbers as decimal strings, dates ISO, person and lookup as objects with <code>id</code> and <code>name</code>/<code>shown</code>). <code>in_place</code> keeps today&rsquo;s <code>allowed_kind_edit</code> cases and adds choice reorder and colour changes.</p>
+<div class="scroll"><table>
+<thead><tr><th>From &rarr; to</th><th>Rule</th></tr></thead>
+<tbody>
+<tr><td>anything &rarr; text</td><td>Text form: decimal as stored, date ISO, yes/no &ldquo;Yes&rdquo;/&ldquo;No&rdquo;, choices joined with &ldquo;; &rdquo;, person and lookup their shown text. Longer than <code>max_length</code>: unconvertible.</td></tr>
+<tr><td>text &rarr; number or currency</td><td>Trim; remove spaces and commas and one leading <code>£</code>, <code>$</code> or <code>€</code>; parse a decimal; round to the places; outside min&ndash;max: unconvertible.</td></tr>
+<tr><td>number &harr; currency</td><td>Round to the target&rsquo;s places; min&ndash;max as above.</td></tr>
+<tr><td>text &rarr; date</td><td><code>YYYY-MM-DD</code>; with time, also an RFC 3339 date-time (kept to whole seconds). Anything else: unconvertible.</td></tr>
+<tr><td>date &harr; date and time</td><td>Date to 00:00:00Z; date-time to its UTC date.</td></tr>
+<tr><td>text &rarr; yes/no</td><td><code>yes/no/true/false/1/0</code>, any case. Empty: the yes/no default.</td></tr>
+<tr><td>text &rarr; choice</td><td>A choice value equal ignoring case (several: split on &ldquo;;&rdquo;). Else unconvertible.</td></tr>
+<tr><td>choice &rarr; choice</td><td>Through <code>renames</code> (<code>None</code> = removed: unconvertible). One to several: <code>[v]</code>. Several to one: one value, or empty, else unconvertible.</td></tr>
+<tr><td>person one &harr; several</td><td>As choices.</td></tr>
+<tr><td>text max length, number places or limits</td><td>Same kind, through the rules above.</td></tr>
+<tr><td>other pairs</td><td><code>NoConversion</code>.</td></tr>
+</tbody></table></div>
+<ol class="steps">
+<li>Write tests: <code>text_to_currency_rounds_and_strips</code> (<code>"£1,234.565"</code> to currency GBP 2 &rarr; <code>Value("1234.57")</code>; <code>"n/a"</code> &rarr; <code>Unconvertible</code>; <code>""</code> and <code>null</code> &rarr; <code>Empty</code>); <code>number_limits_flag</code> (max 100, <code>"101"</code> &rarr; Unconvertible); <code>date_to_datetime_is_midnight_utc</code>; <code>datetime_to_date_is_utc_date</code> (<code>"2026-12-19T23:30:00-02:00"</code> &rarr; <code>"2026-12-20"</code>); <code>choice_rename_and_removal</code>; <code>several_choices_to_one</code>; <code>everything_to_text</code>; <code>shorter_text_flags_long_values</code>; <code>lookup_target_change_has_no_rule</code>; <code>compose_text_currency_text</code>; <code>in_place_allows_reorder_and_colour</code>.</li>
+<li>Run <code>cargo xtask test -p table-core --test convert</code>; expect failures (module missing).</li>
+<li>Implement <code>convert.rs</code> with the table above; reuse <code>Decimal</code> parsing and date code in <code>table-core</code>.</li>
+<li>Run again; expect PASS. Run <code>cargo xtask wasm</code> to show the page crate still builds within its size limit.</li>
+<li>Commit: <code>Lists: conversion rules between column kinds</code>.</li>
+</ol>
+
+<h3>Task 2: Replacements in types, and reading items through them</h3>
+<p><b>Files:</b> modify <code>crates/revisions/src/schema.rs</code>, <code>crates/table-core/src/fields.rs</code>, <code>crates/server/src/lists/structure.rs</code>, <code>crates/server/src/lists/values.rs</code>, <code>crates/server/src/lists/items.rs</code>; create <code>crates/server/src/lists/upgrade.rs</code>; tests in <code>crates/revisions</code> (inline), <code>crates/server/src/lists/upgrade.rs</code> (inline), <code>crates/server/tests/list_types.rs</code>.</p>
+<p><b>Interfaces.</b> Consumes Task 1. Produces:</p>
+<pre>pub struct Replacement { pub old: Uuid, pub new: Uuid, pub rule: ConvertRule, pub version: u32 }
+TypeRecord.replaced: Vec&lt;Replacement&gt;            // serde default, skip if empty
+ColumnRecord.replaced_by: Option&lt;Uuid&gt;          // serde default, skip if none
+ResolvedType.replaced: Vec&lt;Replacement&gt;         // the whole chain's, parent first
+pub fn upgrade_item(resolved: &amp;ResolvedType, item: &amp;mut ItemRecord) -&gt; Vec&lt;Unconverted&gt;;
+pub struct Unconverted { pub column: Uuid, pub old: serde_json::Value }</pre>
+<ol class="steps">
+<li>Tests: <code>replacement_round_trips_and_old_records_read</code> (revisions); <code>replacement_needs_new_in_type_and_old_out</code> (validate refuses <code>new</code> not in the type or <code>old</code> still in it: <code>invalid_structure</code>); <code>derived_type_inherits_parent_replacements</code> (structure); <code>upgrade_converts_old_values_and_reports_failures</code> (an item with <code>{A: "12.50"}</code> and <code>{A: "n/a"}</code> under A&rarr;B text&rarr;currency gives <code>B = "12.50"</code> and an <code>Unconverted{column: B, old: "n/a"}</code>; chained A&rarr;B&rarr;C composes); <code>upgrade_keeps_a_value_already_under_new</code>.</li>
+<li>Run them; expect FAIL.</li>
+<li>Add the fields and validation; collect <code>replaced</code> in <code>resolve</code>; write <code>upgrade_item</code>, which never touches a value already stored under the new id. Call it from <code>upgrade_for_display</code> (<code>items.rs</code>) and from <code>rows_for_record</code> (<code>values.rs</code>) so repair builds rows from upgraded values.</li>
+<li>Run again; expect PASS, plus <code>cargo xtask test -p server --test list_types --test list_items</code> still green.</li>
+<li>Commit: <code>Lists: replacements in types and items read through them</code>.</li>
+</ol>
+
+<h3>Task 3: Migration, flag and job tables</h3>
+<p><b>Files:</b> create <code>crates/records/migrations/0055_list_migrations.sql</code>, <code>crates/records/src/list_migrations.rs</code>; modify <code>crates/records/src/lib.rs</code>; tests inline in <code>list_migrations.rs</code> with <code>TestDb</code>.</p>
+<pre>create table structure_jobs (id uuid primary key, type_id uuid not null references content_types(id),
+  type_version int not null, started_by uuid references users(id), created_at timestamptz not null default now(),
+  finished_at timestamptz);
+create table structure_job_lists (job_id uuid not null references structure_jobs(id) on delete cascade,
+  list_id uuid not null references lists(id) on delete cascade, position int not null,
+  state text not null check (state in ('waiting','running','done','failed')), error text,
+  primary key (job_id, list_id));
+create table list_migrations (id uuid primary key, list_id uuid not null references lists(id) on delete cascade,
+  job_id uuid references structure_jobs(id) on delete set null, kind text not null check (kind in ('column','group')),
+  old_id uuid not null, new_id uuid not null, rule jsonb not null,
+  source jsonb not null, target jsonb not null,   -- {table, physical, group_id}
+  state text not null check (state in ('copying','indexing','switching','dropping','done','failed')),
+  last_id uuid, copied bigint not null default 0, unconverted bigint not null default 0, total bigint not null,
+  error text, created_at timestamptz not null default now(), updated_at timestamptz not null default now());
+create unique index list_migrations_one_active on list_migrations (list_id, old_id) where state not in ('done','failed');
+create table list_item_flags (list_id uuid not null references lists(id) on delete cascade, item_id uuid not null,
+  column_id uuid not null, reason text not null check (reason in ('unconverted','required','unique')),
+  old_value jsonb, flagged_at timestamptz not null default now(), primary key (list_id, item_id, column_id));</pre>
+<p><b>Interfaces.</b> Produces in <code>records::list_migrations</code>: <code>ActiveMigration</code> (the row), <code>Db::active_migrations(list) -&gt; Vec&lt;ActiveMigration&gt;</code>, <code>Db::start_migration_on(tx, &amp;NewMigration)</code>, <code>Db::migration_batch(&amp;ActiveMigration, after: Option&lt;Uuid&gt;, limit) -&gt; Vec&lt;(Uuid, String, Option&lt;Value&gt;)&gt;</code> (id, version, source value as JSON), <code>Db::write_migration_batch(&amp;ActiveMigration, &amp;[BatchRow]) -&gt; BatchOutcome{written, skipped, unconverted}</code>, <code>Db::set_migration_state(id, state, error)</code>, <code>Db::flag_items_on(tx, list, &amp;[Flag])</code>, <code>Db::clear_flags_on(tx, list, item, columns)</code>, <code>Db::flags(list, item)</code>, <code>Db::flagged_count(list)</code>, jobs: <code>create_job</code>, <code>job_progress(type_id)</code>, <code>next_job_list()</code>, <code>set_job_list_state</code>.</p>
+<ol class="steps">
+<li>Tests: <code>one_active_migration_per_column</code>; <code>batch_skips_rows_saved_since_read</code> (bump <code>version</code> between read and write: <code>skipped == 1</code>); <code>flags_keep_the_row_flag_in_step</code> (add flag &rarr; <code>lt.unconverted = true</code>; clear last &rarr; false, same transaction); <code>job_lists_run_in_position_order</code>.</li>
+<li>Run <code>cargo xtask test -p records --lib list_migrations</code>; expect FAIL.</li>
+<li>Write the migration and functions. Every write to an item table uses <code>set local lock_timeout = '2s'</code>.</li>
+<li>Run again; expect PASS.</li>
+<li>Commit: <code>Lists: tables for migrations, flags and structure jobs</code>.</li>
+</ol>
+
+<h3>Task 4: The structure run starts migrations; lists are served with the old column until the switch</h3>
+<p><b>Files:</b> modify <code>crates/server/src/lists/tables.rs</code>, <code>crates/records/src/list_tables.rs</code>, <code>crates/server/src/lists/structure.rs</code>, <code>crates/server/src/lists/cache.rs</code>, <code>crates/server/src/lists/schema.rs</code>; tests inline in <code>tables.rs</code> and in <code>crates/server/tests/list_migrations.rs</code> (new, copy the helpers from <code>list_types.rs</code>).</p>
+<p><b>Interfaces.</b> Consumes Tasks 2&ndash;3. Produces:</p>
+<pre>StructureStep::StartMigration { list: Uuid, old: Uuid, new: Uuid, rule: ConvertRule,
+    source: Location, target_column_no: u32, pg_type: String, shown: bool, group: Option&lt;Uuid&gt; }
+pub fn plan_structure(resolved: &amp;ResolvedType, map: &amp;ListMap, active: &amp;[ActiveMigration]) -&gt; Result&lt;Vec&lt;StructureStep&gt;, ListError&gt;
+pub fn serving_type(resolved: &amp;ResolvedType, map: &amp;ListMap, active: &amp;[ActiveMigration]) -&gt; ResolvedType</pre>
+<ol class="steps">
+<li>Tests (pure, <code>tables.rs</code>): <code>replacement_plans_a_migration_not_a_drop_and_add</code> (A mapped, type wants B replacing A &rarr; one <code>StartMigration</code>, no <code>DropColumn</code> A, no <code>AddColumn</code> B); <code>replacement_on_a_new_list_is_a_plain_add</code>; <code>second_replacement_waits_for_the_first</code> (active A&rarr;B, type now wants C replacing B &rarr; no step for A, B or C); <code>active_migration_keeps_old_column_wanted</code>. Server test: <code>kind_change_from_types_starts_a_migration</code> (PUT a type with A removed, B added and <code>replaced</code>: list stays readable, <code>list_migrations</code> has one <code>copying</code> row, the new physical column exists, the map still names A). Remove <code>kind_change_is_refused_for_now</code> and <code>allowed_kind_edit</code>&rsquo;s cross-kind refusal from <code>change_type</code> paths (the gallery keeps refusing until Task 10).</li>
+<li>Run; expect FAIL.</li>
+<li>Implement: <code>StartMigration::sql</code> adds the target column (2 s lock timeout) and inserts the migration row with <code>total</code> from <code>count(*)</code> in one transaction; <code>apply_map</code> advances <code>next_column</code> only. <code>current_plan</code> and <code>ListsCache::map</code> pass <code>active_migrations</code>; <code>ListsCache</code> serves <code>serving_type</code> (keyed by <code>structure_generation</code> as now). <code>needs_column_refill</code> ignores <code>StartMigration</code>.</li>
+<li>Run again; expect PASS, plus <code>--test lists --test list_types --test list_reconcile</code> green.</li>
+<li>Commit: <code>Lists: start a migration for a replaced column</code>.</li>
+</ol>
+
+<h3>Task 5: Copy, dual writes, switch and drop</h3>
+<p><b>Files:</b> create <code>crates/server/src/lists/migrate.rs</code>; modify <code>crates/server/src/lists/worker.rs</code>, <code>crates/records/src/list_tables.rs</code> (<code>write_item</code>, repair), <code>crates/server/src/lists/values.rs</code>, <code>crates/server/src/lists/reconcile.rs</code>; tests in <code>crates/server/tests/list_migrations.rs</code>.</p>
+<p><b>Interfaces.</b> Produces <code>pub async fn advance(state: &amp;AppState) -&gt; Result&lt;bool, ListError&gt;</code> (true if it did work; the worker calls it each tick and again at once while true, at most 30 s per tick) and <code>pub async fn step(state, migration: &amp;ActiveMigration) -&gt; Result&lt;MigrationState, ListError&gt;</code>. <code>RowSet</code> gains <code>dual: Vec&lt;(String physical, SqlValue)&gt;</code> and <code>flags: Vec&lt;Flag&gt;</code>.</p>
+<p>States in order: <code>copying</code> (batches of <code>COPY_BATCH</code> by id after <code>last_id</code>, <code>COPY_PAUSE</code> between; unconvertible rows get an <code>unconverted</code> flag with the old value) &rarr; <code>indexing</code> (if the new use is indexed or unique: <code>CREATE INDEX CONCURRENTLY</code>; unique with <code>where deleted_at is null and not unconverted</code>) &rarr; <code>switching</code> (one transaction: <code>lists</code> row <code>for update</code>, map row of the old id replaced by the new id at the target physical, <code>structure_generation + 1</code>) &rarr; <code>dropping</code> (drop the old physical column; 55P03 waits for the next tick) &rarr; <code>done</code>, with event <code>list.migration.finished {list, column, copied, unconverted}</code>. Any other error: <code>failed</code>, <code>error</code> set, event <code>list.migration.failed {list, column}</code>; dual writes stop; the list keeps serving the old column.</p>
+<ol class="steps">
+<li>Tests: <code>text_to_currency_copies_converts_and_flags</code> (200 items, 3 with <code>"n/a"</code>; run <code>advance</code> to done: map names B, A&rsquo;s physical column is gone, 3 flags with old values, Git items unchanged, a GET of a flagged item shows B empty); <code>save_during_copy_is_not_overwritten</code> (hold the copy after reading a batch with a test hook, save an item in it, release: B has the saved value); <code>dual_write_flags_a_bad_value</code>; <code>migration_resumes_after_restart</code> (stop after one batch with <code>COPY_BATCH</code> lowered through a test config, start a new server on the same database: finishes, <code>copied == total</code>); <code>rebuild_after_switch_matches</code> (drop item tables, repair from Git: same B values and flags); <code>failed_migration_leaves_list_usable</code> (a broken target column: state failed, saves still work, event failed); <code>drop_waits_for_lock</code> (hold a lock on the table past 2 s: state stays <code>dropping</code>, then done).</li>
+<li>Run <code>cargo xtask test -p server --test list_migrations -- --test-threads=4</code>; expect FAIL.</li>
+<li>Implement <code>migrate.rs</code>; add <code>dual</code> and <code>flags</code> to <code>rows_for_record</code> (from active migrations and the upgrade of Task 2) and write them in <code>write_item</code> and repair. A save clears the item&rsquo;s <code>unconverted</code> flag for a column it now gives a value.</li>
+<li>Run again; expect PASS, and <code>--test list_items --test list_reconcile --test lists</code> green.</li>
+<li>Commit: <code>Lists: copy, dual writes, switch and drop for a replaced column</code>.</li>
+</ol>
+
+<h3>Task 6: Required and unique on existing values</h3>
+<p><b>Files:</b> modify <code>crates/server/src/lists/tables.rs</code>, <code>crates/records/src/list_tables.rs</code>, <code>crates/server/src/lists/values.rs</code>, <code>crates/server/src/lists/items.rs</code>; tests in <code>crates/server/tests/list_migrations.rs</code> and the records inline test <code>duplicate_unique_index_failure_does_not_stay_pending_or_multiply_indexes</code> (rewrite it to the new behaviour).</p>
+<p><b>Interfaces.</b> <code>StructureStep::FlagRule { column: Uuid, physical: String, rule: RuleKind }</code> with <code>RuleKind::{Required, Unique}</code>, and <code>StructureStep::ClearRule</code> when a rule is switched off. The map records the rules applied so a plan sees what changed.</p>
+<ol class="steps">
+<li>Tests: <code>required_on_existing_empties_flags_them</code> (5 of 20 empty: 5 <code>required</code> flags; a new save without a value is refused &ldquo;A value is required.&rdquo;; saving one with a value clears its flag); <code>unique_on_duplicates_flags_all_but_the_earliest</code> (values a, a, a, b: two flags; the index exists; an unflagged new save of &ldquo;a&rdquo; is refused &ldquo;That value is already used.&rdquo;; a flagged item saved unchanged is refused the same way; changed to &ldquo;c&rdquo;, it saves and loses its flag); <code>switching_a_rule_off_clears_its_flags</code>; <code>flags_run_in_batches</code> (with <code>COPY_BATCH</code> lowered).</li>
+<li>Run; expect FAIL.</li>
+<li>Implement the steps through the migration worker&rsquo;s pacing (the flagging scans by id in batches); replace the eprintln path for unique failures with the flagging.</li>
+<li>Run again; expect PASS.</li>
+<li>Commit: <code>Lists: required and unique on existing values</code>.</li>
+</ol>
+
+<h3>Task 7: Jobs and progress for type updates (D212)</h3>
+<p><b>Files:</b> modify <code>crates/server/src/lists/schema.rs</code>, <code>crates/server/src/lists/migrate.rs</code>, <code>crates/server/src/lists/tables.rs</code> (<code>apply_to_lists</code>); create <code>crates/server/src/api/list_structure.rs</code>; modify <code>crates/server/src/api/mod.rs</code>; tests in <code>crates/server/tests/list_migrations.rs</code>.</p>
+<p><b>Interfaces.</b> <code>change_type</code> returns the job id when the change has replacements or new rules. Routes:</p>
+<pre>GET  /api/types/{id}/progress            -&gt; {job, type_version, done, of, lists:[{id, name, site, state, copied, total, unconverted, error}]}
+POST /api/types/{id}/progress/{list}/retry -&gt; 204  (needs the right to manage the type)</pre>
+<p>A list in a job that is not yet its turn still gets its additive and removal steps at once; only <code>StartMigration</code> and <code>FlagRule</code> wait for its turn.</p>
+<ol class="steps">
+<li>Tests: <code>type_update_converts_lists_one_after_another</code> (three lists, two direct and one through a derived type: at most one <code>copying</code> at a time; progress goes 0, 1, 2, 3 of 3); <code>a_failed_list_stops_alone</code> (break one: it is <code>failed</code>, the others finish, retry finishes it); <code>progress_needs_view_and_retry_needs_manage</code>; <code>job_survives_restart</code>.</li>
+<li>Run; expect FAIL.</li>
+<li>Implement.</li>
+<li>Run again; expect PASS.</li>
+<li>Commit: <code>Lists: type updates run list by list with progress</code>.</li>
+</ol>
+
+<h2>Part B. Routes</h2>
+
+<h3>Task 8: The check before saving, and type usage</h3>
+<p><b>Files:</b> create <code>crates/server/src/lists/structure_edit.rs</code>; modify <code>crates/server/src/api/list_structure.rs</code>; tests <code>crates/server/tests/list_structure.rs</code> (new).</p>
+<p><b>Interfaces.</b> Produces the edit shape that Tasks 9, 12 and 14 use:</p>
+<pre>#[serde(tag = "edit", rename_all = "snake_case")]
+pub enum ListEdit {
+  AddField { under: Option&lt;Uuid&gt;, column: ColumnChoice, uses: FieldUse },   // ColumnChoice = Existing{id} | New{name, description, group, kind}
+  AddGroup { under: Option&lt;Uuid&gt;, group: GroupDef },
+  Remove { id: Uuid },
+  ChangeUse { column: Uuid, uses: FieldUse },
+  ChangeKind { column: Uuid, kind: ColumnKind, name: Option&lt;String&gt;, choice_renames: BTreeMap&lt;String, Option&lt;String&gt;&gt; },
+  SetRepeating { group: Uuid, repeating: bool },                            // refused 422 kind_change_not_yet until Task 14
+  MoveField { column: Uuid, to: Option&lt;Uuid&gt; },                              // refused 422 kind_change_not_yet until Task 15
+}
+POST /api/lists/{id}/structure/check  {type_version, edits}
+  -&gt; {type: {id, name, level, lists, items, can_update, reason}, conversions: [{column, name, from, to, unconvertible, counted, sample:[{item, title, value}]}],
+      rules: [{column, name, rule, breaking, counted, sample}], no_conversion: [{column, name}]}
+GET /api/types/{id}/usage -&gt; {lists, items}</pre>
+<p><code>reason</code> is the sentence shown when &ldquo;Update the type&rdquo; is greyed out: &ldquo;Only an administrator can change organisation types.&rdquo; or &ldquo;You can't manage types on that site.&rdquo; The count covers every list that the update would reach.</p>
+<ol class="steps">
+<li>Tests: <code>check_counts_unconvertible_values</code>; <code>check_counts_across_all_lists_of_the_type</code>; <code>check_greys_out_update_for_site_manager_on_org_type</code> (<code>can_update: false</code> with the reason); <code>check_reports_no_conversion_for_lookup_target</code>; <code>check_needs_manage_site</code> (403 for an editor); <code>check_counts_rule_breaks</code>; <code>usage_counts_lists_and_live_items</code>.</li>
+<li>Run; expect FAIL. Implement. Run; expect PASS.</li>
+<li>Commit: <code>Lists: check a structure change before saving</code>.</li>
+</ol>
+
+<h3>Task 9: Save a list&rsquo;s structure as a new type or a type update (D193)</h3>
+<p><b>Files:</b> modify <code>crates/server/src/lists/structure_edit.rs</code>, <code>crates/server/src/lists/schema.rs</code>, <code>crates/revisions/src/lists.rs</code> (list record&rsquo;s <code>content_type</code> change), <code>crates/records/src/list_schema.rs</code>; tests in <code>crates/server/tests/list_structure.rs</code>.</p>
+<pre>PUT /api/lists/{id}/structure {type_version, edits, save: {"new_type": {"name"}} | {"update_type": {}}}
+  -&gt; 200 {list (as GET /api/lists/{id}), type: {id, version}, job: Option&lt;Uuid&gt;}</pre>
+<p><code>new_type</code>: a derived type at the list&rsquo;s site level, parent the list&rsquo;s current type, its changes and replacements from the edits; then the list&rsquo;s <code>list.json</code> names the new type (list ref commit) and PostgreSQL follows in the same mirror step as <code>apply_schema_change</code>; a one-list job when there is copying. <code>update_type</code>: <code>change_type</code> with the edits turned into the type&rsquo;s own form (fields for a base type, changes for a derived type), refused 403 without the right to manage the type. New columns from <code>ColumnChoice::New</code> and from <code>ChangeKind</code> are site columns of the list&rsquo;s site. <code>ChangeKind</code> keeps the old name unless <code>name</code> is given. Errors: <code>409 type_changed</code> on a stale <code>type_version</code>; <code>422 no_conversion</code>; <code>422 name_taken</code> for a new type name used on the site; a failure after the type commit takes the type back as <code>change_type</code> does.</p>
+<ol class="steps">
+<li>Tests: <code>add_cost_centre_as_new_derived_type</code> (check 2: site B list adds Cost centre, saves as new type &ldquo;Purchase order (Sydney)&rdquo;; the list names the new type; then the organisation administrator adds Approved by to Purchase order and site B&rsquo;s list gets it and keeps Cost centre); <code>update_type_reaches_every_list</code>; <code>update_type_refused_without_manage_type</code>; <code>change_kind_as_new_type_migrates_only_this_list</code>; <code>stale_type_version_is_409</code>; <code>new_type_name_taken_is_422</code>; <code>list_type_change_is_in_git_and_survives_rebuild</code>.</li>
+<li>Run; expect FAIL. Implement. Run; expect PASS, and <code>--test list_types --test lists</code> green.</li>
+<li>Commit: <code>Lists: save a list's columns as a new type or a type update</code>.</li>
+</ol>
+
+<h3>Task 10: Kind changes in the column gallery</h3>
+<p><b>Files:</b> modify <code>crates/server/src/lists/schema.rs</code> (<code>change_column</code>), <code>crates/server/src/api/list_schema.rs</code>; tests in <code>crates/server/tests/list_types.rs</code>.</p>
+<pre>POST  /api/columns/{id}/check {kind, choice_renames} -&gt; {types, lists, items, unconvertible, counted, sample}
+PATCH /api/columns/{id} {kind, choice_renames?}     -&gt; 200 {column: new ColumnRecord, replaced: old id, job: Option&lt;Uuid&gt;}</pre>
+<p>When <code>in_place(old, new)</code> the patch is the in-place edit of today, answering as today. Otherwise: a new column with the same name, group and description; old column <code>replaced_by</code>; every type that uses the old column (base fields, or a derived type&rsquo;s own adds and use changes) gets the replacement, version +1, all in one schema commit; one job. <code>GET /api/columns</code> leaves out replaced columns unless <code>?replaced=1</code>.</p>
+<ol class="steps">
+<li>Tests: <code>gallery_kind_change_replaces_in_every_type</code>; <code>gallery_choice_reorder_stays_in_place</code>; <code>gallery_choice_rename_converts</code>; <code>replaced_columns_are_hidden_from_pickers</code>; <code>gallery_kind_change_needs_the_column_owner</code>. Delete <code>kind_change_is_refused_for_now</code> and the matching <code>types.js</code> message.</li>
+<li>Run; expect FAIL. Implement. Run; expect PASS.</li>
+<li>Commit: <code>Lists: change a shared column's kind in the gallery</code>.</li>
+</ol>
+
+<h3>Task 11: Flags and old values on items; views after a switch; <code>type_version</code> on saves</h3>
+<p><b>Files:</b> modify <code>crates/server/src/lists/items.rs</code>, <code>crates/server/src/api/lists.rs</code>, <code>crates/server/src/lists/views.rs</code>, <code>crates/table-core/src/views.rs</code>, <code>crates/records/src/list_query.rs</code>; tests in <code>crates/server/tests/list_items.rs</code>, <code>list_views.rs</code>, <code>list_migrations.rs</code>.</p>
+<ul class="band">
+<li>Item GET and save answers carry <code>flags: [{column, reason, old}]</code>. <code>GET /api/lists/{id}</code> adds <code>flagged: n</code> and <code>migrations: [{column, name, state, copied, total}]</code>.</li>
+<li>The view query takes <code>flagged: true</code> as a built-in condition (rows with <code>unconverted</code>). It is not stored in views; the page sends it.</li>
+<li><code>upgrade_view(view, resolved) -&gt; (ViewRecord, Vec&lt;DroppedFilter&gt;)</code>: column ids are mapped through <code>resolved.replaced</code>; a filter or sort that no longer fits the new kind is dropped and reported; shared and personal views are upgraded when read, and written back only when next saved.</li>
+<li>Item <code>POST</code>, <code>PUT</code> and <code>PATCH</code> take optional <code>type_version</code>; if a field the body gives a value for was removed or replaced after that version: <code>409 type_changed</code> with <code>resolved</code>. The no-change answer carries the current type version.</li>
+</ul>
+<ol class="steps">
+<li>Tests: <code>flagged_item_shows_old_value</code>; <code>flagged_filter_finds_only_flagged</code>; <code>view_on_replaced_column_follows_it</code> (a shared view sorting on A and filtering &ldquo;contains 1&rdquo; on A: after the switch it sorts on B and reports the dropped text filter); <code>save_with_old_type_version_and_removed_field_is_409</code>; <code>save_with_old_type_version_and_untouched_fields_saves</code>; <code>no_change_answer_carries_current_type_version</code> (update <code>an_older_type_version_is_no_change</code> in <code>crates/table-client/tests/panel.rs</code> to match).</li>
+<li>Run; expect FAIL. Implement. Run; expect PASS.</li>
+<li>Commit: <code>Lists: flags, old values and views after a column is replaced</code>.</li>
+</ol>
+
+<h2>Part C. Pages</h2>
+
+<h3>Task 12: &ldquo;Edit columns&rdquo; on the list page</h3>
+<p><b>Files:</b> create <code>web/list-structure.js</code>, <code>web/structure-save.js</code>, <code>web/structure-progress.js</code> and their <code>*.test.mjs</code>; modify <code>web/list.html</code>, <code>web/list.js</code>, <code>web/list-history.js</code> (<code>createStructureWatcher</code>), <code>web/types-ui.js</code> (export the field and group dialogs for reuse), <code>crates/table-client/src/panel.rs</code>, <code>web/item-panel.js</code>, <code>web/filter-strip.js</code>.</p>
+<ul class="band">
+<li>A button &ldquo;Edit columns&rdquo; in the view bar when <code>can.manage</code>. It opens a panel with the list&rsquo;s structure tree (the types page&rsquo;s tree, built from <code>type-model.js</code>): add a field (existing column or a new one), add a group, remove, change uses, and &ldquo;Change kind&rdquo; on a field. The panel keeps a list of <code>ListEdit</code>s.</li>
+<li>&ldquo;Save&rdquo; calls the check, then shows the dialog of design section 9 with the real counts: &ldquo;Make a new type for this list&rdquo; (name prefilled &ldquo;&lt;type&gt; (&lt;site&gt;)&rdquo;) and &ldquo;Update the type &lsquo;&lt;type&gt;&rsquo;&rdquo; with &ldquo;N lists and M items use it. K values in Amount will not convert. [Show them]&rdquo;. Greyed with <code>reason</code> when it can&rsquo;t be chosen. &ldquo;Show them&rdquo; lists the sample.</li>
+<li>The structure notice shows progress while <code>migrations</code> is not empty: &ldquo;Converting Amount: 340,000 of 1,000,000&rdquo;.</li>
+<li>A chip &ldquo;Needs correcting (n)&rdquo; when <code>flagged &gt; 0</code> applies the flagged condition. The item panel shows each flag under its field: &ldquo;The old value &lsquo;n/a&rsquo; could not become Currency. Enter a value.&rdquo; / &ldquo;A value is now required.&rdquo; / &ldquo;This value is also used by another item.&rdquo;</li>
+<li>Saves send <code>type_version</code>; on <code>409 type_changed</code> the panel keeps what was typed and says &ldquo;The columns of this list changed. Check the fields and save again.&rdquo; after reloading the type.</li>
+</ul>
+<ol class="steps">
+<li>Node tests: <code>edits_from_tree_changes</code> (add, remove, change use, change kind &rarr; the right <code>ListEdit</code>s); <code>save_dialog_greys_update_with_reason</code>; <code>save_dialog_counts_text</code>; <code>progress_text</code>; Rust test in <code>crates/table-client/tests/panel.rs</code>: <code>flags_show_under_their_fields</code>.</li>
+<li>Run <code>cargo xtask web</code> and <code>cargo xtask test -p table-client</code>; expect FAIL. Implement. Run; expect PASS. <code>cargo xtask wasm</code> stays under the size limit.</li>
+<li>Commit: <code>Lists: edit columns from the list</code>.</li>
+</ol>
+
+<h3>Task 13: The types page: kind changes, choices, usage, progress</h3>
+<p><b>Files:</b> modify <code>web/types.js</code>, <code>web/type-model.js</code>, <code>web/types-ui.js</code>, <code>web/types.html</code>; tests in <code>web/type-model.test.mjs</code> and a new <code>web/types-page.test.mjs</code>.</p>
+<ul class="band">
+<li>Editing an existing column enables the kind and its settings. Choices can be renamed (the page records <code>choice_renames</code>), reordered and removed. Saving a change that is not in place calls <code>/columns/{id}/check</code> and confirms: &ldquo;This makes a new column that replaces Amount in N types (M lists, K items). V values will not convert and will be flagged.&rdquo;</li>
+<li>A group&rsquo;s &ldquo;Repeating&rdquo; can be switched on an existing group (sent once Task 14 lands; until then the server&rsquo;s 422 message shows).</li>
+<li>Each type in the list shows &ldquo;Used by N lists&rdquo;. While a job runs, the type&rsquo;s card shows &ldquo;4 of 7 lists updated&rdquo; with each list&rsquo;s state and a Retry button for a failed list.</li>
+</ul>
+<ol class="steps">
+<li>Tests: <code>choice_renames_are_recorded</code>; <code>in_place_edit_sends_patch_without_confirm</code>; <code>kind_change_confirms_with_counts</code>; <code>progress_lines</code>.</li>
+<li>Run <code>cargo xtask web</code>; expect FAIL. Implement. Run; expect PASS.</li>
+<li>Commit: <code>Lists: kind changes, choice renames and progress on the types page</code>.</li>
+</ol>
+
+<h2>Part D. Groups</h2>
+
+<h3>Task 14: Single to repeating and back</h3>
+<p><b>Files:</b> modify <code>crates/server/src/lists/tables.rs</code> (<code>PlannedGroups::visit</code>), <code>crates/server/src/lists/schema.rs</code> (<code>repeating_changed</code>), <code>crates/server/src/lists/migrate.rs</code>, <code>crates/server/src/lists/upgrade.rs</code>, <code>crates/records/src/list_migrations.rs</code>; tests in <code>crates/server/tests/list_migrations.rs</code>.</p>
+<p>A flip is a migration of <code>kind = 'group'</code>: single &rarr; repeating creates the group table, inserts one entry per item that has any value in the group (entry id <code>uuid v5(item, group)</code>, <code>pos 0</code>), copies the fields, switches the group map, then drops the item-table columns. Repeating &rarr; single adds the item-table columns, copies the first entry by <code>pos</code>, flags items with more than one entry (old value: the other entries as JSON), switches, drops the group table. Nested groups under a flipped group: refused <code>422 kind_change_not_yet</code> (left for later). <code>upgrade_item</code> does the same to Git items when read.</p>
+<ol class="steps">
+<li>Tests: <code>single_to_repeating_keeps_values_as_one_entry</code>; <code>repeating_to_single_flags_extra_entries</code>; <code>flip_entry_ids_match_git_read</code> (rebuild from Git gives the same entry ids); <code>flip_with_nested_group_is_refused</code>. Delete <code>repeating_group_change_is_refused_for_now</code>.</li>
+<li>Run; expect FAIL. Implement. Run; expect PASS.</li>
+<li>Commit: <code>Lists: switch a group between single and repeating</code>.</li>
+</ol>
+
+<h3>Task 15: Moving a column into or out of a repeating group</h3>
+<p><b>Files:</b> as Task 14, plus <code>crates/server/src/lists/structure_edit.rs</code> (<code>MoveField</code>) and <code>web/list-structure.js</code> (moving a field across group lines in the tree); tests in <code>crates/server/tests/list_migrations.rs</code>.</p>
+<p>A move keeps the column id. Item level &rarr; repeating group: the value goes to the item&rsquo;s first entry, or a new entry (id <code>uuid v5(item, group)</code>) when there is none and the value is not empty. Repeating group &rarr; item level: the first entry&rsquo;s value; flag if another entry has a different non-empty value. Moves within or to a single group change only the map.</p>
+<ol class="steps">
+<li>Tests: <code>move_into_repeating_uses_first_entry</code>; <code>move_out_of_repeating_flags_differing_entries</code>; <code>move_into_single_group_is_metadata_only</code> (no migration row).</li>
+<li>Run; expect FAIL. Implement. Run; expect PASS.</li>
+<li>Commit: <code>Lists: move a column into or out of a repeating group</code>.</li>
+</ol>
+
+<h2>Part E. Shown text, scale and checks</h2>
+
+<h3>Task 16: Lookup shown text kept up to date (D220)</h3>
+<p><b>Files:</b> create <code>crates/server/src/lists/shown.rs</code>, migration <code>0056_shown_text_jobs.sql</code>; modify <code>crates/server/src/lists/items.rs</code>, <code>crates/server/src/lists/migrate.rs</code>, <code>crates/server/src/lists/worker.rs</code>; tests <code>crates/server/tests/list_shown.rs</code> (new).</p>
+<pre>create table shown_text_jobs (id bigserial primary key, target_list uuid not null, target_item uuid, -- null: whole list
+  created_at timestamptz not null default now());</pre>
+<p>A save in list T queues a job when T is the target of any lookup column and the saved item&rsquo;s value in that lookup&rsquo;s shown column changed; a delete or restore queues one too. A switch of a migration on a column that is some lookup&rsquo;s shown column queues a whole-list job. The worker updates <code>c_&lt;k&gt;_shown</code> in every list whose lookup column points at T, <code>where c_&lt;k&gt; = $item</code>, in batches of <code>COPY_BATCH</code>. Git items keep the text they were saved with (D220).</p>
+<ol class="steps">
+<li>Tests: <code>renamed_product_updates_orders_shown_text</code> (sort orders by Product follows the new name); <code>shown_text_on_another_site_updates</code>; <code>git_keeps_the_old_shown_text</code>; <code>whole_list_refresh_after_shown_column_replaced</code>.</li>
+<li>Run; expect FAIL. Implement. Run; expect PASS.</li>
+<li>Commit: <code>Lists: keep lookup shown text up to date</code>.</li>
+</ol>
+
+<h3>Task 17: The test-only generator and the 1,000,000-item check (D223, check 5)</h3>
+<p><b>Files:</b> create <code>crates/server/src/lists/generator.rs</code> (behind <code>#[cfg(feature = "list-generator")]</code>); modify <code>crates/server/Cargo.toml</code>, <code>crates/server/src/api/mod.rs</code>, <code>crates/server/tests/scale.rs</code>, <code>xtask/src/main.rs</code> (<code>scale</code> passes <code>--features list-generator</code>).</p>
+<pre>pub async fn fill(state: &amp;AppState, actor: &amp;Actor, list: Uuid, count: u32, bad_every: u32) -&gt; Result&lt;(), ListError&gt;
+POST /api/test/lists/{id}/generate {count, bad_every}   // administrator only, feature-gated</pre>
+<p>It writes items in one list-ref commit (blobs written in chunks of 10,000) and builds rows with <code>repair_list</code>, as <code>BigList::fill</code> does; <code>BigList::fill</code> then calls it. Amount is a text column; every <code>bad_every</code>-th item has <code>"n/a"</code>.</p>
+<ol class="steps">
+<li>Test <code>million_items_text_to_currency_while_paging</code> in <code>scale.rs</code> (ignored, run by <code>cargo xtask scale</code>): 1,000,000 items with <code>bad_every = 1000</code>; start the change as a new derived type through <code>PUT /api/lists/{id}/structure</code>; while it runs, a second client reads a page (sorted by Amount, random page up to 20 deep) and saves one item about every 50 ms. Asserts: no page or save takes more than 1 s; the migration reaches <code>done</code>; <code>flagged == 1000</code>; a flagged item&rsquo;s Git JSON still has <code>"n/a"</code>; total time is printed.</li>
+<li>Run <code>cargo xtask scale -- million_items_text_to_currency_while_paging</code> on the development PC; record the times in the ledger. If a page passes 1 s, lower <code>COPY_BATCH</code> or raise <code>COPY_PAUSE</code> and record the change.</li>
+<li>Test <code>generator_is_absent_without_the_feature</code>: the route answers 404 in a normal build.</li>
+<li>Commit: <code>Lists: test-only generator and the million-item type change check</code>.</li>
+</ol>
+
+<h3>Task 18: Browser checks and documentation</h3>
+<p><b>Files:</b> modify <code>BUILDING.html</code> (lists section: type changes, migrations, flags, jobs, the generator feature), <code>scope.html</code> (lists: plan 3 done); create <code>plans/2026-12-19-lists-type-changes-rulings.html</code> (rulings made while running, carry-over, what could not be checked).</p>
+<ol class="steps">
+<li>Build the preview server with <code>--features list-generator</code> into <code>J:\cargo-target\sharecraft-lists</code>; update the <code>sharecraft-lists</code> launch entry if its path changed.</li>
+<li>Check 2 in the browser: as a site manager on site B, &ldquo;Edit columns&rdquo;, add Cost centre, save as a new type; as the administrator add Approved by to Purchase order; site B&rsquo;s list shows both.</li>
+<li>Check 5 in the browser at a smaller size (100,000 generated items): change Amount from text to currency as a new type while a second account pages and saves in another tab; the progress notice moves; &ldquo;Needs correcting&rdquo; shows the flagged items with their old values.</li>
+<li>Types page: change a column&rsquo;s kind in the gallery; progress shows &ldquo;n of m lists updated&rdquo;.</li>
+<li>Check 10 for every new dialog and notice: 375 px, dark mode, keyboard only.</li>
+<li>Write the docs and the rulings file. Commit: <code>Lists: type changes documented</code>.</li>
+</ol>
+
+<h2>Not in this plan</h2>
+<div class="scroll"><table>
+<thead><tr><th>Item</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Live event stream of list items and the field-by-field merge (D199, D206)</td><td>Plan 4.</td></tr>
+<tr><td>Person shown text after a name change (D220, person half)</td><td>No account name can change today.</td></tr>
+<tr><td>Unique within a repeating group ignoring binned items (plan 1 carry-over)</td><td>Group tables have no bin state; fixing it needs the item&rsquo;s bin state in the group index or a code check on every save. Left for plan 4&rsquo;s save work.</td></tr>
+<tr><td>Flipping a group that has nested groups</td><td>Needs a recursive copy; refused with a message until asked for.</td></tr>
+<tr><td>Compaction after large changes (D211)</td><td>Later in the design (section 13).</td></tr>
+<tr><td>Other carry-over rows of the views and FlexTable rulings</td><td>Not structure changes; they stay on their lists.</td></tr>
+</tbody></table></div>
+
+</main>
+</body>
+</html>
