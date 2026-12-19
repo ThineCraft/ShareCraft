@@ -14,25 +14,41 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Carries the underlying error as text, so callers do not depend on the database library used.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub struct DbError(String);
+pub struct DbError(String, Option<String>, bool);
 
 impl DbError {
     /// A database failure described by `cause`.
     pub fn new(cause: impl fmt::Display) -> Self {
-        DbError(cause.to_string())
+        DbError(cause.to_string(), None, false)
     }
 
-    /// Whether PostgreSQL gave up waiting for a lock (`lock_timeout`), so the work can be tried
-    /// again later.
+    /// Whether PostgreSQL gave up waiting for a lock (`lock_timeout`, SQLSTATE 55P03), so the
+    /// work can be tried again later.
     #[must_use]
     pub fn is_lock_timeout(&self) -> bool {
-        self.0.contains("lock timeout")
+        self.1.as_deref() == Some("55P03")
+    }
+
+    /// Whether the failure is of the kind that goes away by itself and the work can be tried
+    /// again: a lock timeout, a deadlock (40P01), a serialization failure (40001), or a pool or
+    /// connection that was busy or closed.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        self.2 || matches!(self.1.as_deref(), Some("55P03" | "40P01" | "40001"))
     }
 }
 
 impl From<sqlx::Error> for DbError {
     fn from(e: sqlx::Error) -> Self {
-        DbError::new(e)
+        let code = e
+            .as_database_error()
+            .and_then(|error| error.code())
+            .map(|code| code.into_owned());
+        let transient = matches!(
+            e,
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_)
+        );
+        DbError(e.to_string(), code, transient)
     }
 }
 

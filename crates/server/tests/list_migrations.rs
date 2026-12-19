@@ -443,55 +443,88 @@ fn texts(count: usize, bad: &[usize]) -> Vec<String> {
 
 async fn world(server: &Site, amounts: &[String]) -> World {
     let root = server.admin("Root").await;
-    let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
-    new_column(server, &root, old, "Amount", text_kind()).await;
-    new_column(server, &root, new, "Amount (money)", currency_kind()).await;
-    let content_type = Uuid::new_v4();
-    let (status, body) = call(
-        server,
-        &root,
-        Method::POST,
-        "/api/types",
-        Some(json!({
-            "id": content_type,
-            "name": "Invoice",
-            "description": "",
-            "parent": null,
-            "fields": [field(old)],
-            "groups": [],
-            "changes": [],
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let site = make_site(server, &root).await;
+    let values: Vec<Value> = amounts.iter().map(|amount| json!(amount)).collect();
+    kind_world(server, root, &site, text_kind(), currency_kind(), values).await
+}
+
+async fn make_site(server: &Site, root: &TestUser) -> String {
     let (status, site) = call(
         server,
-        &root,
+        root,
         Method::POST,
         "/api/sites",
         Some(json!({ "name": "Finance" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{site}");
-    let site = site["id"].as_str().unwrap().to_owned();
+    site["id"].as_str().unwrap().to_owned()
+}
+
+/// A type with these columns and a list of it; returns the type and the list.
+async fn make_list(
+    server: &Site,
+    root: &TestUser,
+    site: &str,
+    name: &str,
+    columns: &[Uuid],
+) -> (Uuid, Uuid) {
+    let content_type = Uuid::new_v4();
+    let fields: Vec<Value> = columns.iter().map(|column| field(*column)).collect();
+    let (status, body) = call(
+        server,
+        root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": content_type,
+            "name": name,
+            "description": "",
+            "parent": null,
+            "fields": fields,
+            "groups": [],
+            "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, list) = call(
         server,
-        &root,
+        root,
         Method::POST,
         &format!("/api/sites/{site}/lists"),
-        Some(json!({ "name": "Invoices", "type": content_type, "description": "" })),
+        Some(json!({ "name": name, "type": content_type, "description": "" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{list}");
-    let list = Uuid::parse_str(list["id"].as_str().unwrap()).unwrap();
+    (
+        content_type,
+        Uuid::parse_str(list["id"].as_str().unwrap()).unwrap(),
+    )
+}
+
+/// A list whose one column is `old_kind`, with an item for each of `values` (a JSON value for the
+/// column), and the column of `new_kind` that will replace it.
+async fn kind_world(
+    server: &Site,
+    root: TestUser,
+    site: &str,
+    old_kind: Value,
+    new_kind: Value,
+    values: Vec<Value>,
+) -> World {
+    let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(server, &root, old, "Amount", old_kind).await;
+    new_column(server, &root, new, "Amount (new)", new_kind).await;
+    let (content_type, list) = make_list(server, &root, site, "Invoices", &[old]).await;
     let mut items = Vec::new();
-    for amount in amounts {
+    for value in values {
         let (status, saved) = call(
             server,
             &root,
             Method::POST,
             &format!("/api/lists/{list}/items"),
-            Some(json!({ "values": { (old.to_string()): amount }, "groups": {} })),
+            Some(json!({ "values": { (old.to_string()): value }, "groups": {} })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{saved}");
@@ -506,7 +539,6 @@ async fn world(server: &Site, amounts: &[String]) -> World {
         items,
     }
 }
-
 /// Replaces the text column by the currency column in the type (type version 1 to 2).
 async fn replace(server: &Site, w: &World) {
     let (status, body) = put_type(
@@ -1133,5 +1165,221 @@ async fn migration_of_columns_the_type_dropped_is_abandoned() {
         events(&server, "list.migration.failed").await.len(),
         1,
         "the abandoned migration is announced"
+    );
+}
+
+#[tokio::test]
+async fn bin_during_copy_keeps_the_value() {
+    let pause = CopyPause::new();
+    let hook = pause.clone();
+    let server = spawn_server_config_without_workers(move |c| {
+        c.list_migration.copy_batch = 50;
+        c.list_migration.after_read = Some(hook);
+    })
+    .await;
+    let w = world(&server, &texts(10, &[])).await;
+    let state = server.app_state().await;
+    let version_of = async |item: Uuid| {
+        let (status, body) = call(
+            &server,
+            &w.root,
+            Method::GET,
+            &format!("/api/lists/{}/items/{item}", w.list),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["version"].as_str().unwrap().to_owned()
+    };
+    let (binned_before, binned_during) = (w.items[2], w.items[7]);
+    // One item is already in the bin when the migration starts.
+    let version = version_of(binned_before).await;
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::DELETE,
+        &format!(
+            "/api/lists/{}/items/{binned_before}?version={version}",
+            w.list
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    replace(&server, &w).await;
+
+    let copying = {
+        let state = state.clone();
+        tokio::spawn(async move { advance(&state).await })
+    };
+    tokio::time::timeout(Duration::from_secs(20), pause.reached())
+        .await
+        .expect("the copy read its first batch");
+    // The batch is read: bin one item and bring the other back from the bin.
+    let version = version_of(binned_during).await;
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::DELETE,
+        &format!(
+            "/api/lists/{}/items/{binned_during}?version={version}",
+            w.list
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/bin/{binned_before}/restore", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    pause.release();
+    assert!(copying.await.unwrap().unwrap());
+    finish(&state).await;
+
+    let (state_name, copied, unconverted, total, _) = migration(&server, w.list).await;
+    assert_eq!(
+        (state_name.as_str(), copied, unconverted, total),
+        ("done", 10, 0, 10),
+        "no row is counted twice"
+    );
+    let table = item_table(&server, w.list).await;
+    let new_physical = physical(&server, w.list, w.new).await.unwrap();
+    let values = column_values(&server, &table, &new_physical).await;
+    for (index, item) in w.items.iter().enumerate() {
+        assert_eq!(
+            values[item].as_deref(),
+            Some(format!("{}.0000", index + 1).as_str()),
+            "item {index}"
+        );
+    }
+    assert!(flags(&server, w.list).await.is_empty());
+    assert_eq!(marked(&server, &table).await, 0);
+}
+
+#[tokio::test]
+async fn person_one_to_several_copies_value_and_shown_text() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let root = server.admin("Root").await;
+    let site = make_site(&server, &root).await;
+    let me = json!({ "id": root.id.0 });
+    let w = kind_world(
+        &server,
+        root,
+        &site,
+        json!({ "kind": "person", "multiple": false, "groups": false }),
+        json!({ "kind": "person", "multiple": true, "groups": false }),
+        vec![me.clone(), Value::Null, me.clone(), me],
+    )
+    .await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+
+    finish(&state).await;
+
+    let (state_name, copied, unconverted, _, error) = migration(&server, w.list).await;
+    assert_eq!(
+        (state_name.as_str(), copied, unconverted, error),
+        ("done", 4, 0, None)
+    );
+    let table = item_table(&server, w.list).await;
+    let new_physical = physical(&server, w.list, w.new).await.unwrap();
+    let values = column_values(&server, &table, &new_physical).await;
+    let shown = column_values(&server, &table, &format!("{new_physical}_shown")).await;
+    for (index, item) in w.items.iter().enumerate() {
+        if index == 1 {
+            assert_eq!(values[item], None);
+            assert_eq!(shown[item], None);
+            continue;
+        }
+        assert_eq!(
+            values[item].as_deref(),
+            Some(format!("{{{}}}", w.root.id.0).as_str())
+        );
+        let names: Vec<String> = serde_json::from_str(shown[item].as_deref().unwrap()).unwrap();
+        assert_eq!(names.len(), 1);
+        assert!(!names[0].is_empty());
+    }
+    // The list serves the new column, as several people.
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{}", w.list, w.items[0]),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let people = body["item"]["values"][w.new.to_string()]
+        .as_array()
+        .unwrap();
+    assert_eq!(people.len(), 1, "{body}");
+    assert_eq!(people[0]["id"], json!(w.root.id.0));
+    assert_eq!(people[0]["name"], json!(names_of(&shown[&w.items[0]])[0]));
+}
+
+fn names_of(shown: &Option<String>) -> Vec<String> {
+    serde_json::from_str(shown.as_deref().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn lookup_to_text_copies_the_shown_text() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
+    let root = server.admin("Root").await;
+    let site = make_site(&server, &root).await;
+    let title = Uuid::new_v4();
+    new_column(&server, &root, title, "Title", text_kind()).await;
+    let (_, target_list) = make_list(&server, &root, &site, "Targets", &[title]).await;
+    let mut targets = Vec::new();
+    for name in ["Desk", "Chair"] {
+        let (status, saved) = call(
+            &server,
+            &root,
+            Method::POST,
+            &format!("/api/lists/{target_list}/items"),
+            Some(json!({ "values": { (title.to_string()): name }, "groups": {} })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        targets.push(json!({
+            "id": saved["item"]["id"],
+            "list": target_list,
+        }));
+    }
+    let w = kind_world(
+        &server,
+        root,
+        &site,
+        json!({ "kind": "lookup", "list": target_list, "shown": title }),
+        text_kind(),
+        vec![targets[0].clone(), Value::Null, targets[1].clone()],
+    )
+    .await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+
+    finish(&state).await;
+
+    let (state_name, copied, unconverted, _, error) = migration(&server, w.list).await;
+    assert_eq!(
+        (state_name.as_str(), copied, unconverted, error),
+        ("done", 3, 0, None)
+    );
+    let table = item_table(&server, w.list).await;
+    let new_physical = physical(&server, w.list, w.new).await.unwrap();
+    let values = column_values(&server, &table, &new_physical).await;
+    assert_eq!(values[&w.items[0]].as_deref(), Some("Desk"));
+    assert_eq!(values[&w.items[1]], None);
+    assert_eq!(values[&w.items[2]].as_deref(), Some("Chair"));
+    // The old column and its shown-text pair are gone.
+    let columns = table_columns(&server, &table).await;
+    assert!(
+        !columns.iter().any(|name| name.ends_with("_shown")),
+        "{columns:?}"
     );
 }

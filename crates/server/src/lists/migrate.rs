@@ -23,8 +23,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use collab_core::ids::NodeId;
-use records::{ActiveMigration, BatchRow, BatchValue, DbError, MigrationState, NewEvent, pg_type};
-use serde_json::json;
+use records::{
+    ActiveMigration, BatchRow, BatchValue, DbError, MigrationState, NewEvent, RowScope, SourceRow,
+    SqlValue, pg_type,
+};
+use revisions::ColumnKind;
+use serde_json::{Value, json};
 use table_core::convert::{ConvertRule, Converted, convert};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -42,6 +46,8 @@ pub const ABANDONED: &str = "abandoned";
 
 /// The most work one worker tick does before leaving the rest to the next tick.
 const WORK_PER_TICK: Duration = Duration::from_secs(30);
+/// How many times a batch reads again and writes again the rows that changed under it.
+const RECOPY_ROUNDS: usize = 3;
 /// How many migrations one pass looks at.
 const MIGRATIONS_PER_PASS: i64 = 10;
 
@@ -83,14 +89,84 @@ impl CopyPause {
     }
 }
 
-/// Whether this build can copy values under the rule. A person or lookup column also fills a
-/// shown-text column, which a copy does not make yet.
+/// Whether the rule has both a kind to read and a kind to write.
 #[must_use]
 pub(crate) fn copyable(rule: &ConvertRule) -> bool {
-    use revisions::ColumnKind::{Lookup, Person};
-    [rule.from_kind(), rule.to_kind()]
-        .into_iter()
-        .all(|kind| kind.is_some_and(|kind| !matches!(kind, Person { .. } | Lookup { .. })))
+    rule.from_kind().is_some() && rule.to_kind().is_some()
+}
+
+/// Whether a column of this kind keeps shown text in a column beside its value.
+pub(crate) fn has_shown(kind: &ColumnKind) -> bool {
+    matches!(kind, ColumnKind::Person { .. } | ColumnKind::Lookup { .. })
+}
+
+/// A stored value in the JSON form the conversions read: a person as `{id, name}` (several as an
+/// array of them) and a lookup as `{id, list, shown}`, made from the value column and the shown
+/// text beside it. Other kinds are as stored.
+fn source_json(kind: &ColumnKind, value: Option<Value>, shown: Option<String>) -> Option<Value> {
+    let value = value?;
+    Some(match kind {
+        ColumnKind::Person {
+            multiple: false, ..
+        } => json!({ "id": value, "name": shown.unwrap_or_default() }),
+        ColumnKind::Person { multiple: true, .. } => {
+            let names: Vec<String> = shown
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            Value::Array(
+                value
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| {
+                        json!({ "id": id, "name": names.get(index).cloned().unwrap_or_default() })
+                    })
+                    .collect(),
+            )
+        }
+        ColumnKind::Lookup { list, .. } => {
+            json!({ "id": value, "list": list, "shown": shown.unwrap_or_default() })
+        }
+        _ => value,
+    })
+}
+
+/// Converts rows read from the old column into what the batch writes.
+fn batch_rows(
+    rule: &ConvertRule,
+    from: &ColumnKind,
+    to: &ColumnKind,
+    read: Vec<SourceRow>,
+) -> Result<Vec<BatchRow>, Trouble> {
+    let with_shown = has_shown(to);
+    let mut rows = Vec::with_capacity(read.len());
+    for row in read {
+        let mut shown = None;
+        let value = match source_json(from, row.value, row.shown) {
+            None => BatchValue::Empty,
+            Some(old) => match convert(rule, &old) {
+                Converted::Empty => BatchValue::Empty,
+                Converted::Value(converted) => {
+                    let (stored, text) = sql_value(to, &converted)?;
+                    if let Some(SqlValue::Text(text)) = text {
+                        shown = Some(text);
+                    }
+                    BatchValue::Value(stored)
+                }
+                Converted::Unconvertible => BatchValue::Unconvertible { old },
+            },
+        };
+        rows.push(BatchRow {
+            id: row.id,
+            version: row.version,
+            value,
+            shown,
+            with_shown,
+        });
+    }
+    Ok(rows)
 }
 
 /// Why a step did not complete.
@@ -103,7 +179,7 @@ enum Trouble {
 
 impl From<DbError> for Trouble {
     fn from(error: DbError) -> Self {
-        if error.is_lock_timeout() {
+        if error.is_transient() {
             Self::Retry
         } else {
             Self::Failed(error.to_string())
@@ -173,7 +249,11 @@ async fn step_once(
             let after = db.migration(migration.id).await?;
             Ok((after.map_or(migration.state, |after| after.state), worked))
         }
-        Err(Trouble::Retry) => Ok((migration.state, false)),
+        Err(Trouble::Retry) => {
+            // Behind the migrations that did not have to wait.
+            db.touch_migration(migration.id).await?;
+            Ok((migration.state, false))
+        }
         Err(Trouble::Failed(error)) => {
             fail(state, &migration, &error).await?;
             Ok((MigrationState::Failed, true))
@@ -250,14 +330,18 @@ async fn copy(
             "person and lookup columns cannot be converted yet".into(),
         ));
     }
-    let kind = rule
-        .to_kind()
-        .cloned()
-        .ok_or_else(|| Trouble::Failed("the migration's rule has no target kind".into()))?;
+    let (Some(from), Some(to)) = (rule.from_kind(), rule.to_kind()) else {
+        return Err(Trouble::Failed("the migration's rule has no kinds".into()));
+    };
     let settings = &state.config().list_migration;
     let limit = i64::try_from(settings.copy_batch.max(1)).unwrap_or(i64::MAX);
     let batch = db
-        .migration_batch(migration, migration.last_id, limit)
+        .read_migration_rows(
+            migration,
+            RowScope::After(migration.last_id),
+            limit,
+            has_shown(from),
+        )
         .await?;
     if batch.is_empty() {
         let next = if wants_index(resolved, migration) {
@@ -271,19 +355,32 @@ async fn copy(
     if let Some(pause) = &settings.after_read {
         pause.hold().await;
     }
-    let mut rows = Vec::with_capacity(batch.len());
-    for (id, version, old) in batch {
-        let value = match old {
-            None => BatchValue::Empty,
-            Some(old) => match convert(&rule, &old) {
-                Converted::Empty => BatchValue::Empty,
-                Converted::Value(converted) => BatchValue::Value(sql_value(&kind, &converted)?.0),
-                Converted::Unconvertible => BatchValue::Unconvertible { old },
-            },
-        };
-        rows.push(BatchRow { id, version, value });
+    let rows = batch_rows(&rule, from, to, batch)?;
+    let mut skipped = db
+        .write_migration_batch(migration, &rows)
+        .await?
+        .skipped_ids;
+    // A row changed since it was read and not by a save (a save wrote both columns): binned or
+    // restored. Read it again and write it again, a few times; one that keeps changing is left
+    // to the saves that change it, which write both columns.
+    for _ in 0..RECOPY_ROUNDS {
+        if skipped.is_empty() {
+            break;
+        }
+        let again = db
+            .read_migration_rows(
+                migration,
+                RowScope::Ids(&skipped),
+                i64::try_from(skipped.len()).unwrap_or(i64::MAX),
+                has_shown(from),
+            )
+            .await?;
+        let rows = batch_rows(&rule, from, to, again)?;
+        skipped = db
+            .rewrite_migration_rows(migration, &rows)
+            .await?
+            .skipped_ids;
     }
-    db.write_migration_batch(migration, &rows).await?;
     Ok(true)
 }
 
@@ -358,6 +455,11 @@ async fn fail(state: &AppState, migration: &ActiveMigration, error: &str) -> Res
     }
     db.set_migration_state(migration.id, MigrationState::Failed, Some(error))
         .await?;
+    // No index of the new column stays behind a migration that will never switch it in (after the
+    // switch the column is the list's own).
+    if current.state != MigrationState::Dropping {
+        db.drop_migration_index(migration).await?;
+    }
     announce(state, migration, MigrationState::Failed).await
 }
 

@@ -221,7 +221,7 @@ async fn save_item_locked(
     tree::require(&access, needs)?;
     // Read before the type and the map: a migration that starts or switches in between makes the
     // save's transaction refuse it (the rows are checked against the migrations they were made
-    // with), and the save is tried again.
+    // with), and the save is answered `structure_pending` (503) and taken back.
     let active = state.db().active_migrations(list).await?;
     let (list_row, resolved) = schema::guard_list(state, list).await?;
     if list_row.unavailable || !tables::storable_for_write(state, list).await? {

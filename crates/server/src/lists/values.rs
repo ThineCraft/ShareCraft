@@ -124,10 +124,10 @@ pub(crate) fn rows_for_record(
             && migration.writes_both()
             && !map.columns.contains_key(&migration.new_id)
     }) {
-        let Some((physical, value, unconverted)) = dual_value(migration, resolved, item)? else {
+        let Some((columns, unconverted)) = dual_value(migration, resolved, item)? else {
             continue;
         };
-        dual.push((physical, value));
+        dual.extend(columns);
         if !flag_scope.contains(&migration.new_id) {
             flag_scope.push(migration.new_id);
         }
@@ -173,6 +173,9 @@ pub(crate) fn rows_for_record(
     })
 }
 
+/// The columns a save writes for a copying migration, and the old value when it did not convert.
+type DualWrite = (Vec<(String, SqlValue)>, Option<Value>);
+
 /// What a save writes into the new column of a migration that is copying: the physical column,
 /// the old value converted, and the old value when it does not convert. `None` for a migration
 /// this build cannot copy.
@@ -180,7 +183,7 @@ fn dual_value(
     migration: &ActiveMigration,
     resolved: &ResolvedType,
     item: &ItemRecord,
-) -> Result<Option<(String, SqlValue, Option<Value>)>, ListError> {
+) -> Result<Option<DualWrite>, ListError> {
     let rule: ConvertRule =
         serde_json::from_value(migration.rule.clone()).map_err(|_| ListError::Unavailable)?;
     if !super::migrate::copyable(&rule) {
@@ -198,14 +201,19 @@ fn dual_value(
     let old = old_value(&resolved.root, &item.values, &item.groups, migration.old_id)
         .or_else(|| item.values.get(&migration.old_id.to_string()));
     let (value, unconverted) = match old {
-        None => (SqlValue::Null, None),
+        None => (sql_value(kind, &Value::Null)?, None),
         Some(old) => match convert(&rule, old) {
-            Converted::Empty => (SqlValue::Null, None),
-            Converted::Value(converted) => (sql_value(kind, &converted)?.0, None),
-            Converted::Unconvertible => (SqlValue::Null, Some(old.clone())),
+            Converted::Empty => (sql_value(kind, &Value::Null)?, None),
+            Converted::Value(converted) => (sql_value(kind, &converted)?, None),
+            Converted::Unconvertible => (sql_value(kind, &Value::Null)?, Some(old.clone())),
         },
     };
-    Ok(Some((physical, value, unconverted)))
+    let mut columns = Vec::with_capacity(2);
+    if let Some(shown) = value.1 {
+        columns.push((format!("{physical}_shown"), shown));
+    }
+    columns.push((physical, value.0));
+    Ok(Some((columns, unconverted)))
 }
 
 /// The value stored under `column` at the item's level or in a single group's one entry.

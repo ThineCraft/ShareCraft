@@ -154,15 +154,46 @@ pub struct BatchRow {
     pub version: String,
     /// What to write into the target column.
     pub value: BatchValue,
+    /// The shown text that goes with a converted person or lookup value.
+    pub shown: Option<String>,
+    /// Whether the target column has a shown-text pair (person and lookup), which is then
+    /// written too: `shown`, or empty.
+    pub with_shown: bool,
+}
+
+/// One row read from the old column: its id, version, value as JSON (`None` when empty) and, for
+/// a person or lookup column, the shown text stored beside it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceRow {
+    /// The item's id.
+    pub id: Uuid,
+    /// The version the row has.
+    pub version: String,
+    /// The stored value as JSON.
+    pub value: Option<Value>,
+    /// The shown text, when asked for.
+    pub shown: Option<String>,
+}
+
+/// Which rows a read of the old column takes.
+#[derive(Clone, Copy, Debug)]
+pub enum RowScope<'a> {
+    /// The next rows in id order after this one (the first rows when `None`).
+    After(Option<Uuid>),
+    /// These rows.
+    Ids(&'a [Uuid]),
 }
 
 /// What one batch did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BatchOutcome {
     /// Rows written.
     pub written: u64,
-    /// Rows saved since they were read, which a save has already written to both columns.
+    /// Rows changed since they were read (saved, binned or restored), which are not written. A
+    /// save has already written its row to both columns; the others need reading again.
     pub skipped: u64,
+    /// The ids of the skipped rows.
+    pub skipped_ids: Vec<Uuid>,
     /// Written rows that were flagged `unconverted`.
     pub unconverted: u64,
 }
@@ -461,18 +492,27 @@ impl Db {
         rows.iter().map(migration_from_row).collect()
     }
 
-    /// Column migrations that have work to do (copying, indexing, switching or dropping), oldest
-    /// first, up to `limit`.
+    /// Column migrations that have work to do (copying, indexing, switching or dropping), the one
+    /// touched longest ago first, up to `limit`.
     pub async fn runnable_migrations(&self, limit: i64) -> Result<Vec<ActiveMigration>, DbError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {MIGRATION_COLUMNS} from list_migrations \
              where kind = 'column' and state in ('copying', 'indexing', 'switching', 'dropping') \
-             order by created_at, id limit $1"
+             order by updated_at, id limit $1"
         )))
         .bind(limit)
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(migration_from_row).collect()
+    }
+
+    /// Marks a migration as just looked at, so that ones waiting behind it are taken first.
+    pub async fn touch_migration(&self, id: Uuid) -> Result<(), DbError> {
+        sqlx::query("update list_migrations set updated_at = now() where id = $1")
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
     }
 
     /// One migration by identifier, in whatever state it is.
@@ -537,6 +577,25 @@ impl Db {
         )))
         .execute(&mut connection)
         .await?;
+        Ok(())
+    }
+
+    /// Drops the index a migration made on its new column (valid, or left invalid by a build that
+    /// failed), so a stopped migration does not leave one behind. Nothing to drop is not an error.
+    pub async fn drop_migration_index(&self, migration: &ActiveMigration) -> Result<(), DbError> {
+        let target = location(&migration.target)?;
+        let (table_no, column_no) = numbers(&target.table, &target.physical)?;
+        let mut connection = self.pool().acquire().await?.detach();
+        sqlx::query("set lock_timeout = '2s'")
+            .execute(&mut connection)
+            .await?;
+        for suffix in ["ix", "ux"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "drop index concurrently if exists lt_{table_no}_c_{column_no}_{suffix}"
+            )))
+            .execute(&mut connection)
+            .await?;
+        }
         Ok(())
     }
 
@@ -720,20 +779,61 @@ impl Db {
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<(Uuid, String, Option<Value>)>, DbError> {
+        let rows = self
+            .read_migration_rows(migration, RowScope::After(after), limit, false)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.id, row.version, row.value))
+            .collect())
+    }
+
+    /// Reads rows of the old column, as [`Db::migration_batch`] does, by `scope`; `shown` also
+    /// reads the shown-text column beside a person or lookup column.
+    pub async fn read_migration_rows(
+        &self,
+        migration: &ActiveMigration,
+        scope: RowScope<'_>,
+        limit: i64,
+        shown: bool,
+    ) -> Result<Vec<SourceRow>, DbError> {
         let source = location(&migration.source)?;
         let (table, physical) = (&source.table, &source.physical);
-        let rows: Vec<(Uuid, String, Option<Value>)> =
+        let shown_select = if shown {
+            format!("{physical}_shown")
+        } else {
+            "null::text".to_owned()
+        };
+        let (filter, after, ids): (&str, Option<Uuid>, Vec<Uuid>) = match scope {
+            RowScope::After(after) => (
+                "($1::uuid is null or id > $1) and $3::uuid[] is null",
+                after,
+                Vec::new(),
+            ),
+            RowScope::Ids(ids) => ("$1::uuid is null and id = any($3)", None, ids.to_vec()),
+        };
+        let rows: Vec<(Uuid, String, Option<Value>, Option<String>)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "select id, version, \
                      case when pg_typeof({physical})::text like 'numeric%' \
-                          then to_jsonb({physical}::text) else to_jsonb({physical}) end \
-                 from {table} where ($1::uuid is null or id > $1) order by id limit $2"
+                          then to_jsonb({physical}::text) else to_jsonb({physical}) end, \
+                     {shown_select} \
+                 from {table} where {filter} order by id limit $2"
             )))
             .bind(after)
             .bind(limit)
+            .bind(matches!(scope, RowScope::Ids(_)).then_some(ids))
             .fetch_all(self.pool())
             .await?;
-        Ok(rows)
+        Ok(rows
+            .into_iter()
+            .map(|(id, version, value, shown)| SourceRow {
+                id,
+                version,
+                value,
+                shown,
+            })
+            .collect())
     }
 
     /// Writes one converted batch in one transaction.
@@ -750,6 +850,26 @@ impl Db {
         &self,
         migration: &ActiveMigration,
         rows: &[BatchRow],
+    ) -> Result<BatchOutcome, DbError> {
+        self.write_rows(migration, rows, true).await
+    }
+
+    /// Writes rows again that an earlier batch skipped and that were read again since: the same
+    /// as [`Db::write_migration_batch`], except the migration's `last_id` and `copied` stay as
+    /// they are (the rows were counted when they were skipped); the flags added are counted.
+    pub async fn rewrite_migration_rows(
+        &self,
+        migration: &ActiveMigration,
+        rows: &[BatchRow],
+    ) -> Result<BatchOutcome, DbError> {
+        self.write_rows(migration, rows, false).await
+    }
+
+    async fn write_rows(
+        &self,
+        migration: &ActiveMigration,
+        rows: &[BatchRow],
+        advance: bool,
     ) -> Result<BatchOutcome, DbError> {
         let mut outcome = BatchOutcome::default();
         let Some(last) = rows.iter().map(|row| row.id).max() else {
@@ -783,11 +903,19 @@ impl Db {
                     update.push("null");
                 }
             }
+            if row.with_shown {
+                update.push(format!(", {}_shown = ", target.physical));
+                match (&row.value, &row.shown) {
+                    (BatchValue::Value(_), Some(shown)) => update.push_bind(shown.clone()),
+                    _ => update.push("null"),
+                };
+            }
             update.push(" where id = ").push_bind(row.id);
             update.push(" and version = ").push_bind(&row.version);
             let changed = update.build().execute(&mut *tx).await?.rows_affected();
             if changed == 0 {
                 outcome.skipped += 1;
+                outcome.skipped_ids.push(row.id);
                 continue;
             }
             outcome.written += 1;
@@ -802,14 +930,21 @@ impl Db {
                 outcome.unconverted += 1;
             }
         }
+        let handled = if advance {
+            outcome.written + outcome.skipped
+        } else {
+            0
+        };
         sqlx::query(
-            "update list_migrations set last_id = $2, copied = copied + $3, \
-                 unconverted = unconverted + $4, updated_at = now() where id = $1",
+            "update list_migrations set last_id = case when $5 then $2 else last_id end, \
+                 copied = copied + $3, unconverted = unconverted + $4, updated_at = now() \
+             where id = $1",
         )
         .bind(migration.id)
         .bind(last)
-        .bind(i64::try_from(outcome.written + outcome.skipped).map_err(DbError::new)?)
+        .bind(i64::try_from(handled).map_err(DbError::new)?)
         .bind(i64::try_from(outcome.unconverted).map_err(DbError::new)?)
+        .bind(advance)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1318,6 +1453,8 @@ mod tests {
                 } else {
                     BatchValue::Value(SqlValue::Decimal("99".into()))
                 },
+                shown: None,
+                with_shown: false,
             })
             .collect();
         let outcome = fx
@@ -1485,6 +1622,8 @@ mod tests {
             id: Uuid::new_v4(),
             version: "v1".into(),
             value: BatchValue::Empty,
+            shown: None,
+            with_shown: false,
         };
         assert!(
             fx.test

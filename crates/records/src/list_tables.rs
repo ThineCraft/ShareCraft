@@ -331,7 +331,7 @@ pub struct RowSet {
     pub flag_scope: Vec<Uuid>,
     /// The unfinished migrations the rows were made with: each id, and whether it still writes
     /// both columns (before its switch). A save is refused if they differ inside its transaction.
-    /// `None` for rows built by a repair.
+    /// A repair passes `Some` too, built from the migrations it read when it made the rows.
     pub planned: Option<Vec<(Uuid, bool)>>,
 }
 
@@ -1682,9 +1682,11 @@ impl Db {
                 .push(column);
         }
         classify(item_query.build().execute(&mut *tx).await)?;
-        // The write above holds the item table's row lock, so no migration can start or switch
-        // between this check and the commit: the rows were made with the right set of migrations,
-        // or the save is taken back and tried again.
+        // The rows were made with the migrations the caller saw. If that set has changed (one
+        // started, switched or ended since), the save is refused as `structure_pending` and taken
+        // back. The switch touches no item rows: what keeps a copy correct against a save is the
+        // dual write above, which puts the converted value into the new column in this same
+        // statement.
         if let Some(planned) = &rows.planned {
             let now = unfinished_classes_on(&mut tx, list).await.map_err(failed)?;
             if &now != planned {
