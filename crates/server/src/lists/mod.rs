@@ -95,6 +95,9 @@ pub enum ListError {
     /// The list cannot safely accept writes until its mirror is repaired.
     #[error("the list is unavailable")]
     Unavailable,
+    /// No rule turns the old column's values into the new column's kind.
+    #[error("no conversion between the two column kinds")]
+    NoConversion,
     /// This column-kind change is deferred to the conversion plan.
     #[error("changing this column kind is not available yet")]
     KindChange,

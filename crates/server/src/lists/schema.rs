@@ -1,6 +1,6 @@
 //! Creating, changing, and resolving reusable columns and content types.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use collab_core::ids::NodeId;
@@ -9,6 +9,7 @@ use revisions::{
     Author, CheckpointError, ColumnKind, ColumnRecord, FieldUse, GroupDef, Level, Replacement,
     RevisionId, SchemaChange, SchemaDefinitionKind, Stamp, TypeChange, TypeRecord,
 };
+use serde::Deserialize;
 use serde_json::json;
 use table_core::DecimalParts;
 use uuid::Uuid;
@@ -80,9 +81,22 @@ pub struct TypeEdit {
     pub groups: Option<Vec<GroupDef>>,
     /// Replacement derived changes.
     pub changes: Option<Vec<TypeChange>>,
-    /// Replacements this edit makes, added after the type's own earlier ones. Each is stamped
-    /// with the new type version.
-    pub replaced: Option<Vec<Replacement>>,
+    /// Replacements this edit makes, added after the type's own earlier ones. The server works
+    /// out each rule from the two columns' kinds and stamps it with the new type version.
+    pub replaced: Option<Vec<NewReplacement>>,
+}
+
+/// A replacement asked for by an edit: which column the type now uses in place of which. The
+/// conversion rule is never taken from the caller.
+#[derive(Clone, Debug, Deserialize)]
+pub struct NewReplacement {
+    /// The column that leaves the type.
+    pub old: Uuid,
+    /// The column that takes its place.
+    pub new: Uuid,
+    /// Between choice kinds, the new name of each renamed choice, or `null` for a removed one.
+    #[serde(default)]
+    pub renames: BTreeMap<String, Option<String>>,
 }
 
 /// Creates a reusable column, writing Git before its PostgreSQL mirror and event.
@@ -360,8 +374,14 @@ pub async fn change_type(
         .version
         .checked_add(1)
         .ok_or(ListError::TypeChanged)?;
-    for mut replacement in edit.replaced.into_iter().flatten() {
-        replacement.version = record.version;
+    for requested in edit.replaced.into_iter().flatten() {
+        let replacement = checked_replacement(
+            &requested,
+            &columns,
+            &before_resolved,
+            &record.replaced,
+            record.version,
+        )?;
         record.replaced.push(replacement);
     }
     let author = author_of(actor);
@@ -799,6 +819,51 @@ fn validate_group_names(group: &GroupDef) -> Result<(), ListError> {
         validate_group_names(child)?;
     }
     Ok(())
+}
+
+/// Makes the stored replacement for a requested one, with the rule the two columns' kinds give.
+///
+/// `earlier` holds this type's own replacements so far (the edit's earlier ones included). The old
+/// column must be in the type before the edit, or be the new column of an earlier replacement of
+/// this edit; neither column may already take part as the same side of another replacement.
+fn checked_replacement(
+    requested: &NewReplacement,
+    columns: &HashMap<Uuid, ColumnRecord>,
+    before: &ResolvedType,
+    earlier: &[Replacement],
+    version: u32,
+) -> Result<Replacement, ListError> {
+    let (Some(old), Some(new)) = (columns.get(&requested.old), columns.get(&requested.new)) else {
+        return invalid_schema(requested.old, "a replaced column is unknown".into());
+    };
+    if requested.old == requested.new {
+        return invalid_schema(requested.old, "a column cannot replace itself".into());
+    }
+    let chain = || before.replaced.iter().chain(earlier);
+    if chain().any(|replacement| replacement.old == requested.old) {
+        return invalid_schema(requested.old, "the column is already replaced".into());
+    }
+    if chain().any(|replacement| replacement.new == requested.new) {
+        return invalid_schema(requested.new, "the column already replaces another".into());
+    }
+    let in_type = table_core::field_in(&before.root, requested.old).is_some()
+        || earlier
+            .iter()
+            .any(|replacement| replacement.new == requested.old);
+    if !in_type {
+        return invalid_schema(
+            requested.old,
+            "the column is not in the content type".into(),
+        );
+    }
+    let rule = table_core::convert::rule_for(&old.kind, &new.kind, &requested.renames)
+        .map_err(|_| ListError::NoConversion)?;
+    Ok(Replacement {
+        old: requested.old,
+        new: requested.new,
+        rule,
+        version,
+    })
 }
 
 fn invalid_schema<T>(field: Uuid, reason: String) -> Result<T, ListError> {

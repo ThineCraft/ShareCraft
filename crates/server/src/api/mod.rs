@@ -972,6 +972,8 @@ pub(crate) enum ApiError {
     StructurePending,
     /// 422: changing a column's kind is deferred to the conversion plan.
     KindChange,
+    /// 422 `no_conversion`: no rule turns the old column's values into the new column's kind.
+    NoConversion,
     /// 403 `sync_off`: an administrator switched desktop sync off; every `/api/sync/` call but
     /// `GET /api/sync/v1/server` is refused.
     SyncOff,
@@ -1236,6 +1238,7 @@ impl ApiError {
             ApiError::TypeBroken => (StatusCode::SERVICE_UNAVAILABLE, "type_broken"),
             ApiError::StructurePending => (StatusCode::SERVICE_UNAVAILABLE, "structure_pending"),
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
+            ApiError::NoConversion => (StatusCode::UNPROCESSABLE_ENTITY, "no_conversion"),
             ApiError::SyncOff => (StatusCode::FORBIDDEN, "sync_off"),
             ApiError::Paced(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests"),
             ApiError::InvalidCode => (StatusCode::BAD_REQUEST, "invalid_code"),
@@ -1342,6 +1345,7 @@ impl From<crate::lists::ListError> for ApiError {
             ListError::TooLarge => ApiError::TooLarge,
             ListError::Unavailable => ApiError::Unavailable,
             ListError::KindChange => ApiError::KindChange,
+            ListError::NoConversion => ApiError::NoConversion,
             ListError::InvalidView { column } => ApiError::InvalidView(column),
             ListError::InvalidTimeZone => ApiError::InvalidTimeZone,
             ListError::ViewsChanged {

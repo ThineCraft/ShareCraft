@@ -2276,6 +2276,19 @@ impl Db {
         list: Uuid,
         step: &StructureStep,
     ) -> Result<(), sqlx::Error> {
+        // Counted before the column is added: the ALTER's exclusive lock would block every reader
+        // for the length of a full count. Rows saved meanwhile make `copied` pass `total` a little.
+        let total = match step {
+            StructureStep::StartMigration { source, .. } => Some(
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "select count(*) from {}",
+                    item_table(source.table_no)
+                )))
+                .fetch_one(self.pool())
+                .await?,
+            ),
+            _ => None,
+        };
         let mut transaction = self.pool().begin().await?;
         if step.sql().is_some() {
             sqlx::query("set local lock_timeout = '2s'")
@@ -2294,8 +2307,8 @@ impl Db {
                     .await?;
             }
         }
-        if let StructureStep::StartMigration { .. } = step {
-            record_migration(&mut transaction, list, step).await?;
+        if let Some(total) = total {
+            record_migration(&mut transaction, list, step, total).await?;
         }
         apply_map(&mut transaction, list, step).await?;
         transaction.commit().await
@@ -2391,11 +2404,13 @@ async fn apply_map(
     Ok(())
 }
 
-/// Records a started migration with its row count, in the transaction that added its column.
+/// Records a started migration with its row count `total`, in the transaction that added its
+/// column.
 async fn record_migration(
     transaction: &mut Transaction<'_, Postgres>,
     list: Uuid,
     step: &StructureStep,
+    total: i64,
 ) -> Result<(), sqlx::Error> {
     let StructureStep::StartMigration {
         old,
@@ -2410,10 +2425,6 @@ async fn record_migration(
         return Ok(());
     };
     let table = item_table(source.table_no);
-    let total: i64 =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
-            .fetch_one(&mut **transaction)
-            .await?;
     let rule =
         serde_json::to_value(rule).map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
     let location = |column_no: i32, group: Option<Uuid>| {
@@ -2435,12 +2446,18 @@ async fn record_migration(
         target: location(*target_column_no, *group),
         total,
     };
-    // Already started (a run that lost its answer): the column add above would have failed, so
-    // there is nothing to undo; the existing row stands.
-    Db::start_migration_on(transaction, &migration)
+    // The column already has an unfinished migration: fail, so the transaction rolls back and no
+    // orphan physical column is left behind. The structure run retries later.
+    let started = Db::start_migration_on(transaction, &migration)
         .await
         .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-    Ok(())
+    if started {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(
+            "the column already has an unfinished migration".into(),
+        ))
+    }
 }
 
 async fn insert_group(
@@ -2681,7 +2698,8 @@ mod tests {
 
     use crate::test_support::TestDb;
     use crate::{
-        Applied, ColumnMap, GroupMap, ListMap, StructureStep, group_table, item_table, pg_type,
+        Applied, ColumnMap, GroupMap, ListMap, Location, StructureStep, group_table, item_table,
+        pg_type,
     };
 
     use super::{
@@ -3627,6 +3645,95 @@ mod tests {
         .expect("read physical columns");
         assert!(names.contains(&"c_1_shown".into()));
         assert!(names.contains(&"c_2_shown".into()));
+    }
+
+    #[tokio::test]
+    async fn second_start_for_the_same_column_rolls_back_its_physical_column() {
+        let test = TestDb::create().await;
+        let (list, table_no) = list(&test).await;
+        let old = Uuid::new_v4();
+        definition(
+            &test,
+            old,
+            "Amount",
+            &ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        )
+        .await;
+        test.db
+            .apply_steps(
+                list,
+                0,
+                &[
+                    StructureStep::create_item_table(table_no),
+                    StructureStep::add_column(table_no, None, column(old, 1, "text"), false),
+                ],
+            )
+            .await
+            .expect("create the old column");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into {} (id, version, type_version, created_at, created_by, modified_at, \
+             modified_by, c_1) \
+             values ($1, 'one', 1, now(), $2, now(), $2, '12')",
+            item_table(table_no)
+        )))
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert a row");
+        let start = |target_column_no: i32| StructureStep::StartMigration {
+            list,
+            old,
+            new: Uuid::new_v4(),
+            rule: table_core::convert::ConvertRule::Plain {
+                from: ColumnKind::Text {
+                    multiline: false,
+                    max_length: 255,
+                },
+                to: ColumnKind::Text {
+                    multiline: true,
+                    max_length: 255,
+                },
+            },
+            source: Location {
+                table_no,
+                column_no: 1,
+                group: None,
+            },
+            target_column_no,
+            pg_type: "text".into(),
+            shown: false,
+            group: None,
+        };
+
+        test.db
+            .apply_steps(list, 0, &[start(2)])
+            .await
+            .expect("first start");
+        let second = test.db.apply_steps(list, 0, &[start(3)]).await;
+
+        assert!(second.is_err(), "{second:?}");
+        let columns: Vec<String> = sqlx::query_scalar(
+            "select column_name from information_schema.columns \
+             where table_schema = current_schema() and table_name = $1",
+        )
+        .bind(item_table(table_no))
+        .fetch_all(test.db.test_pool())
+        .await
+        .expect("read physical columns");
+        assert!(columns.contains(&"c_2".to_owned()));
+        assert!(!columns.contains(&"c_3".to_owned()), "{columns:?}");
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "select target ->> 'physical', total from list_migrations where list_id = $1",
+        )
+        .bind(list)
+        .fetch_all(test.db.test_pool())
+        .await
+        .expect("read migrations");
+        assert_eq!(rows, vec![("c_2".to_owned(), 1)]);
     }
 
     #[test]

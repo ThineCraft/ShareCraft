@@ -217,7 +217,8 @@ pub(crate) struct TypeEditBody {
     fields: Option<Vec<FieldUse>>,
     groups: Option<Vec<GroupDef>>,
     changes: Option<Vec<TypeChange>>,
-    replaced: Option<Vec<revisions::Replacement>>,
+    /// New replacements: only `old`, `new` and `renames` are read; the server makes the rule.
+    replaced: Option<Vec<schema::NewReplacement>>,
 }
 
 /// `PUT /api/types/{id}`: writes one complete new type version from the supplied edits.

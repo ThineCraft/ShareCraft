@@ -146,10 +146,11 @@ async fn kind_change_from_types_starts_a_migration() {
             "replaced": [{
                 "old": old,
                 "new": new,
+                // Ignored: the server makes the rule from the two columns' kinds.
                 "rule": {
                     "rule": "plain",
                     "from": text_kind(),
-                    "to": number_kind(),
+                    "to": text_kind(),
                 },
                 "version": 0,
             }],
@@ -157,6 +158,15 @@ async fn kind_change_from_types_starts_a_migration() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(
+        changed["replaced"],
+        json!([{
+            "old": old,
+            "new": new,
+            "rule": { "rule": "plain", "from": text_kind(), "to": number_kind() },
+            "version": 2,
+        }])
+    );
 
     // The list stays readable, and shows the old column where the new one belongs.
     let (status, shown) = call(
@@ -229,4 +239,167 @@ async fn kind_change_from_types_starts_a_migration() {
             .await
             .unwrap();
     assert_eq!(mapped, vec![old]);
+}
+
+/// A base type holding one text column, and a number column outside it.
+async fn typed(server: &Site, root: &TestUser) -> (Uuid, Uuid, Uuid) {
+    let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(server, root, old, "Amount", text_kind()).await;
+    new_column(server, root, new, "Amount (number)", number_kind()).await;
+    let content_type = Uuid::new_v4();
+    let (status, body) = call(
+        server,
+        root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": content_type,
+            "name": "Invoice",
+            "description": "",
+            "parent": null,
+            "fields": [field(old)],
+            "groups": [],
+            "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    (content_type, old, new)
+}
+
+async fn put_type(
+    server: &Site,
+    root: &TestUser,
+    content_type: Uuid,
+    version: u32,
+    fields: &[Uuid],
+    replaced: Value,
+) -> (StatusCode, Value) {
+    call(
+        server,
+        root,
+        Method::PUT,
+        &format!("/api/types/{content_type}"),
+        Some(json!({
+            "version": version,
+            "fields": fields.iter().map(|column| field(*column)).collect::<Vec<_>>(),
+            "replaced": replaced,
+        })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn replacement_of_an_unknown_column_is_refused() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let (content_type, old, new) = typed(&server, &root).await;
+
+    let (status, body) = put_type(
+        &server,
+        &root,
+        content_type,
+        1,
+        &[new],
+        json!([{ "old": Uuid::new_v4(), "new": new }]),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure"))
+    );
+    let _ = old;
+}
+
+#[tokio::test]
+async fn replacement_of_a_column_not_in_the_type_is_refused() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let (content_type, old, new) = typed(&server, &root).await;
+    let outside = Uuid::new_v4();
+    new_column(&server, &root, outside, "Outside", text_kind()).await;
+
+    let (status, body) = put_type(
+        &server,
+        &root,
+        content_type,
+        1,
+        &[old, new],
+        json!([{ "old": outside, "new": new }]),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure"))
+    );
+}
+
+#[tokio::test]
+async fn a_new_column_cannot_replace_twice() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let (content_type, old, new) = typed(&server, &root).await;
+    let (status, body) = put_type(
+        &server,
+        &root,
+        content_type,
+        1,
+        &[new],
+        json!([{ "old": old, "new": new }]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let other = Uuid::new_v4();
+    new_column(&server, &root, other, "Other", text_kind()).await;
+    let (status, body) = put_type(&server, &root, content_type, 2, &[new, other], json!([])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = put_type(
+        &server,
+        &root,
+        content_type,
+        3,
+        &[new],
+        json!([{ "old": other, "new": new }]),
+    )
+    .await;
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure"))
+    );
+}
+
+#[tokio::test]
+async fn replacement_without_a_conversion_is_refused() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let (content_type, old, new) = typed(&server, &root).await;
+    let person = Uuid::new_v4();
+    new_column(
+        &server,
+        &root,
+        person,
+        "Owner",
+        json!({ "kind": "person", "multiple": false, "groups": false }),
+    )
+    .await;
+    let (status, body) = put_type(&server, &root, content_type, 1, &[old, person], json!([])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A person cannot become a number.
+    let (status, body) = put_type(
+        &server,
+        &root,
+        content_type,
+        2,
+        &[old, new],
+        json!([{ "old": person, "new": new }]),
+    )
+    .await;
+
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("no_conversion"))
+    );
 }
