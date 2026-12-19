@@ -1831,15 +1831,13 @@ async fn new_required_column_flags_only_empty_items() {
     )
     .await;
 
-    // The refill from Git comes first; the scan starts after it and sees the refilled values.
-    assert!(
-        rule_rows(&server, w.list).await.is_empty(),
-        "no scan while the refill is pending"
-    );
-    // Re-adding the column also made the server spawn its own repair of the list; the two repairs
-    // share the list's lock and the structure lock, and whichever plans the rule after the refill
-    // may lose the structure lock to the other. So drive the same planning step the workers run
-    // until the rule row exists and is done, instead of trusting one pass to have caught it.
+    // The refill from Git comes first; the scan starts after it and sees the refilled values (the
+    // flags below are only right if it did). Re-adding the column also made the server spawn its
+    // own repair of the list, so the scan may start at any moment, and no assertion is made about
+    // the moment before. The two repairs share the list's lock and the structure lock, and
+    // whichever plans the rule after the refill may lose the structure lock to the other. So
+    // drive the same planning step the workers run (bounded poll) until the rule row exists and
+    // is done, instead of trusting one pass to have caught it.
     server::lists::reconcile::repair_list(&state, w.list)
         .await
         .unwrap();

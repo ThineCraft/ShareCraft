@@ -868,6 +868,28 @@ async fn column_ids(site: &Site, root: &TestUser, query: &str) -> Vec<String> {
         .collect()
 }
 
+/// What the list serves in one column, one value for each item, sorted (empty first).
+async fn served(site: &Site, root: &TestUser, list: Uuid, column: &str) -> Vec<Value> {
+    let (status, page) = call(
+        site,
+        root,
+        Method::GET,
+        &format!("/api/lists/{list}/items"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+
+    let mut values: Vec<Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["values"][column].clone())
+        .collect();
+    values.sort_by_key(ToString::to_string);
+    values
+}
+
 async fn migration_state(site: &Site, list: Uuid) -> (String, i64) {
     sqlx::query_as(
         "select state, unconverted from list_migrations where list_id = $1 \
@@ -900,9 +922,22 @@ async fn gallery_kind_change_replaces_in_every_type() {
         ),
     )
     .await;
-    // One derived type hides the amount (its own use change), one changes nothing about it.
+    // One derived type indexes the amount (its own use change), one changes nothing about
+    // it, one takes it out.
     let mut hidden = field(amount);
-    hidden["hidden"] = json!(true);
+    hidden["indexed"] = json!(true);
+    let lean = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        json!({
+            "id": lean, "name": "Lean invoice", "description": "", "parent": invoice,
+            "fields": [], "groups": [],
+            "changes": [{ "change": "remove", "id": amount }],
+        }),
+    )
+    .await;
     let rush = Uuid::new_v4();
     new_type(
         &server,
@@ -937,6 +972,7 @@ async fn gallery_kind_change_replaces_in_every_type() {
     let invoices = make_list(&server, &root, &site, "Invoices", invoice).await;
     let rushed = make_list(&server, &root, &site, "Rushed", rush).await;
     let receipts = make_list(&server, &root, &site, "Receipts", receipt).await;
+    let leaner = make_list(&server, &root, &site, "Leaner", lean).await;
     for (list, value) in [
         (invoices, "10"),
         (invoices, "n/a"),
@@ -951,6 +987,13 @@ async fn gallery_kind_change_replaces_in_every_type() {
         )
         .await;
     }
+    add_item(&server, &root, leaner, &[(name, json!("lean"))]).await;
+    let columns_before = server.store().read_schema().unwrap().0;
+    let old_before = columns_before
+        .iter()
+        .find(|column| column.id == amount)
+        .unwrap()
+        .clone();
     // A list of a type that does not use the column is not reached.
     let other = Uuid::new_v4();
     new_type(
@@ -972,9 +1015,9 @@ async fn gallery_kind_change_replaces_in_every_type() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{checked}");
-    assert_eq!(checked["types"], 3, "{checked}");
-    assert_eq!(checked["lists"], 3, "{checked}");
-    assert_eq!(checked["items"], 4, "{checked}");
+    assert_eq!(checked["types"], 4, "{checked}");
+    assert_eq!(checked["lists"], 4, "{checked}");
+    assert_eq!(checked["items"], 5, "{checked}");
     assert_eq!(checked["unconvertible"], 1, "{checked}");
     assert_eq!(checked["counted"], true, "{checked}");
     assert_eq!(checked["sample"].as_array().unwrap().len(), 1, "{checked}");
@@ -1021,24 +1064,72 @@ async fn gallery_kind_change_replaces_in_every_type() {
     let record = type_record(&server, &root, rush).await;
     assert_eq!(record["version"], 2);
     assert_eq!(record["changes"][0]["column"], new, "{record}");
-    assert_eq!(record["changes"][0]["field"]["hidden"], true);
+    assert_eq!(record["changes"][0]["field"]["indexed"], true);
     assert!(
         record["replaced"].is_null(),
         "the parent's replacement serves it: {record}"
     );
+    // A derived type that takes the inherited column out now takes the new one out.
+    let record = type_record(&server, &root, lean).await;
+    assert_eq!(record["changes"][0]["id"], new, "{record}");
+    assert!(record["replaced"].is_null(), "{record}");
     assert_eq!(type_record(&server, &root, plain).await["version"], 1);
     assert_eq!(type_record(&server, &root, other).await["version"], 1);
-    let (columns, types) = server.store().read_schema().unwrap();
+    // D219: the old definition is as it was, with only the pointer to its replacement added.
+    let (columns, _) = server.store().read_schema().unwrap();
     let old = columns.iter().find(|column| column.id == amount).unwrap();
     assert_eq!(old.replaced_by.map(|id| id.to_string()), Some(new.clone()));
-    assert!(
-        types
-            .iter()
-            .all(|record| record.id != rush || record.version == 2)
-    );
+    let mut unpointed = old.clone();
+    unpointed.replaced_by = None;
+    assert_eq!(unpointed, old_before, "Git");
+    let (_, listed) = call(&server, &root, Method::GET, "/api/columns?replaced=1", None).await;
+    let mirrored = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|column| column["id"] == json!(amount))
+        .unwrap();
+    let original = serde_json::to_value(&old_before).unwrap();
+    for key in ["name", "kind", "group", "description", "changed"] {
+        assert_eq!(
+            mirrored.get(key),
+            original.get(key),
+            "{key} in the database"
+        );
+    }
 
     // The lists convert, the value that does not fit is flagged.
     finish(&state).await;
+    // The converted values are served, in the base type's list and the derived one's.
+    assert_eq!(
+        served(&server, &root, invoices, &new).await,
+        vec![json!("10.00"), Value::Null]
+    );
+    assert_eq!(
+        served(&server, &root, rushed, &new).await,
+        vec![json!("5.00")]
+    );
+    assert_eq!(
+        served(&server, &root, receipts, &new).await,
+        vec![json!("7.00")]
+    );
+    // The list whose type takes the column out is unaffected: its item is as it was.
+    let (status, page) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/lists/{leaner}/items"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{page}");
+    assert_eq!(items[0]["values"][name.to_string()], "lean", "{page}");
+    assert!(items[0]["values"][&new].is_null(), "{page}");
+    assert!(items[0]["values"][amount.to_string()].is_null(), "{page}");
+    let shown = type_record(&server, &root, lean).await;
+    assert_eq!(shown["version"], 2);
     assert_eq!(
         migration_state(&server, invoices).await,
         ("done".to_owned(), 1)
@@ -1819,4 +1910,224 @@ async fn stale_change_is_dropped_when_the_child_is_saved() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_structure")),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn replaced_column_cannot_be_used_again() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = create_site(&server, &root, "Finance").await;
+    let (name, amount) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(&server, &root, None, name, "Name", text_kind()).await;
+    new_column(&server, &root, None, amount, "Amount", text_kind()).await;
+    let invoice = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        base_type(
+            invoice,
+            "Invoice",
+            vec![field(name), field(amount)],
+            Vec::new(),
+        ),
+    )
+    .await;
+    let memo = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        base_type(memo, "Memo", vec![field(name)], Vec::new()),
+    )
+    .await;
+    let memos = make_list(&server, &root, &site, "Memos", memo).await;
+    let (status, changed) = call(
+        &server,
+        &root,
+        Method::PATCH,
+        &format!("/api/columns/{amount}"),
+        Some(json!({ "kind": currency_kind() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let refused = |status: StatusCode, body: &Value| {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "invalid_structure", "{body}");
+        assert_eq!(body["column"], amount.to_string(), "{body}");
+    };
+
+    // A type update, a new type and a derived type's own add all refuse the replaced column.
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{memo}"),
+        Some(json!({ "version": 1, "fields": [field(name), field(amount)] })),
+    )
+    .await;
+    refused(status, &body);
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(base_type(
+            Uuid::new_v4(),
+            "Copy",
+            vec![field(amount)],
+            Vec::new(),
+        )),
+    )
+    .await;
+    refused(status, &body);
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": Uuid::new_v4(), "name": "Memo plus", "description": "", "parent": memo,
+            "fields": [], "groups": [],
+            "changes": [{ "change": "add_field", "under": null, "field": field(amount) }],
+        })),
+    )
+    .await;
+    refused(status, &body);
+    // A list's edits too: the check and the save.
+    let edits = json!([{
+        "edit": "add_field",
+        "column": { "source": "existing", "id": amount },
+        "uses": field(amount),
+    }]);
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        &format!("/api/lists/{memos}/structure/check"),
+        Some(json!({ "type_version": 1, "edits": edits })),
+    )
+    .await;
+    refused(status, &body);
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PUT,
+        &format!("/api/lists/{memos}/structure"),
+        Some(json!({ "type_version": 1, "edits": edits, "save": { "update_type": {} } })),
+    )
+    .await;
+    refused(status, &body);
+    assert_eq!(type_record(&server, &root, memo).await["version"], 1);
+    // A type that held the column already still resolves and is served.
+    let (status, shown) = call(
+        &server,
+        &root,
+        Method::GET,
+        &format!("/api/types/{invoice}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+}
+
+#[tokio::test]
+async fn failed_database_step_takes_the_kind_change_back() {
+    let server = spawn_server().await;
+    let root = server.admin("Root").await;
+    let site = create_site(&server, &root, "Finance").await;
+    let (name, amount) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(&server, &root, None, name, "Name", text_kind()).await;
+    new_column(&server, &root, None, amount, "Amount", text_kind()).await;
+    let invoice = Uuid::new_v4();
+    new_type(
+        &server,
+        &root,
+        None,
+        base_type(
+            invoice,
+            "Invoice",
+            vec![field(name), field(amount)],
+            Vec::new(),
+        ),
+    )
+    .await;
+    let list = make_list(&server, &root, &site, "Invoices", invoice).await;
+    add_item(
+        &server,
+        &root,
+        list,
+        &[(name, json!("x")), (amount, json!("10"))],
+    )
+    .await;
+    let pool = server.records_db().test_pool().clone();
+    let (columns_before, types_before) = server.store().read_schema().unwrap();
+    // The database refuses to mark a column replaced.
+    sqlx::query(
+        "create function kc_fail() returns trigger language plpgsql as \
+         $$ begin raise exception 'forced failure'; end $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger kc_fail before update of replaced_by on list_columns_def \
+         for each row when (new.replaced_by is not null) execute function kc_fail()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PATCH,
+        &format!("/api/columns/{amount}"),
+        Some(json!({ "kind": currency_kind() })),
+    )
+    .await;
+
+    assert!(status.is_server_error(), "{status} {body}");
+    // Git: no new column, the old one not marked, the type with its old content.
+    let (columns, types) = server.store().read_schema().unwrap();
+    assert_eq!(columns.len(), columns_before.len());
+    for before in &columns_before {
+        assert_eq!(columns.iter().find(|c| c.id == before.id), Some(before));
+    }
+    let (was, now) = (
+        types_before.iter().find(|t| t.id == invoice).unwrap(),
+        types.iter().find(|t| t.id == invoice).unwrap(),
+    );
+    assert_eq!(
+        (&now.fields, &now.groups, &now.changes),
+        (&was.fields, &was.groups, &was.changes)
+    );
+    assert!(now.replaced.is_empty());
+    // PostgreSQL: no new column, no job, the old column unmarked.
+    let (marked, made, jobs): (i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from list_columns_def where replaced_by is not null), \
+                (select count(*) from list_columns_def), \
+                (select count(*) from structure_jobs)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((marked, made, jobs), (0, 2, 0));
+    assert_eq!(column_ids(&server, &root, "?replaced=1").await.len(), 2);
+
+    // Once the database works again, the same change goes through.
+    sqlx::query("drop trigger kc_fail on list_columns_def")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::PATCH,
+        &format!("/api/columns/{amount}"),
+        Some(json!({ "kind": currency_kind() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["jobs"].as_array().unwrap().len(), 1, "{body}");
 }

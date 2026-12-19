@@ -263,6 +263,15 @@ fn validate(
                         if schema.column(*id).is_none() || resolved.field(*id).is_some() {
                             return Err(ListError::InvalidRequest);
                         }
+                        if schema
+                            .column(*id)
+                            .is_some_and(|column| column.replaced_by.is_some())
+                        {
+                            return Err(ListError::InvalidStructure {
+                                field: *id,
+                                reason: "the column was replaced by another".into(),
+                            });
+                        }
                         *id
                     }
                     ColumnChoice::New { name, .. } => {
@@ -967,8 +976,14 @@ pub(super) fn plan(
                 let mut field = uses.clone();
                 match column {
                     ColumnChoice::Existing { id } => {
-                        if !columns.contains_key(id) {
+                        let Some(existing) = columns.get(id) else {
                             return Err(ListError::InvalidRequest);
+                        };
+                        if existing.replaced_by.is_some() {
+                            return Err(ListError::InvalidStructure {
+                                field: *id,
+                                reason: "the column was replaced by another".into(),
+                            });
                         }
                         field.column = *id;
                     }

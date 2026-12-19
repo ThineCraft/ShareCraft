@@ -374,8 +374,8 @@ fn plan_kind_change(
     validate_column(&new)?;
     let rule = rule_for(&old.kind, &new.kind, renames).map_err(|_| ListError::NoConversion)?;
     let mut closed = old.clone();
+    // D219: the old definition stays as it was; only the pointer to its replacement is added.
     closed.replaced_by = Some(new.id);
-    closed.changed = Some(stamp(author));
     let mut after_columns = columns.clone();
     after_columns.insert(new.id, new.clone());
     after_columns.insert(closed.id, closed.clone());
@@ -672,6 +672,7 @@ pub async fn create_type(
         replaced: Vec::new(),
     };
     normalize_type_changes(&mut record, &[], &types, &columns)?;
+    refuse_replaced_uses(&record, None, &columns)?;
     validate_type(&record)?;
     validate_parent_level(&record, &types)?;
     types.insert(record.id, record.clone());
@@ -794,6 +795,7 @@ pub async fn change_type(
         record.changes = changes;
     }
     normalize_type_changes(&mut record, &before.changes, &types, &columns)?;
+    refuse_replaced_uses(&record, Some(&before), &columns)?;
     record.version = record
         .version
         .checked_add(1)
@@ -972,6 +974,7 @@ pub(super) async fn save_as_new_type(
     };
     structure_edit::apply_derived(&mut record.changes, &before_resolved, planned.ops);
     normalize_type_changes(&mut record, &[], &types, &columns)?;
+    refuse_replaced_uses(&record, None, &columns)?;
     let had_replacements = !planned.replaced.is_empty();
     for requested in &planned.replaced {
         let replacement = checked_replacement(
@@ -1460,6 +1463,49 @@ pub(super) fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// The columns a record's own fields and added fields and groups use.
+fn own_columns(record: &TypeRecord) -> HashSet<Uuid> {
+    let mut found = HashSet::new();
+    found.extend(record.fields.iter().map(|field| field.column));
+    for group in &record.groups {
+        group_columns(group, &mut found);
+    }
+    for change in &record.changes {
+        match change {
+            TypeChange::AddField { field, .. } => {
+                found.insert(field.column);
+            }
+            TypeChange::AddGroup { group, .. } => group_columns(group, &mut found),
+            TypeChange::Remove { .. } | TypeChange::ChangeUse { .. } => {}
+        }
+    }
+    found
+}
+
+/// Refuses a record that newly uses a column a kind change replaced. A use the type held before
+/// stays: it is replaced when the type is converted, and still resolves meanwhile.
+fn refuse_replaced_uses(
+    record: &TypeRecord,
+    before: Option<&TypeRecord>,
+    columns: &HashMap<Uuid, ColumnRecord>,
+) -> Result<(), ListError> {
+    let held = before.map(own_columns).unwrap_or_default();
+    let mut newly: Vec<Uuid> = own_columns(record)
+        .into_iter()
+        .filter(|id| !held.contains(id))
+        .collect();
+    newly.sort_unstable();
+    for id in newly {
+        if columns
+            .get(&id)
+            .is_some_and(|column| column.replaced_by.is_some())
+        {
+            return invalid_schema(id, "the column was replaced by another".into());
+        }
     }
     Ok(())
 }
