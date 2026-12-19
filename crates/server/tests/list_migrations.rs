@@ -1833,28 +1833,47 @@ async fn new_required_column_flags_only_empty_items() {
 
     // The refill from Git comes first; the scan starts after it and sees the refilled values (the
     // flags below are only right if it did). Re-adding the column also made the server spawn its
-    // own repair of the list, so the scan may start at any moment, and no assertion is made about
-    // the moment before. The two repairs share the list's lock and the structure lock, and
-    // whichever plans the rule after the refill may lose the structure lock to the other. So
-    // drive the same planning step the workers run (bounded poll) until the rule row exists and
-    // is done, instead of trusting one pass to have caught it.
-    server::lists::reconcile::repair_list(&state, w.list)
-        .await
-        .unwrap();
-    let wanted = vec![("required".to_owned(), "done".to_owned())];
-    let mut rows = Vec::new();
-    for _ in 0..400 {
-        finish(&state).await;
-        rows = rule_rows(&server, w.list).await;
-        if rows == wanted {
+    // own repair of the list, which races the calls below for the list's lock and the structure
+    // lock: a call that loses either reports the list as pending and does nothing, and the rule
+    // is planned only by a call that finds the refill done. So the test does what the workers do,
+    // in order, until the real condition holds, and gives up only after a long bound with what
+    // it saw: first drive the repair until no refill is owed, then plan and run the scan until
+    // its rule row is done.
+    let started = tokio::time::Instant::now();
+    let give_up = Duration::from_secs(120);
+    loop {
+        let owed = state
+            .db()
+            .list_repair_state(w.list)
+            .await
+            .unwrap()
+            .and_then(|repair| repair.refill_generation);
+        if owed.is_none() {
             break;
         }
-        server::lists::tables::apply_structure(&state, w.list)
-            .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        // A pending list is the answer of a call that lost the lock: try again.
+        let _ = server::lists::reconcile::repair_list(&state, w.list).await;
+        assert!(
+            started.elapsed() < give_up,
+            "the refill of the re-added column was never done (still owed: {owed:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(rows, wanted, "the required scan never started and finished");
+    let wanted = vec![("required".to_owned(), "done".to_owned())];
+    let rows = loop {
+        finish(&state).await;
+        let rows = rule_rows(&server, w.list).await;
+        if rows == wanted {
+            break rows;
+        }
+        assert!(
+            started.elapsed() < give_up,
+            "the required scan never started and finished; its rows are {rows:?}"
+        );
+        let _ = server::lists::tables::apply_structure(&state, w.list).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(rows, wanted);
     let found = flags(&server, w.list).await;
     let mut expected: Vec<Uuid> = w.items[3..].to_vec();
     expected.sort();
@@ -2505,35 +2524,52 @@ async fn job_survives_restart() {
     let data = tempfile::tempdir().unwrap();
     let db = records::test_support::TestDb::create().await;
     let settings = |c: &mut server::Config| c.list_migration.copy_batch = 10;
-    let mut first = StoppableServer::start(data.path(), &db, settings);
+    // Neither server runs its workers: the test takes the steps itself (what a worker tick does),
+    // so that where the first one is stopped is a fact of the steps taken, not of a race between
+    // a worker and the stop.
+    let mut first = StoppableServer::start_without_workers(data.path(), &db, settings);
     let w = three_lists(&first, 60).await;
     let ids: Vec<Uuid> = w.lists.iter().map(|(list, _)| *list).collect();
     replace_in_three(&first, &w).await;
 
-    // The worker runs the first list, then the second; stop the server with the second part
-    // way through.
-    let started = tokio::time::Instant::now();
-    loop {
-        let (_, now) = progress(&first, &w.root, w.content_type).await;
-        if now["done"].as_i64().unwrap() >= 1 && now["done"].as_i64().unwrap() < 3 {
-            break;
-        }
-        assert!(started.elapsed() < Duration::from_secs(60), "no progress");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    first.stop();
-    let states: Vec<String> =
-        sqlx::query_scalar("select state from structure_job_lists order by position")
-            .fetch_all(first.records_db().test_pool())
+    // Run the first list to its end, and let the second begin; stop the server there.
+    let first_state = first.app_state().await;
+    let list_states = |server: &Site| {
+        let pool = server.records_db().test_pool().clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "select state from structure_job_lists order by position",
+            )
+            .fetch_all(&pool)
             .await
-            .unwrap();
-    let before = states.iter().filter(|state| *state == "done").count();
-    assert!((1..3).contains(&before), "{states:?}");
+            .unwrap()
+        }
+    };
+    let started = tokio::time::Instant::now();
+    let states = loop {
+        advance(&first_state).await.unwrap();
+        let states = list_states(&first).await;
+        let done = states.iter().filter(|state| *state == "done").count();
+        if (1..3).contains(&done) {
+            break states;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the job never had one list done and another not: {states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    first.stop();
     assert!(states.iter().any(|state| state != "done"), "{states:?}");
 
     // A new server picks the job up where it was.
-    let second = StoppableServer::start(data.path(), &db, settings);
+    let second = StoppableServer::start_without_workers(data.path(), &db, settings);
     let state = second.app_state().await;
+    assert_eq!(
+        list_states(&second).await,
+        states,
+        "the stopped server changed the job after the stop"
+    );
     let started = tokio::time::Instant::now();
     loop {
         advance(&state).await.unwrap();
@@ -2543,7 +2579,7 @@ async fn job_survives_restart() {
             break;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(60),
+            started.elapsed() < Duration::from_secs(120),
             "never finished: {now}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
