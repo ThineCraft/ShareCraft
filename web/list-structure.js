@@ -13,6 +13,7 @@ import {
   kindFromChoice,
   selectControl,
   textControl,
+  usesControls,
 } from './kind-controls.js';
 
 // The kinds and their controls are shared with the types page (kind-controls.js).
@@ -129,21 +130,6 @@ function formDialog({ title, controls, submit, focus }) {
     dialog.showModal();
     (focus?.() ?? cancel).focus();
   });
-}
-
-// The five ways a field is used.
-function usesControls(use) {
-  const boxes = {
-    required: checkControl('Required', use.required),
-    unique: checkControl('Each value used once (unique)', use.unique),
-    hidden: checkControl('Hidden', use.hidden),
-    read_only: checkControl('Read-only', use.read_only),
-    indexed: checkControl('Indexed', use.indexed),
-  };
-  return {
-    nodes: Object.values(boxes).map((box) => box.node),
-    read: () => ({ ...use, ...Object.fromEntries(Object.entries(boxes).map(([name, box]) => [name, box.input.checked])) }),
-  };
 }
 
 /**
@@ -343,12 +329,18 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
   }
 
   async function changeKind(id) {
-    // The editor starts from the column as it is saved, so the renames it records are the ones the
-    // server needs: of each old choice to its new name.
-    const kind = kindControls(columnOf(id)?.kind ?? null, { kinds: KIND_CHOICES });
+    // The editor starts from the pending change, if there is one, so it can be adjusted; the renames it
+    // records are still from the column as it is saved, which is what the server converts from.
+    const pending = kinds.get(id);
+    const saved = columnOf(id)?.kind ?? null;
+    const kind = kindControls(pending?.kind ?? saved, {
+      kinds: KIND_CHOICES,
+      saved,
+      renames: pending?.choice_renames ?? {},
+    });
     const name = textControl('New name (leave empty to keep it)', kinds.get(id)?.name ?? '', { maxlength: '120' });
     const result = await formDialog({
-      title: `Change the kind of ${nameOf(id)}`,
+      title: pending ? `Change the kind of ${nameOf(id)} (will become ${kindLabel(pending.kind)})` : `Change the kind of ${nameOf(id)}`,
       controls: [...kind.nodes, name],
       focus: kind.focus,
       submit: {

@@ -73,7 +73,28 @@ export function checkControl(label, checked) {
 export function selectControl(label, options, value) {
   const id = uid('select');
   const select = h('select', { id }, ...options.map(([name, text]) => h('option', { value: name, selected: name === value }, text)));
+  if (value !== undefined) select.value = value;
   return { node: h('div', { class: 'field' }, h('label', { for: id }, label), select), select };
+}
+
+/**
+ * The five ways a field is used: required, unique, hidden, read-only, indexed. `use` is the field's
+ * current use (it may be empty for a field not added yet). `read()` gives `use` with the five flags as
+ * the boxes now stand. Shared by the types page's field dialog and the list page.
+ */
+export function usesControls(use = {}) {
+  const boxes = {
+    required: checkControl('Required', use.required),
+    unique: checkControl('Each value used once (unique)', use.unique),
+    hidden: checkControl('Hidden', use.hidden),
+    read_only: checkControl('Read-only', use.read_only),
+    indexed: checkControl('Indexed', use.indexed),
+  };
+  return {
+    nodes: Object.values(boxes).map((box) => box.node),
+    boxes,
+    read: () => ({ ...use, ...Object.fromEntries(Object.entries(boxes).map(([name, box]) => [name, box.input.checked === true])) }),
+  };
 }
 
 function numberControl(label, value, attributes) {
@@ -84,25 +105,39 @@ function numberControl(label, value, attributes) {
 
 /**
  * The editor of a choice column's choices: one row each with a name and a colour, and buttons to move
- * and remove it, so it works without dragging. `choices` are the column's choices before the edit; the
- * rows remember which of them they came from. `read()` gives `{ value: {choices, renames} }` or
- * `{ error }`.
+ * and remove it, so it works without dragging. `choices` are the rows to start from (the column's
+ * choices, or a pending change's). `saved` are the choices the column has now and `pending` the renames
+ * a pending change already holds (old to new); the rows remember which saved choice they came from, so a
+ * rename is sent as a rename. `read()` gives `{ value: {choices, renames} }` or `{ error }`. The choices
+ * that would be removed are listed under the rows.
  */
-export function choiceEditor(choices) {
-  const originals = (choices ?? []).map((choice) => choice.value);
+export function choiceEditor(choices, { saved = choices, pending = {} } = {}) {
+  const originals = (saved ?? []).map((choice) => choice.value);
+  const came = new Map(Object.entries(pending).filter(([, now]) => now != null).map(([old, now]) => [now, old]));
+  const fromOf = (value) => {
+    if (came.has(value)) return came.get(value);
+    return originals.includes(value) && !(value in pending) ? value : null;
+  };
   let count = 0;
-  const rows = (choices ?? []).map((choice) => ({ key: (count += 1), from: choice.value, value: choice.value, colour: choice.colour ?? '' }));
+  const rows = (choices ?? []).map((choice) => ({ key: (count += 1), from: fromOf(choice.value), value: choice.value, colour: choice.colour ?? '' }));
   const list = h('ul', { class: 'list', 'aria-label': 'Choices' });
   const add = h('button', { type: 'button', class: 'plain small' }, 'Add a choice');
+  const removed = h('p', { class: 'meta', 'data-removed': 'true' });
   const node = h('fieldset', { class: 'choice-editor' },
     h('legend', {}, 'Choices'),
-    list, add,
+    list, add, removed,
     h('small', { class: 'meta' }, 'Renaming a choice keeps the items that use it. A removed choice is flagged on the items that use it.'));
+  const entriesNow = () => rows.map((row) => ({ from: row.from, value: row.value.trim(), colour: row.colour.trim() || null }));
+  const drawRemoved = () => {
+    const gone = Object.entries(choiceRenames(originals, entriesNow())).filter(([, now]) => now === null).map(([old]) => old);
+    removed.textContent = gone.length === 0 ? '' : `Removed: ${gone.join(', ')}. Items that use ${gone.length === 1 ? 'it' : 'them'} will be flagged.`;
+    removed.hidden = gone.length === 0;
+  };
 
   const draw = (focusKey = null) => {
     list.replaceChildren(...rows.map((row, index) => {
       const input = h('input', { type: 'text', 'aria-label': `Choice ${index + 1}`, maxlength: '100', autocomplete: 'off', value: row.value });
-      input.addEventListener('input', () => { row.value = input.value; });
+      input.addEventListener('input', () => { row.value = input.value; drawRemoved(); });
       const colour = h('input', { type: 'text', 'aria-label': `Colour of choice ${index + 1} (optional)`, placeholder: 'Colour, e.g. #b42318', maxlength: '32', autocomplete: 'off', value: row.colour });
       colour.addEventListener('input', () => { row.colour = colour.value; });
       const control = (text, label, action, disabled, className = 'plain small') => {
@@ -117,6 +152,7 @@ export function choiceEditor(choices) {
           control('Down', `Move choice ${index + 1} down`, 'down', index === rows.length - 1),
           control('Remove', `Remove choice ${index + 1}`, 'remove', false, 'ghost danger small')));
     }));
+    drawRemoved();
     if (focusKey) {
       const buttons = [...list.querySelectorAll('button[data-key]')];
       let target = buttons.find((button) => button.dataset.key === focusKey);
@@ -144,13 +180,13 @@ export function choiceEditor(choices) {
     count += 1;
     rows.push({ key: count, from: null, value: '', colour: '' });
     draw();
-    list.lastElementChild?.querySelector('input')?.focus();
+    [...list.querySelectorAll('li')].at(-1)?.querySelector('input')?.focus();
   });
   draw();
   return {
     node,
     read() {
-      const entries = rows.map((row) => ({ from: row.from, value: row.value.trim(), colour: row.colour.trim() || null }));
+      const entries = entriesNow();
       const problem = choiceProblem(entries);
       if (problem) return { error: problem };
       return {
@@ -162,7 +198,6 @@ export function choiceEditor(choices) {
     },
   };
 }
-
 const shownTextFields = (group) => {
   if (!group || group.repeating) return [];
   return [
@@ -217,7 +252,7 @@ function lookupSettings(kind, lookups) {
 }
 
 // The settings of one kind, starting from `kind`. `{ nodes, read }`.
-function settingsFor(name, kind, lookups) {
+function settingsFor(name, kind, lookups, { saved = null, pending = {} } = {}) {
   if (name === 'text') {
     const lines = checkControl('Several lines', kind.multiline);
     const max = numberControl('Maximum characters', kind.max_length, { min: 1, max: 65536, required: true });
@@ -261,7 +296,7 @@ function settingsFor(name, kind, lookups) {
     return { nodes: [on.node], read: () => ({ value: { kind: 'yes_no', default: on.input.checked } }) };
   }
   if (name === 'choice') {
-    const editor = choiceEditor(kind.choices);
+    const editor = choiceEditor(kind.choices, { saved: saved?.kind === 'choice' ? saved.choices : [], pending });
     const several = checkControl('Allow several choices', kind.multiple);
     return {
       nodes: [editor.node, several.node],
@@ -287,16 +322,20 @@ function settingsFor(name, kind, lookups) {
  * The kind picker and the settings of the chosen kind. `kind` is the column's current kind (null for a
  * new column); `kinds` the `[name, label]` pairs offered; `lookups` is `{ get(), load() }` for lookup
  * columns. `read()` gives `{ value: kind, renames }` (renames of choices, as a map old to new or null)
- * or `{ error }`. A kind other than the current one starts from its defaults and has no renames.
+ * or `{ error }`. A kind other than the starting one starts from its defaults.
+ * `saved` is the column as it is stored (default: `kind`) and `renames` the choice renames of a pending
+ * change; the renames read are always from the saved choices, so `kind` may be a pending change that the
+ * person is adjusting.
  */
-export function kindControls(kind, { kinds = KIND_CHOICES, lookups = null } = {}) {
+export function kindControls(kind, { kinds = KIND_CHOICES, lookups = null, saved = kind, renames = {} } = {}) {
   const originalName = kind ? choiceNameOf(kind) : null;
   const picker = selectControl('Kind', kinds, kinds.some(([name]) => name === originalName) ? originalName : kinds[0][0]);
   const settings = h('div', { class: 'stack-wide' });
+  picker.select.value = kinds.some(([name]) => name === originalName) ? originalName : kinds[0][0];
   let current = null;
   const draw = () => {
     const name = picker.select.value;
-    current = settingsFor(name, name === originalName ? kind : kindFromChoice(name), lookups);
+    current = settingsFor(name, name === originalName ? kind : kindFromChoice(name), lookups, { saved, pending: renames });
     settings.replaceChildren(...current.nodes);
   };
   picker.select.addEventListener('change', draw);

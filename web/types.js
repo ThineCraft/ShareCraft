@@ -19,13 +19,13 @@ import {
 import { dateTimeInput, dateTimeValue } from './list-values.js';
 import { setupMenu } from './menu.js';
 import { createPickerSearch } from './picker-search.js';
-import { ALL_KIND_CHOICES, kindControls } from './kind-controls.js';
+import { ALL_KIND_CHOICES, kindControls, usesControls } from './kind-controls.js';
+import { createProgressCards } from './type-progress.js';
 import {
   addLocationLabel,
   lookupDefaultMatches,
   lookupDefaultQuery,
   movedFocusAction,
-  progressLines,
   saveColumnChange,
   typeSavedMessage,
   usageText,
@@ -62,7 +62,6 @@ const COLUMN_ERRORS = Object.freeze({
   no_conversion: 'Values of that kind cannot be turned into the new kind.',
   forbidden: 'You cannot change this column, or one of the types that use it.',
 });
-const POLL_MS = 3000;
 const MISSING_SITE = 'This site does not exist, or you do not have access to it.';
 
 let me;
@@ -72,8 +71,7 @@ let columnRows = [];
 let allColumns = [];
 let typeRows = [];
 let usageByType = new Map();
-let progressByType = new Map();
-let progressTimer = null;
+let progressCards = null;
 let editingColumn = null;
 let columnKind = null;
 let editorRecord = null;
@@ -88,6 +86,7 @@ let editorDirty = false;
 let lookupLists = null;
 let lookupListsLoading = null;
 let fieldDefaultValue = null;
+let fieldUses = null;
 
 await boot();
 
@@ -102,6 +101,13 @@ async function boot() {
 }
 
 function wirePage() {
+  progressCards = createProgressCards({
+    root: $('types'),
+    request: api,
+    owns: (id) => ownsLevel(typeRows.find((entry) => entry.id === id)?.level),
+    typeName: (id) => typeRows.find((entry) => entry.id === id)?.name ?? 'this type',
+    onError: (text) => showMessage($('error'), text),
+  });
   $('columns-tab').addEventListener('click', () => selectTab('columns'));
   $('types-tab').addEventListener('click', () => selectTab('types'));
   for (const tab of [$('columns-tab'), $('types-tab')]) tab.addEventListener('keydown', tabKey);
@@ -331,11 +337,10 @@ async function loadTypes() {
     ]);
     if (usage.ok) usageByType.set(record.id, usage.data);
     else usageByType.delete(record.id);
-    progressByType.set(record.id, progress.ok ? progress.data : null);
+    progressCards.set(record.id, progress.ok ? progress.data : null);
     drawUsage(record.id);
-    drawProgress(record.id);
   }));
-  schedulePoll();
+  progressCards.schedule();
 }
 
 function drawTypes() {
@@ -375,68 +380,6 @@ function drawUsage(id) {
   node.textContent = text ? ` · ${text}` : '';
 }
 
-// The card of a type whose lists are being updated: "4 of 7 lists updated", each list's state, and a
-// Retry for a list that failed. Redrawn only when the answer changed, so a focused Retry stays focused.
-function drawProgress(id) {
-  const node = forType('data-progress', id);
-  if (!node) return;
-  const shown = progressLines(progressByType.get(id));
-  const key = JSON.stringify(shown);
-  if (node.dataset.shown === key) return;
-  node.dataset.shown = key;
-  if (!shown) {
-    node.replaceChildren();
-    return;
-  }
-  const record = typeRows.find((entry) => entry.id === id);
-  const own = record ? ownsLevel(record.level) : false;
-  node.replaceChildren(
-    h('p', { class: 'meta', role: 'status' }, shown.header),
-    h('ul', { class: 'list', 'aria-label': `Lists being updated for ${record?.name ?? 'this type'}` },
-      ...shown.lines.map((line) => {
-        const retry = line.failed && own && line.id
-          ? h('button', { type: 'button', class: 'plain small', 'aria-label': `Try ${line.text.split(':')[0]} again` }, 'Retry')
-          : null;
-        retry?.addEventListener('click', () => retryList(id, line.id, retry));
-        return h('li', {}, h('span', { class: 'grow' }, h('small', {}, line.text)), retry);
-      })));
-}
-
-async function retryList(typeId, listId, button) {
-  showMessage($('status'), '');
-  button.disabled = true;
-  const result = await api('POST', `/types/${seg(typeId)}/progress/${seg(listId)}/retry`);
-  if (!result.ok) {
-    button.disabled = false;
-    return showMessage($('error'), messageFor(result.error));
-  }
-  await refreshProgress([typeId]);
-  schedulePoll();
-  // The Retry that was pressed is gone once its list waits again: focus moves to the next one, or to the type.
-  const card = forType('data-progress', typeId);
-  (card?.querySelector('button') ?? card?.closest('li')?.querySelector('button'))?.focus();
-  return undefined;
-}
-
-async function refreshProgress(ids) {
-  await Promise.all(ids.map(async (id) => {
-    const answer = await api('GET', `/types/${seg(id)}/progress`);
-    progressByType.set(id, answer.ok ? answer.data : null);
-    drawProgress(id);
-  }));
-}
-
-// While some list still waits or runs, ask again every few seconds; stop when nothing moves.
-function schedulePoll() {
-  clearTimeout(progressTimer);
-  progressTimer = null;
-  const active = [...progressByType].filter(([, progress]) => progressLines(progress)?.active).map(([id]) => id);
-  if (active.length === 0) return;
-  progressTimer = setTimeout(async () => {
-    if (!document.hidden) await refreshProgress(active);
-    schedulePoll();
-  }, POLL_MS);
-}
 async function startType() {
   if (!(await confirmDiscardChanges())) return;
   showMessage($('status'), '');
@@ -707,7 +650,7 @@ function openFieldDialog(groupId, columnId = null) {
   showMessage($('field-message'), '');
   describeDefault();
   $('field-dialog').showModal();
-  (editing ? $('field-required') : $('field-column')).focus();
+  (editing ? fieldUses.nodes[0].querySelector('input') : $('field-column')).focus();
 }
 
 function usedColumns(node, found = new Set()) {
@@ -727,11 +670,8 @@ function findUse(node, columnId) {
 }
 
 function writeUse(use) {
-  $('field-required').checked = Boolean(use?.required);
-  $('field-hidden').checked = Boolean(use?.hidden);
-  $('field-read-only').checked = Boolean(use?.read_only);
-  $('field-indexed').checked = Boolean(use?.indexed);
-  $('field-unique').checked = Boolean(use?.unique);
+  fieldUses = usesControls(use ?? {});
+  $('field-uses').replaceChildren(...fieldUses.nodes);
   fieldDefaultValue = structuredClone(use?.default ?? null);
   $('save-field').disabled = false;
   describeDefault();
@@ -933,13 +873,14 @@ function finishField(event) {
   if (!columnId) return showMessage($('field-message'), 'There are no unused columns to add.');
   let patch;
   try {
+    const uses = fieldUses.read();
     patch = {
-      required: $('field-required').checked,
-      hidden: $('field-hidden').checked,
+      required: uses.required,
+      hidden: uses.hidden,
       default: readDefault(),
-      read_only: $('field-read-only').checked,
-      indexed: $('field-indexed').checked,
-      unique: $('field-unique').checked,
+      read_only: uses.read_only,
+      indexed: uses.indexed,
+      unique: uses.unique,
     };
     if (fieldTarget.columnId === null) editorState = addField(editorState, fieldTarget.groupId, { id: columnId });
     editorState = setUse(editorState, columnId, patch);

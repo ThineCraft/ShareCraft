@@ -105,11 +105,7 @@
   <div id="field-picker" class="field"><label for="field-column">Column</label><select id="field-column"></select></div>
   <fieldset class="kinds">
    <legend>Use in this type</legend>
-   <label class="check"><input type="checkbox" id="field-required"> Required</label>
-   <label class="check"><input type="checkbox" id="field-hidden"> Hidden</label>
-   <label class="check"><input type="checkbox" id="field-read-only"> Read-only</label>
-   <label class="check"><input type="checkbox" id="field-indexed"> Indexed</label>
-   <label class="check"><input type="checkbox" id="field-unique"> Unique</label>
+   <div id="field-uses"></div>
   </fieldset>
   <div class="field"><label for="field-default">Default value</label><input type="text" id="field-default" autocomplete="off"><small id="field-default-note" class="meta">Leave empty for no default.</small></div>
   <div class="row end"><button type="button" id="cancel-field" class="plain">Cancel</button><button type="submit" id="save-field">Add field</button></div>
@@ -117,6 +113,6 @@
  </form>
 </dialog>
 
-<script type="module" src="./types.js?v=3"></script>
+<script type="module" src="./types.js?v=4"></script>
 </body>
 </html>

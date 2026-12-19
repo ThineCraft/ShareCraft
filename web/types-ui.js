@@ -45,8 +45,12 @@ const plural = (count, one, many, language) => `${number(count, language)} ${cou
 export function choiceRenames(original, rows) {
   const kept = new Map(rows.filter((row) => row.from != null).map((row) => [row.from, row.value]));
   const renames = {};
+  // A row added with the value of a removed choice is that choice again: it is kept, not removed.
+  const typedAgain = new Set(rows.filter((row) => row.from == null).map((row) => row.value));
   for (const old of original) {
-    if (!kept.has(old)) renames[old] = null;
+    if (!kept.has(old)) {
+      if (!typedAgain.has(old)) renames[old] = null;
+    }
     else if (kept.get(old) !== old) renames[old] = kept.get(old);
   }
   return renames;
@@ -126,8 +130,9 @@ const LIST_STATES = Object.freeze({ waiting: 'waiting', running: 'updating', don
 
 /**
  * What a type's card says while its newest update runs, from `GET /api/types/{id}/progress`:
- * `{ header: "4 of 7 lists updated", lines: [{ id, text, failed }], active }`, or null when there is no
- * update or all of it finished. `active` is true while a visible list still waits or runs.
+ * `{ header: "4 of 7 lists updated", lines: [{ id, name, text, failed }], active }`, or null when there is no
+ * update or all of it finished. `active` is true while any list may still wait or run: a visible one, or one the
+ * person cannot see (it is counted in `of` and not done, and its state is not known).
  */
 export function progressLines(progress, language = 'en') {
   if (!progress?.job || !(progress.done < progress.of)) return null;
@@ -137,14 +142,14 @@ export function progressLines(progress, language = 'en') {
     const detail = list.state === 'running' && list.total > 0
       ? `, ${number(list.copied, language)} of ${number(list.total, language)} items`
       : list.state === 'failed' && list.error ? `: ${list.error}` : '';
-    return { id: list.id, text: `${list.name}: ${state}${detail}`, failed: list.state === 'failed' };
+    return { id: list.id, name: list.name, text: `${list.name}: ${state}${detail}`, failed: list.state === 'failed' };
   });
   const hidden = progress.of - lists.length;
   if (hidden > 0) lines.push({ id: null, text: `${plural(hidden, 'more list', 'more lists', language)} you cannot see`, failed: false });
   return {
-    header: `${number(progress.done, language)} of ${number(progress.of, language)} lists updated`,
+    header: `${number(progress.done, language)} of ${plural(progress.of, 'list', 'lists', language)} updated`,
     lines,
-    active: lists.some((list) => list.state === 'waiting' || list.state === 'running'),
+    active: progress.of - progress.done - lists.filter((list) => list.state === 'failed').length > 0,
   };
 }
 

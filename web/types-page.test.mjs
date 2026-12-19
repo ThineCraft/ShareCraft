@@ -40,6 +40,9 @@ test('choice_renames_are_recorded', () => {
   // Two choices swapping names are two renames.
   assert.deepEqual(choiceRenames(['A', 'B'], [{ from: 'A', value: 'B' }, { from: 'B', value: 'A' }]), { A: 'B', B: 'A' });
 
+  // A new row typed with a removed choice's value is that choice again: not removed.
+  assert.deepEqual(choiceRenames(['A', 'B'], [{ from: 'A', value: 'A' }, { from: null, value: 'B' }]), {});
+
   assert.equal(choiceProblem([]), 'Give at least one choice.');
   assert.equal(choiceProblem([{ value: '' }]), 'A choice cannot be empty.');
   assert.match(choiceProblem([{ value: 'A' }, { value: 'A' }]), /appears twice/);
@@ -135,6 +138,7 @@ test('progress_lines', () => {
   ]);
   assert.deepEqual(shown.lines.map((line) => line.failed), [false, false, true, false, false]);
   assert.equal(shown.active, true);
+  assert.equal(shown.lines[2].name, 'Returns');
 
   // Nothing to say before an update, or once it finished.
   assert.equal(progressLines({ job: null, done: 0, of: 0, lists: [] }), null);
@@ -142,7 +146,9 @@ test('progress_lines', () => {
   // Only a failed list left: shown, but not active.
   const stuck = progressLines({ ...progress, lists: [progress.lists[2]], of: 1, done: 0 });
   assert.equal(stuck.active, false);
-  assert.equal(stuck.header, '0 of 1 lists updated');
+  // Lists the person cannot see may still be running: counted, so polling goes on.
+  assert.equal(progressLines({ ...progress, lists: [progress.lists[2]], of: 3, done: 1 }).active, true);
+  assert.equal(stuck.header, '0 of 1 list updated');
 });
 
 test('a group can be switched between single and repeating', () => {
