@@ -632,6 +632,7 @@ fn defaults_fill_a_new_item() {
         json!({
             "request": "save_row", "id": null,
             "body": {
+                "type_version": 7,
                 "values": {
                     s(TITLE): null, s(CODE): "N", s(AMOUNT): "5", s(STATUS): null,
                     s(SECRET): null, s(LOCKED): null, s(OWNER): null, s(TAGS): null, s(PAID): true
@@ -713,7 +714,43 @@ fn hidden_and_read_only_fields_stay_as_they_are() {
     assert_eq!(body["values"][s(LOCKED)], "fixed");
     assert_eq!(body["groups"][s(LINES)][1]["values"][s(SECRET_PART)], "p");
     assert_eq!(body["version"], "a1");
-    assert_eq!(body.as_object().unwrap().len(), 3);
+    assert_eq!(body["type_version"], 7);
+    assert_eq!(body.as_object().unwrap().len(), 4);
+}
+
+#[test]
+fn a_save_that_meets_a_changed_type_keeps_what_was_typed() {
+    let mut page = Page::open();
+    page.typed(TITLE, "Typed");
+    let save = page.saving();
+    assert_eq!(save.request["body"]["type_version"], 7);
+    // The type is now version 8 and has lost the Amount field.
+    let mut newer = resolved();
+    newer["version"] = json!(8);
+    let fields = newer["root"]["fields"].as_array_mut().unwrap();
+    fields.retain(|field| field["column"]["id"] != json!(id(AMOUNT)));
+    page.answer(
+        &save,
+        409,
+        json!({ "error": "type_changed", "resolved": newer }),
+    );
+    assert_eq!(
+        page.panel["message"],
+        "The columns of this list changed. Check the fields and save again."
+    );
+    assert_eq!(page.value(TITLE), "Typed");
+    assert_eq!(page.panel["dirty"], true);
+    assert!(
+        page.panel["form"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|field| field["column"]["id"] != json!(id(AMOUNT)))
+    );
+    // Saving again names the new version.
+    let again = page.saving();
+    assert_eq!(again.request["body"]["type_version"], 8);
+    assert_eq!(again.request["body"]["values"][s(TITLE)], "Typed");
 }
 
 #[test]

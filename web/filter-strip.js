@@ -23,7 +23,7 @@ export function create({ root, send, columns, source, wasm, locale, today, hooks
   const strip = h('div', { class: 'filter-strip', role: 'group', 'aria-label': 'Filters and sorting', tabindex: '-1', hidden: true }, chips, clearAll);
   // "Needs correcting (n)": the items a change of the list's columns left to correct. Not a filter of the
   // view, so it stands apart from the chips. `flagged.active()` and `flagged.set(on)` are the page's.
-  const flaggedChip = h('button', { type: 'button', class: 'chip-toggle chip-warn flagged-chip', 'aria-pressed': 'false', hidden: true });
+  const flaggedChip = h('button', { type: 'button', class: 'chip chip-toggle chip-warn flagged-chip', 'aria-pressed': 'false', hidden: true });
   root.replaceChildren(...(flagged ? [flaggedChip] : []), strip);
   let flaggedCount = 0;
 

@@ -105,7 +105,7 @@ export function create({ root, send, format, source, timeZone }) {
   function makeField({ field, type }, at) {
     const { column, uses } = field;
     lastId += 1;
-    const ids = { control: `panel-field-${lastId}`, label: `panel-field-${lastId}-label`, error: `panel-field-${lastId}-error` };
+    const ids = { control: `panel-field-${lastId}`, label: `panel-field-${lastId}-label`, error: `panel-field-${lastId}-error`, note: `panel-field-${lastId}-note` };
     const place = { entry: at.entry, column: column.id };
     const control = makeControl(type, {
       column, ids, format, source, timeZone,
@@ -133,6 +133,12 @@ export function create({ root, send, format, source, timeZone }) {
 
     let error = null;
     let note = null;
+    // The error and the note both describe the control.
+    const describe = () => {
+      const named = [error && ids.error, note && ids.note].filter(Boolean).join(' ');
+      if (named) control.target.setAttribute('aria-describedby', named);
+      else control.target.removeAttribute('aria-describedby');
+    };
     records.set(element, {
       type,
       control,
@@ -140,11 +146,13 @@ export function create({ root, send, format, source, timeZone }) {
         if (!text) {
           note?.remove();
           note = null;
+          describe();
           return;
         }
         if (!note) {
-          note = h('p', { class: 'field-note', role: 'note' });
+          note = h('p', { id: ids.note, class: 'field-note', role: 'note' });
           element.append(note);
+          describe();
         }
         if (note.textContent !== text) note.textContent = text;
       },
@@ -155,7 +163,7 @@ export function create({ root, send, format, source, timeZone }) {
           error.remove();
           error = null;
           control.target.removeAttribute('aria-invalid');
-          control.target.removeAttribute('aria-describedby');
+          describe();
           return;
         }
         if (error) {
@@ -165,7 +173,7 @@ export function create({ root, send, format, source, timeZone }) {
         error = h('p', { id: ids.error, class: 'field-error', role: 'alert' }, text);
         element.append(error);
         control.target.setAttribute('aria-invalid', 'true');
-        control.target.setAttribute('aria-describedby', ids.error);
+        describe();
       },
     });
     return element;

@@ -5,8 +5,11 @@
 import { api as defaultApi, h, messageFor, seg, showMessage } from './common.js';
 import { diffFromParent, fromResolved } from './type-model.js';
 import { openSaveDialog } from './structure-save.js';
+import { currencyCodeProblem } from './types-ui.js';
 
 export const CHANGED_TEXT = 'The columns of this list changed. Check the fields and save again.';
+
+export const NOT_READ_TEXT = 'The columns of this list changed, but the new columns could not be read. Reload the page and try again.';
 
 /** The kinds a person can ask for here, as `[name, label]`. */
 export const KIND_CHOICES = [
@@ -208,7 +211,7 @@ function kindControls(kind) {
     read() {
       const name = picker.select.value;
       const made = kindFromChoice(name, { code: code.input.value, choices: choices.value, multiple: multiple.input.checked });
-      if (name === 'currency' && !/^[A-Z]{3}$/.test(made.code)) return { error: 'Use a currency code of three capital letters.' };
+      if (name === 'currency' && currencyCodeProblem(made.code)) return { error: currencyCodeProblem(made.code) };
       if (name === 'choice' && made.choices.length === 0) return { error: 'Give at least one choice.' };
       return { value: made };
     },
@@ -289,14 +292,12 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
       button('Change kind', `Change the kind of ${name}`, () => changeKind(id), 'plain small', `kind ${id}`),
       button('Remove', `Remove ${name}`, () => removeNode(id), 'ghost danger small', `remove ${id}`));
     const settings = actions.firstElementChild;
-    if (changed) {
-      settings.disabled = true;
-      settings.title = 'Save the new kind first, then change how the field is used.';
-    }
+    if (changed) settings.disabled = true;
     return h('li', {}, h('span', { class: 'grow' },
       h('strong', {}, name), h('br'),
       h('small', {}, [kindLabel(column?.kind), ...marks].join(' · ')),
-      pending.length ? h('small', { class: 'row-pending' }, ` · ${pending.join(' · ')}`) : null), actions);
+      pending.length ? h('small', { class: 'row-pending' }, ` · ${pending.join(' · ')}`) : null,
+      changed ? h('small', { class: 'row-pending' }, h('br'), 'Settings are locked until the new kind is saved.') : null), actions);
   }
 
   function children(node, nested) {
@@ -486,9 +487,9 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
           return { ok: true };
         }
         if (answer.error === 'type_changed') {
-          await reloadType();
-          showMessage(message, CHANGED_TEXT);
-          return { ok: false, leave: true, message: CHANGED_TEXT };
+          const text = (await reloadType()) ? CHANGED_TEXT : NOT_READ_TEXT;
+          showMessage(message, text);
+          return { ok: false, leave: true, message: text };
         }
         return { ok: false, message: refusalText(answer) };
       },
@@ -504,9 +505,9 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
 
   async function stale(answer) {
     if (answer.error === 'type_changed') {
-      await reloadType();
+      const read = await reloadType();
       draw();
-      showMessage(message, CHANGED_TEXT);
+      showMessage(message, read ? CHANGED_TEXT : NOT_READ_TEXT);
     } else {
       showMessage(message, refusalText(answer));
     }

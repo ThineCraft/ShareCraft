@@ -394,9 +394,11 @@ test('what a type change left to correct stands under its field, and goes when t
   const panel = panelOf(formOf([field('title', 'text', 'Chairs'), field('amount', 'currency', null)]), {
     flags: [{ column: 'amount', text: 'The old value ‘n/a’ could not become Currency. Enter a value.' }],
   });
-  const { fieldNamed, show, all } = setup(panel);
+  const { fieldNamed, show, all, control } = setup(panel);
+  assert.equal(control('Amount').getAttribute('aria-describedby'), fieldNamed('Amount').querySelector('.field-note').id);
   assert.equal(fieldNamed('Amount').querySelector('.field-note').textContent, 'The old value ‘n/a’ could not become Currency. Enter a value.');
   assert.equal(fieldNamed('Title').querySelector('.field-note'), null);
   show({ ...panel, flags: [] });
   assert.equal(all('.field-note').length, 0);
+  assert.equal(control('Amount').hasAttribute('aria-describedby'), false);
 });

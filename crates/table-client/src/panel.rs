@@ -307,6 +307,20 @@ impl PanelSession {
         }
     }
 
+    /// Builds the open form again for the type in `config`, keeping what was typed.
+    pub(crate) fn retype(&mut self, config: &Config) {
+        self.outdated = false;
+        let Some(panel) = &mut self.open else {
+            return;
+        };
+        if let Some(form) = &panel.form {
+            let (input, version) = (form.to_input(), form.version.clone());
+            panel.form = Some(FormModel::new(&config.resolved, Some(&input), version));
+        }
+        panel.blocked = None;
+        self.redraw();
+    }
+
     fn redraw(&mut self) {
         self.revision = self.revision.saturating_add(1);
     }
