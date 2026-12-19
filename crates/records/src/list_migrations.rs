@@ -1695,9 +1695,18 @@ impl Db {
         let Some((job, type_version, finished)) = job else {
             return Ok(None);
         };
-        let rows: Vec<(Uuid, i32, String, Option<String>, i64, i64, i64, String, Uuid)> =
-            sqlx::query_as(
-                "select jl.list_id, jl.position, jl.state, jl.error, \
+        let rows: Vec<(
+            Uuid,
+            i32,
+            String,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            String,
+            Uuid,
+        )> = sqlx::query_as(
+            "select jl.list_id, jl.position, jl.state, jl.error, \
                      coalesce(sum(m.copied), 0)::bigint, coalesce(sum(m.total), 0)::bigint, \
                      coalesce(sum(m.unconverted), 0)::bigint, coalesce(n.name, ''), l.site \
                  from structure_job_lists jl \
@@ -1708,10 +1717,10 @@ impl Db {
                  where jl.job_id = $1 \
                  group by jl.list_id, jl.position, jl.state, jl.error, n.name, l.site \
                  order by jl.position",
-            )
-            .bind(job)
-            .fetch_all(self.pool())
-            .await?;
+        )
+        .bind(job)
+        .fetch_all(self.pool())
+        .await?;
         let lists = rows
             .into_iter()
             .map(

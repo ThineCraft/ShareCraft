@@ -353,9 +353,9 @@ fn follow_replacements(resolved: &ResolvedType, column: Uuid) -> Uuid {
 /// The stored view is not changed; the caller writes this one back only when the view is next
 /// saved.
 ///
-/// A filter or sort key on a field of a repeating group is dropped and reported too (a group that
-/// was single when the view was made may have become repeating: its fields are then in a table of
-/// their own, which a view does not filter or sort on).
+/// A sort key on a field of a repeating group is dropped and reported too (a group that was single
+/// when the view was made may have become repeating, and only fields of the item itself sort).
+/// Filters on such a field are kept: a repeating group's fields are filtered by their entries.
 #[must_use]
 pub fn upgrade_view(
     view: &ViewRecord,
@@ -372,16 +372,6 @@ pub fn upgrade_view(
             .field(column)
             .is_some_and(|(_, group)| group.repeating)
     };
-    upgraded.filters.retain(|filter| {
-        let keep = !in_repeating(filter.column);
-        if !keep {
-            dropped.push(DroppedFilter {
-                column: filter.column,
-                kind: Dropped::Filter,
-            });
-        }
-        keep
-    });
     upgraded.sort.retain(|key| {
         let keep = !in_repeating(key.column);
         if !keep {

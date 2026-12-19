@@ -50,7 +50,11 @@ pub fn upgrade_item_with(
 /// Whether [`upgrade_item_with`] would change the item in a group: a cheap look, so a save does not
 /// copy an item it has nothing to do to.
 #[must_use]
-pub fn needs_group_upgrade(resolved: &ResolvedType, flips: &[GroupFlip], item: &ItemRecord) -> bool {
+pub fn needs_group_upgrade(
+    resolved: &ResolvedType,
+    flips: &[GroupFlip],
+    item: &ItemRecord,
+) -> bool {
     resolved.root.groups.iter().any(|group| {
         let entries = item
             .groups

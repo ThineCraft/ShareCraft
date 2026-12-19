@@ -824,7 +824,10 @@ pub async fn change_type(
         && let Some(parent) = record.parent
     {
         let parent_resolved = resolve(parent, &types, &columns)?;
-        if flipped.iter().any(|group| parent_resolved.group(*group).is_some()) {
+        if flipped
+            .iter()
+            .any(|group| parent_resolved.group(*group).is_some())
+        {
             return Err(ListError::KindChange);
         }
     }
@@ -1319,6 +1322,29 @@ impl SchemaSnapshot {
             &self.broken_columns,
         )
         .map_err(serving_structure_error)
+    }
+
+    /// Whether a type that derives from `type_id` has groups of its own inside any of `groups`:
+    /// such a group cannot be switched between single and repeating.
+    ///
+    /// # Errors
+    /// Returns the structure failure of a descendant.
+    pub(super) fn descendant_has_groups_in(
+        &self,
+        type_id: Uuid,
+        groups: &[Uuid],
+    ) -> Result<bool, ListError> {
+        for descendant in descendants_of(type_id, &self.types) {
+            let resolved = self.resolve(descendant)?;
+            if groups.iter().any(|group| {
+                resolved
+                    .group(*group)
+                    .is_some_and(|found| !found.groups.is_empty())
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

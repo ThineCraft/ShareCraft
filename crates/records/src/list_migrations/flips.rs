@@ -106,9 +106,9 @@ fn unsafe_location() -> DbError {
 
 fn safe_pg_type(value: &str) -> bool {
     !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'(' | b')' | b',' | b'[' | b']'))
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'(' | b')' | b',' | b'[' | b']')
+        })
 }
 
 /// The tables of a flip: the item table and the group table.
@@ -377,8 +377,15 @@ impl Db {
         outcome.skipped = u64::try_from(outcome.skipped_ids.len()).map_err(DbError::new)?;
         if !matched.is_empty() {
             if spec.to_repeating {
-                flip_to_repeating(&mut tx, &spec, migration.new_id, &item, &group_table, &matched)
-                    .await?;
+                flip_to_repeating(
+                    &mut tx,
+                    &spec,
+                    migration.new_id,
+                    &item,
+                    &group_table,
+                    &matched,
+                )
+                .await?;
             } else {
                 outcome.unconverted = flip_to_single(
                     &mut tx,
@@ -803,7 +810,10 @@ async fn flip_to_single(
             .map(|(entry, values)| {
                 let mut object = Map::new();
                 for (field, (value, shown)) in spec.fields.iter().zip(values) {
-                    object.insert(field.column.to_string(), describe(field.column, value, shown));
+                    object.insert(
+                        field.column.to_string(),
+                        describe(field.column, value, shown),
+                    );
                 }
                 json!({ "id": entry, "values": object, "groups": {} })
             })

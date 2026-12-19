@@ -2137,7 +2137,10 @@ async fn type_update_converts_lists_one_after_another() {
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["job"], put["job"], "{first}");
     assert!(first["job"].is_string(), "{first}");
-    assert_eq!((first["done"].clone(), first["of"].clone()), (json!(0), json!(3)));
+    assert_eq!(
+        (first["done"].clone(), first["of"].clone()),
+        (json!(0), json!(3))
+    );
     assert_eq!(first["type_version"], json!(2));
     let names: Vec<&str> = first["lists"]
         .as_array()
@@ -2194,7 +2197,10 @@ async fn type_update_converts_lists_one_after_another() {
 
     let (_, last) = progress(&server, &w.root, w.content_type).await;
     assert_eq!(states_of(&last), ["done", "done", "done"], "{last}");
-    assert_eq!((last["done"].clone(), last["of"].clone()), (json!(3), json!(3)));
+    assert_eq!(
+        (last["done"].clone(), last["of"].clone()),
+        (json!(3), json!(3))
+    );
     for (index, list) in last["lists"].as_array().unwrap().iter().enumerate() {
         let expected = if index == 2 { 26 } else { 25 };
         assert_eq!(list["total"], json!(expected), "{list}");
@@ -2252,7 +2258,10 @@ async fn a_failed_list_stops_alone() {
     // The second list failed; the first and the third finished.
     let (_, after) = progress(&server, &w.root, w.content_type).await;
     assert_eq!(states_of(&after), ["done", "failed", "done"], "{after}");
-    assert_eq!((after["done"].clone(), after["of"].clone()), (json!(2), json!(3)));
+    assert_eq!(
+        (after["done"].clone(), after["of"].clone()),
+        (json!(2), json!(3))
+    );
     assert!(
         after["lists"][1]["error"]
             .as_str()
@@ -2285,13 +2294,20 @@ async fn a_failed_list_stops_alone() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let (_, waiting) = progress(&server, &w.root, w.content_type).await;
-    assert_eq!(states_of(&waiting), ["done", "waiting", "done"], "{waiting}");
+    assert_eq!(
+        states_of(&waiting),
+        ["done", "waiting", "done"],
+        "{waiting}"
+    );
     assert_eq!(waiting["lists"][1]["error"], Value::Null);
     finish(&state).await;
 
     let (_, last) = progress(&server, &w.root, w.content_type).await;
     assert_eq!(states_of(&last), ["done", "done", "done"], "{last}");
-    assert_eq!((last["done"].clone(), last["of"].clone()), (json!(3), json!(3)));
+    assert_eq!(
+        (last["done"].clone(), last["of"].clone()),
+        (json!(3), json!(3))
+    );
     // The failed migration stays as history, and is not counted twice.
     assert_eq!(migrations_of(&server, ids[1]).await, 2);
     assert_eq!(last["lists"][1]["total"], json!(25), "{last}");
@@ -2456,7 +2472,10 @@ async fn progress_needs_view_and_retry_needs_manage() {
     let (status, bare) = progress(&server, &pat, plain).await;
     assert_eq!(status, StatusCode::OK, "{bare}");
     assert_eq!(bare["job"], Value::Null, "{bare}");
-    assert_eq!((bare["done"].clone(), bare["of"].clone()), (json!(0), json!(0)));
+    assert_eq!(
+        (bare["done"].clone(), bare["of"].clone()),
+        (json!(0), json!(0))
+    );
     assert_eq!(bare["lists"], json!([]));
 }
 
@@ -2503,12 +2522,11 @@ async fn job_survives_restart() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     first.stop();
-    let states: Vec<String> = sqlx::query_scalar(
-        "select state from structure_job_lists order by position",
-    )
-    .fetch_all(first.records_db().test_pool())
-    .await
-    .unwrap();
+    let states: Vec<String> =
+        sqlx::query_scalar("select state from structure_job_lists order by position")
+            .fetch_all(first.records_db().test_pool())
+            .await
+            .unwrap();
     let before = states.iter().filter(|state| *state == "done").count();
     assert!((1..3).contains(&before), "{states:?}");
     assert!(states.iter().any(|state| state != "done"), "{states:?}");
@@ -2877,7 +2895,11 @@ async fn a_copy_of_a_shared_view_still_matches_it_after_a_switch() {
         &server,
         &w.root,
         Method::PUT,
-        &format!("/api/lists/{}/views/personal/{}", w.list, copy["id"].as_str().unwrap()),
+        &format!(
+            "/api/lists/{}/views/personal/{}",
+            w.list,
+            copy["id"].as_str().unwrap()
+        ),
         Some(json!({ "view": copy })),
     )
     .await;
@@ -2893,8 +2915,15 @@ async fn a_copy_of_a_shared_view_still_matches_it_after_a_switch() {
 
     // The shared view is read upgraded, and so its fingerprint changed; the copy's base follows.
     let (_, after) = call(&server, &w.root, Method::GET, &views_path, None).await;
-    assert_ne!(fingerprint(&after["shared"][0]), fingerprint(&before["shared"][0]));
-    assert_eq!(base_of(&after), json!(fingerprint(&after["shared"][0])), "{after}");
+    assert_ne!(
+        fingerprint(&after["shared"][0]),
+        fingerprint(&before["shared"][0])
+    );
+    assert_eq!(
+        base_of(&after),
+        json!(fingerprint(&after["shared"][0])),
+        "{after}"
+    );
 }
 
 // ---- Switching a group between single and repeating (plan 3, Task 14) ----
@@ -3046,7 +3075,13 @@ async fn single_to_repeating_keeps_values_as_one_entry() {
     let w = flip_world(
         &server,
         false,
-        &[vec!["alpha"], vec!["beta"], vec![], vec!["gamma"], vec!["delta"]],
+        &[
+            vec!["alpha"],
+            vec!["beta"],
+            vec![],
+            vec!["gamma"],
+            vec!["delta"],
+        ],
     )
     .await;
     let state = server.app_state().await;
@@ -3061,23 +3096,19 @@ async fn single_to_repeating_keeps_values_as_one_entry() {
 
     assert_eq!(group_migration_state(&server, w.list).await, "done");
     let found = entries(&server, &w).await;
-    let mut expected: Vec<(Uuid, Uuid, i32, Option<String>)> = [
-        (0, "alpha"),
-        (1, "beta"),
-        (3, "gamma"),
-        (4, "delta"),
-    ]
-    .iter()
-    .map(|(index, text)| {
-        let item = w.items[*index];
-        (
-            records::flip_entry_id(item, w.group),
-            item,
-            0,
-            Some((*text).to_owned()),
-        )
-    })
-    .collect();
+    let mut expected: Vec<(Uuid, Uuid, i32, Option<String>)> =
+        [(0, "alpha"), (1, "beta"), (3, "gamma"), (4, "delta")]
+            .iter()
+            .map(|(index, text)| {
+                let item = w.items[*index];
+                (
+                    records::flip_entry_id(item, w.group),
+                    item,
+                    0,
+                    Some((*text).to_owned()),
+                )
+            })
+            .collect();
     expected.sort_by_key(|entry| entry.1);
     assert_eq!(found, expected);
     // The item table no longer holds the group's column.
@@ -3119,7 +3150,12 @@ async fn repeating_to_single_flags_extra_entries() {
     let w = flip_world(
         &server,
         true,
-        &[vec!["one", "two", "three"], vec!["solo"], vec![], vec!["a", "b"]],
+        &[
+            vec!["one", "two", "three"],
+            vec!["solo"],
+            vec![],
+            vec!["a", "b"],
+        ],
     )
     .await;
     let state = server.app_state().await;
@@ -3169,7 +3205,11 @@ async fn repeating_to_single_flags_extra_entries() {
     }
     assert_eq!(marked(&server, &table).await, 2);
     let flagged = get_flip_item(&server, &w, w.items[0]).await;
-    assert_eq!(flagged["flags"][0]["column"], w.group.to_string(), "{flagged}");
+    assert_eq!(
+        flagged["flags"][0]["column"],
+        w.group.to_string(),
+        "{flagged}"
+    );
 }
 
 #[tokio::test]
@@ -3205,10 +3245,12 @@ async fn flip_entry_ids_match_git_read() {
     let table = item_table(&server, w.list).await;
     let group = group_table(&server, &w).await.unwrap();
     for name in [&group, &table] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop table if exists {name} cascade")))
-            .execute(server.records_db().test_pool())
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "drop table if exists {name} cascade"
+        )))
+        .execute(server.records_db().test_pool())
+        .await
+        .unwrap();
     }
     server::lists::reconcile::repair_list(&state, w.list)
         .await
@@ -3270,7 +3312,10 @@ async fn flip_with_nested_group_is_refused() {
     assert_eq!(body["error"], "kind_change_not_yet");
     // Nothing was saved.
     let (_, types) = server.store().read_schema().unwrap();
-    let stored = types.iter().find(|record| record.id == content_type).unwrap();
+    let stored = types
+        .iter()
+        .find(|record| record.id == content_type)
+        .unwrap();
     assert_eq!(stored.version, 1);
     assert!(!stored.groups[0].repeating);
 }
@@ -3333,12 +3378,13 @@ async fn the_sweep_drops_what_a_failed_flip_left() {
 
     // The flip fails (its rule cannot be read as it is), so the drop that comes with the failure
     // cannot run either: the new table stays.
-    let rule: Value =
-        sqlx::query_scalar("select rule from list_migrations where list_id = $1 and kind = 'group'")
-            .bind(w.list)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let rule: Value = sqlx::query_scalar(
+        "select rule from list_migrations where list_id = $1 and kind = 'group'",
+    )
+    .bind(w.list)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let mut broken = rule.clone();
     broken.as_object_mut().unwrap().remove("group_no");
     sqlx::query("update list_migrations set rule = $2 where list_id = $1 and kind = 'group'")
@@ -3373,7 +3419,12 @@ async fn the_sweep_drops_what_a_failed_flip_left() {
 #[tokio::test]
 async fn an_item_saved_during_the_copy_with_an_empty_group_rebuilds_the_same() {
     let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 2).await;
-    let w = flip_world(&server, false, &[vec!["alpha"], vec!["beta"], vec!["gamma"]]).await;
+    let w = flip_world(
+        &server,
+        false,
+        &[vec!["alpha"], vec!["beta"], vec!["gamma"]],
+    )
+    .await;
     let state = server.app_state().await;
     let (status, body) = set_repeating(&server, &w, 1, true).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -3382,7 +3433,10 @@ async fn an_item_saved_during_the_copy_with_an_empty_group_rebuilds_the_same() {
     let mut late = Vec::new();
     for (title, entries) in [
         ("Empty", json!([{ "values": {}, "groups": {} }])),
-        ("Full", json!([{ "values": { (w.note.to_string()): "delta" }, "groups": {} }])),
+        (
+            "Full",
+            json!([{ "values": { (w.note.to_string()): "delta" }, "groups": {} }]),
+        ),
     ] {
         let (status, saved) = call(
             &server,
@@ -3409,10 +3463,12 @@ async fn an_item_saved_during_the_copy_with_an_empty_group_rebuilds_the_same() {
     let table = item_table(&server, w.list).await;
     let group = group_table(&server, &w).await.unwrap();
     for name in [&group, &table] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("drop table if exists {name} cascade")))
-            .execute(server.records_db().test_pool())
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "drop table if exists {name} cascade"
+        )))
+        .execute(server.records_db().test_pool())
+        .await
+        .unwrap();
     }
     server::lists::reconcile::repair_list(&state, w.list)
         .await
@@ -3532,7 +3588,10 @@ async fn an_inherited_group_is_not_flipped_from_a_derived_type() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "kind_change_not_yet");
-    for save in [json!({ "update_type": {} }), json!({ "new_type": { "name": "Mine" } })] {
+    for save in [
+        json!({ "update_type": {} }),
+        json!({ "new_type": { "name": "Mine" } }),
+    ] {
         let (status, body) = call(
             &server,
             &w.root,
@@ -3547,63 +3606,181 @@ async fn an_inherited_group_is_not_flipped_from_a_derived_type() {
     assert_eq!(group_migration_count(&server, w.list).await, 0);
 }
 
-#[tokio::test]
-async fn a_view_filtering_on_a_flipped_group_drops_the_clause_and_says_so() {
-    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
-    let w = flip_world(&server, false, &[vec!["alpha"], vec!["beta"]]).await;
-    let state = server.app_state().await;
+/// A personal view of the list showing the title and filtering on `note` containing `text`, with
+/// the given sort keys.
+async fn save_note_view(
+    server: &Site,
+    w: &FlipWorld,
+    text: &str,
+    sort: Value,
+) -> (StatusCode, Uuid) {
     let view_id = Uuid::new_v4();
     let view = json!({
         "id": view_id,
         "name": "Notes",
         "parent": null,
         "columns": [{ "column": w.title, "width": null }],
-        "filters": [{ "column": w.note, "condition": { "op": "contains", "text": "al" } }],
-        "sort": [],
+        "filters": [{ "column": w.note, "condition": { "op": "contains", "text": text } }],
+        "sort": sort,
         "page_size": 25,
         "mode": "table",
         "kanban": null,
         "pinned": [],
     });
     let (status, body) = call(
-        &server,
+        server,
         &w.root,
         Method::PUT,
         &format!("/api/lists/{}/views/personal/{view_id}", w.list),
         Some(json!({ "view": view })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = set_repeating(&server, &w, 1, true).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    finish(&state).await;
+    assert!(
+        status == StatusCode::OK || status.is_client_error(),
+        "{body}"
+    );
+    (status, view_id)
+}
 
-    let (status, after) = call(
-        &server,
+async fn stored_view(server: &Site, w: &FlipWorld) -> Value {
+    let (status, views) = call(
+        server,
         &w.root,
         Method::GET,
         &format!("/api/lists/{}/views", w.list),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{after}");
-    let shown = &after["personal"][0]["view"];
-    assert_eq!(shown["filters"], json!([]), "{after}");
-    let dropped = after["dropped"].as_array().unwrap();
-    assert_eq!(dropped.len(), 1, "{after}");
-    assert_eq!(dropped[0]["column"], json!(w.note));
-    assert_eq!(dropped[0]["kind"], "filter");
+    assert_eq!(status, StatusCode::OK, "{views}");
+    views
+}
 
-    // A query by the view loads, with the dropped clause counted.
+/// The items a query by the view answers, and how many clauses it dropped.
+async fn by_view(server: &Site, w: &FlipWorld, view: &Value) -> (Vec<Value>, Value) {
     let (status, answer) = call(
-        &server,
+        server,
         &w.root,
         Method::POST,
         &format!("/api/lists/{}/query", w.list),
-        Some(json!({ "view": shown["id"], "offset": 0, "limit": 25, "tz": "UTC" })),
+        Some(json!({ "view": view, "offset": 0, "limit": 25, "tz": "UTC" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(answer["total"], 2, "{answer}");
-    assert_eq!(answer["dropped"], 1, "{answer}");
+    let ids = answer["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].clone())
+        .collect();
+    (ids, answer["dropped"].clone())
+}
+
+#[tokio::test]
+async fn a_view_filtering_on_a_repeating_groups_field_keeps_its_filter() {
+    let server = spawn_server_config_without_workers(|_| {}).await;
+    let w = flip_world(
+        &server,
+        true,
+        &[vec!["alpha", "zed"], vec!["beta"], vec!["gamma", "alps"]],
+    )
+    .await;
+    let (status, view) = save_note_view(&server, &w, "al", json!([])).await;
+    assert_eq!(status, StatusCode::OK);
+    let views = stored_view(&server, &w).await;
+    assert_eq!(views["dropped"], json!([]), "{views}");
+    assert_eq!(
+        views["personal"][0]["view"]["filters"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (ids, dropped) = by_view(&server, &w, &json!(views["personal"][0]["view"]["id"])).await;
+    let _ = view;
+    assert_eq!(dropped, 0);
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&json!(w.items[0])) && ids.contains(&json!(w.items[2])));
+}
+
+#[tokio::test]
+async fn a_view_on_a_group_made_repeating_keeps_its_filter() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = flip_world(&server, false, &[vec!["alpha"], vec!["beta"], vec!["alps"]]).await;
+    let state = server.app_state().await;
+    // A sort on a field of a group is refused at save while the group is single (only fields of
+    // the item sort), so only the filter is saved; the sort drop is pinned by the table-core test
+    // `upgrading_a_view_keeps_a_group_filter_and_drops_a_group_sort`.
+    let (status, _) = save_note_view(&server, &w, "al", json!([])).await;
+    assert_eq!(status, StatusCode::OK);
+    let before = stored_view(&server, &w).await;
+    let view = before["personal"][0]["view"].clone();
+    let (ids, _) = by_view(&server, &w, &view["id"]).await;
+    assert_eq!(ids.len(), 2, "{ids:?}");
+
+    let (status, body) = set_repeating(&server, &w, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    finish(&state).await;
+
+    let after = stored_view(&server, &w).await;
+    assert_eq!(after["dropped"], json!([]), "{after}");
+    assert_eq!(
+        after["personal"][0]["view"]["filters"], view["filters"],
+        "{after}"
+    );
+    let (ids, dropped) = by_view(&server, &w, &view["id"]).await;
+    assert_eq!(dropped, 0);
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&json!(w.items[0])) && ids.contains(&json!(w.items[2])));
+}
+
+#[tokio::test]
+async fn a_view_on_a_group_made_single_still_filters() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = flip_world(
+        &server,
+        true,
+        &[
+            vec!["alpha", "zed"],
+            vec!["beta"],
+            vec!["gamma", "alps"],
+            vec!["zz", "alto"],
+        ],
+    )
+    .await;
+    let state = server.app_state().await;
+    let (status, _) = save_note_view(&server, &w, "al", json!([])).await;
+    assert_eq!(status, StatusCode::OK);
+    let view = stored_view(&server, &w).await["personal"][0]["view"].clone();
+
+    let (status, body) = set_repeating(&server, &w, 1, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    finish(&state).await;
+
+    // Now only each item's first entry is the field's value.
+    let (ids, dropped) = by_view(&server, &w, &view["id"]).await;
+    assert_eq!(dropped, 0);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert_eq!(ids[0], json!(w.items[0]));
+}
+
+#[tokio::test]
+async fn the_check_refuses_what_a_derived_types_groups_would_refuse_on_save() {
+    let server = spawn_server().await;
+    let w = flip_world(&server, false, &[vec!["alpha"]]).await;
+    derive_with_child_group(&server, &w, w.content_type, w.group).await;
+
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/structure/check", w.list),
+        Some(json!({
+            "type_version": 1,
+            "edits": [{ "edit": "set_repeating", "group": w.group, "repeating": true }],
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "kind_change_not_yet");
 }

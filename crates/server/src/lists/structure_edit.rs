@@ -754,6 +754,18 @@ pub async fn check_limited(
             return Err(ListError::KindChange);
         }
     }
+    // As the save does: a group a derived type has groups inside of is not switched.
+    let switched: Vec<Uuid> = input
+        .edits
+        .iter()
+        .filter_map(|edit| match edit {
+            ListEdit::SetRepeating { group, .. } => Some(*group),
+            _ => None,
+        })
+        .collect();
+    if !switched.is_empty() && snapshot.descendant_has_groups_in(record.id, &switched)? {
+        return Err(ListError::KindChange);
+    }
     let (can_update, reason) = match schema::authorize(state, actor, &record.level).await {
         Ok(()) => (true, None),
         Err(ListError::Access(

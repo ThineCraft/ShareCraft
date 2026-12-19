@@ -687,6 +687,42 @@ fn group_filters_are_kept() {
     assert_eq!(dropped, 1);
 }
 
+/// A group that was single when the view was saved may be repeating now: the filter on its field
+/// stays (the entries are filtered), and the sort key, which only item fields have, is dropped and
+/// reported.
+#[test]
+fn upgrading_a_view_keeps_a_group_filter_and_drops_a_group_sort() {
+    let group = ResolvedGroup {
+        id: id(50),
+        name: "Details".into(),
+        repeating: true,
+        fields: vec![field(4, text(), false, false)],
+        groups: Vec::new(),
+    };
+    let resolved = resolved(Vec::new(), vec![group]);
+    let mut stored = view();
+    stored.filters = vec![Filter {
+        column: id(4),
+        condition: Condition::Contains { text: "a".into() },
+    }];
+    stored.sort = vec![SortKey {
+        column: id(4),
+        descending: false,
+    }];
+
+    let (upgraded, dropped) = upgrade_view(&stored, &resolved);
+
+    assert_eq!(upgraded.filters, stored.filters);
+    assert!(upgraded.sort.is_empty());
+    assert_eq!(
+        dropped,
+        vec![DroppedFilter {
+            column: id(4),
+            kind: Dropped::Sort
+        }]
+    );
+}
+
 /// Hiding a field takes it out of the form, not out of the views that use it.
 #[test]
 fn a_filter_and_a_sort_on_a_hidden_field_are_kept() {
