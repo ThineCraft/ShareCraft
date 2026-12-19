@@ -552,6 +552,12 @@ impl SchemaSnapshot {
         Self::read_from(state.db(), Arc::clone(state.checkpointer())).await
     }
 
+    /// One column definition, if the schema has it.
+    #[must_use]
+    pub fn column(&self, id: Uuid) -> Option<&ColumnRecord> {
+        self.columns.get(&id)
+    }
+
     pub(super) fn columns(&self) -> &HashMap<Uuid, ColumnRecord> {
         &self.columns
     }
@@ -687,7 +693,11 @@ fn stamp(author: &Author) -> Stamp {
     }
 }
 
-async fn authorize(state: &AppState, actor: &User, level: &Level) -> Result<(), ListError> {
+pub(crate) async fn authorize(
+    state: &AppState,
+    actor: &User,
+    level: &Level,
+) -> Result<(), ListError> {
     match level {
         Level::Org => {
             let current = state.db().user(actor.id).await?;

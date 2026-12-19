@@ -7,6 +7,7 @@ pub mod reconcile;
 pub mod schema;
 pub mod search;
 pub mod structure;
+pub mod structure_edit;
 pub mod tables;
 pub mod upgrade;
 pub mod usage;

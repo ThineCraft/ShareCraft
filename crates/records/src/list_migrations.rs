@@ -226,6 +226,26 @@ pub struct SourceRow {
     pub shown: Option<String>,
 }
 
+/// A scanned row as the database returns it.
+type ScanTuple = (Uuid, bool, bool, i64, Option<Value>, Option<String>);
+
+/// One row read by the check before a structure change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanRow {
+    /// The item's id.
+    pub id: Uuid,
+    /// Whether the item is out of the bin.
+    pub live: bool,
+    /// Whether the item carries any flag.
+    pub unconverted: bool,
+    /// When it was created, in microseconds since the epoch.
+    pub created: i64,
+    /// The stored value as JSON, `None` when empty.
+    pub value: Option<Value>,
+    /// The shown text, when asked for.
+    pub shown: Option<String>,
+}
+
 /// Which rows a read of the old column takes.
 #[derive(Clone, Copy, Debug)]
 pub enum RowScope<'a> {
@@ -985,6 +1005,90 @@ impl Db {
                 shown,
             })
             .collect())
+    }
+
+    /// Reads up to `limit` rows of a column after `after`, in id order, for the check before a
+    /// structure change. Unlike a migration's read it says whether the row is live, whether it is
+    /// flagged, and when it was created (microseconds since the epoch). `column_no` of `None`
+    /// reads no column (every value is empty); `shown` also reads the shown text beside a person or
+    /// lookup column. Reads nothing and writes nothing else.
+    pub async fn scan_column(
+        &self,
+        table_no: i32,
+        column_no: Option<i32>,
+        shown: bool,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<ScanRow>, DbError> {
+        let table = item_table(table_no);
+        let (value, shown_select) = match column_no {
+            Some(number) => {
+                let physical = format!("c_{number}");
+                if !safe_column(&physical) {
+                    return Err(DbError::new("unsafe generated column"));
+                }
+                let shown_select = if shown {
+                    format!("{physical}_shown")
+                } else {
+                    "null::text".to_owned()
+                };
+                (
+                    format!(
+                        "case when pg_typeof({physical})::text like 'numeric%' \
+                         then to_jsonb({physical}::text) else to_jsonb({physical}) end"
+                    ),
+                    shown_select,
+                )
+            }
+            None => ("null::jsonb".to_owned(), "null::text".to_owned()),
+        };
+        if !safe_table(&table) {
+            return Err(DbError::new("unsafe generated table"));
+        }
+        let rows: Vec<ScanTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select id, deleted_at is null, unconverted, \
+                     (extract(epoch from created_at) * 1000000)::bigint, \
+                     {value}, {shown_select} \
+                 from {table} where ($1::uuid is null or id > $1) order by id limit $2"
+        )))
+        .bind(after)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, live, unconverted, created, value, shown)| ScanRow {
+                id,
+                live,
+                unconverted,
+                created,
+                value,
+                shown,
+            })
+            .collect())
+    }
+
+    /// The value of one column, as JSON (`None` when empty), for each of these items.
+    pub async fn column_of_items(
+        &self,
+        table_no: i32,
+        column_no: i32,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, Option<Value>)>, DbError> {
+        let table = item_table(table_no);
+        let physical = format!("c_{column_no}");
+        if !safe_table(&table) || !safe_column(&physical) {
+            return Err(DbError::new("unsafe generated column"));
+        }
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select id, case when pg_typeof({physical})::text like 'numeric%' \
+                 then to_jsonb({physical}::text) else to_jsonb({physical}) end \
+             from {table} where id = any($1)"
+        )))
+        .bind(ids)
+        .fetch_all(self.pool())
+        .await
+        .map_err(DbError::from)
     }
 
     /// Writes one converted batch in one transaction.

@@ -158,6 +158,11 @@ pub(crate) fn router() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
         )
         .route("/types/{id}/progress", get(list_structure::progress))
+        .route("/types/{id}/usage", get(list_structure::usage))
+        .route(
+            "/lists/{id}/structure/check",
+            post(list_structure::check).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
         .route(
             "/types/{id}/progress/{list}/retry",
             post(list_structure::retry),

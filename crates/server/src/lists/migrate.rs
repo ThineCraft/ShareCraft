@@ -109,7 +109,11 @@ pub(crate) fn has_shown(kind: &ColumnKind) -> bool {
 /// A stored value in the JSON form the conversions read: a person as `{id, name}` (several as an
 /// array of them) and a lookup as `{id, list, shown}`, made from the value column and the shown
 /// text beside it. Other kinds are as stored.
-fn source_json(kind: &ColumnKind, value: Option<Value>, shown: Option<String>) -> Option<Value> {
+pub(crate) fn source_json(
+    kind: &ColumnKind,
+    value: Option<Value>,
+    shown: Option<String>,
+) -> Option<Value> {
     let value = value?;
     Some(match kind {
         ColumnKind::Person {

@@ -8,12 +8,14 @@ use axum::response::{IntoResponse, Response};
 use collab_core::ids::NodeId;
 use records::JobListState;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::list_schema::authorize_level_read;
-use super::{ApiError, parse_id};
+use super::{ApiError, JsonBody, parse_id};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::lists::schema;
+use crate::lists::structure_edit;
 
 /// `GET /api/types/{id}/progress`: the newest type update of a type, list by list.
 ///
@@ -81,6 +83,42 @@ pub(crate) async fn progress(
         "of": job.lists.len(),
         "lists": lists,
     })))
+}
+
+/// `GET /api/types/{id}/usage`: `{lists, items}`, how many lists an update of the type reaches
+/// (its own and those of the types derived from it) and how many live items they hold. The counts
+/// cover every such list, whether or not the caller can see it; no name is given. Needs the right
+/// to see the type.
+pub(crate) async fn usage(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    let record = schema::type_record(&state, id)
+        .await
+        .map_err(ApiError::from)?;
+    authorize_level_read(&state, &signed.session.user, &record.level).await?;
+    let (lists, items) = structure_edit::usage(&state, id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(json!({ "lists": lists, "items": items })))
+}
+
+/// `POST /api/lists/{id}/structure/check`: what saving a list's column edits as an update of its
+/// type would do, before anything is saved. Needs `manage_site` on the list's site.
+///
+/// The body is `{type_version, edits}`; see [`structure_edit::check`] for the answer.
+pub(crate) async fn check(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    JsonBody(input): JsonBody<structure_edit::CheckInput>,
+) -> Result<Json<Value>, ApiError> {
+    structure_edit::check(&state, &signed.session.user, id, input)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
 }
 
 /// `POST /api/types/{id}/progress/{list}/retry`: puts a failed list of the type's newest update
