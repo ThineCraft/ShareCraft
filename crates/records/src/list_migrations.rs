@@ -355,6 +355,13 @@ async fn flag_on(
     flags: &[Flag],
 ) -> Result<(), DbError> {
     for flag in flags {
+        // Lock order everywhere: the item row, then its flags.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select 1 from {table} where id = $1 for update"
+        )))
+        .bind(flag.item)
+        .fetch_optional(&mut *conn)
+        .await?;
         sqlx::query(
             "insert into list_item_flags (list_id, item_id, column_id, reason, old_value) \
              values ($1, $2, $3, $4, $5) \
@@ -468,6 +475,12 @@ impl Db {
         let target = location(&migration.target)?;
         let mut tx = self.pool().begin().await?;
         sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
+        let list_table = list_table(&mut tx, migration.list_id).await?;
+        if location(&migration.source)?.table != list_table || target.table != list_table {
+            return Err(DbError::new(
+                "migration tables are not the list's item table",
+            ));
+        }
         let state: Option<String> =
             sqlx::query_scalar("select state from list_migrations where id = $1 for update")
                 .bind(migration.id)
@@ -540,6 +553,10 @@ impl Db {
 
     /// Flags items in the caller's transaction and raises their rows' `unconverted` marker.
     /// A flag already there for the same item and column is replaced.
+    ///
+    /// The caller's transaction must already have set `lock_timeout = '2s'`; this does not
+    /// change its settings. Each item row is locked (`for update`) before its flags are touched:
+    /// the lock order is always the item row, then `list_item_flags`.
     pub async fn flag_items_on(
         tx: &mut Transaction<'_, Postgres>,
         list: Uuid,
@@ -548,21 +565,29 @@ impl Db {
         if flags.is_empty() {
             return Ok(());
         }
-        sqlx::query(LOCK_TIMEOUT).execute(&mut **tx).await?;
         let table = list_table(tx, list).await?;
         flag_on(tx, list, &table, flags).await
     }
 
     /// Clears an item's flags on the named columns in the caller's transaction, and lowers the
     /// row's `unconverted` marker when none remain. Returns how many flags were cleared.
+    ///
+    /// The caller's transaction must already have set `lock_timeout = '2s'`; this does not
+    /// change its settings. The item row is locked first (same order as [`Db::flag_items_on`]),
+    /// so the check for remaining flags sees every flag committed by a concurrent flagger.
     pub async fn clear_flags_on(
         tx: &mut Transaction<'_, Postgres>,
         list: Uuid,
         item: Uuid,
         columns: &[Uuid],
     ) -> Result<u64, DbError> {
-        sqlx::query(LOCK_TIMEOUT).execute(&mut **tx).await?;
         let table = list_table(tx, list).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select 1 from {table} where id = $1 for update"
+        )))
+        .bind(item)
+        .fetch_optional(&mut **tx)
+        .await?;
         let cleared = sqlx::query(
             "delete from list_item_flags \
              where list_id = $1 and item_id = $2 and column_id = any($3)",
@@ -704,20 +729,29 @@ impl Db {
         }))
     }
 
-    /// The next waiting list to run: the oldest job's lowest position, skipping any job that
-    /// already has a running list (a job copies one list at a time). Nothing is claimed; the
-    /// single worker marks the list running with [`Db::set_job_list_state`].
-    pub async fn next_job_list(&self) -> Result<Option<NextJobList>, DbError> {
+    /// Claims the next waiting list: the oldest job's lowest position, skipping any job that
+    /// already has a running list (a job copies one list at a time). The list is marked
+    /// `running` in the same statement, under a transaction-scoped advisory lock so that two
+    /// callers cannot start two lists of one job.
+    pub async fn claim_next_job_list(&self) -> Result<Option<NextJobList>, DbError> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('job-list-claim', 0))")
+            .execute(&mut *tx)
+            .await?;
         let next: Option<(Uuid, Uuid)> = sqlx::query_as(
-            "select jl.job_id, jl.list_id from structure_job_lists jl \
-             join structure_jobs j on j.id = jl.job_id \
-             where jl.state = 'waiting' and not exists \
-                 (select 1 from structure_job_lists r \
-                  where r.job_id = jl.job_id and r.state = 'running') \
-             order by j.created_at, j.id, jl.position limit 1",
+            "update structure_job_lists set state = 'running' \
+             where (job_id, list_id) = ( \
+                 select jl.job_id, jl.list_id from structure_job_lists jl \
+                 join structure_jobs j on j.id = jl.job_id \
+                 where jl.state = 'waiting' and not exists \
+                     (select 1 from structure_job_lists r \
+                      where r.job_id = jl.job_id and r.state = 'running') \
+                 order by j.created_at, j.id, jl.position limit 1 for update of jl skip locked) \
+             returning job_id, list_id",
         )
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(next.map(|(job, list)| NextJobList { job, list }))
     }
 
@@ -1116,6 +1150,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clearing_waits_for_a_concurrent_flag_and_keeps_the_marker() {
+        let fx = fixture().await;
+        let item = fx.item("v1", "x").await;
+        let other = Uuid::new_v4();
+        let flag = |column, reason| Flag {
+            item,
+            column,
+            reason,
+            old_value: None,
+        };
+        let pool = fx.test.db.test_pool().clone();
+        let mut setup = pool.begin().await.expect("begin");
+        crate::Db::flag_items_on(&mut setup, fx.list, &[flag(other, FlagReason::Unique)])
+            .await
+            .expect("flag other");
+        setup.commit().await.expect("commit");
+
+        // tx1 adds a flag and holds the item row.
+        let mut tx1 = pool.begin().await.expect("begin");
+        crate::Db::flag_items_on(&mut tx1, fx.list, &[flag(fx.new, FlagReason::Required)])
+            .await
+            .expect("flag new");
+        // tx2 clears the other flag: it must wait for tx1.
+        let (list, pool2) = (fx.list, pool.clone());
+        let clearing = tokio::spawn(async move {
+            let mut tx2 = pool2.begin().await.expect("begin");
+            crate::Db::clear_flags_on(&mut tx2, list, item, &[other])
+                .await
+                .expect("clear");
+            tx2.commit().await.expect("commit");
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!clearing.is_finished(), "the clear must wait for the flag");
+        tx1.commit().await.expect("commit");
+        clearing.await.expect("clear task");
+        assert!(fx.unconverted(item).await);
+        assert_eq!(
+            fx.test.db.flags(fx.list, item).await.expect("flags").len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_refuses_tables_that_are_not_the_lists() {
+        let fx = fixture().await;
+        fx.start("column", fx.old, fx.new).await;
+        let mut migration = fx.test.db.active_migrations(fx.list).await.expect("active")[0].clone();
+        migration.target = json!({"table": "lt_999999", "physical": "c_2", "group_id": null});
+        let row = BatchRow {
+            id: Uuid::new_v4(),
+            version: "v1".into(),
+            value: BatchValue::Empty,
+        };
+        assert!(
+            fx.test
+                .db
+                .write_migration_batch(&migration, &[row])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn job_lists_run_in_position_order() {
         let fx = fixture().await;
         let lists = [fx.list, Uuid::new_v4(), Uuid::new_v4()];
@@ -1140,7 +1237,14 @@ mod tests {
             .await
             .expect("insert list");
         }
-        assert!(fx.test.db.next_job_list().await.expect("none").is_none());
+        assert!(
+            fx.test
+                .db
+                .claim_next_job_list()
+                .await
+                .expect("none")
+                .is_none()
+        );
         let job = fx
             .test
             .db
@@ -1149,13 +1253,14 @@ mod tests {
             .expect("create job");
         let db = &fx.test.db;
         for (index, list) in lists.iter().enumerate() {
-            let next = db.next_job_list().await.expect("next").expect("a list");
-            assert_eq!((next.job, next.list), (job, *list), "position {index}");
-            db.set_job_list_state(job, *list, JobListState::Running, None)
+            let next = db
+                .claim_next_job_list()
                 .await
-                .expect("run");
+                .expect("next")
+                .expect("a list");
+            assert_eq!((next.job, next.list), (job, *list), "position {index}");
             // One list runs at a time.
-            assert!(db.next_job_list().await.expect("blocked").is_none());
+            assert!(db.claim_next_job_list().await.expect("blocked").is_none());
             let progress = db
                 .job_progress(fx.type_id)
                 .await
@@ -1172,7 +1277,7 @@ mod tests {
                 .await
                 .expect("finish list");
         }
-        assert!(db.next_job_list().await.expect("none left").is_none());
+        assert!(db.claim_next_job_list().await.expect("none left").is_none());
         let progress = db
             .job_progress(fx.type_id)
             .await
