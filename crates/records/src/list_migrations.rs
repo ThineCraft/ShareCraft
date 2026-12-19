@@ -1615,13 +1615,25 @@ impl Db {
             .collect()
     }
 
-    /// How many items of a list carry at least one flag.
+    /// How many live items of a list (not the ones in its bin) carry at least one flag: the total
+    /// a view asking for flagged items gives.
     pub async fn flagged_count(&self, list: Uuid) -> Result<i64, DbError> {
-        sqlx::query_scalar("select count(distinct item_id) from list_item_flags where list_id = $1")
+        let table_no: Option<i32> = sqlx::query_scalar("select table_no from lists where id = $1")
             .bind(list)
-            .fetch_one(self.pool())
-            .await
-            .map_err(DbError::from)
+            .fetch_optional(self.pool())
+            .await?;
+        let Some(table_no) = table_no else {
+            return Ok(0);
+        };
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {} item_row where item_row.deleted_at is null and {}$1)",
+            item_table(table_no),
+            crate::FLAGGED_ROWS_SQL
+        )))
+        .bind(list)
+        .fetch_one(self.pool())
+        .await
+        .map_err(DbError::from)
     }
 
     /// Creates a structure job for a type version over the given lists, in running order.

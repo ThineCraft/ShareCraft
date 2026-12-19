@@ -398,7 +398,7 @@ async fn save_item_locked(
         Ok(()) => {
             crate::blobs::commit(state.db(), reservation).await;
             // The save is stored; a failure to read the flags back is not a failed save.
-            let flags = item_flags(state, list, id).await.unwrap_or_default();
+            let flags = flags_or_log(state, list, id).await;
             Ok(SavedItem {
                 item: record,
                 version: revision.to_string(),
@@ -577,6 +577,18 @@ fn gives_lost_value(
             gives_lost_value(child, part("values"), part("groups"))
         })
     })
+}
+
+/// The item's flags for the answer to a save that is already stored: a failure to read them is
+/// logged and the answer carries none, so the save is not reported as failed.
+async fn flags_or_log(state: &AppState, list: Uuid, item: Uuid) -> Vec<ItemFlag> {
+    match item_flags(state, list, item).await {
+        Ok(flags) => flags,
+        Err(error) => {
+            eprintln!("sharecraft-server: flags of item {item} in list {list} not read: {error}");
+            Vec::new()
+        }
+    }
 }
 
 /// The flags an item carries now, oldest first.
@@ -1253,7 +1265,7 @@ async fn commit_bin(
         Ok(()) => Ok(SavedItem {
             item: record,
             version: revision.to_string(),
-            flags: item_flags(state, list, item).await.unwrap_or_default(),
+            flags: flags_or_log(state, list, item).await,
         }),
         Err(WriteRefused::Access(error)) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;

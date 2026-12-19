@@ -96,7 +96,7 @@ pub use list_migrations::{
     RuleBatch, RuleKind, ScanRow, SourceRow,
 };
 pub use list_query::{
-    ItemQuery, QueryError, QueryResult, query_now, query_time_zone, relative_bounds,
+    FLAGGED_ROWS_SQL, ItemQuery, QueryError, QueryResult, query_now, query_time_zone, relative_bounds,
 };
 pub use list_schema::{ColumnRow, ListRepairState, ListRow, ListSwitch, SwitchJob, TypeRow};
 pub use list_tables::{

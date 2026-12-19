@@ -130,7 +130,7 @@ fn line(number: u128, product: &str) -> Value {
 fn item(number: u128) -> Value {
     json!({
         "id": id(ITEM + number), "version": format!("a{number}"),
-        "content_type": { "id": id(1), "version": 7 },
+        "type": { "id": id(1), "version": 7 },
         "values": {
             s(TITLE): format!("Item {number}"), s(CODE): "C", s(AMOUNT): "4.00", s(STATUS): null,
             s(SECRET): "hush", s(LOCKED): "fixed", s(OWNER): null, s(TAGS): null, s(PAID): false
@@ -205,7 +205,7 @@ fn with_parts() -> Value {
 
 /// The same item under a newer version of the list's type.
 fn newer_type(mut item: Value) -> Value {
-    item["content_type"]["version"] = json!(8);
+    item["type"]["version"] = json!(8);
     item
 }
 
@@ -1662,7 +1662,7 @@ fn an_older_type_version_is_no_change() {
         let mut page = Page::new(json!({}));
         page.open_row(1);
         let mut old = whole(1);
-        old["content_type"]["version"] = json!(6);
+        old["type"]["version"] = json!(6);
         page.loaded(old.clone());
         assert_eq!(page.panel["message"], Value::Null);
         if change {
@@ -1671,9 +1671,9 @@ fn an_older_type_version_is_no_change() {
         let save = page.saving();
         if change {
             old = stored(&save.request["body"], 1, "b1", 2);
-            old["content_type"]["version"] = json!(6);
+            old["type"]["version"] = json!(6);
         } else {
-            old["content_type"]["version"] = json!(7);
+            old["type"]["version"] = json!(7);
         }
         page.answer(&save, 200, item_body(old.clone(), None));
         assert_eq!(page.panel, Value::Null);
@@ -1947,4 +1947,23 @@ fn a_delete_waits_for_the_panels_save() {
         .find(|sent| sent.request["request"] == "delete_row")
         .unwrap();
     assert_eq!(delete.request["version"], "b1");
+}
+
+#[test]
+fn a_newer_type_is_noticed_in_the_servers_own_item_json() {
+    // An item as the server writes it: every field of its record, the type under "type".
+    let mut page = Page::adding();
+    let save = page.saving();
+    let mut made = stored(&save.request["body"], 4, "n1", 2);
+    made["schema"] = json!(1);
+    made["list"] = json!(id(2));
+    made["deleted"] = Value::Null;
+    made["type"] = json!({ "id": id(1), "version": 8 });
+    assert!(made.get("content_type").is_none());
+    page.answer(&save, 201, item_body(made, None));
+    assert_eq!(
+        page.panel["message"],
+        "The item was saved, but this list’s fields have changed, so some values may not have \
+         been saved. Copy what you typed, then reload the page."
+    );
 }

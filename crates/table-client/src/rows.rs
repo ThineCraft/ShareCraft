@@ -50,7 +50,8 @@ pub(crate) struct Item {
     /// Beside the item instead when the answer is about one item.
     #[serde(default)]
     pub(crate) version: String,
-    /// The type it is shown by. A query leaves it out.
+    /// The type it is shown by, the server's "type". A query leaves it out.
+    #[serde(rename = "type")]
     content_type: Option<ItemType>,
     values: Map<String, Value>,
     /// The entries of its groups. A query leaves them out.

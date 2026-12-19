@@ -870,3 +870,93 @@ async fn paging_with_ties_is_stable() {
     assert_eq!(all.len(), 120);
     assert_eq!(all.iter().copied().collect::<HashSet<_>>().len(), 120);
 }
+
+#[tokio::test]
+async fn flagged_items_are_found_through_the_flags_not_by_scanning_the_table() {
+    let w = World::new().await;
+    let pool = w.test.db.test_pool();
+    let table = records::item_table(w.map.table_no);
+    let list = w.map.list;
+    sqlx::query(AssertSqlSafe(format!(
+        "insert into {table} \
+             (id, version, type_version, created_at, created_by, modified_at, modified_by, c_1) \
+         select gen_random_uuid(), 'v1', 1, now(), gen_random_uuid(), now(), gen_random_uuid(), 'x' \
+         from generate_series(1, 5000)"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    let some: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select id from {table} order by id limit 3"
+    )))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    for item in &some {
+        sqlx::query(
+            "insert into list_item_flags (list_id, item_id, column_id, reason, old_value) \
+             values ($1, $2, $3, 'unconverted', '\"old\"'::jsonb)",
+        )
+        .bind(list)
+        .bind(item)
+        .bind(w.title)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    // One of the three is in the bin: it is neither found nor counted.
+    sqlx::query(AssertSqlSafe(format!(
+        "update {table} set deleted_at = now() where id = $1"
+    )))
+    .bind(some[0])
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let zone = TimeZone::UTC;
+    let found = w
+        .test
+        .db
+        .query_items(
+            &w.map,
+            &ItemQuery {
+                filters: &[],
+                sort: &[],
+                pinned: &[],
+                offset: 0,
+                limit: 50,
+                zone: &zone,
+                now: now(),
+                flagged: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.total, 2);
+    let mut expected = some[1..].to_vec();
+    expected.sort();
+    let mut got = ids(&found.items);
+    got.sort();
+    assert_eq!(got, expected);
+    assert_eq!(w.test.db.flagged_count(list).await.unwrap(), 2);
+
+    // The condition goes through the flags' primary key and the item table's: no scan of the items.
+    sqlx::query(AssertSqlSafe(format!("analyze {table}")))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("analyze list_item_flags")
+        .execute(pool)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "explain select item_row.id from {table} item_row \
+         where item_row.deleted_at is null and {}'{list}')",
+        records::FLAGGED_ROWS_SQL
+    )))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    assert!(!plan.contains(&format!("Seq Scan on {table}")), "{plan}");
+}

@@ -2846,3 +2846,53 @@ async fn save_with_old_type_version_and_replaced_field_is_409() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn a_copy_of_a_shared_view_still_matches_it_after_a_switch() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let w = world(&server, &texts(6, &[])).await;
+    let state = server.app_state().await;
+    let shared_id = Uuid::new_v4();
+    let shared = view_json(shared_id, "By amount", w.old);
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/views/shared/{shared_id}", w.list),
+        Some(json!({ "view": shared, "base": null, "views_version": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fingerprint = |view: &Value| {
+        serde_json::from_value::<revisions::ViewRecord>(view.clone())
+            .unwrap()
+            .fingerprint()
+    };
+    let mut copy = shared.clone();
+    copy["id"] = json!(Uuid::new_v4());
+    copy["parent"] = json!(shared_id);
+    copy["auto"] = json!(true);
+    copy["base"] = json!(fingerprint(&shared));
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/views/personal/{}", w.list, copy["id"].as_str().unwrap()),
+        Some(json!({ "view": copy })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let views_path = format!("/api/lists/{}/views", w.list);
+    let base_of = |views: &Value| views["personal"][0]["view"]["base"].clone();
+
+    let (_, before) = call(&server, &w.root, Method::GET, &views_path, None).await;
+    assert_eq!(base_of(&before), json!(fingerprint(&before["shared"][0])));
+
+    replace(&server, &w).await;
+    finish(&state).await;
+
+    // The shared view is read upgraded, and so its fingerprint changed; the copy's base follows.
+    let (_, after) = call(&server, &w.root, Method::GET, &views_path, None).await;
+    assert_ne!(fingerprint(&after["shared"][0]), fingerprint(&before["shared"][0]));
+    assert_eq!(base_of(&after), json!(fingerprint(&after["shared"][0])), "{after}");
+}

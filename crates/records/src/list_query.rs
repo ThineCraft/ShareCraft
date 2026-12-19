@@ -15,6 +15,11 @@ use uuid::Uuid;
 use crate::list_tables::{page_item, safe_column, safe_table};
 use crate::{ColumnMap, Db, DbError, ListMap, group_table, item_table};
 
+/// The start of the condition that keeps only flagged items; the list id and `)` follow.
+#[doc(hidden)]
+pub const FLAGGED_ROWS_SQL: &str =
+    "item_row.id in (select flag.item_id from list_item_flags flag where flag.list_id = ";
+
 /// The variable parts of one list-view query.
 pub struct ItemQuery<'a> {
     /// Typed column filters.
@@ -369,7 +374,14 @@ fn push_where(
     let filters = mapped_filters(map, item_query.filters, kinds)?;
     query.push(" where item_row.deleted_at is null");
     if item_query.flagged {
-        query.push(" and item_row.unconverted");
+        // The flags table is the source of the item row's `unconverted` marker (they are changed
+        // together, in one transaction), so "has a flag" is the marked set; asking the flags
+        // table by its primary key (list, item) reads only the flagged items, not the item table.
+        query
+            .push(" and ")
+            .push(FLAGGED_ROWS_SQL)
+            .push_bind(map.list)
+            .push(")");
     }
     if !item_query.pinned.is_empty() {
         query

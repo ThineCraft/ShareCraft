@@ -1,5 +1,6 @@
 //! Saved list views and filtered queries over generated list tables.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use collab_core::ids::NodeId;
@@ -290,11 +291,33 @@ pub async fn views(state: &AppState, actor: &User, list: Uuid) -> Result<ViewsAn
     let (_, record) = read_list_record(state, list).await?;
     let shared = view_ids(&record);
     let mut dropped = Vec::new();
+    // A copy remembers the fingerprint of the shared view it was taken from. The shared view is
+    // read upgraded, so a copy of the stored one is a copy of the upgraded one: a switch alone
+    // must not look like a change to the shared view.
+    let parents: HashMap<Uuid, (String, String)> = record
+        .views
+        .iter()
+        .map(|view| {
+            (
+                view.id,
+                (
+                    view.fingerprint(),
+                    upgrade_view(view, &resolved).0.fingerprint(),
+                ),
+            )
+        })
+        .collect();
     let personal = personal
         .into_iter()
-        .map(|(view, version)| PersonalView {
-            view: upgraded(without_dead_link(view, &shared), &resolved, &mut dropped),
-            version,
+        .map(|(view, version)| {
+            let mut view = upgraded(without_dead_link(view, &shared), &resolved, &mut dropped);
+            if let (Some(parent), Some(base)) = (view.parent, view.base.as_mut())
+                && let Some((stored, now)) = parents.get(&parent)
+                && base == stored
+            {
+                base.clone_from(now);
+            }
+            PersonalView { view, version }
         })
         .collect();
     let shared_views = record
