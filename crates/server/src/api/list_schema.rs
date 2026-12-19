@@ -227,11 +227,11 @@ pub(crate) async fn change_type(
     signed: Signed,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<TypeEditBody>,
-) -> Result<Json<revisions::TypeRecord>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let id = parse_id(&id)?;
     let actor = signed.session.user;
     to_completion(async move {
-        schema::change_type(
+        let (record, job) = schema::change_type(
             &state,
             &actor,
             id,
@@ -247,8 +247,13 @@ pub(crate) async fn change_type(
             body.version,
         )
         .await
-        .map(Json)
-        .map_err(ApiError::from)
+        .map_err(ApiError::from)?;
+        // The record as it is stored, with the job that converts the type's lists when there is one.
+        let mut answer = serde_json::to_value(&record).map_err(|_| ApiError::InvalidRequest)?;
+        if let (Some(job), Some(object)) = (job, answer.as_object_mut()) {
+            object.insert("job".to_owned(), json!(job));
+        }
+        Ok(Json(answer))
     })
     .await
 }
@@ -273,7 +278,7 @@ async fn authorize_read(
     }
 }
 
-async fn authorize_level_read(
+pub(super) async fn authorize_level_read(
     state: &AppState,
     actor: &User,
     level: &Level,

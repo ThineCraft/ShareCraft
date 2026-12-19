@@ -568,7 +568,7 @@ async fn repair_list_inner(
         // A replaced column that is still being copied is stored from the column it replaces.
         let active = state.db().active_migrations(list).await?;
         let serving;
-        let resolved = if active.is_empty() || resolved.replaced.is_empty() {
+        let resolved = if resolved.replaced.is_empty() {
             &resolved
         } else {
             let columns = state

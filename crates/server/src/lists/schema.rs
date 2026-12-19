@@ -335,13 +335,18 @@ pub async fn create_type(
 /// # Errors
 /// Returns `TypeChanged` for a stale version, a structure error before Git, or an access, Git,
 /// or database failure.
+///
+/// A change that has replacements, or turns `required` or `unique` on for a column the type
+/// already had, converts the type's lists one after another: the job's identifier is returned
+/// with the new record. Any other change has no job.
 pub async fn change_type(
     state: &AppState,
     actor: &User,
     id: Uuid,
     edit: TypeEdit,
     expected_version: u32,
-) -> Result<TypeRecord, ListError> {
+) -> Result<(TypeRecord, Option<Uuid>), ListError> {
+    let had_replacements = edit.replaced.as_ref().is_some_and(|new| !new.is_empty());
     let turn = state.tree_lock().lock().await;
     let (columns, mut types) = read_schema(state).await?;
     let before = types.get(&id).cloned().ok_or(AccessError::NotFound)?;
@@ -437,6 +442,13 @@ pub async fn change_type(
         }
         return Err(error.into());
     }
+    // The job exists before any list's structure is planned, so that every list but the first
+    // holds back its conversions until its turn.
+    let job = if had_replacements || rule_turned_on(&before_resolved, &changed_resolved) {
+        start_job(state, actor, &record).await
+    } else {
+        None
+    };
     // The change is committed; each list's structure run is serialised by its own advisory lock
     // and generation counter, so the tree need not wait for them.
     drop(turn);
@@ -447,7 +459,65 @@ pub async fn change_type(
             record.id
         );
     }
-    Ok(record)
+    Ok((record, job))
+}
+
+/// Makes the job that converts the lists of a changed type one after another, and gives the
+/// first list its turn. A failure here leaves the lists to convert at once, as if there were no
+/// job, and is logged.
+async fn start_job(state: &AppState, actor: &User, record: &TypeRecord) -> Option<Uuid> {
+    let db = state.db();
+    let lists = match db.job_lists_for_type(record.id).await {
+        Ok(lists) if !lists.is_empty() => lists,
+        Ok(_) => return None,
+        Err(error) => {
+            eprintln!(
+                "sharecraft-server: the lists of type {} could not be read for a job: {error}",
+                record.id
+            );
+            return None;
+        }
+    };
+    let version = i32::try_from(record.version).unwrap_or(i32::MAX);
+    let job = match db
+        .create_job(record.id, version, Some(actor.id.0), &lists)
+        .await
+    {
+        Ok(job) => job,
+        Err(error) => {
+            eprintln!(
+                "sharecraft-server: the job for type {} could not be made: {error}",
+                record.id
+            );
+            return None;
+        }
+    };
+    // Each job with nothing running starts its first list (this one's, and any left waiting).
+    loop {
+        match db.claim_next_job_list().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("sharecraft-server: a job list could not be claimed: {error}");
+                break;
+            }
+        }
+    }
+    Some(job)
+}
+
+/// Whether the change turns `required` or `unique` on for a field the type already had, which
+/// asks the items it already holds to be checked.
+fn rule_turned_on(before: &ResolvedType, after: &ResolvedType) -> bool {
+    fn walk(group: &super::ResolvedGroup, before: &ResolvedType) -> bool {
+        group.fields.iter().any(|field| {
+            before.field(field.column.id).is_some_and(|(old, _)| {
+                (field.uses.required && !old.uses.required)
+                    || (field.uses.unique && !old.uses.unique)
+            })
+        }) || group.groups.iter().any(|child| walk(child, before))
+    }
+    walk(&after.root, before)
 }
 
 /// The authoritative columns and content types read once, for resolving several types.
@@ -578,6 +648,21 @@ pub async fn type_record(state: &AppState, type_id: Uuid) -> Result<TypeRecord, 
         .get(&type_id)
         .cloned()
         .ok_or(AccessError::NotFound.into())
+}
+
+/// Checks that `actor` may edit the type: an administrator for an organisation type, `manage_site`
+/// for a site type.
+///
+/// # Errors
+/// Returns `NotFound` for an unknown type, `Forbidden` without the right, or a Git failure.
+pub async fn authorize_type_edit(
+    state: &AppState,
+    actor: &User,
+    type_id: Uuid,
+) -> Result<TypeRecord, ListError> {
+    let record = type_record(state, type_id).await?;
+    authorize(state, actor, &record.level).await?;
+    Ok(record)
 }
 
 fn stamp(author: &Author) -> Stamp {

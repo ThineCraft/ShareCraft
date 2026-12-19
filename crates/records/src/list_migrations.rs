@@ -354,6 +354,12 @@ pub struct JobListProgress {
     pub copied: i64,
     /// Rows to copy across the list's migrations in this job.
     pub total: i64,
+    /// Rows flagged `unconverted` across the list's migrations in this job.
+    pub unconverted: i64,
+    /// The list's name.
+    pub name: String,
+    /// The site holding the list.
+    pub site: Uuid,
 }
 
 /// The newest structure job of a type.
@@ -593,7 +599,7 @@ impl Db {
     pub async fn active_migrations(&self, list: Uuid) -> Result<Vec<ActiveMigration>, DbError> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {MIGRATION_COLUMNS} from list_migrations \
-             where list_id = $1 and state <> 'done' \
+             where list_id = $1 and state <> 'done' and retired_at is null \
              order by created_at, id"
         )))
         .bind(list)
@@ -878,6 +884,21 @@ impl Db {
         tx: &mut Transaction<'_, Postgres>,
         migration: &NewMigration,
     ) -> Result<bool, DbError> {
+        // A migration started while its list's turn in a job is running belongs to that job.
+        let job = match migration.job {
+            Some(job) => Some(job),
+            None => {
+                sqlx::query_scalar(
+                    "select jl.job_id from structure_job_lists jl \
+                     join structure_jobs j on j.id = jl.job_id \
+                     where jl.list_id = $1 and jl.state = 'running' \
+                     order by j.created_at, j.id limit 1",
+                )
+                .bind(migration.list)
+                .fetch_optional(&mut **tx)
+                .await?
+            }
+        };
         let inserted = sqlx::query(
             "insert into list_migrations \
                  (id, list_id, job_id, kind, old_id, new_id, rule, source, target, state, total) \
@@ -886,7 +907,7 @@ impl Db {
         )
         .bind(migration.id)
         .bind(migration.list)
-        .bind(migration.job)
+        .bind(job)
         .bind(&migration.kind)
         .bind(migration.old_id)
         .bind(migration.new_id)
@@ -1552,30 +1573,40 @@ impl Db {
         let Some((job, type_version, finished)) = job else {
             return Ok(None);
         };
-        let rows: Vec<(Uuid, i32, String, Option<String>, i64, i64)> = sqlx::query_as(
-            "select jl.list_id, jl.position, jl.state, jl.error, \
-                 coalesce(sum(m.copied), 0)::bigint, coalesce(sum(m.total), 0)::bigint \
-             from structure_job_lists jl \
-             left join list_migrations m on m.job_id = jl.job_id and m.list_id = jl.list_id \
-             where jl.job_id = $1 \
-             group by jl.list_id, jl.position, jl.state, jl.error \
-             order by jl.position",
-        )
-        .bind(job)
-        .fetch_all(self.pool())
-        .await?;
+        let rows: Vec<(Uuid, i32, String, Option<String>, i64, i64, i64, String, Uuid)> =
+            sqlx::query_as(
+                "select jl.list_id, jl.position, jl.state, jl.error, \
+                     coalesce(sum(m.copied), 0)::bigint, coalesce(sum(m.total), 0)::bigint, \
+                     coalesce(sum(m.unconverted), 0)::bigint, coalesce(n.name, ''), l.site \
+                 from structure_job_lists jl \
+                 join lists l on l.id = jl.list_id \
+                 left join nodes n on n.id = jl.list_id \
+                 left join list_migrations m on m.job_id = jl.job_id and m.list_id = jl.list_id \
+                     and m.retired_at is null \
+                 where jl.job_id = $1 \
+                 group by jl.list_id, jl.position, jl.state, jl.error, n.name, l.site \
+                 order by jl.position",
+            )
+            .bind(job)
+            .fetch_all(self.pool())
+            .await?;
         let lists = rows
             .into_iter()
-            .map(|(list, position, state, error, copied, total)| {
-                Ok(JobListProgress {
-                    list,
-                    position,
-                    state: JobListState::parse(&state)?,
-                    error,
-                    copied,
-                    total,
-                })
-            })
+            .map(
+                |(list, position, state, error, copied, total, unconverted, name, site)| {
+                    Ok(JobListProgress {
+                        list,
+                        position,
+                        state: JobListState::parse(&state)?,
+                        error,
+                        copied,
+                        total,
+                        unconverted,
+                        name,
+                        site,
+                    })
+                },
+            )
             .collect::<Result<Vec<_>, DbError>>()?;
         Ok(Some(JobProgress {
             job,
@@ -1643,6 +1674,111 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// The lists a type update runs over, in running order: the type's own lists by name, then
+    /// the lists of the types derived from it by name. Purged lists are left out.
+    pub async fn job_lists_for_type(&self, type_id: Uuid) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar(
+            "with recursive affected(id) as ( \
+                 select $1::uuid union \
+                 select child.id from content_types child join affected on child.parent = affected.id \
+             ) \
+             select lists.id from lists join affected on affected.id = lists.content_type \
+             join nodes on nodes.id = lists.id \
+             where nodes.purged_at is null \
+             order by (lists.content_type <> $1::uuid), lower(nodes.name), nodes.name, lists.id",
+        )
+        .bind(type_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(DbError::from)
+    }
+
+    /// The job lists being run now (one at most per job), oldest job first.
+    pub async fn running_job_lists(&self) -> Result<Vec<NextJobList>, DbError> {
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "select jl.job_id, jl.list_id from structure_job_lists jl \
+             join structure_jobs j on j.id = jl.job_id \
+             where jl.state = 'running' order by j.created_at, j.id, jl.position",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(job, list)| NextJobList { job, list })
+            .collect())
+    }
+
+    /// The state and error of every migration of a job on a list, oldest first, leaving out the
+    /// failed ones a retry has set aside.
+    pub async fn job_list_migrations(
+        &self,
+        job: Uuid,
+        list: Uuid,
+    ) -> Result<Vec<(MigrationState, Option<String>)>, DbError> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "select state, error from list_migrations \
+             where job_id = $1 and list_id = $2 and retired_at is null \
+             order by created_at, id",
+        )
+        .bind(job)
+        .bind(list)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter()
+            .map(|(state, error)| Ok((MigrationState::parse(&state)?, error)))
+            .collect()
+    }
+
+    /// Whether the list is waiting for its turn in a job (and is not running in another): its
+    /// migrations and rule scans are held back until it is claimed.
+    pub async fn list_waits_for_turn(&self, list: Uuid) -> Result<bool, DbError> {
+        sqlx::query_scalar(
+            "select exists (select 1 from structure_job_lists where list_id = $1 \
+                                 and state = 'waiting') \
+                 and not exists (select 1 from structure_job_lists where list_id = $1 \
+                                 and state = 'running')",
+        )
+        .bind(list)
+        .fetch_one(self.pool())
+        .await
+        .map_err(DbError::from)
+    }
+
+    /// Puts a failed job list back to waiting. Its failed migrations stay as history and no
+    /// longer hold their columns, so a new migration starts when its turn comes. Returns false
+    /// when the list is not a failed list of the job.
+    pub async fn retry_job_list(&self, job: Uuid, list: Uuid) -> Result<bool, DbError> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('job-list-claim', 0))")
+            .execute(&mut *tx)
+            .await?;
+        let reset = sqlx::query(
+            "update structure_job_lists set state = 'waiting', error = null \
+             where job_id = $1 and list_id = $2 and state = 'failed'",
+        )
+        .bind(job)
+        .bind(list)
+        .execute(&mut *tx)
+        .await?;
+        if reset.rows_affected() != 1 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "update list_migrations set retired_at = now() \
+             where job_id = $1 and list_id = $2 and state = 'failed' and retired_at is null",
+        )
+        .bind(job)
+        .bind(list)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("update structure_jobs set finished_at = null where id = $1")
+            .bind(job)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 }
 

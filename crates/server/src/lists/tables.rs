@@ -463,7 +463,7 @@ pub fn serving_type(
     columns: &HashMap<Uuid, ColumnRecord>,
 ) -> ResolvedType {
     let mut serving = resolved.clone();
-    if !active.is_empty() {
+    if !resolved.replaced.is_empty() {
         serve_group(&mut serving.root, resolved, map, active, columns);
     }
     serving
@@ -480,9 +480,14 @@ fn serve_group(
         if map.columns.contains_key(&field.column.id) {
             continue;
         }
-        if let Origin::Migrating(old) = origin(field.column.id, resolved, map, active)
-            && let Some(column) = columns.get(&old)
-        {
+        // A replacement not started yet (its list waits for its turn in a job) is served from the
+        // old column too: the new one has no physical column until the migration starts.
+        let (Origin::Migrating(old) | Origin::Mapped(old, _)) =
+            origin(field.column.id, resolved, map, active)
+        else {
+            continue;
+        };
+        if let Some(column) = columns.get(&old) {
             field.column = column.clone();
             field.uses.column = old;
         }
@@ -880,8 +885,28 @@ async fn current_plan(
     db.forget_missing_group_tables(list).await?;
     let map = db.list_map(list).await?;
     let active = db.active_migrations(list).await?;
-    let steps = plan_structure(&resolved, &map, &active)?;
+    let mut steps = plan_structure(&resolved, &map, &active)?;
+    // A list that waits for its turn in a type update's job gets its additive and removal steps
+    // at once; its conversions and rule scans start when the job claims it.
+    if steps.iter().any(holds_for_turn) && db.list_waits_for_turn(list).await? {
+        steps.retain(|step| !holds_for_turn(step));
+    }
     Ok((map, steps))
+}
+
+/// Whether the step starts a conversion or a rule scan, which a job lets run one list at a time.
+fn holds_for_turn(step: &StructureStep) -> bool {
+    matches!(
+        step,
+        StructureStep::StartMigration { .. } | StructureStep::FlagRule { .. }
+    )
+}
+
+/// Whether the list still has a conversion or rule scan to start, or rows to refill before one
+/// may. A job list is not done while it has.
+pub(super) async fn starts_pending(state: &AppState, list: Uuid) -> Result<bool, ListError> {
+    let (map, steps) = current_plan(state, list).await?;
+    Ok(map.refill_pending || steps.iter().any(holds_for_turn))
 }
 
 /// Whether the list's generated tables and mapping rows hold every field of its type, so it
@@ -1599,8 +1624,9 @@ mod tests {
         assert_eq!(shown.column.id, id(10));
         assert_eq!(shown.uses.column, id(10));
         assert!(shown.uses.required, "the new column's use settings stay");
-        // Nothing active: served as it is. A switched column (mapped) is served as itself.
-        assert_eq!(serving_type(&wanted, &map, &[], &columns), wanted);
+        // Not started yet (the list waits for its turn in a job): the old column is still the
+        // one the list stores. A switched column (mapped) is served as itself.
+        assert_eq!(serving_type(&wanted, &map, &[], &columns), serving);
         let switched = map_with(vec![mapped(11, 2, None, "numeric")]);
         assert_eq!(serving_type(&wanted, &switched, &[], &columns), wanted);
     }

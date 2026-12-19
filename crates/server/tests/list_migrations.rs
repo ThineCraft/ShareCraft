@@ -1947,3 +1947,553 @@ async fn a_lock_timeout_during_a_flag_batch_is_tried_again() {
     assert_eq!(migration(&server, w.list).await.0, "done");
     assert_eq!(flags(&server, w.list).await.len(), 3);
 }
+
+// ---- jobs: a type update converts its lists one after another ----
+
+/// A text column that becomes a currency column, in a base type with two lists ("Beta" and
+/// "Gamma") and a type derived from it with one ("Aardvark"): the job runs Beta, Gamma, Aardvark.
+struct Three {
+    root: TestUser,
+    site: String,
+    content_type: Uuid,
+    old: Uuid,
+    new: Uuid,
+    /// `(list, name)` in running order.
+    lists: Vec<(Uuid, &'static str)>,
+}
+
+async fn make_list_of(
+    server: &Site,
+    root: &TestUser,
+    site: &str,
+    name: &str,
+    content_type: Uuid,
+) -> Uuid {
+    let (status, list) = call(
+        server,
+        root,
+        Method::POST,
+        &format!("/api/sites/{site}/lists"),
+        Some(json!({ "name": name, "type": content_type, "description": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{list}");
+    Uuid::parse_str(list["id"].as_str().unwrap()).unwrap()
+}
+
+async fn add_items(server: &Site, root: &TestUser, list: Uuid, old: Uuid, count: usize) {
+    for index in 0..count {
+        let (status, saved) = call(
+            server,
+            root,
+            Method::POST,
+            &format!("/api/lists/{list}/items"),
+            Some(json!({ "values": { (old.to_string()): (index + 1).to_string() }, "groups": {} })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+    }
+}
+
+async fn three_lists(server: &Site, items: usize) -> Three {
+    let root = server.admin("Root").await;
+    let site = make_site(server, &root).await;
+    let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(server, &root, old, "Amount", text_kind()).await;
+    new_column(server, &root, new, "Amount (new)", currency_kind()).await;
+    let content_type = Uuid::new_v4();
+    let (status, body) = call(
+        server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": content_type,
+            "name": "Invoice",
+            "description": "",
+            "parent": null,
+            "fields": [field(old)],
+            "groups": [],
+            "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let derived = Uuid::new_v4();
+    let (status, body) = call(
+        server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": derived,
+            "name": "Rush invoice",
+            "description": "",
+            "parent": content_type,
+            "fields": [],
+            "groups": [],
+            "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // Made out of order, so that the order of the job is not the order of making.
+    let mut lists = Vec::new();
+    for (name, of_type) in [
+        ("Gamma", content_type),
+        ("Aardvark", derived),
+        ("Beta", content_type),
+    ] {
+        let list = make_list_of(server, &root, &site, name, of_type).await;
+        add_items(server, &root, list, old, items).await;
+        lists.push((list, name));
+    }
+    let order = ["Beta", "Gamma", "Aardvark"];
+    lists.sort_by_key(|(_, name)| order.iter().position(|wanted| wanted == name));
+    Three {
+        root,
+        site,
+        content_type,
+        old,
+        new,
+        lists,
+    }
+}
+
+async fn replace_in_three(server: &Site, w: &Three) -> Value {
+    let (status, body) = put_type(
+        server,
+        &w.root,
+        w.content_type,
+        1,
+        &[w.new],
+        json!([{ "old": w.old, "new": w.new }]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn progress(server: &Site, user: &TestUser, content_type: Uuid) -> (StatusCode, Value) {
+    call(
+        server,
+        user,
+        Method::GET,
+        &format!("/api/types/{content_type}/progress"),
+        None,
+    )
+    .await
+}
+
+fn states_of(progress: &Value) -> Vec<String> {
+    progress["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|list| list["state"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// How many migrations of these lists are being copied now.
+async fn copying_now(server: &Site, lists: &[Uuid]) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from list_migrations where state = 'copying' and list_id = any($1)",
+    )
+    .bind(lists)
+    .fetch_one(server.records_db().test_pool())
+    .await
+    .unwrap()
+}
+
+async fn migrations_of(server: &Site, list: Uuid) -> i64 {
+    sqlx::query_scalar("select count(*) from list_migrations where list_id = $1")
+        .bind(list)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn type_update_converts_lists_one_after_another() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 10).await;
+    let w = three_lists(&server, 25).await;
+    let state = server.app_state().await;
+    let ids: Vec<Uuid> = w.lists.iter().map(|(list, _)| *list).collect();
+
+    let put = replace_in_three(&server, &w).await;
+
+    // The job is made with the update, and the first list has its turn at once.
+    let (status, first) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["job"], put["job"], "{first}");
+    assert!(first["job"].is_string(), "{first}");
+    assert_eq!((first["done"].clone(), first["of"].clone()), (json!(0), json!(3)));
+    assert_eq!(first["type_version"], json!(2));
+    let names: Vec<&str> = first["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|list| list["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Beta", "Gamma", "Aardvark"], "{first}");
+    assert_eq!(states_of(&first), ["running", "waiting", "waiting"]);
+    assert_eq!(first["lists"][0]["id"], json!(ids[0]));
+    assert_eq!(first["lists"][0]["site"], json!(w.site));
+    assert_eq!(migrations_of(&server, ids[0]).await, 1);
+    assert_eq!(migrations_of(&server, ids[1]).await, 0);
+    assert_eq!(migrations_of(&server, ids[2]).await, 0);
+
+    // A list waiting for its turn is still served with the old column and takes saves.
+    let (status, shown) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}", ids[2]),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(
+        shown["resolved"]["root"]["fields"][0]["column"]["id"],
+        json!(w.old),
+        "{shown}"
+    );
+    let (status, saved) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", ids[2]),
+        Some(json!({ "values": { (w.old.to_string()): "99" }, "groups": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+
+    let mut seen_done = vec![0_i64];
+    for _ in 0..3000 {
+        assert!(copying_now(&server, &ids).await <= 1, "two lists copying");
+        let (_, now) = progress(&server, &w.root, w.content_type).await;
+        let done = now["done"].as_i64().unwrap();
+        if seen_done.last() != Some(&done) {
+            seen_done.push(done);
+        }
+        if !advance(&state).await.unwrap() {
+            break;
+        }
+    }
+    assert_eq!(seen_done, [0, 1, 2, 3]);
+
+    let (_, last) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(states_of(&last), ["done", "done", "done"], "{last}");
+    assert_eq!((last["done"].clone(), last["of"].clone()), (json!(3), json!(3)));
+    for (index, list) in last["lists"].as_array().unwrap().iter().enumerate() {
+        let expected = if index == 2 { 26 } else { 25 };
+        assert_eq!(list["total"], json!(expected), "{list}");
+        assert_eq!(list["copied"], json!(expected), "{list}");
+        assert_eq!(list["unconverted"], json!(0), "{list}");
+        assert_eq!(list["error"], Value::Null, "{list}");
+        assert_eq!(migration(&server, ids[index]).await.0, "done");
+        let table = item_table(&server, ids[index]).await;
+        let new_physical = physical(&server, ids[index], w.new).await.unwrap();
+        let values = column_values(&server, &table, &new_physical).await;
+        assert_eq!(values.len(), expected as usize);
+        assert!(values.values().all(Option::is_some), "{values:?}");
+    }
+}
+
+/// Makes the migration of `list` fail by taking its target column away, once it has started.
+async fn break_target(server: &Site, list: Uuid) -> bool {
+    let target: Option<String> = sqlx::query_scalar(
+        "select target ->> 'physical' from list_migrations where list_id = $1 and state = 'copying'",
+    )
+    .bind(list)
+    .fetch_optional(server.records_db().test_pool())
+    .await
+    .unwrap();
+    let Some(target) = target else {
+        return false;
+    };
+    let table = item_table(server, list).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "alter table {table} drop column {target}"
+    )))
+    .execute(server.records_db().test_pool())
+    .await
+    .unwrap();
+    true
+}
+
+#[tokio::test]
+async fn a_failed_list_stops_alone() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 10).await;
+    let w = three_lists(&server, 25).await;
+    let state = server.app_state().await;
+    let ids: Vec<Uuid> = w.lists.iter().map(|(list, _)| *list).collect();
+    replace_in_three(&server, &w).await;
+
+    let mut broken = false;
+    for _ in 0..3000 {
+        broken = broken || break_target(&server, ids[1]).await;
+        if !advance(&state).await.unwrap() {
+            break;
+        }
+    }
+    assert!(broken, "the second list never started");
+
+    // The second list failed; the first and the third finished.
+    let (_, after) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(states_of(&after), ["done", "failed", "done"], "{after}");
+    assert_eq!((after["done"].clone(), after["of"].clone()), (json!(2), json!(3)));
+    assert!(
+        after["lists"][1]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "{after}"
+    );
+    assert_eq!(migration(&server, ids[0]).await.0, "done");
+    assert_eq!(migration(&server, ids[1]).await.0, "failed");
+    assert_eq!(migration(&server, ids[2]).await.0, "done");
+    assert_eq!(copying_now(&server, &ids).await, 0);
+    // A list that is not failed cannot be tried again.
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/types/{}/progress/{}/retry", w.content_type, ids[0]),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Retry: it waits, then its turn comes and a new migration converts it.
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/types/{}/progress/{}/retry", w.content_type, ids[1]),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, waiting) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(states_of(&waiting), ["done", "waiting", "done"], "{waiting}");
+    assert_eq!(waiting["lists"][1]["error"], Value::Null);
+    finish(&state).await;
+
+    let (_, last) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(states_of(&last), ["done", "done", "done"], "{last}");
+    assert_eq!((last["done"].clone(), last["of"].clone()), (json!(3), json!(3)));
+    // The failed migration stays as history, and is not counted twice.
+    assert_eq!(migrations_of(&server, ids[1]).await, 2);
+    assert_eq!(last["lists"][1]["total"], json!(25), "{last}");
+    assert_eq!(last["lists"][1]["copied"], json!(25), "{last}");
+    let table = item_table(&server, ids[1]).await;
+    let new_physical = physical(&server, ids[1], w.new).await.unwrap();
+    let values = column_values(&server, &table, &new_physical).await;
+    assert!(values.values().all(Option::is_some), "{values:?}");
+}
+
+async fn grant_role(server: &Site, root: &TestUser, node: &str, user: &TestUser, role: &str) {
+    let (status, body) = call(
+        server,
+        root,
+        Method::PUT,
+        &format!("/api/nodes/{node}/access"),
+        Some(json!({ "email": user.email, "role": role })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn progress_needs_view_and_retry_needs_manage() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 10).await;
+    let root = server.admin("Root").await;
+    let (viewer, editor, owner, stranger) = (
+        server.user("Vera").await,
+        server.user("Eddie").await,
+        server.user("Oona").await,
+        server.user("Sam").await,
+    );
+    let (status, made) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/sites",
+        Some(json!({ "name": "Team" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let site = made["id"].as_str().unwrap().to_owned();
+    grant_role(&server, &root, &site, &viewer, "viewer").await;
+    grant_role(&server, &root, &site, &editor, "editor").await;
+    grant_role(&server, &root, &site, &owner, "owner").await;
+
+    // A site type, with one list of three items whose conversion is made to fail.
+    let (old, new, content_type) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    for (id, name, kind) in [
+        (old, "Amount", text_kind()),
+        (new, "Amount (new)", currency_kind()),
+    ] {
+        let (status, body) = call(
+            &server,
+            &root,
+            Method::POST,
+            &format!("/api/columns?site={site}"),
+            Some(json!({
+                "id": id, "name": name, "description": "", "group": "General", "kind": kind,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        &format!("/api/types?site={site}"),
+        Some(json!({
+            "id": content_type, "name": "Invoice", "description": "", "parent": null,
+            "fields": [field(old)], "groups": [], "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let list = make_list_of(&server, &root, &site, "Invoices", content_type).await;
+    add_items(&server, &root, list, old, 3).await;
+    let (status, body) = put_type(
+        &server,
+        &root,
+        content_type,
+        1,
+        &[new],
+        json!([{ "old": old, "new": new }]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(break_target(&server, list).await);
+    finish(&server.app_state().await).await;
+    let (_, failed) = progress(&server, &root, content_type).await;
+    assert_eq!(states_of(&failed), ["failed"], "{failed}");
+
+    // Anyone who may see the site's type sees its progress; nobody else does.
+    for user in [&viewer, &editor, &owner, &root] {
+        let (status, body) = progress(&server, user, content_type).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(states_of(&body), ["failed"]);
+    }
+    let (status, body) = progress(&server, &stranger, content_type).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Only someone who manages the site may try again.
+    let retry = format!("/api/types/{content_type}/progress/{list}/retry");
+    for user in [&viewer, &editor] {
+        let (status, body) = call(&server, user, Method::POST, &retry, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, body) = call(&server, &stranger, Method::POST, &retry, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (_, still) = progress(&server, &root, content_type).await;
+    assert_eq!(states_of(&still), ["failed"], "nothing changed: {still}");
+    let (status, body) = call(&server, &owner, Method::POST, &retry, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, waiting) = progress(&server, &root, content_type).await;
+    assert_eq!(states_of(&waiting), ["waiting"], "{waiting}");
+
+    // An organisation type: everyone sees its progress, only an administrator retries.
+    let w = world(&server, &texts(3, &[])).await;
+    replace(&server, &w).await;
+    let pat = server.user("Pat").await;
+    let (status, body) = progress(&server, &pat, w.content_type).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["of"], json!(1));
+    let (status, body) = call(
+        &server,
+        &pat,
+        Method::POST,
+        &format!("/api/types/{}/progress/{}/retry", w.content_type, w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // A type without an update has no job.
+    let (status, none) = progress(&server, &pat, Uuid::new_v4()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{none}");
+    let plain = Uuid::new_v4();
+    let (status, body) = call(
+        &server,
+        &root,
+        Method::POST,
+        "/api/types",
+        Some(json!({
+            "id": plain, "name": "Plain", "description": "", "parent": null,
+            "fields": [field(w.new)], "groups": [], "changes": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, bare) = progress(&server, &pat, plain).await;
+    assert_eq!(status, StatusCode::OK, "{bare}");
+    assert_eq!(bare["job"], Value::Null, "{bare}");
+    assert_eq!((bare["done"].clone(), bare["of"].clone()), (json!(0), json!(0)));
+    assert_eq!(bare["lists"], json!([]));
+}
+
+#[tokio::test]
+async fn job_survives_restart() {
+    let data = tempfile::tempdir().unwrap();
+    let db = records::test_support::TestDb::create().await;
+    let settings = |c: &mut server::Config| c.list_migration.copy_batch = 10;
+    let mut first = StoppableServer::start(data.path(), &db, settings);
+    let w = three_lists(&first, 60).await;
+    let ids: Vec<Uuid> = w.lists.iter().map(|(list, _)| *list).collect();
+    replace_in_three(&first, &w).await;
+
+    // The worker runs the first list, then the second; stop the server with the second part
+    // way through.
+    let started = tokio::time::Instant::now();
+    loop {
+        let (_, now) = progress(&first, &w.root, w.content_type).await;
+        if now["done"].as_i64().unwrap() >= 1 && now["done"].as_i64().unwrap() < 3 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "no progress");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    first.stop();
+    let states: Vec<String> = sqlx::query_scalar(
+        "select state from structure_job_lists order by position",
+    )
+    .fetch_all(first.records_db().test_pool())
+    .await
+    .unwrap();
+    let before = states.iter().filter(|state| *state == "done").count();
+    assert!((1..3).contains(&before), "{states:?}");
+    assert!(states.iter().any(|state| state != "done"), "{states:?}");
+
+    // A new server picks the job up where it was.
+    let second = StoppableServer::start(data.path(), &db, settings);
+    let state = second.app_state().await;
+    let started = tokio::time::Instant::now();
+    loop {
+        advance(&state).await.unwrap();
+        let (_, now) = progress(&second, &w.root, w.content_type).await;
+        assert!(copying_now(&second, &ids).await <= 1, "two lists copying");
+        if now["done"] == json!(3) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "never finished: {now}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for list in &ids {
+        assert_eq!(migration(&second, *list).await.0, "done");
+        let table = item_table(&second, *list).await;
+        let new_physical = physical(&second, *list, w.new).await.unwrap();
+        let values = column_values(&second, &table, &new_physical).await;
+        assert_eq!(values.len(), 60);
+        assert!(values.values().all(Option::is_some), "{values:?}");
+    }
+}

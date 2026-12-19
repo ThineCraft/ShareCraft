@@ -125,10 +125,10 @@ impl ListsCache {
         {
             return Ok(Arc::clone(&entry.serving));
         }
+        // Also with nothing active: a replacement whose list waits for its turn in a job has not
+        // started, and the list is still served with the column it replaces.
         let active = db.active_migrations(list).await?;
-        let serving = if active.is_empty() {
-            Arc::clone(&resolved)
-        } else {
+        let serving = {
             let map = self.map(db, list).await?;
             let snapshot = {
                 let cached = self.schema.lock().await;

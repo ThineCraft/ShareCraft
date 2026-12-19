@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use collab_core::ids::NodeId;
 use records::{
-    ActiveMigration, BatchRow, BatchValue, DbError, MigrationState, NewEvent, RowScope, RuleKind,
-    SourceRow, SqlValue, pg_type,
+    ActiveMigration, BatchRow, BatchValue, DbError, JobListState, MigrationState, NewEvent,
+    NextJobList, RowScope, RuleKind, SourceRow, SqlValue, pg_type,
 };
 use revisions::ColumnKind;
 use serde_json::{Value, json};
@@ -215,7 +215,73 @@ pub async fn advance(state: &AppState) -> Result<bool, ListError> {
     for migration in state.db().runnable_migrations(MIGRATIONS_PER_PASS).await? {
         worked |= step_once(state, &migration).await?.1;
     }
+    worked |= advance_jobs(state).await?;
     Ok(worked)
+}
+
+/// Moves the type updates' jobs on: a running list whose migrations have all ended is done (or
+/// failed, if one of them failed), and each job with nothing running claims its next waiting list
+/// and plans its structure, which starts the conversions and rule scans held back until its turn.
+///
+/// A list left `running` by a crash is settled the same way: its structure is planned again,
+/// which starts what the crash cut off.
+async fn advance_jobs(state: &AppState) -> Result<bool, ListError> {
+    let db = state.db();
+    let mut worked = false;
+    for running in db.running_job_lists().await? {
+        worked |= settle_job_list(state, running).await?;
+    }
+    while let Some(next) = db.claim_next_job_list().await? {
+        worked = true;
+        if let Err(error) = super::tables::apply_structure(state, next.list).await {
+            eprintln!(
+                "sharecraft-server: the structure of list {} could not be planned for its turn: \
+                 {error}",
+                next.list
+            );
+        }
+    }
+    Ok(worked)
+}
+
+/// Ends the turn of a running job list when nothing of it is left to run. Returns whether it
+/// changed anything.
+async fn settle_job_list(state: &AppState, running: NextJobList) -> Result<bool, ListError> {
+    let db = state.db();
+    let (job, list) = (running.job, running.list);
+    let ended = |migrations: &[(MigrationState, Option<String>)]| {
+        migrations
+            .iter()
+            .all(|(state, _)| matches!(state, MigrationState::Done | MigrationState::Failed))
+    };
+    let migrations = db.job_list_migrations(job, list).await?;
+    if !ended(&migrations) {
+        return Ok(false);
+    }
+    if let Some((_, error)) = migrations
+        .iter()
+        .find(|(state, _)| *state == MigrationState::Failed)
+    {
+        let error = error.as_deref().unwrap_or("the migration failed");
+        db.set_job_list_state(job, list, JobListState::Failed, Some(error))
+            .await?;
+        return Ok(true);
+    }
+    // Nothing runs. A conversion may still be waiting to start (the list was just claimed, a
+    // lock timed out, or an earlier conversion of the same column has just switched).
+    if let Err(error) = super::tables::apply_structure(state, list).await {
+        eprintln!("sharecraft-server: the structure of list {list} could not be planned: {error}");
+    }
+    let after = db.job_list_migrations(job, list).await?;
+    if after.len() != migrations.len() {
+        return Ok(true);
+    }
+    if super::tables::starts_pending(state, list).await? {
+        return Ok(false);
+    }
+    db.set_job_list_state(job, list, JobListState::Done, None)
+        .await?;
+    Ok(true)
 }
 
 /// Takes one step of one migration (a batch, an index, the switch or the drop) and returns the

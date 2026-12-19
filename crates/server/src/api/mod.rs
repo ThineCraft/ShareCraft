@@ -17,6 +17,7 @@ mod libraries;
 mod library_events;
 mod links;
 mod list_schema;
+mod list_structure;
 mod lists;
 mod looks;
 mod navigation;
@@ -155,6 +156,11 @@ pub(crate) fn router() -> Router<AppState> {
             get(list_schema::show_type)
                 .put(list_schema::change_type)
                 .layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route("/types/{id}/progress", get(list_structure::progress))
+        .route(
+            "/types/{id}/progress/{list}/retry",
+            post(list_structure::retry),
         )
         .route(
             "/sites/{id}",
