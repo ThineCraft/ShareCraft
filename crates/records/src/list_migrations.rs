@@ -17,7 +17,7 @@ use crate::{Db, DbError, SqlValue, WriteRefused, item_table};
 
 mod flips;
 
-pub use flips::{FlipField, FlipSpec, GroupFlip, entry_id};
+pub use flips::{FieldMove, FlipField, FlipSpec, GroupFlip, entry_id};
 
 /// Where a migration is in its life. The strings are the `state` column's check values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

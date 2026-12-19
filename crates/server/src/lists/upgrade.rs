@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use records::{GroupFlip, flip_entry_id};
+use records::{FieldMove, GroupFlip, flip_entry_id};
 use revisions::ItemRecord;
 use serde_json::{Map, Value};
 use table_core::convert::{ConvertRule, Converted, compose, convert};
@@ -36,37 +36,170 @@ type Sources = Vec<(Uuid, ConvertRule)>;
 ///   array, the same old value the copy of the group's table flags.
 /// * A repeating group an item holds one entry of, saved before the group became repeating, gives
 ///   that entry the lasting id the copy gave it, or no entry when it holds no value.
+///
+/// * A field that moved between the item level and a repeating group (`moves`, the list's switched
+///   moves) is read where it is now: into the group, an item-level value goes to the item's first
+///   entry, or to a new entry with the id the copy gives it; out of the group, the first entry's
+///   value goes to the item level, and the values other entries hold that differ from it (and are
+///   not empty) are reported as unconverted under the field, as one array, the same old value the
+///   copy flags. An item already in the new shape (it holds the field's value where it belongs) is
+///   left as it is.
 pub fn upgrade_item_with(
     resolved: &ResolvedType,
     flips: &[GroupFlip],
+    moves: &[FieldMove],
     item: &mut ItemRecord,
 ) -> Vec<Unconverted> {
     let mut failed = upgrade_item(resolved, item);
     failed.extend(upgrade_single_groups(resolved, item));
     upgrade_repeating_groups(resolved, flips, item);
+    failed.extend(upgrade_moves(resolved, moves, item));
     failed
 }
 
-/// Whether [`upgrade_item_with`] would change the item in a group: a cheap look, so a save does not
-/// copy an item it has nothing to do to.
+/// Whether [`upgrade_item_with`] would change the item in a group or a moved field: a cheap look,
+/// so a save does not copy an item it has nothing to do to.
 #[must_use]
 pub fn needs_group_upgrade(
     resolved: &ResolvedType,
     flips: &[GroupFlip],
+    moves: &[FieldMove],
     item: &ItemRecord,
 ) -> bool {
-    resolved.root.groups.iter().any(|group| {
-        let entries = item
-            .groups
-            .get(&group.id.to_string())
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        if group.repeating {
-            entries == 1 && flipped_before(flips, group.id, item).is_some()
+    let moved = moves.iter().any(|moved| {
+        let key = moved.column.to_string();
+        if moved.into_group {
+            item.values
+                .get(&key)
+                .is_some_and(|value| !json_empty(value))
         } else {
-            entries > 1
+            !item.values.contains_key(&key)
         }
-    })
+    });
+    moved
+        || resolved.root.groups.iter().any(|group| {
+            let entries = item
+                .groups
+                .get(&group.id.to_string())
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if group.repeating {
+                entries == 1 && flipped_before(flips, group.id, item).is_some()
+            } else {
+                entries > 1
+            }
+        })
+}
+
+/// Whether a stored value is empty: null, an empty text or an empty list.
+fn json_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// The value a group entry holds for a column.
+fn entry_value(entry: &Value, column: &str) -> Value {
+    entry
+        .get("values")
+        .and_then(Value::as_object)
+        .and_then(|values| values.get(column))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Reads the fields that moved between the item level and a repeating group where they are now.
+fn upgrade_moves(
+    resolved: &ResolvedType,
+    moves: &[FieldMove],
+    item: &mut ItemRecord,
+) -> Vec<Unconverted> {
+    let mut failed = Vec::new();
+    for moved in moves {
+        let Some(group) = resolved
+            .root
+            .groups
+            .iter()
+            .find(|group| group.id == moved.group && group.repeating)
+        else {
+            continue;
+        };
+        let key = moved.column.to_string();
+        let in_group = group
+            .fields
+            .iter()
+            .any(|field| field.column.id == moved.column);
+        if moved.into_group {
+            if !in_group {
+                continue;
+            }
+            let Some(value) = item
+                .values
+                .get(&key)
+                .filter(|value| !json_empty(value))
+                .cloned()
+            else {
+                continue;
+            };
+            let entries = item
+                .groups
+                .entry(group.id.to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            let Value::Array(entries) = entries else {
+                continue;
+            };
+            if let Some(first) = entries.first_mut().and_then(Value::as_object_mut) {
+                let values = first
+                    .entry("values")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(values) = values
+                    && values.get(&key).is_none_or(Value::is_null)
+                {
+                    values.insert(key, value);
+                }
+            } else if entries.is_empty() {
+                entries.push(serde_json::json!({
+                    "id": flip_entry_id(item.id, group.id),
+                    "values": { key: value },
+                    "groups": {},
+                }));
+            }
+        } else {
+            let at_item_level = resolved
+                .root
+                .fields
+                .iter()
+                .any(|field| field.column.id == moved.column);
+            if !at_item_level || in_group || item.values.contains_key(&key) {
+                continue;
+            }
+            let Some(Value::Array(entries)) = item.groups.get(&group.id.to_string()) else {
+                continue;
+            };
+            let first = entries
+                .first()
+                .map_or(Value::Null, |entry| entry_value(entry, &key));
+            let differing: Vec<Value> = entries
+                .iter()
+                .skip(1)
+                .map(|entry| entry_value(entry, &key))
+                .filter(|value| !json_empty(value) && *value != first)
+                .collect();
+            if !first.is_null() {
+                item.values.insert(key, first);
+            }
+            if !differing.is_empty() {
+                failed.push(Unconverted {
+                    column: moved.column,
+                    old: Value::Array(differing),
+                });
+            }
+        }
+    }
+    failed
 }
 
 /// A single group at the item level keeps its first entry; the others are the old value.

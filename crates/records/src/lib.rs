@@ -91,8 +91,8 @@ pub use libraries::{
 };
 pub use links::{AnyoneGrant, Link, LinkError, LinkKind, LinkToken};
 pub use list_migrations::{
-    ActiveMigration, BatchOutcome, BatchRow, BatchValue, Flag, FlagReason, FlipField, FlipSpec,
-    GroupFlip, JobListProgress, JobListState, JobProgress, MigrationLock, MigrationState,
+    ActiveMigration, BatchOutcome, BatchRow, BatchValue, FieldMove, Flag, FlagReason, FlipField,
+    FlipSpec, GroupFlip, JobListProgress, JobListState, JobProgress, MigrationLock, MigrationState,
     NewMigration, NextJobList, RowScope, RuleBatch, RuleKind, ScanRow, SourceRow,
     entry_id as flip_entry_id,
 };

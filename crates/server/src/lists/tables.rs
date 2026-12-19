@@ -519,6 +519,8 @@ pub fn serving_type(
             group.repeating = existing.repeating;
         }
     }
+    // A field the type has moved into or out of a repeating group is served where the list has it.
+    drop(without_moves(&mut serving, map));
     serving
 }
 
@@ -577,7 +579,9 @@ pub fn plan_structure(
 
     // A group to be switched between single and repeating is planned as the list has it; the
     // switch itself is a migration, started below.
-    let (adjusted, flips) = without_flips(resolved, map);
+    let (mut adjusted, flips) = without_flips(resolved, map);
+    // The same for a field the type has moved into or out of a repeating group.
+    let moves = without_moves(&mut adjusted, map);
     let resolved = &adjusted;
     let mut groups = PlannedGroups::new(map.next_group);
     for group in &resolved.root.groups {
@@ -760,6 +764,7 @@ pub fn plan_structure(
             steps.push(step);
         }
     }
+    steps.extend(start_moves(&moves, map, active, &mut next_column));
     steps.append(&mut indexes);
     Ok(steps)
 }
@@ -826,8 +831,173 @@ fn start_flip(
             group_no,
             fields,
             started: String::new(),
+            moved: false,
         },
     })
+}
+
+/// A field the type has moved between the item level and a repeating group while the list still
+/// has it at the other place.
+struct WantedMove {
+    /// The repeating group the field goes into, or comes out of.
+    group: Uuid,
+    /// Whether the field goes into the group (false: out to the item level).
+    into_group: bool,
+    field: ResolvedField,
+}
+
+/// The repeating group a field is stored in: the nearest repeating group around it, `None` for
+/// the item table.
+fn collect_places(
+    group: &ResolvedGroup,
+    place: Option<Uuid>,
+    found: &mut Vec<(Uuid, Option<Uuid>)>,
+) {
+    found.extend(group.fields.iter().map(|field| (field.column.id, place)));
+    for child in &group.groups {
+        let inside = if child.repeating {
+            Some(child.id)
+        } else {
+            place
+        };
+        collect_places(child, inside, found);
+    }
+}
+
+/// Takes the field of `column` out of the group or the groups inside it.
+fn take_field(group: &mut ResolvedGroup, column: Uuid) -> Option<ResolvedField> {
+    if let Some(index) = group
+        .fields
+        .iter()
+        .position(|field| field.column.id == column)
+    {
+        return Some(group.fields.remove(index));
+    }
+    group
+        .groups
+        .iter_mut()
+        .find_map(|child| take_field(child, column))
+}
+
+/// Puts every field the type has moved between the item level and a repeating group back where the
+/// list has it now, and returns the moves wanted. Only a group directly under the item, with no
+/// groups of its own, takes part (a move anywhere else is refused when the type is saved). Until a
+/// move switches, the list is served and planned as it was: the field keeps its column.
+fn without_moves(resolved: &mut ResolvedType, map: &ListMap) -> Vec<WantedMove> {
+    let mut places = Vec::new();
+    collect_places(&resolved.root, None, &mut places);
+    let mut moves = Vec::new();
+    for (column, wanted) in places {
+        let Some(existing) = map.columns.get(&column) else {
+            continue;
+        };
+        if existing.group == wanted || existing.group.is_some() == wanted.is_some() {
+            continue;
+        }
+        let Some(group) = existing.group.or(wanted) else {
+            continue;
+        };
+        if !resolved
+            .root
+            .groups
+            .iter()
+            .any(|top| top.id == group && top.repeating && top.groups.is_empty())
+        {
+            continue;
+        }
+        let Some(field) = take_field(&mut resolved.root, column) else {
+            continue;
+        };
+        moves.push(WantedMove {
+            group,
+            into_group: wanted.is_some(),
+            field: field.clone(),
+        });
+        match existing.group {
+            None => resolved.root.fields.push(field),
+            Some(old) => {
+                if let Some(top) = resolved.root.groups.iter_mut().find(|top| top.id == old) {
+                    top.fields.push(field);
+                }
+            }
+        }
+    }
+    moves
+}
+
+/// The steps that start the moves wanted, one group at a time and one direction at a time, once
+/// the group is repeating in the list and none of the fields is being converted. A group with an
+/// unfinished flip or move (or a failed one, which keeps the list as it was until the job is
+/// retried) is left alone, and its other moves are planned again when it ends.
+fn start_moves(
+    moves: &[WantedMove],
+    map: &ListMap,
+    active: &[ActiveMigration],
+    next_column: &mut i32,
+) -> Vec<StructureStep> {
+    let mut steps = Vec::new();
+    let mut started = HashSet::new();
+    for first in moves {
+        if started.contains(&first.group)
+            || active.iter().any(|migration| {
+                migration.kind == "group"
+                    && migration.old_id == first.group
+                    && migration.error.as_deref() != Some(super::migrate::ABANDONED)
+            })
+        {
+            continue;
+        }
+        let Some(group_no) = map
+            .groups
+            .get(&first.group)
+            .filter(|mapped| mapped.repeating)
+            .and_then(|mapped| mapped.group_no)
+        else {
+            continue;
+        };
+        let mut fields = Vec::new();
+        for wanted in moves
+            .iter()
+            .filter(|wanted| wanted.group == first.group && wanted.into_group == first.into_group)
+        {
+            let column = wanted.field.column.id;
+            if active.iter().any(|migration| {
+                migration.kind == "column"
+                    && (migration.old_id == column || migration.new_id == column)
+            }) {
+                continue;
+            }
+            let Some(existing) = map.columns.get(&column) else {
+                continue;
+            };
+            let (data_type, shown) = pg_type(&wanted.field.column.kind);
+            fields.push(FlipField {
+                column,
+                from: existing.column_no,
+                to: *next_column,
+                pg_type: data_type.into(),
+                shown,
+            });
+            *next_column += 1;
+        }
+        if fields.is_empty() {
+            continue;
+        }
+        started.insert(first.group);
+        steps.push(StructureStep::StartGroupFlip {
+            list: map.list,
+            table_no: map.table_no,
+            group: first.group,
+            spec: FlipSpec {
+                to_repeating: first.into_group,
+                group_no,
+                fields,
+                started: String::new(),
+                moved: true,
+            },
+        });
+    }
+    steps
 }
 
 /// Applies one list's resolved content type to its generated PostgreSQL tables.
@@ -1293,6 +1463,7 @@ mod tests {
             rules: Vec::new(),
             refill_pending: false,
             flips: Vec::new(),
+            moves: Vec::new(),
         }
     }
 

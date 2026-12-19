@@ -13,6 +13,16 @@
 //!
 //! A save during the copy writes both places (see `RowSet::dual` and `RowSet::dual_groups`), and
 //! the copy skips a row whose version changed since it was read, as a column copy does.
+//!
+//! Moving fields between the item level and a repeating group that stays repeating is the same
+//! migration with `moved` set. Its `old_id` and `new_id` are still the group; `fields` are the
+//! moved fields; `group_no` is the group's table, which exists and stays:
+//!
+//! * item level to the group: a field's value goes to the item's first entry (by position), or to
+//!   a new entry with the id [`entry_id`] when the item has none and the value is not empty;
+//! * the group to the item level: the first entry's value is kept; an item whose other entries
+//!   hold a different, non-empty value is flagged `unconverted` on the field, with those values
+//!   as the old value.
 
 use std::collections::HashSet;
 
@@ -76,6 +86,22 @@ pub struct FlipSpec {
     pub fields: Vec<FlipField>,
     /// When the flip started, as an RFC 3339 instant.
     pub started: String,
+    /// Whether this moves fields of a group that stays repeating, rather than switching the
+    /// group: `to_repeating` then says the fields go from the item level into the group.
+    #[serde(default)]
+    pub moved: bool,
+}
+
+/// A finished move of a field between the item level and a repeating group, as a rebuild from
+/// Git needs to know of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldMove {
+    /// The moved column.
+    pub column: Uuid,
+    /// The repeating group.
+    pub group: Uuid,
+    /// Whether the column went into the group (false: out to the item level).
+    pub into_group: bool,
 }
 
 /// A finished flip, as a rebuild from Git needs to know of it.
@@ -146,6 +172,32 @@ fn json_of(column: &str) -> String {
     )
 }
 
+/// Whether `column` (of type `pg_type`) holds a value that is not empty: an empty text, an empty
+/// array and null are empty.
+fn non_empty(column: &str, pg_type: &str) -> String {
+    if pg_type.ends_with("[]") {
+        format!("coalesce(cardinality({column}), 0) > 0")
+    } else if pg_type == "text" {
+        format!("({column} is not null and {column} <> '')")
+    } else {
+        format!("{column} is not null")
+    }
+}
+
+/// The id of an item's first entry in a group table (by position, then id), for a row `g` of the
+/// same table.
+fn first_entry(table: &str) -> String {
+    format!("(select f.id from {table} f where f.item_id = g.item_id order by f.pos, f.id limit 1)")
+}
+
+/// The value of the first entry's column, for a row `g` of the same table.
+fn first_value(table: &str, column_no: i32) -> String {
+    format!(
+        "(select f.c_{column_no} from {table} f where f.item_id = g.item_id \
+         order by f.pos, f.id limit 1)"
+    )
+}
+
 /// What a migration of a list must be tied to: its table is the list's own item table.
 async fn tables_of(
     conn: &mut sqlx::PgConnection,
@@ -189,7 +241,33 @@ impl Db {
         sqlx::query("set local lock_timeout = '2s'")
             .execute(&mut *tx)
             .await?;
-        if spec.to_repeating {
+        if spec.moved {
+            // The new columns go in the table the fields move to: the group's, or the item's.
+            let target = if spec.to_repeating {
+                &group_table
+            } else {
+                &item
+            };
+            let adds: Vec<String> = spec
+                .fields
+                .iter()
+                .map(|field| {
+                    let mut add = format!("add column c_{} {}", field.to, field.pg_type);
+                    if field.shown {
+                        add.push_str(&format!(", add column c_{}_shown text", field.to));
+                    }
+                    add
+                })
+                .collect();
+            if !adds.is_empty() {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "alter table {target} {}",
+                    adds.join(", ")
+                )))
+                .execute(&mut *tx)
+                .await?;
+            }
+        } else if spec.to_repeating {
             let mut sql = format!(
                 "create table {group_table} (id uuid primary key, item_id uuid not null \
                  references {item}(id) on delete cascade, parent_entry_id uuid null, \
@@ -376,7 +454,26 @@ impl Db {
             .collect();
         outcome.skipped = u64::try_from(outcome.skipped_ids.len()).map_err(DbError::new)?;
         if !matched.is_empty() {
-            if spec.to_repeating {
+            if spec.moved && spec.to_repeating {
+                move_into_group(
+                    &mut tx,
+                    &spec,
+                    migration.new_id,
+                    (&item, &group_table),
+                    &matched,
+                )
+                .await?;
+            } else if spec.moved {
+                outcome.unconverted = move_out_of_group(
+                    &mut tx,
+                    migration,
+                    &spec,
+                    (&item, &group_table),
+                    &matched,
+                    describe,
+                )
+                .await?;
+            } else if spec.to_repeating {
                 flip_to_repeating(
                     &mut tx,
                     &spec,
@@ -443,16 +540,19 @@ impl Db {
         if state.as_deref() != Some(MigrationState::Switching.as_str()) {
             return Ok(false);
         }
-        sqlx::query(
-            "update list_group_map set repeating = $3, physical = $4 \
-             where list_id = $1 and group_id = $2",
-        )
-        .bind(migration.list_id)
-        .bind(migration.old_id)
-        .bind(spec.to_repeating)
-        .bind(spec.to_repeating.then_some(group_table))
-        .execute(&mut *tx)
-        .await?;
+        // A move leaves the group as it is: only its fields change places.
+        if !spec.moved {
+            sqlx::query(
+                "update list_group_map set repeating = $3, physical = $4 \
+                 where list_id = $1 and group_id = $2",
+            )
+            .bind(migration.list_id)
+            .bind(migration.old_id)
+            .bind(spec.to_repeating)
+            .bind(spec.to_repeating.then_some(group_table))
+            .execute(&mut *tx)
+            .await?;
+        }
         for field in &spec.fields {
             sqlx::query(
                 "update list_column_map set group_id = $3, physical = $4 \
@@ -490,7 +590,15 @@ impl Db {
         let mut tx = self.pool().begin().await?;
         sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await?;
         let (spec, item, group_table) = tables_of(&mut tx, migration).await?;
-        if spec.to_repeating {
+        if spec.moved {
+            // The fields' old columns are in the table they moved out of.
+            let old = if spec.to_repeating {
+                &item
+            } else {
+                &group_table
+            };
+            drop_columns(&mut tx, old, &spec, true).await?;
+        } else if spec.to_repeating {
             drop_columns(&mut tx, &item, &spec, true).await?;
         } else {
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -557,13 +665,15 @@ impl Db {
             "select {MIGRATION_COLUMNS} from list_migrations m \
              where kind = 'group' and state = 'failed' and ( \
                  ((m.rule ->> 'to_repeating')::boolean \
+                   and coalesce((m.rule ->> 'moved')::boolean, false) = false \
                    and exists (select 1 from information_schema.tables t \
                                where t.table_schema = current_schema() \
                                  and t.table_name = m.target ->> 'table') \
                    and not exists (select 1 from list_group_map g \
                                    where g.list_id = m.list_id \
                                      and g.physical = m.target ->> 'table')) \
-                 or (not (m.rule ->> 'to_repeating')::boolean \
+                 or ((coalesce((m.rule ->> 'moved')::boolean, false) \
+                      or not (m.rule ->> 'to_repeating')::boolean) \
                    and exists (select 1 from jsonb_array_elements(m.rule -> 'fields') f \
                                where exists (select 1 from information_schema.columns ic \
                                              where ic.table_schema = current_schema() \
@@ -588,6 +698,7 @@ impl Db {
         let rows: Vec<(Uuid, Value)> = sqlx::query_as(
             "select old_id, rule from list_migrations \
              where list_id = $1 and kind = 'group' and state = 'done' and retired_at is null \
+               and coalesce((rule ->> 'moved')::boolean, false) = false \
              order by created_at, id",
         )
         .bind(list)
@@ -604,6 +715,71 @@ impl Db {
                 })
             })
             .collect())
+    }
+
+    /// The list's finished moves of fields between the item level and a repeating group, oldest
+    /// first.
+    ///
+    /// # Errors
+    /// The database error.
+    pub async fn finished_moves(&self, list: Uuid) -> Result<Vec<FieldMove>, DbError> {
+        let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+            "select old_id, rule from list_migrations \
+             where list_id = $1 and kind = 'group' and state in ('dropping', 'done') \
+               and retired_at is null and coalesce((rule ->> 'moved')::boolean, false) \
+             order by created_at, id",
+        )
+        .bind(list)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(group, rule)| {
+                let spec: FlipSpec = serde_json::from_value(rule).ok()?;
+                Some(spec.fields.into_iter().map(move |field| FieldMove {
+                    column: field.column,
+                    group,
+                    into_group: spec.to_repeating,
+                }))
+            })
+            .flatten()
+            .collect())
+    }
+
+    /// The items of a repeating group's table whose entries after the first hold a value that
+    /// differs from the first entry's and is not empty, in id order after `after`, with how many
+    /// such entries each holds: the items that moving the field out of the group would flag.
+    ///
+    /// # Errors
+    /// The database error.
+    pub async fn items_with_differing_entries(
+        &self,
+        table_no: i32,
+        group_no: i32,
+        column_no: i32,
+        pg_type: &str,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<(Uuid, i64)>, DbError> {
+        let table = group_table(table_no, group_no);
+        if !safe_table(&table) || !safe_column(&format!("c_{column_no}")) || !safe_pg_type(pg_type)
+        {
+            return Err(unsafe_location());
+        }
+        let column = format!("g.c_{column_no}");
+        let filled = non_empty(&column, pg_type);
+        let first = first_entry(&table);
+        let first_value = first_value(&table, column_no);
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select g.item_id, count(*) from {table} g \
+             where ($1::uuid is null or g.item_id > $1) and {filled} \
+               and g.id <> {first} and {column} is distinct from {first_value} \
+             group by g.item_id order by g.item_id limit $2",
+        )))
+        .bind(after)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?)
     }
 
     /// The items of a repeating group's table that hold more than one entry, in id order after
@@ -666,7 +842,11 @@ async fn drop_new_on(
     item: &str,
     group_table: &str,
 ) -> Result<(), DbError> {
-    if spec.to_repeating {
+    if spec.moved {
+        // The fields' new columns are in the table they move to.
+        let new = if spec.to_repeating { group_table } else { item };
+        drop_columns(tx, new, spec, false).await
+    } else if spec.to_repeating {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "drop table if exists {group_table}"
         )))
@@ -824,6 +1004,149 @@ async fn flip_to_single(
             reason: FlagReason::Unconverted,
             old_value: Some(Value::Array(entries)),
         });
+    }
+    flag_on(tx, migration.list_id, item, &flags).await?;
+    u64::try_from(flags.len()).map_err(DbError::new)
+}
+
+/// Moves the fields' values of `matched` items from the item table into the group's table: each
+/// goes to the item's first entry; an item with no entry and a value that is not empty gets one,
+/// with the id [`entry_id`] gives.
+async fn move_into_group(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    spec: &FlipSpec,
+    group: Uuid,
+    (item, group_table): (&str, &str),
+    matched: &[Uuid],
+) -> Result<(), DbError> {
+    if spec.fields.is_empty() {
+        return Ok(());
+    }
+    let mut sets = Vec::new();
+    let mut targets = String::new();
+    let mut sources = String::new();
+    let mut any = Vec::new();
+    for field in &spec.fields {
+        for (to, from) in names(field.to, field.shown)
+            .into_iter()
+            .zip(names(field.from, field.shown))
+        {
+            sets.push(format!("{to} = t.{from}"));
+            targets.push_str(&format!(", {to}"));
+            sources.push_str(&format!(", t.{from}"));
+        }
+        any.push(non_empty(&format!("t.c_{}", field.from), &field.pg_type));
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "update {group_table} g set {} from {item} t \
+         where t.id = any($1) and g.id = \
+             (select f.id from {group_table} f where f.item_id = t.id \
+              order by f.pos, f.id limit 1)",
+        sets.join(", ")
+    )))
+    .bind(matched)
+    .execute(&mut **tx)
+    .await?;
+    let entries: Vec<Uuid> = matched.iter().map(|id| entry_id(*id, group)).collect();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "insert into {group_table} (id, item_id, parent_entry_id, pos{targets}) \
+         select v.entry, t.id, null, 0{sources} from {item} t \
+         join unnest($1::uuid[], $2::uuid[]) as v(id, entry) on t.id = v.id \
+         where not exists (select 1 from {group_table} e where e.item_id = t.id) \
+           and ({})",
+        any.join(" or ")
+    )))
+    .bind(matched)
+    .bind(&entries)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Moves the fields' values of `matched` items from the group's table into the item table: the
+/// first entry's values are kept (empty for an item without entries). An item whose other entries
+/// hold a different value that is not empty is flagged `unconverted` on the field, with those
+/// values as the old value. Returns the number of flags made.
+async fn move_out_of_group(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    migration: &ActiveMigration,
+    spec: &FlipSpec,
+    (item, group_table): (&str, &str),
+    matched: &[Uuid],
+    describe: &(dyn Fn(Uuid, Option<Value>, Option<String>) -> Value + Sync),
+) -> Result<u64, DbError> {
+    if spec.fields.is_empty() {
+        return Ok(0);
+    }
+    let mut clear = Vec::new();
+    let mut copy = Vec::new();
+    for field in &spec.fields {
+        for (to, from) in names(field.to, field.shown)
+            .into_iter()
+            .zip(names(field.from, field.shown))
+        {
+            clear.push(format!("{to} = null"));
+            copy.push(format!("{to} = e.{from}"));
+        }
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "update {item} set {} where id = any($1)",
+        clear.join(", ")
+    )))
+    .bind(matched)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "update {item} t set {} \
+         from (select distinct on (item_id) * from {group_table} \
+               where item_id = any($1) order by item_id, pos, id) e \
+         where t.id = e.item_id",
+        copy.join(", ")
+    )))
+    .bind(matched)
+    .execute(&mut **tx)
+    .await?;
+    let mut flags = Vec::new();
+    for field in &spec.fields {
+        use sqlx::Row;
+        let column = format!("g.c_{}", field.from);
+        let json = json_of(&column);
+        let filled = non_empty(&column, &field.pg_type);
+        let first = first_entry(group_table);
+        let first_value = first_value(group_table, field.from);
+        let shown = if field.shown {
+            format!("g.c_{}_shown", field.from)
+        } else {
+            "null::text".to_owned()
+        };
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select g.item_id, {json}, {shown} from {group_table} g \
+             where g.item_id = any($1) and g.id <> {first} and {filled} \
+               and {column} is distinct from {first_value} \
+             order by g.item_id, g.pos, g.id"
+        )))
+        .bind(matched)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut by_item: Vec<(Uuid, Vec<Value>)> = Vec::new();
+        for row in &rows {
+            let item_id: Uuid = row.try_get(0)?;
+            let value: Option<Value> = row.try_get(1)?;
+            let shown: Option<String> = row.try_get(2)?;
+            let value = describe(field.column, value.filter(|value| !value.is_null()), shown);
+            match by_item.last_mut() {
+                Some((last, values)) if *last == item_id => values.push(value),
+                _ => by_item.push((item_id, vec![value])),
+            }
+        }
+        for (item_id, values) in by_item {
+            flags.push(Flag {
+                item: item_id,
+                column: field.column,
+                reason: FlagReason::Unconverted,
+                old_value: Some(Value::Array(values)),
+            });
+        }
     }
     flag_on(tx, migration.list_id, item, &flags).await?;
     u64::try_from(flags.len()).map_err(DbError::new)

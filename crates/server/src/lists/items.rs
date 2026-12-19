@@ -1640,6 +1640,7 @@ async fn upgrade_for_display(
     drop(upgrade::upgrade_item_with(
         &resolved,
         &map.flips,
+        &map.moves,
         &mut record,
     ));
     Ok(record)
@@ -2264,6 +2265,7 @@ mod tests {
             rules: Vec::new(),
             refill_pending: false,
             flips: Vec::new(),
+            moves: Vec::new(),
         };
 
         assert!(group_has_table(&map, built));
@@ -2323,6 +2325,7 @@ mod tests {
             rules: Vec::new(),
             refill_pending: false,
             flips: Vec::new(),
+            moves: Vec::new(),
         };
 
         assert_eq!(

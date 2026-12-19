@@ -52,9 +52,17 @@ export function editsFromTreeChanges({ original, edited, newColumns = new Map(),
     for (const field of group.fields) addField(group.id, field);
     for (const child of group.groups) addGroup(group.id, child);
   };
-  for (const change of diffFromParent(original, edited)) {
-    if (change.change === 'remove') edits.push({ edit: 'remove', id: change.id });
-    else if (change.change === 'add_field') addField(change.under, change.field);
+  const changes = diffFromParent(original, edited);
+  // A field taken out of one place and added in another is a move: its column and its values stay.
+  const taken = new Set(changes.filter((change) => change.change === 'remove').map((change) => change.id));
+  const moved = new Set(changes.filter((change) => change.change === 'add_field' && taken.has(change.field.column))
+    .map((change) => change.field.column));
+  for (const change of changes) {
+    if (change.change === 'remove') {
+      if (!moved.has(change.id)) edits.push({ edit: 'remove', id: change.id });
+    } else if (change.change === 'add_field' && moved.has(change.field.column)) {
+      edits.push({ edit: 'move_field', column: change.field.column, to: change.under });
+    } else if (change.change === 'add_field') addField(change.under, change.field);
     else if (change.change === 'add_group') addGroup(change.under, change.group);
     else if (change.change === 'change_use') edits.push({ edit: 'change_use', column: change.column, uses: change.field });
   }
@@ -93,7 +101,7 @@ export function refusalText(result) {
     case 'no_conversion':
       return 'The values of one of the columns can’t be converted to that kind.';
     case 'kind_change_not_yet':
-      return 'A group can be made repeating or single only when it is directly in the item, has no groups of its own (in any type that builds on this one) and belongs to this type, not to its parent type.';
+      return 'A group can be made repeating or single, or have a field moved into it or out of it, only when it is directly in the item, has no groups of its own (in any type that builds on this one) and belongs to this type, not to its parent type. A field can move only between the item and such a group.';
     case 'name_taken':
       return 'A type with that name exists already. Choose another name.';
     case 'forbidden':
@@ -214,6 +222,7 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
     const actions = h('span', { class: 'actions' },
       button('Settings', `Settings of ${name}`, () => editUse(id), 'plain small', `use ${id}`),
       button('Change kind', `Change the kind of ${name}`, () => changeKind(id), 'plain small', `kind ${id}`),
+      button('Move', `Move ${name} into another group or to the item`, () => moveField(id), 'plain small', `move ${id}`),
       button('Remove', `Remove ${name}`, () => removeNode(id), 'ghost danger small', `remove ${id}`));
     const settings = actions.firstElementChild;
     if (changed) settings.disabled = true;
@@ -389,6 +398,37 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
       }
     }
     return draw(`kind ${id}`);
+  }
+
+  // The places a field can be moved to: the item, and each group.
+  const placesOf = (node, prefix = '') => node.groups.flatMap((group) => [
+    [group.id, `${prefix}${group.name}${group.repeating ? ' (repeating)' : ''}`],
+    ...placesOf(group, `${prefix}${group.name} › `),
+  ]);
+  const containerOf = (node, id) => (node.fields.some((field) => field.column === id)
+    ? node.id ?? null
+    : node.groups.map((group) => containerOf(group, id)).find((found) => found !== undefined));
+
+  async function moveField(id) {
+    const current = findUse(edited, id);
+    if (!current) return draw();
+    const here = containerOf(edited, id) ?? null;
+    const ITEM = '+item';
+    const choices = [[ITEM, 'The item'], ...placesOf(edited)].filter(([place]) => (place === ITEM ? null : place) !== here);
+    if (choices.length === 0) return draw(`move ${id}`);
+    const where = selectControl('Move to', choices, choices[0][0]);
+    const result = await formDialog({
+      title: `Move ${nameOf(id)}`,
+      controls: [where],
+      focus: () => where.select,
+      submit: { label: 'Move', read: () => ({ value: { to: where.select.value === ITEM ? null : where.select.value } }) },
+    });
+    if (!result) return draw(`move ${id}`);
+    const target = groupAt(edited, result.to);
+    if (!target) return draw(`move ${id}`);
+    removeFrom(edited, id);
+    target.fields.push(current);
+    return draw(`move ${id}`);
   }
 
   function removeNode(id) {

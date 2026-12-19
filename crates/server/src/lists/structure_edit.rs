@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::migrate::{has_shown, source_json};
 use super::schema::{self, NewReplacement, SchemaSnapshot};
-use super::{ListError, ResolvedType};
+use super::{ListError, ResolvedGroup, ResolvedType};
 use crate::AppState;
 use crate::tree;
 
@@ -244,6 +244,14 @@ fn validate(
             });
         }
     }
+    let added: AddedGroups<'_> = edits
+        .iter()
+        .filter_map(|edit| match edit {
+            ListEdit::AddGroup { under, group } => Some((group.id, (*under, group))),
+            _ => None,
+        })
+        .collect();
+    let mut moved = HashSet::new();
     let mut columns = HashSet::new();
     let mut groups = HashSet::new();
     let group_known =
@@ -334,13 +342,140 @@ fn validate(
                     return Err(ListError::KindChange);
                 }
             }
-            // Built with the move between groups (plan 3, part D, later).
-            ListEdit::MoveField { .. } => {
-                return Err(ListError::KindChange);
+            ListEdit::MoveField { column, to } => {
+                if !moved.insert(*column) || removed.contains(column) || kinds.contains(column) {
+                    return Err(ListError::InvalidStructure {
+                        field: *column,
+                        reason: "the column is moved twice, or moved and changed or removed".into(),
+                    });
+                }
+                // A group the edits add is there to move into only after it is added.
+                if to.is_some_and(|to| resolved.group(to).is_none() && !groups.contains(&to)) {
+                    return Err(ListError::InvalidRequest);
+                }
+                move_kind(resolved, &added, *column, *to)?;
             }
         }
     }
     Ok(())
+}
+
+/// What a move does to the stored values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveKind {
+    /// Nothing is stored anywhere else: only the type changes (a move within the item table, or
+    /// within a repeating group's table).
+    Metadata,
+    /// The value goes from the item table into the repeating group's table.
+    Into(Uuid),
+    /// The value goes from the repeating group's table into the item table.
+    Out(Uuid),
+}
+
+/// The groups the edits add: the group they are added under, and the group.
+type AddedGroups<'a> = HashMap<Uuid, (Option<Uuid>, &'a GroupDef)>;
+
+/// The table a group's fields are stored in, as the nearest repeating group around it (itself
+/// when it repeats): `None` for the item table. The outer `None` says the group is not there.
+fn container_place(
+    group: &ResolvedGroup,
+    target: Uuid,
+    place: Option<Uuid>,
+) -> Option<Option<Uuid>> {
+    let here = if group.repeating {
+        Some(group.id)
+    } else {
+        place
+    };
+    if group.id == target {
+        return Some(here);
+    }
+    group
+        .groups
+        .iter()
+        .find_map(|child| container_place(child, target, here))
+}
+
+/// What moving the column to the group `to` (the item when absent) does.
+///
+/// Only a move between the item itself and a repeating group directly under it that has no groups
+/// of its own changes where values are stored and is built.
+///
+/// # Errors
+/// Returns `InvalidRequest` for a column or group the type does not have, or a move to where the
+/// column is already, and `KindChange` for a move between tables that is not built.
+fn move_kind(
+    resolved: &ResolvedType,
+    added: &AddedGroups<'_>,
+    column: Uuid,
+    to: Option<Uuid>,
+) -> Result<MoveKind, ListError> {
+    let (_, from) = resolved.field(column).ok_or(ListError::InvalidRequest)?;
+    let from_id = from.id;
+    if from_id == to.unwrap_or(resolved.root.id) {
+        return Err(ListError::InvalidRequest);
+    }
+    let from_place =
+        container_place(&resolved.root, from_id, None).ok_or(ListError::InvalidRequest)?;
+    let plain_top = |group: Uuid| {
+        resolved
+            .root
+            .groups
+            .iter()
+            .any(|top| top.id == group && top.repeating && top.groups.is_empty())
+    };
+    // The place of the container the field goes to, and whether it is a plain repeating group
+    // directly under the item.
+    let (to_place, to_plain) = match to {
+        None => (None, false),
+        Some(group) => match container_place(&resolved.root, group, None) {
+            Some(place) => (place, plain_top(group)),
+            None => {
+                let (under, definition) = added.get(&group).ok_or(ListError::InvalidRequest)?;
+                // A group added inside another group is not known well enough here.
+                if under.is_some() {
+                    return Err(ListError::KindChange);
+                }
+                (
+                    definition.repeating.then_some(group),
+                    definition.repeating && definition.groups.is_empty(),
+                )
+            }
+        },
+    };
+    if from_place == to_place {
+        return Ok(MoveKind::Metadata);
+    }
+    match (from_place, to_place) {
+        (None, Some(group)) if from_id == resolved.root.id && to_plain && to == Some(group) => {
+            Ok(MoveKind::Into(group))
+        }
+        (Some(group), None) if to.is_none() && from_id == group && plain_top(group) => {
+            Ok(MoveKind::Out(group))
+        }
+        _ => Err(ListError::KindChange),
+    }
+}
+
+/// The groups the edits make a field move into or out of, in the order of the edits.
+fn moved_into_or_out_of(
+    resolved: &ResolvedType,
+    edits: &[ListEdit],
+) -> Result<Vec<(Uuid, MoveKind)>, ListError> {
+    let added: AddedGroups<'_> = edits
+        .iter()
+        .filter_map(|edit| match edit {
+            ListEdit::AddGroup { under, group } => Some((group.id, (*under, group))),
+            _ => None,
+        })
+        .collect();
+    let mut found = Vec::new();
+    for edit in edits {
+        if let ListEdit::MoveField { column, to } = edit {
+            found.push((*column, move_kind(resolved, &added, *column, *to)?));
+        }
+    }
+    Ok(found)
 }
 
 /// Counts the rows a check may read.
@@ -740,22 +875,10 @@ pub async fn check_limited(
     let snapshot = SchemaSnapshot::read(state).await?;
     validate(&resolved, &snapshot, &input.edits)?;
     let record = schema::type_record(state, row.content_type).await?;
-    // A group of the parent type is switched in the parent type: saved here, it would be refused.
-    if let Some(parent) = record.parent
-        && input
-            .edits
-            .iter()
-            .any(|edit| matches!(edit, ListEdit::SetRepeating { .. }))
-    {
-        let parent = schema::resolved(state, parent).await?;
-        if input.edits.iter().any(|edit| {
-            matches!(edit, ListEdit::SetRepeating { group, .. } if parent.group(*group).is_some())
-        }) {
-            return Err(ListError::KindChange);
-        }
-    }
-    // As the save does: a group a derived type has groups inside of is not switched.
-    let switched: Vec<Uuid> = input
+    // The groups whose tables the edits write: those switched, and those a field moves into or
+    // out of.
+    let moves = moved_into_or_out_of(&resolved, &input.edits)?;
+    let mut switched: Vec<Uuid> = input
         .edits
         .iter()
         .filter_map(|edit| match edit {
@@ -763,6 +886,23 @@ pub async fn check_limited(
             _ => None,
         })
         .collect();
+    for (_, kind) in &moves {
+        if let MoveKind::Into(group) | MoveKind::Out(group) = kind
+            && !switched.contains(group)
+        {
+            switched.push(*group);
+        }
+    }
+    // A group of the parent type is switched in the parent type: saved here, it would be refused.
+    if let Some(parent) = record.parent
+        && !switched.is_empty()
+    {
+        let parent = schema::resolved(state, parent).await?;
+        if switched.iter().any(|group| parent.group(*group).is_some()) {
+            return Err(ListError::KindChange);
+        }
+    }
+    // As the save does: a group a derived type has groups inside of is not switched.
     if !switched.is_empty() && snapshot.descendant_has_groups_in(record.id, &switched)? {
         return Err(ListError::KindChange);
     }
@@ -867,6 +1007,34 @@ pub async fn check_limited(
         }));
     }
 
+    // A field moved into a repeating group goes to each item's first entry. One moved out keeps
+    // the first entry's value: an item whose other entries hold a different value is flagged,
+    // with those values as the old value.
+    let mut moved = Vec::new();
+    for (column, kind) in &moves {
+        let (MoveKind::Into(group) | MoveKind::Out(group)) = kind else {
+            continue;
+        };
+        let name = resolved
+            .field(*column)
+            .map(|(field, _)| field.column.name.clone())
+            .unwrap_or_default();
+        let (hits, counted) = if matches!(kind, MoveKind::Out(_)) {
+            count_differing_entries(state, &reaches, *group, *column, &mut budget).await?
+        } else {
+            (Hits::default(), true)
+        };
+        moved.push(json!({
+            "column": column,
+            "name": name,
+            "group": group,
+            "into": matches!(kind, MoveKind::Into(_)),
+            "differing": hits.count,
+            "counted": counted,
+            "sample": sample_json(state, &reaches, &hits.sample).await?,
+        }));
+    }
+
     Ok(json!({
         "type": {
             "id": record.id,
@@ -881,8 +1049,79 @@ pub async fn check_limited(
         "conversions": conversions,
         "rules": rules,
         "groups": groups,
+        "moves": moved,
         "no_conversion": no_conversion,
     }))
+}
+
+/// The items whose entries after the first, in the repeating group, hold a value of the column
+/// that differs from the first entry's and is not empty, across the lists: the ones that moving
+/// the column out of the group flags. The value of a hit is the number of such entries.
+async fn count_differing_entries(
+    state: &AppState,
+    reaches: &[Reach],
+    group: Uuid,
+    column: Uuid,
+    budget: &mut Budget,
+) -> Result<(Hits, bool), ListError> {
+    let batch = u64::try_from(state.config().list_migration.copy_batch.max(1)).unwrap_or(u64::MAX);
+    let mut hits = Hits::default();
+    if budget.spent {
+        return Ok((hits, false));
+    }
+    for (index, reach) in reaches.iter().enumerate() {
+        let Some(group_no) = reach
+            .map
+            .groups
+            .get(&group)
+            .filter(|mapped| mapped.repeating)
+            .and_then(|mapped| mapped.group_no)
+        else {
+            continue;
+        };
+        let Some(mapped) = reach
+            .map
+            .columns
+            .get(&column)
+            .filter(|mapped| mapped.group == Some(group))
+        else {
+            continue;
+        };
+        let mut after = None;
+        loop {
+            let remaining = budget.limit.saturating_sub(budget.seen);
+            let want = remaining.saturating_add(1).min(batch);
+            let rows = state
+                .db()
+                .items_with_differing_entries(
+                    reach.table_no,
+                    group_no,
+                    mapped.column_no,
+                    &mapped.pg_type,
+                    after,
+                    i64::try_from(want).unwrap_or(i64::MAX),
+                )
+                .await?;
+            let Some(last) = rows.last().map(|(id, _)| *id) else {
+                break;
+            };
+            let got = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            let keep = usize::try_from(remaining).unwrap_or(usize::MAX);
+            for (id, entries) in rows.iter().take(keep) {
+                hits.add(reaches, index, *id, Some(&json!(entries)));
+            }
+            if got > remaining {
+                budget.spent = true;
+                return Ok((hits, false));
+            }
+            budget.seen = budget.seen.saturating_add(got);
+            if got < want {
+                break;
+            }
+            after = Some(last);
+        }
+    }
+    Ok((hits, true))
 }
 
 /// The items that hold more than one entry of a repeating group, across the lists: the ones that
@@ -1049,6 +1288,11 @@ pub(super) enum Op {
     SetRepeating {
         group: Uuid,
         repeating: bool,
+    },
+    /// The field of the column goes to the group, or to the item when `to` is absent.
+    Move {
+        column: Uuid,
+        to: Option<Uuid>,
     },
 }
 
@@ -1219,7 +1463,10 @@ pub(super) fn plan(
                 group: *group,
                 repeating: *repeating,
             }),
-            ListEdit::MoveField { .. } => return Err(ListError::KindChange),
+            ListEdit::MoveField { column, to } => planned.ops.push(Op::Move {
+                column: *column,
+                to: *to,
+            }),
         }
     }
     Ok(planned)
@@ -1304,8 +1551,32 @@ pub(super) fn apply_base(fields: &mut Vec<FieldUse>, groups: &mut Vec<GroupDef>,
                     found.repeating = repeating;
                 }
             }
+            Op::Move { column, to } => {
+                // Taken out only when the group it goes to is there to take it.
+                let there = to.is_none_or(|to| find_group(groups, to).is_some());
+                if there && let Some(field) = take_field_use(fields, groups, column) {
+                    match to.and_then(|to| find_group(groups, to)) {
+                        Some(group) => group.fields.push(field),
+                        None => fields.push(field),
+                    }
+                }
+            }
         }
     }
+}
+
+/// Takes the field of `column` out of the fields and the groups, wherever it is.
+fn take_field_use(
+    fields: &mut Vec<FieldUse>,
+    groups: &mut [GroupDef],
+    column: Uuid,
+) -> Option<FieldUse> {
+    if let Some(index) = fields.iter().position(|field| field.column == column) {
+        return Some(fields.remove(index));
+    }
+    groups
+        .iter_mut()
+        .find_map(|group| take_field_use(&mut group.fields, &mut group.groups, column))
 }
 
 /// The group that holds the column's field: `None` for the item itself.
@@ -1390,9 +1661,63 @@ pub(super) fn apply_derived(
                     return Err(ListError::KindChange);
                 }
             }
+            Op::Move { column, to } => move_derived(changes, before, column, to),
         }
     }
     Ok(())
+}
+
+/// Moves a field of a derived type. A field the type added itself (as a field of its own, or inside
+/// a group it added) is moved where it is added; an inherited one is taken out and added again in
+/// the group it goes to, which is how a move reads.
+fn move_derived(
+    changes: &mut Vec<TypeChange>,
+    before: &ResolvedType,
+    column: Uuid,
+    to: Option<Uuid>,
+) {
+    if let Some(under) = changes.iter_mut().find_map(|change| match change {
+        TypeChange::AddField { under, field } if field.column == column => Some(under),
+        _ => None,
+    }) {
+        *under = to;
+        return;
+    }
+    // Inside a group the type added itself: taken out of it, added where it goes.
+    let mut taken = None;
+    for change in changes.iter_mut() {
+        if let TypeChange::AddGroup { group, .. } = change
+            && let Some(field) = take_field_use(&mut group.fields, &mut group.groups, column)
+        {
+            taken = Some(field);
+            break;
+        }
+    }
+    let field = match taken {
+        Some(field) => field,
+        None => {
+            let Some((known, _)) = before.field(column) else {
+                return;
+            };
+            changes.retain(
+                |change| !matches!(change, TypeChange::ChangeUse { column: at, .. } if *at == column),
+            );
+            changes.push(TypeChange::Remove { id: column });
+            known.uses.clone()
+        }
+    };
+    // Into a group the type added itself: put in the group's own fields.
+    if let Some(to) = to {
+        for change in changes.iter_mut() {
+            if let TypeChange::AddGroup { group, .. } = change
+                && let Some(found) = find_group(std::slice::from_mut(group), to)
+            {
+                found.fields.push(field);
+                return;
+            }
+        }
+    }
+    changes.push(TypeChange::AddField { under: to, field });
 }
 
 /// A group the type added itself (or one inside such a group) is switched where it is added.

@@ -56,6 +56,23 @@ test('edits_from_tree_changes: nothing changed, nothing sent; a removed column d
   assert.deepEqual(editsFromTreeChanges({ original: original(), edited, kinds }), [{ edit: 'remove', id: B }]);
 });
 
+test('edits_from_tree_changes: a field taken out of one place and put in another is one move_field edit', () => {
+  const edited = original();
+  edited.fields = edited.fields.filter((field) => field.column !== B);
+  edited.groups[0].fields.push(use(B));
+  assert.deepEqual(editsFromTreeChanges({ original: original(), edited }), [
+    { edit: 'move_field', column: B, to: G },
+  ]);
+  // And back out to the item.
+  const inside = original();
+  inside.fields = inside.fields.filter((field) => field.column !== B);
+  inside.groups[0].fields.push(use(B));
+  const out = original();
+  assert.deepEqual(editsFromTreeChanges({ original: inside, edited: out }), [
+    { edit: 'move_field', column: B, to: null },
+  ]);
+});
+
 test('edits_from_tree_changes: a group switched between single and repeating is one set_repeating edit', () => {
   const edited = original();
   edited.groups[0].repeating = true;

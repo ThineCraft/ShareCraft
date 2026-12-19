@@ -818,7 +818,17 @@ pub async fn change_type(
     if flip_unsupported(&before_resolved.root, &changed_resolved.root) {
         return Err(ListError::KindChange);
     }
-    let flipped = repeating_flips(&before_resolved.root, &changed_resolved.root);
+    let mut flipped = repeating_flips(&before_resolved.root, &changed_resolved.root);
+    // A field moves only between the item and a plain repeating group; the group is one the type
+    // and the types derived from it have no groups inside of, like a group that is switched.
+    let Some(moved) = moved_groups(&before_resolved.root, &changed_resolved.root) else {
+        return Err(ListError::KindChange);
+    };
+    for group in moved {
+        if !flipped.contains(&group) {
+            flipped.push(group);
+        }
+    }
     // A group inherited from the parent type is switched in the parent type, not here.
     if !flipped.is_empty()
         && let Some(parent) = record.parent
@@ -1016,6 +1026,14 @@ pub(super) async fn save_as_new_type(
     // type: a switch there is made in that type.
     if repeating_changed(&before_resolved.root, &after_resolved.root) {
         return Err(ListError::KindChange);
+    }
+    // The same for a field moved into or out of an inherited group.
+    match moved_groups(&before_resolved.root, &after_resolved.root) {
+        Some(moved)
+            if moved
+                .iter()
+                .all(|group| before_resolved.group(*group).is_none()) => {}
+        _ => return Err(ListError::KindChange),
     }
 
     let list_record = state
@@ -1790,6 +1808,79 @@ fn repeating_flips(before: &super::ResolvedGroup, after: &super::ResolvedGroup) 
         })
         .map(|(id, _)| *id)
         .collect()
+}
+
+/// Where a field is stored: the group that holds it and the nearest repeating group around it
+/// (the group itself when it repeats), `None` for the item table.
+type FieldPlace = (Uuid, Option<Uuid>);
+
+fn collect_places(
+    group: &super::ResolvedGroup,
+    place: Option<Uuid>,
+    found: &mut HashMap<Uuid, FieldPlace>,
+) {
+    found.extend(
+        group
+            .fields
+            .iter()
+            .map(|field| (field.column.id, (group.id, place))),
+    );
+    for child in &group.groups {
+        collect_places(
+            child,
+            if child.repeating {
+                Some(child.id)
+            } else {
+                place
+            },
+            found,
+        );
+    }
+}
+
+/// The repeating groups whose fields the change moves between the item level and the group (their
+/// tables are written), or `None` when it moves a field somewhere that is not built: only
+/// between the item itself and a repeating group directly under it that has no groups of its own
+/// (before the change, when it had one) can a field move. A move within the item table (into or
+/// out of a single group) changes no physical place and is not counted.
+fn moved_groups(before: &super::ResolvedGroup, after: &super::ResolvedGroup) -> Option<Vec<Uuid>> {
+    let (mut was, mut now) = (HashMap::new(), HashMap::new());
+    collect_places(before, None, &mut was);
+    collect_places(after, None, &mut now);
+    let plain = |root: &super::ResolvedGroup, group: Uuid| {
+        root.groups
+            .iter()
+            .find(|top| top.id == group)
+            .map(|top| top.repeating && top.groups.is_empty())
+    };
+    let mut touched = Vec::new();
+    for (column, (was_in, was_place)) in &was {
+        let Some((now_in, now_place)) = now.get(column) else {
+            continue;
+        };
+        // Where a field stays in its group, the place changes only when the group is switched
+        // between single and repeating: that is the switch, not a move.
+        if was_place == now_place || was_in == now_in {
+            continue;
+        }
+        // One side is the item itself, the other a repeating group directly under it that holds
+        // the field itself.
+        // (A derived type's root is not its parent's: each side is its own tree's item.)
+        let (group, item_side, group_side, into) = match (was_place, now_place) {
+            (None, Some(group)) => (*group, *was_in == before.id, *now_in, true),
+            (Some(group), None) => (*group, *now_in == after.id, *was_in, false),
+            _ => return None,
+        };
+        // A group the change adds holds nothing to move out of, and takes values in.
+        let before_ok = plain(before, group).unwrap_or(into);
+        if !item_side || group_side != group || plain(after, group) != Some(true) || !before_ok {
+            return None;
+        }
+        if !touched.contains(&group) {
+            touched.push(group);
+        }
+    }
+    Some(touched)
 }
 
 /// Whether a group is made repeating or single.

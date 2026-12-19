@@ -454,6 +454,17 @@ async fn flip_step(state: &AppState, migration: &ActiveMigration) -> Result<bool
         .await?
         .ok_or_else(|| Trouble::Failed("the list is gone".into()))?;
     let wanted = match super::schema::resolved(state, row.content_type).await {
+        Ok(asked) if spec.moved => {
+            // Every field is where the move takes it: in the group, or out of it.
+            let place = spec.to_repeating.then_some(migration.old_id);
+            asked
+                .group(migration.old_id)
+                .is_some_and(|group| group.repeating)
+                && spec
+                    .fields
+                    .iter()
+                    .all(|field| place_of(&asked.root, field.column, None) == Some(place))
+        }
         Ok(asked) => asked
             .group(migration.old_id)
             .is_some_and(|group| group.repeating == spec.to_repeating),
@@ -495,13 +506,37 @@ async fn flip_step(state: &AppState, migration: &ActiveMigration) -> Result<bool
     }
 }
 
+/// The place a field is stored in: the repeating group around it, `None` for the item table. The
+/// answer is `None` when the group has no such field.
+fn place_of(
+    group: &table_core::ResolvedGroup,
+    column: Uuid,
+    place: Option<Uuid>,
+) -> Option<Option<Uuid>> {
+    if group.fields.iter().any(|field| field.column.id == column) {
+        return Some(place);
+    }
+    group.groups.iter().find_map(|child| {
+        place_of(
+            child,
+            column,
+            if child.repeating {
+                Some(child.id)
+            } else {
+                place
+            },
+        )
+    })
+}
+
 /// One batch of a group flip: read the rows' ids and versions after `last_id`, write what each row
 /// holds into the group's new place. An empty read ends the copy.
 async fn copy_flip(state: &AppState, migration: &ActiveMigration) -> Result<bool, Trouble> {
     let db = state.db();
     let resolved = list_type(state, migration).await?;
-    // The group as the list is served now: its fields' kinds say how an extra entry is shown.
-    let kinds: HashMap<Uuid, ColumnKind> = resolved
+    // The group as the list is served now: its fields' kinds say how an extra entry is shown. A
+    // move names the kinds of the moved fields instead.
+    let mut kinds: HashMap<Uuid, ColumnKind> = resolved
         .group(migration.old_id)
         .map(|group| {
             group
@@ -511,6 +546,11 @@ async fn copy_flip(state: &AppState, migration: &ActiveMigration) -> Result<bool
                 .collect()
         })
         .unwrap_or_default();
+    for field in migration.flip().iter().flat_map(|spec| &spec.fields) {
+        if let Some((known, _)) = resolved.field(field.column) {
+            kinds.insert(field.column, known.column.kind.clone());
+        }
+    }
     let describe = |column: Uuid, value: Option<Value>, shown: Option<String>| -> Value {
         match kinds.get(&column) {
             Some(kind) => source_json(kind, value, shown).unwrap_or(Value::Null),

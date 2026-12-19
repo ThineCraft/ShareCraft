@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::events::record;
 use crate::list_migrations::unfinished_classes_on;
 use crate::{
-    AccessError, Db, DbError, Flag, FlipSpec, GroupFlip, NewEvent, NodeKind, Perms, RuleKind,
+    AccessError, Db, DbError, FieldMove, Flag, FlipSpec, GroupFlip, NewEvent, NodeKind, Perms,
+    RuleKind,
 };
 
 /// How many flags a switched-off rule takes off items in one transaction.
@@ -277,6 +278,9 @@ pub struct ListMap {
     /// The group flips (single to repeating or back) that are finished, oldest first: a rebuild
     /// from Git reads an item saved before one in the shape the group had then.
     pub flips: Vec<GroupFlip>,
+    /// The moves of fields between the item level and a repeating group that are switched in,
+    /// oldest first: a rebuild from Git reads an item saved before one in the old shape.
+    pub moves: Vec<FieldMove>,
 }
 
 /// One value bound into a generated list column.
@@ -2164,6 +2168,7 @@ impl Db {
 
         let rules = self.applied_rules(list).await?;
         let flips = self.finished_flips(list).await?;
+        let moves = self.finished_moves(list).await?;
         let refill_pending: bool =
             sqlx::query_scalar("select refill_generation is not null from lists where id = $1")
                 .bind(list)
@@ -2181,6 +2186,7 @@ impl Db {
             rules,
             refill_pending,
             flips,
+            moves,
         })
     }
 
@@ -3339,6 +3345,7 @@ mod tests {
             rules: Vec::new(),
             refill_pending: false,
             flips: Vec::new(),
+            moves: Vec::new(),
         };
         let item = page_item(
             map.list,

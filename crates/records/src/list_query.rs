@@ -707,6 +707,7 @@ mod tests {
             rules: Vec::new(),
             refill_pending: false,
             flips: Vec::new(),
+            moves: Vec::new(),
         };
         (map, [single, multiple, grouped, unbuilt])
     }

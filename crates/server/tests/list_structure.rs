@@ -687,12 +687,10 @@ async fn check_refuses_edits_not_built_yet_and_unknown_ones() {
     let w = invoices(&server).await;
     let group = Uuid::new_v4();
 
-    for edit in [json!({ "edit": "move_field", "column": w.amount, "to": null })] {
-        let (status, body) = check(&server, &w.root, w.list, 1, json!([edit])).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        assert_eq!(body["error"], "kind_change_not_yet");
-    }
     for edit in [
+        // A move to where the column already is, and to a group the type does not have.
+        json!({ "edit": "move_field", "column": w.amount, "to": null }),
+        json!({ "edit": "move_field", "column": w.amount, "to": group }),
         // A group the type does not have.
         json!({ "edit": "set_repeating", "group": group, "repeating": true }),
         change_kind(Uuid::new_v4(), &currency_kind()),

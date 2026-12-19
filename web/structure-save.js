@@ -58,6 +58,12 @@ export function countsText(check, language = 'en') {
     const sentence = `${many} ${group.extra === 1 ? 'has' : 'have'} more than one entry in ${group.name}; only the first stays, and the others are flagged.`;
     sentences.push(group.counted ? sentence : `At least ${sentence} The rest were not counted.`);
   }
+  for (const moved of check.moves ?? []) {
+    if (!moved.differing) continue;
+    const many = plural(moved.differing, 'item', 'items', language);
+    const sentence = `${many} ${moved.differing === 1 ? 'has' : 'have'} different values of ${moved.name} in more than one entry; only the first entry’s value stays, and the others are flagged.`;
+    sentences.push(moved.counted ? sentence : `At least ${sentence} The rest were not counted.`);
+  }
   return sentences.join(' ');
 }
 
@@ -72,6 +78,7 @@ export function sampleRows(check) {
   for (const conversion of check.conversions ?? []) add(conversion.sample, conversion.name);
   for (const rule of check.rules ?? []) add(rule.sample, rule.name);
   for (const group of check.groups ?? []) add(group.sample, group.name);
+  for (const moved of check.moves ?? []) add(moved.sample, moved.name);
   return rows;
 }
 
