@@ -130,7 +130,7 @@ const READ_WRITE_ADMIN_ONLY: &str =
 /// content store up to the largest file allowed (`max_file_bytes`) or into an upload's part
 /// file up to the size the upload declared. Other JSON routes use [`MAX_BODY`].
 pub(crate) fn router() -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
         .route("/session", post(session::sign_in).delete(session::sign_out))
         .route("/me", get(session::me))
         .route("/editors", get(crate::editors::list))
@@ -530,11 +530,47 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/admin/quarantine/{sha256}/delete",
             post(quarantine::delete),
-        )
+        );
+    // Test-only (D223): in a build without the feature the path is not there, and the fallback
+    // answers it `404` like any other.
+    #[cfg(feature = "list-generator")]
+    let router = router.route("/test/lists/{id}/generate", post(generate_items));
+    router
         .fallback(|| async { ApiError::NotFound })
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn(require_same_origin))
         .layer(middleware::from_fn(no_store))
+}
+
+/// The body of `POST /api/test/lists/{id}/generate`.
+#[cfg(feature = "list-generator")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerateItems {
+    count: u32,
+    #[serde(default)]
+    bad_every: u32,
+}
+
+/// `POST /api/test/lists/{id}/generate {count, bad_every}`: puts `count` generated items in the
+/// list, every `bad_every`th with an amount that is not a number. Administrators only; answers
+/// `204` when the items and their rows are there. Exists only in a build with the
+/// `list-generator` feature (D223).
+#[cfg(feature = "list-generator")]
+async fn generate_items(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    signed: crate::auth::Signed,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    JsonBody(input): JsonBody<GenerateItems>,
+) -> Result<StatusCode, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::generator::fill(&state, &actor, id, input.count, input.bad_every)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Keeps every `/api` answer, errors included, out of caches, unless it says otherwise itself

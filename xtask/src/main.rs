@@ -7,8 +7,10 @@
 //! - `licences`, `wasm` and `pages` run those parts of `check` on their own, so CI can run them
 //!   side by side;
 //! - `test` loads `.env`, then runs `cargo test` with the arguments given;
-//! - `scale` loads `.env`, then runs the ignored scale tests (a library of 100,000 files and a
-//!   list of 100,000 items) in a debug build, one at a time, printing the times they measure;
+//! - `scale [-- <test name>]` loads `.env`, then runs the ignored scale tests (a library of
+//!   100,000 files, a list of 100,000 items, and a type change of a list of 1,000,000 items) in
+//!   a debug build with the test-only list generator, one at a time, printing the times they
+//!   measure; a name runs only the tests that match it;
 //! - `editors <list|build|compress|verify>` builds an editor from its fork and installs it into
 //!   `editors/<id>`, with Brotli and gzip copies of its files; `compress` adds the copies to an
 //!   editor already installed;
@@ -99,7 +101,7 @@ fn main() -> ExitCode {
         Some("wasm") => check_wasm(),
         Some("pages") => workspace_root().and_then(|root| check_page_scripts(&root)),
         Some("test") => test(std::env::args_os().skip(2)),
-        Some("scale") => scale(),
+        Some("scale") => scale(&std::env::args_os().skip(2).collect::<Vec<_>>()),
         Some("editors") => editors::dispatch(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("fake-icap") => fake_icap::run(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("fake-graph") => fake_graph::run(&std::env::args().skip(2).collect::<Vec<_>>()),
@@ -241,20 +243,32 @@ fn test(args: impl Iterator<Item = OsString>) -> Result<()> {
 /// Runs the scale tests in `crates/server/tests/scale.rs`, which are ignored by `cargo test`:
 /// in a debug build, as their thresholds assume, one at a time so their times do not mix,
 /// with their output shown. Then the ignored test of the change list in `sync_changes.rs`.
-fn scale() -> Result<()> {
+///
+/// The list tests need the test-only list generator (D223), so the server is built with its
+/// `list-generator` feature. Names given after `--` (`cargo xtask scale -- <test name>`) run just
+/// the scale tests that match, and not the change-list test.
+fn scale(filters: &[OsString]) -> Result<()> {
     let root = workspace_root()?;
     load_env(&root)?;
-    run(cargo(&root).args([
-        "test",
-        "-p",
-        "server",
-        "--test",
-        "scale",
-        "--",
-        "--ignored",
-        "--nocapture",
-        "--test-threads=1",
-    ]))?;
+    let filters: Vec<&OsString> = filters.iter().filter(|name| *name != "--").collect();
+    run(cargo(&root)
+        .args([
+            "test",
+            "-p",
+            "server",
+            "--features",
+            "list-generator",
+            "--test",
+            "scale",
+            "--",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .args(&filters))?;
+    if !filters.is_empty() {
+        return Ok(());
+    }
     // The change list of a library of 100,000 files (`crates/server/tests/sync_changes.rs`).
     run(cargo(&root).args([
         "test",

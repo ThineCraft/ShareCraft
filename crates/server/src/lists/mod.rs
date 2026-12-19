@@ -1,6 +1,8 @@
 //! Lists and their content types.
 
 pub mod cache;
+#[cfg(feature = "list-generator")]
+pub mod generator;
 pub mod items;
 pub mod migrate;
 pub mod reconcile;

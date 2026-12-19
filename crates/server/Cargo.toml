@@ -16,6 +16,12 @@ expect_used = "deny"
 panic = "deny"
 indexing_slicing = "deny"
 
+[features]
+# Test-only bulk items for a list (D223): the function `lists::generator::fill` and the route
+# `POST /api/test/lists/{id}/generate`. Off by default and in release builds; the scale tests
+# (`cargo xtask scale`) and the preview server for browser checks turn it on.
+list-generator = []
+
 [lib]
 path = "src/lib.rs"
 
