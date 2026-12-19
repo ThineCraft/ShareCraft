@@ -160,6 +160,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/types/{id}/progress", get(list_structure::progress))
         .route("/types/{id}/usage", get(list_structure::usage))
         .route(
+            "/lists/{id}/structure",
+            put(list_structure::save).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route(
             "/lists/{id}/structure/check",
             post(list_structure::check).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
         )
@@ -983,6 +987,8 @@ pub(crate) enum ApiError {
     StructurePending,
     /// 422: changing a column's kind is deferred to the conversion plan.
     KindChange,
+    /// 422 `name_taken`: another content type visible at the site has the name.
+    TypeNameTaken,
     /// 422 `no_conversion`: no rule turns the old column's values into the new column's kind.
     NoConversion,
     /// 403 `sync_off`: an administrator switched desktop sync off; every `/api/sync/` call but
@@ -1249,6 +1255,7 @@ impl ApiError {
             ApiError::TypeBroken => (StatusCode::SERVICE_UNAVAILABLE, "type_broken"),
             ApiError::StructurePending => (StatusCode::SERVICE_UNAVAILABLE, "structure_pending"),
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
+            ApiError::TypeNameTaken => (StatusCode::UNPROCESSABLE_ENTITY, "name_taken"),
             ApiError::NoConversion => (StatusCode::UNPROCESSABLE_ENTITY, "no_conversion"),
             ApiError::SyncOff => (StatusCode::FORBIDDEN, "sync_off"),
             ApiError::Paced(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests"),
@@ -1357,6 +1364,7 @@ impl From<crate::lists::ListError> for ApiError {
             ListError::Unavailable => ApiError::Unavailable,
             ListError::KindChange => ApiError::KindChange,
             ListError::NoConversion => ApiError::NoConversion,
+            ListError::TypeNameTaken => ApiError::TypeNameTaken,
             ListError::InvalidView { column } => ApiError::InvalidView(column),
             ListError::InvalidTimeZone => ApiError::InvalidTimeZone,
             ListError::ViewsChanged {

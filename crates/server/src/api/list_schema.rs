@@ -243,6 +243,7 @@ pub(crate) async fn change_type(
                 groups: body.groups,
                 changes: body.changes,
                 replaced: body.replaced,
+                structure: None,
             },
             body.version,
         )

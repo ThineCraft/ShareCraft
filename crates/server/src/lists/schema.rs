@@ -15,6 +15,7 @@ use table_core::DecimalParts;
 use uuid::Uuid;
 
 use super::structure::{resolve_for_save, resolve_for_serving};
+use super::structure_edit::{self, ListEdit};
 use super::{ListError, ResolvedType, StructureError, resolve};
 use crate::AppState;
 use crate::tree::{self, author_of, now_text};
@@ -84,6 +85,17 @@ pub struct TypeEdit {
     /// Replacements this edit makes, added after the type's own earlier ones. The server works
     /// out each rule from the two columns' kinds and stamps it with the new type version.
     pub replaced: Option<Vec<NewReplacement>>,
+    /// A list's column edits to make to the type's own form (its fields, or its changes when it
+    /// is derived), with the columns and replacements they need. Replaces `fields`, `groups`,
+    /// `changes` and `replaced`, which are then left out.
+    pub structure: Option<StructureEdit>,
+}
+
+/// A list's column edits, to be turned into a type's own form while the type is locked.
+#[derive(Clone, Debug)]
+pub struct StructureEdit {
+    /// The edits, already validated against the type's current structure.
+    pub edits: Vec<ListEdit>,
 }
 
 /// A replacement asked for by an edit: which column the type now uses in place of which. The
@@ -346,15 +358,44 @@ pub async fn change_type(
     edit: TypeEdit,
     expected_version: u32,
 ) -> Result<(TypeRecord, Option<Uuid>), ListError> {
-    let had_replacements = edit.replaced.as_ref().is_some_and(|new| !new.is_empty());
+    let mut edit = edit;
     let turn = state.tree_lock().lock().await;
-    let (columns, mut types) = read_schema(state).await?;
+    let (mut columns, mut types) = read_schema(state).await?;
     let before = types.get(&id).cloned().ok_or(AccessError::NotFound)?;
     authorize(state, actor, &before.level).await?;
     if before.version != expected_version {
         return Err(ListError::TypeChanged);
     }
     let before_resolved = resolve(before.id, &types, &columns)?;
+    let author = author_of(actor);
+    // A list's edits become the type's own form here, under the lock, from the structure the
+    // version check just confirmed. The columns they make are written with the type.
+    let mut new_columns = Vec::new();
+    if let Some(structure) = edit.structure.take() {
+        let planned = structure_edit::plan(
+            &before_resolved,
+            &columns,
+            &before.level,
+            &author,
+            &structure.edits,
+        )?;
+        for column in &planned.columns {
+            columns.insert(column.id, column.clone());
+        }
+        edit.replaced = Some(planned.replaced);
+        if before.parent.is_some() {
+            let mut changes = before.changes.clone();
+            structure_edit::apply_derived(&mut changes, &before_resolved, planned.ops);
+            edit.changes = Some(changes);
+        } else {
+            let (mut fields, mut groups) = (before.fields.clone(), before.groups.clone());
+            structure_edit::apply_base(&mut fields, &mut groups, planned.ops);
+            edit.fields = Some(fields);
+            edit.groups = Some(groups);
+        }
+        new_columns = planned.columns;
+    }
+    let had_replacements = edit.replaced.as_ref().is_some_and(|new| !new.is_empty());
     let mut record = before.clone();
     if let Some(name) = edit.name {
         record.name = name;
@@ -389,7 +430,6 @@ pub async fn change_type(
         )?;
         record.replaced.push(replacement);
     }
-    let author = author_of(actor);
     record.changed = Some(stamp(&author));
     validate_type(&record)?;
     validate_parent_level(&record, &types)?;
@@ -402,13 +442,13 @@ pub async fn change_type(
         resolve(descendant, &types, &columns)?;
     }
     let expected_tip = schema_tip(state).await?;
-    let revision = write_types(
+    let revision = write_both(
         state,
         author.clone(),
         format!("Change content type {}", record.name),
         expected_tip,
-        vec![record.clone()],
-        Vec::new(),
+        (new_columns.clone(), vec![record.clone()]),
+        (Vec::new(), Vec::new()),
     )
     .await?;
     // Ordering matters: the job and its waiting list rows are made before the new type version
@@ -424,7 +464,7 @@ pub async fn change_type(
     let applied = state
         .db()
         .apply_schema_change(
-            &[],
+            &new_columns,
             std::slice::from_ref(&record),
             actor.id,
             &record.level,
@@ -446,7 +486,8 @@ pub async fn change_type(
             {
                 eprintln!("sharecraft-server: job {job} could not be deleted: {delete_error}");
             }
-            take_back_type(state, author, revision, before, record.version).await;
+            let made = new_columns.iter().map(|column| column.id).collect();
+            take_back_type(state, author, revision, before, record.version, made).await;
         } else {
             eprintln!(
                 "sharecraft-server: content-type change {} may or may not be in the database: \
@@ -471,6 +512,248 @@ pub async fn change_type(
         );
     }
     Ok((record, job))
+}
+
+/// What a list's save as a new type asks for.
+pub(super) struct NewTypeForList {
+    /// The new type's name.
+    pub name: String,
+    /// The version of the list's current type the edits were made against.
+    pub expected_version: u32,
+    /// The edits.
+    pub edits: Vec<ListEdit>,
+}
+
+/// Makes a derived type from a list's column edits (parent: the list's current type, level: the
+/// list's site) and moves the list to it.
+///
+/// Git is written in order: the schema (new columns and the type), then the list's `list.json`
+/// naming the type. PostgreSQL follows in one transaction with the job, if there is one, so no
+/// structure run can see the list on the new type without it. A failure takes back what was
+/// written.
+///
+/// # Errors
+/// Returns `TypeChanged` for a stale version or a list that changed type meanwhile,
+/// `TypeNameTaken` for a name another type visible at the site has, `NoConversion` or a
+/// structure error before Git, or an access, Git or database failure.
+pub(super) async fn save_as_new_type(
+    state: &AppState,
+    actor: &User,
+    list: &records::ListRow,
+    new: NewTypeForList,
+) -> Result<(TypeRecord, Option<Uuid>), ListError> {
+    let site = list.site;
+    let level = Level::Site(site);
+    let list_turn = super::locks::one(list.id).await;
+    let turn = state.tree_lock().lock().await;
+    let current = state
+        .db()
+        .list(list.id)
+        .await?
+        .ok_or(AccessError::NotFound)?;
+    if current.content_type != list.content_type {
+        return Err(ListError::TypeChanged);
+    }
+    let (mut columns, mut types) = read_schema(state).await?;
+    let before = types
+        .get(&list.content_type)
+        .cloned()
+        .ok_or(AccessError::NotFound)?;
+    if before.version != new.expected_version {
+        return Err(ListError::TypeChanged);
+    }
+    let name = validate_node_name(&new.name)
+        .map_err(|_| ListError::InvalidRequest)?
+        .to_owned();
+    let wanted = name.to_lowercase();
+    if types.values().any(|other| {
+        (other.level == Level::Org || other.level == level) && other.name.to_lowercase() == wanted
+    }) {
+        return Err(ListError::TypeNameTaken);
+    }
+    let before_resolved = resolve(before.id, &types, &columns)?;
+    let author = author_of(actor);
+    let planned = structure_edit::plan(&before_resolved, &columns, &level, &author, &new.edits)?;
+    for column in &planned.columns {
+        columns.insert(column.id, column.clone());
+    }
+    let mut record = TypeRecord {
+        schema: 1,
+        id: Uuid::new_v4(),
+        level: level.clone(),
+        name,
+        description: String::new(),
+        parent: Some(before.id),
+        version: 1,
+        fields: Vec::new(),
+        groups: Vec::new(),
+        changes: Vec::new(),
+        created: stamp(&author),
+        changed: None,
+        replaced: Vec::new(),
+    };
+    structure_edit::apply_derived(&mut record.changes, &before_resolved, planned.ops);
+    normalize_type_changes(&mut record, &[], &types, &columns)?;
+    let had_replacements = !planned.replaced.is_empty();
+    for requested in &planned.replaced {
+        let replacement = checked_replacement(
+            requested,
+            &columns,
+            &before_resolved,
+            &record.replaced,
+            record.version,
+        )?;
+        record.replaced.push(replacement);
+    }
+    validate_type(&record)?;
+    validate_parent_level(&record, &types)?;
+    types.insert(record.id, record.clone());
+    let after_resolved = resolve_for_save(record.id, &types, &columns)?;
+
+    let list_record = state
+        .lists_cache()
+        .list_record(Arc::clone(state.checkpointer()), list.id)
+        .await?;
+    let (list_tip, old_record) = (list_record.0, (*list_record.1).clone());
+    let mut new_record = old_record.clone();
+    new_record.content_type = record.id;
+
+    let made_columns: Vec<Uuid> = planned.columns.iter().map(|column| column.id).collect();
+    let expected_tip = schema_tip(state).await?;
+    let revision = write_both(
+        state,
+        author.clone(),
+        format!("Create content type {}", record.name),
+        expected_tip,
+        (planned.columns.clone(), vec![record.clone()]),
+        (Vec::new(), Vec::new()),
+    )
+    .await?;
+    let list_revision = match write_list_type(state, &author, list.id, list_tip, new_record).await {
+        Ok(list_revision) => list_revision,
+        Err(error) => {
+            take_back_created_schema(state, author, revision, made_columns, record.id).await;
+            return Err(error);
+        }
+    };
+    let job = (had_replacements || rule_turned_on(&before_resolved, &after_resolved)).then(|| {
+        records::SwitchJob {
+            id: Uuid::new_v4(),
+            type_version: i32::try_from(record.version).unwrap_or(i32::MAX),
+            started_by: Some(actor.id.0),
+        }
+    });
+    let switch = records::ListSwitch {
+        list: list.id,
+        content_type: record.id,
+        job: job.clone(),
+    };
+    let applied = state
+        .db()
+        .apply_schema_change_for_list(
+            &planned.columns,
+            std::slice::from_ref(&record),
+            actor.id,
+            &record.level,
+            NewEvent {
+                kind: "content_type.created",
+                actor: Some(actor.id),
+                subject: None,
+                document: None,
+                node: None,
+                detail: json!({ "id": record.id, "version": record.version, "list": list.id }),
+            },
+            &revision.to_string(),
+            Some(&switch),
+        )
+        .await;
+    if let Err(error) = applied {
+        if take_back_after_apply_failure(&error) {
+            let restored =
+                write_list_type(state, &author, list.id, Some(list_revision), old_record).await;
+            if let Err(restore_error) = restored {
+                eprintln!(
+                    "sharecraft-server: list {} could not be put back on its type: {restore_error}",
+                    list.id
+                );
+                mark_schema_out_of_step(state).await;
+            } else {
+                take_back_created_schema(state, author, revision, made_columns, record.id).await;
+            }
+        } else {
+            eprintln!(
+                "sharecraft-server: list {} and its new content type {} may or may not be in the \
+                 database: {error}",
+                list.id, record.id
+            );
+            mark_schema_out_of_step(state).await;
+        }
+        return Err(error.into());
+    }
+    let job = job.map(|job| job.id);
+    if job.is_some() {
+        claim_first_turns(state).await;
+    }
+    state.lists_cache().invalidate_views(list.id).await;
+    drop(turn);
+    drop(list_turn);
+    if let Err(error) = super::tables::apply_to_lists(state, record.id).await {
+        eprintln!(
+            "sharecraft-server: content type {} committed, but one or more lists remain \
+             pending: {error}",
+            record.id
+        );
+    }
+    Ok((record, job))
+}
+
+/// Writes the list record with its content type, on the list's own ref.
+async fn write_list_type(
+    state: &AppState,
+    author: &Author,
+    list: Uuid,
+    tip: Option<RevisionId>,
+    record: revisions::ListRecord,
+) -> Result<RevisionId, ListError> {
+    let store = Arc::clone(state.checkpointer());
+    let author = author.clone();
+    tokio::task::spawn_blocking(move || {
+        store.write_list(&revisions::ListChange {
+            author: &author,
+            message: "list: content type",
+            list,
+            expected_tip: tip.as_ref(),
+            list_record: Some(&record),
+            items: &[],
+            remove: &[],
+        })
+    })
+    .await
+    .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))?
+    .map_err(ListError::from)
+}
+
+/// Removes the columns and the type a failed save made.
+async fn take_back_created_schema(
+    state: &AppState,
+    author: Author,
+    expected_tip: RevisionId,
+    columns: Vec<Uuid>,
+    type_id: Uuid,
+) {
+    let result = write_both(
+        state,
+        author,
+        "Undo: Create content type".into(),
+        Some(expected_tip),
+        (Vec::new(), Vec::new()),
+        (columns, vec![type_id]),
+    )
+    .await;
+    if let Err(error) = result {
+        eprintln!("sharecraft-server: could not take back a content-type creation: {error}");
+        mark_schema_out_of_step(state).await;
+    }
 }
 
 /// Makes the job that converts the lists of a changed type one after another, and gives the
@@ -523,7 +806,7 @@ async fn claim_first_turns(state: &AppState) {
 
 /// Whether the change turns `required` or `unique` on for a field the type already had, which
 /// asks the items it already holds to be checked.
-fn rule_turned_on(before: &ResolvedType, after: &ResolvedType) -> bool {
+pub(super) fn rule_turned_on(before: &ResolvedType, after: &ResolvedType) -> bool {
     fn walk(group: &super::ResolvedGroup, before: &ResolvedType) -> bool {
         group.fields.iter().any(|field| {
             before.field(field.column.id).is_some_and(|(old, _)| {
@@ -686,7 +969,7 @@ pub async fn authorize_type_edit(
     Ok(record)
 }
 
-fn stamp(author: &Author) -> Stamp {
+pub(super) fn stamp(author: &Author) -> Stamp {
     Stamp {
         at: now_text(),
         by: author.clone(),
@@ -751,7 +1034,7 @@ fn allowed_kind_edit(before: &ColumnKind, after: &ColumnKind) -> bool {
     }
 }
 
-fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
+pub(super) fn validate_column(record: &ColumnRecord) -> Result<(), ListError> {
     record
         .validate()
         .map_err(|reason| invalid_schema_error(record.id, reason))?;
@@ -1175,6 +1458,33 @@ async fn write_types(
     .map_err(ListError::from)
 }
 
+/// Writes columns and types (the first pair) and removes columns and types (the second pair) in
+/// one schema commit.
+async fn write_both(
+    state: &AppState,
+    author: Author,
+    message: String,
+    expected_tip: Option<RevisionId>,
+    written: (Vec<ColumnRecord>, Vec<TypeRecord>),
+    removed: (Vec<Uuid>, Vec<Uuid>),
+) -> Result<RevisionId, ListError> {
+    let store = Arc::clone(state.checkpointer());
+    tokio::task::spawn_blocking(move || {
+        store.write_schema(&SchemaChange {
+            author: &author,
+            message: &message,
+            expected_tip: expected_tip.as_ref(),
+            columns: &written.0,
+            types: &written.1,
+            removed_columns: &removed.0,
+            removed_types: &removed.1,
+        })
+    })
+    .await
+    .map_err(|error| CheckpointError::Git(revisions::GitError::new(error)))?
+    .map_err(ListError::from)
+}
+
 async fn take_back_column(
     state: &AppState,
     author: Author,
@@ -1223,6 +1533,7 @@ async fn take_back_type(
     expected_tip: RevisionId,
     mut before: TypeRecord,
     written_version: u32,
+    made_columns: Vec<Uuid>,
 ) {
     let Some(undo_version) = written_version.checked_add(1) else {
         eprintln!("sharecraft-server: could not take back a content-type version overflow");
@@ -1231,13 +1542,13 @@ async fn take_back_type(
     };
     before.version = undo_version;
     before.changed = Some(stamp(&author));
-    let result = write_types(
+    let result = write_both(
         state,
         author,
         format!("Undo: Change content type {}", before.name),
         Some(expected_tip),
-        vec![before.clone()],
-        Vec::new(),
+        (Vec::new(), vec![before.clone()]),
+        (made_columns, Vec::new()),
     )
     .await;
     match result {

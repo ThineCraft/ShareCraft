@@ -9,9 +9,11 @@
 
 mod common;
 
-use common::{Site, TestUser, spawn_server};
+use common::{Site, TestUser, spawn_server, spawn_server_config_without_workers};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use server::AppState;
+use server::lists::migrate::advance;
 use server::lists::structure_edit::{CheckInput, ListEdit, check_limited};
 use uuid::Uuid;
 
@@ -808,4 +810,799 @@ async fn check_refuses_repeated_and_conflicting_edits() {
     // One of each on different columns is fine.
     let (status, body) = check(&server, &w.root, w.list, 1, json!([kind, use_edit])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// ---- Saving a list's structure (D193) ----
+
+async fn save(
+    server: &Site,
+    user: &TestUser,
+    list: Uuid,
+    type_version: u32,
+    edits: Value,
+    save: Value,
+) -> (StatusCode, Value) {
+    call(
+        server,
+        user,
+        Method::PUT,
+        &format!("/api/lists/{list}/structure"),
+        Some(json!({ "type_version": type_version, "edits": edits, "save": save })),
+    )
+    .await
+}
+
+fn new_type(name: &str) -> Value {
+    json!({ "new_type": { "name": name } })
+}
+
+fn update_type() -> Value {
+    json!({ "update_type": {} })
+}
+
+/// An edit that adds a text column made with the edit.
+fn add_new_text(column: Uuid, name: &str) -> Value {
+    json!({
+        "edit": "add_field",
+        "column": {
+            "source": "new",
+            "name": name,
+            "description": "",
+            "group": "General",
+            "kind": text_kind(),
+        },
+        "uses": field(column),
+    })
+}
+
+/// The ids of the fields of a list's resolved type, in order.
+fn resolved_columns(list: &Value) -> Vec<Value> {
+    list["resolved"]["root"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["column"]["id"].clone())
+        .collect()
+}
+
+fn resolved_names(list: &Value) -> Vec<String> {
+    list["resolved"]["root"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["column"]["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn show_list(server: &Site, user: &TestUser, list: Uuid) -> Value {
+    let (status, body) = call(
+        server,
+        user,
+        Method::GET,
+        &format!("/api/lists/{list}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// Purchase orders: an organisation type used by a list on each of two sites.
+struct Purchasing {
+    root: TestUser,
+    manager: TestUser,
+    site_a: String,
+    site_b: String,
+    number: Uuid,
+    supplier: Uuid,
+    po: Uuid,
+    list_a: Uuid,
+    list_b: Uuid,
+}
+
+async fn purchasing(server: &Site) -> Purchasing {
+    let root = server.admin("Root").await;
+    let manager = server.user("Manny").await;
+    let site_a = make_site(server, &root, "Melbourne").await;
+    let site_b = make_site(server, &root, "Sydney").await;
+    grant(server, &root, &site_b, &manager, "owner").await;
+    let (number, supplier) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(server, &root, None, number, "Number", text_kind()).await;
+    new_column(server, &root, None, supplier, "Supplier", text_kind()).await;
+    let po = make_type(
+        server,
+        &root,
+        None,
+        "Purchase order",
+        None,
+        &[number, supplier],
+    )
+    .await;
+    let list_a = make_list(server, &root, &site_a, "Orders", po).await;
+    let list_b = make_list(server, &root, &site_b, "Orders", po).await;
+    Purchasing {
+        root,
+        manager,
+        site_a,
+        site_b,
+        number,
+        supplier,
+        po,
+        list_a,
+        list_b,
+    }
+}
+
+#[tokio::test]
+async fn add_cost_centre_as_new_derived_type() {
+    let server = spawn_server().await;
+    let w = purchasing(&server).await;
+    let cost_centre = Uuid::new_v4();
+    let before_b = show_list(&server, &w.manager, w.list_b).await;
+    assert_eq!(before_b["type"]["id"], json!(w.po));
+
+    // The manager of site B adds Cost centre to their list and saves it as a type of its own.
+    let (status, saved) = save(
+        &server,
+        &w.manager,
+        w.list_b,
+        1,
+        json!([add_new_text(cost_centre, "Cost centre")]),
+        new_type("Purchase order (Sydney)"),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let new_id = Uuid::parse_str(saved["type"]["id"].as_str().unwrap()).unwrap();
+    assert_ne!(new_id, w.po);
+    assert_eq!(saved["type"]["version"], 1, "{saved}");
+    assert_eq!(saved["job"], Value::Null, "{saved}");
+    // The answer describes the list as it is now.
+    assert_eq!(saved["list"]["id"], json!(w.list_b), "{saved}");
+    assert_eq!(saved["list"]["type"]["id"], json!(new_id), "{saved}");
+    assert_eq!(saved["list"]["type"]["name"], "Purchase order (Sydney)");
+    assert_eq!(
+        resolved_names(&saved["list"]),
+        ["Number", "Supplier", "Cost centre"],
+        "{saved}"
+    );
+    // The new type is derived from Purchase order, belongs to site B, and says what differs.
+    let (status, record) = call(
+        &server,
+        &w.manager,
+        Method::GET,
+        &format!("/api/types/{new_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["record"]["parent"], json!(w.po));
+    assert_eq!(record["record"]["level"], json!({ "site": w.site_b }));
+    assert_eq!(record["record"]["fields"], json!([]));
+    assert_eq!(record["record"]["changes"].as_array().unwrap().len(), 1);
+    // Cost centre is a column of site B; the organisation's type and site A's list are as before.
+    let (_, columns) = call(
+        &server,
+        &w.manager,
+        Method::GET,
+        &format!("/api/columns?site={}", w.site_b),
+        None,
+    )
+    .await;
+    let made = columns
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|column| column["id"] == json!(cost_centre))
+        .unwrap();
+    assert_eq!(made["level"], json!({ "site": w.site_b }));
+    assert_eq!(made["name"], "Cost centre");
+    let list_a = show_list(&server, &w.root, w.list_a).await;
+    assert_eq!(list_a["type"]["id"], json!(w.po));
+    assert_eq!(resolved_names(&list_a), ["Number", "Supplier"]);
+    // Git holds the list's new type.
+    let record = server.store().read_list_record(w.list_b).unwrap().unwrap();
+    assert_eq!(record.content_type, new_id);
+
+    // The list takes values for the new column.
+    let (status, item) = call(
+        &server,
+        &w.manager,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list_b),
+        Some(json!({
+            "values": { (w.number.to_string()): "PO-1", (cost_centre.to_string()): "CC-9" },
+            "groups": {},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{item}");
+    let item_id = item["item"]["id"].as_str().unwrap().to_owned();
+
+    // Then the organisation's administrator adds Approved by to Purchase order.
+    let approved = Uuid::new_v4();
+    new_column(&server, &w.root, None, approved, "Approved by", text_kind()).await;
+    let (status, changed) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.po),
+        Some(json!({
+            "version": 1,
+            "fields": [field(w.number), field(w.supplier), field(approved)],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+
+    // Site B's list has both, and keeps its Cost centre and its item.
+    let list_b = show_list(&server, &w.manager, w.list_b).await;
+    assert_eq!(list_b["type"]["id"], json!(new_id), "{list_b}");
+    assert_eq!(
+        resolved_names(&list_b),
+        ["Number", "Supplier", "Approved by", "Cost centre"],
+        "{list_b}"
+    );
+    let (status, kept) = call(
+        &server,
+        &w.manager,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item_id}", w.list_b),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["item"]["values"][cost_centre.to_string()], "CC-9");
+    // Site A's list has Approved by, and never Cost centre.
+    let list_a = show_list(&server, &w.root, w.list_a).await;
+    assert_eq!(
+        resolved_names(&list_a),
+        ["Number", "Supplier", "Approved by"],
+        "{list_a}"
+    );
+}
+
+#[tokio::test]
+async fn update_type_reaches_every_list() {
+    let server = spawn_server().await;
+    let w = purchasing(&server).await;
+    // A derived type with a list of its own, on site A.
+    let rush = make_type(&server, &w.root, None, "Rush order", Some(w.po), &[]).await;
+    let list_rush = make_list(&server, &w.root, &w.site_a, "Rush", rush).await;
+    let cost_centre = Uuid::new_v4();
+
+    let (status, saved) = save(
+        &server,
+        &w.root,
+        w.list_a,
+        1,
+        json!([add_new_text(cost_centre, "Cost centre")]),
+        update_type(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["type"],
+        json!({ "id": w.po, "version": 2 }),
+        "{saved}"
+    );
+    assert_eq!(saved["job"], Value::Null, "{saved}");
+    assert_eq!(saved["list"]["type"]["version"], 2, "{saved}");
+    // The type's own lists on both sites and the derived type's list all have the column.
+    for list in [w.list_a, w.list_b, list_rush] {
+        let shown = show_list(&server, &w.root, list).await;
+        assert_eq!(
+            resolved_names(&shown),
+            ["Number", "Supplier", "Cost centre"],
+            "{shown}"
+        );
+    }
+    // The type is an organisation type, so the new column is an organisation column.
+    let (_, columns) = call(&server, &w.root, Method::GET, "/api/columns", None).await;
+    let made = columns
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|column| column["id"] == json!(cost_centre))
+        .unwrap();
+    assert_eq!(made["level"], "org");
+    let (_, record) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/types/{}", w.po),
+        None,
+    )
+    .await;
+    assert_eq!(record["record"]["fields"].as_array().unwrap().len(), 3);
+    assert_eq!(record["record"]["version"], 2);
+    // No list changed type.
+    assert_eq!(
+        show_list(&server, &w.root, w.list_b).await["type"]["id"],
+        json!(w.po)
+    );
+    // A derived type's own update keeps what its parent gives it, and changes only its own.
+    let rush_note = Uuid::new_v4();
+    let (status, saved) = save(
+        &server,
+        &w.root,
+        list_rush,
+        1,
+        json!([add_new_text(rush_note, "Rush note")]),
+        update_type(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["type"]["id"], json!(rush));
+    assert_eq!(
+        resolved_names(&saved["list"]),
+        ["Number", "Supplier", "Cost centre", "Rush note"],
+        "{saved}"
+    );
+    assert_eq!(
+        resolved_names(&show_list(&server, &w.root, w.list_a).await),
+        ["Number", "Supplier", "Cost centre"]
+    );
+}
+
+#[tokio::test]
+async fn update_type_refused_without_manage_type() {
+    let server = spawn_server().await;
+    let w = purchasing(&server).await;
+    let cost_centre = Uuid::new_v4();
+    let edits = json!([add_new_text(cost_centre, "Cost centre")]);
+
+    // The manager of site B manages the list but not an organisation type.
+    let (status, body) = save(
+        &server,
+        &w.manager,
+        w.list_b,
+        1,
+        edits.clone(),
+        update_type(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (_, columns) = call(&server, &w.root, Method::GET, "/api/columns", None).await;
+    assert!(
+        columns
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|column| column["id"] != json!(cost_centre)),
+        "nothing was written: {columns}"
+    );
+    assert_eq!(
+        show_list(&server, &w.root, w.list_b).await["type"]["version"],
+        1
+    );
+    // The same edits are fine as a new type of their own.
+    let (status, body) = save(
+        &server,
+        &w.manager,
+        w.list_b,
+        1,
+        edits.clone(),
+        new_type("Purchase order (Sydney)"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Someone who may only edit items, and someone who cannot see the list, are refused too.
+    let editor = server.user("Eddie").await;
+    grant(&server, &w.root, &w.site_a, &editor, "editor").await;
+    let stranger = server.user("Sam").await;
+    let (status, _) = save(&server, &editor, w.list_a, 1, edits.clone(), update_type()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = save(&server, &stranger, w.list_a, 1, edits, update_type()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A type of the site itself may be updated by the site's manager.
+    let (site_label, site_cost) = (Uuid::new_v4(), Uuid::new_v4());
+    new_column(
+        &server,
+        &w.root,
+        Some(&w.site_b),
+        site_label,
+        "Label",
+        text_kind(),
+    )
+    .await;
+    let site_type = make_type(
+        &server,
+        &w.root,
+        Some(&w.site_b),
+        "Site costs",
+        None,
+        &[site_label],
+    )
+    .await;
+    let site_list = make_list(&server, &w.root, &w.site_b, "Costs", site_type).await;
+    let (status, body) = save(
+        &server,
+        &w.manager,
+        site_list,
+        1,
+        json!([add_new_text(site_cost, "Amount")]),
+        update_type(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["type"], json!({ "id": site_type, "version": 2 }));
+    let (_, columns) = call(
+        &server,
+        &w.manager,
+        Method::GET,
+        &format!("/api/columns?site={}", w.site_b),
+        None,
+    )
+    .await;
+    let made = columns
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|column| column["id"] == json!(site_cost))
+        .unwrap();
+    assert_eq!(made["level"], json!({ "site": w.site_b }));
+}
+
+/// Makes the lists copy to their end, a step at a time.
+async fn finish(state: &AppState) {
+    for _ in 0..2000 {
+        if !advance(state).await.unwrap() {
+            return;
+        }
+    }
+    panic!("the migration never stopped working");
+}
+
+async fn migrations_of(server: &Site, list: Uuid) -> i64 {
+    sqlx::query_scalar("select count(*) from list_migrations where list_id = $1")
+        .bind(list)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn change_kind_as_new_type_migrates_only_this_list() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 3).await;
+    let w = invoices(&server).await;
+    let other = make_list(&server, &w.root, &w.site, "Other invoices", w.content_type).await;
+    let mut items = Vec::new();
+    for (index, amount) in ["1", "2", "n/a", "4", "5", "6", "7"].iter().enumerate() {
+        items.push(add_invoice(&server, &w, w.list, &format!("A{index}"), amount).await);
+    }
+    for index in 0..4 {
+        add_invoice(&server, &w, other, &format!("B{index}"), "9").await;
+    }
+    let state = server.app_state().await;
+
+    let (status, saved) = save(
+        &server,
+        &w.root,
+        w.list,
+        1,
+        json!([change_kind(w.amount, &currency_kind())]),
+        new_type("Invoice (currency)"),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    // There is copying, so there is a job, with this list alone.
+    let job = saved["job"].as_str().unwrap().to_owned();
+    let new_id = Uuid::parse_str(saved["type"]["id"].as_str().unwrap()).unwrap();
+    let (status, progress) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/types/{new_id}/progress"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{progress}");
+    assert_eq!(progress["job"], json!(job), "{progress}");
+    assert_eq!(progress["of"], 1, "{progress}");
+    assert_eq!(progress["lists"][0]["id"], json!(w.list));
+    // Until the switch the list is served with the column it had.
+    let shown = show_list(&server, &w.root, w.list).await;
+    assert_eq!(shown["type"]["id"], json!(new_id));
+    assert_eq!(resolved_columns(&shown)[1], json!(w.amount), "{shown}");
+
+    finish(&state).await;
+
+    // The list has a new column of the same name, and its values converted; "n/a" is flagged.
+    let shown = show_list(&server, &w.root, w.list).await;
+    let columns = resolved_columns(&shown);
+    assert_ne!(columns[1], json!(w.amount), "{shown}");
+    assert_eq!(resolved_names(&shown), ["Name", "Amount"], "{shown}");
+    assert_eq!(
+        shown["resolved"]["root"]["fields"][1]["column"]["kind"]["kind"],
+        "currency"
+    );
+    let new_column_id = columns[1].as_str().unwrap().to_owned();
+    let (status, page) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items", w.list),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let amount_of = |item: Uuid| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|shown| shown["id"] == json!(item))
+            .map(|shown| shown["values"][&new_column_id].clone())
+            .unwrap()
+    };
+    assert_eq!(amount_of(items[0]), "1.00", "{page}");
+    assert_eq!(amount_of(items[6]), "7.00", "{page}");
+    assert!(amount_of(items[2]).is_null(), "{page}");
+    let flagged: i64 =
+        sqlx::query_scalar("select count(*) from list_item_flags where list_id = $1")
+            .bind(w.list)
+            .fetch_one(server.records_db().test_pool())
+            .await
+            .unwrap();
+    assert_eq!(flagged, 1);
+
+    // The other list of the type was not touched: no migration, same type, same column.
+    assert_eq!(migrations_of(&server, other).await, 0);
+    assert_eq!(migrations_of(&server, w.list).await, 1);
+    let untouched = show_list(&server, &w.root, other).await;
+    assert_eq!(
+        untouched["type"]["id"],
+        json!(w.content_type),
+        "{untouched}"
+    );
+    assert_eq!(resolved_columns(&untouched)[1], json!(w.amount));
+    let (status, page) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{other}/items"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["items"][0]["values"][w.amount.to_string()],
+        "9",
+        "{page}"
+    );
+    // The shared column is as it was (D219): still text.
+    let (_, columns) = call(&server, &w.root, Method::GET, "/api/columns", None).await;
+    let old = columns
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|column| column["id"] == json!(w.amount))
+        .unwrap();
+    assert_eq!(old["kind"]["kind"], "text");
+}
+
+#[tokio::test]
+async fn stale_type_version_is_409() {
+    let server = spawn_server().await;
+    let w = purchasing(&server).await;
+    let edits = json!([add_new_text(Uuid::new_v4(), "Cost centre")]);
+
+    for choice in [update_type(), new_type("Purchase order (Sydney)")] {
+        let (status, body) = save(&server, &w.root, w.list_b, 7, edits.clone(), choice).await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "type_changed");
+    }
+    // The type moves on after the edits were made: the same refusal, and nothing is written.
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.po),
+        Some(json!({ "version": 1, "name": "Purchase orders" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for choice in [update_type(), new_type("Purchase order (Sydney)")] {
+        let (status, body) = save(&server, &w.root, w.list_b, 1, edits.clone(), choice).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "type_changed");
+    }
+    let (_, types) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/types?site={}", w.site_b),
+        None,
+    )
+    .await;
+    assert_eq!(types.as_array().unwrap().len(), 1, "{types}");
+    assert_eq!(
+        show_list(&server, &w.root, w.list_b).await["type"]["id"],
+        json!(w.po)
+    );
+}
+
+#[tokio::test]
+async fn new_type_name_taken_is_422() {
+    let server = spawn_server().await;
+    let w = purchasing(&server).await;
+    let edit = |name: &str| json!([add_new_text(Uuid::new_v4(), name)]);
+
+    // An organisation type's name, in any case, is taken on every site.
+    for name in ["Purchase order", "purchase ORDER"] {
+        let (status, body) = save(
+            &server,
+            &w.root,
+            w.list_b,
+            1,
+            edit("Cost centre"),
+            new_type(name),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "name_taken");
+    }
+    let (status, body) = save(
+        &server,
+        &w.root,
+        w.list_b,
+        1,
+        edit("Cost centre"),
+        new_type("Purchase order (Sydney)"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A name a type of the same site has is taken, in any case; the same name on another site
+    // is free.
+    let second = make_list(&server, &w.root, &w.site_b, "More orders", w.po).await;
+    let (status, body) = save(
+        &server,
+        &w.root,
+        second,
+        1,
+        edit("Other"),
+        new_type("Purchase order (SYDNEY)"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "name_taken");
+    let (status, body) = save(
+        &server,
+        &w.root,
+        w.list_a,
+        1,
+        edit("Other"),
+        new_type("Purchase order (Sydney)"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Nothing was made by the refusals: the failed saves left their columns out too.
+    let (_, columns) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/columns?site={}", w.site_b),
+        None,
+    )
+    .await;
+    let names: Vec<&str> = columns
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|column| column["level"] != "org")
+        .map(|column| column["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Cost centre"], "{columns}");
+}
+
+#[tokio::test]
+async fn list_type_change_is_in_git_and_survives_rebuild() {
+    let server = spawn_server().await;
+    let w = purchasing(&server).await;
+    let state = server.app_state().await;
+    let cost_centre = Uuid::new_v4();
+    let (status, saved) = save(
+        &server,
+        &w.root,
+        w.list_b,
+        1,
+        json!([add_new_text(cost_centre, "Cost centre")]),
+        new_type("Purchase order (Sydney)"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let new_id = Uuid::parse_str(saved["type"]["id"].as_str().unwrap()).unwrap();
+    let (status, item) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/lists/{}/items", w.list_b),
+        Some(json!({
+            "values": { (w.number.to_string()): "PO-7", (cost_centre.to_string()): "CC-1" },
+            "groups": {},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{item}");
+    let item_id = item["item"]["id"].as_str().unwrap().to_owned();
+
+    // Git: the list's record names the new type, in its own commit on the list's ref, and the
+    // schema holds the type and the column.
+    let store = server.store();
+    let record = store.read_list_record(w.list_b).unwrap().unwrap();
+    assert_eq!(record.content_type, new_id);
+    assert_eq!(
+        store
+            .read_list_record(w.list_a)
+            .unwrap()
+            .unwrap()
+            .content_type,
+        w.po
+    );
+    let (columns, types) = store.read_schema().unwrap();
+    assert!(columns.iter().any(|column| column.id == cost_centre));
+    let made = types.iter().find(|record| record.id == new_id).unwrap();
+    assert_eq!(made.parent, Some(w.po));
+
+    // Lose the database's idea of the list's type (as if it died before the mirror step) and
+    // its table; Git rebuilds both.
+    sqlx::query("update lists set content_type = $2, synced_tip = null where id = $1")
+        .bind(w.list_b)
+        .bind(w.po)
+        .execute(server.records_db().test_pool())
+        .await
+        .unwrap();
+    let table_no: i32 = sqlx::query_scalar("select table_no from lists where id = $1")
+        .bind(w.list_b)
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop table lt_{table_no} cascade"
+    )))
+    .execute(server.records_db().test_pool())
+    .await
+    .unwrap();
+    server::lists::reconcile::repair_list(&state, w.list_b)
+        .await
+        .unwrap();
+
+    let shown = show_list(&server, &w.root, w.list_b).await;
+    assert_eq!(shown["type"]["id"], json!(new_id), "{shown}");
+    assert_eq!(
+        resolved_names(&shown),
+        ["Number", "Supplier", "Cost centre"],
+        "{shown}"
+    );
+    let (status, kept) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items/{item_id}", w.list_b),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["item"]["values"][cost_centre.to_string()], "CC-1");
+    let (status, page) = call(
+        &server,
+        &w.root,
+        Method::GET,
+        &format!("/api/lists/{}/items", w.list_b),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["items"][0]["values"][cost_centre.to_string()],
+        "CC-1",
+        "{page}"
+    );
 }

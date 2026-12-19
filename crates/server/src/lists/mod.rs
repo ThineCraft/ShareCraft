@@ -97,6 +97,9 @@ pub enum ListError {
     /// The list cannot safely accept writes until its mirror is repaired.
     #[error("the list is unavailable")]
     Unavailable,
+    /// Another content type visible at the site already has the name.
+    #[error("a content type already has that name")]
+    TypeNameTaken,
     /// No rule turns the old column's values into the new column's kind.
     #[error("no conversion between the two column kinds")]
     NoConversion,

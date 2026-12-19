@@ -698,7 +698,7 @@ pub(crate) async fn in_site(
     Ok(Json(lists))
 }
 
-async fn list_out(
+pub(super) async fn list_out(
     state: &AppState,
     actor: &User,
     id: NodeId,

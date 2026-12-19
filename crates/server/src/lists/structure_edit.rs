@@ -14,14 +14,14 @@ use std::sync::Arc;
 
 use collab_core::ids::NodeId;
 use records::{AccessError, ListMap, NodeKind, Perms, RuleKind, ScanRow, User};
-use revisions::{ColumnKind, FieldUse, GroupDef};
+use revisions::{Author, ColumnKind, ColumnRecord, FieldUse, GroupDef, Level, TypeChange};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use table_core::convert::{Converted, convert, in_place, rule_for};
 use uuid::Uuid;
 
 use super::migrate::{has_shown, source_json};
-use super::schema::{self, SchemaSnapshot};
+use super::schema::{self, NewReplacement, SchemaSnapshot};
 use super::{ListError, ResolvedType};
 use crate::AppState;
 use crate::tree;
@@ -798,6 +798,421 @@ pub async fn check_limited(
         "rules": rules,
         "no_conversion": no_conversion,
     }))
+}
+
+/// One step of a list's edits, in the form types are written in.
+pub(super) enum Op {
+    Add {
+        under: Option<Uuid>,
+        field: FieldUse,
+    },
+    AddGroup {
+        under: Option<Uuid>,
+        group: GroupDef,
+    },
+    Remove {
+        id: Uuid,
+    },
+    Use {
+        column: Uuid,
+        field: FieldUse,
+    },
+    /// The field of `old` is now the field `field.column`, in the same place.
+    Replace {
+        old: Uuid,
+        field: FieldUse,
+    },
+}
+
+/// The edits turned into steps, with the columns they make and the replacements they ask for.
+pub(super) struct Planned {
+    /// New columns, at the level of the type that is written.
+    pub columns: Vec<ColumnRecord>,
+    pub ops: Vec<Op>,
+    /// One for each kind change; the rule is made later from the two columns' kinds.
+    pub replaced: Vec<NewReplacement>,
+}
+
+/// Turns the edits into steps, once, for a new derived type and for an update of the type alike.
+///
+/// `resolved` is the structure the edits were made to and `columns` every column Git holds.
+/// New columns (from a new field and from a kind change) are made at `level`; a kind change
+/// keeps the old column's name unless the edit gives one, with the old column's group and
+/// description, and puts the new column where the old field was, with the old field's use
+/// (without its default, which was written for the old kind).
+///
+/// # Errors
+/// Returns `InvalidRequest` for a column that is unknown or already exists, `KindChange` for a
+/// repeating-group edit, or a structure error for a new column's definition.
+pub(super) fn plan(
+    resolved: &ResolvedType,
+    columns: &HashMap<Uuid, ColumnRecord>,
+    level: &Level,
+    author: &Author,
+    edits: &[ListEdit],
+) -> Result<Planned, ListError> {
+    let mut planned = Planned {
+        columns: Vec::new(),
+        ops: Vec::new(),
+        replaced: Vec::new(),
+    };
+    for edit in edits {
+        match edit {
+            ListEdit::AddField {
+                under,
+                column,
+                uses,
+            } => {
+                let mut field = uses.clone();
+                match column {
+                    ColumnChoice::Existing { id } => {
+                        if !columns.contains_key(id) {
+                            return Err(ListError::InvalidRequest);
+                        }
+                        field.column = *id;
+                    }
+                    ColumnChoice::New {
+                        name,
+                        description,
+                        group,
+                        kind,
+                    } => {
+                        let id = uses.column;
+                        if columns.contains_key(&id) {
+                            return Err(ListError::InvalidRequest);
+                        }
+                        let record = ColumnRecord {
+                            schema: 1,
+                            id,
+                            level: level.clone(),
+                            name: name.trim().to_owned(),
+                            description: description.clone(),
+                            group: group.clone(),
+                            kind: kind.clone(),
+                            created: schema::stamp(author),
+                            changed: None,
+                            replaced_by: None,
+                        };
+                        schema::validate_column(&record)?;
+                        planned.columns.push(record);
+                    }
+                }
+                planned.ops.push(Op::Add {
+                    under: *under,
+                    field,
+                });
+            }
+            ListEdit::AddGroup { under, group } => planned.ops.push(Op::AddGroup {
+                under: *under,
+                group: group.clone(),
+            }),
+            ListEdit::Remove { id } => planned.ops.push(Op::Remove { id: *id }),
+            ListEdit::ChangeUse { column, uses } => {
+                let mut field = uses.clone();
+                field.column = *column;
+                // A column added by the same edits is only changed in the step that adds it.
+                let added = planned.ops.iter_mut().rev().find_map(|op| match op {
+                    Op::Add { field, .. } if field.column == *column => Some(field),
+                    _ => None,
+                });
+                match added {
+                    Some(slot) => *slot = field,
+                    None => planned.ops.push(Op::Use {
+                        column: *column,
+                        field,
+                    }),
+                }
+            }
+            ListEdit::ChangeKind {
+                column,
+                kind,
+                name,
+                choice_renames,
+            } => {
+                let (old, _) = resolved.field(*column).ok_or(ListError::InvalidRequest)?;
+                let id = Uuid::new_v4();
+                let record = ColumnRecord {
+                    schema: 1,
+                    id,
+                    level: level.clone(),
+                    name: name
+                        .as_deref()
+                        .map_or_else(|| old.column.name.clone(), |name| name.trim().to_owned()),
+                    description: old.column.description.clone(),
+                    group: old.column.group.clone(),
+                    kind: kind.clone(),
+                    created: schema::stamp(author),
+                    changed: None,
+                    replaced_by: None,
+                };
+                schema::validate_column(&record)?;
+                let mut field = old.uses.clone();
+                field.column = id;
+                field.default = None;
+                planned.columns.push(record);
+                planned.ops.push(Op::Replace {
+                    old: *column,
+                    field,
+                });
+                planned.replaced.push(NewReplacement {
+                    old: *column,
+                    new: id,
+                    renames: choice_renames.clone(),
+                });
+            }
+            ListEdit::SetRepeating { .. } | ListEdit::MoveField { .. } => {
+                return Err(ListError::KindChange);
+            }
+        }
+    }
+    Ok(planned)
+}
+
+fn find_group(groups: &mut [GroupDef], id: Uuid) -> Option<&mut GroupDef> {
+    groups.iter_mut().find_map(|group| {
+        if group.id == id {
+            Some(group)
+        } else {
+            find_group(&mut group.groups, id)
+        }
+    })
+}
+
+fn remove_id(fields: &mut Vec<FieldUse>, groups: &mut Vec<GroupDef>, id: Uuid) -> bool {
+    if let Some(index) = fields.iter().position(|field| field.column == id) {
+        fields.remove(index);
+        return true;
+    }
+    if let Some(index) = groups.iter().position(|group| group.id == id) {
+        groups.remove(index);
+        return true;
+    }
+    groups
+        .iter_mut()
+        .any(|group| remove_id(&mut group.fields, &mut group.groups, id))
+}
+
+/// Puts `field` in the place of the field of `column`; gives the field back when there is none.
+fn replace_field(
+    fields: &mut [FieldUse],
+    groups: &mut [GroupDef],
+    column: Uuid,
+    field: FieldUse,
+) -> Result<(), FieldUse> {
+    if let Some(slot) = fields.iter_mut().find(|slot| slot.column == column) {
+        *slot = field;
+        return Ok(());
+    }
+    let mut field = field;
+    for group in groups.iter_mut() {
+        match replace_field(&mut group.fields, &mut group.groups, column, field) {
+            Ok(()) => return Ok(()),
+            Err(back) => field = back,
+        }
+    }
+    Err(field)
+}
+
+/// Makes the steps in a base type's own fields and groups, a replaced field keeping its place.
+pub(super) fn apply_base(fields: &mut Vec<FieldUse>, groups: &mut Vec<GroupDef>, ops: Vec<Op>) {
+    for op in ops {
+        match op {
+            Op::Add { under: None, field } => fields.push(field),
+            Op::Add {
+                under: Some(under),
+                field,
+            } => {
+                if let Some(group) = find_group(groups, under) {
+                    group.fields.push(field);
+                }
+            }
+            Op::AddGroup { under: None, group } => groups.push(group),
+            Op::AddGroup {
+                under: Some(under),
+                group,
+            } => {
+                if let Some(parent) = find_group(groups, under) {
+                    parent.groups.push(group);
+                }
+            }
+            Op::Remove { id } => {
+                remove_id(fields, groups, id);
+            }
+            Op::Use { column, field } | Op::Replace { old: column, field } => {
+                // A column the type does not hold itself changes nothing here.
+                let _ = replace_field(fields, groups, column, field);
+            }
+        }
+    }
+}
+
+/// The group that holds the column's field: `None` for the item itself.
+fn container_of(resolved: &ResolvedType, column: Uuid) -> Option<Uuid> {
+    resolved
+        .field(column)
+        .map(|(_, group)| group.id)
+        .filter(|group| *group != resolved.root.id)
+}
+
+/// Makes the steps in a derived type's changes. A field or group the type added itself is
+/// changed or taken out of its own changes; an inherited one gets a change of its own. A
+/// replaced field is taken out and the new one added in the same group.
+pub(super) fn apply_derived(changes: &mut Vec<TypeChange>, before: &ResolvedType, ops: Vec<Op>) {
+    for op in ops {
+        match op {
+            Op::Add { under, field } => changes.push(TypeChange::AddField { under, field }),
+            Op::AddGroup { under, group } => changes.push(TypeChange::AddGroup { under, group }),
+            Op::Remove { id } => {
+                changes.retain(
+                    |change| !matches!(change, TypeChange::ChangeUse { column, .. } if *column == id),
+                );
+                let own = changes.iter().position(|change| match change {
+                    TypeChange::AddField { field, .. } => field.column == id,
+                    TypeChange::AddGroup { group, .. } => group.id == id,
+                    _ => false,
+                });
+                match own {
+                    Some(index) => {
+                        changes.remove(index);
+                    }
+                    None => changes.push(TypeChange::Remove { id }),
+                }
+            }
+            Op::Use { column, field } => {
+                let mut found = false;
+                for change in changes.iter_mut() {
+                    match change {
+                        TypeChange::AddField { field: own, .. } if own.column == column => {
+                            own.clone_from(&field);
+                            found = true;
+                        }
+                        TypeChange::ChangeUse {
+                            column: at,
+                            field: own,
+                        } if *at == column => {
+                            own.clone_from(&field);
+                            found = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !found {
+                    changes.push(TypeChange::ChangeUse { column, field });
+                }
+            }
+            Op::Replace { old, field } => {
+                let under = container_of(before, old);
+                changes.retain(
+                    |change| !matches!(change, TypeChange::ChangeUse { column, .. } if *column == old),
+                );
+                let own = changes.iter_mut().find_map(|change| match change {
+                    TypeChange::AddField { field: own, .. } if own.column == old => Some(own),
+                    _ => None,
+                });
+                if let Some(own) = own {
+                    *own = field;
+                } else {
+                    changes.push(TypeChange::Remove { id: old });
+                    changes.push(TypeChange::AddField { under, field });
+                }
+            }
+        }
+    }
+}
+
+/// How a list's edits are saved.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveChoice {
+    /// A new derived type for this list alone.
+    NewType {
+        /// The new type's name.
+        name: String,
+    },
+    /// The list's own type, which every list that uses it follows.
+    UpdateType {},
+}
+
+/// The body of `PUT /api/lists/{id}/structure`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SaveInput {
+    /// The version of the list's type the edits were made against.
+    pub type_version: u32,
+    /// The edits.
+    pub edits: Vec<ListEdit>,
+    /// Where to save them.
+    pub save: SaveChoice,
+}
+
+/// What a save made: the type the list now has, and the job that converts its lists, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    /// The type the edits are saved in.
+    pub type_id: Uuid,
+    /// Its version.
+    pub version: u32,
+    /// The job that copies and checks the lists, when there is copying or a new rule.
+    pub job: Option<Uuid>,
+}
+
+/// Saves a list's column edits as a new derived type for the list or as an update of its type
+/// (D193).
+///
+/// # Errors
+/// Returns `Forbidden` without `manage_site` on the list's site, or, for an update, without the
+/// right to manage the type, before anything is written; `TypeChanged` for a stale
+/// `type_version`; `InvalidRequest` for an edit naming what the type does not have;
+/// `KindChange` for a repeating-group edit; `NoConversion`; `TypeNameTaken`; or a Git or
+/// database failure.
+pub async fn save(
+    state: &AppState,
+    actor: &User,
+    list: Uuid,
+    input: SaveInput,
+) -> Result<Saved, ListError> {
+    let row = manage_list(state, actor, list).await?;
+    if matches!(input.save, SaveChoice::UpdateType {}) {
+        schema::authorize_type_edit(state, actor, row.content_type).await?;
+    }
+    let resolved = schema::resolved(state, row.content_type).await?;
+    if resolved.version != input.type_version {
+        return Err(ListError::TypeChanged);
+    }
+    let snapshot = SchemaSnapshot::read(state).await?;
+    validate(&resolved, &snapshot, &input.edits)?;
+    let (record, job) = match input.save {
+        SaveChoice::NewType { name } => {
+            schema::save_as_new_type(
+                state,
+                actor,
+                &row,
+                schema::NewTypeForList {
+                    name,
+                    expected_version: input.type_version,
+                    edits: input.edits,
+                },
+            )
+            .await?
+        }
+        SaveChoice::UpdateType {} => {
+            schema::change_type(
+                state,
+                actor,
+                row.content_type,
+                schema::TypeEdit {
+                    structure: Some(schema::StructureEdit { edits: input.edits }),
+                    ..schema::TypeEdit::default()
+                },
+                input.type_version,
+            )
+            .await?
+        }
+    };
+    Ok(Saved {
+        type_id: record.id,
+        version: record.version,
+        job,
+    })
 }
 
 #[cfg(test)]

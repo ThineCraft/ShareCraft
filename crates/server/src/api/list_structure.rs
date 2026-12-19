@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::list_schema::authorize_level_read;
-use super::{ApiError, JsonBody, parse_id};
+use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::lists::schema;
@@ -119,6 +119,35 @@ pub(crate) async fn check(
         .await
         .map(Json)
         .map_err(ApiError::from)
+}
+
+/// `PUT /api/lists/{id}/structure`: saves a list's column edits as a new derived type for the
+/// list or as an update of its type. Needs `manage_site` on the list's site, and for an update
+/// the right to manage the type.
+///
+/// The body is `{type_version, edits, save: {"new_type": {"name"}} | {"update_type": {}}}`; the
+/// answer is `{list, type: {id, version}, job}`, `list` as `GET /api/lists/{id}` gives it and
+/// `job` the job that converts the lists, or `null` when nothing is copied or checked.
+pub(crate) async fn save(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<Uuid>,
+    JsonBody(input): JsonBody<structure_edit::SaveInput>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        let saved = structure_edit::save(&state, &actor, id, input)
+            .await
+            .map_err(ApiError::from)?;
+        // The save is committed, so a list that cannot be described now fails the answer only.
+        let list = super::lists::list_out(&state, &actor, NodeId(id), None).await?;
+        Ok(Json(json!({
+            "list": list,
+            "type": { "id": saved.type_id, "version": saved.version },
+            "job": saved.job,
+        })))
+    })
+    .await
 }
 
 /// `POST /api/types/{id}/progress/{list}/retry`: puts a failed list of the type's newest update
