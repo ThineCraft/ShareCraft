@@ -1639,11 +1639,17 @@ impl Db {
 
     /// How many live items of a list (not the ones in its bin) carry at least one flag: the total
     /// a view asking for flagged items gives.
+    ///
+    /// A list with no flags answers 0 without reading its item table, which may not have its
+    /// columns yet while the list's structure is pending.
     pub async fn flagged_count(&self, list: Uuid) -> Result<i64, DbError> {
-        let table_no: Option<i32> = sqlx::query_scalar("select table_no from lists where id = $1")
-            .bind(list)
-            .fetch_optional(self.pool())
-            .await?;
+        let table_no: Option<i32> = sqlx::query_scalar(
+            "select table_no from lists where id = $1 \
+             and exists (select 1 from list_item_flags where list_id = $1)",
+        )
+        .bind(list)
+        .fetch_optional(self.pool())
+        .await?;
         let Some(table_no) = table_no else {
             return Ok(0);
         };
