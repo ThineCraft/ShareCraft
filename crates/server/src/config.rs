@@ -10,7 +10,7 @@ use records::Editor;
 
 use crate::deployment::Deployment;
 use crate::graph::GraphBases;
-use crate::lists::migrate::{COPY_BATCH, CopyPause, RETRY_LIMIT};
+use crate::lists::migrate::{COPY_BATCH, CopyPause, RETRY_WINDOW};
 use crate::secret_provider::SecretProviderSettings;
 
 /// Address used when `SHARECRAFT_ADDR` is not set.
@@ -156,9 +156,12 @@ pub struct ListMigrationSettings {
     pub copy_batch: usize,
     /// A test hook that holds the first batch after it is read, `None` in production.
     pub after_read: Option<Arc<CopyPause>>,
-    /// How many steps in a row of one migration may be put off (a lock not to be had, a type or
-    /// Git history that cannot be read) before it stops as `failed` (`RETRY_LIMIT`, 30).
-    pub retry_limit: u32,
+    /// How long one migration may be put off (a lock not to be had, a type or Git history that
+    /// cannot be read) with no progress before it stops as `failed` (`RETRY_WINDOW`, 150 s).
+    pub retry_window: std::time::Duration,
+    /// A test clock: milliseconds added to the time the retry window is measured by. `None` in
+    /// production.
+    pub retry_clock: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// A test hook: the type of this list reads as unreadable, as if its Git object were missing.
     /// `None` in production.
     pub unreadable_list: Option<Arc<std::sync::Mutex<Option<uuid::Uuid>>>>,
@@ -169,7 +172,8 @@ impl Default for ListMigrationSettings {
         Self {
             copy_batch: COPY_BATCH,
             after_read: None,
-            retry_limit: RETRY_LIMIT,
+            retry_window: RETRY_WINDOW,
+            retry_clock: None,
             unreadable_list: None,
         }
     }
@@ -178,7 +182,12 @@ impl Default for ListMigrationSettings {
 impl PartialEq for ListMigrationSettings {
     fn eq(&self, other: &Self) -> bool {
         self.copy_batch == other.copy_batch
-            && self.retry_limit == other.retry_limit
+            && self.retry_window == other.retry_window
+            && match (&self.retry_clock, &other.retry_clock) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
             && match (&self.unreadable_list, &other.unreadable_list) {
                 (None, None) => true,
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),

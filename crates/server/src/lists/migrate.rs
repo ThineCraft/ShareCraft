@@ -50,29 +50,52 @@ pub const COPY_BATCH: usize = 2_000;
 pub const COPY_PAUSE: Duration = Duration::from_millis(50);
 /// The error a migration is stopped with when the type no longer wants its columns.
 pub const ABANDONED: &str = "abandoned";
-/// How many steps in a row of one migration may be put off before it stops as failed.
-pub const RETRY_LIMIT: u32 = 30;
-/// The error a migration is stopped with when [`RETRY_LIMIT`] steps in a row were put off. A
-/// reason code only; the retry on the types page starts it again.
+/// How long one migration (or one list's settle step) may be put off with no progress in
+/// between before it stops as failed. By time, not by passes: a pass repeats every 50 ms while
+/// another migration works (Ruling 54).
+pub const RETRY_WINDOW: Duration = Duration::from_secs(150);
+/// The error a migration is stopped with when it was put off for [`RETRY_WINDOW`] with no
+/// progress. A reason code only; the retry on the types page starts it again.
 pub const RETRIES_EXHAUSTED: &str = "retries_exhausted";
 
-/// How many steps in a row each migration has been put off, kept for this run of the server (a
-/// restart counts afresh).
-static PUT_OFF: std::sync::Mutex<Option<HashMap<Uuid, u32>>> = std::sync::Mutex::new(None);
+/// When each migration (or list, for the settle step) was first put off since it last made
+/// progress, kept for this run of the server (a restart counts afresh).
+static PUT_OFF: std::sync::Mutex<Option<HashMap<Uuid, std::time::Instant>>> =
+    std::sync::Mutex::new(None);
 
-/// Counts one more put-off step of `id`, or forgets the count when `reset`. Returns the count.
-fn put_off(id: Uuid, reset: bool) -> u32 {
+/// The time now, moved on by the test clock when the settings carry one.
+fn now(state: &AppState) -> std::time::Instant {
+    let skew = state
+        .config()
+        .list_migration
+        .retry_clock
+        .as_ref()
+        .map_or(0, |clock| clock.load(std::sync::atomic::Ordering::SeqCst));
+    std::time::Instant::now() + Duration::from_millis(skew)
+}
+
+/// Records that `id` was put off now (the first time since progress) and returns how long it has
+/// been put off.
+fn put_off(state: &AppState, id: Uuid) -> Duration {
+    let at = now(state);
     let mut guard = PUT_OFF
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let counts = guard.get_or_insert_with(HashMap::new);
-    if reset {
-        counts.remove(&id);
-        return 0;
+    let first = *guard
+        .get_or_insert_with(HashMap::new)
+        .entry(id)
+        .or_insert(at);
+    at.saturating_duration_since(first)
+}
+
+/// Forgets that `id` was put off: it made progress, ended or failed.
+fn progressed(id: Uuid) {
+    let mut guard = PUT_OFF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(map) = guard.as_mut() {
+        map.remove(&id);
     }
-    let count = counts.entry(id).or_insert(0);
-    *count = count.saturating_add(1);
-    *count
 }
 
 /// The most work one worker tick does before leaving the rest to the next tick.
@@ -285,6 +308,7 @@ async fn settle_job_list(state: &AppState, running: NextJobList) -> Result<bool,
     };
     let migrations = db.job_list_migrations(job, list).await?;
     if !ended(&migrations) {
+        progressed(list);
         return Ok(false);
     }
     if let Some((_, error)) = migrations
@@ -292,6 +316,7 @@ async fn settle_job_list(state: &AppState, running: NextJobList) -> Result<bool,
         .find(|(state, _)| *state == MigrationState::Failed)
     {
         let error = error.as_deref().unwrap_or("the migration failed");
+        progressed(list);
         db.set_job_list_state(job, list, JobListState::Failed, Some(error))
             .await?;
         return Ok(true);
@@ -303,20 +328,21 @@ async fn settle_job_list(state: &AppState, running: NextJobList) -> Result<bool,
     }
     let after = db.job_list_migrations(job, list).await?;
     if after.len() != migrations.len() {
+        progressed(list);
         return Ok(true);
     }
     if unreadable(state, list) || super::tables::starts_pending(state, list).await? {
-        // What is left to start cannot start (a refill that keeps failing, say). Put off
-        // `retry_limit` turns in a row, the list fails, so the job goes on to the next list.
-        if put_off(list, false) >= state.config().list_migration.retry_limit {
-            put_off(list, true);
+        // What is left to start cannot start (a refill that keeps failing, say). Put off for
+        // the retry window with no progress, the list fails, so the job goes on to the next.
+        if put_off(state, list) >= state.config().list_migration.retry_window {
+            progressed(list);
             db.set_job_list_state(job, list, JobListState::Failed, Some(RETRIES_EXHAUSTED))
                 .await?;
             return Ok(true);
         }
         return Ok(false);
     }
-    put_off(list, true);
+    progressed(list);
     db.set_job_list_state(job, list, JobListState::Done, None)
         .await?;
     Ok(true)
@@ -359,14 +385,14 @@ async fn step_once(
     };
     match outcome {
         Ok(worked) => {
-            put_off(migration.id, true);
+            progressed(migration.id);
             let after = db.migration(migration.id).await?;
             Ok((after.map_or(migration.state, |after| after.state), worked))
         }
         Err(Trouble::Retry) => {
-            if put_off(migration.id, false) >= state.config().list_migration.retry_limit {
+            if put_off(state, migration.id) >= state.config().list_migration.retry_window {
                 // A lasting trouble: stop, so the job moves on and Retry can start it again.
-                put_off(migration.id, true);
+                progressed(migration.id);
                 fail(state, &migration, RETRIES_EXHAUSTED).await?;
                 return Ok((MigrationState::Failed, true));
             }
@@ -375,7 +401,7 @@ async fn step_once(
             Ok((migration.state, false))
         }
         Err(Trouble::Failed(error)) => {
-            put_off(migration.id, true);
+            progressed(migration.id);
             fail(state, &migration, &error).await?;
             Ok((MigrationState::Failed, true))
         }

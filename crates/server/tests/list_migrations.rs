@@ -21,7 +21,7 @@ use records::MigrationState;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use server::AppState;
-use server::lists::migrate::{CopyPause, advance, step};
+use server::lists::migrate::{self, CopyPause, advance, step};
 use uuid::Uuid;
 
 async fn call(
@@ -2338,17 +2338,19 @@ async fn a_failed_list_stops_alone() {
     assert!(values.values().all(Option::is_some), "{values:?}");
 }
 
-/// A list whose type cannot be read keeps putting its steps off. After `retry_limit` steps in a
-/// row it stops as failed with a reason code, the job moves on to the next list, and Retry starts
-/// it again.
+/// A list whose type cannot be read keeps putting its steps off. Many quick passes do not fail
+/// it; once the retry window has passed with no progress (on the test clock) it stops as failed
+/// with a reason code, the job moves on to the next list, and Retry starts it again.
 #[tokio::test]
 async fn a_list_that_cannot_be_read_fails_after_its_retries() {
     let hook = Arc::new(std::sync::Mutex::new(None::<Uuid>));
     let installed = Arc::clone(&hook);
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let installed_clock = Arc::clone(&clock);
     let server = spawn_server_config_without_workers(move |c| {
         c.list_migration.copy_batch = 10;
-        c.list_migration.retry_limit = 3;
         c.list_migration.unreadable_list = Some(installed);
+        c.list_migration.retry_clock = Some(installed_clock);
     })
     .await;
     let w = three_lists(&server, 25).await;
@@ -2356,6 +2358,17 @@ async fn a_list_that_cannot_be_read_fails_after_its_retries() {
     let ids: Vec<Uuid> = w.lists.iter().map(|(list, _)| *list).collect();
     *hook.lock().unwrap() = Some(ids[1]);
     replace_in_three(&server, &w).await;
+
+    // Many passes in a moment: the window has not passed, so the list is not failed.
+    for _ in 0..100 {
+        advance(&state).await.unwrap();
+    }
+    let (_, early) = progress(&server, &w.root, w.content_type).await;
+    assert_ne!(states_of(&early)[1], "failed", "{early}");
+    clock.fetch_add(
+        migrate::RETRY_WINDOW.as_millis() as u64 + 1_000,
+        std::sync::atomic::Ordering::SeqCst,
+    );
 
     // Every pass is bounded; the loop ends on the state reached, not on a count of passes.
     let mut states = Vec::new();
@@ -2413,10 +2426,12 @@ async fn a_list_that_cannot_be_read_fails_after_its_retries() {
 async fn a_list_that_cannot_settle_fails_after_its_retries() {
     let hook = Arc::new(std::sync::Mutex::new(None::<Uuid>));
     let installed = Arc::clone(&hook);
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let installed_clock = Arc::clone(&clock);
     let server = spawn_server_config_without_workers(move |c| {
         c.list_migration.copy_batch = 10;
-        c.list_migration.retry_limit = 3;
         c.list_migration.unreadable_list = Some(installed);
+        c.list_migration.retry_clock = Some(installed_clock);
     })
     .await;
     let w = three_lists(&server, 25).await;
@@ -2426,6 +2441,7 @@ async fn a_list_that_cannot_settle_fails_after_its_retries() {
 
     // The second list's conversion runs to its last step, and only then its turn cannot settle.
     let mut states = Vec::new();
+    let mut hooked = false;
     for _ in 0..3000 {
         advance(&state).await.unwrap();
         let dropping: i64 = sqlx::query_scalar(
@@ -2435,8 +2451,19 @@ async fn a_list_that_cannot_settle_fails_after_its_retries() {
         .fetch_one(server.records_db().test_pool())
         .await
         .unwrap();
-        if dropping > 0 {
+        if dropping > 0 && !hooked {
             *hook.lock().unwrap() = Some(ids[1]);
+            hooked = true;
+            // Many quick passes: the window has not passed, so nothing fails yet.
+            for _ in 0..100 {
+                advance(&state).await.unwrap();
+            }
+            let (_, early) = progress(&server, &w.root, w.content_type).await;
+            assert_ne!(states_of(&early)[1], "failed", "{early}");
+            clock.fetch_add(
+                migrate::RETRY_WINDOW.as_millis() as u64 + 1_000,
+                std::sync::atomic::Ordering::SeqCst,
+            );
         }
         let (_, now) = progress(&server, &w.root, w.content_type).await;
         states = states_of(&now);
