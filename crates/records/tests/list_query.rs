@@ -1011,3 +1011,96 @@ async fn flagged_items_are_found_through_the_flags_not_by_scanning_the_table() {
     let plan = plan.join("\n");
     assert!(!plan.contains(&format!("Seq Scan on {table}")), "{plan}");
 }
+
+/// A million rows made in the database (no Git): how long a page and a count take. Run with
+/// `cargo test -p records --test list_query million_rows -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a million rows; run by hand"]
+async fn million_rows_page_and_count_times() {
+    let w = World::new().await;
+    let pool = w.test.db.test_pool();
+    let table = records::item_table(w.map.table_no);
+    sqlx::query(AssertSqlSafe(format!(
+        "insert into {table} \
+             (id, version, type_version, created_at, created_by, modified_at, modified_by, \
+              c_1, c_2, c_4) \
+         select gen_random_uuid(), 'v1', 1, now(), gen_random_uuid(), \
+                now() - (g || ' seconds')::interval, gen_random_uuid(), \
+                'Order ' || g, 'Supplier ' || (g % 500), (g::bigint * 7919 % 100000)::numeric / 100 \
+         from generate_series(1, 1000000) g"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "create index lt_{}_c_4_ix on {table} (c_4)",
+        w.map.table_no
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!("vacuum analyze {table}")))
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let by_amount = [SortKey {
+        column: w.amount,
+        descending: false,
+    }];
+    let by_title = [SortKey {
+        column: w.title,
+        descending: false,
+    }];
+    let few = [Filter {
+        column: w.amount,
+        condition: Condition::Range {
+            min: Some(Decimal::from_str("0").unwrap()),
+            max: Some(Decimal::from_str("1").unwrap()),
+        },
+    }];
+    let mut report = |what: &str, took: std::time::Duration| {
+        println!("million: {what}: {:.0} ms", took.as_secs_f64() * 1000.0);
+    };
+    for (what, filters, sort, offset) in [
+        (
+            "page 0, sorted by the indexed Amount",
+            &[][..],
+            &by_amount[..],
+            0,
+        ),
+        (
+            "page 19, sorted by the indexed Amount",
+            &[][..],
+            &by_amount[..],
+            950,
+        ),
+        (
+            "page 0, sorted by Title (no index)",
+            &[][..],
+            &by_title[..],
+            0,
+        ),
+        (
+            "page 19, sorted by Title (no index)",
+            &[][..],
+            &by_title[..],
+            950,
+        ),
+        ("page 0, no sort", &[][..], &[][..], 0),
+        (
+            "page 0, Amount from 0 to 1, sorted by Amount",
+            &few[..],
+            &by_amount[..],
+            0,
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let page = w
+            .query(filters, sort, &[], offset, 50, &TimeZone::UTC, now())
+            .await
+            .unwrap();
+        report(what, started.elapsed());
+        println!("million:   total {} items {}", page.total, page.items.len());
+    }
+}
