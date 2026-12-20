@@ -142,7 +142,14 @@ export function openSaveDialog({ check, siteName, language = 'en', submit }) {
       resolve(saved);
     };
     cancel.addEventListener('click', () => finish(false));
-    // Escape closes only this dialog, never the one under it.
+    // Escape closes only this dialog, never the one under it. The key is taken here, so a browser
+    // that grouped this dialog with the one under it (opened with no click between) cannot close both.
+    dialog.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      finish(false);
+    });
     dialog.addEventListener('cancel', (event) => {
       event.preventDefault();
       // Later, so the dialog under this one still sees it open while the same Escape reaches it.

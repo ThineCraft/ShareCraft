@@ -522,6 +522,8 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
       hooks.saved(result);
     } else {
       draw();
+      // The edits stay; focus goes back to the control that asked to save.
+      saveButton.focus();
     }
     return undefined;
   }
