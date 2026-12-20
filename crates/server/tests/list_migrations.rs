@@ -1109,6 +1109,140 @@ async fn drop_waits_for_lock() {
     assert!(!table_columns(&server, &table).await.contains(&old_physical));
 }
 
+/// A list of invoices with an "Amount" (text) and a "Title", the currency column that will replace
+/// the amount, and items "n" with title "T n". The amount is read-only in the new type when
+/// `read_only`. The kind change is made and has switched.
+async fn switched_world(server: &Site, read_only: bool) -> (World, Uuid) {
+    let root = server.admin("Root").await;
+    let site = make_site(server, &root).await;
+    let (old, new, title) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    new_column(server, &root, old, "Amount", text_kind()).await;
+    new_column(server, &root, new, "Amount (new)", currency_kind()).await;
+    new_column(server, &root, title, "Title", text_kind()).await;
+    let (content_type, list) = make_list(server, &root, &site, "Invoices", &[old, title]).await;
+    let mut items = Vec::new();
+    for n in 1..=2 {
+        let (status, saved) = call(
+            server,
+            &root,
+            Method::POST,
+            &format!("/api/lists/{list}/items"),
+            Some(json!({
+                "values": { (old.to_string()): format!("{n}2.5"), (title.to_string()): format!("T {n}") },
+                "groups": {},
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        items.push(Uuid::parse_str(saved["item"]["id"].as_str().unwrap()).unwrap());
+    }
+    let mut amount = field(new);
+    amount["read_only"] = json!(read_only);
+    let (status, body) = call(
+        server,
+        &root,
+        Method::PUT,
+        &format!("/api/types/{content_type}"),
+        Some(json!({
+            "version": 1,
+            "fields": [amount, field(title)],
+            "replaced": [{ "old": old, "new": new }],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let w = World {
+        root,
+        list,
+        content_type,
+        old,
+        new,
+        items,
+    };
+    finish(&server.app_state().await).await;
+    assert_eq!(migration(server, list).await.0, "done");
+    (w, title)
+}
+
+/// The converted amount of an item, as the API reads it, in its table, and in the newest Git
+/// version.
+async fn amount_everywhere(server: &TestServer, w: &World, item: Uuid) -> (Value, Option<String>, Value) {
+    let read = get_item_answer(server, w, item).await;
+    let table = item_table(server, w.list).await;
+    let column = physical(server, w.list, w.new).await.unwrap();
+    let stored = column_values(server, &table, &column).await[&item].clone();
+    let record = server.store().read_item(w.list, item).unwrap().unwrap();
+    let in_git = record
+        .values
+        .get(&w.new.to_string())
+        .cloned()
+        .unwrap_or(Value::Null);
+    (read["item"]["values"][w.new.to_string()].clone(), stored, in_git)
+}
+
+#[tokio::test]
+async fn a_patch_of_another_cell_keeps_the_converted_value_of_a_replaced_column() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let (w, title) = switched_world(&server, false).await;
+    let (shown, stored, in_git) = amount_everywhere(&server, &w, w.items[0]).await;
+    assert_eq!(shown, json!("12.50"));
+    assert_eq!(stored.as_deref(), Some("12.5000"));
+    assert_eq!(in_git, Value::Null, "Git is not rewritten by the migration");
+
+    // The grid edits the title cell of a row nobody saved since the switch.
+    let got = get_item_answer(&server, &w, w.items[0]).await;
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{}", w.list, w.items[0]),
+        Some(json!({ "version": got["version"], "values": { (title.to_string()): "Patched" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (shown, stored, in_git) = amount_everywhere(&server, &w, w.items[0]).await;
+    assert_eq!(shown, json!("12.50"));
+    assert_eq!(stored.as_deref(), Some("12.5000"));
+    assert!(!in_git.is_null(), "Git lost the converted amount");
+    let read = get_item_answer(&server, &w, w.items[0]).await;
+    assert_eq!(read["item"]["values"][title.to_string()], json!("Patched"));
+    // The other item, not saved, still reads its converted value.
+    let (shown, stored, _) = amount_everywhere(&server, &w, w.items[1]).await;
+    assert_eq!(shown, json!("22.50"));
+    assert_eq!(stored.as_deref(), Some("22.5000"));
+}
+
+#[tokio::test]
+async fn a_save_with_a_read_only_replaced_field_keeps_the_converted_value() {
+    let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;
+    let (w, title) = switched_world(&server, true).await;
+    let got = get_item_answer(&server, &w, w.items[0]).await;
+    let mut values = got["item"]["values"].clone();
+    assert_eq!(values[w.new.to_string()], json!("12.50"), "{got}");
+    values[title.to_string()] = json!("Whole");
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{}", w.list, w.items[0]),
+        Some(json!({
+            "version": got["version"],
+            "values": values,
+            "groups": got["item"]["groups"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (shown, stored, in_git) = amount_everywhere(&server, &w, w.items[0]).await;
+    assert_eq!(shown, json!("12.50"));
+    assert_eq!(stored.as_deref(), Some("12.5000"));
+    assert!(!in_git.is_null(), "Git lost the converted amount");
+    let read = get_item_answer(&server, &w, w.items[0]).await;
+    assert_eq!(read["item"]["values"][title.to_string()], json!("Whole"));
+}
+
 #[tokio::test]
 async fn migration_of_columns_the_type_dropped_is_abandoned() {
     let server = spawn_server_config_without_workers(|c| c.list_migration.copy_batch = 5).await;

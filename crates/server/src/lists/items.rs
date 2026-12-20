@@ -267,15 +267,17 @@ async fn save_item_locked(
     // What the save checks against is the item as it reads now: a field that moved (between the
     // item and a repeating group, or between single groups) is where it is now, so a read-only
     // field keeps its value.
-    let moves = state
-        .lists_cache()
-        .map(state.db(), list)
-        .await?
-        .moves
-        .clone();
+    // The same holds for a column that was replaced by one of another kind: its converted value is
+    // what the save checks against, so a read-only field keeps it.
+    let map = state.lists_cache().map(state.db(), list).await?;
     let upgraded = previous.as_ref().map(|current| {
         let mut copy = current.clone();
-        drop(upgrade::upgrade_placement(&resolved, &moves, &mut copy));
+        drop(upgrade::upgrade_item_with(
+            &resolved,
+            &map.flips,
+            &map.moves,
+            &mut copy,
+        ));
         copy
     });
     let validation_previous = upgraded.as_ref().and_then(|current| {
@@ -505,14 +507,16 @@ pub async fn patch_item(
         .await?
         .filter(live_item)
         .ok_or(AccessError::NotFound)?;
-    // The item as it reads now: what the patch leaves alone is saved where its field is now.
-    let moves = state
-        .lists_cache()
-        .map(state.db(), list)
-        .await?
-        .moves
-        .clone();
-    drop(upgrade::upgrade_placement(&resolved, &moves, &mut current));
+    // The item as it reads now: what the patch leaves alone is saved where its field is now, and
+    // a column replaced since the item was saved keeps its converted value (the save would
+    // otherwise write the new column empty, and an empty value is never upgraded).
+    let map = state.lists_cache().map(state.db(), list).await?;
+    drop(upgrade::upgrade_item_with(
+        &resolved,
+        &map.flips,
+        &map.moves,
+        &mut current,
+    ));
     for (key, value) in values {
         let column = Uuid::parse_str(&key).unwrap_or_default();
         let Some((field, group)) = resolved.field(column) else {
