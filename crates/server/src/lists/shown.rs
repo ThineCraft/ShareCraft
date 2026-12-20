@@ -122,7 +122,10 @@ pub async fn advance(state: &AppState, deadline: Instant) -> Result<bool, ListEr
                 .await
             {
                 Ok(rewritten) => {
-                    if rewritten < u64::try_from(limit).unwrap_or(u64::MAX) {
+                    // A batch that rewrote less than the limit is not the last: a row a save
+                    // changed meanwhile is skipped by the guard, and the rows past the batch
+                    // still differ. Only a batch that rewrote nothing ends the lookup.
+                    if rewritten == 0 {
                         break;
                     }
                     tokio::time::sleep(COPY_PAUSE).await;
