@@ -2407,6 +2407,68 @@ async fn a_list_that_cannot_be_read_fails_after_its_retries() {
     assert_eq!(last["lists"][1]["copied"], json!(25), "{last}");
 }
 
+/// A list whose conversion is done but whose structure cannot be settled (a refill that keeps
+/// failing) fails after its retries as well, and the job goes on.
+#[tokio::test]
+async fn a_list_that_cannot_settle_fails_after_its_retries() {
+    let hook = Arc::new(std::sync::Mutex::new(None::<Uuid>));
+    let installed = Arc::clone(&hook);
+    let server = spawn_server_config_without_workers(move |c| {
+        c.list_migration.copy_batch = 10;
+        c.list_migration.retry_limit = 3;
+        c.list_migration.unreadable_list = Some(installed);
+    })
+    .await;
+    let w = three_lists(&server, 25).await;
+    let state = server.app_state().await;
+    let ids: Vec<Uuid> = w.lists.iter().map(|(list, _)| *list).collect();
+    replace_in_three(&server, &w).await;
+
+    // The second list's conversion runs to its last step, and only then its turn cannot settle.
+    let mut states = Vec::new();
+    for _ in 0..3000 {
+        advance(&state).await.unwrap();
+        let dropping: i64 = sqlx::query_scalar(
+            "select count(*) from list_migrations where list_id = $1 and state = 'dropping'",
+        )
+        .bind(ids[1])
+        .fetch_one(server.records_db().test_pool())
+        .await
+        .unwrap();
+        if dropping > 0 {
+            *hook.lock().unwrap() = Some(ids[1]);
+        }
+        let (_, now) = progress(&server, &w.root, w.content_type).await;
+        states = states_of(&now);
+        if states.iter().all(|s| s == "done" || s == "failed") {
+            break;
+        }
+    }
+    assert_eq!(states, ["done", "failed", "done"]);
+    let (_, after) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(
+        after["lists"][1]["error"],
+        json!("retries_exhausted"),
+        "{after}"
+    );
+    assert_eq!(migration(&server, ids[1]).await.0, "done");
+
+    *hook.lock().unwrap() = None;
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/types/{}/progress/{}/retry", w.content_type, ids[1]),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    finish(&state).await;
+    let (_, last) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(states_of(&last), ["done", "done", "done"], "{last}");
+    assert_eq!(last["lists"][1]["error"], Value::Null, "{last}");
+}
+
 async fn grant_role(server: &Site, root: &TestUser, node: &str, user: &TestUser, role: &str) {
     let (status, body) = call(
         server,

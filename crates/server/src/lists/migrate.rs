@@ -305,9 +305,18 @@ async fn settle_job_list(state: &AppState, running: NextJobList) -> Result<bool,
     if after.len() != migrations.len() {
         return Ok(true);
     }
-    if super::tables::starts_pending(state, list).await? {
+    if unreadable(state, list) || super::tables::starts_pending(state, list).await? {
+        // What is left to start cannot start (a refill that keeps failing, say). Put off
+        // `retry_limit` turns in a row, the list fails, so the job goes on to the next list.
+        if put_off(list, false) >= state.config().list_migration.retry_limit {
+            put_off(list, true);
+            db.set_job_list_state(job, list, JobListState::Failed, Some(RETRIES_EXHAUSTED))
+                .await?;
+            return Ok(true);
+        }
         return Ok(false);
     }
+    put_off(list, true);
     db.set_job_list_state(job, list, JobListState::Done, None)
         .await?;
     Ok(true)
@@ -373,6 +382,21 @@ async fn step_once(
     }
 }
 
+/// The test hook that makes a list's type read as unreadable, and so its work wait.
+fn unreadable(state: &AppState, list: Uuid) -> bool {
+    state
+        .config()
+        .list_migration
+        .unreadable_list
+        .as_ref()
+        .is_some_and(|hook| {
+            *hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                == Some(list)
+        })
+}
+
 /// The type of the migration's list.
 async fn list_type(
     state: &AppState,
@@ -383,12 +407,7 @@ async fn list_type(
         .list(migration.list_id)
         .await?
         .ok_or_else(|| Trouble::Failed("the list is gone".into()))?;
-    if let Some(hook) = &state.config().list_migration.unreadable_list
-        && *hook
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            == Some(migration.list_id)
-    {
+    if unreadable(state, migration.list_id) {
         return Err(Trouble::Retry);
     }
     match state
