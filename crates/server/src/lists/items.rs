@@ -273,10 +273,7 @@ async fn save_item_locked(
     let upgraded = previous.as_ref().map(|current| {
         let mut copy = current.clone();
         drop(upgrade::upgrade_item_with(
-            &resolved,
-            &map.flips,
-            &map.moves,
-            &mut copy,
+            &resolved, &map.flips, &map.moves, &mut copy,
         ));
         copy
     });

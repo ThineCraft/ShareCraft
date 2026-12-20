@@ -1217,7 +1217,11 @@ async fn switched_world(server: &Site, read_only: bool) -> (World, Uuid) {
 
 /// The converted amount of an item, as the API reads it, in its table, and in the newest Git
 /// version.
-async fn amount_everywhere(server: &TestServer, w: &World, item: Uuid) -> (Value, Option<String>, Value) {
+async fn amount_everywhere(
+    server: &TestServer,
+    w: &World,
+    item: Uuid,
+) -> (Value, Option<String>, Value) {
     let read = get_item_answer(server, w, item).await;
     let table = item_table(server, w.list).await;
     let column = physical(server, w.list, w.new).await.unwrap();
@@ -1228,7 +1232,11 @@ async fn amount_everywhere(server: &TestServer, w: &World, item: Uuid) -> (Value
         .get(&w.new.to_string())
         .cloned()
         .unwrap_or(Value::Null);
-    (read["item"]["values"][w.new.to_string()].clone(), stored, in_git)
+    (
+        read["item"]["values"][w.new.to_string()].clone(),
+        stored,
+        in_git,
+    )
 }
 
 #[tokio::test]
