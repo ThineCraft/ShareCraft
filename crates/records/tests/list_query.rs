@@ -1059,7 +1059,7 @@ async fn million_rows_page_and_count_times() {
             max: Some(Decimal::from_str("1").unwrap()),
         },
     }];
-    let mut report = |what: &str, took: std::time::Duration| {
+    let report = |what: &str, took: std::time::Duration| {
         println!("million: {what}: {:.0} ms", took.as_secs_f64() * 1000.0);
     };
     for (what, filters, sort, offset) in [
