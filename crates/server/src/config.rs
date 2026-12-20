@@ -152,7 +152,7 @@ pub struct Config {
 /// How list column migrations copy. No environment variable reads these.
 #[derive(Clone, Debug)]
 pub struct ListMigrationSettings {
-    /// Rows converted in one batch (`COPY_BATCH`, 10,000).
+    /// Rows converted in one batch (`COPY_BATCH`, 2,000).
     pub copy_batch: usize,
     /// A test hook that holds the first batch after it is read, `None` in production.
     pub after_read: Option<Arc<CopyPause>>,

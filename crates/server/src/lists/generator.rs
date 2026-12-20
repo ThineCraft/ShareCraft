@@ -154,7 +154,9 @@ impl Shape {
 /// `bad_every`th item has an amount that is not a number (none when it is 0). An item written by
 /// an earlier call is written again, the same.
 ///
-/// The items are made in chunks of 10,000, and their blobs are written, from several threads, as\n/// packs (of at most about 250,000 blobs) in the library repository before the commit, which then\n/// finds them there.
+/// The items are made in chunks of 10,000, and their blobs are written, from several threads, as
+/// packs (of at most about 250,000 blobs) in the library repository before the commit, which then
+/// finds them there.
 ///
 /// # Errors
 /// `Forbidden` unless `actor` is an administrator; `InvalidRequest` for no items, or a list whose

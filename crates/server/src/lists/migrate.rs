@@ -45,7 +45,7 @@ use super::{ListError, ResolvedType};
 use crate::AppState;
 
 /// Rows converted and written in one batch, each batch its own transaction.
-pub const COPY_BATCH: usize = 10_000;
+pub const COPY_BATCH: usize = 2_000;
 /// The pause between two batches, so a copy does not starve what else the database is doing.
 pub const COPY_PAUSE: Duration = Duration::from_millis(50);
 /// The error a migration is stopped with when the type no longer wants its columns.
