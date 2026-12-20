@@ -494,7 +494,13 @@ impl Db {
         // tie-breakers) instead of numbering the whole list. The total is a separate count.
         let mut query = QueryBuilder::<Postgres>::new(format!(
             "with paged_rows as (select to_jsonb(item_row) || {numeric_json} as body, \
-             row_number() over () as position from (select item_row.* from {table} item_row"
+             row_number() over ("
+        ));
+        // The numbering says its order in full (it only numbers the page's own rows), so the
+        // page's order does not rest on a subquery's order being kept.
+        push_order(&mut query, map, item_query.sort)?;
+        query.push(format!(
+            ") as position from (select item_row.* from {table} item_row"
         ));
         push_where(&mut query, map, item_query, &kinds)?;
         push_order(&mut query, map, item_query.sort)?;
