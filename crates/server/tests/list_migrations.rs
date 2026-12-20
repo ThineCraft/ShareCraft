@@ -1109,6 +1109,57 @@ async fn drop_waits_for_lock() {
     assert!(!table_columns(&server, &table).await.contains(&old_physical));
 }
 
+/// A migration that is dropping is never failed by the retry window: it keeps trying, and
+/// finishes when the lock is free (Ruling 55).
+#[tokio::test]
+async fn a_drop_put_off_past_the_retry_window_stays_dropping_and_finishes() {
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let installed_clock = Arc::clone(&clock);
+    let server = spawn_server_config_without_workers(move |c| {
+        c.list_migration.copy_batch = 5;
+        c.list_migration.retry_clock = Some(installed_clock);
+    })
+    .await;
+    let w = world(&server, &texts(8, &[])).await;
+    let state = server.app_state().await;
+    replace(&server, &w).await;
+    let table = item_table(&server, w.list).await;
+    let old_physical = physical(&server, w.list, w.old).await.unwrap();
+    for _ in 0..50 {
+        let active = state.db().active_migrations(w.list).await.unwrap();
+        if step(&state, &active[0]).await.unwrap() == MigrationState::Dropping {
+            break;
+        }
+    }
+    assert_eq!(migration(&server, w.list).await.0, "dropping");
+
+    let pool = server.records_db().test_pool().clone();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "lock table {table} in access share mode"
+    )))
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    // The first put-off, then a clock that has moved past the window, and a put-off again.
+    assert!(!advance(&state).await.unwrap(), "no progress while locked");
+    clock.fetch_add(
+        migrate::RETRY_WINDOW.as_millis() as u64 + 1_000,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    assert!(!advance(&state).await.unwrap(), "no progress while locked");
+    assert!(!advance(&state).await.unwrap(), "no progress while locked");
+    let (state_now, _, _, _, error) = migration(&server, w.list).await;
+    assert_eq!(state_now, "dropping", "{error:?}");
+    assert_eq!(error, None);
+    assert!(table_columns(&server, &table).await.contains(&old_physical));
+
+    holder.rollback().await.unwrap();
+    assert!(advance(&state).await.unwrap());
+    assert_eq!(migration(&server, w.list).await.0, "done");
+    assert!(!table_columns(&server, &table).await.contains(&old_physical));
+}
+
 /// A list of invoices with an "Amount" (text) and a "Title", the currency column that will replace
 /// the amount, and items "n" with title "T n". The amount is read-only in the new type when
 /// `read_only`. The kind change is made and has switched.

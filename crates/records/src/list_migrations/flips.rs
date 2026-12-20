@@ -690,14 +690,16 @@ impl Db {
         rows.iter().map(migration_from_row).collect()
     }
 
-    /// The list's finished flips, oldest first.
+    /// The list's finished flips, oldest first. A flip counts from its switch: the migration that
+    /// is dropping its old places has switched already.
     ///
     /// # Errors
     /// The database error.
     pub async fn finished_flips(&self, list: Uuid) -> Result<Vec<GroupFlip>, DbError> {
         let rows: Vec<(Uuid, Value)> = sqlx::query_as(
             "select old_id, rule from list_migrations \
-             where list_id = $1 and kind = 'group' and state = 'done' and retired_at is null \
+             where list_id = $1 and kind = 'group' and state in ('dropping', 'done') \
+               and retired_at is null \
                and coalesce((rule ->> 'moved')::boolean, false) = false \
              order by created_at, id",
         )

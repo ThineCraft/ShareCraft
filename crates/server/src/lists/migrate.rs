@@ -390,7 +390,12 @@ async fn step_once(
             Ok((after.map_or(migration.state, |after| after.state), worked))
         }
         Err(Trouble::Retry) => {
-            if put_off(state, migration.id) >= state.config().list_migration.retry_window {
+            // A migration that is dropping has switched: its data is where it is going, and only
+            // the old column is left to drop. It keeps trying (D208, Ruling 55), whatever holds
+            // the table, and is never failed by the window.
+            if migration.state != MigrationState::Dropping
+                && put_off(state, migration.id) >= state.config().list_migration.retry_window
+            {
                 // A lasting trouble: stop, so the job moves on and Retry can start it again.
                 progressed(migration.id);
                 fail(state, &migration, RETRIES_EXHAUSTED).await?;
