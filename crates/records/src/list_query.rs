@@ -15,6 +15,11 @@ use uuid::Uuid;
 use crate::list_tables::{page_item, safe_column, safe_table};
 use crate::{ColumnMap, Db, DbError, ListMap, group_table, item_table};
 
+/// The start of the condition that keeps only flagged items; the list id and `)` follow.
+#[doc(hidden)]
+pub const FLAGGED_ROWS_SQL: &str =
+    "item_row.id in (select flag.item_id from list_item_flags flag where flag.list_id = ";
+
 /// The variable parts of one list-view query.
 pub struct ItemQuery<'a> {
     /// Typed column filters.
@@ -31,6 +36,9 @@ pub struct ItemQuery<'a> {
     pub zone: &'a TimeZone,
     /// The instant from which relative dates are measured.
     pub now: Timestamp,
+    /// Only the items that carry a flag (the row's `unconverted` marker). It is a condition of
+    /// the page asking, never one of a stored view.
+    pub flagged: bool,
 }
 
 /// One filtered page, its total, and the view's live pinned rows.
@@ -365,6 +373,16 @@ fn push_where(
 ) -> Result<(), QueryError> {
     let filters = mapped_filters(map, item_query.filters, kinds)?;
     query.push(" where item_row.deleted_at is null");
+    if item_query.flagged {
+        // The flags table is the source of the item row's `unconverted` marker (they are changed
+        // together, in one transaction), so "has a flag" is the marked set; asking the flags
+        // table by its primary key (list, item) reads only the flagged items, not the item table.
+        query
+            .push(" and ")
+            .push(FLAGGED_ROWS_SQL)
+            .push_bind(map.list)
+            .push(")");
+    }
     if !item_query.pinned.is_empty() {
         query
             .push(" and item_row.id <> all(")
@@ -471,16 +489,20 @@ impl Db {
         }
         let numeric_json = self.item_json_overlay(map).await?;
 
+        // The page reads the table in the order asked for and stops after `offset + limit` rows,
+        // so PostgreSQL can walk an index on the sorted column (with an incremental sort for the
+        // tie-breakers) instead of numbering the whole list. The total is a separate count.
         let mut query = QueryBuilder::<Postgres>::new(format!(
-            "with filtered_rows as materialized (select item_row.* from {table} item_row"
-        ));
-        push_where(&mut query, map, item_query, &kinds)?;
-        query.push(format!(
-            "), paged_rows as (select to_jsonb(item_row) || {numeric_json} as body, \
+            "with paged_rows as (select to_jsonb(item_row) || {numeric_json} as body, \
              row_number() over ("
         ));
+        // The numbering says its order in full (it only numbers the page's own rows), so the
+        // page's order does not rest on a subquery's order being kept.
         push_order(&mut query, map, item_query.sort)?;
-        query.push(") as position from filtered_rows item_row");
+        query.push(format!(
+            ") as position from (select item_row.* from {table} item_row"
+        ));
+        push_where(&mut query, map, item_query, &kinds)?;
         push_order(&mut query, map, item_query.sort)?;
         query
             .push(" offset ")
@@ -488,7 +510,7 @@ impl Db {
             .push(" limit ")
             .push_bind(item_query.limit)
             .push(format!(
-                "), pinned_rows as (select to_jsonb(item_row) || {numeric_json} as body, \
+                ") item_row), pinned_rows as (select to_jsonb(item_row) || {numeric_json} as body, \
                  array_position("
             ))
             .push_bind(item_query.pinned.to_vec())
@@ -501,12 +523,19 @@ impl Db {
                 ")) select \
                  coalesce((select jsonb_agg(body order by position) from paged_rows), \
                           '[]'::jsonb), \
-                 (select count(*) from filtered_rows), \
                  coalesce((select jsonb_agg(body order by position) from pinned_rows), \
                           '[]'::jsonb)",
             );
-        let (items, total, pinned): (Value, i64, Value) = query
+        let mut count =
+            QueryBuilder::<Postgres>::new(format!("select count(*) from {table} item_row"));
+        push_where(&mut count, map, item_query, &kinds)?;
+        let (items, pinned): (Value, Value) = query
             .build_query_as()
+            .fetch_one(self.pool())
+            .await
+            .map_err(DbError::from)?;
+        let total: i64 = count
+            .build_query_scalar()
             .fetch_one(self.pool())
             .await
             .map_err(DbError::from)?;
@@ -686,6 +715,10 @@ mod tests {
                 (built_group, group(built_group, Some(2))),
                 (unbuilt_group, group(unbuilt_group, None)),
             ]),
+            rules: Vec::new(),
+            refill_pending: false,
+            flips: Vec::new(),
+            moves: Vec::new(),
         };
         (map, [single, multiple, grouped, unbuilt])
     }

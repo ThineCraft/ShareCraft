@@ -3,12 +3,14 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use records::Editor;
 
 use crate::deployment::Deployment;
 use crate::graph::GraphBases;
+use crate::lists::migrate::{COPY_BATCH, CopyPause, RETRY_WINDOW};
 use crate::secret_provider::SecretProviderSettings;
 
 /// Address used when `SHARECRAFT_ADDR` is not set.
@@ -143,7 +145,63 @@ pub struct Config {
     pub github_move_retries: u32,
     /// ... before its entries wait this long (60 seconds, D180).
     pub github_move_wait: Duration,
+    /// How list column migrations run. People using ShareCraft never change it; tests do.
+    pub list_migration: ListMigrationSettings,
 }
+
+/// How list column migrations copy. No environment variable reads these.
+#[derive(Clone, Debug)]
+pub struct ListMigrationSettings {
+    /// Rows converted in one batch (`COPY_BATCH`, 2,000).
+    pub copy_batch: usize,
+    /// A test hook that holds the first batch after it is read, `None` in production.
+    pub after_read: Option<Arc<CopyPause>>,
+    /// How long one migration may be put off (a lock not to be had, a type or Git history that
+    /// cannot be read) with no progress before it stops as `failed` (`RETRY_WINDOW`, 150 s).
+    pub retry_window: std::time::Duration,
+    /// A test clock: milliseconds added to the time the retry window is measured by. `None` in
+    /// production.
+    pub retry_clock: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// A test hook: the type of this list reads as unreadable, as if its Git object were missing.
+    /// `None` in production.
+    pub unreadable_list: Option<Arc<std::sync::Mutex<Option<uuid::Uuid>>>>,
+}
+
+impl Default for ListMigrationSettings {
+    fn default() -> Self {
+        Self {
+            copy_batch: COPY_BATCH,
+            after_read: None,
+            retry_window: RETRY_WINDOW,
+            retry_clock: None,
+            unreadable_list: None,
+        }
+    }
+}
+
+impl PartialEq for ListMigrationSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.copy_batch == other.copy_batch
+            && self.retry_window == other.retry_window
+            && match (&self.retry_clock, &other.retry_clock) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+            && match (&self.unreadable_list, &other.unreadable_list) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+            && match (&self.after_read, &other.after_read) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ListMigrationSettings {}
 
 /// What the environment says about the setup client (D103).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -492,6 +550,7 @@ impl Config {
             github_room_commit_every: Duration::from_secs(10 * 60),
             github_move_retries: 5,
             github_move_wait: Duration::from_secs(60),
+            list_migration: ListMigrationSettings::default(),
         })
     }
 }

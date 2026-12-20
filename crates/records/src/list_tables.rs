@@ -6,11 +6,19 @@ use collab_core::ids::{NodeId, UserId};
 use revisions::ColumnKind;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Postgres, QueryBuilder, Row, Transaction};
+use table_core::convert::ConvertRule;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::events::record;
-use crate::{AccessError, Db, DbError, NewEvent, NodeKind, Perms};
+use crate::list_migrations::unfinished_classes_on;
+use crate::{
+    AccessError, Db, DbError, FieldMove, Flag, FlipSpec, GroupFlip, NewEvent, NodeKind, Perms,
+    RuleKind,
+};
+
+/// How many flags a switched-off rule takes off items in one transaction.
+const CLEAR_BATCH: i64 = 10_000;
 
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 const QUERY_CANCELED: &str = "57014";
@@ -260,6 +268,19 @@ pub struct ListMap {
     pub columns: HashMap<Uuid, ColumnMap>,
     /// Group mappings by group identifier.
     pub groups: HashMap<Uuid, GroupMap>,
+    /// The rules that were switched on for a column and finished flagging the items that broke
+    /// them. A plan that sees a rule wanted and not here starts it; one that sees a rule here
+    /// and not wanted clears it.
+    pub rules: Vec<(Uuid, RuleKind)>,
+    /// Whether a refill of the item rows from Git is still to be done (columns were added): rule
+    /// scans wait for it, or they would judge empty rows that are about to be filled.
+    pub refill_pending: bool,
+    /// The group flips (single to repeating or back) that are finished, oldest first: a rebuild
+    /// from Git reads an item saved before one in the shape the group had then.
+    pub flips: Vec<GroupFlip>,
+    /// The moves of fields between the item level and a repeating group that are switched in,
+    /// oldest first: a rebuild from Git reads an item saved before one in the old shape.
+    pub moves: Vec<FieldMove>,
 }
 
 /// One value bound into a generated list column.
@@ -300,6 +321,16 @@ pub struct GroupRow {
     pub values: Vec<(String, SqlValue)>,
 }
 
+/// The entries a save writes into the new group table of a group flip that is copying: the item's
+/// rows in that table are replaced by `rows`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DualGroup {
+    /// The generated group table, which the group's map does not name yet.
+    pub table: String,
+    /// The item's entries there, none when the group has no value.
+    pub rows: Vec<GroupRow>,
+}
+
 /// The generated item row and repeating-group rows for one complete item.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowSet {
@@ -319,6 +350,21 @@ pub struct RowSet {
     pub item: Vec<(String, SqlValue)>,
     /// Complete repeating-group rows.
     pub groups: Vec<GroupRow>,
+    /// Converted values for the new columns of migrations that are copying, written in the same
+    /// statement as `item`: physical column and value.
+    pub dual: Vec<(String, SqlValue)>,
+    /// The entries of the new group tables of group flips that are copying, written with the
+    /// item's own group rows.
+    pub dual_groups: Vec<DualGroup>,
+    /// The `unconverted` flags this item has for the columns in `flag_scope`.
+    pub flags: Vec<Flag>,
+    /// The columns whose `unconverted` flag this row set decides: a flag on one of them that is
+    /// not in `flags` is cleared.
+    pub flag_scope: Vec<Uuid>,
+    /// The unfinished migrations the rows were made with: each id, and whether it still writes
+    /// both columns (before its switch). A save is refused if they differ inside its transaction.
+    /// A repair passes `Some` too, built from the migrations it read when it made the rows.
+    pub planned: Option<Vec<(Uuid, bool)>>,
 }
 
 /// One authoritative item row prepared for a batched list repair transaction.
@@ -339,14 +385,15 @@ async fn insert_repaired_item(
     table: &str,
     physicals: &HashMap<Uuid, String>,
     repair: &ListItemRepair,
+    marked: bool,
 ) -> Result<(), DbError> {
     let rows = &repair.rows;
     let type_version = i32::try_from(rows.type_version).map_err(DbError::new)?;
     let mut item_query = QueryBuilder::<Postgres>::new(format!(
         "insert into {table} (id, version, type_version, created_at, created_by, \
-         modified_at, modified_by, deleted_at, bin_stage, deleted_with"
+         modified_at, modified_by, deleted_at, bin_stage, deleted_with, unconverted"
     ));
-    for (column, _) in &rows.item {
+    for (column, _) in rows.item.iter().chain(&rows.dual) {
         item_query.push(", ").push(column);
     }
     item_query.push(") values (");
@@ -369,14 +416,24 @@ async fn insert_repaired_item(
         .push("::timestamptz, ")
         .push_bind(repair.bin_stage)
         .push(", ")
-        .push_bind(repair.deleted_at.as_ref().map(|_| rows.id));
-    for (column, value) in &rows.item {
+        .push_bind(repair.deleted_at.as_ref().map(|_| rows.id))
+        .push(", ")
+        .push_bind(marked);
+    for (column, value) in rows.item.iter().chain(&rows.dual) {
         item_query.push(", ");
         set_value(&mut item_query, column, value)
             .map_err(|error| DbError::new(error.to_string()))?;
     }
     item_query.push(")").build().execute(&mut **tx).await?;
 
+    for dual in &rows.dual_groups {
+        if !safe_table(&dual.table) {
+            return Err(DbError::new("unsafe generated group table identifier"));
+        }
+        for group in &dual.rows {
+            insert_entry(tx, &dual.table, rows.id, group).await?;
+        }
+    }
     for group in &rows.groups {
         let physical = physicals
             .get(&group.group)
@@ -403,6 +460,36 @@ async fn insert_repaired_item(
         }
         group_query.push(")").build().execute(&mut **tx).await?;
     }
+    Ok(())
+}
+
+/// Inserts one entry row into a group table, in the shape the item's own group rows have.
+async fn insert_entry(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &str,
+    item: Uuid,
+    group: &GroupRow,
+) -> Result<(), DbError> {
+    let mut query = QueryBuilder::<Postgres>::new(format!(
+        "insert into {table} (id, item_id, parent_entry_id, pos"
+    ));
+    for (column, _) in &group.values {
+        query.push(", ").push(column);
+    }
+    query.push(") values (");
+    query
+        .push_bind(group.id)
+        .push(", ")
+        .push_bind(item)
+        .push(", ")
+        .push_bind(group.parent_entry_id)
+        .push(", ")
+        .push_bind(group.pos);
+    for (column, value) in &group.values {
+        query.push(", ");
+        set_value(&mut query, column, value).map_err(|error| DbError::new(error.to_string()))?;
+    }
+    query.push(")").build().execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -484,8 +571,19 @@ pub enum WriteRefused {
     CommitOutcomeUnknown(DbError),
 }
 
+/// A physical column in an item or group table, as a migration reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Location {
+    /// The list item-table number.
+    pub table_no: i32,
+    /// The generated field-column number.
+    pub column_no: i32,
+    /// The containing repeating group, if any.
+    pub group: Option<Uuid>,
+}
+
 /// One independently applied physical-structure operation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum StructureStep {
     /// Create the list's base item table.
     CreateItemTable {
@@ -574,6 +672,71 @@ pub enum StructureStep {
         /// The mapping to remove.
         map: GroupMap,
     },
+    /// Start copying a replaced column into its replacement.
+    ///
+    /// Adds the replacement's physical column and records the migration in one transaction. The
+    /// column map is not touched: the list keeps being served from the old column until the
+    /// migration switches.
+    StartMigration {
+        /// The list.
+        list: Uuid,
+        /// The column being replaced, mapped now.
+        old: Uuid,
+        /// The replacing column, not mapped yet.
+        new: Uuid,
+        /// How the old values become the new ones.
+        rule: ConvertRule,
+        /// Where the old values are.
+        source: Location,
+        /// The number of the new physical column.
+        target_column_no: i32,
+        /// The new physical column's PostgreSQL type.
+        pg_type: String,
+        /// Whether the new column has a paired shown-text column.
+        shown: bool,
+        /// The containing repeating group of the new column, if any.
+        group: Option<Uuid>,
+    },
+    /// Start flagging the items that break a rule a column has newly been given.
+    ///
+    /// Records a `rule` migration in one transaction and does nothing else: the migration worker
+    /// scans the column in batches, flags the items, and for `unique` builds the index last. A
+    /// column that already has such a migration unfinished is left as it is.
+    FlagRule {
+        /// The list item-table number.
+        table_no: i32,
+        /// The column the rule is on, in the item table.
+        column: Uuid,
+        /// Its physical name, `c_<n>`.
+        physical: String,
+        /// The rule.
+        rule: RuleKind,
+    },
+    /// Switch a rule off for a column: stop its scan, take its flags off the items in batches and
+    /// forget that it was applied.
+    ClearRule {
+        /// The list item-table number.
+        table_no: i32,
+        /// The column the rule was on.
+        column: Uuid,
+        /// The rule.
+        rule: RuleKind,
+    },
+    /// Start switching a group between single and repeating.
+    ///
+    /// Makes the group's new places (its table, or new item-table columns) and records the
+    /// migration in one transaction. Nothing is mapped: the list keeps being served in the old
+    /// shape until the migration switches (see `list_migrations::flips`).
+    StartGroupFlip {
+        /// The list.
+        list: Uuid,
+        /// The list item-table number.
+        table_no: i32,
+        /// The group.
+        group: Uuid,
+        /// What the flip does: its direction, the group table's number and the fields' numbers.
+        spec: FlipSpec,
+    },
 }
 
 impl StructureStep {
@@ -660,8 +823,10 @@ impl StructureStep {
                 );
                 let qualifier = if *unique { "unique " } else { "" };
                 let how = if *concurrently { "concurrently " } else { "" };
+                // The rows the unique index leaves out are the deleted ones and the flagged ones
+                // (a flagged duplicate waits for its owner to correct it).
                 let predicate = if *unique && group_no.is_none() {
-                    " where deleted_at is null"
+                    " where deleted_at is null and not unconverted"
                 } else {
                     ""
                 };
@@ -718,6 +883,27 @@ impl StructureStep {
             Self::DropGroup { table_no, map } => map
                 .group_no
                 .map(|group_no| format!("drop table {}", group_table(*table_no, group_no))),
+            Self::StartMigration {
+                source,
+                target_column_no,
+                pg_type,
+                shown,
+                ..
+            } => {
+                let mut sql = format!(
+                    "alter table {} add column {} {pg_type}",
+                    item_table(source.table_no),
+                    column_name(*target_column_no)
+                );
+                if *shown {
+                    sql.push_str(&format!(
+                        ", add column {} text",
+                        shown_name(*target_column_no)
+                    ));
+                }
+                Some(sql)
+            }
+            Self::FlagRule { .. } | Self::ClearRule { .. } | Self::StartGroupFlip { .. } => None,
         }
     }
 
@@ -744,12 +930,18 @@ impl StructureStep {
         )
     }
 
-    /// Whether the step only adds an index, so the list can store items without it.
+    /// Whether the step only adds an index (or starts or clears a rule on the items already
+    /// stored), so the list can store items without it.
     #[must_use]
     pub fn index(&self) -> bool {
         matches!(
             self,
-            Self::CreateIndex { .. } | Self::DropIndex { .. } | Self::CreateGroupIndex { .. }
+            Self::CreateIndex { .. }
+                | Self::DropIndex { .. }
+                | Self::CreateGroupIndex { .. }
+                | Self::FlagRule { .. }
+                | Self::ClearRule { .. }
+                | Self::StartGroupFlip { .. }
         )
     }
 
@@ -802,14 +994,19 @@ impl StructureStep {
     pub fn counts(&self) -> (usize, usize, usize, usize) {
         match self {
             Self::CreateItemTable { .. } | Self::AddGroup { .. } => (0, 0, 1, 0),
-            Self::AddColumn { .. } => (1, 0, 0, 0),
+            Self::AddColumn { .. } | Self::StartMigration { .. } => (1, 0, 0, 0),
             Self::DropColumn { .. } => (0, 1, 0, 0),
             Self::DropGroup { map, .. } if map.repeating => (0, 0, 0, 1),
             Self::RecordGroup { .. }
             | Self::CreateIndex { .. }
             | Self::DropIndex { .. }
             | Self::CreateGroupIndex { .. }
-            | Self::DropGroup { .. } => (0, 0, 0, 0),
+            | Self::DropGroup { .. }
+            | Self::FlagRule { .. }
+            | Self::ClearRule { .. }
+            // The group's table and columns are not counted: nothing is refilled from Git for a
+            // flip, the copy fills them.
+            | Self::StartGroupFlip { .. } => (0, 0, 0, 0),
         }
     }
 }
@@ -1282,6 +1479,7 @@ impl Db {
                 .rows
                 .item
                 .iter()
+                .chain(&repair.rows.dual)
                 .any(|(column, _)| !safe_column(column))
                 || repair
                     .rows
@@ -1328,6 +1526,13 @@ impl Db {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+            sqlx::query(
+                "delete from list_item_flags where list_id = $1 and not (item_id = any($2))",
+            )
+            .bind(list)
+            .bind(keep)
+            .execute(&mut *tx)
+            .await?;
         } else if !removed.is_empty() {
             deleted += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "delete from {table} where id = any($1)"
@@ -1336,6 +1541,11 @@ impl Db {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+            sqlx::query("delete from list_item_flags where list_id = $1 and item_id = any($2)")
+                .bind(list)
+                .bind(removed)
+                .execute(&mut *tx)
+                .await?;
         }
         let rewritten = items
             .iter()
@@ -1349,8 +1559,59 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         }
+        // The rows were made again, so their `unconverted` flags are made again from the
+        // values: the flags a rewritten item had are replaced by the ones its values give now.
+        sqlx::query(
+            "delete from list_item_flags \
+             where list_id = $1 and item_id = any($2) and reason = 'unconverted'",
+        )
+        .bind(list)
+        .bind(&rewritten)
+        .execute(&mut *tx)
+        .await?;
+        // A row with any flag (the required and unique ones stay) goes in marked, so a flagged
+        // duplicate is outside the unique index while its row is made again.
+        let mut flagged: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+            "select distinct item_id from list_item_flags \
+             where list_id = $1 and item_id = any($2)",
+        )
+        .bind(list)
+        .bind(&rewritten)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        flagged.extend(
+            items
+                .iter()
+                .filter(|repair| !repair.rows.flags.is_empty())
+                .map(|repair| repair.rows.id),
+        );
         for repair in items {
-            insert_repaired_item(&mut tx, &table, &physicals, repair).await?;
+            let marked = flagged.contains(&repair.rows.id);
+            insert_repaired_item(&mut tx, &table, &physicals, repair, marked).await?;
+        }
+        if !rewritten.is_empty() {
+            let flags: Vec<Flag> = items
+                .iter()
+                .flat_map(|repair| repair.rows.flags.iter().cloned())
+                .collect();
+            if !flags.is_empty() {
+                sqlx::query("set local lock_timeout = '2s'")
+                    .execute(&mut *tx)
+                    .await?;
+                Db::flag_items_on(&mut tx, list, &flags).await?;
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "update {table} set unconverted = exists \
+                     (select 1 from list_item_flags \
+                      where list_id = $1 and item_id = {table}.id) \
+                 where id = any($2)"
+            )))
+            .bind(list)
+            .bind(&rewritten)
+            .execute(&mut *tx)
+            .await?;
         }
         sqlx::query(
             "update lists set synced_tip = $2, unavailable = false, \
@@ -1411,19 +1672,27 @@ impl Db {
         if map.list != list {
             return Err(DbError::new("lookup map belongs to another list"));
         }
-        let column = map
-            .columns
-            .get(&shown)
-            .filter(|column| column.group.is_none())
-            .ok_or_else(|| DbError::new("lookup shown column is not on the item"))?;
-        let physical = if column.shown() {
-            shown_name(column.column_no)
-        } else {
-            column_name(column.column_no)
+        let (table, physical) = match map.columns.get(&shown) {
+            Some(column) if column.group.is_none() => (
+                item_table(map.table_no),
+                if column.shown() {
+                    shown_name(column.column_no)
+                } else {
+                    column_name(column.column_no)
+                },
+            ),
+            Some(_) => return Err(DbError::new("lookup shown column is not on the item")),
+            // The column the lookup names was replaced: its replacement shows the text.
+            None => {
+                let source = self
+                    .shown_source(list, shown)
+                    .await?
+                    .ok_or_else(|| DbError::new("lookup shown column is not on the item"))?;
+                (source.table, source.text)
+            }
         };
         let value: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "select {physical}::text from {} where id = $1 and deleted_at is null",
-            item_table(map.table_no)
+            "select {physical}::text from {table} where id = $1 and deleted_at is null"
         )))
         .bind(item)
         .fetch_optional(self.pool())
@@ -1501,12 +1770,18 @@ impl Db {
         }
         let table = item_table(table_no);
         if !safe_table(&table)
-            || rows.item.iter().any(|(column, _)| !safe_column(column))
+            || rows
+                .item
+                .iter()
+                .chain(&rows.dual)
+                .any(|(column, _)| !safe_column(column))
             || rows
                 .groups
                 .iter()
+                .chain(rows.dual_groups.iter().flat_map(|dual| &dual.rows))
                 .flat_map(|group| &group.values)
                 .any(|(column, _)| !safe_column(column))
+            || rows.dual_groups.iter().any(|dual| !safe_table(&dual.table))
         {
             return Err(failed(DbError::new(
                 "unsafe generated identifier in list item rows",
@@ -1528,7 +1803,7 @@ impl Db {
             "insert into {table} (id, version, type_version, created_at, created_by, \
              modified_at, modified_by"
         ));
-        for (column, _) in &rows.item {
+        for (column, _) in rows.item.iter().chain(&rows.dual) {
             item_query.push(", ").push(column);
         }
         item_query.push(") values (");
@@ -1546,7 +1821,7 @@ impl Db {
             .push_bind(&rows.modified_at)
             .push("::timestamptz, ")
             .push_bind(rows.modified_by);
-        for (column, value) in &rows.item {
+        for (column, value) in rows.item.iter().chain(&rows.dual) {
             item_query.push(", ");
             set_value(&mut item_query, column, value)?;
         }
@@ -1555,7 +1830,7 @@ impl Db {
             version = excluded.version, type_version = excluded.type_version, \
             modified_at = excluded.modified_at, modified_by = excluded.modified_by",
         );
-        for (column, _) in &rows.item {
+        for (column, _) in rows.item.iter().chain(&rows.dual) {
             item_query
                 .push(", ")
                 .push(column)
@@ -1563,6 +1838,17 @@ impl Db {
                 .push(column);
         }
         classify(item_query.build().execute(&mut *tx).await)?;
+        // The rows were made with the migrations the caller saw. If that set has changed (one
+        // started, switched or ended since), the save is refused as `structure_pending` and taken
+        // back. The switch touches no item rows: what keeps a copy correct against a save is the
+        // dual write above, which puts the converted value into the new column in this same
+        // statement.
+        if let Some(planned) = &rows.planned {
+            let now = unfinished_classes_on(&mut tx, list).await.map_err(failed)?;
+            if &now != planned {
+                return Err(WriteRefused::StructurePending);
+            }
+        }
         let mappings: Vec<(Uuid, String)> = sqlx::query_as(
             "select group_id, physical from list_group_map \
              where list_id = $1 and physical is not null",
@@ -1585,6 +1871,23 @@ impl Db {
                 .execute(&mut *tx)
                 .await,
             )?;
+        }
+        // The new group tables of flips that are copying: this save's entries replace the item's.
+        for dual in &rows.dual_groups {
+            classify(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "delete from {} where item_id = $1",
+                    dual.table
+                )))
+                .bind(rows.id)
+                .execute(&mut *tx)
+                .await,
+            )?;
+            for group in &dual.rows {
+                insert_entry(&mut tx, &dual.table, rows.id, group)
+                    .await
+                    .map_err(failed)?;
+            }
         }
         let physicals: HashMap<Uuid, String> = mappings.into_iter().collect();
         for group in &rows.groups {
@@ -1623,6 +1926,31 @@ impl Db {
                 }
                 result => result?,
             }
+        }
+        if !rows.flag_scope.is_empty() || !rows.flags.is_empty() {
+            // The save decides this item's flags for the columns in scope: the ones it still has
+            // trouble with are (re)flagged, the others cleared.
+            sqlx::query("set local lock_timeout = '2s'")
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            let still: Vec<Uuid> = rows.flags.iter().map(|flag| flag.column).collect();
+            let cleared: Vec<Uuid> = rows
+                .flag_scope
+                .iter()
+                .filter(|column| !still.contains(column))
+                .copied()
+                .collect();
+            if !cleared.is_empty() {
+                // Lowering the marker puts the row under a unique index: a value another item
+                // has is refused here, as it is when the row is written.
+                crate::list_migrations::clear_flags_raw(&mut tx, list, rows.id, &cleared)
+                    .await
+                    .map_err(classify_error)?;
+            }
+            Db::flag_items_on(&mut tx, list, &rows.flags)
+                .await
+                .map_err(failed)?;
         }
         record(&mut tx, event).await.map_err(failed)?;
         classify(
@@ -1846,6 +2174,14 @@ impl Db {
             );
         }
 
+        let rules = self.applied_rules(list).await?;
+        let flips = self.finished_flips(list).await?;
+        let moves = self.finished_moves(list).await?;
+        let refill_pending: bool =
+            sqlx::query_scalar("select refill_generation is not null from lists where id = $1")
+                .bind(list)
+                .fetch_one(self.pool())
+                .await?;
         Ok(ListMap {
             list,
             table_no,
@@ -1855,6 +2191,10 @@ impl Db {
             item_exists,
             columns,
             groups,
+            rules,
+            refill_pending,
+            flips,
+            moves,
         })
     }
 
@@ -2157,12 +2497,7 @@ impl Db {
                     if error.code().as_deref() == Some(UNIQUE_VIOLATION)
                         && step.duplicate_unique_column().is_some() =>
                 {
-                    if let Some(column) = step.duplicate_unique_column() {
-                        eprintln!(
-                            "sharecraft-records: warning: unique index for list {list} column \
-                             {column} was not created because existing values are duplicates"
-                        );
-                    }
+                    self.flag_duplicates(list, step).await?;
                 }
                 Err(error) => return Err(DbError::from(error)),
             }
@@ -2181,6 +2516,118 @@ impl Db {
         .fetch_optional(self.pool())
         .await?;
         Ok(next_generation.map_or(Applied::Done, |generation| Applied::Changed { generation }))
+    }
+
+    /// A unique index was refused because the column already has duplicates. In the item table
+    /// that starts the `unique` rule: the migration worker flags every duplicate but the earliest
+    /// created and then builds the index over the rest. In a repeating group's table nothing
+    /// flags an entry yet (part D); the index waits for the values to differ.
+    async fn flag_duplicates(&self, list: Uuid, step: &StructureStep) -> Result<(), DbError> {
+        match step {
+            StructureStep::CreateIndex {
+                table_no,
+                group_no: None,
+                column,
+                column_no,
+                ..
+            } => {
+                self.start_rule(
+                    list,
+                    *table_no,
+                    *column,
+                    &column_name(*column_no),
+                    RuleKind::Unique,
+                )
+                .await?;
+            }
+            StructureStep::CreateIndex {
+                column,
+                group_no: Some(_),
+                ..
+            } => {
+                eprintln!(
+                    "sharecraft-records: warning: unique index for list {list} column {column} \
+                     in a repeating group was not created because existing values are duplicates"
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Records a `rule` migration for an item-table column, counting its rows first (the count
+    /// is made before any lock is taken). One already running for the column is left as it is.
+    async fn start_rule(
+        &self,
+        list: Uuid,
+        table_no: i32,
+        column: Uuid,
+        physical: &str,
+        rule: RuleKind,
+    ) -> Result<(), sqlx::Error> {
+        let table = item_table(table_no);
+        if !safe_table(&table) || !safe_column(physical) {
+            return Err(sqlx::Error::Protocol(
+                "unsafe generated identifier in a list rule".into(),
+            ));
+        }
+        let total: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+                .fetch_one(self.pool())
+                .await?;
+        let place = json!({ "table": table, "physical": physical, "group_id": null });
+        let migration = crate::NewMigration {
+            id: Uuid::new_v4(),
+            list,
+            job: None,
+            kind: "rule".to_owned(),
+            old_id: column,
+            new_id: column,
+            rule: json!({ "rule_kind": rule.as_str() }),
+            source: place.clone(),
+            target: place,
+            total,
+        };
+        let mut transaction = self.pool().begin().await?;
+        Db::start_migration_on(&mut transaction, &migration)
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        transaction.commit().await
+    }
+
+    /// Switches a rule off: see [`Db::clear_rule`]. A unique rule's index is dropped too.
+    async fn stop_rule(
+        &self,
+        list: Uuid,
+        table_no: i32,
+        column: Uuid,
+        rule: RuleKind,
+    ) -> Result<(), sqlx::Error> {
+        self.clear_rule(list, table_no, column, rule, CLEAR_BATCH)
+            .await?;
+        if rule != RuleKind::Unique {
+            return Ok(());
+        }
+        let physical: Option<String> = sqlx::query_scalar(
+            "select physical from list_column_map where list_id = $1 and column_id = $2",
+        )
+        .bind(list)
+        .bind(column)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(number) = physical.and_then(|physical| number_after(&physical, "c_").ok()) else {
+            return Ok(());
+        };
+        let mut connection = self.pool().acquire().await?.detach();
+        sqlx::query("set lock_timeout = '2s'")
+            .execute(&mut connection)
+            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "drop index concurrently if exists lt_{table_no}_c_{number}_ux"
+        )))
+        .execute(&mut connection)
+        .await?;
+        Ok(())
     }
 
     async fn apply_concurrent_step(&self, step: &StructureStep) -> Result<(), sqlx::Error> {
@@ -2219,6 +2666,43 @@ impl Db {
         list: Uuid,
         step: &StructureStep,
     ) -> Result<(), sqlx::Error> {
+        match step {
+            StructureStep::FlagRule {
+                table_no,
+                column,
+                physical,
+                rule,
+            } => {
+                return self
+                    .start_rule(list, *table_no, *column, physical, *rule)
+                    .await;
+            }
+            StructureStep::ClearRule {
+                table_no,
+                column,
+                rule,
+            } => return self.stop_rule(list, *table_no, *column, *rule).await,
+            StructureStep::StartGroupFlip {
+                table_no,
+                group,
+                spec,
+                ..
+            } => return self.start_group_flip(list, *table_no, *group, spec).await,
+            _ => {}
+        }
+        // Counted before the column is added: the ALTER's exclusive lock would block every reader
+        // for the length of a full count. Rows saved meanwhile make `copied` pass `total` a little.
+        let total = match step {
+            StructureStep::StartMigration { source, .. } => Some(
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "select count(*) from {}",
+                    item_table(source.table_no)
+                )))
+                .fetch_one(self.pool())
+                .await?,
+            ),
+            _ => None,
+        };
         let mut transaction = self.pool().begin().await?;
         if step.sql().is_some() {
             sqlx::query("set local lock_timeout = '2s'")
@@ -2237,12 +2721,20 @@ impl Db {
                     .await?;
             }
         }
+        if let Some(total) = total {
+            record_migration(&mut transaction, list, step, total).await?;
+        }
         apply_map(&mut transaction, list, step).await?;
-        transaction.commit().await
+        transaction.commit().await?;
+        if let StructureStep::DropColumn { table_no, map, .. } = step {
+            // No item stays flagged for a column that is gone, and no rule scan of it goes on.
+            self.clear_column_flags(list, *table_no, map.column).await?;
+        }
+        Ok(())
     }
 }
 
-async fn drop_invalid_index(
+pub(crate) async fn drop_invalid_index(
     connection: &mut PgConnection,
     index_name: &str,
 ) -> Result<(), sqlx::Error> {
@@ -2313,12 +2805,81 @@ async fn apply_map(
                 .execute(&mut **transaction)
                 .await?;
         }
+        StructureStep::StartMigration {
+            target_column_no, ..
+        } => {
+            // The new column is not mapped until the switch; only its number is spent.
+            sqlx::query("update lists set next_column = greatest(next_column, $2) where id = $1")
+                .bind(list)
+                .bind(target_column_no + 1)
+                .execute(&mut **transaction)
+                .await?;
+        }
         StructureStep::CreateItemTable { .. }
         | StructureStep::CreateIndex { .. }
         | StructureStep::DropIndex { .. }
-        | StructureStep::CreateGroupIndex { .. } => {}
+        | StructureStep::CreateGroupIndex { .. }
+        | StructureStep::FlagRule { .. }
+        | StructureStep::ClearRule { .. }
+        | StructureStep::StartGroupFlip { .. } => {}
     }
     Ok(())
+}
+
+/// Records a started migration with its row count `total`, in the transaction that added its
+/// column.
+async fn record_migration(
+    transaction: &mut Transaction<'_, Postgres>,
+    list: Uuid,
+    step: &StructureStep,
+    total: i64,
+) -> Result<(), sqlx::Error> {
+    let StructureStep::StartMigration {
+        old,
+        new,
+        rule,
+        source,
+        target_column_no,
+        group,
+        ..
+    } = step
+    else {
+        return Ok(());
+    };
+    let table = item_table(source.table_no);
+    let rule =
+        serde_json::to_value(rule).map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    let location = |column_no: i32, group: Option<Uuid>| {
+        json!({
+            "table": table,
+            "physical": column_name(column_no),
+            "group_id": group,
+        })
+    };
+    let migration = crate::NewMigration {
+        id: Uuid::new_v4(),
+        list,
+        job: None,
+        kind: "column".to_owned(),
+        old_id: *old,
+        new_id: *new,
+        rule,
+        source: location(source.column_no, source.group),
+        target: location(*target_column_no, *group),
+        total,
+    };
+    // The column already has an unfinished migration: fail, so the transaction rolls back and no
+    // orphan physical column is left behind. The structure run retries later.
+    let started = Db::start_migration_on(transaction, &migration)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    if started {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(
+            "the column already has an unfinished migration".into(),
+        ))
+    }
 }
 
 async fn insert_group(
@@ -2363,7 +2924,7 @@ fn classify(
     }
 }
 
-fn classify_error(error: sqlx::Error) -> WriteRefused {
+pub(crate) fn classify_error(error: sqlx::Error) -> WriteRefused {
     if let sqlx::Error::Database(database) = &error
         && let Some(refusal) = classified_refusal(
             database.code().as_deref(),
@@ -2559,7 +3120,8 @@ mod tests {
 
     use crate::test_support::TestDb;
     use crate::{
-        Applied, ColumnMap, GroupMap, ListMap, StructureStep, group_table, item_table, pg_type,
+        Applied, ColumnMap, GroupMap, ListMap, Location, StructureStep, group_table, item_table,
+        pg_type,
     };
 
     use super::{
@@ -2649,6 +3211,7 @@ mod tests {
                 },
             },
             changed: None,
+            replaced_by: None,
         };
         let (data_type, shown) = pg_type(&hostile.kind);
         let step = StructureStep::add_column(17, None, column(hostile.id, 4, data_type), shown);
@@ -2679,7 +3242,7 @@ mod tests {
         assert_eq!(
             index_ddl,
             "create unique index concurrently lt_17_c_4_ux on lt_17 (c_4) \
-             where deleted_at is null"
+             where deleted_at is null and not unconverted"
         );
         assert_eq!(
             fresh_index_ddl,
@@ -2787,6 +3350,10 @@ mod tests {
             .into_iter()
             .collect(),
             groups: HashMap::new(),
+            rules: Vec::new(),
+            refill_pending: false,
+            flips: Vec::new(),
+            moves: Vec::new(),
         };
         let item = page_item(
             map.list,
@@ -3245,7 +3812,21 @@ mod tests {
             unique: true,
             concurrently: true,
         };
+        let index_count = || async {
+            let count: i64 = sqlx::query_scalar(
+                "select count(*) from pg_class class \
+                 join pg_namespace namespace on namespace.oid = class.relnamespace \
+                 where namespace.nspname = current_schema() and class.relname = $1",
+            )
+            .bind(format!("lt_{table_no}_c_1_ux"))
+            .fetch_one(test.db.test_pool())
+            .await
+            .expect("count fixed-name indexes");
+            count
+        };
 
+        // The duplicates are not an error and leave no half-made index: the column gets a
+        // `unique` rule migration, once however often the step is applied.
         for attempt in 1..=2 {
             assert_eq!(
                 apply_until_not_pending(&test, list, std::slice::from_ref(&step)).await,
@@ -3260,17 +3841,60 @@ mod tests {
                     .expect("usable list map")
                     .structure_pending
             );
-            let count: i64 = sqlx::query_scalar(
-                "select count(*) from pg_class class \
-                 join pg_namespace namespace on namespace.oid = class.relnamespace \
-                 where namespace.nspname = current_schema() and class.relname = $1",
-            )
-            .bind(format!("lt_{table_no}_c_1_ux"))
-            .fetch_one(test.db.test_pool())
-            .await
-            .expect("count fixed-name indexes");
-            assert_eq!(count, 0, "attempt {attempt}");
+            assert_eq!(index_count().await, 0, "attempt {attempt}");
+            let rules = test.db.active_migrations(list).await.expect("migrations");
+            assert_eq!(rules.len(), 1, "attempt {attempt}");
+            assert_eq!(rules[0].kind, "rule");
+            assert_eq!(rules[0].rule_kind(), Some(crate::RuleKind::Unique));
+            assert_eq!(rules[0].old_id, column_id);
+            assert_eq!(rules[0].total, 2);
         }
+
+        // The worker's part: the scan flags the duplicate that is not the earliest, and the
+        // index is built over the rest.
+        let migration = test
+            .db
+            .active_migrations(list)
+            .await
+            .expect("migrations")
+            .remove(0);
+        let batch = test
+            .db
+            .flag_rule_batch(&migration, crate::RuleKind::Unique, 10)
+            .await
+            .expect("scan");
+        assert_eq!((batch.scanned, batch.flagged), (2, 1));
+        let (flagged, marked): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select (select count(*) from list_item_flags where list_id = $1 \
+                 and reason = 'unique'), \
+                    (select count(*) from {} where unconverted)",
+            item_table(table_no)
+        )))
+        .bind(list)
+        .fetch_one(test.db.test_pool())
+        .await
+        .expect("count flags");
+        assert_eq!((flagged, marked), (1, 1));
+        let migration = test
+            .db
+            .migration(migration.id)
+            .await
+            .expect("migration")
+            .expect("migration row");
+        assert_eq!((migration.copied, migration.unconverted), (2, 1));
+        let again = test
+            .db
+            .flag_rule_batch(&migration, crate::RuleKind::Unique, 10)
+            .await
+            .expect("empty scan");
+        assert_eq!(again.scanned, 0);
+        assert!(
+            test.db
+                .create_rule_index(&migration)
+                .await
+                .expect("index over the unflagged rows")
+        );
+        assert_eq!(index_count().await, 1);
     }
 
     #[tokio::test]
@@ -3504,6 +4128,95 @@ mod tests {
         .expect("read physical columns");
         assert!(names.contains(&"c_1_shown".into()));
         assert!(names.contains(&"c_2_shown".into()));
+    }
+
+    #[tokio::test]
+    async fn second_start_for_the_same_column_rolls_back_its_physical_column() {
+        let test = TestDb::create().await;
+        let (list, table_no) = list(&test).await;
+        let old = Uuid::new_v4();
+        definition(
+            &test,
+            old,
+            "Amount",
+            &ColumnKind::Text {
+                multiline: false,
+                max_length: 255,
+            },
+        )
+        .await;
+        test.db
+            .apply_steps(
+                list,
+                0,
+                &[
+                    StructureStep::create_item_table(table_no),
+                    StructureStep::add_column(table_no, None, column(old, 1, "text"), false),
+                ],
+            )
+            .await
+            .expect("create the old column");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into {} (id, version, type_version, created_at, created_by, modified_at, \
+             modified_by, c_1) \
+             values ($1, 'one', 1, now(), $2, now(), $2, '12')",
+            item_table(table_no)
+        )))
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(test.db.test_pool())
+        .await
+        .expect("insert a row");
+        let start = |target_column_no: i32| StructureStep::StartMigration {
+            list,
+            old,
+            new: Uuid::new_v4(),
+            rule: table_core::convert::ConvertRule::Plain {
+                from: ColumnKind::Text {
+                    multiline: false,
+                    max_length: 255,
+                },
+                to: ColumnKind::Text {
+                    multiline: true,
+                    max_length: 255,
+                },
+            },
+            source: Location {
+                table_no,
+                column_no: 1,
+                group: None,
+            },
+            target_column_no,
+            pg_type: "text".into(),
+            shown: false,
+            group: None,
+        };
+
+        test.db
+            .apply_steps(list, 0, &[start(2)])
+            .await
+            .expect("first start");
+        let second = test.db.apply_steps(list, 0, &[start(3)]).await;
+
+        assert!(second.is_err(), "{second:?}");
+        let columns: Vec<String> = sqlx::query_scalar(
+            "select column_name from information_schema.columns \
+             where table_schema = current_schema() and table_name = $1",
+        )
+        .bind(item_table(table_no))
+        .fetch_all(test.db.test_pool())
+        .await
+        .expect("read physical columns");
+        assert!(columns.contains(&"c_2".to_owned()));
+        assert!(!columns.contains(&"c_3".to_owned()), "{columns:?}");
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "select target ->> 'physical', total from list_migrations where list_id = $1",
+        )
+        .bind(list)
+        .fetch_all(test.db.test_pool())
+        .await
+        .expect("read migrations");
+        assert_eq!(rows, vec![("c_2".to_owned(), 1)]);
     }
 
     #[test]

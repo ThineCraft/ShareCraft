@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lists type changes: rulings and carry-over</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:980px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:560px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Lists type changes: rulings and carry-over</h1>
+<p class="sub">Plan 3 of 4, <a href="2026-12-19-lists-type-changes-plan.html">lists type changes plan</a>, branch lists-type-changes from main 9a7f7f2. 19&ndash;20 December 2026.</p>
+
+<div class="note"><p>These are the decisions made while the plan ran, where the plan, the design or a review left a choice open. Each gives what was decided, why, and what it costs if it turns out wrong. The first table holds the calls written into the plan before it started; the second holds the rulings made while it ran (numbered as in the run ledger). Then come what was found and left for later, and the checks.</p></div>
+
+<h2 id="plan">Rulings made in writing the plan</h2>
+<div class="scroll"><table>
+<thead><tr><th>Area</th><th>Ruling</th><th>Cost if wrong</th></tr></thead>
+<tbody>
+<tr><td>Replacements</td><td>Live in the type as <code>replaced: [{old, new, rule, version}]</code>, inherited by derived types; old records read as empty.</td><td>A record field to move.</td></tr>
+<tr><td>Serving</td><td>Until the switch a list is served as if nothing had changed; saves also write the converted value to the new column (D209).</td><td>The old kind shows for the length of the copy.</td></tr>
+<tr><td>Copy</td><td>A batch updates <code>where id = $1 and version = $2</code>, so a row saved since it was read is skipped. Emptiness is not used.</td><td>None found.</td></tr>
+<tr><td>Conversions</td><td>Half away from zero; a date becomes a date and time at 00:00 UTC and back to its UTC date; empty stays empty; a lookup&rsquo;s target and person or lookup to anything but text have no rule (<code>422 no_conversion</code>).</td><td>A rule later is one match arm.</td></tr>
+<tr><td>Flags</td><td>One table <code>list_item_flags</code> (<code>unconverted</code>, <code>required</code>, <code>unique</code>); the item row&rsquo;s <code>unconverted</code> means &ldquo;has any flag&rdquo;.</td><td>A column rename.</td></tr>
+<tr><td>Unique</td><td>The earliest-created item of equal values keeps it; the rest are flagged. The index is partial (<code>not unconverted</code>).</td><td>Two duplicates can stay while one has another unconverted value.</td></tr>
+<tr><td>Required</td><td>Empty items are flagged; no default is filled in.</td><td>None.</td></tr>
+<tr><td>Jobs</td><td>One <code>structure_jobs</code> row per type update; lists run one at a time, own lists then derived, by name.</td><td>Cosmetic order.</td></tr>
+<tr><td>Check</td><td>Streamed in Rust, capped at <code>CHECK_LIMIT = 5_000_000</code> rows, first 20 of each returned.</td><td>Slow checks on huge types.</td></tr>
+<tr><td>Gallery</td><td>A kind change makes a same-named column and marks the old <code>replaced_by</code>; every type using it gets a replacement.</td><td>A gallery with hidden columns.</td></tr>
+<tr><td>Choices</td><td>Reorder and recolour stay in place; rename or remove is a replacement with <code>choice_renames</code>.</td><td>None.</td></tr>
+<tr><td>Groups</td><td>Single to repeating: entry id <code>uuid v5(item id, group id)</code>. Repeating to single: first entry kept, others flagged.</td><td>Entry ids differ from a later choice.</td></tr>
+<tr><td><code>type_version</code></td><td>Item saves take it; a lost field gives <code>409 type_changed</code>.</td><td>Drop one check.</td></tr>
+<tr><td>Person names</td><td>No name can change today, so only the lookup half of the shown-text job (D220) is built.</td><td>None until names can change.</td></tr>
+<tr><td>Generator (D223)</td><td>Cargo feature <code>list-generator</code>, off by default and in release builds.</td><td>A feature flag to remove.</td></tr>
+</tbody>
+</table></div>
+
+<h2 id="rulings">Rulings made while the plan ran</h2>
+<div class="scroll"><table>
+<thead><tr><th>No.</th><th>Area</th><th>Ruling</th><th>Cost if wrong</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Conversions</td><td><code>NoConversion { from, to }</code> is a struct in <code>convert.rs</code>.</td><td>Trivial to change.</td></tr>
+<tr><td>2</td><td>Migrations</td><td>The <code>list_migrations</code> kind check allows <code>column</code>, <code>group</code> and <code>rule</code>; a rule row has <code>old_id = new_id</code> and <code>{"rule_kind": "required"|"unique"}</code>, so flagging resumes through the worker.</td><td>A check constraint (0055 was unreleased).</td></tr>
+<tr><td>3</td><td>Tests</td><td>Task 4 removes the refusal on the <code>change_type</code> path and Task 10 the gallery refusal, with their tests.</td><td>None.</td></tr>
+<tr><td>4</td><td>Tests</td><td>Test-only knobs (copy batch size, a pause hook) live in the list settings the tests build, not in environment variables.</td><td>Rework in tests only.</td></tr>
+<tr><td>5</td><td>Conversions</td><td><code>ConvertRule::Chain { rules }</code> lets composing express text to currency to text.</td><td>A variant to fold later.</td></tr>
+<tr><td>6</td><td>Choices</td><td><code>in_place</code> allows any choice edit that keeps every old value (reorder, recolour, additions).</td><td>Task 4 and 10 must use it, not the prefix rule.</td></tr>
+<tr><td>7</td><td>Types</td><td><code>Replacement</code> lives in <code>table-core</code> and <code>revisions</code> re-exports it, because <code>ResolvedType</code> is there.</td><td>None.</td></tr>
+<tr><td>8</td><td>Types</td><td>A replacement&rsquo;s <code>new</code> may be in the tree or the <code>old</code> of a later entry, so a second change can follow the first.</td><td>None.</td></tr>
+<tr><td>9</td><td>Flags</td><td>The caller owns <code>lock_timeout</code> for flag functions that run on its transaction.</td><td>Callers must set it.</td></tr>
+<tr><td>10</td><td>Groups</td><td>A replaced column inside a group table keeps today&rsquo;s path: drop and add, refilled from Git through the upgrade, so values convert. No online copy.</td><td>A big repeating group gets an offline refill on a kind change.</td></tr>
+<tr><td>11</td><td>Routes</td><td>The server builds every new replacement&rsquo;s rule with <code>rule_for</code> and validates old and new; a client rule is not trusted. <code>NoConversion</code> is <code>422 no_conversion</code>.</td><td>None.</td></tr>
+<tr><td>12</td><td>Migrations</td><td>The total is counted before the add-column transaction, not in it.</td><td>Total slightly low; the page caps it.</td></tr>
+<tr><td>13</td><td>Migrations</td><td>A migration whose old column the type drops is marked failed &ldquo;abandoned&rdquo; and its target column dropped.</td><td>None.</td></tr>
+<tr><td>14</td><td>Copy</td><td>Skipped rows are re-read and copied again, up to 3 times a step.</td><td>A few more reads.</td></tr>
+<tr><td>15</td><td>Rules</td><td>A flag rule is a <code>list_migrations</code> row of kind <code>rule</code>: copying (scan and flag), indexing (unique), done; earliest is by <code>created_at</code> then id over the whole column.</td><td>None.</td></tr>
+<tr><td>16</td><td>Rules</td><td>A flag rule waits for no pending refill.</td><td>None.</td></tr>
+<tr><td>17</td><td>Jobs</td><td>A job holds back its lists until their turn; claiming runs the apply; no job when there are no replacements or rules; a list left running by a crash is reclaimed.</td><td>None.</td></tr>
+<tr><td>18</td><td>Jobs</td><td>The job is created before the schema commit is visible and deleted if the commit fails.</td><td>A stale job if the delete fails.</td></tr>
+<tr><td>19</td><td>Check</td><td>Counts cover every reached list; samples come only from lists the person can see; a stale <code>type_version</code> is <code>409 type_changed</code>.</td><td>None.</td></tr>
+<tr><td>20</td><td>Check</td><td>One shared 5,000,000-row budget per check; a repeated kind or use change and more than 200 edits are refused; the unique scan keeps 64-bit hashes.</td><td>A hash clash would over-count a duplicate.</td></tr>
+<tr><td>21</td><td>Routes</td><td>One function turns edits into type changes; a kind change is a new site column plus a checked replacement; a new type is rolled back if the <code>list.json</code> commit fails.</td><td>None.</td></tr>
+<tr><td>22</td><td>Types</td><td>Columns new to an updated type take that type&rsquo;s level: an organisation type gets organisation columns, since it cannot hold a site column.</td><td>Such columns are visible to everyone.</td></tr>
+<tr><td>23</td><td>Defaults</td><td>A kind change converts the field&rsquo;s default, and drops it if it will not convert.</td><td>A default quietly lost.</td></tr>
+<tr><td>24</td><td>Types</td><td>A replacement&rsquo;s new field takes the old field&rsquo;s position when the type resolves.</td><td>None.</td></tr>
+<tr><td>25</td><td>Gallery</td><td>A gallery kind change makes one job for each affected type; the answer has <code>job</code> and <code>jobs</code>. <code>replaced_by</code> survives the database mirror (SQL 0057).</td><td>None.</td></tr>
+<tr><td>26</td><td>Tests</td><td>The flaky <code>new_required_column_flags_only_empty_items</code> is fixed first, on its own commit.</td><td>None.</td></tr>
+<tr><td>27</td><td>Tests</td><td>Awaiting the spawned repair is preferred; a bounded poll is accepted when that is not cheap, with the pending assertion made deterministic.</td><td>A slow test under load.</td></tr>
+<tr><td>28</td><td>Lists</td><td>The &ldquo;needs correcting&rdquo; filter uses <code>exists</code> on <code>list_item_flags</code>&rsquo;s primary key.</td><td>An index later.</td></tr>
+<tr><td>29</td><td>Client</td><td>The table client&rsquo;s item <code>content_type</code> is renamed to the server&rsquo;s <code>type</code> (a bug that predates the branch).</td><td>None.</td></tr>
+<tr><td>30</td><td>Views</td><td>A personal view&rsquo;s base is remapped when its list is upgraded.</td><td>None.</td></tr>
+<tr><td>31</td><td>Pages</td><td>Item saves send <code>type_version</code> and handle <code>409</code>.</td><td>None.</td></tr>
+<tr><td>32</td><td>Pages</td><td>The currency code check is reused; dialogs unify in Task 13.</td><td>None.</td></tr>
+<tr><td>33&ndash;34</td><td>Pages</td><td>The list page and the types page share one set of dialogs in <code>types-ui.js</code>, including the five use switches.</td><td>One more shared module.</td></tr>
+<tr><td>35</td><td>Groups</td><td>A flip is refused if any descendant has child groups.</td><td>A deeper flip waits.</td></tr>
+<tr><td>36</td><td>Groups</td><td>A derived type cannot flip an inherited group.</td><td>Flip in the parent.</td></tr>
+<tr><td>37&ndash;38</td><td>Views</td><td>Filters are kept both ways in a flip; only sort keys on a now-repeating field are dropped (38 replaced 37).</td><td>The sort drop is reached only in unit tests.</td></tr>
+<tr><td>39</td><td>Groups</td><td>A single group under the item counts as item level for moves (allowing a move to or from a repeating group).</td><td>None.</td></tr>
+<tr><td>40</td><td>Shown text</td><td>A whole-list refresh is queued after a repair.</td><td>More work after a repair.</td></tr>
+<tr><td>41</td><td>Shown text</td><td>Binned lookup targets keep their shown text. A shown column inside a repeating group is unsupported. The refresh does not check access again.</td><td>A stale label for a binned target.</td></tr>
+<tr><td>42</td><td>Tests</td><td>The two flaky <code>list_migrations</code> tests are fixed deterministically first, with five full-file runs.</td><td>None.</td></tr>
+<tr><td>43</td><td>Scale</td><td>&ldquo;No page waits more than a second&rdquo; binds; the page query is rewritten to use an index (order, limit and offset; the count taken separately).</td><td>A query regression, caught by the view tests.</td></tr>
+<tr><td>44</td><td>Saves</td><td><code>503 structure_pending</code> at the start and switch of a change (up to a few seconds; longest 4.3 s once) is a quick refusal, kept with the 10-second tolerance and documented.</td><td>The owner may want a retry in the client.</td></tr>
+<tr><td>45</td><td>Lints</td><td>A type alias for the <code>type_complexity</code> clippy error in <code>list_migrations.rs</code> (CI runs clippy with warnings denied).</td><td>None.</td></tr>
+<tr><td>46</td><td>Scale</td><td>Scale runs put <code>TEMP</code> and <code>TMP</code> on J:; the first run wrote about 18 GB to C:.</td><td>None.</td></tr>
+<tr><td>47</td><td>Scale</td><td>The generator writes a Git pack so the million-item run fits on J:.</td><td>Test-only code; worst case the owner picks H:.</td></tr>
+<tr><td>48</td><td>Copy</td><td><code>COPY_BATCH</code> is 2,000, not the plan&rsquo;s 10,000, and the shown-text job uses it too. Measured with 1,000,000 items (debug build): pages at most 359 ms, saves at most 555 ms during the change; one refusal of 762 ms; 1,000 flagged.</td><td>A million-row change takes about 25 s longer.</td></tr>
+<tr><td>49</td><td>Jobs</td><td>A list whose copy hits a lasting error (a missing Git object) must not retry for ever, silently, and hold back the lists behind it, as the plan says a failed list stops and the next starts. Fixed: a step put off for <code>RETRY_WINDOW</code> (150 s) with no progress fails the migration, or a list that cannot settle its structure, with the reason <code>retries_exhausted</code>; progress shows it with Retry and the job goes on.</td><td>A transient outage fails a list early; Retry recovers.</td></tr>
+<tr><td>50</td><td>Pages</td><td>Escape on the save dialog closes only that dialog and keeps the pending edits; a copy with nothing to copy shows no progress notice.</td><td>None.</td></tr>
+<tr><td>51</td><td>Jobs</td><td>The record of when a migration (or a list&rsquo;s settle step) was first put off is kept in the running server, not in the database. A restart starts afresh. It first counted 30 passes (Ruling 54 replaces that with time).</td><td>A lasting error that outlives restarts is retried again after each.</td></tr>
+<tr><td>52</td><td>Tests</td><td>A test-only setting makes one list read as unreadable (<code>unreadable_list</code>) and a test clock moves the retry window on (<code>retry_clock</code>), so the failure is injected without sleeps. Two tests cover the two ways a list stalls.</td><td>Test-only settings.</td></tr>
+<tr><td>53</td><td>Pages</td><td>The save dialog takes the Escape key itself (not only the <code>cancel</code> event), because a browser that opens a dialog with no click between groups it with the one under it and one Escape closes both.</td><td>None.</td></tr>
+<tr><td>54</td><td>Jobs</td><td>The retry bound is time, not passes: a pass repeats every 50 ms while another migration works, so 30 passes could be 1.5 s. The first put-off is recorded; after <code>RETRY_WINDOW</code> (150 s, 2&frac12; minutes) with no progress the migration or list fails with <code>retries_exhausted</code>. Progress, done, failure and an early return of the settle step clear the record, so separate stalls do not add up. Tests set a clock (<code>retry_clock</code>) instead of waiting.</td><td>A stall shorter than 2&frac12; minutes never fails the list.</td></tr>
+<tr><td>55</td><td>Jobs</td><td>A migration that is <code>dropping</code> is never failed by the retry window: it has switched, so only the old column is left, and D208 says a drop that cannot get its lock is retried later. It keeps retrying every pass until the lock is free. A failure there would have left the old column and its flags behind, and dropped the migration&rsquo;s switched flips and moves out of upgrade-on-read. For the same reason a group flip counts as finished from its switch (<code>dropping</code> or <code>done</code>), as a move already did.</td><td>A table that stays locked for ever leaves a migration dropping for ever, still shown as running; the old column stays until the lock is free.</td></tr>
+</tbody>
+</table></div>
+
+<h2 id="carry">Carry-over</h2>
+<p>Found by the task reviews and left for later, because each one is minor or needs a choice that belongs to a later plan.</p>
+<div class="scroll"><table>
+<thead><tr><th>Area</th><th>Left open</th><th>Effect today</th></tr></thead>
+<tbody>
+<tr><td>Jobs</td><td>A second update of a type while the first runs makes two overlapping jobs. The cause of the missing Git object in the preview data is not known (the list that showed it now fails with <code>retries_exhausted</code>, Ruling 49).</td><td>Two jobs may run at once; a failed list shows Retry.</td></tr>
+<tr><td>Jobs</td><td>A failed job insert or delete leaves the job stale; <code>start_job</code> failure falls back to untagged migrations, logged only.</td><td>A stale job shows until the next update.</td></tr>
+<tr><td>Migrations</td><td>The index sweep runs before runnable migrations, limit 20, unordered; saves during an index build meet an unnamed unique constraint.</td><td>A tick may be spent on the sweep.</td></tr>
+<tr><td>Flags</td><td>An item outside the partial unique index (another flag) can be a silent duplicate; restored items are not re-checked; repeating-group unique is not enforced.</td><td>A duplicate can stay until the item is corrected.</td></tr>
+<tr><td>Flags</td><td>No <code>(list_id, column_id)</code> index on <code>list_item_flags</code>; flag callers do not sort by item id.</td><td>Possible slowness or a deadlock under load.</td></tr>
+<tr><td>Check</td><td>A kind change plus a new rule on one column counts rules against the old values; <code>1.5</code> and <code>1.50</code> compare as different for unique; copy-time SQL failures are not modelled.</td><td>The count can differ slightly from the result.</td></tr>
+<tr><td>Routes</td><td><code>save_as_new_type</code> duplicates most of <code>change_type</code>; a column of another site&rsquo;s level is untested; a type holding a replaced column is not tested on edit.</td><td>Maintenance cost.</td></tr>
+<tr><td>Views</td><td>Filters and sorts that collapse onto one column are dropped without a report.</td><td>A view quietly loses a clause.</td></tr>
+<tr><td>Pages</td><td>Cancel discards a list edit without asking (Escape on the save dialog no longer does, Ruling 50); sample links open the list, not the item; flag notes are absent in repeating entries; a failed list keeps 3-second polling.</td><td>Small surprises.</td></tr>
+<tr><td>Pages</td><td>Imported modules are unversioned (the Cloudflare cache can serve an old one); <code>loadTypes</code> makes two extra requests per type.</td><td>Stale script after an upgrade.</td></tr>
+<tr><td>Scale</td><td>CI never compiles the <code>list-generator</code> feature; descending sorts cannot use the index (about 350 ms a page unindexed at 1,000,000); the page and its total are two reads.</td><td>A feature break could go unseen until <code>cargo xtask scale</code>.</td></tr>
+<tr><td>Docs</td><td>The comment at <code>scale.rs:1488</code> is stale; the plan text says <code>COPY_BATCH = 10_000</code> (it is 2,000, Ruling 48).</td><td>A misleading comment.</td></tr>
+<tr><td>Tests</td><td>The restored-item answer after a move, <code>lists.synced_tip</code> after a restore and a failed <code>list.json</code> commit have no tests; the flaky list-migration tests passed alone and flaked under load; four unrelated tests flaked in one parallel run.</td><td>Check the output if they fail again.</td></tr>
+</tbody>
+</table></div>
+
+<h2 id="checks">Checks</h2>
+<div class="scroll"><table>
+<thead><tr><th>Check</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Browser check 2, 20 December</td><td>Passed. A site manager on site B added Cost centre and saved it as a new type (&ldquo;Update the type&rdquo; was greyed with &ldquo;Only an administrator can change organisation types&rdquo;); the administrator then added Approved by to Purchase order; site B&rsquo;s list showed both.</td></tr>
+<tr><td>Browser check 5, 100,000 items</td><td>Passed. The administrator changed Amount from text to currency as a new type while another account paged and saved: 26 page reads (at most 167 ms) and 26 saves (at most 649 ms), none refused. The notice moved from 0 to 44,000 of 100,000, then ended. &ldquo;Needs correcting (2,000)&rdquo; listed the flagged items, and the item panel showed the old value (&ldquo;n/a&rdquo;).</td></tr>
+<tr><td>Types page kind change</td><td>Passed in part. &ldquo;0 of 2 lists updated&rdquo; with a line per list showed; another change finished 2 of 2 (500 and 100,000 items) while not watched, so the step from 1 to 2 was not seen. One type&rsquo;s job did not progress at first: a list whose Git object was missing kept it at &ldquo;updating, 2 of 2 items&rdquo;; after Ruling 49 it showed &ldquo;failed: retries_exhausted&rdquo; with Retry, &ldquo;1 of 2 lists updated&rdquo;, and the other list was updated. A choice rename (Open to Opened) was then watched on Invoice: &ldquo;1 of 2 lists updated&rdquo; with &ldquo;Invoices: updating, 50,000 of 100,000 items&rdquo;. The gallery column stayed text after a list edit, as D219 requires.</td></tr>
+<tr><td>Browser check 10</td><td>Passed for Edit columns, Add field (also &ldquo;A new column&hellip;&rdquo;), Change kind, the save dialog with &ldquo;Show them&rdquo;, the item panel with a flagged old value, the Needs correcting chip and the types page confirmation, in dark mode at 375 px: no sideways scroll, focus inside the open dialog, Escape closes the top dialog and returns focus. Keyboard-only was driven by real key presses for the first dialogs; the rest were opened by script and inspected.</td></tr>
+<tr><td>Notice with nothing to copy</td><td>After saving a list&rsquo;s new columns as a new type, the page showed &ldquo;Converting PO number: 0 of 0&rdquo; for a few seconds. Fixed (Ruling 50): the notice is hidden when there is nothing to copy; covered by a script test, not seen again in the browser.</td></tr>
+<tr><td>Escape on the save dialog</td><td>After the fix, a real Escape press closed only the save dialog, kept &ldquo;1 change waiting&rdquo; in Edit columns and put the focus on Save (Rulings 50 and 53). An earlier fix using only the <code>cancel</code> event did not hold in the browser, hence Ruling 53.</td></tr>
+<tr><td>Million-item run</td><td><code>cargo xtask scale</code> on J:: pages at most 359 ms, saves at most 555 ms, one refusal of 762 ms, 1,000 flagged; the change (copy and switch) took about 187 s (debug build).</td></tr>
+<tr><td>Not checked</td><td>The whole test run on GitHub; a repeating flip in a browser; Retry pressed on the failed list; a gallery change watched to the end at 1 of 2 to 2 of 2; a real phone; forced colours; reduced motion; a screen reader; Firefox and other browsers.</td></tr>
+</tbody>
+</table></div>
+</main>
+</body>
+</html>

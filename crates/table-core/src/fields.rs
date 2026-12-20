@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::convert::ConvertRule;
 use crate::json::tagged_enum;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -189,6 +190,23 @@ pub struct ColumnRecord {
     pub created: Stamp,
     /// Its latest change, if any.
     pub changed: Option<Stamp>,
+    /// The column that took this one's place when its kind changed; the column is then hidden
+    /// from pickers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<Uuid>,
+}
+
+/// A record in a content type that one column replaces another, and how the values follow.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Replacement {
+    /// The column that was replaced.
+    pub old: Uuid,
+    /// The column that replaces it.
+    pub new: Uuid,
+    /// How an old value becomes a new one.
+    pub rule: ConvertRule,
+    /// The type version that made the replacement.
+    pub version: u32,
 }
 
 /// Whether `name` is a usable display name: 1 to 120 characters, no surrounding spaces, no
@@ -273,6 +291,9 @@ pub struct ResolvedType {
     pub version: u32,
     /// The requested type followed by each ancestor, with their current versions.
     pub chain: Vec<(Uuid, u32)>,
+    /// The replacements recorded by the whole chain, the base type's first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<Replacement>,
     /// The item itself, containing its fields and nested groups.
     pub root: ResolvedGroup,
 }

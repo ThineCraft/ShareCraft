@@ -11,6 +11,8 @@ import { formatValue } from './list-values.js';
 import { listSource, packageRefetch } from './list-source.js';
 import { create as createStrip } from './filter-strip.js';
 import { create as createCards } from './flex-cards.js';
+import { createStructureEditor } from './list-structure.js';
+import { structureStatusText } from './structure-progress.js';
 import { create as createPager } from './flex-pager.js';
 import { create as createTable } from './flex-table.js';
 import { create as createViewBar, shouldWarn } from './flex-views.js';
@@ -37,16 +39,23 @@ async function boot() {
   const answer = await api('GET', `/lists/${seg(listId)}`);
   if (!answer.ok) return fail(answer.status === 404 ? MISSING : listErrorMessage(answer));
   const listInfo = answer.data;
+  // Only the items that need correcting, when the chip of the filter strip is pressed.
+  let flaggedOnly = false;
+  // Tells the strip how many items need correcting; set once the strip is there.
+  let showFlagged = () => {};
   // After a change of the list's type, the server brings the stored items up to date in the background.
+  // Columns that are being converted show how far they are.
   const structure = createStructureWatcher(async () => {
     const { ok, data } = await api('GET', `/lists/${seg(listId)}`);
-    return { ok, pending: data?.structure_pending };
-  }, (pending) => {
-    $('structure-status').textContent = pending ? 'Updating structure' : '';
-    $('structure-status').hidden = !pending;
+    return { ok, pending: data?.structure_pending, migrations: data?.migrations, flagged: data?.flagged };
+  }, (pending, details) => {
+    const text = structureStatusText({ pending, migrations: details?.migrations }, regionalSettings().language);
+    $('structure-status').textContent = text;
+    $('structure-status').hidden = text === '';
+    if (details && 'flagged' in details) showFlagged(details.flagged);
   });
-  structure.apply(listInfo.structure_pending);
-  await siteChrome(listInfo.site, { currentId: listId, footer: true });
+  structure.apply(listInfo.structure_pending, listInfo);
+  const chrome = await siteChrome(listInfo.site, { currentId: listId, footer: true });
   const columnAnswer = await api('GET', `/columns?site=${seg(listInfo.site)}`);
   if (!columnAnswer.ok) return fail(messageFor(columnAnswer.error));
   const columns = new Map(columnAnswer.data.map((column) => [column.id, column]));
@@ -88,7 +97,13 @@ async function boot() {
     text: (column, value) => formatValue(column, value, settings.language, settings.timeZone),
     number: (count) => new Intl.NumberFormat(settings.language).format(count),
   };
-  const source = listSource({ listId, timeZone: settings.timeZone, api, fetch: globalThis.fetch.bind(globalThis) });
+  const source = listSource({
+    listId,
+    timeZone: settings.timeZone,
+    api,
+    fetch: globalThis.fetch.bind(globalThis),
+    flagged: () => flaggedOnly,
+  });
 
   // The parts send through the port, which draws them.
   const send = (event, sending) => port.send(event, sending);
@@ -114,7 +129,16 @@ async function boot() {
     locale: settings.language,
     today: () => todayIn(settings.timeZone),
     hooks: { say, rows: () => focusItems('rows') },
+    flagged: {
+      active: () => flaggedOnly,
+      set(on) {
+        flaggedOnly = on;
+        send({ event: 'refresh' });
+      },
+    },
   });
+  showFlagged = strip.setFlagged;
+  showFlagged(listInfo.flagged ?? 0);
   const pager = createPager({ root: $('pager-root'), send, format });
   const table = createTable({
     root: $('table-root'),
@@ -169,6 +193,19 @@ async function boot() {
   $('new-item').addEventListener('click', panel.newItem);
   $('open-bin').hidden = false;
   $('open-bin').addEventListener('click', panel.openBin);
+  // Whoever manages the site changes the list's columns. The page is read again once that is saved: its
+  // fields, views and items come from the new type.
+  $('edit-columns').hidden = !listInfo.can.manage;
+  if (listInfo.can.manage) {
+    const editor = createStructureEditor({
+      listId,
+      listInfo,
+      columns,
+      siteName: chrome.site?.name ?? '',
+      hooks: { say, saved: () => location.reload() },
+    });
+    $('edit-columns').addEventListener('click', () => editor.open($('edit-columns')));
+  }
   const readAgain = createReadAgain({ link: connection(), refresh: () => send({ event: 'refresh' }) });
   const remembered = rememberedView(listId);
   let shown = null;

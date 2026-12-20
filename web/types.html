@@ -82,15 +82,8 @@
   <div class="field"><label for="column-name">Name</label><input type="text" id="column-name" maxlength="120" autocomplete="off" required></div>
   <div class="field"><label for="column-description">Description</label><textarea id="column-description" class="short" maxlength="500"></textarea></div>
   <div class="field"><label for="column-group">Gallery group</label><input type="text" id="column-group" maxlength="120" autocomplete="off"></div>
-  <div class="field">
-   <label for="column-kind">Kind</label>
-   <select id="column-kind">
-    <option value="text">Text</option><option value="number">Number</option><option value="currency">Currency</option><option value="date">Date</option>
-    <option value="yes_no">Yes/no</option><option value="choice">Choice</option><option value="person">Person</option><option value="lookup">Lookup</option>
-   </select>
-   <small id="kind-fixed" class="meta" hidden>The kind and its settings are fixed after the column is saved.</small>
-  </div>
-  <div id="kind-settings"></div>
+  <div id="kind-settings" class="stack-wide"></div>
+  <p id="kind-note" class="meta" hidden>Changing the kind, or renaming or removing a choice, makes a new column that replaces this one in every type that uses it and converts the values. Reordering choices and changing colours do not.</p>
   <div class="row end"><button type="button" id="cancel-column" class="plain">Cancel</button><button type="submit" id="save-column">Add column</button></div>
   <p id="column-message" role="alert" class="msg"></p>
  </form>
@@ -112,11 +105,7 @@
   <div id="field-picker" class="field"><label for="field-column">Column</label><select id="field-column"></select></div>
   <fieldset class="kinds">
    <legend>Use in this type</legend>
-   <label class="check"><input type="checkbox" id="field-required"> Required</label>
-   <label class="check"><input type="checkbox" id="field-hidden"> Hidden</label>
-   <label class="check"><input type="checkbox" id="field-read-only"> Read-only</label>
-   <label class="check"><input type="checkbox" id="field-indexed"> Indexed</label>
-   <label class="check"><input type="checkbox" id="field-unique"> Unique</label>
+   <div id="field-uses"></div>
   </fieldset>
   <div class="field"><label for="field-default">Default value</label><input type="text" id="field-default" autocomplete="off"><small id="field-default-note" class="meta">Leave empty for no default.</small></div>
   <div class="row end"><button type="button" id="cancel-field" class="plain">Cancel</button><button type="submit" id="save-field">Add field</button></div>
@@ -124,6 +113,6 @@
  </form>
 </dialog>
 
-<script type="module" src="./types.js"></script>
+<script type="module" src="./types.js?v=6"></script>
 </body>
 </html>

@@ -3056,3 +3056,14 @@ dialog:has(.memo-large):not(.shell-sheet){max-width:min(800px,calc(100vw - 32px)
  .list-actions{width:100%;justify-content:flex-start}
  body.list-panel-open{overflow:hidden}
 }
+/* what a type change left to correct: under its field in the item panel, and the chip that finds the items */
+.panel-field>.field-note{margin:var(--space-1) 0 0;color:var(--warn-ink);font-size:var(--text-sm)}
+.flagged-chip{margin-bottom:var(--space-3);cursor:pointer}
+.flagged-chip[aria-pressed=true]{background:var(--soft);border-color:var(--accent-ink);color:var(--accent-ink);font-weight:700}
+.flagged-chip:focus-visible{outline:2px solid var(--accent-ink);outline-offset:2px}
+/* the list's "Edit columns" panel */
+dialog.structure-edit{max-width:min(720px,calc(100vw - 16px));max-height:calc(100dvh - 16px);overflow:auto}
+.structure-edit .list li{flex-wrap:wrap}
+.structure-edit .row-pending{color:var(--accent-ink)}
+.structure-edit .actions{display:flex;flex-wrap:wrap;gap:var(--space-1)}
+.structure-edit .nav-children{margin-left:var(--space-4)}

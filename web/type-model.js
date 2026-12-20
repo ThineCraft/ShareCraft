@@ -91,6 +91,20 @@ const same = (left, right) => {
   return leftKeys.length === rightKeys.length && leftKeys.every((key) => Object.hasOwn(right, key) && same(left[key], right[key]));
 };
 
+/** The editable tree (`{ fields, groups }` of FieldUse records) of a resolved type's root group. */
+export function fromResolved(root) {
+  const group = (node) => ({
+    fields: (node.fields ?? []).map((field) => clone(field.uses)),
+    groups: (node.groups ?? []).map((child) => ({
+      id: child.id,
+      name: child.name,
+      repeating: child.repeating,
+      ...group(child),
+    })),
+  });
+  return group(root);
+}
+
 /** A blank base type at `level`. */
 export function emptyType(level) {
   return { level: clone(level), name: '', fields: [], groups: [] };
@@ -139,6 +153,14 @@ export function moveNode(type, id, delta) {
 export function setUse(type, columnId, patch) {
   const result = clone(type);
   updateUse(result, columnId, patch);
+  return result;
+}
+
+/** Switches a group between single and repeating; the server decides whether an existing group may change. */
+export function setGroupRepeating(type, groupId, repeating) {
+  const result = clone(type);
+  const group = findGroup(result.groups, groupId);
+  if (group) group.repeating = Boolean(repeating);
   return result;
 }
 

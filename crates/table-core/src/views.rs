@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::fields::Decimal;
+use crate::fields::{Decimal, ResolvedType};
 use crate::json::tagged_enum;
 use crate::values::DecimalParts;
 
@@ -298,6 +298,154 @@ impl ViewRecord {
     }
 }
 
+/// What part of a view was dropped when it was brought up to a changed content type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dropped {
+    /// A condition that does not suit the new column's kind.
+    Filter,
+    /// A sort key on a column that cannot be sorted.
+    Sort,
+}
+
+/// A condition or sort key that a view lost because the column that replaced its column no longer
+/// takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct DroppedFilter {
+    /// The replacing column the condition or sort key was moved to.
+    pub column: Uuid,
+    /// Which part was dropped.
+    pub kind: Dropped,
+}
+
+/// The column in `resolved` that a stored column identifier stands for: itself when the type has
+/// it, else what replaced it, and what replaced that. A column the type does not have and nothing
+/// replaced stays as it is.
+fn follow_replacements(resolved: &ResolvedType, column: Uuid) -> Uuid {
+    let mut current = column;
+    // Each step goes to the latest replacement of the column, and a chain is no longer than the
+    // list of replacements; the bound only guards a record that loops.
+    for _ in 0..=resolved.replaced.len() {
+        if resolved.field(current).is_some() {
+            return current;
+        }
+        match resolved
+            .replaced
+            .iter()
+            .rev()
+            .find(|replacement| replacement.old == current)
+        {
+            Some(replacement) => current = replacement.new,
+            None => return current,
+        }
+    }
+    current
+}
+
+/// Brings a stored view up to a content type whose columns were replaced since it was saved.
+///
+/// Each column id the view holds (shown columns, filters, sort keys, the kanban column and the
+/// chip label and colour) is mapped to the column that replaced it, when the type no longer has
+/// the old one. A filter or sort key that was moved and does not suit the new column's kind (a
+/// "contains" on a column that became a number) is dropped and reported. Anything the type has
+/// lost without a replacement is left for [`fit_view`](crate::fit_view).
+///
+/// The stored view is not changed; the caller writes this one back only when the view is next
+/// saved.
+///
+/// A sort key on a field of a repeating group is dropped and reported too (a group that was single
+/// when the view was made may have become repeating, and only fields of the item itself sort).
+/// Filters on such a field are kept: a repeating group's fields are filtered by their entries.
+#[must_use]
+pub fn upgrade_view(
+    view: &ViewRecord,
+    resolved: &ResolvedType,
+) -> (ViewRecord, Vec<DroppedFilter>) {
+    let mut dropped = Vec::new();
+    let mut upgraded = if resolved.replaced.is_empty() {
+        view.clone()
+    } else {
+        follow_replaced(view, resolved, &mut dropped)
+    };
+    let in_repeating = |column: Uuid| {
+        resolved
+            .field(column)
+            .is_some_and(|(_, group)| group.repeating)
+    };
+    upgraded.sort.retain(|key| {
+        let keep = !in_repeating(key.column);
+        if !keep {
+            dropped.push(DroppedFilter {
+                column: key.column,
+                kind: Dropped::Sort,
+            });
+        }
+        keep
+    });
+    (upgraded, dropped)
+}
+
+/// [`upgrade_view`]'s part for columns the type has replaced.
+fn follow_replaced(
+    view: &ViewRecord,
+    resolved: &ResolvedType,
+    dropped: &mut Vec<DroppedFilter>,
+) -> ViewRecord {
+    let mut upgraded = view.clone();
+    let mut shown = HashSet::new();
+    upgraded.columns = view
+        .columns
+        .iter()
+        .filter_map(|column| {
+            let id = follow_replacements(resolved, column.column);
+            shown.insert(id).then_some(ViewColumn {
+                column: id,
+                width: column.width,
+            })
+        })
+        .collect();
+    upgraded.filters = Vec::with_capacity(view.filters.len());
+    for filter in &view.filters {
+        let column = follow_replacements(resolved, filter.column);
+        let moved = Filter {
+            column,
+            condition: filter.condition.clone(),
+        };
+        if column != filter.column && !crate::fit::filter_fits(resolved, &moved) {
+            dropped.push(DroppedFilter {
+                column,
+                kind: Dropped::Filter,
+            });
+        } else if upgraded.filters.iter().all(|kept| kept.column != column) {
+            upgraded.filters.push(moved);
+        }
+    }
+    upgraded.sort = Vec::with_capacity(view.sort.len());
+    for key in &view.sort {
+        let column = follow_replacements(resolved, key.column);
+        if column != key.column && !crate::fit::sortable(resolved, column) {
+            dropped.push(DroppedFilter {
+                column,
+                kind: Dropped::Sort,
+            });
+        } else if upgraded.sort.iter().all(|kept| kept.column != column) {
+            upgraded.sort.push(SortKey {
+                column,
+                descending: key.descending,
+            });
+        }
+    }
+    if let Some(kanban) = &mut upgraded.kanban {
+        kanban.column = follow_replacements(resolved, kanban.column);
+    }
+    if let Some(chips) = &mut upgraded.chips {
+        chips.label = follow_replacements(resolved, chips.label);
+        chips.colour = chips
+            .colour
+            .map(|colour| follow_replacements(resolved, colour));
+    }
+    upgraded
+}
 fn all_different<T: Eq + std::hash::Hash>(mut values: impl Iterator<Item = T>) -> bool {
     let mut seen = HashSet::new();
     values.all(|value| seen.insert(value))

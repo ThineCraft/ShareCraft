@@ -205,6 +205,7 @@ pub async fn lookup(
                 limit: SEARCH_LIMIT,
                 zone: &zone,
                 now: records::query_now(),
+                flagged: false,
             },
         )
         .await

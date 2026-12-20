@@ -130,7 +130,7 @@ fn line(number: u128, product: &str) -> Value {
 fn item(number: u128) -> Value {
     json!({
         "id": id(ITEM + number), "version": format!("a{number}"),
-        "content_type": { "id": id(1), "version": 7 },
+        "type": { "id": id(1), "version": 7 },
         "values": {
             s(TITLE): format!("Item {number}"), s(CODE): "C", s(AMOUNT): "4.00", s(STATUS): null,
             s(SECRET): "hush", s(LOCKED): "fixed", s(OWNER): null, s(TAGS): null, s(PAID): false
@@ -205,7 +205,7 @@ fn with_parts() -> Value {
 
 /// The same item under a newer version of the list's type.
 fn newer_type(mut item: Value) -> Value {
-    item["content_type"]["version"] = json!(8);
+    item["type"]["version"] = json!(8);
     item
 }
 
@@ -501,6 +501,33 @@ fn a_row_opens_with_its_title_first() {
 }
 
 #[test]
+fn flags_show_under_their_fields() {
+    let mut page = Page::new(json!({}));
+    page.open_row(1);
+    let get = page.only("get_row");
+    let mut body = item_body(whole(1), None);
+    body["flags"] = json!([
+        { "column": id(AMOUNT), "reason": "unconverted", "old": "n/a" },
+        { "column": id(CODE), "reason": "required", "old": null },
+        { "column": id(TITLE), "reason": "unique", "old": null },
+        { "column": id(9999), "reason": "required", "old": null }
+    ]);
+    page.answer(&get, 200, body);
+    assert_eq!(
+        page.panel["flags"],
+        json!([
+            { "column": id(AMOUNT), "text": "The old value ‘n/a’ could not become Number. Enter a value." },
+            { "column": id(CODE), "text": "A value is now required." },
+            { "column": id(TITLE), "text": "This value is also used by another item." }
+        ])
+    );
+    // The same item read again, with its flags cleared, shows none.
+    page.reload();
+    page.loaded(whole(1));
+    assert_eq!(page.panel["flags"], json!([]));
+}
+
+#[test]
 fn a_row_that_cannot_be_read_says_why() {
     let mut page = Page::new(json!({}));
     page.open_row(1);
@@ -605,6 +632,7 @@ fn defaults_fill_a_new_item() {
         json!({
             "request": "save_row", "id": null,
             "body": {
+                "type_version": 7,
                 "values": {
                     s(TITLE): null, s(CODE): "N", s(AMOUNT): "5", s(STATUS): null,
                     s(SECRET): null, s(LOCKED): null, s(OWNER): null, s(TAGS): null, s(PAID): true
@@ -686,7 +714,43 @@ fn hidden_and_read_only_fields_stay_as_they_are() {
     assert_eq!(body["values"][s(LOCKED)], "fixed");
     assert_eq!(body["groups"][s(LINES)][1]["values"][s(SECRET_PART)], "p");
     assert_eq!(body["version"], "a1");
-    assert_eq!(body.as_object().unwrap().len(), 3);
+    assert_eq!(body["type_version"], 7);
+    assert_eq!(body.as_object().unwrap().len(), 4);
+}
+
+#[test]
+fn a_save_that_meets_a_changed_type_keeps_what_was_typed() {
+    let mut page = Page::open();
+    page.typed(TITLE, "Typed");
+    let save = page.saving();
+    assert_eq!(save.request["body"]["type_version"], 7);
+    // The type is now version 8 and has lost the Amount field.
+    let mut newer = resolved();
+    newer["version"] = json!(8);
+    let fields = newer["root"]["fields"].as_array_mut().unwrap();
+    fields.retain(|field| field["column"]["id"] != json!(id(AMOUNT)));
+    page.answer(
+        &save,
+        409,
+        json!({ "error": "type_changed", "resolved": newer }),
+    );
+    assert_eq!(
+        page.panel["message"],
+        "The columns of this list changed. Check the fields and save again."
+    );
+    assert_eq!(page.value(TITLE), "Typed");
+    assert_eq!(page.panel["dirty"], true);
+    assert!(
+        page.panel["form"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|field| field["column"]["id"] != json!(id(AMOUNT)))
+    );
+    // Saving again names the new version.
+    let again = page.saving();
+    assert_eq!(again.request["body"]["type_version"], 8);
+    assert_eq!(again.request["body"]["values"][s(TITLE)], "Typed");
 }
 
 #[test]
@@ -1655,13 +1719,14 @@ fn a_changed_type_that_lost_nothing_closes_without_asking() {
 
 #[test]
 fn an_older_type_version_is_no_change() {
-    // The server answers a save that changed nothing with the item as it was last saved, under the
-    // type of that time.
+    // The server answers a save that changed nothing with the item as it was last saved, but under
+    // the type as it is now: the page's own version when the type has not changed, so nothing is
+    // said. (An item read under an older type still says nothing.)
     for change in [false, true] {
         let mut page = Page::new(json!({}));
         page.open_row(1);
         let mut old = whole(1);
-        old["content_type"]["version"] = json!(6);
+        old["type"]["version"] = json!(6);
         page.loaded(old.clone());
         assert_eq!(page.panel["message"], Value::Null);
         if change {
@@ -1670,7 +1735,9 @@ fn an_older_type_version_is_no_change() {
         let save = page.saving();
         if change {
             old = stored(&save.request["body"], 1, "b1", 2);
-            old["content_type"]["version"] = json!(6);
+            old["type"]["version"] = json!(6);
+        } else {
+            old["type"]["version"] = json!(7);
         }
         page.answer(&save, 200, item_body(old.clone(), None));
         assert_eq!(page.panel, Value::Null);
@@ -1944,4 +2011,23 @@ fn a_delete_waits_for_the_panels_save() {
         .find(|sent| sent.request["request"] == "delete_row")
         .unwrap();
     assert_eq!(delete.request["version"], "b1");
+}
+
+#[test]
+fn a_newer_type_is_noticed_in_the_servers_own_item_json() {
+    // An item as the server writes it: every field of its record, the type under "type".
+    let mut page = Page::adding();
+    let save = page.saving();
+    let mut made = stored(&save.request["body"], 4, "n1", 2);
+    made["schema"] = json!(1);
+    made["list"] = json!(id(2));
+    made["deleted"] = Value::Null;
+    made["type"] = json!({ "id": id(1), "version": 8 });
+    assert!(made.get("content_type").is_none());
+    page.answer(&save, 201, item_body(made, None));
+    assert_eq!(
+        page.panel["message"],
+        "The item was saved, but this list’s fields have changed, so some values may not have \
+         been saved. Copy what you typed, then reload the page."
+    );
 }

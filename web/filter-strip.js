@@ -6,6 +6,7 @@ import { createLabels } from './filter-labels.js';
 import { conditionText, openFilter } from './flex-filter.js';
 import { childFor, keyed } from './keyed.js';
 import { followView } from './same-view.js';
+import { flaggedChipText } from './structure-progress.js';
 
 /**
  * Draws the strip in `root`. `columns` maps the identifiers of all the list's columns to the columns.
@@ -13,14 +14,31 @@ import { followView } from './same-view.js';
  * viewer's day, written YYYY-MM-DD. `hooks.say(text)` tells the person something, and `hooks.rows()`
  * moves the focus to the items.
  *
- * Returns `{ draw(screen), open(column, opener) }`. `open` shows the filter dialog of a column, given
- * by its identifier, for the button `opener`.
+ * Returns `{ draw(screen), open(column, opener), setFlagged(count) }`. `open` shows the filter dialog of a
+ * column, given by its identifier, for the button `opener`.
  */
-export function create({ root, send, columns, source, wasm, locale, today, hooks }) {
+export function create({ root, send, columns, source, wasm, locale, today, hooks, flagged = null }) {
   const chips = h('span', { class: 'filter-chips' });
   const clearAll = h('button', { type: 'button', class: 'plain small' }, 'Clear all');
   const strip = h('div', { class: 'filter-strip', role: 'group', 'aria-label': 'Filters and sorting', tabindex: '-1', hidden: true }, chips, clearAll);
-  root.replaceChildren(strip);
+  // "Needs correcting (n)": the items a change of the list's columns left to correct. Not a filter of the
+  // view, so it stands apart from the chips. `flagged.active()` and `flagged.set(on)` are the page's.
+  const flaggedChip = h('button', { type: 'button', class: 'chip chip-toggle chip-warn flagged-chip', 'aria-pressed': 'false', hidden: true });
+  root.replaceChildren(...(flagged ? [flaggedChip] : []), strip);
+  let flaggedCount = 0;
+
+  function drawFlagged() {
+    const on = Boolean(flagged?.active());
+    const text = flaggedChipText(flaggedCount);
+    flaggedChip.hidden = !flagged || (!text && !on);
+    flaggedChip.textContent = text || 'Needs correcting (0)';
+    flaggedChip.setAttribute('aria-pressed', String(on));
+  }
+  flaggedChip.addEventListener('click', () => {
+    flagged.set(!flagged.active());
+    drawFlagged();
+    hooks.say(flagged.active() ? 'Showing the items that need correcting.' : 'Showing all items again.');
+  });
 
   // The open view as of the last drawing.
   let view = { columns: [], filters: [], sort: [] };
@@ -115,5 +133,10 @@ export function create({ root, send, columns, source, wasm, locale, today, hooks
       drawChips();
     },
     open,
+    /** Tells how many items need correcting, as the list says. */
+    setFlagged(count) {
+      flaggedCount = Number.isFinite(count) ? count : 0;
+      drawFlagged();
+    },
   };
 }

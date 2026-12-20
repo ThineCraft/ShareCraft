@@ -16,7 +16,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::values::{ItemInput, check_item};
-use super::{ListError, ResolvedGroup, ResolvedType, locks, schema, tables};
+use super::{ListError, ResolvedGroup, ResolvedType, locks, schema, shown, tables, upgrade};
 use crate::checkpoint::Checkpointer;
 use crate::{AppState, tree};
 
@@ -34,6 +34,20 @@ pub struct SavedItem {
     pub item: ItemRecord,
     /// The commit containing this save.
     pub version: String,
+    /// The flags the item carries after the save.
+    pub flags: Vec<ItemFlag>,
+}
+
+/// One flag on an item as the pages show it: the column that needs attention, why, and for an
+/// unconverted value the value as it was before the column's kind changed.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ItemFlag {
+    /// The column the flag is about.
+    pub column: Uuid,
+    /// `unconverted`, `required` or `unique`.
+    pub reason: &'static str,
+    /// The old value of an `unconverted` flag; null for the others.
+    pub old: Option<Value>,
 }
 
 /// The result of restoring one historical item version.
@@ -198,11 +212,23 @@ pub async fn save_item(
     item: Option<Uuid>,
     input: ItemInput,
     base_version: Option<String>,
+    type_version: Option<u32>,
 ) -> Result<SavedItem, ListError> {
     let _guard = locks::one(list).await;
-    save_item_locked(state, actor, list, item, input, base_version, None).await
+    save_item_locked(
+        state,
+        actor,
+        list,
+        item,
+        input,
+        base_version,
+        type_version,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn save_item_locked(
     state: &AppState,
     actor: &User,
@@ -210,6 +236,7 @@ async fn save_item_locked(
     item: Option<Uuid>,
     input: ItemInput,
     base_version: Option<String>,
+    type_version: Option<u32>,
     restore_source: Option<&ItemRecord>,
 ) -> Result<SavedItem, ListError> {
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
@@ -219,10 +246,15 @@ async fn save_item_locked(
         Perms::ADD
     };
     tree::require(&access, needs)?;
+    // Read before the type and the map: a migration that starts or switches in between makes the
+    // save's transaction refuse it (the rows are checked against the migrations they were made
+    // with), and the save is answered `structure_pending` (503) and taken back.
+    let active = state.db().active_migrations(list).await?;
     let (list_row, resolved) = schema::guard_list(state, list).await?;
     if list_row.unavailable || !tables::storable_for_write(state, list).await? {
         return Err(ListError::Unavailable);
     }
+    refuse_stale_type(&resolved, type_version, &input.values, &input.groups)?;
     let id = item.unwrap_or_else(Uuid::new_v4);
     let current_version = state.db().item_version(list, id).await?;
     if current_version != base_version {
@@ -232,10 +264,23 @@ async fn save_item_locked(
     if item.is_some() && previous.is_none() {
         return Err(AccessError::NotFound.into());
     }
-    let validation_previous = previous.as_ref().and_then(|current| {
+    // What the save checks against is the item as it reads now: a field that moved (between the
+    // item and a repeating group, or between single groups) is where it is now, so a read-only
+    // field keeps its value.
+    // The same holds for a column that was replaced by one of another kind: its converted value is
+    // what the save checks against, so a read-only field keeps it.
+    let map = state.lists_cache().map(state.db(), list).await?;
+    let upgraded = previous.as_ref().map(|current| {
+        let mut copy = current.clone();
+        drop(upgrade::upgrade_item_with(
+            &resolved, &map.flips, &map.moves, &mut copy,
+        ));
+        copy
+    });
+    let validation_previous = upgraded.as_ref().and_then(|current| {
         restore_source.map(|source| restore_validation_previous(current, source, &resolved))
     });
-    let previous_for_check = validation_previous.as_ref().or(previous.as_ref());
+    let previous_for_check = validation_previous.as_ref().or(upgraded.as_ref());
     let people = state
         .db()
         .users()
@@ -250,9 +295,34 @@ async fn save_item_locked(
         before.values != checked.item.values || before.groups != checked.item.groups
     });
     if item.is_some() && !checked.changed {
+        // An item flagged `unique` that is saved as it is asks to be counted again: it goes back
+        // under the unique index, which refuses it while another item still has its value.
+        match state.db().unflag_unique(list, id).await {
+            Ok(()) => {}
+            Err(WriteRefused::Unique(constraint)) => {
+                let map = state.lists_cache().map(state.db(), list).await?;
+                return Err(ListError::InvalidValue {
+                    column: unique_column(&map, constraint.as_deref()),
+                    reason: "That value is already used.".into(),
+                });
+            }
+            Err(WriteRefused::Access(error)) => return Err(error.into()),
+            Err(WriteRefused::Failed(error) | WriteRefused::CommitOutcomeUnknown(error)) => {
+                return Err(error.into());
+            }
+            Err(_) => return Err(ListError::Unavailable),
+        }
+        // The item as it was last saved, said to be under the type as it is now: the page learns of
+        // a newer type even when nothing it sent was a change.
+        let mut unchanged = previous.ok_or(AccessError::NotFound)?;
+        unchanged.content_type = TypeRef {
+            id: resolved.id,
+            version: resolved.version,
+        };
         return Ok(SavedItem {
-            item: previous.ok_or(AccessError::NotFound)?,
+            item: unchanged,
             version: current_version.ok_or(AccessError::NotFound)?,
+            flags: item_flags(state, list, id).await?,
         });
     }
     let map = state.lists_cache().map(state.db(), list).await?;
@@ -262,12 +332,21 @@ async fn save_item_locked(
         id,
         &resolved.root,
         &checked.item,
-        previous.as_ref(),
+        upgraded.as_ref(),
     )
     .await?;
     let author = tree::author_of(actor);
     let at = tree::now_text();
-    let (record, rows) = checked.finish(&resolved, &map, id, list, &author, &at, item.is_none())?;
+    let (record, rows) = checked.finish(
+        &resolved,
+        &map,
+        id,
+        list,
+        &author,
+        &at,
+        item.is_none(),
+        &active,
+    )?;
     let bytes = item_bytes(&record)?;
     if bytes > MAX_ITEM_BYTES {
         return Err(ListError::TooLarge);
@@ -331,9 +410,14 @@ async fn save_item_locked(
     {
         Ok(()) => {
             crate::blobs::commit(state.db(), reservation).await;
+            // Lookups that show this item's text now show the new text (D220).
+            shown::after_save(state, list, id, &resolved, previous.as_ref(), &record).await;
+            // The save is stored; a failure to read the flags back is not a failed save.
+            let flags = flags_or_log(state, list, id).await;
             Ok(SavedItem {
                 item: record,
                 version: revision.to_string(),
+                flags,
             })
         }
         Err(WriteRefused::Access(error)) => {
@@ -401,11 +485,13 @@ pub async fn patch_item(
     item: Uuid,
     values: serde_json::Map<String, Value>,
     base_version: String,
+    type_version: Option<u32>,
 ) -> Result<SavedItem, ListError> {
     let _guard = locks::one(list).await;
     let (_, access) = tree::visible(state.db(), actor, NodeId(list)).await?;
     tree::require(&access, Perms::EDIT)?;
     let (_, resolved) = schema::guard_list(state, list).await?;
+    refuse_stale_type(&resolved, type_version, &values, &serde_json::Map::new())?;
     let current_version = state
         .db()
         .item_version(list, item)
@@ -418,6 +504,16 @@ pub async fn patch_item(
         .await?
         .filter(live_item)
         .ok_or(AccessError::NotFound)?;
+    // The item as it reads now: what the patch leaves alone is saved where its field is now, and
+    // a column replaced since the item was saved keeps its converted value (the save would
+    // otherwise write the new column empty, and an empty value is never upgraded).
+    let map = state.lists_cache().map(state.db(), list).await?;
+    drop(upgrade::upgrade_item_with(
+        &resolved,
+        &map.flips,
+        &map.moves,
+        &mut current,
+    ));
     for (key, value) in values {
         let column = Uuid::parse_str(&key).unwrap_or_default();
         let Some((field, group)) = resolved.field(column) else {
@@ -451,8 +547,95 @@ pub async fn patch_item(
         },
         Some(base_version),
         None,
+        None,
     )
     .await
+}
+
+/// Refuses a save from a page that read the type at `type_version`, when the type has changed
+/// since and the save gives a value for a field the type no longer has (removed, or replaced by a
+/// column of another kind): that value would be lost without a word. Nothing else of the older
+/// type matters to a save. Answers `ItemTypeChanged` with the type as it is.
+fn refuse_stale_type(
+    resolved: &ResolvedType,
+    type_version: Option<u32>,
+    values: &serde_json::Map<String, Value>,
+    groups: &serde_json::Map<String, Value>,
+) -> Result<(), ListError> {
+    let stale = type_version.is_some_and(|sent| sent < resolved.version);
+    if stale && gives_lost_value(&resolved.root, values, groups) {
+        return Err(ListError::ItemTypeChanged {
+            resolved: Box::new(resolved.clone()),
+        });
+    }
+    Ok(())
+}
+
+/// Whether the values and entries hold a value (not null, not an empty list) under a column or
+/// group that `group` does not have.
+fn gives_lost_value(
+    group: &ResolvedGroup,
+    values: &serde_json::Map<String, Value>,
+    groups: &serde_json::Map<String, Value>,
+) -> bool {
+    let lost_value = values.iter().any(|(key, value)| {
+        !value.is_null()
+            && Uuid::parse_str(key)
+                .is_ok_and(|column| group.fields.iter().all(|field| field.column.id != column))
+    });
+    if lost_value {
+        return true;
+    }
+    groups.iter().any(|(key, entries)| {
+        let Some(entries) = entries.as_array().filter(|entries| !entries.is_empty()) else {
+            return false;
+        };
+        let Ok(id) = Uuid::parse_str(key) else {
+            return false;
+        };
+        let Some(child) = group.groups.iter().find(|child| child.id == id) else {
+            return true;
+        };
+        let none = serde_json::Map::new();
+        entries.iter().any(|entry| {
+            let part = |name: &str| entry.get(name).and_then(Value::as_object).unwrap_or(&none);
+            gives_lost_value(child, part("values"), part("groups"))
+        })
+    })
+}
+
+/// The item's flags for the answer to a save that is already stored: a failure to read them is
+/// logged and the answer carries none, so the save is not reported as failed.
+async fn flags_or_log(state: &AppState, list: Uuid, item: Uuid) -> Vec<ItemFlag> {
+    match item_flags(state, list, item).await {
+        Ok(flags) => flags,
+        Err(error) => {
+            eprintln!("sharecraft-server: flags of item {item} in list {list} not read: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// The flags an item carries now, oldest first.
+///
+/// # Errors
+/// Returns the database failure.
+pub async fn item_flags(
+    state: &AppState,
+    list: Uuid,
+    item: Uuid,
+) -> Result<Vec<ItemFlag>, ListError> {
+    Ok(state
+        .db()
+        .flags(list, item)
+        .await?
+        .into_iter()
+        .map(|flag| ItemFlag {
+            column: flag.column,
+            reason: flag.reason.as_str(),
+            old: flag.old_value,
+        })
+        .collect())
 }
 
 /// Reads one visible item from Git and its mirrored version.
@@ -587,6 +770,9 @@ pub async fn restore(
     let old = read_accepted_git_item_at(state, list, item, from)
         .await?
         .ok_or(AccessError::NotFound)?;
+    // The old item as it reads now: a field that moved since is where it is now, so its old value
+    // comes back there.
+    let old = upgrade_for_display(state, list, old).await?;
     let input = restore_input(&old, &current);
     let saved = {
         let _guard = locks::one(list).await;
@@ -597,6 +783,7 @@ pub async fn restore(
             Some(item),
             input,
             Some(current_version.clone()),
+            None,
             Some(&old),
         )
         .await?
@@ -842,7 +1029,7 @@ pub async fn restore_from_bin(
         at: format_time(at)?,
         by: tree::author_of(actor),
     });
-    commit_bin(
+    let saved = commit_bin(
         state,
         Some(actor),
         list,
@@ -854,7 +1041,12 @@ pub async fn restore_from_bin(
         None,
         at,
     )
-    .await
+    .await?;
+    // The answer reads as the item reads now: a field that moved while it was in the bin is where
+    // it is now.
+    let mut saved = saved;
+    saved.item = upgrade_for_display(state, list, saved.item).await?;
+    Ok(saved)
 }
 
 /// Moves one stage-1 item into stage 2 of its list's bin.
@@ -1103,10 +1295,17 @@ async fn commit_bin(
         )
         .await
     {
-        Ok(()) => Ok(SavedItem {
-            item: record,
-            version: revision.to_string(),
-        }),
+        Ok(()) => {
+            // A deleted or restored item changes what lookups of it show (D220).
+            if matches!(action, ListBinAction::Delete | ListBinAction::Restore) {
+                shown::queue(state, list, Some(item)).await;
+            }
+            Ok(SavedItem {
+                item: record,
+                version: revision.to_string(),
+                flags: flags_or_log(state, list, item).await,
+            })
+        }
         Err(WriteRefused::Access(error)) => {
             take_back(state, list, &author, &revision, Some(previous), item).await;
             Err(error.into())
@@ -1475,6 +1674,14 @@ async fn upgrade_for_display(
         id: resolved.id,
         version: resolved.version,
     };
+    // Values that do not convert are flagged where the item is saved, not when it is read.
+    let map = state.lists_cache().map(state.db(), list).await?;
+    drop(upgrade::upgrade_item_with(
+        &resolved,
+        &map.flips,
+        &map.moves,
+        &mut record,
+    ));
     Ok(record)
 }
 
@@ -2094,6 +2301,10 @@ mod tests {
                 (unbuilt, mapping(unbuilt, true, None)),
                 (single, mapping(single, false, None)),
             ]),
+            rules: Vec::new(),
+            refill_pending: false,
+            flips: Vec::new(),
+            moves: Vec::new(),
         };
 
         assert!(group_has_table(&map, built));
@@ -2150,6 +2361,10 @@ mod tests {
                     parent_indexed: false,
                 },
             )]),
+            rules: Vec::new(),
+            refill_pending: false,
+            flips: Vec::new(),
+            moves: Vec::new(),
         };
 
         assert_eq!(
@@ -2495,6 +2710,7 @@ mod tests {
                 },
                 created: stamp,
                 changed: None,
+                replaced_by: None,
             },
             uses: FieldUse {
                 column: lookup,

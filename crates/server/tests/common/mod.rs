@@ -593,6 +593,7 @@ pub fn config_at(data_dir: &Path, db: &TestDb) -> Config {
         github_room_commit_every: Duration::from_secs(1),
         github_move_retries: 5,
         github_move_wait: Duration::from_millis(300),
+        list_migration: Default::default(),
     }
 }
 
@@ -717,6 +718,26 @@ impl StoppableServer {
     /// Starts a server on an ephemeral loopback port storing documents under `data_dir` and
     /// records in `db`'s schema, with its settings adjusted by `edit`.
     pub fn start(data_dir: &Path, db: &TestDb, edit: impl FnOnce(&mut Config)) -> StoppableServer {
+        Self::start_with(data_dir, db, edit, true)
+    }
+
+    /// Starts a server like [`StoppableServer::start`] but without the background workers, so
+    /// that nothing moves in the database unless the test moves it (a test that stops the server
+    /// at a chosen point has no worker step still in flight when it does).
+    pub fn start_without_workers(
+        data_dir: &Path,
+        db: &TestDb,
+        edit: impl FnOnce(&mut Config),
+    ) -> StoppableServer {
+        Self::start_with(data_dir, db, edit, false)
+    }
+
+    fn start_with(
+        data_dir: &Path,
+        db: &TestDb,
+        edit: impl FnOnce(&mut Config),
+        workers: bool,
+    ) -> StoppableServer {
         let mut config = config_at(data_dir, db);
         edit(&mut config);
         let listener = std::net::TcpListener::bind(config.addr).unwrap();
@@ -747,7 +768,12 @@ impl StoppableServer {
                 }
             };
             let _ = ready.send(state.clone());
-            fail_loudly(server::serve_state(state, listener)).await;
+            if workers {
+                fail_loudly(server::serve_state(state, listener)).await;
+            } else {
+                let app = server::router(state).into_make_service_with_connect_info::<SocketAddr>();
+                fail_loudly(async move { axum::serve(listener, app).await }).await;
+            }
         });
         StoppableServer {
             site: Site::new(addr, db.db.clone(), coming, startup_log),

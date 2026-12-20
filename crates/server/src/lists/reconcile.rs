@@ -565,11 +565,27 @@ async fn repair_list_inner(
             Some(map) => map,
             None => state.db().list_map(list).await?,
         };
+        // A replaced column that is still being copied is stored from the column it replaces.
+        let active = state.db().active_migrations(list).await?;
+        let serving;
+        let resolved = if resolved.replaced.is_empty() && resolved.root.groups.is_empty() {
+            &resolved
+        } else {
+            let columns = state
+                .db()
+                .columns(Some(row.site))
+                .await?
+                .into_iter()
+                .map(|column| (column.record.id, column.record))
+                .collect::<HashMap<_, _>>();
+            serving = tables::serving_type(&resolved, &map, &active, &columns);
+            &serving
+        };
         for item in changed {
             // A bin action records its time and actor in the item's `modified` stamp, the same
             // instant Task 10 mirrors into `modified_at`/`modified_by`, so the row is rebuilt
             // from the item file alone.
-            let rows = rows_for_record(&resolved, &map, &item.item)?;
+            let rows = rows_for_record(resolved, &map, &item.item, &active)?;
             repairs.push(ListItemRepair {
                 version: item.version.revision.to_string(),
                 rows,
@@ -594,6 +610,22 @@ async fn repair_list_inner(
         .len()
         .saturating_add(usize::try_from(removed).unwrap_or(usize::MAX));
     tables::list_repair_succeeded(list);
+    if rewritten > 0 {
+        // Git holds the shown text the items were saved with (D220): lookups in the rebuilt rows
+        // are brought up to date by the worker.
+        if let Err(error) = state.db().queue_shown_jobs_for_lookups_in(list).await {
+            eprintln!(
+                "sharecraft-server: shown text of list {list} not queued after repair: {error}"
+            );
+        }
+    }
+    if refill_generation.is_some() {
+        // The refill is done: rules that waited for it (required or unique on a column that was
+        // added) can start now. Best effort; the next structure run plans them anyway.
+        if let Err(error) = tables::apply_structure(state, list).await {
+            eprintln!("sharecraft-server: list {list} was not planned after its refill: {error}");
+        }
+    }
     Ok(RepairResult {
         compared: true,
         rewritten,
@@ -747,6 +779,7 @@ mod tests {
                 },
             },
             changed: None,
+            replaced: Vec::new(),
         }
     }
 

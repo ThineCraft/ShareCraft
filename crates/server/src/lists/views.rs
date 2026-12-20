@@ -1,5 +1,6 @@
 //! Saved list views and filtered queries over generated list tables.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use collab_core::ids::NodeId;
@@ -10,7 +11,7 @@ use records::{
 use revisions::{Filter, ListChange, ListRecord, RevisionId, SortKey, ViewMode, ViewRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use table_core::fit_view;
+use table_core::{Dropped, fit_view, upgrade_view};
 use uuid::Uuid;
 
 use super::{ListError, ResolvedType, locks, schema};
@@ -40,6 +41,9 @@ pub struct QueryInput {
     pub limit: Option<i64>,
     /// IANA time zone used by relative date filters.
     pub tz: Option<String>,
+    /// Only the items that carry a flag (a value that did not convert, or a rule they break).
+    /// A condition of the page asking, never stored in a view.
+    pub flagged: Option<bool>,
 }
 
 /// Answer from a filtered list query.
@@ -62,6 +66,18 @@ pub struct PersonalView {
     pub version: i32,
 }
 
+/// A condition or sort key a stored view lost when it was brought up to a column that replaced
+/// its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ViewDropped {
+    /// The view that lost it.
+    pub view: Uuid,
+    /// The replacing column it was moved to.
+    pub column: Uuid,
+    /// Whether it was a filter or a sort key.
+    pub kind: Dropped,
+}
+
 /// All views visible to one caller.
 #[derive(Clone, Debug, Serialize)]
 pub struct ViewsAnswer {
@@ -70,6 +86,9 @@ pub struct ViewsAnswer {
     pub default_view: Option<Uuid>,
     pub views_version: u32,
     pub can_manage: bool,
+    /// What the views lost on their way to the columns that replaced theirs. The stored views are
+    /// not rewritten until someone saves them.
+    pub dropped: Vec<ViewDropped>,
 }
 
 /// A saved shared view and the resulting shared-view version.
@@ -236,6 +255,22 @@ fn is_orphaned_copy(view: &ViewRecord, shared: &[Uuid]) -> bool {
     view.auto && view.parent.is_some_and(|parent| !shared.contains(&parent))
 }
 
+/// A stored view as people see it after columns of its list were replaced: its columns are the
+/// replacing ones, and what no longer fits them is dropped and noted in `dropped`.
+fn upgraded(
+    view: ViewRecord,
+    resolved: &ResolvedType,
+    dropped: &mut Vec<ViewDropped>,
+) -> ViewRecord {
+    let (view, lost) = upgrade_view(&view, resolved);
+    dropped.extend(lost.into_iter().map(|lost| ViewDropped {
+        view: view.id,
+        column: lost.column,
+        kind: lost.kind,
+    }));
+    view
+}
+
 /// A stored personal view as people see it. Deleting a shared view frees the copies of it in a
 /// second step; a copy that step never reached reads as the ordinary view it should have become,
 /// and is stored as one when it is next saved.
@@ -249,25 +284,54 @@ fn without_dead_link(view: ViewRecord, shared: &[Uuid]) -> ViewRecord {
 
 /// Reads shared and caller-owned personal views.
 pub async fn views(state: &AppState, actor: &User, list: Uuid) -> Result<ViewsAnswer, ListError> {
-    let (_, access, _, _) = list_context(state, actor, list, Perms::VIEW).await?;
+    let (_, access, _, resolved) = list_context(state, actor, list, Perms::VIEW).await?;
     // Read before the shared views: the shared view of any copy found here existed by now, so if
     // the record read next lacks it, it has been deleted.
     let personal = state.db().personal_views(list, actor.id).await?;
     let (_, record) = read_list_record(state, list).await?;
     let shared = view_ids(&record);
-    let personal = personal
-        .into_iter()
-        .map(|(view, version)| PersonalView {
-            view: without_dead_link(view, &shared),
-            version,
+    let mut dropped = Vec::new();
+    // A copy remembers the fingerprint of the shared view it was taken from. The shared view is
+    // read upgraded, so a copy of the stored one is a copy of the upgraded one: a switch alone
+    // must not look like a change to the shared view.
+    let parents: HashMap<Uuid, (String, String)> = record
+        .views
+        .iter()
+        .map(|view| {
+            (
+                view.id,
+                (
+                    view.fingerprint(),
+                    upgrade_view(view, &resolved).0.fingerprint(),
+                ),
+            )
         })
         .collect();
+    let personal = personal
+        .into_iter()
+        .map(|(view, version)| {
+            let mut view = upgraded(without_dead_link(view, &shared), &resolved, &mut dropped);
+            if let (Some(parent), Some(base)) = (view.parent, view.base.as_mut())
+                && let Some((stored, now)) = parents.get(&parent)
+                && base == stored
+            {
+                base.clone_from(now);
+            }
+            PersonalView { view, version }
+        })
+        .collect();
+    let shared_views = record
+        .views
+        .into_iter()
+        .map(|view| upgraded(view, &resolved, &mut dropped))
+        .collect();
     Ok(ViewsAnswer {
-        shared: record.views,
+        shared: shared_views,
         personal,
         default_view: record.default_view,
         views_version: record.views_version,
         can_manage: access.can_manage_site(),
+        dropped,
     })
 }
 
@@ -281,15 +345,23 @@ pub enum SharedViewCheck {
 }
 
 impl SharedViewCheck {
-    fn pass(&self, record: &ListRecord, id: Uuid) -> Result<(), ListError> {
+    /// The view the page holds may be the stored one or the stored one as upgraded to columns that
+    /// replaced its own (see [`upgrade_view`]), so its fingerprint may be either.
+    fn pass(
+        &self,
+        record: &ListRecord,
+        id: Uuid,
+        resolved: &ResolvedType,
+    ) -> Result<(), ListError> {
         match self {
             Self::Version(version) if record.views_version == *version => Ok(()),
             Self::Version(_) => Err(stale(record)),
             Self::Base(base) => {
-                let unchanged = record
-                    .views
-                    .iter()
-                    .any(|shared| shared.id == id && shared.fingerprint() == *base);
+                let unchanged = record.views.iter().any(|shared| {
+                    shared.id == id
+                        && (shared.fingerprint() == *base
+                            || upgrade_view(shared, resolved).0.fingerprint() == *base)
+                });
                 if unchanged {
                     Ok(())
                 } else {
@@ -332,7 +404,7 @@ pub async fn save_shared_view(
             views_version: record.views_version,
         });
     }
-    check.pass(&record, id)?;
+    check.pass(&record, id, &resolved)?;
     let mut view = unlinked(view);
     view.id = id;
     view.name = validate_node_name(&view.name)
@@ -531,8 +603,10 @@ pub async fn run_query(
     let (fitted, dropped) = saved.as_ref().map_or_else(
         || (None, 0),
         |view| {
-            let (view, dropped) = fit_view(view, &resolved);
-            (Some(view), dropped)
+            // The view may still name columns that replaced others: follow them first.
+            let (view, lost) = upgrade_view(view, &resolved);
+            let (view, dropped) = fit_view(&view, &resolved);
+            (Some(view), dropped + lost.len())
         },
     );
     let filters = q
@@ -584,6 +658,7 @@ pub async fn run_query(
                 limit,
                 zone: &zone,
                 now: records::query_now(),
+                flagged: q.flagged.unwrap_or(false),
             },
         )
         .await

@@ -6,10 +6,12 @@
 )]
 
 use serde_json::{Value, json};
+use table_core::convert::ConvertRule;
 use table_core::{
-    Author, Chips, Choice, ColumnKind, ColumnRecord, Condition, Direction, FieldUse, Filter,
-    Kanban, Level, ResolvedField, ResolvedGroup, ResolvedType, SortKey, Stamp, Unit, ViewColumn,
-    ViewMode, ViewRecord, check_view, chips_default, default_view, fit_view, from_json,
+    Author, Chips, Choice, ColumnKind, ColumnRecord, Condition, Direction, Dropped, DroppedFilter,
+    FieldUse, Filter, Kanban, Level, Replacement, ResolvedField, ResolvedGroup, ResolvedType,
+    SortKey, Stamp, Unit, ViewColumn, ViewMode, ViewRecord, check_view, chips_default,
+    default_view, fit_view, from_json, upgrade_view,
 };
 use uuid::Uuid;
 
@@ -39,6 +41,7 @@ fn field(number: u128, kind: ColumnKind, read_only: bool, hidden: bool) -> Resol
             kind,
             created: stamp(),
             changed: None,
+            replaced_by: None,
         },
         uses: FieldUse {
             column: id(number),
@@ -79,6 +82,7 @@ fn resolved(fields: Vec<ResolvedField>, groups: Vec<ResolvedGroup>) -> ResolvedT
         id: id(100),
         version: 1,
         chain: vec![(id(100), 1)],
+        replaced: Vec::new(),
         root: ResolvedGroup {
             id: id(100),
             name: "Item".into(),
@@ -683,6 +687,42 @@ fn group_filters_are_kept() {
     assert_eq!(dropped, 1);
 }
 
+/// A group that was single when the view was saved may be repeating now: the filter on its field
+/// stays (the entries are filtered), and the sort key, which only item fields have, is dropped and
+/// reported.
+#[test]
+fn upgrading_a_view_keeps_a_group_filter_and_drops_a_group_sort() {
+    let group = ResolvedGroup {
+        id: id(50),
+        name: "Details".into(),
+        repeating: true,
+        fields: vec![field(4, text(), false, false)],
+        groups: Vec::new(),
+    };
+    let resolved = resolved(Vec::new(), vec![group]);
+    let mut stored = view();
+    stored.filters = vec![Filter {
+        column: id(4),
+        condition: Condition::Contains { text: "a".into() },
+    }];
+    stored.sort = vec![SortKey {
+        column: id(4),
+        descending: false,
+    }];
+
+    let (upgraded, dropped) = upgrade_view(&stored, &resolved);
+
+    assert_eq!(upgraded.filters, stored.filters);
+    assert!(upgraded.sort.is_empty());
+    assert_eq!(
+        dropped,
+        vec![DroppedFilter {
+            column: id(4),
+            kind: Dropped::Sort
+        }]
+    );
+}
+
 /// Hiding a field takes it out of the form, not out of the views that use it.
 #[test]
 fn a_filter_and_a_sort_on_a_hidden_field_are_kept() {
@@ -841,4 +881,122 @@ fn resolved_type_reads_the_route_answer() {
     assert_eq!(serde_json::to_value(&decoded).unwrap(), shape);
     // The page reads the answer with the smaller reader.
     assert_eq!(from_json::<ResolvedType>(shape).unwrap(), decoded);
+}
+
+fn number() -> ColumnKind {
+    ColumnKind::Number {
+        decimals: None,
+        min: None,
+        max: None,
+    }
+}
+
+fn replacing(old: u128, new: u128, from: ColumnKind, to: ColumnKind) -> Replacement {
+    Replacement {
+        old: id(old),
+        new: id(new),
+        rule: ConvertRule::Plain { from, to },
+        version: 2,
+    }
+}
+
+/// A view sorting on column 1 and asking for "contains 1" in it, as saved before 1 became a number
+/// (column 2).
+fn view_on_text_column() -> ViewRecord {
+    let mut stored = view();
+    stored.columns = vec![ViewColumn {
+        column: id(1),
+        width: Some(120),
+    }];
+    stored.filters = vec![Filter {
+        column: id(1),
+        condition: Condition::Contains { text: "1".into() },
+    }];
+    stored.sort = vec![SortKey {
+        column: id(1),
+        descending: true,
+    }];
+    stored
+}
+
+#[test]
+fn upgrade_follows_a_replaced_column_and_drops_what_no_longer_fits() {
+    let mut now = resolved(vec![field(2, number(), false, false)], Vec::new());
+    now.replaced = vec![replacing(1, 2, text(), number())];
+
+    let (upgraded, dropped) = upgrade_view(&view_on_text_column(), &now);
+
+    assert_eq!(upgraded.columns[0].column, id(2));
+    assert_eq!(upgraded.columns[0].width, Some(120));
+    assert_eq!(upgraded.sort[0].column, id(2));
+    assert!(upgraded.sort[0].descending);
+    assert!(upgraded.filters.is_empty());
+    assert_eq!(
+        dropped,
+        vec![DroppedFilter {
+            column: id(2),
+            kind: Dropped::Filter
+        }]
+    );
+}
+
+#[test]
+fn upgrade_keeps_a_filter_that_fits_the_new_kind() {
+    let mut now = resolved(vec![field(2, number(), false, false)], Vec::new());
+    now.replaced = vec![replacing(1, 2, text(), number())];
+    let mut stored = view_on_text_column();
+    stored.filters = vec![Filter {
+        column: id(1),
+        condition: Condition::Range {
+            min: None,
+            max: None,
+        },
+    }];
+
+    let (upgraded, dropped) = upgrade_view(&stored, &now);
+
+    assert_eq!(upgraded.filters[0].column, id(2));
+    assert!(dropped.is_empty());
+}
+
+#[test]
+fn upgrade_follows_a_chain_and_leaves_a_column_the_type_still_has() {
+    // 1 became 2, and 2 became 3; 4 was never replaced.
+    let mut now = resolved(
+        vec![
+            field(3, text(), false, false),
+            field(4, text(), false, false),
+        ],
+        Vec::new(),
+    );
+    now.replaced = vec![
+        replacing(1, 2, text(), number()),
+        replacing(2, 3, number(), text()),
+    ];
+    let mut stored = view_on_text_column();
+    stored.columns.push(ViewColumn {
+        column: id(4),
+        width: None,
+    });
+
+    let (upgraded, dropped) = upgrade_view(&stored, &now);
+
+    let shown: Vec<Uuid> = upgraded
+        .columns
+        .iter()
+        .map(|column| column.column)
+        .collect();
+    assert_eq!(shown, vec![id(3), id(4)]);
+    assert_eq!(upgraded.filters[0].column, id(3));
+    assert!(dropped.is_empty());
+}
+
+#[test]
+fn upgrade_waits_while_the_type_still_serves_the_old_column() {
+    // During a copy the replacing column's place shows the old column: nothing moves.
+    let mut serving = resolved(vec![field(1, text(), false, false)], Vec::new());
+    serving.replaced = vec![replacing(1, 2, text(), number())];
+    let stored = view_on_text_column();
+
+    assert_eq!(upgrade_view(&stored, &serving), (stored, Vec::new()));
 }

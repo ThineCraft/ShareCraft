@@ -17,6 +17,7 @@ mod libraries;
 mod library_events;
 mod links;
 mod list_schema;
+mod list_structure;
 mod lists;
 mod looks;
 mod navigation;
@@ -129,7 +130,7 @@ const READ_WRITE_ADMIN_ONLY: &str =
 /// content store up to the largest file allowed (`max_file_bytes`) or into an upload's part
 /// file up to the size the upload declared. Other JSON routes use [`MAX_BODY`].
 pub(crate) fn router() -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
         .route("/session", post(session::sign_in).delete(session::sign_out))
         .route("/me", get(session::me))
         .route("/editors", get(crate::editors::list))
@@ -145,6 +146,10 @@ pub(crate) fn router() -> Router<AppState> {
             patch(list_schema::change_column).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
         )
         .route(
+            "/columns/{id}/check",
+            post(list_schema::check_column).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route(
             "/types",
             get(list_schema::types)
                 .post(list_schema::create_type)
@@ -155,6 +160,20 @@ pub(crate) fn router() -> Router<AppState> {
             get(list_schema::show_type)
                 .put(list_schema::change_type)
                 .layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route("/types/{id}/progress", get(list_structure::progress))
+        .route("/types/{id}/usage", get(list_structure::usage))
+        .route(
+            "/lists/{id}/structure",
+            put(list_structure::save).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route(
+            "/lists/{id}/structure/check",
+            post(list_structure::check).layer(DefaultBodyLimit::max(MAX_SCHEMA_BODY)),
+        )
+        .route(
+            "/types/{id}/progress/{list}/retry",
+            post(list_structure::retry),
         )
         .route(
             "/sites/{id}",
@@ -511,11 +530,47 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/admin/quarantine/{sha256}/delete",
             post(quarantine::delete),
-        )
+        );
+    // Test-only (D223): in a build without the feature the path is not there, and the fallback
+    // answers it `404` like any other.
+    #[cfg(feature = "list-generator")]
+    let router = router.route("/test/lists/{id}/generate", post(generate_items));
+    router
         .fallback(|| async { ApiError::NotFound })
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn(require_same_origin))
         .layer(middleware::from_fn(no_store))
+}
+
+/// The body of `POST /api/test/lists/{id}/generate`.
+#[cfg(feature = "list-generator")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerateItems {
+    count: u32,
+    #[serde(default)]
+    bad_every: u32,
+}
+
+/// `POST /api/test/lists/{id}/generate {count, bad_every}`: puts `count` generated items in the
+/// list, every `bad_every`th with an amount that is not a number. Administrators only; answers
+/// `204` when the items and their rows are there. Exists only in a build with the
+/// `list-generator` feature (D223).
+#[cfg(feature = "list-generator")]
+async fn generate_items(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    signed: crate::auth::Signed,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    JsonBody(input): JsonBody<GenerateItems>,
+) -> Result<StatusCode, ApiError> {
+    let actor = signed.session.user;
+    to_completion(async move {
+        crate::lists::generator::fill(&state, &actor, id, input.count, input.bad_every)
+            .await
+            .map_err(ApiError::from)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Keeps every `/api` answer, errors included, out of caches, unless it says otherwise itself
@@ -966,12 +1021,19 @@ pub(crate) enum ApiError {
     },
     /// 409: a content type changed after the caller read it.
     TypeChanged,
+    /// 409 `type_changed`: an item save gave a value for a field the type lost since the version
+    /// the caller read; carries the current resolved type. Nothing was written.
+    ItemTypeChanged { resolved: Box<serde_json::Value> },
     /// 503: the list's content-type chain contains a broken schema definition.
     TypeBroken,
     /// 503: generated list tables changed during the save; a retry can use the new structure.
     StructurePending,
     /// 422: changing a column's kind is deferred to the conversion plan.
     KindChange,
+    /// 422 `name_taken`: another content type visible at the site has the name.
+    TypeNameTaken,
+    /// 422 `no_conversion`: no rule turns the old column's values into the new column's kind.
+    NoConversion,
     /// 403 `sync_off`: an administrator switched desktop sync off; every `/api/sync/` call but
     /// `GET /api/sync/v1/server` is refused.
     SyncOff,
@@ -1232,10 +1294,14 @@ impl ApiError {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_value")
             }
             ApiError::ItemChanged { .. } => (StatusCode::CONFLICT, "item_changed"),
-            ApiError::TypeChanged => (StatusCode::CONFLICT, "type_changed"),
+            ApiError::TypeChanged | ApiError::ItemTypeChanged { .. } => {
+                (StatusCode::CONFLICT, "type_changed")
+            }
             ApiError::TypeBroken => (StatusCode::SERVICE_UNAVAILABLE, "type_broken"),
             ApiError::StructurePending => (StatusCode::SERVICE_UNAVAILABLE, "structure_pending"),
             ApiError::KindChange => (StatusCode::UNPROCESSABLE_ENTITY, "kind_change_not_yet"),
+            ApiError::TypeNameTaken => (StatusCode::UNPROCESSABLE_ENTITY, "name_taken"),
+            ApiError::NoConversion => (StatusCode::UNPROCESSABLE_ENTITY, "no_conversion"),
             ApiError::SyncOff => (StatusCode::FORBIDDEN, "sync_off"),
             ApiError::Paced(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests"),
             ApiError::InvalidCode => (StatusCode::BAD_REQUEST, "invalid_code"),
@@ -1336,12 +1402,19 @@ impl From<crate::lists::ListError> for ApiError {
                 version,
             },
             ListError::TypeChanged => ApiError::TypeChanged,
+            ListError::ItemTypeChanged { resolved } => ApiError::ItemTypeChanged {
+                resolved: Box::new(
+                    serde_json::to_value(resolved).unwrap_or(serde_json::Value::Null),
+                ),
+            },
             ListError::TypeBroken => ApiError::TypeBroken,
             ListError::InvalidRequest => ApiError::InvalidRequest,
             ListError::StructurePending => ApiError::StructurePending,
             ListError::TooLarge => ApiError::TooLarge,
             ListError::Unavailable => ApiError::Unavailable,
             ListError::KindChange => ApiError::KindChange,
+            ListError::NoConversion => ApiError::NoConversion,
+            ListError::TypeNameTaken => ApiError::TypeNameTaken,
             ListError::InvalidView { column } => ApiError::InvalidView(column),
             ListError::InvalidTimeZone => ApiError::InvalidTimeZone,
             ListError::ViewsChanged {
@@ -1582,6 +1655,10 @@ impl IntoResponse for ApiError {
                 "error": code,
                 "item": item,
                 "version": version,
+            }),
+            ApiError::ItemTypeChanged { resolved } => json!({
+                "error": code,
+                "resolved": resolved,
             }),
             ApiError::InvalidSharePath(reason) => json!({
                 "error": code,
@@ -2160,6 +2237,7 @@ mod tests {
             github_room_commit_every: Duration::from_secs(1),
             github_move_retries: 5,
             github_move_wait: Duration::from_millis(300),
+            list_migration: Default::default(),
         };
         let store = RevisionStore::open(&crate::library_path(dir)).unwrap();
         let blobs = revisions::BlobStore::open(&crate::blobs_path(dir)).unwrap();

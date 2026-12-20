@@ -17,6 +17,8 @@ pub fn spawn(state: AppState) -> JoinHandle<()> {
         let state = state.clone();
         async move {
             super::tables::retry_pending(&state).await;
+            super::migrate::run_cycle(&state).await;
+            super::shown::run_cycle(&state).await;
         }
     })
 }

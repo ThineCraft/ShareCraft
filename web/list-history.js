@@ -34,6 +34,7 @@ export function createStructureWatcher(load, show, {
   clearTimer = globalThis.clearTimeout,
 } = {}) {
   let pending = false;
+  let stalled = false;
   let timer = null;
 
   const cancel = () => {
@@ -44,21 +45,26 @@ export function createStructureWatcher(load, show, {
   const schedule = () => {
     cancel();
     if (!pending) return;
+    // Migrations that all stopped with an error wait for a person, so they are looked at less often.
     timer = setTimer(async () => {
       timer = null;
       await refresh();
-    }, 10_000);
+    }, stalled ? 60_000 : 10_000);
   };
-  const apply = (value) => {
-    pending = Boolean(value);
-    show(pending);
+  // `details` is what the list said besides: the migrations that are copying, and how many items are
+  // flagged. While a migration is unfinished the notice is kept current too.
+  const apply = (value, details = undefined) => {
+    const migrations = details?.migrations ?? [];
+    pending = Boolean(value) || migrations.length > 0;
+    stalled = !value && migrations.length > 0 && migrations.every((each) => each.state === 'failed');
+    show(Boolean(value), details);
     schedule();
   };
   const refresh = async () => {
     cancel();
     try {
       const result = await load();
-      if (result?.ok) apply(result.pending);
+      if (result?.ok) apply(result.pending, result);
       else schedule();
       return result;
     } catch {

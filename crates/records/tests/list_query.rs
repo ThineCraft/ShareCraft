@@ -303,6 +303,7 @@ impl World {
                     limit,
                     zone,
                     now,
+                    flagged: false,
                 },
             )
             .await
@@ -868,4 +869,238 @@ async fn paging_with_ties_is_stable() {
 
     assert_eq!(all.len(), 120);
     assert_eq!(all.iter().copied().collect::<HashSet<_>>().len(), 120);
+}
+
+/// The order is exactly: the sorted column (empty last), then newest change, then the larger id,
+/// and a page boundary falls in the middle of a run of equal values. Pages of 7 cut the runs.
+#[tokio::test]
+async fn ties_are_ordered_by_modified_then_id_across_page_boundaries() {
+    let w = World::new().await;
+    let mut expected: Vec<(Option<&str>, &str, Uuid)> = Vec::new();
+    for number in 0..40 {
+        let supplier = match number % 3 {
+            0 => Some("A"),
+            1 => Some("B"),
+            _ => None,
+        };
+        // Two change times, so that both the time and the id break ties.
+        let modified = if number % 2 == 0 {
+            "2026-12-05T12:00:00Z"
+        } else {
+            "2026-12-06T12:00:00Z"
+        };
+        let id = w
+            .insert(Item {
+                supplier: supplier.map(Into::into),
+                modified_at: Some(modified.into()),
+                ..Item::named(format!("Order {number}"))
+            })
+            .await;
+        expected.push((supplier, modified, id));
+    }
+    // Empty last; then the newest change first; then the larger id first.
+    expected.sort_by(|a, b| {
+        (a.0.is_none(), a.0)
+            .cmp(&(b.0.is_none(), b.0))
+            .then_with(|| b.1.cmp(a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    let expected: Vec<Uuid> = expected.into_iter().map(|item| item.2).collect();
+    let sort = [SortKey {
+        column: w.supplier,
+        descending: false,
+    }];
+    let mut all = Vec::new();
+    for offset in (0..42).step_by(7) {
+        let page = w
+            .query(&[], &sort, &[], offset, 7, &TimeZone::UTC, now())
+            .await
+            .unwrap();
+        assert_eq!(page.total, 40);
+        all.extend(ids(&page.items));
+    }
+    assert_eq!(all, expected);
+}
+
+#[tokio::test]
+async fn flagged_items_are_found_through_the_flags_not_by_scanning_the_table() {
+    let w = World::new().await;
+    let pool = w.test.db.test_pool();
+    let table = records::item_table(w.map.table_no);
+    let list = w.map.list;
+    sqlx::query(AssertSqlSafe(format!(
+        "insert into {table} \
+             (id, version, type_version, created_at, created_by, modified_at, modified_by, c_1) \
+         select gen_random_uuid(), 'v1', 1, now(), gen_random_uuid(), now(), gen_random_uuid(), 'x' \
+         from generate_series(1, 5000)"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    let some: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select id from {table} order by id limit 3"
+    )))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    for item in &some {
+        sqlx::query(
+            "insert into list_item_flags (list_id, item_id, column_id, reason, old_value) \
+             values ($1, $2, $3, 'unconverted', '\"old\"'::jsonb)",
+        )
+        .bind(list)
+        .bind(item)
+        .bind(w.title)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    // One of the three is in the bin: it is neither found nor counted.
+    sqlx::query(AssertSqlSafe(format!(
+        "update {table} set deleted_at = now() where id = $1"
+    )))
+    .bind(some[0])
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let zone = TimeZone::UTC;
+    let found = w
+        .test
+        .db
+        .query_items(
+            &w.map,
+            &ItemQuery {
+                filters: &[],
+                sort: &[],
+                pinned: &[],
+                offset: 0,
+                limit: 50,
+                zone: &zone,
+                now: now(),
+                flagged: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.total, 2);
+    let mut expected = some[1..].to_vec();
+    expected.sort();
+    let mut got = ids(&found.items);
+    got.sort();
+    assert_eq!(got, expected);
+    assert_eq!(w.test.db.flagged_count(list).await.unwrap(), 2);
+
+    // The condition goes through the flags' primary key and the item table's: no scan of the items.
+    sqlx::query(AssertSqlSafe(format!("analyze {table}")))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("analyze list_item_flags")
+        .execute(pool)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "explain select item_row.id from {table} item_row \
+         where item_row.deleted_at is null and {}'{list}')",
+        records::FLAGGED_ROWS_SQL
+    )))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    assert!(!plan.contains(&format!("Seq Scan on {table}")), "{plan}");
+}
+
+/// A million rows made in the database (no Git): how long a page and a count take. Run with
+/// `cargo test -p records --test list_query million_rows -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a million rows; run by hand"]
+async fn million_rows_page_and_count_times() {
+    let w = World::new().await;
+    let pool = w.test.db.test_pool();
+    let table = records::item_table(w.map.table_no);
+    sqlx::query(AssertSqlSafe(format!(
+        "insert into {table} \
+             (id, version, type_version, created_at, created_by, modified_at, modified_by, \
+              c_1, c_2, c_4) \
+         select gen_random_uuid(), 'v1', 1, now(), gen_random_uuid(), \
+                now() - (g || ' seconds')::interval, gen_random_uuid(), \
+                'Order ' || g, 'Supplier ' || (g % 500), (g::bigint * 7919 % 100000)::numeric / 100 \
+         from generate_series(1, 1000000) g"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "create index lt_{}_c_4_ix on {table} (c_4)",
+        w.map.table_no
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!("vacuum analyze {table}")))
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let by_amount = [SortKey {
+        column: w.amount,
+        descending: false,
+    }];
+    let by_title = [SortKey {
+        column: w.title,
+        descending: false,
+    }];
+    let few = [Filter {
+        column: w.amount,
+        condition: Condition::Range {
+            min: Some(Decimal::from_str("0").unwrap()),
+            max: Some(Decimal::from_str("1").unwrap()),
+        },
+    }];
+    let report = |what: &str, took: std::time::Duration| {
+        println!("million: {what}: {:.0} ms", took.as_secs_f64() * 1000.0);
+    };
+    for (what, filters, sort, offset) in [
+        (
+            "page 0, sorted by the indexed Amount",
+            &[][..],
+            &by_amount[..],
+            0,
+        ),
+        (
+            "page 19, sorted by the indexed Amount",
+            &[][..],
+            &by_amount[..],
+            950,
+        ),
+        (
+            "page 0, sorted by Title (no index)",
+            &[][..],
+            &by_title[..],
+            0,
+        ),
+        (
+            "page 19, sorted by Title (no index)",
+            &[][..],
+            &by_title[..],
+            950,
+        ),
+        ("page 0, no sort", &[][..], &[][..], 0),
+        (
+            "page 0, Amount from 0 to 1, sorted by Amount",
+            &few[..],
+            &by_amount[..],
+            0,
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let page = w
+            .query(filters, sort, &[], offset, 50, &TimeZone::UTC, now())
+            .await
+            .unwrap();
+        report(what, started.elapsed());
+        println!("million:   total {} items {}", page.total, page.items.len());
+    }
 }

@@ -12,11 +12,12 @@
 //! Changing the form is in `edit`, saving it in `saves`, comparing it with what the server holds
 //! in `stored`, and what the page draws in `screen`.
 
+use serde::Deserialize;
 use serde_json::Value;
 use table_core::{FormModel, ViewRecord};
 use uuid::Uuid;
 
-use crate::answers::{error_code, refusal, succeeded};
+use crate::answers::{error_code, refusal, succeeded, take};
 use crate::protocol::{Config, Effect, Event, Question, Request};
 use crate::rows::{ITEM_GONE, Item, News, RowSession};
 use crate::table::Session;
@@ -89,6 +90,18 @@ struct Panel {
     /// Why the item can't be saved any more.
     blocked: Option<String>,
     message: Option<String>,
+    /// What a type change left to correct in the item, as the server reports it.
+    flags: Vec<Flag>,
+}
+
+/// One thing a type change left to correct in an item: `unconverted` (with the old value),
+/// `required` or `unique`.
+#[derive(Clone, Debug, Deserialize)]
+struct Flag {
+    column: Uuid,
+    reason: String,
+    #[serde(default)]
+    old: Value,
 }
 
 impl Panel {
@@ -106,6 +119,7 @@ impl Panel {
             conflict: None,
             blocked: None,
             message: None,
+            flags: Vec::new(),
         }
     }
 
@@ -118,6 +132,7 @@ impl Panel {
         self.conflict = None;
         self.message = None;
         self.blocked = None;
+        self.flags.clear();
         if outdated {
             self.block_changed_type(config);
         }
@@ -292,6 +307,20 @@ impl PanelSession {
         }
     }
 
+    /// Builds the open form again for the type in `config`, keeping what was typed.
+    pub(crate) fn retype(&mut self, config: &Config) {
+        self.outdated = false;
+        let Some(panel) = &mut self.open else {
+            return;
+        };
+        if let Some(form) = &panel.form {
+            let (input, version) = (form.to_input(), form.version.clone());
+            panel.form = Some(FormModel::new(&config.resolved, Some(&input), version));
+        }
+        panel.blocked = None;
+        self.redraw();
+    }
+
     fn redraw(&mut self) {
         self.revision = self.revision.saturating_add(1);
     }
@@ -337,12 +366,16 @@ impl PanelSession {
         else {
             return;
         };
+        let flags: Vec<Flag> = take(&mut body, "flags").unwrap_or_default();
         if let Some(item) = Item::read(&mut body).filter(|_| succeeded(status)) {
             if !rows.learn_whole(item.clone(), number, turn) {
                 // It was read before a save whose answer is here already.
                 panel.load = Some(Load::send(row, load.agreed, turn));
             } else if load.agreed == panel.form.as_ref().map(FormModel::to_input) {
                 self.show(&item, turn.config);
+                if let Some(shown) = &mut self.open {
+                    shown.flags = flags;
+                }
             }
         } else if status == 404 {
             rows.item_gone(row, ITEM_GONE, view, turn);

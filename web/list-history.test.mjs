@@ -327,3 +327,30 @@ test('list bin show more sends next as before and appends entries', async () => 
     { stage: 1, before: 'cursor-1' },
   ]);
 });
+
+test('structure watcher follows unfinished migrations, and slows down when all of them failed', async () => {
+  const delays = [];
+  const shown = [];
+  const answers = [
+    { ok: true, pending: false, migrations: [{ state: 'copying', copied: 1, total: 2 }], flagged: 3 },
+    { ok: true, pending: false, migrations: [{ state: 'failed', copied: 1, total: 2 }], flagged: 3 },
+    { ok: true, pending: false, migrations: [], flagged: 3 },
+  ];
+  const watcher = createStructureWatcher(
+    async () => answers.shift(),
+    (pending, details) => shown.push([pending, details?.migrations?.length ?? 0, details?.flagged]),
+    { setTimer: (run, delay) => { delays.push(delay); return run; }, clearTimer: () => {} },
+  );
+  // No `structure_pending`, but a migration is still copying: it is looked at again in ten seconds.
+  watcher.apply(false, { migrations: [{ state: 'copying', copied: 0, total: 2 }], flagged: 0 });
+  assert.deepEqual(delays, [10_000]);
+  await watcher.refresh();
+  assert.deepEqual(delays, [10_000, 10_000]);
+  // Every migration left has failed: once a minute.
+  await watcher.refresh();
+  assert.deepEqual(delays, [10_000, 10_000, 60_000]);
+  // Nothing left: it stops.
+  await watcher.refresh();
+  assert.deepEqual(delays, [10_000, 10_000, 60_000]);
+  assert.deepEqual(shown.at(-1), [false, 0, 3]);
+});

@@ -5,8 +5,8 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use table_core::{
-    BoundValue, ColumnKind, Condition, Draft, MAX_RELATIVE_COUNT, bound_parses, condition,
-    count_bounds, from_json, parse_bound, period_bounds, read_tagged,
+    BoundValue, ColumnKind, Condition, Draft, MAX_RELATIVE_COUNT, ResolvedType, bound_parses,
+    condition, count_bounds, from_json, parse_bound, period_bounds, read_tagged,
 };
 use uuid::Uuid;
 
@@ -40,6 +40,9 @@ pub struct Outbox {
     waiting: Vec<(u32, Session)>,
     /// The effects queued for the update of the event being handled.
     pub effects: Vec<Effect>,
+    /// The list's type as the server now has it, after a save was refused because the type changed.
+    /// The table takes it as its own once the event is handled.
+    pub(crate) new_type: Option<Value>,
 }
 
 impl Outbox {
@@ -220,6 +223,13 @@ impl Table {
         }
         self.rows.settle(&view, self.panel.saving_row(), &mut turn);
         self.panel.settle(&self.rows, &mut turn);
+        // The type changed under a save: what was typed stays, in the form of the new type.
+        if let Some(resolved) = self.out.new_type.take()
+            && let Ok(resolved) = from_json::<ResolvedType>(resolved)
+        {
+            self.config.resolved = resolved;
+            self.panel.retype(&self.config);
+        }
     }
 }
 

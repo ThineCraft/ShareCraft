@@ -62,6 +62,29 @@ pub struct ListRepairState {
     pub refill_generation: Option<i64>,
 }
 
+/// A structure job made in the same transaction as the list's switch to a new type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchJob {
+    /// The new job's identifier.
+    pub id: Uuid,
+    /// The version of the new type the job converts the list to.
+    pub type_version: i32,
+    /// Who started it.
+    pub started_by: Option<Uuid>,
+}
+
+/// A list that moves to the content type the same change creates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListSwitch {
+    /// The list.
+    pub list: Uuid,
+    /// The type it now uses, one of the change's types.
+    pub content_type: Uuid,
+    /// The job that converts the list, made with the switch so no run can see the new type
+    /// without it.
+    pub job: Option<SwitchJob>,
+}
+
 fn level_site(level: &Level) -> Option<Uuid> {
     match level {
         Level::Org => None,
@@ -99,6 +122,7 @@ fn column_from_row(row: &PgRow) -> Result<ColumnRow, sqlx::Error> {
                 .try_get::<Option<Value>, _>("changed_at")?
                 .map(decode)
                 .transpose()?,
+            replaced_by: row.try_get("replaced_by")?,
         },
     })
 }
@@ -130,12 +154,14 @@ const LIST_COLUMNS: &str = "id, site, content_type, database, table_no, next_col
 async fn upsert_column_on(conn: &mut PgConnection, record: &ColumnRecord) -> Result<(), DbError> {
     sqlx::query(
         "insert into list_columns_def \
-             (id, level_site, name, description, grp, kind, created_at, created_by, changed_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             (id, level_site, name, description, grp, kind, created_at, created_by, changed_at, \
+              replaced_by) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          on conflict (id) do update set level_site = excluded.level_site, \
              name = excluded.name, description = excluded.description, grp = excluded.grp, \
              kind = excluded.kind, created_at = excluded.created_at, \
-             created_by = excluded.created_by, changed_at = excluded.changed_at",
+             created_by = excluded.created_by, changed_at = excluded.changed_at, \
+             replaced_by = excluded.replaced_by",
     )
     .bind(record.id)
     .bind(level_site(&record.level))
@@ -146,6 +172,7 @@ async fn upsert_column_on(conn: &mut PgConnection, record: &ColumnRecord) -> Res
     .bind(&record.created.at)
     .bind(json(&record.created.by)?)
     .bind(record.changed.as_ref().map(json).transpose()?)
+    .bind(record.replaced_by)
     .execute(conn)
     .await?;
     Ok(())
@@ -304,6 +331,26 @@ impl Db {
         event: NewEvent,
         tip: &str,
     ) -> Result<(), AccessError> {
+        self.apply_schema_change_for_list(columns, types, actor, level, event, tip, None)
+            .await
+    }
+
+    /// [`Db::apply_schema_change`] that also moves one list to a type the change creates, and
+    /// makes that list's structure job, in the same transaction.
+    ///
+    /// # Errors
+    /// As [`Db::apply_schema_change`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_schema_change_for_list(
+        &self,
+        columns: &[ColumnRecord],
+        types: &[TypeRecord],
+        actor: UserId,
+        level: &Level,
+        event: NewEvent,
+        tip: &str,
+        switch: Option<&ListSwitch>,
+    ) -> Result<(), AccessError> {
         let unjudged = |error: sqlx::Error| AccessError::Unjudged(error.into());
         let mut transaction = match level {
             Level::Org => {
@@ -344,6 +391,33 @@ impl Db {
         }
         for content_type in types {
             upsert_type_on(&mut transaction, content_type).await?;
+        }
+        if let Some(switch) = switch {
+            sqlx::query("update lists set content_type = $2 where id = $1")
+                .bind(switch.list)
+                .bind(switch.content_type)
+                .execute(&mut *transaction)
+                .await?;
+            if let Some(job) = &switch.job {
+                sqlx::query(
+                    "insert into structure_jobs (id, type_id, type_version, started_by) \
+                     values ($1, $2, $3, $4)",
+                )
+                .bind(job.id)
+                .bind(switch.content_type)
+                .bind(job.type_version)
+                .bind(job.started_by)
+                .execute(&mut *transaction)
+                .await?;
+                sqlx::query(
+                    "insert into structure_job_lists (job_id, list_id, position, state) \
+                     values ($1, $2, 0, 'waiting')",
+                )
+                .bind(job.id)
+                .bind(switch.list)
+                .execute(&mut *transaction)
+                .await?;
+            }
         }
         let changed_types = types.iter().map(|record| record.id).collect::<Vec<_>>();
         let changed_columns = columns.iter().map(|record| record.id).collect::<Vec<_>>();
@@ -393,7 +467,7 @@ impl Db {
     pub async fn columns(&self, site: Option<Uuid>) -> Result<Vec<ColumnRow>, DbError> {
         let rows = sqlx::query(
             "select id, level_site, name, description, grp, kind, created_at, created_by, \
-                    changed_at from list_columns_def \
+                    changed_at, replaced_by from list_columns_def \
              where level_site is null or level_site = $1 \
              order by lower(name), id",
         )
@@ -426,7 +500,7 @@ impl Db {
     pub async fn column(&self, id: Uuid) -> Result<Option<ColumnRow>, DbError> {
         let row = sqlx::query(
             "select id, level_site, name, description, grp, kind, created_at, created_by, \
-                    changed_at from list_columns_def where id = $1",
+                    changed_at, replaced_by from list_columns_def where id = $1",
         )
         .bind(id)
         .fetch_optional(self.pool())
@@ -684,6 +758,7 @@ mod tests {
             },
             created: stamp(),
             changed: None,
+            replaced_by: None,
         }
     }
 
@@ -709,6 +784,7 @@ mod tests {
             changes: Vec::new(),
             created: stamp(),
             changed: None,
+            replaced: Vec::new(),
         }
     }
 

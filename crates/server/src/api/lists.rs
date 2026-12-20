@@ -32,21 +32,37 @@ pub(crate) struct NewList {
     description: String,
 }
 
-/// The body of an item update, including its optimistic base version.
+/// The body of an item create. `type_version` is the version of the content type the page read: a
+/// save that gives a value for a field the type lost since is answered `409 type_changed`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateItem {
+    #[serde(default)]
+    values: serde_json::Map<String, Value>,
+    #[serde(default)]
+    groups: serde_json::Map<String, Value>,
+    type_version: Option<u32>,
+}
+
+/// The body of an item update, including its optimistic base version and, optionally, the
+/// version of the content type the page read.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpdateItem {
     values: serde_json::Map<String, Value>,
     groups: serde_json::Map<String, Value>,
     version: String,
+    type_version: Option<u32>,
 }
 
-/// The body of a one-field item update, including its optimistic base version.
+/// The body of a one-field item update, including its optimistic base version and, optionally,
+/// the version of the content type the page read.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PatchItem {
     values: serde_json::Map<String, Value>,
     version: String,
+    type_version: Option<u32>,
 }
 
 /// Paging parameters for a list's live items.
@@ -291,11 +307,15 @@ pub(crate) async fn create_item(
     State(state): State<AppState>,
     signed: Signed,
     Path(id): Path<Uuid>,
-    JsonBody(input): JsonBody<ItemInput>,
+    JsonBody(input): JsonBody<CreateItem>,
 ) -> Result<Response, ApiError> {
     let actor = signed.session.user;
     let saved = to_completion(async move {
-        crate::lists::items::save_item(&state, &actor, id, None, input, None)
+        let item = ItemInput {
+            values: input.values,
+            groups: input.groups,
+        };
+        crate::lists::items::save_item(&state, &actor, id, None, item, None, input.type_version)
             .await
             .map_err(ApiError::from)
     })
@@ -322,6 +342,7 @@ pub(crate) async fn update_item(
                 groups: input.groups,
             },
             Some(input.version),
+            input.type_version,
         )
         .await
         .map_err(ApiError::from)
@@ -339,9 +360,17 @@ pub(crate) async fn patch_item(
 ) -> Result<Json<crate::lists::items::SavedItem>, ApiError> {
     let actor = signed.session.user;
     to_completion(async move {
-        crate::lists::items::patch_item(&state, &actor, id, item, input.values, input.version)
-            .await
-            .map_err(ApiError::from)
+        crate::lists::items::patch_item(
+            &state,
+            &actor,
+            id,
+            item,
+            input.values,
+            input.version,
+            input.type_version,
+        )
+        .await
+        .map_err(ApiError::from)
     })
     .await
     .map(Json)
@@ -441,13 +470,16 @@ pub(crate) async fn get_item(
     signed: Signed,
     Path((id, item)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>, ApiError> {
-    let (item, version) = crate::lists::items::item(&state, &signed.session.user, id, item).await?;
+    let (record, version) =
+        crate::lists::items::item(&state, &signed.session.user, id, item).await?;
     let readable_lists =
         crate::lists::items::readable_lists(&state, &signed.session.user, id).await?;
+    let flags = crate::lists::items::item_flags(&state, id, item).await?;
     Ok(Json(json!({
-        "item": item,
+        "item": record,
         "version": version,
-        "readable_lists": readable_lists
+        "readable_lists": readable_lists,
+        "flags": flags,
     })))
 }
 
@@ -643,9 +675,50 @@ pub(crate) async fn show(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let list = node_id(&id)?;
-    list_out(&state, &signed.session.user, list, None)
+    let mut out = list_out(&state, &signed.session.user, list, None).await?;
+    // How many items need correcting, and which columns are still being copied (a finished
+    // migration is not listed).
+    let flagged = state
+        .db()
+        .flagged_count(list.0)
         .await
-        .map(Json)
+        .map_err(|error| ApiError::unavailable(&error))?;
+    let migrations = migrations_out(&state, list.0).await?;
+    if let Some(object) = out.as_object_mut() {
+        object.insert("flagged".into(), json!(flagged));
+        object.insert("migrations".into(), migrations);
+    }
+    Ok(Json(out))
+}
+
+/// The list's unfinished migrations as `{column, name, state, copied, total}`: the column being
+/// filled (or ruled), its name, where the migration is and how far the copy has got.
+async fn migrations_out(state: &AppState, list: Uuid) -> Result<Value, ApiError> {
+    let active = state
+        .db()
+        .active_migrations(list)
+        .await
+        .map_err(|error| ApiError::unavailable(&error))?;
+    if active.is_empty() {
+        return Ok(json!([]));
+    }
+    let schema = SchemaSnapshot::read(state).await.map_err(ApiError::from)?;
+    Ok(Value::Array(
+        active
+            .iter()
+            .map(|migration| {
+                json!({
+                    "column": migration.new_id,
+                    "name": schema
+                        .column(migration.new_id)
+                        .map(|column| column.name.clone()),
+                    "state": migration.state.as_str(),
+                    "copied": migration.copied,
+                    "total": migration.total,
+                })
+            })
+            .collect(),
+    ))
 }
 
 /// `GET /api/sites/{id}/lists`: the live lists in the site that the caller can view, by name.
@@ -698,7 +771,7 @@ pub(crate) async fn in_site(
     Ok(Json(lists))
 }
 
-async fn list_out(
+pub(super) async fn list_out(
     state: &AppState,
     actor: &User,
     id: NodeId,

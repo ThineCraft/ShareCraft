@@ -2559,3 +2559,193 @@ async fn first_save_after_a_single_group_is_added_to_the_type() {
         "{updated}"
     );
 }
+
+fn world_groups(w: &World) -> Value {
+    json!([{
+        "id": w.lines, "name": "Lines", "repeating": true,
+        "fields": [field(w.product), field(w.quantity)],
+        "groups": [{
+            "id": w.serials, "name": "Serial numbers", "repeating": true,
+            "fields": [field(w.serial)], "groups": []
+        }]
+    }])
+}
+
+async fn put_world_type(w: &World, version: u32, fields: Vec<Value>) -> Value {
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/types/{}", w.content_type),
+        Some(json!({ "version": version, "fields": fields, "groups": world_groups(w) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// Adds a text column "Note" to the type (type version 1 to 2) and returns it.
+async fn add_note(w: &World) -> Uuid {
+    let note = Uuid::new_v4();
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::POST,
+        "/api/columns",
+        Some(json!({
+            "id": note, "name": "Note", "description": "", "group": "General",
+            "kind": { "kind": "text", "multiline": false, "max_length": 255 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    put_world_type(w, 1, vec![field(w.title), field(note)]).await;
+    note
+}
+
+#[tokio::test]
+async fn save_with_old_type_version_and_removed_field_is_409() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let note = add_note(&w).await;
+    let saved = w.add("Before").await;
+    let item = saved["item"]["id"].as_str().unwrap();
+    let path = format!("/api/lists/{}/items/{item}", w.list);
+    // The page read the type at version 2; the note is taken out of it (version 3).
+    put_world_type(&w, 2, vec![field(w.title)]).await;
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &path,
+        Some(json!({
+            "version": saved["version"],
+            "type_version": 2,
+            "values": { (w.title.to_string()): "After", (note.to_string()): "Typed" },
+            "groups": saved["item"]["groups"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "type_changed");
+    assert_eq!(body["resolved"]["version"], 3, "{body}");
+    let shown: Vec<&Value> = body["resolved"]["root"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| &field["column"]["id"])
+        .collect();
+    assert_eq!(shown, vec![&json!(w.title)], "{body}");
+
+    // A one-field change that names the removed field is refused the same way.
+    let (status, patched) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &path,
+        Some(json!({
+            "version": saved["version"],
+            "type_version": 2,
+            "values": { (note.to_string()): "Typed" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{patched}");
+    assert_eq!(patched["error"], "type_changed");
+
+    // Nothing was written.
+    let (status, current) = call(&w.server, &w.root, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert_eq!(current["version"], saved["version"]);
+    assert_eq!(current["item"]["values"][w.title.to_string()], "Before");
+
+    // Without the version the save is accepted, as it was before the version was sent.
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &path,
+        Some(json!({
+            "version": saved["version"],
+            "values": { (w.title.to_string()): "After", (note.to_string()): "Typed" },
+            "groups": saved["item"]["groups"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn save_with_old_type_version_and_untouched_fields_saves() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let note = add_note(&w).await;
+    let saved = w.add("Before").await;
+    let item = saved["item"]["id"].as_str().unwrap();
+    put_world_type(&w, 2, vec![field(w.title)]).await;
+
+    // The removed field is empty in the body, so nothing the person typed is lost.
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": saved["version"],
+            "type_version": 2,
+            "values": { (w.title.to_string()): "After", (note.to_string()): null },
+            "groups": saved["item"]["groups"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["item"]["values"][w.title.to_string()], "After");
+    assert_eq!(body["item"]["type"]["version"], 3);
+
+    // The version the page holds, when nothing changed, is no reason to refuse either.
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PATCH,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": body["version"],
+            "type_version": 3,
+            "values": { (w.title.to_string()): "Again" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn no_change_answer_carries_current_type_version() {
+    let _shared = DATABASE_WIDE.read().await;
+    let w = World::new().await;
+    let saved = w.add("Same").await;
+    assert_eq!(saved["item"]["type"]["version"], 1);
+    let item = saved["item"]["id"].as_str().unwrap();
+    // A new default changes the type (version 2) and no value of the item.
+    let mut titled = field(w.title);
+    titled["default"] = json!("Untitled");
+    put_world_type(&w, 1, vec![titled]).await;
+
+    let (status, body) = call(
+        &w.server,
+        &w.root,
+        Method::PUT,
+        &format!("/api/lists/{}/items/{item}", w.list),
+        Some(json!({
+            "version": saved["version"],
+            "values": saved["item"]["values"],
+            "groups": saved["item"]["groups"],
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["version"], saved["version"], "nothing was saved");
+    assert_eq!(body["item"]["type"]["version"], 2, "{body}");
+    assert_eq!(body["item"]["values"], saved["item"]["values"]);
+}

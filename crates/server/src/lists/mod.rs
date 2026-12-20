@@ -1,12 +1,18 @@
 //! Lists and their content types.
 
 pub mod cache;
+#[cfg(feature = "list-generator")]
+pub mod generator;
 pub mod items;
+pub mod migrate;
 pub mod reconcile;
 pub mod schema;
 pub mod search;
+pub mod shown;
 pub mod structure;
+pub mod structure_edit;
 pub mod tables;
+pub mod upgrade;
 pub mod usage;
 pub mod values;
 pub mod views;
@@ -79,6 +85,13 @@ pub enum ListError {
     /// The content type changed after the caller read it.
     #[error("the content type changed")]
     TypeChanged,
+    /// An item save gave a value for a field that the content type lost after the version the
+    /// caller read; carries the current resolved type. Nothing was written.
+    #[error("the content type changed under the item")]
+    ItemTypeChanged {
+        /// The type as it is now.
+        resolved: Box<ResolvedType>,
+    },
     /// The requested list's type chain contains a definition that failed reconciliation.
     #[error("the list's content type is broken")]
     TypeBroken,
@@ -94,6 +107,12 @@ pub enum ListError {
     /// The list cannot safely accept writes until its mirror is repaired.
     #[error("the list is unavailable")]
     Unavailable,
+    /// Another content type visible at the site already has the name.
+    #[error("a content type already has that name")]
+    TypeNameTaken,
+    /// No rule turns the old column's values into the new column's kind.
+    #[error("no conversion between the two column kinds")]
+    NoConversion,
     /// This column-kind change is deferred to the conversion plan.
     #[error("changing this column kind is not available yet")]
     KindChange,

@@ -17,6 +17,7 @@ const TYPED_SINCE: &str =
     "The item was saved, but not what you typed after that. Save again to keep it.";
 const TYPED_SINCE_READ_ONLY: &str = "The item was saved, but not what you typed after that. You \
                                      don’t have permission to change it now.";
+const CHANGED: &str = "The columns of this list changed. Check the fields and save again.";
 const NOTHING_SAVED: &str = "Nothing was saved, because this list’s fields have changed. Copy what \
                              you typed, then reload the page.";
 
@@ -79,6 +80,14 @@ impl Panel {
         let mut body = form.to_input();
         if let (Some(version), Some(body)) = (&form.version, body.as_object_mut()) {
             body.insert("version".to_owned(), Value::String(version.clone()));
+        }
+        // The version of the type this form was made from: the server refuses a value for a field
+        // the type has lost since.
+        if let Some(body) = body.as_object_mut() {
+            body.insert(
+                "type_version".to_owned(),
+                turn.config.resolved.version.into(),
+            );
         }
         let request = Request::SaveRow { id: form.id, body };
         self.save = Save::Out {
@@ -225,6 +234,13 @@ impl PanelSession {
                     }
                 }
                 rows.learn_whole(item, number, turn);
+            }
+            (409, "type_changed", _) => {
+                // Nothing was written. The form keeps what was typed and takes the new type.
+                if let Some(resolved) = body.get_mut("resolved") {
+                    turn.out.new_type = Some(resolved.take());
+                }
+                panel.message = Some(CHANGED.to_owned());
             }
             (404, ..) if panel.row.is_some() => {
                 if let Some(row) = panel.row {

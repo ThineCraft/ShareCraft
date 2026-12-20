@@ -5,6 +5,7 @@
 //! same code can be built for the browser. Dates and numbers are checked here; formatting them
 //! for a person stays with the page.
 
+pub mod convert;
 mod dates;
 mod draft;
 mod fields;
@@ -18,7 +19,7 @@ pub use dates::{count_bounds, period_bounds};
 pub use draft::{Draft, condition};
 pub use fields::{
     Author, Choice, ColumnKind, ColumnRecord, Decimal, FieldUse, Level, ParseDecimalError,
-    ResolvedField, ResolvedGroup, ResolvedType, Stamp, field_in, group_in, valid_name,
+    Replacement, ResolvedField, ResolvedGroup, ResolvedType, Stamp, field_in, group_in, valid_name,
 };
 pub use fit::{
     BoundValue, bound_parses, check_view, chips_default, condition_fits, default_view,
@@ -31,7 +32,7 @@ pub use form::{
 pub use json::{from_json, read_tagged};
 pub use values::{DecimalParts, check_plain, compare_decimal, missing, parse_typed};
 pub use views::{
-    Chips, Condition, Direction, Filter, Kanban, MAX_COLUMN_WIDTH, MAX_PINNED_ITEMS,
-    MAX_RELATIVE_COUNT, MAX_SORT_KEYS, MIN_COLUMN_WIDTH, RelativePeriod, SortKey, Unit, ViewColumn,
-    ViewMode, ViewRecord, ViewShapeError,
+    Chips, Condition, Direction, Dropped, DroppedFilter, Filter, Kanban, MAX_COLUMN_WIDTH,
+    MAX_PINNED_ITEMS, MAX_RELATIVE_COUNT, MAX_SORT_KEYS, MIN_COLUMN_WIDTH, RelativePeriod, SortKey,
+    Unit, ViewColumn, ViewMode, ViewRecord, ViewShapeError, upgrade_view,
 };
