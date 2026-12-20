@@ -10,7 +10,7 @@ use records::Editor;
 
 use crate::deployment::Deployment;
 use crate::graph::GraphBases;
-use crate::lists::migrate::{COPY_BATCH, CopyPause};
+use crate::lists::migrate::{COPY_BATCH, CopyPause, RETRY_LIMIT};
 use crate::secret_provider::SecretProviderSettings;
 
 /// Address used when `SHARECRAFT_ADDR` is not set.
@@ -156,6 +156,12 @@ pub struct ListMigrationSettings {
     pub copy_batch: usize,
     /// A test hook that holds the first batch after it is read, `None` in production.
     pub after_read: Option<Arc<CopyPause>>,
+    /// How many steps in a row of one migration may be put off (a lock not to be had, a type or
+    /// Git history that cannot be read) before it stops as `failed` (`RETRY_LIMIT`, 30).
+    pub retry_limit: u32,
+    /// A test hook: the type of this list reads as unreadable, as if its Git object were missing.
+    /// `None` in production.
+    pub unreadable_list: Option<Arc<std::sync::Mutex<Option<uuid::Uuid>>>>,
 }
 
 impl Default for ListMigrationSettings {
@@ -163,6 +169,8 @@ impl Default for ListMigrationSettings {
         Self {
             copy_batch: COPY_BATCH,
             after_read: None,
+            retry_limit: RETRY_LIMIT,
+            unreadable_list: None,
         }
     }
 }
@@ -170,6 +178,12 @@ impl Default for ListMigrationSettings {
 impl PartialEq for ListMigrationSettings {
     fn eq(&self, other: &Self) -> bool {
         self.copy_batch == other.copy_batch
+            && self.retry_limit == other.retry_limit
+            && match (&self.unreadable_list, &other.unreadable_list) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
             && match (&self.after_read, &other.after_read) {
                 (None, None) => true,
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),

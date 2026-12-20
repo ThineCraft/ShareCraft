@@ -50,6 +50,30 @@ pub const COPY_BATCH: usize = 2_000;
 pub const COPY_PAUSE: Duration = Duration::from_millis(50);
 /// The error a migration is stopped with when the type no longer wants its columns.
 pub const ABANDONED: &str = "abandoned";
+/// How many steps in a row of one migration may be put off before it stops as failed.
+pub const RETRY_LIMIT: u32 = 30;
+/// The error a migration is stopped with when [`RETRY_LIMIT`] steps in a row were put off. A
+/// reason code only; the retry on the types page starts it again.
+pub const RETRIES_EXHAUSTED: &str = "retries_exhausted";
+
+/// How many steps in a row each migration has been put off, kept for this run of the server (a
+/// restart counts afresh).
+static PUT_OFF: std::sync::Mutex<Option<HashMap<Uuid, u32>>> = std::sync::Mutex::new(None);
+
+/// Counts one more put-off step of `id`, or forgets the count when `reset`. Returns the count.
+fn put_off(id: Uuid, reset: bool) -> u32 {
+    let mut guard = PUT_OFF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let counts = guard.get_or_insert_with(HashMap::new);
+    if reset {
+        counts.remove(&id);
+        return 0;
+    }
+    let count = counts.entry(id).or_insert(0);
+    *count = count.saturating_add(1);
+    *count
+}
 
 /// The most work one worker tick does before leaving the rest to the next tick.
 const WORK_PER_TICK: Duration = Duration::from_secs(30);
@@ -326,15 +350,23 @@ async fn step_once(
     };
     match outcome {
         Ok(worked) => {
+            put_off(migration.id, true);
             let after = db.migration(migration.id).await?;
             Ok((after.map_or(migration.state, |after| after.state), worked))
         }
         Err(Trouble::Retry) => {
+            if put_off(migration.id, false) >= state.config().list_migration.retry_limit {
+                // A lasting trouble: stop, so the job moves on and Retry can start it again.
+                put_off(migration.id, true);
+                fail(state, &migration, RETRIES_EXHAUSTED).await?;
+                return Ok((MigrationState::Failed, true));
+            }
             // Behind the migrations that did not have to wait.
             db.touch_migration(migration.id).await?;
             Ok((migration.state, false))
         }
         Err(Trouble::Failed(error)) => {
+            put_off(migration.id, true);
             fail(state, &migration, &error).await?;
             Ok((MigrationState::Failed, true))
         }
@@ -351,6 +383,14 @@ async fn list_type(
         .list(migration.list_id)
         .await?
         .ok_or_else(|| Trouble::Failed("the list is gone".into()))?;
+    if let Some(hook) = &state.config().list_migration.unreadable_list
+        && *hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == Some(migration.list_id)
+    {
+        return Err(Trouble::Retry);
+    }
     match state
         .lists_cache()
         .resolved(db, Arc::clone(state.checkpointer()), row.content_type)

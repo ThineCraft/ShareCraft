@@ -538,6 +538,12 @@ export function createStructureEditor({ listId, listInfo, columns, siteName = ''
 
   saveButton.addEventListener('click', save);
   cancel.addEventListener('click', () => dialog.close());
+  // Escape reaches the dialog on top first. While another dialog is open above this one, this
+  // one stays open with its edits, even if the browser grouped the two Escape presses.
+  dialog.addEventListener('cancel', (event) => {
+    const open = [...document.querySelectorAll('dialog[open]')];
+    if (open.at(-1) !== dialog) event.preventDefault();
+  });
   dialog.addEventListener('close', () => opener?.focus());
 
   return {

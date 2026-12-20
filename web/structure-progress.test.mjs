@@ -21,6 +21,18 @@ test('progress_text', () => {
   assert.equal(progressText(undefined), '');
 });
 
+test('a copy with nothing to copy shows no progress', () => {
+  assert.equal(progressText([{ column: 'c', name: 'PO number', state: 'copying', copied: 0, total: 0 }]), '');
+  assert.equal(
+    progressText([
+      { column: 'c', name: 'PO number', state: 'copying', copied: 0, total: 0 },
+      { column: 'd', name: 'Due', state: 'indexing', copied: 10, total: 10 },
+    ]),
+    'Preparing the new column Due.',
+  );
+  assert.equal(structureStatusText({ pending: false, migrations: [{ name: 'A', state: 'copying', copied: 0, total: 0 }] }), '');
+});
+
 test('the structure notice falls back to the plain text', () => {
   assert.equal(structureStatusText({ pending: true, migrations: [] }), 'Updating structure');
   assert.equal(structureStatusText({ pending: false, migrations: [] }), '');

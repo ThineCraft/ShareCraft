@@ -16,6 +16,8 @@ export function progressText(migrations, language = 'en') {
     const name = columnName(migration);
     switch (migration.state) {
       case 'copying':
+        // Nothing to copy (no items): there is no progress to show.
+        if (!migration.total) return '';
         return `Converting ${name}: ${number(migration.copied, language)} of ${number(migration.total, language)}`;
       case 'indexing':
         return `Preparing the new column ${name}.`;
@@ -30,7 +32,8 @@ export function progressText(migrations, language = 'en') {
     }
   });
   // A copy that is followed by another sentence ends in a full stop.
-  return sentences.map((text, index) => (index < sentences.length - 1 && !text.endsWith('.') ? `${text}.` : text)).join(' ');
+  const shown = sentences.filter((text) => text !== '');
+  return shown.map((text, index) => (index < shown.length - 1 && !text.endsWith('.') ? `${text}.` : text)).join(' ');
 }
 
 /** The notice under the page's crumbs: the progress, or the plain notice, or nothing. */

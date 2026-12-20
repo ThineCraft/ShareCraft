@@ -130,15 +130,24 @@ export function openSaveDialog({ check, siteName, language = 'en', submit }) {
       show.textContent = samples.hidden ? 'Show them' : 'Hide them';
     });
 
+    // The control that opened the dialog gets the focus back, and what was edited stays.
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     let done = false;
     const finish = (saved) => {
       if (done) return;
       done = true;
       if (dialog.open) dialog.close();
       dialog.remove();
+      if (opener?.isConnected) opener.focus();
       resolve(saved);
     };
     cancel.addEventListener('click', () => finish(false));
+    // Escape closes only this dialog, never the one under it.
+    dialog.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      // Later, so the dialog under this one still sees it open while the same Escape reaches it.
+      setTimeout(() => finish(false), 0);
+    });
     dialog.addEventListener('close', () => finish(false));
     dialog.firstElementChild.addEventListener('submit', async (event) => {
       event.preventDefault();

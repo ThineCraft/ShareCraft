@@ -11,6 +11,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
@@ -2335,6 +2336,75 @@ async fn a_failed_list_stops_alone() {
     let new_physical = physical(&server, ids[1], w.new).await.unwrap();
     let values = column_values(&server, &table, &new_physical).await;
     assert!(values.values().all(Option::is_some), "{values:?}");
+}
+
+/// A list whose type cannot be read keeps putting its steps off. After `retry_limit` steps in a
+/// row it stops as failed with a reason code, the job moves on to the next list, and Retry starts
+/// it again.
+#[tokio::test]
+async fn a_list_that_cannot_be_read_fails_after_its_retries() {
+    let hook = Arc::new(std::sync::Mutex::new(None::<Uuid>));
+    let installed = Arc::clone(&hook);
+    let server = spawn_server_config_without_workers(move |c| {
+        c.list_migration.copy_batch = 10;
+        c.list_migration.retry_limit = 3;
+        c.list_migration.unreadable_list = Some(installed);
+    })
+    .await;
+    let w = three_lists(&server, 25).await;
+    let state = server.app_state().await;
+    let ids: Vec<Uuid> = w.lists.iter().map(|(list, _)| *list).collect();
+    *hook.lock().unwrap() = Some(ids[1]);
+    replace_in_three(&server, &w).await;
+
+    // Every pass is bounded; the loop ends on the state reached, not on a count of passes.
+    let mut states = Vec::new();
+    for _ in 0..3000 {
+        advance(&state).await.unwrap();
+        let (_, now) = progress(&server, &w.root, w.content_type).await;
+        states = states_of(&now);
+        if states.iter().all(|s| s == "done" || s == "failed") {
+            break;
+        }
+    }
+    assert_eq!(states, ["done", "failed", "done"]);
+
+    let (_, after) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(
+        after["lists"][1]["error"],
+        json!("retries_exhausted"),
+        "{after}"
+    );
+    assert_eq!(
+        (after["done"].clone(), after["of"].clone()),
+        (json!(2), json!(3))
+    );
+    assert_eq!(migration(&server, ids[1]).await.0, "failed");
+    assert_eq!(migration(&server, ids[2]).await.0, "done");
+    let failed = events(&server, "list.migration.failed").await;
+    assert!(
+        failed
+            .iter()
+            .all(|event| !event.to_string().contains("retries")),
+        "events carry ids and counts only: {failed:?}"
+    );
+
+    // The trouble is over; Retry starts the list again and it converts.
+    *hook.lock().unwrap() = None;
+    let (status, body) = call(
+        &server,
+        &w.root,
+        Method::POST,
+        &format!("/api/types/{}/progress/{}/retry", w.content_type, ids[1]),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    finish(&state).await;
+    let (_, last) = progress(&server, &w.root, w.content_type).await;
+    assert_eq!(states_of(&last), ["done", "done", "done"], "{last}");
+    assert_eq!(last["lists"][1]["error"], Value::Null, "{last}");
+    assert_eq!(last["lists"][1]["copied"], json!(25), "{last}");
 }
 
 async fn grant_role(server: &Site, root: &TestUser, node: &str, user: &TestUser, role: &str) {
