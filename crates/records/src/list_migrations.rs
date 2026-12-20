@@ -617,6 +617,20 @@ pub(crate) async fn clear_flags_raw(
     Ok(cleared)
 }
 
+/// One list of a structure job as the progress query reads it: list, position, state, error,
+/// copied, total, unconverted, name and site.
+type JobListRow = (
+    Uuid,
+    i32,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+    String,
+    Uuid,
+);
+
 impl Db {
     /// The list's migrations that are not done, oldest first. A failed one is included: its list
     /// keeps being served with the old column, and a save no longer writes the new one (see
@@ -1697,17 +1711,7 @@ impl Db {
         let Some((job, type_version, finished)) = job else {
             return Ok(None);
         };
-        let rows: Vec<(
-            Uuid,
-            i32,
-            String,
-            Option<String>,
-            i64,
-            i64,
-            i64,
-            String,
-            Uuid,
-        )> = sqlx::query_as(
+        let rows: Vec<JobListRow> = sqlx::query_as(
             "select jl.list_id, jl.position, jl.state, jl.error, \
                      coalesce(sum(m.copied), 0)::bigint, coalesce(sum(m.total), 0)::bigint, \
                      coalesce(sum(m.unconverted), 0)::bigint, coalesce(n.name, ''), l.site \

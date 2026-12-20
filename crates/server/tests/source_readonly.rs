@@ -117,6 +117,28 @@ const ROUTES: &[(&str, Decision)] = &[
         "PUT /api/types/{id}",
         Allowed("changes a list-data definition, not a library's files"),
     ),
+    ("GET /api/types/{id}/progress", Read),
+    ("GET /api/types/{id}/usage", Read),
+    (
+        "POST /api/types/{id}/progress/{list}/retry",
+        Allowed("retries a list-data change, not a library's files"),
+    ),
+    (
+        "POST /api/columns/{id}/check",
+        Allowed("only checks a change to list data; changes nothing"),
+    ),
+    (
+        "POST /api/lists/{id}/structure/check",
+        Allowed("only checks a change to list data; changes nothing"),
+    ),
+    (
+        "PUT /api/lists/{id}/structure",
+        Allowed("changes a list's structure, not a library's files"),
+    ),
+    (
+        "POST /api/test/lists/{id}/generate",
+        Allowed("test-only (cargo feature list-generator): fills a list, no library files"),
+    ),
     ("GET /api/sites", Read),
     (
         "POST /api/sites",
@@ -843,7 +865,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 232, "the number of registered routes changed");
+    assert_eq!(routes.len(), 239, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

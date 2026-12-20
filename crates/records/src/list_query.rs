@@ -489,16 +489,14 @@ impl Db {
         }
         let numeric_json = self.item_json_overlay(map).await?;
 
+        // The page reads the table in the order asked for and stops after `offset + limit` rows,
+        // so PostgreSQL can walk an index on the sorted column (with an incremental sort for the
+        // tie-breakers) instead of numbering the whole list. The total is a separate count.
         let mut query = QueryBuilder::<Postgres>::new(format!(
-            "with filtered_rows as materialized (select item_row.* from {table} item_row"
+            "with paged_rows as (select to_jsonb(item_row) || {numeric_json} as body, \
+             row_number() over () as position from (select item_row.* from {table} item_row"
         ));
         push_where(&mut query, map, item_query, &kinds)?;
-        query.push(format!(
-            "), paged_rows as (select to_jsonb(item_row) || {numeric_json} as body, \
-             row_number() over ("
-        ));
-        push_order(&mut query, map, item_query.sort)?;
-        query.push(") as position from filtered_rows item_row");
         push_order(&mut query, map, item_query.sort)?;
         query
             .push(" offset ")
@@ -506,7 +504,7 @@ impl Db {
             .push(" limit ")
             .push_bind(item_query.limit)
             .push(format!(
-                "), pinned_rows as (select to_jsonb(item_row) || {numeric_json} as body, \
+                ") item_row), pinned_rows as (select to_jsonb(item_row) || {numeric_json} as body, \
                  array_position("
             ))
             .push_bind(item_query.pinned.to_vec())
@@ -519,12 +517,19 @@ impl Db {
                 ")) select \
                  coalesce((select jsonb_agg(body order by position) from paged_rows), \
                           '[]'::jsonb), \
-                 (select count(*) from filtered_rows), \
                  coalesce((select jsonb_agg(body order by position) from pinned_rows), \
                           '[]'::jsonb)",
             );
-        let (items, total, pinned): (Value, i64, Value) = query
+        let mut count =
+            QueryBuilder::<Postgres>::new(format!("select count(*) from {table} item_row"));
+        push_where(&mut count, map, item_query, &kinds)?;
+        let (items, pinned): (Value, Value) = query
             .build_query_as()
+            .fetch_one(self.pool())
+            .await
+            .map_err(DbError::from)?;
+        let total: i64 = count
+            .build_query_scalar()
             .fetch_one(self.pool())
             .await
             .map_err(DbError::from)?;

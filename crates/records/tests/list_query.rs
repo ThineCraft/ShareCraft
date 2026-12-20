@@ -871,6 +871,57 @@ async fn paging_with_ties_is_stable() {
     assert_eq!(all.iter().copied().collect::<HashSet<_>>().len(), 120);
 }
 
+/// The order is exactly: the sorted column (empty last), then newest change, then the larger id,
+/// and a page boundary falls in the middle of a run of equal values. Pages of 7 cut the runs.
+#[tokio::test]
+async fn ties_are_ordered_by_modified_then_id_across_page_boundaries() {
+    let w = World::new().await;
+    let mut expected: Vec<(Option<&str>, &str, Uuid)> = Vec::new();
+    for number in 0..40 {
+        let supplier = match number % 3 {
+            0 => Some("A"),
+            1 => Some("B"),
+            _ => None,
+        };
+        // Two change times, so that both the time and the id break ties.
+        let modified = if number % 2 == 0 {
+            "2026-12-05T12:00:00Z"
+        } else {
+            "2026-12-06T12:00:00Z"
+        };
+        let id = w
+            .insert(Item {
+                supplier: supplier.map(Into::into),
+                modified_at: Some(modified.into()),
+                ..Item::named(format!("Order {number}"))
+            })
+            .await;
+        expected.push((supplier, modified, id));
+    }
+    // Empty last; then the newest change first; then the larger id first.
+    expected.sort_by(|a, b| {
+        (a.0.is_none(), a.0)
+            .cmp(&(b.0.is_none(), b.0))
+            .then_with(|| b.1.cmp(a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    let expected: Vec<Uuid> = expected.into_iter().map(|item| item.2).collect();
+    let sort = [SortKey {
+        column: w.supplier,
+        descending: false,
+    }];
+    let mut all = Vec::new();
+    for offset in (0..42).step_by(7) {
+        let page = w
+            .query(&[], &sort, &[], offset, 7, &TimeZone::UTC, now())
+            .await
+            .unwrap();
+        assert_eq!(page.total, 40);
+        all.extend(ids(&page.items));
+    }
+    assert_eq!(all, expected);
+}
+
 #[tokio::test]
 async fn flagged_items_are_found_through_the_flags_not_by_scanning_the_table() {
     let w = World::new().await;
