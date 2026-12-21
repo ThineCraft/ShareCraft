@@ -343,6 +343,17 @@ table.band tbody tr:nth-child(even) td{background:light-dark(#f2f6f5,#1f3436)}
 <tr><td>SolidCraft</td><td>The desktop app's update check and issue reporter point at the upstream. Packaging uses the application id <code>io.tangencylabs.solidcraft</code>. Workflows, contribution and disclaimer files name Tangency Labs.</td></tr>
 </tbody></table></div>
 <div class="note"><p><strong>Before any desktop build of a fork is distributed,</strong> its installers, Help links, update check and issue reporter must be changed so that it does not present itself as the upstream's product or send people to the upstream's support. Nothing in Stage 1 builds or distributes a desktop app.</p></div>
+<h3>The <code>thinecraft-bundle</code> feature (desktop builds, December 2026)</h3>
+<p>Each fork has a branch <code>desktop-build</code> with a cargo feature, <code>thinecraft-bundle</code>. Built with it, the app is fit to ship in the ThineCraft desktop installer. DriveCraft's <code>bundle/apps.toml</code> pins the commit of each branch. These branches are not pushed or released yet.</p>
+<div class="table-wrap"><table class="band"><caption>What <code>thinecraft-bundle</code> changes in each fork</caption>
+<thead><tr><th>Fork</th><th>Branch</th><th>Pinned commit</th><th>What the feature changes</th></tr></thead>
+<tbody>
+<tr><td>GridCraft</td><td><code>desktop-build</code></td><td class="hash"><code>9b16c5b3dd42</code></td><td>Update checks off. App id <code>io.thinecraft.gridcraft</code>. Settings and data in the ThineCraft agent folder. A second launch hands its file to the running window (single instance). Issue and source links point at the ThineCraft fork.</td></tr>
+<tr><td>WordCraft</td><td><code>desktop-build</code></td><td class="hash"><code>b0fbbfeb8f43</code></td><td>Update checks off. App id <code>io.thinecraft.wordcraft</code>. ThineCraft agent folder. Single-instance hand-off. Issue and source links point at the ThineCraft fork.</td></tr>
+<tr><td>PdfCraft</td><td><code>desktop-build</code></td><td class="hash"><code>3d51734b86c9</code></td><td>Update checks off. App id <code>io.thinecraft.pdfcraft</code>. ThineCraft agent folder. Issue and source links point at the ThineCraft fork. <code>--</code> ends option parsing. No OCR models in the installer.</td></tr>
+<tr><td>SolidCraft</td><td><code>desktop-build</code></td><td class="hash"><code>ad27e1e1cdb7</code></td><td>Update checks off. App id <code>io.thinecraft.solidcraft</code>, no longer <code>io.tangencylabs.solidcraft</code>. ThineCraft agent folder. Issue and source links point at the ThineCraft fork. <code>--</code> ends option parsing. <code>--read-only</code> is supported.</td></tr>
+</tbody></table></div>
+<p>The condition above (change the installers, Help links, update check and issue reporter before handing out a desktop build) is met by this feature, once the installer is released. The release is "ThineCraft desktop 0.2.0". Details: <code>plans/2026-12-20-desktop-builds-plan.html</code>.</p>
 </section>
 
 <section id="update"><h2>10 / Bringing a fork up to date with its upstream</h2>

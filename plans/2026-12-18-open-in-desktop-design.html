@@ -181,7 +181,13 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <h3>7.2 The one installer</h3>
 <ul class="band">
 <li><b>D427 (Claude&rsquo;s call).</b> Built by a GitHub workflow in the DriveCraft repository, started by hand like DriveCraft&rsquo;s installer today. It checks out the four forks at commits pinned in one file, builds them and DriveCraft, and packs one current-user installer with a statement of origin (as today). It is not code-signed until the owner chooses a certificate.</li>
-<li><b>D428 (Claude&rsquo;s call).</b> One version number for the whole set; DriveCraft&rsquo;s update check covers it. The apps&rsquo; own update checks are turned off in this build.</li>
+<li><b>D428 (Claude&rsquo;s call).</b> One version number for the whole set; DriveCraft&rsquo;s update check covers it. The apps&rsquo; own update checks are turned off in this build.
+<br><b>Changed by the part 3 plan (P3).</b> DriveCraft has no update check, so &ldquo;DriveCraft&rsquo;s update check covers it&rdquo; has nothing to rest on. The apps&rsquo; own checks are turned off in the bundle, including the manual &ldquo;Check for updates&rdquo;. People update by installing the newer release. A set-wide update check is left for later.</li>
+<li><b>Name and version (P2).</b> The installer keeps DriveCraft&rsquo;s product name and identifier (<code>io.thinecraft.drivecraft</code>), so it upgrades DriveCraft 0.1.2 in place. Its version is 0.2.0 and the release is titled &ldquo;ThineCraft desktop 0.2.0&rdquo;.</li>
+<li><b>PdfCraft without OCR (P5).</b> PdfCraft ships without its OCR models in this installer.</li>
+<li><b>SolidCraft kinds (P8).</b> SolidCraft&rsquo;s kinds are <code>.sc</code>, <code>.scprt</code>, <code>.scasm</code> and <code>.solidcraft.json</code> in DriveCraft and in ShareCraft. <code>solidcraft-web</code> reads all three, so ShareCraft opens them in the browser editor.</li>
+<li><b>Read-only (P9).</b> DriveCraft passes <code>--read-only</code> only to SolidCraft. The other three apps have no read-only mode, so a person learns a file is read-only only when saving.</li>
+<li><b>How the apps are launched.</b> Every Craft app is started as <code>&lt;exe&gt; -- &lt;path&gt;</code>, and the Windows &ldquo;Open with&rdquo; entry is <code>"&lt;exe&gt;" -- "%1"</code>. PdfCraft and SolidCraft were fixed so that <code>--</code> ends option parsing.</li>
 <li>Uninstalling removes all five programs and everything they registered (link, Open with entries, pipe), and leaves the person&rsquo;s files, catalog and sign-ins, as DriveCraft&rsquo;s uninstaller does today.</li>
 <li>The existing DriveCraft-only installer is replaced by this one.</li>
 </ul>
@@ -207,6 +213,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <li>The pipe, the shared Save As and Open screen, and each fork using it.</li>
 </ol>
 <p><b>D432 (Claude&rsquo;s call).</b> Each numbered part is its own plan and its own branch, merged when its tests pass, so the owner can try part 2 before part 4 exists.</p>
+<div class="note"><p><b>Status, 21 December 2026.</b> Part 3 (desktop builds and the one installer) is built on branches and is not yet pushed or released: ShareCraft <code>desktop-builds</code>, DriveCraft <code>desktop-bundle</code>, and <code>desktop-build</code> in each of GridCraft, WordCraft, PdfCraft and SolidCraft. See <code>plans/2026-12-20-desktop-builds-plan.html</code> (P1 to P10) and <code>editors.html</code> section 09.</p></div>
 
 <h2>11. Testing</h2>
 <ul class="band">
