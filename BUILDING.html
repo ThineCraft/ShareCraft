@@ -1230,7 +1230,7 @@ refs/sharecraft/sites                                          the last commit t
 <h3>Any file type</h3>
 <p>A file that no editor opens is a document with the new editor value <code>other</code>. It has versions, a recycle bin entry, sharing and quota like any file. It opens as a preview where its type has one, and otherwise offers a download. Which name gets which editor:</p>
 <ul>
-<li>A name ending in an editor's own extension (<code>.txt</code>, <code>.xlsx</code>, <code>.docx</code>, <code>.pdf</code>, <code>.solidcraft.json</code>) opens in that editor, as before. Every other name is <code>other</code>.</li>
+<li>A name ending in an editor's own extension (<code>.txt</code>, <code>.xlsx</code>, <code>.docx</code>, <code>.pdf</code>, <code>.solidcraft.json</code>, and the SolidCraft desktop kinds <code>.sc</code>, <code>.scprt</code> and <code>.scasm</code>) opens in that editor, as before. Every other name is <code>other</code>. New designs are still made as <code>.solidcraft.json</code>.</li>
 <li><strong>Rename rules.</strong> An editor's file keeps its extension. An <code>other</code> file may take any extension except an editor's, which answers <code>422 wrong_extension</code>. Every new name is checked against the file policies below.</li>
 <li><code>POST /api/docs</code> with <code>editor: "other"</code> answers <code>400 upload_required</code>: such a file can only come in by upload. New versions come through upload sessions, as for editors' files. The editors' seat save refuses an <code>other</code> file, and a WebSocket to one answers <code>400</code>, since it has no editor.</li>
 <li>A name that is blocked is refused wherever it is typed, including a new text document in an image library.</li>

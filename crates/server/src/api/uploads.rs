@@ -194,8 +194,8 @@ pub(super) fn clean_upload_name(asked: &str) -> Result<(String, Editor, Option<S
     // A name that is only an extension names nothing.
     if asked.is_empty()
         || editor
-            .native_extension()
-            .is_some_and(|ext| asked.len() <= ext.len())
+            .extension_of(asked)
+            .is_some_and(|len| asked.len() <= len)
     {
         return Err(ApiError::BadRequest);
     }

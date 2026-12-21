@@ -70,18 +70,40 @@ impl Editor {
         }
     }
 
-    /// The editor whose native extension ends `name`, ignoring ASCII case; `Other` for every
-    /// other name, with any extension or none. Never `Text`.
+    /// Every file extension (with its dot) this editor opens, the native one first; empty for
+    /// `Text` and `Other`. SolidCraft also opens the files its desktop app saves: `.sc`,
+    /// `.scprt` and `.scasm`, the same design file under three labels.
+    #[must_use]
+    pub fn opens_extensions(self) -> &'static [&'static str] {
+        match self {
+            Editor::Text | Editor::Other => &[],
+            Editor::GridCraft => &[".xlsx"],
+            Editor::WordCraft => &[".docx"],
+            Editor::PdfCraft => &[".pdf"],
+            Editor::SolidCraft => &[".solidcraft.json", ".sc", ".scprt", ".scasm"],
+        }
+    }
+
+    /// The editor that opens a file named `name` (one of its [`opens_extensions`] ends the
+    /// name), ignoring ASCII case; `Other` for every other name, with any extension or none.
+    /// Never `Text`.
+    ///
+    /// [`opens_extensions`]: Editor::opens_extensions
     #[must_use]
     pub fn for_file_name(name: &str) -> Editor {
         Editor::ALL
             .into_iter()
-            .find(|editor| {
-                editor
-                    .native_extension()
-                    .is_some_and(|ext| ends_with(name, ext))
-            })
+            .find(|editor| editor.extension_of(name).is_some())
             .unwrap_or(Editor::Other)
+    }
+
+    /// The length of the extension of this editor that ends `name`, ignoring ASCII case.
+    #[must_use]
+    pub fn extension_of(self, name: &str) -> Option<usize> {
+        self.opens_extensions()
+            .iter()
+            .find(|ext| ends_with(name, ext))
+            .map(|ext| ext.len())
     }
 
     /// Whether the document is a file ShareCraft keeps without interpreting: every editor but
@@ -104,6 +126,48 @@ fn ends_with(name: &str, suffix: &str) -> bool {
         .checked_sub(suffix.len())
         .and_then(|start| name.get(start..))
         .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solidcraft_opens_the_desktop_design_kinds() {
+        for name in [
+            "Bracket.sc",
+            "Bracket.SCPRT",
+            "Bracket.scasm",
+            "x.solidcraft.json",
+        ] {
+            assert_eq!(Editor::for_file_name(name), Editor::SolidCraft, "{name}");
+        }
+        assert_eq!(Editor::for_file_name("Bracket.scx"), Editor::Other);
+        assert_eq!(Editor::for_file_name("sc"), Editor::Other);
+    }
+
+    #[test]
+    fn new_designs_keep_the_json_extension_and_names_may_use_any_kind() {
+        assert_eq!(
+            Editor::SolidCraft.native_extension(),
+            Some(".solidcraft.json")
+        );
+        assert_eq!(Editor::GridCraft.opens_extensions(), &[".xlsx"]);
+        assert!(Editor::Text.opens_extensions().is_empty());
+        assert!(Editor::Other.opens_extensions().is_empty());
+        for name in ["a.sc", "a.scprt", "a.scasm", "a.solidcraft.json"] {
+            assert!(validate_document_name(name, Editor::SolidCraft).is_ok());
+            assert_eq!(
+                validate_document_name(name, Editor::Other),
+                Err(AccessError::WrongExtension)
+            );
+        }
+        // A name that is only an extension names nothing.
+        assert_eq!(
+            validate_document_name(".sc", Editor::SolidCraft),
+            Err(AccessError::WrongExtension)
+        );
+    }
 }
 
 /// A document's record. The content lives in Git.
@@ -330,14 +394,14 @@ pub fn validate_document_name(name: &str, editor: Editor) -> Result<&str, Access
 /// An editor's file's name must be the editor's extension with something before it; a file no
 /// editor opens may not end with an editor's extension.
 fn check_extension(name: &str, editor: Editor) -> Result<(), AccessError> {
-    match editor.native_extension() {
-        Some(ext) if !(ends_with(name, ext) && name.len() > ext.len()) => {
-            Err(AccessError::WrongExtension)
-        }
+    match editor.extension_of(name) {
+        Some(len) if name.len() > len => Ok(()),
+        Some(_) => Err(AccessError::WrongExtension),
+        None if editor.is_file() && editor != Editor::Other => Err(AccessError::WrongExtension),
         None if editor == Editor::Other && Editor::for_file_name(name) != Editor::Other => {
             Err(AccessError::WrongExtension)
         }
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 
