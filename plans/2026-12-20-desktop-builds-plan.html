@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desktop builds and the one installer: plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+ol.steps{list-style:none;padding-left:0}
+ol.steps>li{padding:4px 8px 4px 2em;text-indent:-1.4em}
+ol.steps>li::before{content:"\2610\00a0\00a0"}
+ol.steps>li:nth-child(even){background:var(--band);border-radius:4px}
+ol.steps pre{text-indent:0}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.85em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Desktop builds and the one installer: implementation plan</h1>
+<p class="sub">Open in desktop, part 3 of 4. 20 December 2026. Plan branch <code>desktop-builds</code> in the worktree <code>ShareCraft-desktop</code>, from <code>main</code> at <code>7530296</code>.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry out this plan task by task. Each step is a checkbox (&#9744;) to tick in the ledger.</p>
+</div>
+
+<p><b>Goal:</b> one current-user Windows installer, built on GitHub, puts DriveCraft and the four desktop apps (GridCraft, WordCraft, PdfCraft, SolidCraft) on a PC. The apps carry no upstream branding, update checks or problem reporters, each opens a file it is handed in its running copy, and DriveCraft&rsquo;s &ldquo;Open in desktop&rdquo; starts the right one.</p>
+<p><b>Architecture:</b> each fork gains a cargo feature <code>thinecraft-bundle</code>, off by default so upstream merges stay simple. The installer build turns it on. It turns off update checks and the self-update helper, points help and issue links at the ThineCraft fork repositories, and uses ThineCraft app ids. GridCraft and WordCraft gain the single-instance hand-off PdfCraft already has. DriveCraft&rsquo;s manual <code>release.yml</code> becomes a matrix: one job per fork builds its exe at a commit pinned in one file, and a pack job puts the four exes flat beside <code>drivecraft-app.exe</code> through Tauri <code>bundle.resources</code>, which is where DriveCraft&rsquo;s app table already looks for them. The NSIS hooks add the four apps to Windows&rsquo; &ldquo;Open with&rdquo; lists and the Start menu, and remove them again.</p>
+<p><b>Tech stack:</b> Rust (egui apps, Tauri 2 for DriveCraft), NSIS through Tauri, GitHub Actions <code>windows-latest</code>.</p>
+<p><b>Spec:</b> <a href="2026-12-18-open-in-desktop-design.html">plans/2026-12-18-open-in-desktop-design.html</a>, sections 5.2, 7 and 12 (D417&ndash;D420, D427, D428). Survey of the forks, 20 December: summarised in the &ldquo;Facts the plan rests on&rdquo; section below.</p>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Never call Bash or Monitor; use PowerShell. Helpers are told the same.</li>
+<li>Commits end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>, in every repository.</li>
+<li>Work goes on a work branch per repository: <code>desktop-build</code> in each fork (from <code>sharecraft</code>), <code>desktop-bundle</code> in DriveCraft (from <code>main</code>), <code>desktop-builds</code> in ShareCraft. Pushing, merging and starting the GitHub installer workflow each need the owner&rsquo;s yes.</li>
+<li>Each fork gets its own worktree beside the checkout (<code>H:\Source\repos\ThineCraft\&lt;Fork&gt;-desktop</code>), because other work uses the main fork checkouts.</li>
+<li>Cargo output goes on J:, one shared target folder <code>J:\cargo-target\forks-desktop</code> for the four forks, <code>J:\cargo-target\drivecraft-bundle</code> for DriveCraft. Local builds are debug builds for targeted tests; release builds happen on GitHub. If J: has under 5 GB free before a task, stop and tell the owner.</li>
+<li>The installer stays current-user and needs no admin rights. It is not code-signed (D427).</li>
+<li>No secret, key or token is built into any exe.</li>
+<li>The installed exe names stay exactly <code>gridcraft.exe</code>, <code>wordcraft.exe</code>, <code>pdfcraft.exe</code>, <code>solidcraft.exe</code>, flat in DriveCraft&rsquo;s install folder (<code>src/apptable.rs</code> <code>exe_name()</code>).</li>
+<li>Credit and licence text stays (NOTICE, LICENSE files, About lines &ldquo;Based on &hellip; by &hellip;&rdquo;); each app&rsquo;s licence files are installed in <code>licences\&lt;app&gt;\</code>. PdfCraft&rsquo;s XFDF namespace URL is a data format and is not changed.</li>
+<li>Installers are installed on this PC only through WMI (the Claude app redirects AppData), never run directly from the tools.</li>
+</ul>
+
+<h2>Facts the plan rests on</h2>
+<div class="scroll"><table>
+<thead><tr><th>App</th><th>File argument</th><th>Single copy</th><th>Update check today</th><th>Upstream links left</th></tr></thead>
+<tbody>
+<tr><td>GridCraft 0.20.0</td><td>Yes, <code>apps/gridcraft/src/main.rs</code> <code>desktop_args</code></td><td>No</td><td>Always at start, <code>main.rs</code> about line 592; self-update finish at about 529</td><td>Agent folder <code>Documents/ArtCraft/Agents</code>; app id <code>ai.storyteller.gridcraft</code></td></tr>
+<tr><td>WordCraft 0.21.0</td><td>Yes, <code>main.rs</code> about line 732</td><td>No</td><td><code>set_startup_update_check(true)</code>; off switch <code>disable_self_update()</code> exists</td><td>About and MCP info link storytold/wordcraft (<code>credits.rs</code>, <code>mcp/src/server.rs</code>); agent folder; app id</td></tr>
+<tr><td>PdfCraft 0.23.1</td><td>Yes, <code>startup.rs</code></td><td>Yes, <code>single_instance.rs</code> (socket in <code>%LOCALAPPDATA%\PdfCraft</code>)</td><td>Pref <code>update_check_at_start</code>, default true</td><td><code>crates/engine/src/links.rs</code>; MSI links to getartcraft.com and Discord; <code>notify-services.yml</code></td></tr>
+<tr><td>SolidCraft 0.64.0</td><td>Yes, also <code>--read-only</code>, <code>--new-instance</code></td><td>Yes, named pipe hand-off</td><td>Pref <code>check_updates</code> and policy; repo tangency-labs</td><td>Issue URL and ticket server, docs URL, app id <code>io.tangencylabs.solidcraft</code></td></tr>
+</tbody></table></div>
+<p>DriveCraft (0.1.2) has no update check of its own and no CI on push. Its NSIS hooks only clean up before uninstall. Its <code>drivecraft:</code> link is registered by the app at start. ShareCraft and DriveCraft map SolidCraft to <code>.solidcraft.json</code>, but SolidCraft saves <code>.sc</code>, <code>.scprt</code> and <code>.scasm</code>.</p>
+
+<h2>Rulings made in this plan (Claude&rsquo;s calls)</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Ruling</th><th>Why</th><th>Cost if wrong</th></tr></thead>
+<tbody>
+<tr><td>P1</td><td>The bundle changes go behind a cargo feature <code>thinecraft-bundle</code> in each app crate, not straight into the code.</td><td>The forks keep merging their upstreams. A feature keeps each change to a few guarded lines.</td><td>A few <code>cfg</code> lines per app; easy to fold in later.</td></tr>
+<tr><td>P2</td><td>The installer keeps DriveCraft&rsquo;s product name and identifier (<code>io.thinecraft.drivecraft</code>), so it upgrades the DriveCraft already on PCs in place. The set&rsquo;s version becomes <code>0.2.0</code>; the release is titled &ldquo;ThineCraft desktop 0.2.0&rdquo;.</td><td>Changing the identifier would install beside the old DriveCraft and lose its place, sign-ins and catalog paths.</td><td>The Programs list says &ldquo;DriveCraft&rdquo; rather than &ldquo;ThineCraft&rdquo;; renaming later needs a migration step.</td></tr>
+<tr><td>P3</td><td>D428&rsquo;s &ldquo;DriveCraft&rsquo;s update check covers it&rdquo; has nothing to rest on: DriveCraft has no update check. This part only turns the apps&rsquo; checks off; people update by installing the newer release. A set-wide update check is left for later.</td><td>Building an updater is its own piece of work and isn&rsquo;t needed to hand the apps out.</td><td>No one is told about a newer release until the updater exists.</td></tr>
+<tr><td>P4</td><td>GridCraft and WordCraft get PdfCraft&rsquo;s single-instance hand-off, ported (same protocol, socket in <code>%LOCALAPPDATA%\&lt;App&gt;</code>, files-only launches hand off, <code>--new-window</code> skips).</td><td>It is already proven in a sibling fork on the same framework, with tests.</td><td>Two private copies of one protocol to keep in step.</td></tr>
+<tr><td>P5</td><td>PdfCraft ships without its OCR models in this installer. Its existing &ldquo;models missing&rdquo; message stays.</td><td>The models are fetched over the network at package time and are large; OCR is optional.</td><td>No text recognition in scanned PDFs until a later release adds them.</td></tr>
+<tr><td>P6</td><td>App ids change to <code>io.thinecraft.&lt;app&gt;</code> only where they name the running app (window and taskbar id, update id). Settings and data folders keep their current names.</td><td>Renaming folders would strand settings of people already using the apps.</td><td>A few folder names keep their old brand-free names; nothing user-visible says ArtCraft.</td></tr>
+<tr><td>P7</td><td>The agent folder <code>Documents\ArtCraft\Agents\&lt;App&gt;</code> becomes <code>Documents\ThineCraft\Agents\&lt;App&gt;</code> in the bundle build.</td><td>It is a user-visible ArtCraft name (design 7.1).</td><td>Anyone who already used agents finds a new, empty folder; their old one stays where it was.</td></tr>
+<tr><td>P8</td><td>SolidCraft&rsquo;s kinds become <code>.sc</code>, <code>.scprt</code>, <code>.scasm</code> and <code>.solidcraft.json</code> in DriveCraft&rsquo;s app table. ShareCraft routes them to the SolidCraft browser editor only if <code>solidcraft-web</code> can load them; otherwise ShareCraft keeps them as other files and only the desktop opens them.</td><td>The desktop app saves <code>.sc</code>; without this, its saves would not open back in SolidCraft.</td><td>If the web editor can&rsquo;t read <code>.sc</code>, clicking one in the browser downloads it instead of opening it.</td></tr>
+<tr><td>P9</td><td>DriveCraft passes <code>--read-only</code> to SolidCraft for a file the person may only read. The other three apps have no such flag; for them nothing changes in this part (DriveCraft already refuses their saves for read-only files).</td><td>Only SolidCraft supports it; adding read-only modes to three apps is not part of handing them out.</td><td>A person can type into a read-only file in GridCraft, WordCraft or PdfCraft and is told only when saving.</td></tr>
+<tr><td>P10</td><td>The four apps are added to &ldquo;Open with&rdquo; (HKCU <code>OpenWithProgids</code> and <code>Applications\&lt;exe&gt;\SupportedTypes</code>) for the kinds their own MSIs register, and get Start-menu shortcuts. Defaults are never taken over (D419).</td><td>The forks&rsquo; MSIs already list the kinds; the installer copies their lists.</td><td>None beyond the registry entries removed on uninstall.</td></tr>
+</tbody></table></div>
+
+<h2>Review focus</h2>
+<ul class="band">
+<li>A PC with DriveCraft 0.1.2 installed takes the new installer as an upgrade: same folder, same sign-ins, same catalog, sync keeps working.</li>
+<li>Opening a second file while the app is already open puts it in the running copy, not a second window; a launch with no file starts its own window.</li>
+<li>Uninstall removes the five programs, the shortcuts and every &ldquo;Open with&rdquo; entry it added, and leaves the person&rsquo;s files, catalog and sign-ins.</li>
+<li>A file whose name has spaces, non-ASCII letters or a leading dash reaches the app as one file, not as options.</li>
+<li>A bundle build never calls upstream: no update request to storytold or tangency-labs, no problem report to tickets.solidcraft.io, no link to getartcraft.com or Discord.</li>
+</ul>
+
+<h2>Tasks</h2>
+
+<h3>Task 1: SolidCraft kinds in ShareCraft (ShareCraft, <code>desktop-builds</code>)</h3>
+<p><b>Files:</b> <code>crates/records/src/documents.rs</code>; its tests; <code>docs/sync-api.html</code> only if it lists kinds.</p>
+<p><b>Produces:</b> <code>Editor::opens_extensions(self) -&gt; &amp;'static [&amp;'static str]</code>; <code>for_file_name</code> uses it. <code>native_extension</code> (used for new documents) is unchanged.</p>
+<ol class="steps">
+<li>Check whether <code>solidcraft-web</code> (SolidCraft fork, <code>sharecraft</code> branch) loads a <code>.sc</code> design through the same <code>crates/io</code> reader. Record the answer in the task report (P8).</li>
+<li>Write the failing tests: <code>for_file_name("Bracket.sc") == Editor::SolidCraft</code>, the same for <code>.scprt</code> and <code>.scasm</code>, and <code>for_file_name("x.solidcraft.json") == Editor::SolidCraft</code> still. If step 1 said no, the test asserts <code>Editor::Other</code> for the three and the list stays as it is.</li>
+<li>Run <code>cargo xtask test -j 3 -p records --lib documents</code>; expect the new tests to fail.</li>
+<li>Implement <code>opens_extensions</code>; run the tests again; expect pass.</li>
+<li>Commit.</li>
+</ol>
+
+<h3>Task 2: DriveCraft app table (DriveCraft, <code>desktop-bundle</code>)</h3>
+<p><b>Files:</b> <code>src/apptable.rs</code>, <code>src/opener.rs</code>, their tests.</p>
+<p><b>Produces:</b> <code>launch_for</code> maps <code>.sc .scprt .scasm .solidcraft.json</code> to <code>CraftApp::SolidCraft</code>; <code>launch()</code> runs <code>solidcraft.exe --read-only -- &lt;path&gt;</code> when <code>Opened.read_only</code>, and every Craft app as <code>&lt;exe&gt; -- &lt;path&gt;</code>.</p>
+<ol class="steps">
+<li>Failing tests: <code>launch_for("Bracket.sc") == Launch::Craft(SolidCraft)</code>; the argument list built for a read-only SolidCraft file is <code>["--read-only", "--", path]</code>; for GridCraft <code>["--", path]</code>; a path starting with <code>-</code> is still after <code>--</code>. Factor the argument list into <code>fn launch_args(app: CraftApp, path: &amp;Path, read_only: bool) -&gt; Vec&lt;OsString&gt;</code> so it is testable without starting anything.</li>
+<li>Confirm each fork&rsquo;s argument parser treats everything after <code>--</code> as files (GridCraft <code>desktop_args</code>, WordCraft <code>documents_to_open</code>, PdfCraft <code>startup.rs</code>, SolidCraft <code>lib.rs</code> launch parsing). If one does not, its fork task adds it; note which in the report.</li>
+<li>Implement; run <code>cargo test -p drivecraft apptable opener</code> with <code>CARGO_TARGET_DIR=J:\cargo-target\drivecraft-bundle</code>; expect pass.</li>
+<li>Commit.</li>
+</ol>
+
+<h3>Task 3: GridCraft bundle build (GridCraft, <code>desktop-build</code>)</h3>
+<p><b>Files:</b> <code>apps/gridcraft/Cargo.toml</code> (feature), <code>apps/gridcraft/src/main.rs</code>, new <code>apps/gridcraft/src/single_instance.rs</code> (ported from PdfCraft), <code>crates/ui-egui/src/lib.rs</code> (<code>UPDATE_APP</code>), <code>crates/ui-egui/src/app/prefs.rs</code>, the two agent-folder sites (<code>crates/ui-egui/src/agents.rs</code>, <code>crates/mcp/src/agents.rs</code>), <code>NOTICE</code> change log.</p>
+<p><b>Produces:</b> <code>cargo build -p gridcraft --features thinecraft-bundle</code>; with it the app never starts an update check, never runs the self-update finish, offers no &ldquo;Check for updates&rdquo; item, uses app id <code>io.thinecraft.gridcraft</code> and the ThineCraft agent folder, and hands files to a running copy.</p>
+<ol class="steps">
+<li>Create the worktree <code>H:\Source\repos\ThineCraft\GridCraft-desktop</code> on a new branch <code>desktop-build</code> from <code>sharecraft</code>.</li>
+<li>Failing tests: with the feature, a function <code>update_checks_enabled()</code> returns false; <code>agent_root()</code> ends in <code>ThineCraft\Agents\GridCraft</code>; the ported single-instance tests (a files-only launch hands off and gets <code>HandedOff</code>; a launch with no files or with <code>--new-window</code> does not; a dead socket falls back to its own window within the timeout).</li>
+<li>Run the targeted tests (<code>cargo test -p gridcraft --features thinecraft-bundle single_instance</code> and the ui-egui ones); expect fail.</li>
+<li>Implement behind the feature: skip <code>start_update_check</code> and the self-update finish and hide the menu item; override <code>UPDATE_APP.bundle_id_override</code> to <code>io.thinecraft.gridcraft</code> and <code>repo</code> to <code>ThineCraft/GridCraft</code>; agent folder; port the single-instance module and wire it before the window opens, as PdfCraft&rsquo;s <code>main.rs</code> does. Without the feature the app behaves as today.</li>
+<li>Run the tests again, with and without the feature; run <code>cargo clippy -p gridcraft --features thinecraft-bundle -- -D warnings</code>; expect clean.</li>
+<li>Add a line to the NOTICE change log; commit.</li>
+</ol>
+
+<h3>Task 4: WordCraft bundle build (WordCraft, <code>desktop-build</code>)</h3>
+<p><b>Files:</b> <code>apps/wordcraft/Cargo.toml</code>, <code>apps/wordcraft/src/main.rs</code>, new <code>apps/wordcraft/src/single_instance.rs</code>, <code>crates/ui-egui/src/lib.rs</code>, <code>crates/ui-egui/src/updates_ui.rs</code>, <code>crates/ui-egui/src/credits.rs</code>, <code>crates/mcp/src/server.rs</code>, agent-folder sites, <code>NOTICE</code>.</p>
+<p><b>Produces:</b> as Task 3 for WordCraft. Update checks off through the existing <code>disable_self_update()</code>, with a message that says updates come with the ThineCraft installer rather than the AppImage text. About and MCP source links point at <code>https://github.com/ThineCraft/WordCraft</code>, and the nightly &ldquo;Report a problem&rdquo; link at its issues. The &ldquo;Based on WordCraft by the ArtCraft team&rdquo; credit stays.</p>
+<ol class="steps">
+<li>Worktree <code>WordCraft-desktop</code>, branch <code>desktop-build</code> from <code>sharecraft</code>.</li>
+<li>Failing tests: the bundle refusal message; the About source link; the agent folder; the ported single-instance tests.</li>
+<li>Run them; expect fail. Implement behind the feature; run again with and without the feature, plus clippy; expect pass and clean.</li>
+<li>NOTICE line; commit.</li>
+</ol>
+
+<h3>Task 5: PdfCraft bundle build and rebrand pass (PdfCraft, <code>desktop-build</code>)</h3>
+<p><b>Files:</b> <code>apps/pdfcraft/Cargo.toml</code>, <code>crates/ui-egui/src/lib.rs</code>, <code>crates/ui-egui/src/platform/updates.rs</code>, <code>crates/ui-egui/src/app.rs</code> (pref default), the prefs dialog, <code>crates/engine/src/links.rs</code>, agent-folder sites, <code>packaging/windows/pdfcraft.wxs</code>, <code>packaging/windows/sign.ps1</code>, <code>.github/workflows/notify-services.yml</code> (delete), <code>NOTICE</code>.</p>
+<p><b>Produces:</b> with the feature, <code>update_check_at_start</code> defaults false and its control is hidden, the releases page and the Help link point at <code>https://github.com/ThineCraft/PdfCraft</code>, app id <code>io.thinecraft.pdfcraft</code>, ThineCraft agent folder. Without the feature, the same rebrand pass Grid and Word already had: MSI help and about links to the ThineCraft repository, <code>notify-services.yml</code> removed, <code>sign.ps1</code> <code>/du</code> link repointed. The XFDF namespace is untouched.</p>
+<ol class="steps">
+<li>Worktree <code>PdfCraft-desktop</code>, branch <code>desktop-build</code> from <code>sharecraft</code>.</li>
+<li>Failing tests: the pref default under the feature; <code>links::GITHUB</code> value; the agent folder.</li>
+<li>Run; expect fail. Implement; run with and without the feature, plus clippy; expect pass and clean.</li>
+<li>NOTICE line; commit.</li>
+</ol>
+
+<h3>Task 6: SolidCraft bundle build (SolidCraft, <code>desktop-build</code>)</h3>
+<p><b>Files:</b> <code>apps/solidcraft/Cargo.toml</code>, <code>crates/ui-egui/src/update.rs</code>, <code>crates/ui-egui/src/issue_report.rs</code>, <code>crates/ui-egui/src/tickets*</code>, <code>crates/ui-egui/src/help.rs</code>, <code>crates/ui-egui/src/plugins.rs</code>, <code>crates/ui-egui/src/startup.rs</code> (troubleshooting link), <code>assets/platforms/windows/solidcraft.wxs</code> (ARP links), <code>NOTICE</code>.</p>
+<p><b>Produces:</b> with the feature, no update check (the pref is off and the check is not built), no problem reports to <code>tickets.solidcraft.io</code> (confirm the existing fork change; add it if missing), &ldquo;Report a problem&rdquo; opens <code>https://github.com/ThineCraft/SolidCraft/issues/new</code>, app id <code>io.thinecraft.solidcraft</code>. Docs links stay at docs.solidcraft.io, since the original&rsquo;s manual is still the manual; the About line already says it is not endorsed. Workshop downloads stay. The MSI&rsquo;s ARP links point at the ThineCraft repository.</p>
+<ol class="steps">
+<li>Worktree <code>SolidCraft-desktop</code>, branch <code>desktop-build</code> from <code>sharecraft</code>. The toolchain is <code>1.99.1</code> from <code>rust-toolchain.toml</code>; tests need <code>RUST_MIN_STACK</code> 8 MiB, which <code>.cargo/config.toml</code> already sets.</li>
+<li>Failing tests: the update check is off under the feature; <code>ISSUE_URL</code>; no ticket submission is possible under the feature.</li>
+<li>Run; expect fail. Implement; run with and without the feature, plus clippy; expect pass and clean.</li>
+<li>NOTICE line; commit.</li>
+</ol>
+
+<h3>Task 7: the build workflow (DriveCraft, <code>desktop-bundle</code>)</h3>
+<p><b>Files:</b> new <code>bundle/apps.toml</code>; <code>.github/workflows/release.yml</code>; <code>app/tauri.conf.json</code>; new <code>bundle/licences/</code> layout produced by the workflow (not committed).</p>
+<p><b>Produces:</b> <code>bundle/apps.toml</code> holds, per app: <code>repo</code> (e.g. <code>ThineCraft/GridCraft</code>), <code>commit</code> (full SHA on that fork&rsquo;s <code>desktop-build</code> branch), <code>package</code>, <code>exe</code>, and the licence files to ship. The workflow (still <code>workflow_dispatch</code>, input <code>release</code>) has:</p>
+<ul class="band">
+<li>a <code>plan</code> job that reads <code>apps.toml</code> into a matrix;</li>
+<li>four <code>app</code> jobs on <code>windows-latest</code>: check out the fork at its commit, read its toolchain (SolidCraft&rsquo;s file is honoured by rustup), cache by fork and commit, run <code>cargo build --release --locked -p &lt;package&gt; --features thinecraft-bundle</code> with <code>RUSTFLAGS=-C target-feature=+crt-static</code>, and upload the exe and its licence files as an artifact;</li>
+<li>the existing DriveCraft job, which now needs the four, downloads them to <code>app/bundle-apps/</code>, and builds the installer.</li>
+</ul>
+<p><code>tauri.conf.json</code> version <code>0.2.0</code> (and <code>app/Cargo.toml</code>), and <code>bundle.resources</code> maps <code>bundle-apps/&lt;exe&gt;</code> to <code>&lt;exe&gt;</code> and <code>bundle-apps/licences/</code> to <code>licences/</code>. The release title is &ldquo;ThineCraft desktop &lt;version&gt;&rdquo;. A check step fails the run if any of the four exes is missing from the NSIS payload.</p>
+<ol class="steps">
+<li>Write <code>apps.toml</code> with the four fork commits from Tasks 3&ndash;6.</li>
+<li>Write a small check in the repo, <code>cargo test -p drivecraft bundle_manifest</code>: it parses <code>apps.toml</code>, requires the four apps, 40-character commits, and exe names that match <code>apptable::exe_name</code>. Run it; expect it to fail before the manifest is complete and pass after.</li>
+<li>Change the workflow and <code>tauri.conf.json</code>. Check them locally with <code>actionlint</code> if it is already installed; otherwise read them through against the current file.</li>
+<li>For a local check of the resources map, put four placeholder files in <code>app/bundle-apps/</code> and run <code>npx --yes @tauri-apps/cli@2.12.4 build</code> with <code>CARGO_TARGET_DIR</code> on J:. Expect an installer whose payload lists the four names; then delete the placeholders. If Node or the Tauri CLI is missing locally, skip this step and say so.</li>
+<li>Commit.</li>
+</ol>
+
+<h3>Task 8: install hooks (DriveCraft, <code>desktop-bundle</code>)</h3>
+<p><b>Files:</b> <code>app/installer-hooks.nsh</code>; a new <code>app/src/openwith.rs</code> (or in <code>src/</code> beside <code>linkreg.rs</code>); <code>app/src/main.rs</code> where <code>--uninstall-cleanup</code> runs.</p>
+<p><b>Produces:</b> on install (<code>NSIS_HOOK_POSTINSTALL</code>), Start-menu shortcuts for GridCraft, WordCraft, PdfCraft and SolidCraft, and HKCU &ldquo;Open with&rdquo; entries. They are written by DriveCraft itself (<code>drivecraft-app.exe --register-apps</code>), so the code that writes them is the code that removes them and both are tested in Rust. On uninstall (the existing <code>--uninstall-cleanup</code>), the entries come out, but only values that point into DriveCraft&rsquo;s own install folder, as <code>linkreg::unregister_if_ours</code> does. The shortcuts are removed by the hook.</p>
+<div class="scroll"><table>
+<thead><tr><th>App</th><th>Kinds added to &ldquo;Open with&rdquo; (from the fork&rsquo;s own MSI)</th></tr></thead>
+<tbody>
+<tr><td>GridCraft</td><td>.xlsx .xlsm .xlsb .ods .csv .tsv</td></tr>
+<tr><td>WordCraft</td><td>.docx .docm .dotx .dotm .doc .dot .rtf .odt .md .txt</td></tr>
+<tr><td>PdfCraft</td><td>.pdf</td></tr>
+<tr><td>SolidCraft</td><td>.sc .scprt .scasm .scdwg</td></tr>
+</tbody></table></div>
+<ol class="steps">
+<li>Failing tests, run against a test registry root (the way <code>linkreg</code>&rsquo;s tests work): register writes ProgIds <code>ThineCraft.&lt;App&gt;.&lt;Kind&gt;</code> with an open command <code>"&lt;installdir&gt;\&lt;exe&gt;" -- "%1"</code>, <code>OpenWithProgids</code> values for each kind, and <code>Applications\&lt;exe&gt;\SupportedTypes</code>; no default value of any <code>.ext</code> key is touched; unregister removes only what points into the install folder and leaves an Office ProgId alone; registering twice changes nothing.</li>
+<li>Run; expect fail. Implement; run; expect pass.</li>
+<li>Write the hooks: POSTINSTALL runs <code>--register-apps</code> and creates the four shortcuts in <code>$SMPROGRAMS</code>; PREUNINSTALL keeps <code>--uninstall-cleanup</code> (now also removing the entries) and deletes the shortcuts.</li>
+<li>Commit.</li>
+</ol>
+
+<h3>Task 9: documents</h3>
+<p><b>Files:</b> ShareCraft <code>plans/2026-12-18-open-in-desktop-design.html</code> (a status line under section 10 and the rulings P2, P3, P5, P8 and P9 noted where they change the design), ShareCraft <code>editors.html</code> section 09 (the bundle feature per fork, and that the closing condition for handing out desktop builds is met by it), DriveCraft&rsquo;s README or docs page on building the installer (the pin file, how to start the workflow).</p>
+<ol class="steps">
+<li>Write the changes; commit in each repository.</li>
+</ol>
+
+<h3>Task 10: build on GitHub (needs the owner&rsquo;s yes)</h3>
+<ol class="steps">
+<li>Ask the owner to push the four fork <code>desktop-build</code> branches and DriveCraft&rsquo;s <code>desktop-bundle</code>, and to start the workflow with <code>release</code> off.</li>
+<li>On a yes: push, start the run, wait for it. Fix failures on the branches (a new commit, the pin file updated) until it is green.</li>
+<li>Download the installer artifact to <code>J:\drivecraft-package\</code> and check its SHA-256 against the run&rsquo;s file.</li>
+</ol>
+
+<h3>Task 11: hands-on check on this PC</h3>
+<ol class="steps">
+<li>Install the new installer through WMI over the DriveCraft 0.1.2 already installed. Confirm the same folder, that DriveCraft is still signed in, and that the four exes and <code>licences\</code> are beside it.</li>
+<li>From the local ShareCraft (the <code>sharecraft-desktop-demo</code> launch entry), use Open in desktop on a <code>.xlsx</code>, <code>.docx</code>, <code>.pdf</code> and <code>.sc</code> file. Each opens in its Craft app. Open a second file of one kind and confirm it arrives in the running copy. Edit and save one file and confirm the upload in ShareCraft.</li>
+<li>Check right-click &rsquo;Open with&rsquo; in File Explorer lists the app for one kind of each, and the default app for <code>.xlsx</code> is unchanged.</li>
+<li>Confirm no app shows an update prompt or an ArtCraft link in Help or About.</li>
+<li>Uninstall, again through WMI. Confirm the programs, shortcuts and &ldquo;Open with&rdquo; entries are gone and the opened files, catalog and sign-ins remain. Reinstall to leave the PC as it was.</li>
+<li>Record the results in the ledger.</li>
+</ol>
+
+<h2>Not in this part</h2>
+<ul class="band">
+<li>The pipe and the shared Save As and Open screen (part 4).</li>
+<li>A set-wide update check (P3).</li>
+<li>Code signing (D427).</li>
+<li>PdfCraft&rsquo;s OCR models (P5).</li>
+<li>Read-only modes in GridCraft, WordCraft and PdfCraft (P9).</li>
+</ul>
+</main>
+</body>
+</html>
