@@ -2298,6 +2298,56 @@ async fn missing_engine_joins_only_a_room_without_one() {
     );
 }
 
+/// A desktop build that names no engine could compute differently from the browsers, so a
+/// GridCraft room never takes it.
+#[tokio::test]
+async fn desktop_without_engine_is_refused_in_gridcraft_room() {
+    use protocol::live::LiveBuild;
+    let server = live_server().await;
+    let (doc, _ann, bob) = shared_live(&server).await;
+    let (socket, first) = join_engine_socket(&server, doc, &bob, LiveBuild::Desktop, None).await;
+    assert_eq!(
+        first,
+        LiveServerMsg::BuildRefused {
+            build: LiveBuild::Desktop
+        }
+    );
+    expect_closed(socket).await;
+    let loaded = server.records_db().load_live(doc).await.unwrap();
+    assert!(loaded.participants.is_empty(), "{loaded:?}");
+}
+
+/// The engine is shown to other people, so it is short and plain.
+#[tokio::test]
+async fn oversized_or_odd_engine_is_incompatible() {
+    use protocol::live::LiveBuild;
+    let server = live_server().await;
+    let (doc, ann, bob) = shared_live(&server).await;
+    let long = "a".repeat(65);
+    for engine in [long.as_str(), "a b", "caf\u{e9}", "a/b", ""] {
+        let (socket, first) =
+            join_engine_socket(&server, doc, &bob, LiveBuild::Browser, Some(engine)).await;
+        assert_eq!(
+            first,
+            LiveServerMsg::Incompatible {
+                protocol: protocol::live::LIVE_PROTOCOL,
+                format: FORMAT.to_owned(),
+            },
+            "{engine:?}"
+        );
+        expect_closed(socket).await;
+    }
+    let loaded = server.records_db().load_live(doc).await.unwrap();
+    assert!(loaded.participants.is_empty(), "{loaded:?}");
+    let longest = format!("Az0._-{}", "a".repeat(58));
+    let (_ann, first) =
+        join_engine_socket(&server, doc, &ann, LiveBuild::Browser, Some(&longest)).await;
+    assert!(
+        matches!(first, LiveServerMsg::LiveJoined { .. }),
+        "{first:?}"
+    );
+}
+
 #[tokio::test]
 async fn desktop_checkpoint_is_verified_by_browser_member() {
     use protocol::live::{LiveBuild, TicketPurpose};

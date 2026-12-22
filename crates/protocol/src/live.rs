@@ -48,6 +48,19 @@ pub fn valid_format(format: &str) -> bool {
         })
 }
 
+/// The longest engine name a join may give, in bytes.
+pub const MAX_ENGINE_LEN: usize = 64;
+
+/// Whether `engine` is a valid engine name: 1 to [`MAX_ENGINE_LEN`] bytes, each an ASCII
+/// letter or digit, `.`, `_` or `-`. It is shown to other clients, so it is kept plain.
+pub fn valid_engine(engine: &str) -> bool {
+    !engine.is_empty()
+        && engine.len() <= MAX_ENGINE_LEN
+        && engine
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Whether `fingerprint` is exactly one lowercase hexadecimal SHA-256 digest.
 pub fn valid_fingerprint(fingerprint: &str) -> bool {
     fingerprint.len() == 64
@@ -167,6 +180,7 @@ pub enum LiveClientMsg {
         /// Which editor engine the client runs, such as a source commit. A room admits only
         /// members whose engine equals its first member's (none counts as a value too). Not
         /// written when left out, so a client that names none is understood by an older server.
+        /// A name that is not [`valid_engine`] is answered `Incompatible`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine: Option<String>,
     },

@@ -454,6 +454,12 @@ async fn live_session(s: &mut Session<'_>, first: &str) -> bool {
     else {
         return false;
     };
+    // The rule reads the format this client claims. That is enough: a room whose format is set
+    // answers any other claim `Incompatible`, and a room without one takes the first claim as
+    // its format, which any client may already do. Keep the room's own format check.
+    if crate::live_room::build_refused(&format, build, engine.as_deref()) {
+        return write_removed(s, &LiveServerMsg::BuildRefused { build }).await;
+    }
     let conn = s.state.next_conn();
     let joined = join_live_room(
         s.state,

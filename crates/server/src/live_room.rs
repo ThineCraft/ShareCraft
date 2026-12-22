@@ -10,7 +10,7 @@ use protocol::RemovedReason;
 use protocol::live::{
     EntryBody, HEARTBEAT_MS, LIVE_PROTOCOL, LiveBuild, LiveEntry, LivePerson, LiveResume,
     LiveServerMsg, LiveSessionId, LocalNo, MAX_PAYLOAD_BYTES, MajorReason, ParticipantNo, Place,
-    RefusedReason, TicketPurpose, UnavailableReason, valid_fingerprint, valid_format,
+    RefusedReason, TicketPurpose, UnavailableReason, valid_engine, valid_fingerprint, valid_format,
 };
 use records::{
     Access, DbError, GoneReason, LiveEntryRow, LiveLoaded, LiveLocal, NewEvent, NewLiveCancel,
@@ -36,6 +36,8 @@ use crate::room::{
 use records::LiveCheckpointWriter;
 
 mod notices;
+
+pub(crate) use notices::build_refused;
 
 #[derive(Clone, Copy)]
 pub(crate) struct LiveTiming {
@@ -408,11 +410,13 @@ struct PendingReconcile {
 }
 
 /// Who uploaded an unverified checkpoint; the build is unknown for one loaded at a start.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CheckpointWriter {
     participant: ParticipantNo,
     client: ClientId,
     build: Option<LiveBuild>,
+    /// The engine of the session it was written in, when the writer named one.
+    engine: Option<String>,
 }
 
 /// What a checkpoint write produced.
@@ -608,6 +612,8 @@ pub(crate) struct LiveRoom<S: LiveStore> {
     /// The build of the sole base's writer, when this room saw it; only a place on the same
     /// build verifies it.
     sole_base_build: Option<LiveBuild>,
+    /// The engine of the sole base's writer, when this room saw it.
+    sole_base_engine: Option<String>,
     /// The SHA-256 of each unverified checkpoint's session (identity) data, and of a sole
     /// editor's base: a verifier's hash of its own session data must match it too.
     session_hashes: HashMap<String, [u8; 32]>,
@@ -933,6 +939,7 @@ impl<S: LiveStore> LiveRoom<S> {
                             participant: ParticipantNo(writer.participant),
                             client: writer.client,
                             build: None,
+                            engine: None,
                         },
                     )
                 })
@@ -1021,6 +1028,7 @@ impl<S: LiveStore> LiveRoom<S> {
                     )
                 }),
             sole_base_build: None,
+            sole_base_engine: None,
             session_hashes,
             urgent_asked: false,
             over_limit_refused: None,
@@ -1323,14 +1331,14 @@ impl<S: LiveStore> LiveRoom<S> {
                 .any(|member| member.client == client && member.role.can_edit())
     }
 
-    /// `build` as a limit on who may check a checkpoint; none when the room's members all
-    /// named one engine, since their builds then compute alike.
-    fn build_limit(&self, build: Option<LiveBuild>) -> Option<LiveBuild> {
-        let one_engine = self
+    /// The writer's `build` as a limit on who may check its checkpoint; none when the writer's
+    /// `engine` is the one every member of the room runs, since their builds then compute alike.
+    fn build_limit(&self, build: Option<LiveBuild>, engine: Option<&str>) -> Option<LiveBuild> {
+        let room_engine = self
             .session
             .as_ref()
-            .is_some_and(|session| matches!(session.engine, Some(Some(_))));
-        build.filter(|_| !one_engine)
+            .and_then(|session| session.engine.as_ref()?.as_deref());
+        build.filter(|_| engine.is_none() || engine != room_engine)
     }
 
     /// The person and build of `participant`'s place.
@@ -1460,7 +1468,6 @@ impl<S: LiveStore> LiveRoom<S> {
         let Some(session) = &self.session else {
             return Vec::new();
         };
-        let writer_build = self.build_limit(writer_build);
         let mut candidates = session
             .places
             .iter()
@@ -1739,10 +1746,10 @@ impl<S: LiveStore> LiveRoom<S> {
     /// The editor to verify `revision`: never its writer's person (any of their tabs), a person
     /// excluded after a repeat dispute, a verifier that lapsed or one that disagreed with it;
     /// and only a place on the writer's build, since the bytes carry computed values (unless
-    /// the room has an engine, see [`Self::build_limit`]). With none, the checkpoint stays
+    /// the writer ran the room's engine, see [`Self::build_limit`]). With none, the checkpoint stays
     /// unverified and the sole-editor rule applies.
     fn verifier_for(&self, revision: &str) -> Option<(ParticipantNo, ClientId, UserId)> {
-        let writer = self.checkpoint_writers.get(revision).copied();
+        let writer = self.checkpoint_writers.get(revision);
         let sole = self
             .sole_base
             .as_ref()
@@ -1751,10 +1758,12 @@ impl<S: LiveStore> LiveRoom<S> {
             .map(|writer| writer.client)
             .or_else(|| sole.and_then(|(_, _, _, client)| *client));
         let writer_user = writer_client.and_then(|client| self.user_of(client));
-        let writer_build = self.build_limit(match writer {
-            Some(writer) => writer.build,
-            None => sole.and(self.sole_base_build),
-        });
+        let writer_build = match writer {
+            Some(writer) => self.build_limit(writer.build, writer.engine.as_deref()),
+            None => sole.and_then(|_| {
+                self.build_limit(self.sole_base_build, self.sole_base_engine.as_deref())
+            }),
+        };
         let not_asked = self.not_asked.get(revision);
         self.ticket_candidates(writer.map(|writer| writer.participant), writer_build)
             .into_iter()
@@ -1791,11 +1800,12 @@ impl<S: LiveStore> LiveRoom<S> {
         else {
             return Ok(());
         };
-        let target_writer = self.checkpoint_writers.get(&target.revision).copied();
+        let target_writer = self.checkpoint_writers.get(&target.revision);
         if self.dispute.is_some()
             || self.other_capable_present(
                 target_writer.map(|writer| writer.client),
-                target_writer.and_then(|writer| writer.build),
+                target_writer
+                    .and_then(|writer| self.build_limit(writer.build, writer.engine.as_deref())),
             )
         {
             return Ok(());
@@ -1808,8 +1818,9 @@ impl<S: LiveStore> LiveRoom<S> {
                 OffsetDateTime::now_utc(),
             )
             .await?;
-        let writer = self.checkpoint_writers.get(&target.revision).copied();
+        let writer = self.checkpoint_writers.get(&target.revision).cloned();
         let user = writer
+            .as_ref()
             .and_then(|writer| self.clients.get(&writer.client))
             .map(|(user, _)| *user);
         self.events.emit(NewEvent {
@@ -1824,20 +1835,20 @@ impl<S: LiveStore> LiveRoom<S> {
             target.revision.clone(),
             target.through,
             target.sha256,
-            writer.map(|writer| writer.client),
+            writer.as_ref().map(|writer| writer.client),
         ));
-        self.sole_base_build = writer.and_then(|writer| writer.build);
+        self.sole_base_build = writer.as_ref().and_then(|writer| writer.build);
+        self.sole_base_engine = writer.and_then(|writer| writer.engine);
         self.settle_base(target.revision, target.through);
         Ok(())
     }
 
     /// Whether a capable editor who could verify the writer's checkpoint holds a place: another
     /// person (not the writer's other tab), not excluded, on the writer's build when it is
-    /// known and counts, connected or within its reconnect grace, holding a ticket or lapsed
+    /// known and counts (the caller applies [`Self::build_limit`]), connected or within its reconnect grace, holding a ticket or lapsed
     /// alike. Only with none is a sole editor's checkpoint accepted.
     fn other_capable_present(&self, writer: Option<ClientId>, build: Option<LiveBuild>) -> bool {
         let writer_user = writer.and_then(|client| self.user_of(client));
-        let build = self.build_limit(build);
         self.session.as_ref().is_some_and(|session| {
             session.places.values().any(|place| {
                 // A place loaded after a restart counts until its editor joins again and says
@@ -2422,11 +2433,16 @@ impl<S: LiveStore> LiveRoom<S> {
                 detail,
             });
         }
-        let build = self
+        // Both come from the session the writer holds its place in; one that ended meanwhile
+        // tells neither.
+        let (build, engine) = self
             .session
             .as_ref()
-            .and_then(|session| session.places.get(&participant))
-            .map(|place| place.build);
+            .and_then(|session| {
+                let place = session.places.get(&participant)?;
+                Some((place.build, session.engine.clone().flatten()))
+            })
+            .map_or((None, None), |(build, engine)| (Some(build), engine));
         let revision_name = revision.clone();
         self.checkpoint_writers.insert(
             revision.clone(),
@@ -2434,6 +2450,7 @@ impl<S: LiveStore> LiveRoom<S> {
                 participant,
                 client,
                 build,
+                engine,
             },
         );
         // The store keeps only the newest unverified checkpoints, major versions aside; so
@@ -3222,6 +3239,10 @@ impl<S: LiveStore> LiveRoom<S> {
             .or(self.format.as_deref());
         if request.protocol != LIVE_PROTOCOL
             || !valid_format(&request.format)
+            || request
+                .engine
+                .as_deref()
+                .is_some_and(|engine| !valid_engine(engine))
             || expected.is_some_and(|format| format != request.format)
         {
             let message = LiveServerMsg::Incompatible {
@@ -11215,10 +11236,13 @@ mod tests {
         let mut ann = join_capable(&mut room, 1, 1, "editor", LiveBuild::Browser).await;
         let mut bob = join_capable(&mut room, 2, 2, "editor", LiveBuild::Desktop).await;
         let writer = Some(ClientId(id(1)));
-        assert!(!room.other_capable_present(writer, Some(LiveBuild::Browser)));
+        let limit = |room: &LiveRoom<_>| room.build_limit(Some(LiveBuild::Browser), Some("abc123"));
+        assert_eq!(limit(&room), Some(LiveBuild::Browser));
+        assert!(!room.other_capable_present(writer, limit(&room)));
         // The test joins name no engine; state one, as joins that name it would have.
         room.session.as_mut().unwrap().engine = Some(Some("abc123".into()));
-        assert!(room.other_capable_present(writer, Some(LiveBuild::Browser)));
+        assert_eq!(limit(&room), None);
+        assert!(room.other_capable_present(writer, limit(&room)));
         entry(&mut room, &ann, 1, 0, FORMAT, "one".into())
             .await
             .unwrap();
@@ -11241,6 +11265,40 @@ mod tests {
             LiveCheckpointReply::Saved { .. }
         ));
         let (_, purpose, at) = checkpoint_ticket(drain(&mut other.rx)).unwrap();
+        assert_eq!((purpose, at), (TicketPurpose::Verify, Seq(1)));
+    }
+
+    /// A checkpoint written by another engine (an earlier session's) may carry other computed
+    /// values, so naming an engine now does not let the other build verify it.
+    #[tokio::test(start_paused = true)]
+    async fn checkpoint_from_another_engine_keeps_build_rule() {
+        let (mut room, _) = room().await;
+        let mut ann = join_capable(&mut room, 1, 1, "editor", LiveBuild::Browser).await;
+        room.session.as_mut().unwrap().engine = Some(Some("old".into()));
+        entry(&mut room, &ann, 1, 0, FORMAT, "one".into())
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        room.expire_due().await.unwrap();
+        let (write, _, at, _, _) = tickets_in(drain(&mut ann.rx))
+            .into_iter()
+            .find(|(_, purpose, _, _, _)| *purpose == TicketPurpose::Write)
+            .unwrap();
+        assert!(matches!(
+            upload(&mut room, UserId(id(11)), write, at, 9).await,
+            LiveCheckpointReply::Saved { .. }
+        ));
+        // The test joins name no engine: join unstated, then state the room's.
+        room.session.as_mut().unwrap().engine = None;
+        let mut bob = join_capable(&mut room, 2, 2, "editor", LiveBuild::Desktop).await;
+        assert_eq!(checkpoint_ticket(bob.after_join.clone()), None);
+        room.session.as_mut().unwrap().engine = Some(Some("new".into()));
+        room.expire_due().await.unwrap();
+        assert_eq!(checkpoint_ticket(drain(&mut bob.rx)), None);
+        // Under the writer's engine again, the same member is asked.
+        room.session.as_mut().unwrap().engine = Some(Some("old".into()));
+        room.expire_due().await.unwrap();
+        let (_, purpose, at) = checkpoint_ticket(drain(&mut bob.rx)).unwrap();
         assert_eq!((purpose, at), (TicketPurpose::Verify, Seq(1)));
     }
 
