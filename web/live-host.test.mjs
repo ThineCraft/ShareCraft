@@ -746,9 +746,9 @@ test('live_notice_wording_for_each_kind', () => {
     ['editor', { kind: 'cannot_open' }, "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.", 'alert'],
     ['editor', { kind: 'incompatible' }, 'This editor is out of date. Reload to keep working together.', 'alert'],
     ['editor', { kind: 'build_refused' }, "Editing together isn't available in the desktop app yet.", 'alert'],
-    ['editor', { kind: 'engine_mismatch' }, 'This file is open in a newer GridCraft. Reload the page to join.', 'alert'],
-    ['server', { type: 'engine_mismatch', room_engine: 'abc123' }, 'This file is open in a newer GridCraft. Reload the page to join.', 'alert'],
-    ['stop', 'engine_mismatch', 'This file is open in a newer GridCraft. Reload the page to join.', 'alert'],
+    ['editor', { kind: 'engine_mismatch' }, 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', 'alert'],
+    ['server', { type: 'engine_mismatch', room_engine: 'abc123' }, 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', 'alert'],
+    ['stop', 'engine_mismatch', 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', 'alert'],
     // The server messages the page peeks at.
     ['server', { type: 'changes_paused', entries: 10, bytes: 99 }, 'Changes are paused until the latest version is saved. A lot of changes are waiting to go into the stored file.', 'status'],
     ['server', { type: 'returning', participant: 4 }, "Changes Ann Tester made while away are arriving. The version before them is kept.", 'status'],

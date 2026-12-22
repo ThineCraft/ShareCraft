@@ -189,7 +189,7 @@ const STOPS = Object.freeze({
   incompatible: { text: 'This editor is out of date. Reload to keep working together.', actions: ['reload'] },
   // This server no longer refuses desktop builds; kept for older servers that still send it.
   build_refused: { text: "Editing together isn't available in the desktop app yet.", actions: [] },
-  engine_mismatch: { text: 'This file is open in a newer GridCraft. Reload the page to join.', actions: ['reload'] },
+  engine_mismatch: { text: 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', actions: ['reload'] },
   cannot_open: {
     text: "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.",
     actions: ['download'],
