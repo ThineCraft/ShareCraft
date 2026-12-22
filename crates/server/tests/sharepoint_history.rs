@@ -872,6 +872,7 @@ async fn join(env: &Env, doc: DocId) -> (common::Socket, Option<String>) {
             can_checkpoint: true,
             build: LiveBuild::Browser,
             returning_through: None,
+            engine: None,
         },
     )
     .await;

@@ -117,6 +117,7 @@ async fn join(env: &Env, doc: DocId, user: &TestUser, checkpoints: bool) -> (com
             can_checkpoint: checkpoints,
             build: LiveBuild::Browser,
             returning_through: None,
+            engine: None,
         },
     )
     .await;

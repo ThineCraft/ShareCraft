@@ -449,16 +449,11 @@ async fn live_session(s: &mut Session<'_>, first: &str) -> bool {
         can_checkpoint,
         build,
         returning_through,
+        engine,
     }) = serde_json::from_str::<LiveClientMsg>(first)
     else {
         return false;
     };
-    // The rule reads the format this client claims. That is enough: a room whose format is set
-    // answers any other claim `Incompatible`, and a room without one takes the first claim as
-    // its format, which any client may already do. Keep the room's own format check.
-    if crate::live_room::build_refused(&format, build) {
-        return write_removed(s, &LiveServerMsg::BuildRefused { build }).await;
-    }
     let conn = s.state.next_conn();
     let joined = join_live_room(
         s.state,
@@ -474,6 +469,7 @@ async fn live_session(s: &mut Session<'_>, first: &str) -> bool {
             can_checkpoint,
             build,
             returning_through,
+            engine,
         },
     )
     .await;
@@ -485,8 +481,19 @@ async fn live_session(s: &mut Session<'_>, first: &str) -> bool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take(),
     );
-    let Some((room, out_rx)) = joined else {
-        return false;
+    let (room, out_rx) = match joined {
+        Ok(joined) => joined,
+        // The room may have said why, in one last frame.
+        Err(Some(mut refusal)) => {
+            return match refusal.try_recv() {
+                Ok(frame) => matches!(
+                    write(s.sink, frame, s.limit).await,
+                    Err(WriteError::TimedOut)
+                ),
+                Err(_) => false,
+            };
+        }
+        Err(None) => return false,
     };
     let stalled = match recheck_after_join(s.state, s.doc, &room.access, s.visitor).await {
         Recheck::Keep => {
@@ -580,12 +587,13 @@ async fn write_removed(s: &mut Session<'_>, removed: &impl serde::Serialize) -> 
 
 /// Joins a room, opening a fresh one (with `open`) if the one found was just ending. `join`
 /// makes the join command from the connection's queue and the slot for the room's answer;
-/// `commands` is the room's command channel.
+/// `commands` is the room's command channel. A refused join gives back the queue, which holds
+/// any frame the room answered with.
 async fn join_with<L, C>(
     open: impl Fn() -> L,
     commands: impl Fn(&L) -> &mpsc::Sender<C>,
     join: impl Fn(mpsc::Sender<Outbound>, oneshot::Sender<JoinReply>) -> C,
-) -> Option<(L, mpsc::Receiver<Outbound>)> {
+) -> Result<(L, mpsc::Receiver<Outbound>), Option<mpsc::Receiver<Outbound>>> {
     for _ in 0..JOIN_ATTEMPTS {
         let room = open();
         let (tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
@@ -594,13 +602,13 @@ async fn join_with<L, C>(
             continue;
         }
         match was_accepted.await {
-            Ok(JoinReply::Accepted) => return Some((room, out_rx)),
-            Ok(JoinReply::Refused) => return None,
+            Ok(JoinReply::Accepted) => return Ok((room, out_rx)),
+            Ok(JoinReply::Refused) => return Err(Some(out_rx)),
             // The room ended before handling the join.
             Err(_) => {}
         }
     }
-    None
+    Err(None)
 }
 
 /// Joins the document's text room.
@@ -628,6 +636,7 @@ async fn join_room(
         },
     )
     .await
+    .ok()
 }
 
 /// Joins the document's file session; the join waits there until confirmed.
@@ -653,6 +662,7 @@ async fn join_file_room(
         },
     )
     .await
+    .ok()
 }
 
 /// What a `live_join` frame asks for, besides its client.
@@ -664,6 +674,7 @@ struct LiveJoinFields {
     can_checkpoint: bool,
     build: protocol::live::LiveBuild,
     returning_through: Option<protocol::live::LocalNo>,
+    engine: Option<String>,
 }
 
 async fn join_live_room(
@@ -673,7 +684,7 @@ async fn join_live_room(
     client: ClientId,
     visitor: &Visitor,
     join: LiveJoinFields,
-) -> Option<(LiveLink, mpsc::Receiver<Outbound>)> {
+) -> Result<(LiveLink, mpsc::Receiver<Outbound>), Option<mpsc::Receiver<Outbound>>> {
     let LiveJoinFields {
         protocol,
         format,
@@ -682,6 +693,7 @@ async fn join_live_room(
         can_checkpoint,
         build,
         returning_through,
+        engine,
     } = join;
     join_with(
         || state.open_live_room(doc, visitor.saves),
@@ -700,6 +712,7 @@ async fn join_live_room(
             can_checkpoint,
             build,
             returning_through,
+            engine: engine.clone(),
             tx,
             accepted,
         },

@@ -1,30 +1,15 @@
 //! The live room's presence relay and room notices (G5 Task 4), kept apart from the room's
-//! ordering and checkpoint code: presence notes, the `Returning` and `Saved` notices, and the
-//! rule that refuses desktop builds in GridCraft rooms.
+//! ordering and checkpoint code: presence notes and the `Returning` and `Saved` notices.
 
 use std::collections::BTreeSet;
 
 use collab_core::ids::{ClientId, Seq};
-use protocol::live::{LiveBuild, LiveServerMsg, ParticipantNo};
+use protocol::live::{LiveServerMsg, ParticipantNo};
 use tokio::time::Instant;
 
 use super::{LiveRoom, encode};
 use crate::live_store::LiveStore;
 use crate::room::{ConnId, Outbound};
-
-/// Rooms whose format starts with this take browser builds only.
-///
-/// Approach §12, C5 and C16: a desktop GridCraft build computes with a different maths library
-/// from the browser build, so the two could disagree on a recalculated value and the room's
-/// copies would drift apart. Remove this rule only together with that maths library
-/// difference.
-const BROWSER_ONLY_FORMAT_PREFIX: &str = "gridcraft/";
-
-/// Whether a `build` client may not join a room of `format`; the connection answers it
-/// `BuildRefused` and closes before it reaches the room, so no place is given.
-pub(crate) fn build_refused(format: &str, build: LiveBuild) -> bool {
-    build == LiveBuild::Desktop && format.starts_with(BROWSER_ONLY_FORMAT_PREFIX)
-}
 
 impl<S: LiveStore> LiveRoom<S> {
     /// A presence note from the connection `conn`: kept as its place's latest and relayed to
@@ -137,18 +122,5 @@ impl<S: LiveStore> LiveRoom<S> {
         if dropped {
             self.broadcast_people();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_desktop_builds_of_gridcraft_rooms_are_refused() {
-        assert!(build_refused("gridcraft/1", LiveBuild::Desktop));
-        assert!(!build_refused("gridcraft/1", LiveBuild::Browser));
-        assert!(!build_refused("stand-in/1", LiveBuild::Desktop));
-        assert!(!build_refused("gridcraftish/1", LiveBuild::Desktop));
     }
 }

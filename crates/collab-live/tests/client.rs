@@ -2821,6 +2821,29 @@ fn presence_from_others_becomes_an_event() {
 }
 
 #[test]
+fn the_named_engine_is_sent_and_a_mismatch_closes_the_client() {
+    let mut doc = StandIn::new("a");
+    let mut client: LiveClient<StandIn> = LiveClient::new(config()).with_engine("abc123");
+    let join = client.connected(0);
+    assert_eq!(sent(&join)[0]["engine"], "abc123");
+    let frame = json!({ "type": "engine_mismatch", "room_engine": "def456" }).to_string();
+    let step = client.receive(&mut doc, &frame, 1).unwrap();
+    assert_eq!(
+        step.events,
+        vec![Event::EngineMismatch {
+            room_engine: "def456".into()
+        }]
+    );
+    assert_eq!(client.phase(), Phase::Closed);
+    assert!(client.connected(2).is_empty());
+}
+
+#[test]
+fn a_client_with_no_engine_leaves_the_field_out() {
+    let mut client: LiveClient<StandIn> = LiveClient::new(config());
+    assert!(sent(&client.connected(0))[0].get("engine").is_none());
+}
+#[test]
 fn presence_is_never_sent_while_not_live() {
     let mut doc = StandIn::new("a");
     let mut client: LiveClient<StandIn> = LiveClient::new(config());

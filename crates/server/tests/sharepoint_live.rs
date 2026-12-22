@@ -338,6 +338,7 @@ async fn join(env: &Env, doc: DocId) -> (common::Socket, Option<String>) {
             can_checkpoint: true,
             build: LiveBuild::Browser,
             returning_through: None,
+            engine: None,
         },
     )
     .await;
@@ -1008,6 +1009,7 @@ async fn no_live_room_opens_during_the_read_only_switch() {
                 can_checkpoint: true,
                 build: LiveBuild::Browser,
                 returning_through: None,
+                engine: None,
             },
         )
         .await;

@@ -238,6 +238,7 @@ async fn join_at(env: &Env) -> (common::Socket, Seq) {
             can_checkpoint: true,
             build: LiveBuild::Browser,
             returning_through: None,
+            engine: None,
         },
     )
     .await;

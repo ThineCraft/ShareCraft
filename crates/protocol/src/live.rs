@@ -84,7 +84,8 @@ pub struct LiveResume {
 }
 
 /// The kind of editor build connected to a live session. A verify ticket goes only to a place
-/// on the writer's build, since checkpoint bytes carry computed values.
+/// on the writer's build, since checkpoint bytes carry computed values, unless the room's
+/// members all named one engine: then the builds compute alike.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveBuild {
@@ -163,6 +164,11 @@ pub enum LiveClientMsg {
         /// client is not returning.
         #[serde(default)]
         returning_through: Option<LocalNo>,
+        /// Which editor engine the client runs, such as a source commit. A room admits only
+        /// members whose engine equals its first member's (none counts as a value too). Not
+        /// written when left out, so a client that names none is understood by an older server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
     },
     /// Propose a change.
     Entry {
@@ -230,6 +236,7 @@ impl std::fmt::Debug for LiveClientMsg {
                 can_checkpoint,
                 build,
                 returning_through,
+                engine,
             } => f
                 .debug_struct("LiveJoin")
                 .field("client", client)
@@ -240,6 +247,7 @@ impl std::fmt::Debug for LiveClientMsg {
                 .field("can_checkpoint", can_checkpoint)
                 .field("build", build)
                 .field("returning_through", returning_through)
+                .field("engine", engine)
                 .finish(),
             LiveClientMsg::Entry {
                 local,
@@ -432,6 +440,12 @@ pub enum LiveServerMsg {
         /// The build that was refused.
         build: LiveBuild,
     },
+    /// The last frame: the client's engine is not the room's, so the two could compute
+    /// different values.
+    EngineMismatch {
+        /// The room's engine; empty when its first member named none.
+        room_engine: String,
+    },
     /// The last frame: the client's protocol or format does not match the session's.
     Incompatible {
         /// The server's protocol.
@@ -566,6 +580,10 @@ impl std::fmt::Debug for LiveServerMsg {
             LiveServerMsg::BuildRefused { build } => f
                 .debug_struct("BuildRefused")
                 .field("build", build)
+                .finish(),
+            LiveServerMsg::EngineMismatch { room_engine } => f
+                .debug_struct("EngineMismatch")
+                .field("room_engine", room_engine)
                 .finish(),
             LiveServerMsg::Incompatible { protocol, format } => f
                 .debug_struct("Incompatible")
@@ -809,6 +827,7 @@ mod tests {
                 LiveServerMsg::Returning { .. } => "returning",
                 LiveServerMsg::Saved { .. } => "saved",
                 LiveServerMsg::BuildRefused { .. } => "build_refused",
+                LiveServerMsg::EngineMismatch { .. } => "engine_mismatch",
                 LiveServerMsg::Incompatible { .. } => "incompatible",
                 LiveServerMsg::Expired => "expired",
                 LiveServerMsg::Unavailable { .. } => "unavailable",
@@ -828,6 +847,7 @@ mod tests {
                 can_checkpoint: true,
                 build: LiveBuild::Desktop,
                 returning_through: Some(LocalNo(8)),
+                engine: None,
             },
             LiveClientMsg::Entry {
                 local: LocalNo(1),
@@ -924,6 +944,9 @@ mod tests {
             LiveServerMsg::BuildRefused {
                 build: LiveBuild::Desktop,
             },
+            LiveServerMsg::EngineMismatch {
+                room_engine: "abc123".into(),
+            },
             LiveServerMsg::Incompatible {
                 protocol: LIVE_PROTOCOL,
                 format: "gridcraft/1".into(),
@@ -944,7 +967,7 @@ mod tests {
         // The strings are written out in the matches above; this checks they are the strings
         // on the wire, and that no sample was dropped from the lists.
         assert_eq!(client.len(), 10);
-        assert_eq!(server.len(), 20);
+        assert_eq!(server.len(), 21);
     }
 
     #[test]
@@ -958,6 +981,7 @@ mod tests {
             can_checkpoint: true,
             build: LiveBuild::Desktop,
             returning_through: None,
+            engine: None,
         };
         assert_eq!(
             serde_json::to_string(&join).unwrap(),
@@ -1060,6 +1084,7 @@ mod tests {
             can_checkpoint: false,
             build: LiveBuild::Browser,
             returning_through: Some(LocalNo(17)),
+            engine: None,
         };
         assert_eq!(
             serde_json::to_string(&returning).unwrap(),
@@ -1344,6 +1369,7 @@ mod tests {
                 can_checkpoint: true,
                 build: LiveBuild::Browser,
                 returning_through: None,
+                engine: None,
             },
             LiveClientMsg::Entry {
                 local: LocalNo(1),
@@ -1431,6 +1457,9 @@ mod tests {
             LiveServerMsg::BuildRefused {
                 build: LiveBuild::Desktop,
             },
+            LiveServerMsg::EngineMismatch {
+                room_engine: "abc123".into(),
+            },
             LiveServerMsg::Incompatible {
                 protocol: LIVE_PROTOCOL,
                 format: "gridcraft/1".into(),
@@ -1445,7 +1474,7 @@ mod tests {
         ];
         // Every variant is listed (the counts match `live_message_tags_are_pinned`).
         assert_eq!(client.len(), 10);
-        assert_eq!(server.len(), 20);
+        assert_eq!(server.len(), 21);
         let shown: Vec<String> = client
             .iter()
             .map(|msg| format!("{msg:?} {msg:#?}"))
@@ -1498,7 +1527,37 @@ mod tests {
                 can_checkpoint: false,
                 build: LiveBuild::Browser,
                 returning_through: None,
+                engine: None,
             }
+        );
+    }
+
+    /// The engine is an additive field: written only when named, and the mismatch answer
+    /// carries the room's.
+    #[test]
+    fn engine_wire_forms_are_pinned() {
+        let named = "{\"type\":\"live_join\",\"client\":\"00000000-0000-0000-0000-000000000001\",\
+                     \"protocol\":3,\"format\":\"gridcraft/1\",\"resume\":null,\"seen\":null,\
+                     \"can_checkpoint\":true,\"build\":\"desktop\",\"returning_through\":null,\
+                     \"engine\":\"abc123\"}";
+        let join: LiveClientMsg = serde_json::from_str(named).unwrap();
+        assert!(matches!(
+            &join,
+            LiveClientMsg::LiveJoin { engine: Some(engine), .. } if engine == "abc123"
+        ));
+        assert_eq!(serde_json::to_string(&join).unwrap(), named);
+
+        let mismatch = LiveServerMsg::EngineMismatch {
+            room_engine: "abc123".into(),
+        };
+        let json = serde_json::to_string(&mismatch).unwrap();
+        assert_eq!(
+            json,
+            "{\"type\":\"engine_mismatch\",\"room_engine\":\"abc123\"}"
+        );
+        assert_eq!(
+            serde_json::from_str::<LiveServerMsg>(&json).unwrap(),
+            mismatch
         );
     }
 

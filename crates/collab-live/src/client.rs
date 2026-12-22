@@ -288,6 +288,8 @@ pub enum Event {
     /// The server cannot take the join for now; the client keeps its work and can join again
     /// later.
     Unavailable { reason: UnavailableReason },
+    /// The client's engine is not the room's; the client is closed.
+    EngineMismatch { room_engine: String },
     /// The client's protocol or format does not match the session's.
     Incompatible { protocol: u32, format: String },
     /// The server ended the connection; do not reconnect.
@@ -395,6 +397,10 @@ impl std::fmt::Debug for Event {
             Event::Unavailable { reason } => f
                 .debug_struct("Unavailable")
                 .field("reason", reason)
+                .finish(),
+            Event::EngineMismatch { room_engine } => f
+                .debug_struct("EngineMismatch")
+                .field("room_engine", room_engine)
                 .finish(),
             Event::Incompatible { protocol, format } => f
                 .debug_struct("Incompatible")
@@ -564,6 +570,8 @@ pub struct LiveClient<E: LiveEditor> {
     can_checkpoint: bool,
     /// The kind of editor build, used to prefer a different verifier.
     build: LiveBuild,
+    /// Which editor engine this client runs, named on every join.
+    engine: Option<String>,
     /// This client's identifier, made fresh by [`LiveClient::new`].
     client: ClientId,
     phase: Phase,
@@ -634,6 +642,7 @@ impl<E: LiveEditor> LiveClient<E> {
             config,
             can_checkpoint: false,
             build: LiveBuild::Browser,
+            engine: None,
             client: ClientId(uuid::Uuid::new_v4()),
             phase: Phase::Offline,
             session: None,
@@ -682,6 +691,13 @@ impl<E: LiveEditor> LiveClient<E> {
         self
     }
 
+    /// Names the editor's engine on every join: a room admits only its own.
+    #[must_use]
+    pub fn with_engine(mut self, engine: impl Into<String>) -> Self {
+        self.engine = Some(engine.into());
+        self
+    }
+
     /// The connection is open: returns the `live_join` frame.
     pub fn connected(&mut self, now_ms: u64) -> Vec<String> {
         if self.phase == Phase::Closed {
@@ -708,6 +724,7 @@ impl<E: LiveEditor> LiveClient<E> {
             can_checkpoint: self.can_checkpoint,
             build: self.build,
             returning_through: self.returning_through,
+            engine: self.engine.clone(),
         };
         vec![frame(&join)]
     }
@@ -988,6 +1005,10 @@ impl<E: LiveEditor> LiveClient<E> {
             LiveServerMsg::BuildRefused { .. } => {
                 self.close();
                 step.events.push(Event::BuildRefused);
+            }
+            LiveServerMsg::EngineMismatch { room_engine } => {
+                self.close();
+                step.events.push(Event::EngineMismatch { room_engine });
             }
             LiveServerMsg::Incompatible { protocol, format } => {
                 self.close();

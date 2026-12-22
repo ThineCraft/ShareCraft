@@ -819,6 +819,7 @@ async fn participant_checkpoint_upload_becomes_the_current_revision() {
             can_checkpoint: true,
             build: protocol::live::LiveBuild::Browser,
             returning_through: None,
+            engine: None,
         },
     )
     .await;
@@ -916,6 +917,7 @@ async fn join_capable_socket(
             can_checkpoint: true,
             build,
             returning_through: None,
+            engine: None,
         },
     )
     .await;
@@ -1525,6 +1527,7 @@ async fn rejoin_capable(
                 can_checkpoint: true,
                 build,
                 returning_through: None,
+                engine: None,
             },
         )
         .await;
@@ -1570,6 +1573,7 @@ fn plain_join() -> LiveClientMsg {
         can_checkpoint: true,
         build: protocol::live::LiveBuild::Browser,
         returning_through: None,
+        engine: None,
     }
 }
 
@@ -1716,6 +1720,7 @@ async fn verified_checkpoint_survives_room_and_server_restart() {
             can_checkpoint: true,
             build: LiveBuild::Browser,
             returning_through: None,
+            engine: None,
         },
     )
     .await;
@@ -2164,12 +2169,15 @@ async fn saved_notice_follows_a_stored_checkpoint() {
     }
 }
 
-#[tokio::test]
-async fn desktop_build_is_refused_for_gridcraft_rooms() {
-    let server = live_server().await;
-    let (doc, ann, bob) = shared_live(&server).await;
-    assert!(FORMAT.starts_with("gridcraft/"));
-    let mut socket = common::open_socket(server.addr, doc, &bob).await;
+/// Opens a socket and joins naming `engine`; returns it with the server's first answer.
+async fn join_engine_socket(
+    server: &Site,
+    doc: DocId,
+    user: &TestUser,
+    build: protocol::live::LiveBuild,
+    engine: Option<&str>,
+) -> (common::Socket, LiveServerMsg) {
+    let mut socket = common::open_socket(server.addr, doc, user).await;
     send_live(
         &mut socket,
         &LiveClientMsg::LiveJoin {
@@ -2179,41 +2187,205 @@ async fn desktop_build_is_refused_for_gridcraft_rooms() {
             resume: None,
             seen: None,
             can_checkpoint: true,
-            build: protocol::live::LiveBuild::Desktop,
+            build,
             returning_through: None,
+            engine: engine.map(str::to_owned),
         },
     )
     .await;
     let first = next_live(&mut socket, Some).await;
+    (socket, first)
+}
+
+/// The refused connection closes with no further frame: no catch-up, no entries.
+async fn expect_closed(mut socket: common::Socket) {
+    use futures_util::StreamExt;
+    let closed = tokio::time::timeout(common::TIMEOUT, async {
+        loop {
+            match socket.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                    panic!("frame after the refusal: {text}")
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_)) | None => {
+                    break;
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the refused connection stayed open");
+}
+
+#[tokio::test]
+async fn desktop_build_joins_gridcraft_room() {
+    use protocol::live::LiveBuild;
+    let server = live_server().await;
+    let (doc, ann, bob) = shared_live(&server).await;
+    assert!(FORMAT.starts_with("gridcraft/"));
+    let (_ann, first) = join_engine_socket(&server, doc, &ann, LiveBuild::Browser, Some("a")).await;
+    assert!(
+        matches!(first, LiveServerMsg::LiveJoined { .. }),
+        "{first:?}"
+    );
+    let (_bob, first) = join_engine_socket(&server, doc, &bob, LiveBuild::Desktop, Some("a")).await;
+    assert!(
+        matches!(first, LiveServerMsg::LiveJoined { .. }),
+        "{first:?}"
+    );
+}
+
+#[tokio::test]
+async fn engine_mismatch_is_refused_with_room_engine() {
+    use protocol::live::LiveBuild;
+    let server = live_server().await;
+    let (doc, ann, bob) = shared_live(&server).await;
+    let (mut ann_socket, _) =
+        join_engine_socket(&server, doc, &ann, LiveBuild::Browser, Some("a")).await;
+    send_change(&mut ann_socket, 1, 0, "one").await;
+    next_live(&mut ann_socket, |message| {
+        matches!(message, LiveServerMsg::Entry { .. }).then_some(())
+    })
+    .await;
+    let (socket, first) =
+        join_engine_socket(&server, doc, &bob, LiveBuild::Desktop, Some("b")).await;
     assert_eq!(
         first,
-        LiveServerMsg::BuildRefused {
-            build: protocol::live::LiveBuild::Desktop
+        LiveServerMsg::EngineMismatch {
+            room_engine: "a".to_owned()
         }
     );
-    {
-        use futures_util::StreamExt;
-        let closed = tokio::time::timeout(common::TIMEOUT, async {
-            loop {
-                match socket.next().await {
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                        panic!("frame after the refusal: {text}")
-                    }
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_)) | None => {
-                        break;
-                    }
-                    Some(Ok(_)) => {}
-                }
-            }
-        })
-        .await;
-        assert!(closed.is_ok(), "the refused connection stayed open");
-    }
+    expect_closed(socket).await;
     // No place was given.
     let loaded = server.records_db().load_live(doc).await.unwrap();
-    assert!(loaded.participants.is_empty(), "{loaded:?}");
-    // A browser build joins as usual.
-    let mut a = LiveTestClient::connect(&server, doc, &ann, "a").await;
-    a.insert("browser").await;
-    a.pump_until(|c| c.client().pending() == 0).await;
+    assert_eq!(loaded.participants.len(), 1, "{loaded:?}");
+}
+
+#[tokio::test]
+async fn missing_engine_joins_only_a_room_without_one() {
+    use protocol::live::LiveBuild;
+    let server = live_server().await;
+    let (doc, ann, bob) = shared_live(&server).await;
+    let (_ann, _) = join_engine_socket(&server, doc, &ann, LiveBuild::Browser, Some("a")).await;
+    let (socket, first) = join_engine_socket(&server, doc, &bob, LiveBuild::Browser, None).await;
+    assert_eq!(
+        first,
+        LiveServerMsg::EngineMismatch {
+            room_engine: "a".to_owned()
+        }
+    );
+    expect_closed(socket).await;
+
+    let (doc, ann, bob) = shared_live(&server).await;
+    let (_ann, first) = join_engine_socket(&server, doc, &ann, LiveBuild::Browser, None).await;
+    assert!(
+        matches!(first, LiveServerMsg::LiveJoined { .. }),
+        "{first:?}"
+    );
+    let (socket, first) =
+        join_engine_socket(&server, doc, &bob, LiveBuild::Browser, Some("a")).await;
+    assert_eq!(
+        first,
+        LiveServerMsg::EngineMismatch {
+            room_engine: String::new()
+        }
+    );
+    expect_closed(socket).await;
+    let (_bob, first) = join_engine_socket(&server, doc, &bob, LiveBuild::Browser, None).await;
+    assert!(
+        matches!(first, LiveServerMsg::LiveJoined { .. }),
+        "{first:?}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_checkpoint_is_verified_by_browser_member() {
+    use protocol::live::{LiveBuild, TicketPurpose};
+    let server = spawn_server_config(|config| {
+        live_config(config);
+        config.live_checkpoint_quiet = Duration::from_millis(50);
+    })
+    .await;
+    let (doc, ann, bob) = shared_live(&server).await;
+    let (mut ann_socket, _) =
+        join_engine_socket(&server, doc, &ann, LiveBuild::Desktop, Some("a")).await;
+    report_caught_up(&mut ann_socket).await;
+    let (mut bob_socket, _) =
+        join_engine_socket(&server, doc, &bob, LiveBuild::Browser, Some("a")).await;
+    report_caught_up(&mut bob_socket).await;
+    send_change(&mut ann_socket, 1, 0, "one").await;
+    let write = next_live(&mut ann_socket, |message| match message {
+        LiveServerMsg::CheckpointTicket {
+            ticket,
+            purpose: TicketPurpose::Write,
+            at,
+            ..
+        } => Some((ticket, at)),
+        _ => None,
+    })
+    .await;
+    let response = server
+        .http(Some(&ann))
+        .put(server.url(&format!("/api/docs/{}/live-checkpoint", doc.0)))
+        .query(&[
+            ("ticket", write.0.to_string()),
+            ("at", write.1.0.to_string()),
+        ])
+        .header("x-sharecraft-session-data-length", 3)
+        .body(b"idscheckpoint".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let at = next_live(&mut bob_socket, |message| match message {
+        LiveServerMsg::CheckpointTicket {
+            purpose: TicketPurpose::Verify,
+            at,
+            ..
+        } => Some(at),
+        _ => None,
+    })
+    .await;
+    assert_eq!(at, write.1);
+}
+
+/// The engine is the room's, not the log's: after a restart (an upgrade) the first member
+/// back states it anew, even with the session and its unsaved log still open.
+#[tokio::test]
+async fn a_restarted_room_takes_the_first_rejoiners_engine() {
+    use protocol::live::LiveBuild;
+    let data = tempdir().unwrap();
+    let db = records::test_support::TestDb::create().await;
+    let mut first = StoppableServer::start(data.path(), &db, live_config);
+    let doc = new_doc();
+    let ann = first.user("Ann").await;
+    first.create_file_document(doc, &ann).await;
+    let bob = first.user("Bob").await;
+    share(&first, &ann, doc, &bob, "editor").await;
+    let (mut ann_socket, _) =
+        join_engine_socket(&first, doc, &ann, LiveBuild::Browser, Some("old")).await;
+    send_change(&mut ann_socket, 1, 0, "one").await;
+    next_live(&mut ann_socket, |message| {
+        matches!(message, LiveServerMsg::Entry { .. }).then_some(())
+    })
+    .await;
+    drop(ann_socket);
+    first.stop();
+
+    let second = StoppableServer::start(data.path(), &db, live_config);
+    let (_bob, answer) =
+        join_engine_socket(&second, doc, &bob, LiveBuild::Browser, Some("new")).await;
+    assert!(
+        matches!(answer, LiveServerMsg::LiveJoined { .. }),
+        "{answer:?}"
+    );
+    let (socket, answer) =
+        join_engine_socket(&second, doc, &ann, LiveBuild::Browser, Some("old")).await;
+    assert_eq!(
+        answer,
+        LiveServerMsg::EngineMismatch {
+            room_engine: "new".to_owned()
+        }
+    );
+    expect_closed(socket).await;
 }
