@@ -336,7 +336,7 @@ async fn no_sync_route_accepts_the_session_cookie() {
     let router = include_str!("../src/api/sync.rs");
     let declared = router.matches(".route(").count();
     assert_eq!(
-        declared, 13,
+        declared, 14,
         "a route was added to api/sync.rs: add it to the list below"
     );
     let id = "00000000-0000-0000-0000-000000000001";
@@ -349,6 +349,10 @@ async fn no_sync_route_accepts_the_session_cookie() {
         (Method::PATCH, format!("/libraries/{id}/items/{id}")),
         (Method::DELETE, format!("/libraries/{id}/items/{id}")),
         (Method::POST, format!("/libraries/{id}/items/{id}/folders")),
+        (
+            Method::POST,
+            format!("/libraries/{id}/items/{id}/room-pass"),
+        ),
         (Method::POST, format!("/runs/{id}/end")),
         (Method::POST, format!("/libraries/{id}/permissions")),
         (Method::GET, format!("/libraries/{id}/items/{id}/children")),

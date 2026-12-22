@@ -655,6 +655,8 @@ pub(crate) enum ApiError {
     Archived,
     /// 404: no such API route, document or account, or none the caller may see.
     NotFound,
+    /// 409: a room pass was asked for a file that does not open in a live room.
+    NotLive,
     /// 404: no account has the email given.
     NoSuchUser,
     /// 409: the email is already in use.
@@ -1096,6 +1098,7 @@ impl ApiError {
             ApiError::ForbiddenBelow => (StatusCode::FORBIDDEN, "forbidden_below"),
             ApiError::Archived => (StatusCode::FORBIDDEN, "archived"),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            ApiError::NotLive => (StatusCode::CONFLICT, "not_live"),
             ApiError::NoSuchUser => (StatusCode::NOT_FOUND, "no_such_user"),
             ApiError::EmailTaken => (StatusCode::CONFLICT, "email_taken"),
             ApiError::LastManager => (StatusCode::CONFLICT, "last_manager"),

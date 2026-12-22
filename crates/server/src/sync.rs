@@ -119,6 +119,8 @@ impl Pacing {
 pub(crate) struct SyncCaller {
     /// The person the key signs in as.
     pub user: UserId,
+    /// The key's id.
+    pub key: Uuid,
     /// The PC's name.
     pub device: String,
     /// The sync run the request belongs to, from `X-Sync-Run` (D261).
@@ -163,6 +165,7 @@ impl FromRequestParts<AppState> for SyncCaller {
                 Ok(SyncCaller {
                     run: run_of(&parts.headers, found.user, &found.device)?,
                     user: found.user,
+                    key: found.id,
                     device: found.device,
                 })
             }

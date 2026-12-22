@@ -9,7 +9,7 @@
 //! kept [`CHANGE_KEEP_DAYS`] days; when the sweeper drops one it raises the library's floor to
 //! that row's number, and a bookmark below the floor can no longer be answered.
 
-use collab_core::ids::{NodeId, UserId};
+use collab_core::ids::{DocId, NodeId, UserId};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use time::{Duration, OffsetDateTime};
@@ -448,6 +448,10 @@ pub const DEVICE_CODE_SECONDS: i64 = 120;
 pub const DEVICE_KEY_PREFIX: &str = "scd_";
 /// What every one-time code starts with.
 pub const DEVICE_CODE_PREFIX: &str = "scc_";
+/// How many seconds a room pass is good for (D436).
+pub const ROOM_PASS_SECONDS: i64 = 300;
+/// What every room pass starts with.
+pub const ROOM_PASS_PREFIX: &str = "rp_";
 /// The longest device name kept, in characters.
 const MAX_DEVICE_NAME: usize = 100;
 /// The longest PKCE challenge or redirect accepted.
@@ -466,6 +470,19 @@ pub struct DeviceKey {
     pub created_at: OffsetDateTime,
     /// When it was last used; `None` if never.
     pub last_used_at: Option<OffsetDateTime>,
+}
+
+/// What a room pass stands for: one document, one person, one PC, until it expires.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomPass {
+    /// The only document whose live room it opens.
+    pub doc: DocId,
+    /// The person it was issued to.
+    pub user: UserId,
+    /// The device key it was issued for.
+    pub device_key: Uuid,
+    /// When it stops working.
+    pub expires_at: OffsetDateTime,
 }
 
 fn device_key_from_row(row: &sqlx::postgres::PgRow) -> Result<DeviceKey, sqlx::Error> {
@@ -701,6 +718,67 @@ impl Db {
         .fetch_optional(self.pool())
         .await?;
         Ok(row.as_ref().map(device_key_from_row).transpose()?)
+    }
+
+    /// Makes a room pass for the live room of `doc`, for `user` on the PC with the key
+    /// `device_key`, good until [`ROOM_PASS_SECONDS`] seconds after `now`. The pass is answered
+    /// here, once, and kept only as a hash. The caller has checked the person's access.
+    pub async fn add_room_pass(
+        &self,
+        doc: DocId,
+        user: UserId,
+        device_key: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<String, DbError> {
+        let pass = new_secret(ROOM_PASS_PREFIX)?;
+        sqlx::query("delete from room_passes where expires_at <= now()")
+            .execute(self.pool())
+            .await?;
+        sqlx::query(
+            "insert into room_passes (hash, doc, user_id, device_key, expires_at) \
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(secret_hash(&pass))
+        .bind(doc.0)
+        .bind(user.0)
+        .bind(device_key)
+        .bind(now + Duration::seconds(ROOM_PASS_SECONDS))
+        .execute(self.pool())
+        .await?;
+        Ok(pass)
+    }
+
+    /// What `pass` stands for, if it is a room pass that has not expired at `now`, whose device
+    /// key is still in use (not removed, not expired) and whose account is enabled. It does not
+    /// check the person's access to the document.
+    pub async fn room_pass(
+        &self,
+        pass: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<RoomPass>, DbError> {
+        if !pass.starts_with(ROOM_PASS_PREFIX) || pass.len() > MAX_TEXT {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "select p.doc, p.user_id, p.device_key, p.expires_at from room_passes p \
+             join device_keys k on k.id = p.device_key and k.user_id = p.user_id \
+             join users u on u.id = p.user_id \
+             where p.hash = $1 and p.expires_at > $2::timestamptz and k.removed_at is null \
+               and k.expires_at > $2::timestamptz and u.disabled_at is null",
+        )
+        .bind(secret_hash(pass))
+        .bind(now)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(RoomPass {
+            doc: DocId(row.try_get("doc")?),
+            user: UserId(row.try_get("user_id")?),
+            device_key: row.try_get("device_key")?,
+            expires_at: row.try_get("expires_at")?,
+        }))
     }
 
     /// The keys of `user` that are not removed and not expired, oldest first.

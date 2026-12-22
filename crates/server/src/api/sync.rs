@@ -7,25 +7,27 @@
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::header::RANGE;
+use axum::http::header::{HOST, RANGE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use collab_core::ids::{DocId, NodeId, UserId};
-use records::{DeviceKey, NodeKind, is_loopback_redirect};
-use serde::Deserialize;
+use records::{DeviceKey, NodeKind, ROOM_PASS_SECONDS, is_loopback_redirect};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::content::query_of;
-use super::nodes::rfc3339;
+use super::nodes::{rfc3339, seat_access};
 use super::sync_items;
 use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::sync::{OwnKey, SyncCaller, sync_enabled, with_device};
 use crate::sync_runs::around;
+use crate::ws::{RoomKind, room_kind_of};
 
 /// The longest device name, challenge or state a page may send, as the records layer keeps them.
 const MAX_DEVICE_NAME: usize = 100;
@@ -50,6 +52,7 @@ pub(super) fn router() -> Router<AppState> {
             get(item).patch(item_change).delete(item_remove),
         )
         .route("/libraries/{library}/items/{id}/folders", post(item_folder))
+        .route("/libraries/{library}/items/{id}/room-pass", post(room_pass))
         .route("/runs/{id}/end", post(run_end))
         .route("/libraries/{library}/permissions", post(permissions))
         .route(
@@ -88,6 +91,119 @@ async fn item(
     )
     .await
     .map(Json)
+}
+
+/// The answer to `POST /libraries/{library}/items/{id}/room-pass`.
+#[derive(Serialize)]
+struct RoomPassOut {
+    pass: String,
+    #[serde(flatten)]
+    urls: RoomUrls,
+    /// RFC 3339.
+    expires_at: Option<String>,
+    can_edit: bool,
+}
+
+/// The addresses of one document's live room.
+#[derive(Serialize)]
+struct RoomUrls {
+    room_url: String,
+    base_url: String,
+    checkpoint_url: String,
+}
+
+/// The addresses of the live room of `doc` on the server whose pages are at `origin`
+/// (`http://` or `https://`): the socket is `ws://` or `wss://` to match.
+fn room_urls(origin: &str, doc: DocId) -> RoomUrls {
+    RoomUrls {
+        room_url: format!("{}/ws/docs/{}", origin.replacen("http", "ws", 1), doc.0),
+        base_url: format!("{origin}/api/docs/{}/live-base", doc.0),
+        checkpoint_url: format!("{origin}/api/docs/{}/live-checkpoint", doc.0),
+    }
+}
+
+/// `POST /libraries/{library}/items/{id}/room-pass`: a pass for the live room of one file, good
+/// for 5 minutes, for the person and the PC of the key (D436). `404` for no such file in the
+/// library, `403` when the person may not read it, `409 not_live` when it does not open in a
+/// live room. The pass is in this answer only and must never be logged.
+async fn room_pass(
+    State(state): State<AppState>,
+    caller: SyncCaller,
+    headers: HeaderMap,
+    Path((library, id)): Path<(String, String)>,
+) -> Result<Json<RoomPassOut>, ApiError> {
+    let (library, node) = (NodeId(parse_id(&library)?), NodeId(parse_id(&id)?));
+    let doc = DocId(node.0);
+    let db = state.db();
+    let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+    if !db.is_sync_library(library).await.map_err(unavailable)? {
+        return Err(ApiError::NotFound);
+    }
+    let facts = db.sync_node_facts(&[node]).await.map_err(unavailable)?;
+    if !facts.get(&node).is_some_and(|facts| {
+        !facts.deleted && facts.library == Some(library) && facts.kind == NodeKind::Document
+    }) {
+        return Err(ApiError::NotFound);
+    }
+    let access = db.doc_access(caller.user, doc).await.map_err(unavailable)?;
+    let access = seat_access(db, doc, access)
+        .await
+        .filter(records::Access::can_view)
+        .ok_or(ApiError::Forbidden)?;
+    let document = db
+        .document(doc)
+        .await
+        .map_err(unavailable)?
+        .ok_or(ApiError::NotFound)?;
+    let saves = crate::source_write::saves_to(&state, doc).await?;
+    if room_kind_of(&state, doc, document.editor, saves).await? != RoomKind::Live {
+        return Err(ApiError::NotLive);
+    }
+    // In development the API's guard has checked that `Host` names this machine; production
+    // mode ignores it and names the public address.
+    let host = headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(ApiError::Forbidden)?;
+    let urls = room_urls(&state.deployment().link_origin(host), doc);
+    let now = OffsetDateTime::now_utc();
+    let pass = db
+        .add_room_pass(doc, caller.user, caller.key, now)
+        .await
+        .map_err(unavailable)?;
+    Ok(Json(RoomPassOut {
+        pass,
+        urls,
+        expires_at: rfc3339(Some(now + Duration::seconds(ROOM_PASS_SECONDS))),
+        can_edit: access.can_edit(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_urls_are_wss_for_https() {
+        let doc = DocId(Uuid::nil());
+        let urls = room_urls("https://share.example.com:8443", doc);
+        assert_eq!(
+            urls.room_url,
+            format!("wss://share.example.com:8443/ws/docs/{}", doc.0)
+        );
+        assert_eq!(
+            urls.base_url,
+            format!(
+                "https://share.example.com:8443/api/docs/{}/live-base",
+                doc.0
+            )
+        );
+        assert!(
+            room_urls("http://127.0.0.1:3000", doc)
+                .room_url
+                .starts_with("ws://127.0.0.1:3000/")
+        );
+    }
 }
 
 /// The body of `POST /libraries/{library}/items/{id}/folders`.
