@@ -50,9 +50,10 @@ pub(crate) enum SignIn {
     DeviceKey(Uuid),
 }
 
-/// Who is calling a live room's routes (the socket, live-base and checkpoints): a browser with its
-/// session cookie, as [`Signed`], or desktop GridCraft with a room pass in
-/// `Authorization: Bearer` (D434). A request with a bearer header never has its cookies read.
+/// Who is calling a live room's routes (the socket, live-base, checkpoints and reading the
+/// document's content): a browser with its session cookie, as [`Signed`], or desktop GridCraft
+/// with a room pass in `Authorization: Bearer` (D434). A request with a bearer header never has
+/// its cookies read.
 ///
 /// Rejects a pass that is unknown or expired, or whose PC key is removed or account disabled,
 /// with `401`, and any pass while desktop sync is off with `403 sync_off`. A pass says which

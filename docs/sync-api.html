@@ -260,6 +260,7 @@ pre code{background:none;padding:0}
 <tr><td><code>can_edit</code></td><td><code>false</code> for a person who may only read the file, or a file that opens read-only for everyone.</td></tr>
 </tbody></table></div>
 <p>A pass is for one file, one person and one device key. It stops working when it expires, when the key is removed or expires, or when the account is disabled.</p>
+<p>The pass goes in <code>Authorization: Bearer</code>, on these routes of its own file only: the room&rsquo;s WebSocket, <code>live-base</code>, <code>live-checkpoint</code>, <code>live-checkpoint/hash</code> and <code>GET /api/docs/{id}/content</code> (with <code>?revision=</code> as in a browser; reading only, a pass cannot save a file there). Each one checks again that the person may still read the file.</p>
 <div class="scroll"><table>
 <caption>Refusals</caption>
 <thead><tr><th>Answer</th><th>When</th></tr></thead>

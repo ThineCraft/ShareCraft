@@ -368,16 +368,19 @@ async fn site_of(state: &AppState, node: NodeId) -> Result<NodeId, ApiError> {
 /// or the given one, or the one byte range asked for (see [`file_answer`]). `204` if the
 /// document has no revision yet; `404` if the caller has no role on it or the revision is not
 /// one of its own; `423 held {scan}` while the malware scanner holds that version's content.
+/// Desktop GridCraft reads it with its room pass, good for this document only (see
+/// [`RoomCaller`]).
 pub(crate) async fn download(
     State(state): State<AppState>,
-    signed: Signed,
+    caller: RoomCaller,
     Path(id): Path<String>,
     query: Result<Query<DownloadQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let doc = DocId(parse_id(&id)?);
+    caller.admits(doc)?;
     let db = state.db();
-    db.doc_access(signed.session.user.id, doc)
+    db.doc_access(caller.user.id, doc)
         .await
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;

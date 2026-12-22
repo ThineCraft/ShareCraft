@@ -453,6 +453,73 @@ async fn expired_pass_is_refused() {
     let base = format!("/api/docs/{}/live-base?at=0", doc.0);
     let answer = with_pass(&server, Method::GET, &base, &pass, Vec::new()).await;
     assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+    let content = format!("/api/docs/{}/content", doc.0);
+    let answer = with_pass(&server, Method::GET, &content, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Uploads `bytes` as a new workbook of `user`'s into `library`.
+async fn upload(
+    server: &Site,
+    user: &TestUser,
+    library: NodeId,
+    name: &str,
+    bytes: &[u8],
+) -> DocId {
+    let response = server
+        .http(Some(user))
+        .post(server.url("/api/docs/upload"))
+        .query(&[("parent", library.0.to_string().as_str()), ("name", name)])
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    DocId(body["id"].as_str().unwrap().parse().unwrap())
+}
+
+#[tokio::test]
+async fn pass_reads_its_document_content() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    let root = server.admin("root").await;
+    let (_, library) = workbook(&server, &ann).await;
+    let bytes = b"stored workbook bytes";
+    let doc = upload(&server, &root, library, "Stored.xlsx", bytes).await;
+    set_role(&server, &root, doc, &ann, "editor").await;
+    let (pass, _, _) = pass_for(&server, &ann, library, doc).await;
+    let content = format!("/api/docs/{}/content", doc.0);
+    let answer = with_pass(&server, Method::GET, &content, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let tag = answer.headers()["x-sharecraft-revision"].clone();
+    assert_eq!(answer.bytes().await.unwrap().as_ref(), bytes);
+
+    // The revision the browser is told of can be asked for by name.
+    let revision = tag.to_str().unwrap();
+    let named = format!("{content}?revision={revision}");
+    let answer = with_pass(&server, Method::GET, &named, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(answer.bytes().await.unwrap().as_ref(), bytes);
+
+    // Reading only: the pass saves nothing.
+    let answer = with_pass(&server, Method::PUT, &content, &pass, b"x".to_vec()).await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn pass_for_another_document_cannot_read_content() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    let root = server.admin("root").await;
+    let (doc, library) = workbook(&server, &ann).await;
+    let other = upload(&server, &root, library, "Other.xlsx", b"other bytes").await;
+    set_role(&server, &root, other, &ann, "editor").await;
+    let (pass, _, _) = pass_for(&server, &ann, library, doc).await;
+    let content = format!("/api/docs/{}/content", other.0);
+    let answer = with_pass(&server, Method::GET, &content, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -465,6 +532,7 @@ async fn pass_is_refused_when_access_is_gone_or_sync_is_off() {
     set_role(&server, &ann, doc, &bob, "editor").await;
     let (pass, _, _) = pass_for(&server, &bob, library, doc).await;
     let base = format!("/api/docs/{}/live-base?at=0", doc.0);
+    let content = format!("/api/docs/{}/content", doc.0);
 
     let response = server
         .http(Some(&root))
@@ -480,6 +548,12 @@ async fn pass_is_refused_when_access_is_gone_or_sync_is_off() {
     );
     let answer = with_pass(&server, Method::GET, &base, &pass, Vec::new()).await;
     assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    let answer = with_pass(&server, Method::GET, &content, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        answer.json::<Value>().await.unwrap(),
+        json!({ "error": "sync_off" })
+    );
     let response = server
         .http(Some(&root))
         .put(server.url("/api/settings/sharing"))
@@ -499,6 +573,8 @@ async fn pass_is_refused_when_access_is_gone_or_sync_is_off() {
         404
     );
     let answer = with_pass(&server, Method::GET, &base, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    let answer = with_pass(&server, Method::GET, &content, &pass, Vec::new()).await;
     assert_eq!(answer.status(), StatusCode::NOT_FOUND);
 }
 
