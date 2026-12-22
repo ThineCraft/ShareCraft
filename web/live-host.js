@@ -38,6 +38,7 @@ const PEEKED = new Set([
   'expired',
   'incompatible',
   'build_refused',
+  'engine_mismatch',
   'cannot_open',
   'changes_paused',
   'changes_resumed',
@@ -47,7 +48,7 @@ const PEEKED = new Set([
 /** The reset the editor asks for when the room cannot take it now; not a client fault. */
 const UNAVAILABLE = 'unavailable';
 /** Server messages after which the page stops for good. */
-const FINAL = new Set(['incompatible', 'build_refused', 'cannot_open']);
+const FINAL = new Set(['incompatible', 'build_refused', 'engine_mismatch', 'cannot_open']);
 
 /**
  * The wait before the next connection after `event`, as `{ wait, attempt, stopped, lastError,
@@ -159,6 +160,7 @@ function cleanNotice(notice) {
     case 'cannot_open':
     case 'incompatible':
     case 'build_refused':
+    case 'engine_mismatch':
     case 'removed':
       return { kind };
     default:
@@ -185,7 +187,9 @@ const KEEP_OPEN = ' Keep this tab open so they can be saved.';
 const STOPS = Object.freeze({
   repeated: { text: "This document can't be opened together right now.", actions: ['reload'] },
   incompatible: { text: 'This editor is out of date. Reload to keep working together.', actions: ['reload'] },
+  // This server no longer refuses desktop builds; kept for older servers that still send it.
   build_refused: { text: "Editing together isn't available in the desktop app yet.", actions: [] },
+  engine_mismatch: { text: 'This file is open in a newer GridCraft. Reload the page to join.', actions: ['reload'] },
   cannot_open: {
     text: "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.",
     actions: ['download'],
@@ -248,6 +252,7 @@ export function liveNotice(source, value, context = {}) {
       case 'cannot_open':
       case 'incompatible':
       case 'build_refused':
+      case 'engine_mismatch':
         return stopNotice(value.type);
       case 'saved':
         // Owners only: two editors wrote different files for one position (C6).
@@ -294,6 +299,7 @@ export function liveNotice(source, value, context = {}) {
     case 'cannot_open':
     case 'incompatible':
     case 'build_refused':
+    case 'engine_mismatch':
       return stopNotice(value.kind);
     default:
       // `removed` is shown by the page's own removal; anything else says nothing.

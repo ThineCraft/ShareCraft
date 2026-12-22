@@ -585,6 +585,73 @@ async fn pass_fetches_live_base_and_writes_checkpoint() {
     assert_eq!(answer.bytes().await.unwrap().as_ref(), b"ids");
 }
 
+/// The checkpoint routes skip the `Origin` rule for a bearer request, so such a request must
+/// never fall back to the cookie.
+#[tokio::test]
+async fn junk_bearer_with_a_valid_cookie_and_no_origin_is_refused() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    let (doc, _) = workbook(&server, &ann).await;
+    let checkpoint = server.url(&format!(
+        "/api/docs/{}/live-checkpoint?ticket={}&at=1",
+        doc.0,
+        Uuid::new_v4()
+    ));
+    let answer = reqwest::Client::new()
+        .put(&checkpoint)
+        .header(reqwest::header::COOKIE, &ann.cookie)
+        .bearer_auth("x")
+        .body("bytes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Each request is also malformed in a way an editor would be told of with `400`, so the `403`
+/// is the refusal of the viewer.
+#[tokio::test]
+async fn viewers_pass_cannot_write_a_checkpoint_or_a_hash() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    let bob = server.user("bob").await;
+    let (doc, library) = workbook(&server, &ann).await;
+    set_role(&server, &ann, doc, &bob, "viewer").await;
+    let (anns, _, _) = pass_for(&server, &ann, library, doc).await;
+    let (bobs, _, _) = pass_for(&server, &bob, library, doc).await;
+    let _room = join_with_pass(&server, doc, &anns).await;
+
+    let checkpoint = server.url(&format!(
+        "/api/docs/{}/live-checkpoint?ticket={}&at=1",
+        doc.0,
+        Uuid::new_v4()
+    ));
+    let hash = server.url(&format!("/api/docs/{}/live-checkpoint/hash", doc.0));
+    for (pass, expected) in [
+        (&anns, StatusCode::BAD_REQUEST),
+        (&bobs, StatusCode::FORBIDDEN),
+    ] {
+        let answer = reqwest::Client::new()
+            .put(&checkpoint)
+            .bearer_auth(pass)
+            .header("x-sharecraft-session-data-length", "junk")
+            .body("bytes")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), expected);
+        let answer = reqwest::Client::new()
+            .post(&hash)
+            .bearer_auth(pass)
+            .json(&json!({ "ticket": Uuid::new_v4(), "at": 1,
+                "sha256": "junk", "session_sha256": "junk" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), expected);
+    }
+}
+
 /// Every way a PC's key is removed closes the room connections its passes opened.
 #[tokio::test]
 async fn removing_the_key_closes_its_room_connection() {

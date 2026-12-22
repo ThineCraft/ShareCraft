@@ -620,6 +620,10 @@ fn is_sync_path(request: &Request) -> bool {
 
 /// Whether the request is a checkpoint upload or hash (`PUT /api/docs/{id}/live-checkpoint`,
 /// `POST /api/docs/{id}/live-checkpoint/hash`) naming a room pass.
+///
+/// Skipping the `Origin` rule for these is safe only because a bearer request never falls back
+/// to the cookie (`crate::auth::RoomCaller`): a junk bearer header gets `401`, whatever cookie
+/// goes with it.
 fn is_room_pass_write(request: &Request) -> bool {
     let path = request.uri().path();
     let path = path.strip_prefix("/api").unwrap_or(path);

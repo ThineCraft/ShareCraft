@@ -317,6 +317,7 @@ test('page_peeks_only_at_named_server_messages', () => {
     incompatible: '{"type":"incompatible","protocol":1,"format":"gridcraft/1"}',
     build_refused: '{"type":"build_refused","build":"desktop"}',
     cannot_open: '{"type":"cannot_open","seq":4}',
+    engine_mismatch: '{"type":"engine_mismatch","room_engine":"abc123"}',
     changes_paused: '{"type":"changes_paused","entries":1,"bytes":2}',
     changes_resumed: '{"type":"changes_resumed"}',
     returning: '{"type":"returning","participant":3}',
@@ -368,8 +369,21 @@ test('frames_pass_through_unchanged', async () => {
   assert.equal(sockets.made.length, 1, 'no reconnect after removed');
 });
 
-test('a_reset_closes_and_reconnects_after_back_off', () => {
+test('an_engine_mismatch_stops_the_page_and_does_not_reconnect', () => {
   const { page, socket, sockets, clock, seen } = live();
+  socket().receive('{"type":"engine_mismatch","room_engine":"abc123"}');
+  assert.deepEqual(seen.stopped, ['engine_mismatch']);
+  clock.advance(600_000);
+  assert.equal(sockets.made.length, 1, 'no reconnect');
+  assert.equal(page.kinds().includes('gridcraft:live-closed'), false);
+  // The editor's own notice is taken too.
+  assert.deepEqual(parseLiveEditorMessage('gridcraft', { type: 'gridcraft:live-notice', notice: { kind: 'engine_mismatch', extra: 1 } }), {
+    kind: 'notice',
+    notice: { kind: 'engine_mismatch' },
+  });
+});
+
+test('a_reset_closes_and_reconnects_after_back_off', () => {  const { page, socket, sockets, clock, seen } = live();
   page.fromEditor({ type: 'gridcraft:live-reset', kind: 'desync' });
   assert.equal(socket().readyState, 3);
   assert.equal(page.kinds().at(-1), 'gridcraft:live-closed');
@@ -731,6 +745,9 @@ test('live_notice_wording_for_each_kind', () => {
     ['editor', { kind: 'cannot_open' }, "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.", 'alert'],
     ['editor', { kind: 'incompatible' }, 'This editor is out of date. Reload to keep working together.', 'alert'],
     ['editor', { kind: 'build_refused' }, "Editing together isn't available in the desktop app yet.", 'alert'],
+    ['editor', { kind: 'engine_mismatch' }, 'This file is open in a newer GridCraft. Reload the page to join.', 'alert'],
+    ['server', { type: 'engine_mismatch', room_engine: 'abc123' }, 'This file is open in a newer GridCraft. Reload the page to join.', 'alert'],
+    ['stop', 'engine_mismatch', 'This file is open in a newer GridCraft. Reload the page to join.', 'alert'],
     // The server messages the page peeks at.
     ['server', { type: 'changes_paused', entries: 10, bytes: 99 }, 'Changes are paused until the latest version is saved. A lot of changes are waiting to go into the stored file.', 'status'],
     ['server', { type: 'returning', participant: 4 }, "Changes Ann Tester made while away are arriving. The version before them is kept.", 'status'],
@@ -766,6 +783,7 @@ test('live_notice_wording_for_each_kind', () => {
   assert.deepEqual(liveNotice('stop', 'repeated', CTX).actions, ['reload']);
   assert.deepEqual(liveNotice('stop', 'incompatible', CTX).actions, ['reload']);
   assert.deepEqual(liveNotice('stop', 'cannot_open', CTX).actions, ['download']);
+  assert.deepEqual(liveNotice('stop', 'engine_mismatch', CTX).actions, ['reload']);
   // Resumed clears the pause; people, access, removed, expired and saved say nothing here.
   assert.deepEqual(liveNotice('editor', { kind: 'resumed' }, CTX), { topic: 'paused', clear: true });
   assert.deepEqual(liveNotice('server', { type: 'changes_resumed' }, CTX), { topic: 'paused', clear: true });

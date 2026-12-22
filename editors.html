@@ -136,7 +136,7 @@ table.band tbody tr:nth-child(even) td{background:light-dark(#f2f6f5,#1f3436)}
 <div class="table-wrap"><table class="band"><caption>GridCraft capability matrix: live co-authoring</caption>
 <thead><tr><th>Capability</th><th>GridCraft in the browser (ShareCraft frame)</th><th>Desktop GridCraft</th></tr></thead>
 <tbody>
-<tr><td>Live co-authoring</td><td>Yes, when switched on (development only for now)</td><td>No. It is in the design (C5, C16) but not in G5; it waits for one shared Rust maths library, because the desktop and browser maths can differ in the last digit.</td></tr>
+<tr><td>Live co-authoring</td><td>Yes, when switched on (development only for now)</td><td>From ThineCraft desktop 0.3.0 (not released yet): a spreadsheet opened from ShareCraft joins the same live room as the browser, when the server has live editing switched on. 0.2.0 and earlier do not. See the note below.</td></tr>
 <tr><td>Others&rsquo; selection and presence</td><td>Yes (selection drawn after the G5 presence fix)</td><td>No</td></tr>
 <tr><td>Personal Undo and Redo</td><td>Yes: your own change only, where the document is still as you left it</td><td>No</td></tr>
 <tr><td>Editing while offline</td><td>Refused with &ldquo;You&rsquo;re offline. Changes can be made again when the connection is back.&rdquo;; text already being typed is kept; changes already sent are kept and resent</td><td>Not applicable</td></tr>
@@ -144,6 +144,7 @@ table.band tbody tr:nth-child(even) td{background:light-dark(#f2f6f5,#1f3436)}
 <tr><td>Save</td><td>Automatic checkpoints checked by a second editor; no Save button and no seat</td><td>Unchanged: one person, Save stores a revision</td></tr>
 <tr><td>Show Changes, large content, desktop sessions</td><td>Not built</td><td>Not built</td></tr>
 </tbody></table></div>
+<p><strong>Desktop GridCraft (design of 21 December 2026).</strong> From ThineCraft desktop 0.3.0, desktop GridCraft co-edits live with the browser. DriveCraft gets a room pass for the one file and hands it over on this PC only; GridCraft joins the room, and the room saves the file to ShareCraft. GridCraft uses one maths library on every platform, so desktop and browser compute the same values, and a room admits only members built from the same GridCraft commit. The browser editor and the desktop app therefore have to be moved together. 0.3.0 is not released and this has not been tried by hand; the other rows of the table describe desktop GridCraft outside a live room. Details: <a href="plans/2026-12-21-gridcraft-desktop-coediting-design.html">the desktop co-editing design</a>.</p>
 <p>WordCraft, PdfCraft and SolidCraft keep the one editing seat (C17). Their co-authoring is in the design, not in G5.</p>
 <h4>Fork mapping and base</h4>
 <div class="table-wrap"><table class="band"><caption>Where the live co-authoring work sits in the GridCraft fork</caption>

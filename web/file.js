@@ -42,7 +42,7 @@ import {
 } from './common.js';
 import { forgetOpened, rememberOpened } from './start.js';
 import { sharePointFileNote } from './sharepoint.js';
-import { desktopAvailable, offerFor, openFromClick } from './open-desktop.js';
+import { desktopAvailable, desktopLive, offerFor, openFromClick } from './open-desktop.js';
 import { fileWaitingText as queuedWaitingText, queueTexts } from './write-queue.js';
 import { activityPanel } from './activity.js';
 import { historyPanel, historyRows, restoresHere, restoreVersion, versionBar, versionId } from './history.js';
@@ -867,7 +867,7 @@ function showSharePointNote() {
 
 // Open in desktop: DriveCraft opens the file. "Live" is the room's own state: other people are editing it here.
 desktopButton.addEventListener('click', () => {
-  openFromClick({ library: writeLibrary(), item: docId, name: doc.name, live: liveMode && !onlyEditor(livePeople, true) });
+  openFromClick({ library: writeLibrary(), item: docId, name: doc.name, live: desktopLive(doc.editor, liveMode && !onlyEditor(livePeople, true)) });
 });
 
 // The bar's Download link fetches the revision this page knows; there is none before a save.

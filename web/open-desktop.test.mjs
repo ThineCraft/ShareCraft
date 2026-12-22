@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canOpenInDesktop, desktopAvailable, desktopLink, forgetDesktopAnswer, offerFor, openFromClick, openInDesktop, setNotifier, shouldOfferInstall } from './open-desktop.js';
+import { canOpenInDesktop, desktopAvailable, desktopLink, desktopLive, forgetDesktopAnswer, offerFor, openFromClick, openInDesktop, setNotifier, shouldOfferInstall } from './open-desktop.js';
 
 const ids = { origin: 'https://share.example.org', library: 'lib_1-A', item: '0a1b2c3d-0000-4000-8000-000000000001' };
 
@@ -129,4 +129,14 @@ test('availability_asks_once_and_waits_after_a_failure', async () => {
   assert.equal(calls, 2);
   forgetDesktopAnswer();
   delete globalThis.fetch;
+});
+test('gridcraft_kind_opens_without_live_warning', () => {
+  assert.equal(desktopLive('gridcraft', true), false);
+  assert.equal(desktopLive('gridcraft', false), false);
+});
+
+test('docx_still_warns_when_live', () => {
+  assert.equal(desktopLive('wordcraft', true), true);
+  assert.equal(desktopLive('wordcraft', false), false);
+  assert.equal(desktopLive(undefined, true), true);
 });

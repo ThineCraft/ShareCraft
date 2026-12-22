@@ -139,6 +139,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 </ul>
 
 <h2>7. How it will be built (order)</h2>
+<p class="note"><b>Status, 22 December 2026.</b> ShareCraft&rsquo;s part (step 2: room pass, pass auth on the room routes, the engine check, the Open in desktop warning) and DriveCraft&rsquo;s part (step 3) are built on their branches and pass their automated tests; desktop GridCraft&rsquo;s live host (step 4) is still being built. The browser editor has not been rebuilt, ThineCraft desktop 0.3.0 has not been built, and nothing here has been tried by hand. One change from section 6: a web page cannot know which desktop version a person has, so Open in desktop no longer warns (D431) for any spreadsheet that opens in GridCraft, and still warns for other kinds. Someone on 0.2.0 gets no warning and their save is held, as before.</p>
 <ol class="band">
 <li>GridCraft engine: one maths library (D441); the live seat moved to a shared crate (D439); desktop builds allowed in rooms when versions match.</li>
 <li>ShareCraft: room pass, pass auth on the room routes, Open in desktop warning change, browser editor rebuilt on the new GridCraft commit.</li>
