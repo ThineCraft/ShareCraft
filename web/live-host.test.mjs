@@ -383,7 +383,8 @@ test('an_engine_mismatch_stops_the_page_and_does_not_reconnect', () => {
   });
 });
 
-test('a_reset_closes_and_reconnects_after_back_off', () => {  const { page, socket, sockets, clock, seen } = live();
+test('a_reset_closes_and_reconnects_after_back_off', () => {
+  const { page, socket, sockets, clock, seen } = live();
   page.fromEditor({ type: 'gridcraft:live-reset', kind: 'desync' });
   assert.equal(socket().readyState, 3);
   assert.equal(page.kinds().at(-1), 'gridcraft:live-closed');
