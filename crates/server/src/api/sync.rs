@@ -100,7 +100,7 @@ struct RoomPassOut {
     #[serde(flatten)]
     urls: RoomUrls,
     /// RFC 3339.
-    expires_at: Option<String>,
+    expires_at: String,
     can_edit: bool,
 }
 
@@ -115,8 +115,17 @@ struct RoomUrls {
 /// The addresses of the live room of `doc` on the server whose pages are at `origin`
 /// (`http://` or `https://`): the socket is `ws://` or `wss://` to match.
 fn room_urls(origin: &str, doc: DocId) -> RoomUrls {
+    let socket = origin
+        .strip_prefix("https://")
+        .map(|rest| format!("wss://{rest}"))
+        .or_else(|| {
+            origin
+                .strip_prefix("http://")
+                .map(|rest| format!("ws://{rest}"))
+        })
+        .unwrap_or_else(|| origin.to_owned());
     RoomUrls {
-        room_url: format!("{}/ws/docs/{}", origin.replacen("http", "ws", 1), doc.0),
+        room_url: format!("{socket}/ws/docs/{}", doc.0),
         base_url: format!("{origin}/api/docs/{}/live-base", doc.0),
         checkpoint_url: format!("{origin}/api/docs/{}/live-checkpoint", doc.0),
     }
@@ -124,7 +133,7 @@ fn room_urls(origin: &str, doc: DocId) -> RoomUrls {
 
 /// `POST /libraries/{library}/items/{id}/room-pass`: a pass for the live room of one file, good
 /// for 5 minutes, for the person and the PC of the key (D436). `404` for no such file in the
-/// library, `403` when the person may not read it, `409 not_live` when it does not open in a
+/// library or none the person may read (D254), `409 not_live` when it does not open in a
 /// live room. The pass is in this answer only and must never be logged.
 async fn room_pass(
     State(state): State<AppState>,
@@ -149,7 +158,7 @@ async fn room_pass(
     let access = seat_access(db, doc, access)
         .await
         .filter(records::Access::can_view)
-        .ok_or(ApiError::Forbidden)?;
+        .ok_or(ApiError::NotFound)?;
     let document = db
         .document(doc)
         .await
@@ -174,7 +183,7 @@ async fn room_pass(
     Ok(Json(RoomPassOut {
         pass,
         urls,
-        expires_at: rfc3339(Some(now + Duration::seconds(ROOM_PASS_SECONDS))),
+        expires_at: rfc3339(Some(now + Duration::seconds(ROOM_PASS_SECONDS))).unwrap_or_default(),
         can_edit: access.can_edit(),
     }))
 }

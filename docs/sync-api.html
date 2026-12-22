@@ -264,8 +264,7 @@ pre code{background:none;padding:0}
 <caption>Refusals</caption>
 <thead><tr><th>Answer</th><th>When</th></tr></thead>
 <tbody>
-<tr><td><code>404 not_found</code></td><td>There is no such file in the library.</td></tr>
-<tr><td><code>403 forbidden</code></td><td>The file is there and the person may not read it. (Unlike the item reads, this route tells the two apart.)</td></tr>
+<tr><td><code>404 not_found</code></td><td>There is no such file in the library, or the person may not read it (the two cannot be told apart).</td></tr>
 <tr><td><code>409 not_live</code></td><td>The file does not open in a live room: live editing is off for its editor, or the library or file cannot be edited live. It is edited one person at a time.</td></tr>
 <tr><td><code>401 not_signed_in</code>, <code>403 sync_off</code>, <code>429</code></td><td>As on every sync route.</td></tr>
 </tbody></table></div>

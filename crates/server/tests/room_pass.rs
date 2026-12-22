@@ -207,8 +207,8 @@ async fn pass_refused_without_read_access() {
     let (doc, library) = workbook(&server, &ann).await;
     let (key, _) = key_for(&server, &bob, "Bob's PC").await;
     let (status, body) = ask(&server, &key, library, doc).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"], "forbidden");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, json!({ "error": "not_found" }));
 }
 
 #[tokio::test]
@@ -281,6 +281,6 @@ async fn logging_scenario() {
     let (status, _) = ask(&server, &anns, library, doc).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = ask(&server, &bobs, library, doc).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     println!("{DONE}");
 }
