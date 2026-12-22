@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::auth::SignIn;
 use crate::blobs::{Blobs, write_claimed};
 use crate::checkpoint::{Checkpointer, Finished, SaveJob, Schedule, Timing, WriteError};
 use crate::events::{EventSink, error_text};
@@ -130,6 +131,9 @@ pub(crate) enum AccessChange {
     SetAccess { user: UserId, role: Option<Access> },
     /// The sign-in `session` ended: its connections are removed with `Removed { signed_out }`.
     EndSession { session: SessionId },
+    /// The device key `key` was removed or ran out: the connections its room passes opened are
+    /// removed with `Removed { signed_out }`.
+    EndDeviceKey { key: Uuid },
     /// `user`'s account was disabled: their connections are removed with
     /// `Removed { account_disabled }`.
     RemoveUser { user: UserId },
@@ -143,6 +147,16 @@ pub(crate) enum AccessChange {
     /// Asks who is connected: the room answers on `reply` with every account connected (or
     /// being let in), each once. A room still loading its document answers with nobody.
     ConnectedUsers { reply: oneshot::Sender<Vec<UserId>> },
+}
+
+impl AccessChange {
+    /// The change that removes the connections made with `sign_in`.
+    pub(crate) fn end(sign_in: SignIn) -> Self {
+        match sign_in {
+            SignIn::Session(session) => Self::EndSession { session },
+            SignIn::DeviceKey(key) => Self::EndDeviceKey { key },
+        }
+    }
 }
 
 /// The state a room starts from.
@@ -332,7 +346,7 @@ impl Room {
                     conn,
                     client,
                     user,
-                    session,
+                    sign_in: SignIn::Session(session),
                     name: credited_name(&name),
                     role,
                     cursor: None,
@@ -1088,6 +1102,7 @@ pub(crate) async fn load_serving<T>(
                 Some(
                     AccessChange::SetAccess { .. }
                     | AccessChange::EndSession { .. }
+                    | AccessChange::EndDeviceKey { .. }
                     | AccessChange::RemoveUser { .. }
                     | AccessChange::Deleted
                     | AccessChange::Ended { .. },

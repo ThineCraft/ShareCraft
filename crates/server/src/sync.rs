@@ -291,7 +291,7 @@ pub(crate) async fn sync_enabled(db: &Db) -> Result<bool, ApiError> {
 }
 
 /// The key in the request's `Authorization: Bearer <key>` header.
-fn bearer_key(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_key(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let (scheme, key) = value.split_once(' ')?;
     (scheme.eq_ignore_ascii_case("bearer") && !key.trim().is_empty()).then(|| key.trim())

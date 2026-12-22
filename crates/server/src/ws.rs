@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use collab_core::ids::{ClientId, DocId, NodeId, SessionId, UserId};
+use collab_core::ids::{ClientId, DocId, NodeId, UserId};
 use collab_text::TextOp;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::ApiError;
 use crate::api::nodes::seat_access;
-use crate::auth::Signed;
+use crate::auth::{RoomCaller, SignIn};
 use crate::deployment::SameOrigin;
 use crate::file_room::{FileCommand, FileLink};
 use crate::live_room::{LiveCommand, LiveLink};
@@ -30,6 +30,7 @@ use crate::room::{
     AccessChange, Command, ConnId, JoinReply, OUTBOUND_CAPACITY, Outbound, RoomLink,
 };
 use crate::source_write::SavesTo;
+use crate::sync::has_bearer;
 
 /// Largest frame or message accepted from a client; live clients check their frames against the
 /// same constant before sending.
@@ -55,8 +56,8 @@ enum Ended {
 /// Who a connection belongs to and what they may do, decided before the upgrade.
 pub(crate) struct Visitor {
     pub(crate) user: UserId,
-    pub(crate) session: SessionId,
-    /// When the sign-in session ends; the connection closes then.
+    pub(crate) sign_in: SignIn,
+    /// When the sign-in runs out; the connection closes then.
     pub(crate) expires_at: OffsetDateTime,
     /// The account's name, shown to the others and credited in checkpoints.
     pub(crate) name: String,
@@ -163,7 +164,9 @@ pub(crate) fn staged_kind(saves: SavesTo) -> Option<crate::write_queue::QueueKin
 
 /// `GET /ws/docs/{doc_id}`: upgrades to a WebSocket connected to that document: its text room,
 /// or its file session when the document is a file. The caller is the signed-in person (`401`
-/// without a session) and needs a role on the document; a document that does not exist and one
+/// without a session), from a page of this server, or desktop GridCraft with a room pass of this
+/// document (`403` for another's; `409 not_live` when it no longer opens in a live room), which
+/// sends no `Origin`. The caller needs a role on the document; a document that does not exist and one
 /// they have no role on are both `404`. A document whose current version the malware scanner
 /// holds is `423 held {scan}`. Any query string, such as the `name` older pages send, is
 /// ignored. A file of a library connected to a source opens read-only for everyone (see
@@ -172,10 +175,13 @@ pub(crate) async fn upgrade(
     State(state): State<AppState>,
     Path(doc_id): Path<String>,
     same_origin: Option<axum::Extension<SameOrigin>>,
-    signed: Result<Signed, ApiError>,
+    headers: HeaderMap,
+    caller: Result<RoomCaller, ApiError>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !same_origin.is_some_and(|s| s.0.0) {
+    // A browser cannot set `Authorization` on a WebSocket, and a bearer request never has its
+    // cookies read, so only a session needs the origin rule.
+    if !has_bearer(&headers) && !same_origin.is_some_and(|s| s.0.0) {
         return (
             StatusCode::FORBIDDEN,
             "only same-origin connections are allowed",
@@ -186,7 +192,7 @@ pub(crate) async fn upgrade(
         return (StatusCode::BAD_REQUEST, "invalid document id").into_response();
     };
     let doc = DocId(id);
-    let visitor = match visitor(&state, signed, doc).await {
+    let visitor = match visitor(&state, caller, doc).await {
         Ok(visitor) => visitor,
         Err(e) => return e.into_response(),
     };
@@ -195,16 +201,17 @@ pub(crate) async fn upgrade(
         .on_upgrade(move |socket| connection(state, doc, visitor, socket))
 }
 
-/// The signed-in caller with their role on `doc` and the document's name.
+/// The caller with their role on `doc` and the document's name.
 async fn visitor(
     state: &AppState,
-    signed: Result<Signed, ApiError>,
+    caller: Result<RoomCaller, ApiError>,
     doc: DocId,
 ) -> Result<Visitor, ApiError> {
-    let session = signed?.session;
+    let caller = caller?;
+    caller.admits(doc)?;
     let db = state.db();
     let role = db
-        .doc_access(session.user.id, doc)
+        .doc_access(caller.user.id, doc)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
     let role = seat_access(db, doc, role).await.ok_or(ApiError::NotFound)?;
@@ -237,6 +244,10 @@ async fn visitor(
         saves = crate::source_write::saves_to(state, doc).await?;
     }
     let kind = room_kind_of(state, doc, document.editor, saves).await?;
+    // A pass opens a live room and nothing else.
+    if caller.pass_doc.is_some() && kind != RoomKind::Live {
+        return Err(ApiError::NotLive);
+    }
     if kind == RoomKind::Live
         && let Some(queued) = staged_kind(saves)
     {
@@ -250,10 +261,10 @@ async fn visitor(
         }
     }
     Ok(Visitor {
-        user: session.user.id,
-        session: session.id,
-        expires_at: session.expires_at,
-        name: session.user.name,
+        user: caller.user.id,
+        sign_in: caller.sign_in,
+        expires_at: caller.expires_at,
+        name: caller.user.name,
         role,
         kind,
         doc_name: document.name,
@@ -437,6 +448,17 @@ async fn file_session(s: &mut Session<'_>, first: &str) -> bool {
     stalled
 }
 
+/// Lets go of the library's gate, if the connection holds it (see [`Visitor::opening`]).
+fn release_opening(visitor: &Visitor) {
+    drop(
+        visitor
+            .opening
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
+}
+
 /// A live document's connection. The first frame must be `live_join`; every later live frame
 /// maps one-to-one to a room command. A dropped socket keeps its place until expiry.
 async fn live_session(s: &mut Session<'_>, first: &str) -> bool {
@@ -458,6 +480,7 @@ async fn live_session(s: &mut Session<'_>, first: &str) -> bool {
     // answers any other claim `Incompatible`, and a room without one takes the first claim as
     // its format, which any client may already do. Keep the room's own format check.
     if crate::live_room::build_refused(&format, build, engine.as_deref()) {
+        release_opening(s.visitor);
         return write_removed(s, &LiveServerMsg::BuildRefused { build }).await;
     }
     let conn = s.state.next_conn();
@@ -480,13 +503,7 @@ async fn live_session(s: &mut Session<'_>, first: &str) -> bool {
     )
     .await;
     // The room is registered now (or the join failed): a switch to read-only sees it.
-    drop(
-        s.visitor
-            .opening
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take(),
-    );
+    release_opening(s.visitor);
     let (room, out_rx) = match joined {
         Ok(joined) => joined,
         // The room may have said why, in one last frame.
@@ -626,6 +643,10 @@ async fn join_room(
     visitor: &Visitor,
     resume: Option<Resume>,
 ) -> Option<(RoomLink, mpsc::Receiver<Outbound>)> {
+    // Only a live room takes a room pass (see [`visitor()`]).
+    let SignIn::Session(session) = visitor.sign_in else {
+        return None;
+    };
     join_with(
         || state.open_room(doc, visitor.doc_name.clone()),
         |room| &room.commands,
@@ -633,7 +654,7 @@ async fn join_room(
             conn,
             client,
             user: visitor.user,
-            session: visitor.session,
+            session,
             name: visitor.name.clone(),
             role: visitor.role.clone(),
             resume,
@@ -653,6 +674,9 @@ async fn join_file_room(
     client: ClientId,
     visitor: &Visitor,
 ) -> Option<(FileLink, mpsc::Receiver<Outbound>)> {
+    let SignIn::Session(session) = visitor.sign_in else {
+        return None;
+    };
     join_with(
         || state.open_file_room(doc, visitor.doc_name.clone(), visitor.saves),
         |room| &room.commands,
@@ -660,7 +684,7 @@ async fn join_file_room(
             conn,
             client,
             user: visitor.user,
-            session: visitor.session,
+            session,
             name: visitor.name.clone(),
             role: visitor.role.clone(),
             tx,
@@ -708,7 +732,7 @@ async fn join_live_room(
             conn,
             client,
             user: visitor.user,
-            session: visitor.session,
+            sign_in: visitor.sign_in,
             name: visitor.name.clone(),
             role: visitor.role.clone(),
             protocol,
@@ -728,8 +752,8 @@ async fn join_live_room(
 
 /// Closes the gap between the access check before the upgrade and the room accepting the
 /// join: access may have ended in between, and the hooks that tell rooms about it may have run
-/// before this connection was a member. Reads the session and the role again; a session that
-/// has ended removes its connections (`Removed { signed_out }`, or `account_disabled` for every
+/// before this connection was a member. Reads the sign-in (the session, or the PC key of a room
+/// pass) and the role again; a sign-in that has ended removes its connections (`Removed { signed_out }`, or `account_disabled` for every
 /// connection of the account when that is why), and a role that differs is handed to the room
 /// (through `access`, its access channel) as an access change, which removes or adjusts every
 /// connection of that person. The role is read and sent under the document's access lock, like
@@ -762,18 +786,23 @@ async fn recheck_after_join(
             return Recheck::Unavailable;
         }
     }
-    let change = match db.session_by_id(visitor.session).await {
-        Ok(None) => match db.user(visitor.user).await {
+    let live = match visitor.sign_in {
+        SignIn::Session(session) => db.session_by_id(session).await.map(|s| s.is_some()),
+        SignIn::DeviceKey(key) => db
+            .device_key_by_id(key, OffsetDateTime::now_utc())
+            .await
+            .map(|k| k.is_some()),
+    };
+    let change = match live {
+        Ok(false) => match db.user(visitor.user).await {
             Ok(Some(user)) if user.disabled => Some(AccessChange::RemoveUser { user: user.id }),
-            Ok(_) => Some(AccessChange::EndSession {
-                session: visitor.session,
-            }),
+            Ok(_) => Some(AccessChange::end(visitor.sign_in)),
             Err(e) => {
                 eprintln!("sharecraft-server: database failure: {e}");
                 return Recheck::Unavailable;
             }
         },
-        Ok(Some(_)) => match db.doc_access(visitor.user, doc).await {
+        Ok(true) => match db.doc_access(visitor.user, doc).await {
             Ok(role) => match seat_access(db, doc, role).await {
                 role if role.as_ref() == Some(&visitor.role) => None,
                 None if is_deleted(state, doc).await => Some(AccessChange::Deleted),
@@ -797,7 +826,9 @@ async fn recheck_after_join(
     };
     let outcome = match change {
         AccessChange::RemoveUser { .. } => Recheck::Removed(RemovedReason::AccountDisabled),
-        AccessChange::EndSession { .. } => Recheck::Removed(RemovedReason::SignedOut),
+        AccessChange::EndSession { .. } | AccessChange::EndDeviceKey { .. } => {
+            Recheck::Removed(RemovedReason::SignedOut)
+        }
         AccessChange::SetAccess { role: None, .. } => {
             Recheck::Removed(RemovedReason::AccessRevoked)
         }
@@ -831,7 +862,7 @@ enum Recheck {
 
 /// When and how a connection's sign-in runs out.
 struct Ending {
-    session: SessionId,
+    sign_in: SignIn,
     /// `None`: too far ahead to wait for.
     at: Option<Instant>,
 }
@@ -845,8 +876,8 @@ fn deadline(expires_at: OffsetDateTime, now: OffsetDateTime) -> Option<Instant> 
 
 /// Moves frames between the socket and the room until either side ends the connection. Each
 /// text message is turned into a command for the room by `read`; one it turns into nothing
-/// ends the connection. When the session expires, asks the room (through `access`) to end the
-/// session's connections; the room then queues `Removed { signed_out }` and lets go, which ends
+/// ends the connection. When the sign-in expires, asks the room (through `access`) to end its
+/// connections; the room then queues `Removed { signed_out }` and lets go, which ends
 /// this loop once the frame is written. Each write has the session's limit to finish.
 /// What one text frame from the client does.
 enum Read<C> {
@@ -872,7 +903,7 @@ async fn relay<C>(
     read: impl Fn(&str) -> Read<C>,
 ) -> Ended {
     let mut ends = Ending {
-        session: s.visitor.session,
+        sign_in: s.visitor.sign_in,
         at: deadline(s.visitor.expires_at, OffsetDateTime::now_utc()),
     };
     loop {
@@ -889,7 +920,7 @@ async fn relay<C>(
             }
             () = sleep_until(ends.at) => {
                 ends.at = None;
-                if access.send(AccessChange::EndSession { session: ends.session }).is_err() {
+                if access.send(AccessChange::end(ends.sign_in)).is_err() {
                     return Ended::Normally;
                 }
             }

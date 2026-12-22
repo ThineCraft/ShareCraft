@@ -30,6 +30,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use crate::auth::SignIn;
 use crate::blobs::write_claimed;
 use crate::checkpoint::{Checkpointer, WriteError};
 use crate::events::{EventSink, error_text};
@@ -459,7 +460,7 @@ impl FileRoom {
                         conn,
                         client,
                         user,
-                        session,
+                        sign_in: SignIn::Session(session),
                         name: credited_name(&name),
                         role,
                         cursor: None,

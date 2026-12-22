@@ -5,7 +5,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use axum::extract::ws::Utf8Bytes;
-use collab_core::ids::{ClientId, DocId, Seq, SessionId, UserId};
+use collab_core::ids::{ClientId, DocId, Seq, UserId};
 use protocol::RemovedReason;
 use protocol::live::{
     EntryBody, HEARTBEAT_MS, LIVE_PROTOCOL, LiveBuild, LiveEntry, LivePerson, LiveResume,
@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::auth::SignIn;
 use crate::events::EventSink;
 use crate::live_cancel::{CancelBook, Verdict};
 use crate::live_store::{
@@ -187,7 +188,7 @@ pub(crate) enum LiveCommand {
         conn: ConnId,
         client: ClientId,
         user: UserId,
-        session: SessionId,
+        sign_in: SignIn,
         name: String,
         role: Access,
         protocol: u32,
@@ -515,7 +516,7 @@ struct Session {
 struct LivePlace {
     client: ClientId,
     user: UserId,
-    sign_in: Option<SessionId>,
+    sign_in: Option<SignIn>,
     name: String,
     can_edit: bool,
     can_checkpoint: bool,
@@ -1123,7 +1124,7 @@ impl<S: LiveStore> LiveRoom<S> {
                 conn,
                 client,
                 user,
-                session,
+                sign_in,
                 name,
                 role,
                 protocol,
@@ -1141,7 +1142,7 @@ impl<S: LiveStore> LiveRoom<S> {
                     conn,
                     client,
                     user,
-                    sign_in: session,
+                    sign_in,
                     name,
                     role,
                     protocol,
@@ -3453,7 +3454,7 @@ impl<S: LiveStore> LiveRoom<S> {
             conn: request.conn,
             client: request.client,
             user: request.user,
-            session: request.sign_in,
+            sign_in: request.sign_in,
             name: request.name,
             role: request.role,
             cursor: None,
@@ -4738,7 +4739,12 @@ impl<S: LiveStore> LiveRoom<S> {
             .filter(|(_, place)| match change {
                 AccessChange::SetAccess { user, role: None }
                 | AccessChange::RemoveUser { user } => place.user == *user,
-                AccessChange::EndSession { session } => place.sign_in == Some(*session),
+                AccessChange::EndSession { session } => {
+                    place.sign_in == Some(SignIn::Session(*session))
+                }
+                AccessChange::EndDeviceKey { key } => {
+                    place.sign_in == Some(SignIn::DeviceKey(*key))
+                }
                 AccessChange::Deleted | AccessChange::Ended { .. } => true,
                 AccessChange::SetAccess { role: Some(_), .. }
                 | AccessChange::Renamed { .. }
@@ -4892,7 +4898,7 @@ struct JoinRequest {
     conn: ConnId,
     client: ClientId,
     user: UserId,
-    sign_in: SessionId,
+    sign_in: SignIn,
     name: String,
     role: Access,
     protocol: u32,
@@ -5102,6 +5108,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{LiveCheckpointReply, LiveCommand, LiveRoom, LiveTiming, start_sweeper_task};
+    use crate::auth::SignIn;
     use crate::events::EventSink;
     use crate::live_store::MemStore;
     use crate::members::{AccessRules, builtin_access};
@@ -5338,7 +5345,7 @@ mod tests {
             conn,
             client,
             user,
-            session: SessionId(id(user.0.as_u128().wrapping_add(1000))),
+            sign_in: SignIn::Session(SessionId(id(user.0.as_u128().wrapping_add(1000)))),
             name: format!("User {}", user.0.as_u128()),
             role: builtin_access(role),
             protocol: protocol::live::LIVE_PROTOCOL,
@@ -6208,7 +6215,7 @@ mod tests {
                 conn,
                 client: ClientId(id(u128::from(conn))),
                 user: UserId(id(u128::from(conn + 20))),
-                session: SessionId(id(u128::from(conn + 30))),
+                sign_in: SignIn::Session(SessionId(id(u128::from(conn + 30)))),
                 name: "No".into(),
                 role: builtin_access("editor"),
                 protocol,
@@ -7297,7 +7304,7 @@ mod tests {
                 conn: 9,
                 client: ClientId(id(9)),
                 user: UserId(id(19)),
-                session: SessionId(id(1019)),
+                sign_in: SignIn::Session(SessionId(id(1019))),
                 name: "Late".into(),
                 role: builtin_access("editor"),
                 protocol: protocol::live::LIVE_PROTOCOL,
@@ -8738,7 +8745,7 @@ mod tests {
                 conn: 2,
                 client: ann.client,
                 user: UserId(id(99)),
-                session: SessionId(id(1099)),
+                sign_in: SignIn::Session(SessionId(id(1099))),
                 name: "Impostor".into(),
                 role: builtin_access("editor"),
                 protocol: protocol::live::LIVE_PROTOCOL,
@@ -8864,7 +8871,7 @@ mod tests {
             conn,
             client,
             user,
-            session: SessionId(id(user.0.as_u128().wrapping_add(1000))),
+            sign_in: SignIn::Session(SessionId(id(user.0.as_u128().wrapping_add(1000)))),
             name: format!("User {}", user.0.as_u128()),
             role: builtin_access("editor"),
             protocol: protocol::live::LIVE_PROTOCOL,
@@ -9781,7 +9788,7 @@ mod tests {
                 conn,
                 client: ClientId(id(1)),
                 user: UserId(id(11)),
-                session: SessionId(id(1011)),
+                sign_in: SignIn::Session(SessionId(id(1011))),
                 name: "Ann".into(),
                 role: builtin_access("editor"),
                 protocol: protocol::live::LIVE_PROTOCOL,

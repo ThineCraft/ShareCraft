@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::nodes::rfc3339;
-use super::{ApiError, JsonBody, after_account_disabled, after_sign_out, parse_id, to_completion};
+use super::{
+    ApiError, JsonBody, after_account_disabled, after_key_removed, after_sign_out, parse_id,
+    to_completion,
+};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::tree;
@@ -176,6 +179,17 @@ pub(crate) struct NewPassword {
     password: String,
 }
 
+/// Tells the rooms what signing an account out everywhere ended: its sessions' connections, and
+/// those its PCs' room passes opened.
+fn after_signed_out(state: &AppState, ended: &records::SignedOut) {
+    for session in &ended.sessions {
+        after_sign_out(state, *session);
+    }
+    for key in &ended.keys {
+        after_key_removed(state, *key);
+    }
+}
+
 /// `POST /api/admin/users/{id}/password {password}`: sets a new password for the account and
 /// signs it out everywhere (`422 weak_password` outside the rule). Answers
 /// `{sessions_ended}`. Administrators only.
@@ -190,13 +204,11 @@ pub(crate) async fn set_password(
     let actor = signed.session.user.id;
     let ended = to_completion(async move {
         let ended = state.db().set_password(actor, user, &new.password).await?;
-        for session in &ended {
-            after_sign_out(&state, *session);
-        }
+        after_signed_out(&state, &ended);
         Ok(ended)
     })
     .await?;
-    Ok(Json(json!({ "sessions_ended": ended.len() })))
+    Ok(Json(json!({ "sessions_ended": ended.sessions.len() })))
 }
 
 /// `POST /api/admin/users/{id}/sign-out`: ends every session of the account, wherever it is
@@ -211,13 +223,11 @@ pub(crate) async fn sign_out(
     let actor = signed.session.user.id;
     let ended = to_completion(async move {
         let ended = state.db().sign_out_everywhere(actor, user).await?;
-        for session in &ended {
-            after_sign_out(&state, *session);
-        }
+        after_signed_out(&state, &ended);
         Ok(ended)
     })
     .await?;
-    Ok(Json(json!({ "sessions_ended": ended.len() })))
+    Ok(Json(json!({ "sessions_ended": ended.sessions.len() })))
 }
 /// One row of `GET /api/admin/sites`.
 #[derive(Serialize)]

@@ -10,15 +10,26 @@
 
 mod common;
 
-use collab_core::ids::{DocId, NodeId};
+use std::time::Duration;
+
+use collab_core::ids::{ClientId, DocId, NodeId, Seq};
+use common::live::FORMAT;
 use common::{
-    Site, TestServer, TestUser, enable_live_gridcraft, spawn_server, spawn_server_config,
+    Site, TestServer, TestUser, enable_live_gridcraft, handshake_status, spawn_server,
+    spawn_server_config,
 };
-use records::{Editor, Principal, pkce_challenge};
+use futures_util::{SinkExt, StreamExt};
+use protocol::RemovedReason;
+use protocol::live::{LiveBuild, LiveClientMsg, LiveServerMsg, LocalNo};
+use records::{Principal, pkce_challenge};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, ORIGIN};
 use uuid::Uuid;
 
 /// The line the child process of [`pass_is_not_logged`] prints when its scenario ran through.
@@ -85,9 +96,7 @@ async fn live_server() -> TestServer {
 /// A workbook of `owner`'s: the document and the id of the library it is in.
 async fn workbook(server: &Site, owner: &TestUser) -> (DocId, NodeId) {
     let doc = DocId(Uuid::new_v4());
-    server
-        .create_document(doc, "Budget.xlsx", Editor::GridCraft, owner)
-        .await;
+    server.create_file_document(doc, owner).await;
     let facts = server
         .records_db()
         .sync_node_facts(&[NodeId(doc.0)])
@@ -243,6 +252,444 @@ async fn read_only_person_gets_can_edit_false() {
     let (status, body) = ask(&server, &key, library, doc).await;
     assert_eq!(status, StatusCode::OK, "{}", body["error"]);
     assert_eq!(body["can_edit"], false);
+}
+
+const ENGINE: &str = "engine-1";
+
+/// A handshake for `doc`'s socket as desktop GridCraft makes it: a bearer pass, no cookie, no
+/// `Origin`.
+fn pass_request(
+    server: &Site,
+    doc: DocId,
+    pass: &str,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut request = format!("ws://{}/ws/docs/{}", server.addr, doc.0)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {pass}")).unwrap(),
+    );
+    request
+}
+
+/// The socket a pass opens, joined to the live room as a desktop build.
+async fn join_with_pass(server: &Site, doc: DocId, pass: &str) -> common::Socket {
+    let (mut socket, _) = tokio::time::timeout(
+        common::TIMEOUT,
+        tokio_tungstenite::connect_async(pass_request(server, doc, pass)),
+    )
+    .await
+    .expect("connect timed out")
+    .unwrap();
+    send_live(
+        &mut socket,
+        &LiveClientMsg::LiveJoin {
+            client: ClientId(Uuid::new_v4()),
+            protocol: protocol::live::LIVE_PROTOCOL,
+            format: FORMAT.to_owned(),
+            resume: None,
+            seen: None,
+            can_checkpoint: true,
+            build: LiveBuild::Desktop,
+            returning_through: None,
+            engine: Some(ENGINE.to_owned()),
+        },
+    )
+    .await;
+    next_live(&mut socket, |message| {
+        matches!(message, LiveServerMsg::LiveJoined { .. }).then_some(())
+    })
+    .await;
+    socket
+}
+
+/// The join's catch-up, reported as done, so the room offers checkpoint tickets.
+async fn report_caught_up(socket: &mut common::Socket) {
+    let head = next_live(socket, |message| match message {
+        LiveServerMsg::Catchup { head, .. } => Some(head),
+        _ => None,
+    })
+    .await;
+    send_live(socket, &LiveClientMsg::Heartbeat { seen: head }).await;
+}
+
+async fn send_live(socket: &mut common::Socket, message: &LiveClientMsg) {
+    socket
+        .send(Message::text(serde_json::to_string(message).unwrap()))
+        .await
+        .unwrap();
+}
+
+async fn next_live<T>(
+    socket: &mut common::Socket,
+    found: impl Fn(LiveServerMsg) -> Option<T>,
+) -> T {
+    tokio::time::timeout(common::TIMEOUT, async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(value) = found(serde_json::from_str(&text).unwrap()) {
+                        return value;
+                    }
+                }
+                Some(Ok(_)) => {}
+                other => panic!("socket ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("message timed out")
+}
+
+/// Asks for a pass for `doc` with `user`'s new PC key.
+async fn pass_for(
+    server: &Site,
+    user: &TestUser,
+    library: NodeId,
+    doc: DocId,
+) -> (String, String, Uuid) {
+    let (key, key_id) = key_for(server, user, "A PC").await;
+    let (status, body) = ask(server, &key, library, doc).await;
+    assert_eq!(status, StatusCode::OK, "{}", body["error"]);
+    (body["pass"].as_str().unwrap().to_owned(), key, key_id)
+}
+
+async fn set_role(server: &Site, owner: &TestUser, doc: DocId, user: &TestUser, role: &str) {
+    server
+        .records_db()
+        .set_access(owner.id, doc, Principal::User(user.id), Some(role))
+        .await
+        .unwrap();
+}
+
+/// A client that sends neither cookie nor `Origin`, only `pass`.
+async fn with_pass(
+    server: &Site,
+    method: Method,
+    path: &str,
+    pass: &str,
+    body: Vec<u8>,
+) -> reqwest::Response {
+    reqwest::Client::builder()
+        .timeout(common::TIMEOUT)
+        .build()
+        .unwrap()
+        .request(method, server.url(path))
+        .bearer_auth(pass)
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn pass_opens_the_room_socket_without_origin() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    let (doc, library) = workbook(&server, &ann).await;
+    let (pass, _, _) = pass_for(&server, &ann, library, doc).await;
+    join_with_pass(&server, doc, &pass).await;
+}
+
+#[tokio::test]
+async fn pass_for_another_document_is_refused() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    let (doc, library) = workbook(&server, &ann).await;
+    let (other, _) = workbook(&server, &ann).await;
+    let (pass, _, _) = pass_for(&server, &ann, library, doc).await;
+    assert_eq!(
+        handshake_status(pass_request(&server, other, &pass)).await,
+        403
+    );
+    let base = format!("/api/docs/{}/live-base?at=0", other.0);
+    let answer = with_pass(&server, Method::GET, &base, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    let checkpoint = format!(
+        "/api/docs/{}/live-checkpoint?ticket={}&at=1",
+        other.0,
+        Uuid::new_v4()
+    );
+    let answer = with_pass(&server, Method::PUT, &checkpoint, &pass, b"x".to_vec()).await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    let hash = format!("/api/docs/{}/live-checkpoint/hash", other.0);
+    let answer = reqwest::Client::new()
+        .post(server.url(&hash))
+        .bearer_auth(&pass)
+        .json(&json!({ "ticket": Uuid::new_v4(), "at": 1,
+            "sha256": hex(b"a"), "session_sha256": hex(b"b") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn expired_pass_is_refused() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    let (doc, _) = workbook(&server, &ann).await;
+    let (_, key_id) = key_for(&server, &ann, "Ann's laptop").await;
+    // A pass issued 301 seconds ago.
+    let issued = OffsetDateTime::now_utc() - time::Duration::seconds(301);
+    let pass = server
+        .records_db()
+        .add_room_pass(doc, ann.id, key_id, issued)
+        .await
+        .unwrap();
+    assert_eq!(
+        handshake_status(pass_request(&server, doc, &pass)).await,
+        401
+    );
+    let base = format!("/api/docs/{}/live-base?at=0", doc.0);
+    let answer = with_pass(&server, Method::GET, &base, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn pass_is_refused_when_access_is_gone_or_sync_is_off() {
+    let server = live_server().await;
+    let root = server.admin("root").await;
+    let ann = server.user("ann").await;
+    let bob = server.user("bob").await;
+    let (doc, library) = workbook(&server, &ann).await;
+    set_role(&server, &ann, doc, &bob, "editor").await;
+    let (pass, _, _) = pass_for(&server, &bob, library, doc).await;
+    let base = format!("/api/docs/{}/live-base?at=0", doc.0);
+
+    let response = server
+        .http(Some(&root))
+        .put(server.url("/api/settings/sharing"))
+        .json(&json!({ "desktop_sync": false }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(
+        handshake_status(pass_request(&server, doc, &pass)).await,
+        403
+    );
+    let answer = with_pass(&server, Method::GET, &base, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    let response = server
+        .http(Some(&root))
+        .put(server.url("/api/settings/sharing"))
+        .json(&json!({ "desktop_sync": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+
+    server
+        .records_db()
+        .set_access(ann.id, doc, Principal::User(bob.id), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        handshake_status(pass_request(&server, doc, &pass)).await,
+        404
+    );
+    let answer = with_pass(&server, Method::GET, &base, &pass, Vec::new()).await;
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pass_fetches_live_base_and_writes_checkpoint() {
+    let server = spawn_server_config(|config| {
+        enable_live_gridcraft(config);
+        config.live_checkpoint_quiet = Duration::from_millis(50);
+    })
+    .await;
+    let ann = server.user("ann").await;
+    let bob = server.user("bob").await;
+    let (doc, library) = workbook(&server, &ann).await;
+    set_role(&server, &ann, doc, &bob, "editor").await;
+    let (anns, _, _) = pass_for(&server, &ann, library, doc).await;
+    let (bobs, _, _) = pass_for(&server, &bob, library, doc).await;
+    let mut ann_socket = join_with_pass(&server, doc, &anns).await;
+    report_caught_up(&mut ann_socket).await;
+    let mut bob_socket = join_with_pass(&server, doc, &bobs).await;
+    report_caught_up(&mut bob_socket).await;
+
+    let base = format!("/api/docs/{}/live-base", doc.0);
+    let answer = with_pass(
+        &server,
+        Method::GET,
+        &format!("{base}?at=0"),
+        &anns,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+
+    send_live(
+        &mut ann_socket,
+        &LiveClientMsg::Entry {
+            local: LocalNo(1),
+            seen: Seq(0),
+            format: FORMAT.to_owned(),
+            payload: "one".to_owned(),
+        },
+    )
+    .await;
+    let (ticket, at) = next_live(&mut ann_socket, |message| match message {
+        LiveServerMsg::CheckpointTicket { ticket, at, .. } => Some((ticket, at)),
+        _ => None,
+    })
+    .await;
+    let file = b"checkpoint workbook bytes";
+    let answer = reqwest::Client::new()
+        .put(server.url(&format!("/api/docs/{}/live-checkpoint", doc.0)))
+        .bearer_auth(&anns)
+        .query(&[("ticket", ticket.to_string()), ("at", at.0.to_string())])
+        .header("x-sharecraft-session-data-length", 3)
+        .body([b"ids".as_slice(), file].concat())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+
+    let (verify, verify_at) = next_live(&mut bob_socket, |message| match message {
+        LiveServerMsg::CheckpointTicket { ticket, at, .. } => Some((ticket, at)),
+        _ => None,
+    })
+    .await;
+    let answer = reqwest::Client::new()
+        .post(server.url(&format!("/api/docs/{}/live-checkpoint/hash", doc.0)))
+        .bearer_auth(&bobs)
+        .json(&json!({ "ticket": verify, "at": verify_at.0,
+            "sha256": hex(file), "session_sha256": hex(b"ids") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::ACCEPTED);
+
+    let answer = with_pass(
+        &server,
+        Method::GET,
+        &format!("{base}?at={}", at.0),
+        &anns,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(answer.bytes().await.unwrap().as_ref(), b"ids");
+}
+
+/// Every way a PC's key is removed closes the room connections its passes opened.
+#[tokio::test]
+async fn removing_the_key_closes_its_room_connection() {
+    let server = live_server().await;
+    let root = server.admin("root").await;
+    for way in ["own", "admin", "itself", "sign-out", "password"] {
+        let ann = server.user(way).await;
+        let (doc, library) = workbook(&server, &ann).await;
+        let (pass, key, key_id) = pass_for(&server, &ann, library, doc).await;
+        let mut socket = join_with_pass(&server, doc, &pass).await;
+        let status = match way {
+            "own" => server
+                .http(Some(&ann))
+                .delete(server.url(&format!("/api/me/devices/{key_id}")))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            "admin" => server
+                .http(Some(&root))
+                .delete(server.url(&format!("/api/users/{}/devices/{key_id}", ann.id.0)))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            "itself" => {
+                sync(
+                    &server,
+                    Method::DELETE,
+                    "/api/sync/v1/keys/current",
+                    Some(&key),
+                    None,
+                )
+                .await
+                .0
+            }
+            "sign-out" => server
+                .http(Some(&root))
+                .post(server.url(&format!("/api/admin/users/{}/sign-out", ann.id.0)))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            _ => server
+                .http(Some(&root))
+                .post(server.url(&format!("/api/admin/users/{}/password", ann.id.0)))
+                .json(&json!({ "password": "a new long password 1" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+        };
+        assert!(status.is_success(), "{way}: {status}");
+        let reason = tokio::time::timeout(Duration::from_secs(2), async {
+            next_live(&mut socket, |message| match message {
+                LiveServerMsg::Removed { reason } => Some(reason),
+                _ => None,
+            })
+            .await
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{way}: not removed within 2 s"));
+        assert_eq!(reason, RemovedReason::SignedOut, "{way}");
+    }
+}
+
+/// The cookie rule is unchanged by passes: another origin's page is refused.
+#[tokio::test]
+async fn cookie_socket_still_needs_same_origin() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    let (doc, _) = workbook(&server, &ann).await;
+    let path = format!("/ws/docs/{}", doc.0);
+    let mut request = common::ws_request(server.addr, &path, Some(&ann.cookie));
+    request
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_static("http://elsewhere.example"));
+    assert_eq!(handshake_status(request).await, 403);
+    let request = common::ws_request(server.addr, &path, Some(&ann.cookie));
+    assert_eq!(handshake_status(request).await, 101);
+}
+
+#[tokio::test]
+async fn pass_member_loses_edit_when_access_drops_to_read() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    let bob = server.user("bob").await;
+    let (doc, library) = workbook(&server, &ann).await;
+    set_role(&server, &ann, doc, &bob, "editor").await;
+    let (pass, _, _) = pass_for(&server, &bob, library, doc).await;
+    let mut socket = join_with_pass(&server, doc, &pass).await;
+    let response = server
+        .http(Some(&ann))
+        .put(server.url(&format!("/api/docs/{}/access", doc.0)))
+        .json(&json!({ "email": bob.email, "role": "viewer" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let can_edit = next_live(&mut socket, |message| match message {
+        LiveServerMsg::Access { can_edit } => Some(can_edit),
+        _ => None,
+    })
+    .await;
+    assert!(!can_edit);
 }
 
 /// Runs [`logging_scenario`] in a child process of this test binary, so the server's log lines

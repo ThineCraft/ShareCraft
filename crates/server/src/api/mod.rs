@@ -595,10 +595,12 @@ async fn require_same_origin(request: Request, next: Next) -> Response {
     // The upload routes take a device key too: a request that names one with `Authorization:
     // Bearer` never has its cookies read (see `crate::sync::UploadCaller`), so it needs no
     // `Origin` either. A request with no such header goes through the session and this rule.
+    // The checkpoint routes take a room pass the same way (see `crate::auth::RoomCaller`).
     let origin_needed = request.method() != Method::GET
         && !is_setup_script_post(&request)
         && !is_sync_path(&request)
-        && !is_device_key_upload(&request);
+        && !is_device_key_upload(&request)
+        && !is_room_pass_write(&request);
     if !SameOrigin::of(request.extensions())
         || (origin_needed && !request.headers().contains_key(ORIGIN))
     {
@@ -614,6 +616,19 @@ fn is_sync_path(request: &Request) -> bool {
     path.strip_prefix("/api")
         .unwrap_or(path)
         .starts_with("/sync/")
+}
+
+/// Whether the request is a checkpoint upload or hash (`PUT /api/docs/{id}/live-checkpoint`,
+/// `POST /api/docs/{id}/live-checkpoint/hash`) naming a room pass.
+fn is_room_pass_write(request: &Request) -> bool {
+    let path = request.uri().path();
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    let route = path
+        .strip_prefix("/docs/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, route)| route);
+    matches!(route, Some("live-checkpoint" | "live-checkpoint/hash"))
+        && crate::sync::has_bearer(request.headers())
 }
 
 /// Whether the request is for an upload route (`/api/uploads`, `/api/uploads/{id}` or
@@ -1601,6 +1616,14 @@ async fn recheck(state: &AppState, mut docs: Vec<DocId>, only: Option<UserId>) {
 /// Removal is final, so it needs no ordering with other access changes.
 fn after_account_disabled(state: &AppState, user: UserId) {
     state.rooms().send_all(|| AccessChange::RemoveUser { user });
+}
+
+/// Called after the device key `key` was removed: the connections its room passes opened are
+/// removed.
+fn after_key_removed(state: &AppState, key: Uuid) {
+    state
+        .rooms()
+        .send_all(|| AccessChange::EndDeviceKey { key });
 }
 
 /// Called after `session` was ended by its owner signing out: that session's connections are

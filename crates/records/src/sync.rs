@@ -781,6 +781,32 @@ impl Db {
         }))
     }
 
+    /// The key with the id `id` and when it expires, if it is not removed, not expired at `now`
+    /// and of an enabled account. Unlike [`Db::device_key`], looking it up is not a use.
+    pub async fn device_key_by_id(
+        &self,
+        id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<Option<(DeviceKey, OffsetDateTime)>, DbError> {
+        let row = sqlx::query(
+            "select k.id, k.user_id, k.device, k.created_at, k.last_used_at, k.expires_at \
+             from device_keys k join users u on u.id = k.user_id \
+             where k.id = $1 and k.removed_at is null and k.expires_at > $2::timestamptz \
+               and u.disabled_at is null",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some((
+            device_key_from_row(&row)?,
+            row.try_get("expires_at")?,
+        )))
+    }
+
     /// The keys of `user` that are not removed and not expired, oldest first.
     pub async fn device_keys_of(&self, user: UserId) -> Result<Vec<DeviceKey>, DbError> {
         let rows = sqlx::query(

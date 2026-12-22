@@ -10,11 +10,15 @@ use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
 use axum::http::header;
 use axum::http::request::Parts;
+use collab_core::ids::{DocId, SessionId};
 use records::{Session, SessionToken};
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::ApiError;
 use crate::deployment::Deployment;
+use crate::sync::{bearer_key, has_bearer, sync_enabled};
 
 /// A caller with a live session. Rejects with `401 {"error":"not_signed_in"}` when the request
 /// has no session cookie, or one that is unknown, ended, expired or belongs to a disabled
@@ -34,6 +38,89 @@ impl FromRequestParts<AppState> for Signed {
             Ok(None) => Err(ApiError::NotSignedIn),
             Err(e) => Err(ApiError::unavailable(&e)),
         }
+    }
+}
+
+/// What a room's caller signed in with; removing it closes the connections made with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignIn {
+    /// A browser's session.
+    Session(SessionId),
+    /// The device key, by its id, of the PC whose room pass let it in.
+    DeviceKey(Uuid),
+}
+
+/// Who is calling a live room's routes (the socket, live-base and checkpoints): a browser with its
+/// session cookie, as [`Signed`], or desktop GridCraft with a room pass in
+/// `Authorization: Bearer` (D434). A request with a bearer header never has its cookies read.
+///
+/// Rejects a pass that is unknown or expired, or whose PC key is removed or account disabled,
+/// with `401`, and any pass while desktop sync is off with `403 sync_off`. A pass says which
+/// document it is for, not that its person may still open it: every route checks that itself,
+/// and asks [`RoomCaller::admits`].
+pub(crate) struct RoomCaller {
+    /// The person.
+    pub user: records::User,
+    /// What they signed in with.
+    pub sign_in: SignIn,
+    /// The only document a room pass is good for; `None` for a browser.
+    pub pass_doc: Option<Uuid>,
+    /// When the sign-in runs out: the session's end, or the PC key's (not the pass's, which only
+    /// lets the caller in).
+    pub expires_at: OffsetDateTime,
+}
+
+impl RoomCaller {
+    /// `403` for a room pass of another document than `doc`.
+    pub(crate) fn admits(&self, doc: DocId) -> Result<(), ApiError> {
+        match self.pass_doc {
+            Some(pass_doc) if pass_doc != doc.0 => Err(ApiError::Forbidden),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for RoomCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if !has_bearer(&parts.headers) {
+            let session = Signed::from_request_parts(parts, state).await?.session;
+            return Ok(RoomCaller {
+                sign_in: SignIn::Session(session.id),
+                pass_doc: None,
+                expires_at: session.expires_at,
+                user: session.user,
+            });
+        }
+        let unavailable = |e: records::DbError| ApiError::unavailable(&e);
+        let pass = bearer_key(&parts.headers).ok_or(ApiError::NotSignedIn)?;
+        let db = state.db();
+        let now = OffsetDateTime::now_utc();
+        let pass = db
+            .room_pass(pass, now)
+            .await
+            .map_err(unavailable)?
+            .ok_or(ApiError::NotSignedIn)?;
+        if !sync_enabled(db).await? {
+            return Err(ApiError::SyncOff);
+        }
+        let (_, expires_at) = db
+            .device_key_by_id(pass.device_key, now)
+            .await
+            .map_err(unavailable)?
+            .ok_or(ApiError::NotSignedIn)?;
+        let user = db
+            .user(pass.user)
+            .await
+            .map_err(unavailable)?
+            .ok_or(ApiError::NotSignedIn)?;
+        Ok(RoomCaller {
+            user,
+            sign_in: SignIn::DeviceKey(pass.device_key),
+            pass_doc: Some(pass.doc.0),
+            expires_at,
+        })
     }
 }
 

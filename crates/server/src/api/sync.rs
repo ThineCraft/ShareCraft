@@ -22,7 +22,7 @@ use uuid::Uuid;
 use super::content::query_of;
 use super::nodes::{rfc3339, seat_access};
 use super::sync_items;
-use super::{ApiError, JsonBody, parse_id, to_completion};
+use super::{ApiError, JsonBody, after_key_removed, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
 use crate::sync::{OwnKey, SyncCaller, sync_enabled, with_device};
@@ -582,11 +582,15 @@ async fn remove(
 ) -> Result<StatusCode, ApiError> {
     // On its own task: a key removed is removed even if the request is cancelled.
     let removed = to_completion(async move {
-        state
+        let removed = state
             .db()
             .remove_device_key_by(actor, user, key)
             .await
-            .map_err(|e| ApiError::unavailable(&e))
+            .map_err(|e| ApiError::unavailable(&e))?;
+        if removed {
+            after_key_removed(&state, key);
+        }
+        Ok(removed)
     })
     .await?;
     if removed {

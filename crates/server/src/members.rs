@@ -12,11 +12,12 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
 use axum::extract::ws::Utf8Bytes;
-use collab_core::ids::{ClientId, DocId, SessionId, UserId};
+use collab_core::ids::{ClientId, DocId, UserId};
 use protocol::{Participant, RemovedReason};
 use records::{Access, NewEvent};
 use tokio::sync::mpsc;
 
+use crate::auth::SignIn;
 use crate::events::EventSink;
 use crate::room::{AccessChange, ConnId, Outbound};
 
@@ -49,8 +50,8 @@ pub(crate) struct Member {
     pub conn: ConnId,
     pub client: ClientId,
     pub user: UserId,
-    /// The sign-in session the connection belongs to.
-    pub session: SessionId,
+    /// What the connection's person signed in with.
+    pub sign_in: SignIn,
     /// The account's name, made a valid author name.
     pub name: String,
     /// What this person may do; it can change while they are connected.
@@ -345,7 +346,12 @@ pub(crate) fn apply_access(room: &mut impl AccessRules, change: AccessChange) {
             None => room.remove(&|m| m.user == user, RemovedReason::AccessRevoked),
         },
         AccessChange::EndSession { session } => {
-            room.remove(&|m| m.session == session, RemovedReason::SignedOut);
+            let ended = SignIn::Session(session);
+            room.remove(&|m| m.sign_in == ended, RemovedReason::SignedOut);
+        }
+        AccessChange::EndDeviceKey { key } => {
+            let ended = SignIn::DeviceKey(key);
+            room.remove(&|m| m.sign_in == ended, RemovedReason::SignedOut);
         }
         AccessChange::RemoveUser { user } => {
             room.remove(&|m| m.user == user, RemovedReason::AccountDisabled);

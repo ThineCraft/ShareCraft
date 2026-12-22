@@ -44,6 +44,7 @@ use super::uploads::{
     Named, add_renamed, clean_upload_name, conflict_choice, settle_name, store_version,
 };
 use super::{ApiError, JsonBody, parse_id, to_completion};
+use crate::auth::RoomCaller;
 use crate::blobs::{BodyError, Held, release, write_claimed};
 use crate::checkpoint::Checkpointer;
 use crate::external::{ExternalError, Ready};
@@ -473,13 +474,14 @@ pub(crate) async fn sync_download(
 /// room's history when they differ (see [`crate::sharepoint_live::align_base`]).
 pub(crate) async fn live_base(
     State(state): State<AppState>,
-    signed: Signed,
+    caller: RoomCaller,
     Path(id): Path<String>,
     query: Result<Query<LiveBaseQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let doc = DocId(parse_id(&id)?);
+    caller.admits(doc)?;
     let db = state.db();
-    db.doc_access(signed.session.user.id, doc)
+    db.doc_access(caller.user.id, doc)
         .await
         .map_err(|e| ApiError::unavailable(&e))?
         .ok_or(ApiError::NotFound)?;
@@ -1103,14 +1105,15 @@ pub(crate) async fn save(
 /// document has a revision it was not based on; `503` when it could not be stored.
 pub(crate) async fn live_checkpoint(
     State(state): State<AppState>,
-    signed: Signed,
+    caller: RoomCaller,
     Path(id): Path<String>,
     query: Result<Query<LiveCheckpointQuery>, QueryRejection>,
     headers: HeaderMap,
     request: Request,
 ) -> Result<Response, ApiError> {
     let doc = DocId(parse_id(&id)?);
-    let user = signed.session.user.id;
+    caller.admits(doc)?;
+    let user = caller.user.id;
     let access = state
         .db()
         .doc_access(user, doc)
@@ -1220,12 +1223,13 @@ pub(crate) async fn live_checkpoint(
 /// when the verification could not be stored.
 pub(crate) async fn live_checkpoint_hash(
     State(state): State<AppState>,
-    signed: Signed,
+    caller: RoomCaller,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<LiveHashBody>,
 ) -> Result<Response, ApiError> {
     let doc = DocId(parse_id(&id)?);
-    let user = signed.session.user.id;
+    caller.admits(doc)?;
+    let user = caller.user.id;
     let access = state
         .db()
         .doc_access(user, doc)
