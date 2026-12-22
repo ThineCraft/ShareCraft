@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live co-editing between desktop GridCraft and the browser: design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Live co-editing between desktop GridCraft and the browser: design</h1>
+<p class="sub">Design, 21 December 2026. Step 4 of the owner&rsquo;s order (co-authoring in GridCraft), brought ahead of part 4 of <code>plans/2026-12-18-open-in-desktop-design.html</code> (the pipe and the Save As screen). Builds on the ThineCraft desktop 0.2.0 installer (part 3) and on GridCraft&rsquo;s browser co-authoring (<code>co-authoring-approach.html</code>). Decisions D433 to D445. <em>Owner</em> marks a decision the owner made in conversation on the date given; <em>Claude&rsquo;s call</em> marks one the owner has not ruled on and can change while reading.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> When a spreadsheet is opened in desktop GridCraft from ShareCraft, the app joins the same live room the browser editor uses. Each confirmed cell change (Enter), and every other shared command, reaches the other people within about a second, both ways, whoever opened first. The browser editor is already GridCraft and desktop GridCraft already contains the co-authoring engine; what is new is a way in for the desktop: DriveCraft asks ShareCraft for a <b>room pass</b> (valid for one file, a few minutes), hands it to GridCraft over a small local channel, and GridCraft connects to the room itself. Saving to ShareCraft happens through the room&rsquo;s checkpoints, as in the browser, so the desktop copy is no longer held back while someone edits in the browser.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> Trying 0.2.0 on 21 December, the owner opened <code>GridCrafter.xlsx</code> in desktop GridCraft while it was open in the browser. DriveCraft held the desktop upload: &ldquo;being edited in ShareCraft; it will be sent when the editing ends&rdquo; (D431). The owner: &ldquo;The idea was that edits on the desktop show up in the browser in near real time, not when the document is closed in the browser.&rdquo; The point of Open in desktop is Office-style co-authoring between the desktop app and the browser.</p>
+<h3>Goals</h3>
+<ul class="band">
+<li>A change confirmed in desktop GridCraft shows in every browser on the same file within about one second on a normal connection, and the reverse.</li>
+<li>It works whichever side opens first. A desktop person alone in a file is in a live room too, so a browser person who joins later sees the current state.</li>
+<li>Other people&rsquo;s cursors and the people list show in desktop GridCraft, as they do in the browser.</li>
+<li>The file in ShareCraft is kept up to date by the room&rsquo;s checkpoints; nothing waits for anyone to close the file.</li>
+<li>When live editing is not possible (server too old, network down, editing turned off on the server), the person is told plainly and can still work on the local copy as in 0.2.0.</li>
+</ul>
+<h3>Not in this step</h3>
+<ul class="band">
+<li>WordCraft, PdfCraft and SolidCraft. They follow GridCraft, one at a time, using the same room pass and host.</li>
+<li>Letter-by-letter sharing. As in the browser, a cell&rsquo;s text is shared when it is confirmed (Enter, Tab, clicking away), not while typing.</li>
+<li>The shared Save As and Open screen (open-in-desktop part 4).</li>
+<li>macOS and Linux.</li>
+<li>Opening a spreadsheet from the local disk that is not from ShareCraft: no room, as today.</li>
+</ul>
+<h3>Must not happen (anti-goals)</h3>
+<ul class="band">
+<li>Two copies of the truth: a desktop person&rsquo;s edits saved over the room&rsquo;s, or the room&rsquo;s edits lost because DriveCraft uploads the local file afterwards.</li>
+<li>The device key, a password or a long-lived token reaching the app. Only a short-lived pass for one file.</li>
+<li>Desktop and browser showing different values for the same formula.</li>
+<li>Silent failure: a desktop person believing they are live when they are not.</li>
+</ul>
+
+<h2>2. Approaches considered</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>What it trades</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td><b>A. Through DriveCraft.</b> GridCraft talks only to DriveCraft on the PC; DriveCraft carries the room to ShareCraft with its device key.</td><td>Keeps D423 (apps never hold any credential) and builds the pipe part 4 needs. One more hop; DriveCraft must carry live traffic for every open file.</td><td>Not chosen.</td></tr>
+<tr><td><b>B. Direct with a pass.</b> DriveCraft asks ShareCraft for a room pass; GridCraft connects to the room itself.</td><td>Simpler path for the traffic; each app handles its own connection and reconnects. The apps now hold a short-lived pass for one file, so D423 is narrowed.</td><td><b>Chosen (owner, 21 Dec 2026).</b></td></tr>
+<tr><td>C. Faster file sync. DriveCraft uploads every desktop save and the browser reloads.</td><td>Nothing new in the app, but edits made at the same time overwrite each other and nothing is live while typing.</td><td>Dropped: fails the goal.</td></tr>
+</tbody>
+</table></div>
+<p><b>D433 (owner, 21 Dec 2026).</b> Approach B: desktop GridCraft connects to the live room directly with a short-lived room pass obtained through DriveCraft.</p>
+<p><b>D434 (Claude&rsquo;s call).</b> D423 is narrowed, not dropped: the apps may hold a room pass (one file, one person, minutes), never the device key, a password or a refresh token. The pass reaches the app over a small local channel (D438), never on the command line, where other programs and logs can read it.</p>
+
+<h2>3. How it works</h2>
+<h3>3.1 Opening</h3>
+<ol class="band">
+<li>The person clicks Open in desktop in ShareCraft, or opens the file from DriveCraft. DriveCraft brings the file down as in part 2.</li>
+<li>If the file is a GridCraft kind from a ShareCraft library, DriveCraft always starts GridCraft with <code>--sharecraft &lt;server&gt;/&lt;library&gt;/&lt;item&gt; -- &lt;path&gt;</code>. The address names the file; it carries no secret. Whether the file can be live is decided by the room-pass answer (409 when it cannot), not by the sync API&rsquo;s <code>live</code> flag, which only says someone is editing it now (<b>D443</b>, Claude&rsquo;s call, from the builder check). So a desktop person who opens first still starts a room.</li>
+<li>GridCraft opens the local copy at once (so the person sees something within a second), then asks DriveCraft for a room pass for that address over the local channel.</li>
+<li>DriveCraft checks the address is one of its own opened or synced files, asks ShareCraft for a pass with its device key, and returns it.</li>
+<li>GridCraft joins the room with the pass. If the room&rsquo;s state differs from the local copy, the room wins: GridCraft loads the room&rsquo;s base and entries, as a browser joining does. Edits the person made in the first moments before joining are replayed into the room as their own entries (the engine&rsquo;s existing submit path), so nothing typed is lost.</li>
+<li>A strip under the ribbon shows &ldquo;Live in ShareCraft&rdquo; with the people list, or the reason it is not live (3.5).</li>
+</ol>
+<p><b>D435 (Claude&rsquo;s call).</b> Local copy first, then join. The alternative, waiting for the room before showing anything, makes a slow network look like a hung app.</p>
+<h3>3.2 The room pass (ShareCraft)</h3>
+<ul class="band">
+<li>New sync-API route <code>POST /api/sync/v1/items/{id}/room-pass</code>, device-key auth like the rest of <code>/api/sync/v1</code>. Answers <code>{pass, room_url, expires_at, can_edit}</code>, or 409 when live editing is off for the file, 403 when the person cannot read it.</li>
+<li>The pass is signed by the server, names one document and the device key&rsquo;s person, and expires after <b>5 minutes</b> (D436). It is good for joining; once joined, the connection lives as long as the room keeps it. Reconnecting after a drop needs a fresh pass (GridCraft asks DriveCraft again).</li>
+<li>The room&rsquo;s WebSocket, <code>live-base</code> and <code>live-checkpoint</code> routes accept the pass as <code>Authorization: Bearer</code> in addition to the browser&rsquo;s session cookie. A pass-bearing connection skips the same-origin check (it has no origin); a cookie connection keeps it.</li>
+<li>Rights come from the person at the moment of joining, as for the browser: read-only people join to watch, editors edit. Removing the computer&rsquo;s key in ShareCraft makes its passes fail from then on and closes its open room connections.</li>
+<li>Passes are not stored; the signature and expiry are checked on use. They are never written to logs.</li>
+<li>Room connections are tied to a browser sign-in session today (closed when it ends, rechecked by session id). A pass connection gets the same treatment keyed to the device key instead: it closes when the key is removed or the person loses access. How that identity is shaped is left to the builder.</li>
+</ul>
+<p><b>D436 (Claude&rsquo;s call).</b> Five minutes: long enough for a slow start, short enough that a copied pass is of little use.</p>
+<p><b>D437 (Claude&rsquo;s call).</b> The room treats a desktop member exactly like a browser member: same entries, presence, checkpoint tickets and rights. The server does not care which kind of client writes a checkpoint.</p>
+<h3>3.3 The local channel (DriveCraft)</h3>
+<p><b>D438 (Claude&rsquo;s call).</b> DriveCraft opens the named pipe planned in D423 now, with one request: <code>room_pass {address}</code> &rarr; <code>{pass, room_url, expires_at, can_edit}</code> or a reason. Its security is set to the signed-in Windows user only. Part 4 later adds the Save As and Open requests to the same pipe. If DriveCraft is not running, GridCraft starts it and waits up to 10 seconds, as D423 describes.</p>
+<p>DriveCraft also stops treating a live-opened file as its own to upload: while GridCraft holds the file live, DriveCraft does not upload the local copy (the room saves). When GridCraft closes the file, DriveCraft refreshes the local copy from ShareCraft. Its &ldquo;being edited&rdquo; problem stays for files opened in other apps or opened while live editing was unavailable.</p>
+<h3>3.4 GridCraft desktop</h3>
+<ul class="band">
+<li>A native live host, the desktop twin of the browser&rsquo;s <code>LiveSeat</code>: WebSocket connection, join, heartbeat (also while minimised), presence, reconnect with backoff, base and checkpoint transfer. The seat&rsquo;s logic moves out of <code>apps/gridcraft-web</code> into a shared crate so browser and desktop run the same code; only the transport differs (D439).</li>
+<li>It plugs into the existing <code>LiveLink</code> hook in the shared UI, so cursors, the people list, refused commands and automatic saving behave as in the browser.</li>
+<li>While live, Save sends a checkpoint request and shows &ldquo;Saved to ShareCraft&rdquo; when the room confirms; Save As writes a local copy that is not live. Commands the browser refuses in live mode are refused the same way, with the browser&rsquo;s wording.</li>
+<li>Built only with the <code>thinecraft-bundle</code> feature; the upstream GridCraft build is unchanged.</li>
+</ul>
+<p><b>D439 (Claude&rsquo;s call).</b> One seat implementation shared by browser and desktop, rather than a second copy written for native, so the two cannot drift. The browser&rsquo;s reconnect rule (stop after repeated errors) and its base and checkpoint fetches live in ShareCraft&rsquo;s <code>web/live-host.js</code> today; the desktop re-creates them in Rust with the same rules.</p>
+<h3>3.5 When it cannot be live</h3>
+<div class="scroll"><table>
+<thead><tr><th>Situation</th><th>What the person sees</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td>Server has live editing off, or the file is in a library that is never live (S3, read-only SharePoint)</td><td>&ldquo;Not live: this file is edited one person at a time.&rdquo;</td><td>0.2.0 behaviour: local copy, DriveCraft uploads on save, held while a browser edits (D431).</td></tr>
+<tr><td>Network down or DriveCraft cannot reach ShareCraft</td><td>&ldquo;Not connected &mdash; trying again.&rdquo; with a Retry button</td><td>Edits stay in the app&rsquo;s queue and are sent on reconnect if the room still holds the history they build on; otherwise the person is offered to keep their version as a copy beside the file.</td></tr>
+<tr><td>GridCraft and the server speak different live versions</td><td>&ldquo;This GridCraft can&rsquo;t join live editing on this server. Install the newer ThineCraft desktop.&rdquo;</td><td>Not live, as the first row.</td></tr>
+<tr><td>Read-only person</td><td>&ldquo;Live in ShareCraft &mdash; view only&rdquo;</td><td>Sees others&rsquo; edits; cannot edit.</td></tr>
+</tbody>
+</table></div>
+<p><b>D440 (Claude&rsquo;s call, revised after the builder check).</b> Edits made while disconnected use the room&rsquo;s existing returning-client path, as the browser does: they are kept on disk across app restarts (like the browser seat&rsquo;s notes), sent on reconnect, and when the room can no longer take them, ShareCraft keeps them as a major version of the file (the existing returning-client archive). No local copy beside the file, so DriveCraft never syncs a second copy of the truth. Never silently dropped, never written over the room.</p>
+
+<h2>4. Same values on desktop and browser</h2>
+<p>Today desktop and browser GridCraft can differ in the last digit of some computed values (sine, powers, logarithms), because the desktop uses Windows&rsquo; maths library and the browser uses Rust&rsquo;s. 64 of 1,584 tested maths cells differ by the smallest step; three show different 15-digit text (<code>GridCraft docs/coauthor-determinism.md</code>). Live rooms agree only on what people typed, so this does not corrupt files, but two people would see different text in rare cells, and the room keeps desktop builds out for that reason.</p>
+<p><b>D441 (Claude&rsquo;s call).</b> GridCraft&rsquo;s engine uses one pure-Rust maths library (the <code>libm</code> crate) on every platform, so desktop and browser compute the same bits. The determinism tests then assert full agreement, including computed values, and the room accepts desktop builds of the same version. The browser editor on ShareCraft is rebuilt with the same engine commit.</p>
+<p><b>D444 (Claude&rsquo;s call, from the builder check).</b> Once those tests assert byte-identical checkpoints across desktop and browser, the room treats desktop and browser members of the same engine as one build for checkpoint verification, so a desktop writer is checked by a browser member and the reverse (the most common pairing). The refusal of desktop builds for <code>gridcraft/</code> formats is removed in the same change, not before.</p>
+
+<h2>5. Versions in step</h2>
+<ul class="band">
+<li>Desktop GridCraft and the browser editor ShareCraft serves must be built from the same GridCraft commit (or at least the same live protocol and command format) to share a room. The join carries <code>protocol</code> and <code>format</code> but nothing that names the engine, and two engines with the same format can still write different checkpoint bytes, which ends a session as a checkpoint dispute. <b>D445 (Claude&rsquo;s call, from the builder check):</b> the join gains an engine identifier (the GridCraft commit), the room admits only members on the room&rsquo;s engine, and a mismatch gets its own refusal reason, which GridCraft shows (3.5).</li>
+<li><b>D442 (Claude&rsquo;s call).</b> ShareCraft&rsquo;s <code>editors.toml</code> GridCraft pin and DriveCraft&rsquo;s <code>bundle/apps.toml</code> GridCraft pin move together. A ShareCraft release that changes the live format names the ThineCraft desktop version it needs, and its Admin centre shows that version beside the installer address (D414).</li>
+</ul>
+
+<h2>6. ShareCraft server</h2>
+<ul class="band">
+<li>The room-pass route and pass auth on the room routes (3.2). Documented in <code>docs/sync-api.html</code>.</li>
+<li>Live editing for GridCraft is still switched on by <code>SHARECRAFT_LIVE_EDITORS=gridcraft</code>; melli needs it set for the hands-on check.</li>
+<li>A room can be started by a desktop member alone, as by a browser member.</li>
+<li>Open in desktop no longer warns (D431) when the file can be live and the person has ThineCraft desktop with live support; it still warns otherwise.</li>
+</ul>
+
+<h2>7. How it will be built (order)</h2>
+<ol class="band">
+<li>GridCraft engine: one maths library (D441); the live seat moved to a shared crate (D439); desktop builds allowed in rooms when versions match.</li>
+<li>ShareCraft: room pass, pass auth on the room routes, Open in desktop warning change, browser editor rebuilt on the new GridCraft commit.</li>
+<li>DriveCraft: the pipe with <code>room_pass</code>; <code>--sharecraft</code> address on launch; no upload of live-held files; refresh after close.</li>
+<li>GridCraft desktop: the native host, the live strip, Save as checkpoint, the not-live cases.</li>
+<li>ThineCraft desktop 0.3.0 built on GitHub with the new pins; hands-on check on the owner&rsquo;s PC against melli.</li>
+</ol>
+<p>Each part is its own branch, merged when its tests pass (as D432).</p>
+
+<h2>8. How we will know it works</h2>
+<ul class="band">
+<li>Automated: pass issue, expiry, wrong document, removed key, read-only; room routes with pass and with cookie; a desktop seat and a browser seat in one room under test, edits both ways, checkpoint written by either and read by the other; disconnect and resume; version refusal; full desktop/browser value agreement on the maths grid.</li>
+<li>Hands-on with the owner: browser and desktop on the same file, edits both ways within about a second; desktop opens first and the browser joins; browser closes and desktop keeps saving; Wi-Fi off and on; read-only person; DriveCraft does not upload over the room afterwards.</li>
+</ul>
+
+<h2>9. Left to the builder</h2>
+<ul class="band">
+<li>Exact pipe message names and fields, and the pass format, as long as <code>docs/sync-api.html</code> and DriveCraft&rsquo;s docs record them.</li>
+<li>Reconnect timings and backoff.</li>
+<li>Wording of the live strip, within the texts above.</li>
+<li>Whether the shared seat crate lives in GridCraft or ShareCraft&rsquo;s <code>collab-live</code>.</li>
+</ul>
+</main>
+</body>
+</html>
